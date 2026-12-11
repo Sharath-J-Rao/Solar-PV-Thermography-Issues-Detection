@@ -1,58 +1,118 @@
-# Solar PV Thermography Issues Detection
+<div align="center">
+
+# 🔥 Solar PV Thermography Issues Detection
+
+**Find the faults hiding in drone thermal imagery of solar plants — then review, map and export them.**
 
 [![CI](https://github.com/Sharath-J-Rao/Solar-PV-Thermography-Issues-Detection/actions/workflows/ci.yml/badge.svg)](https://github.com/Sharath-J-Rao/Solar-PV-Thermography-Issues-Detection/actions/workflows/ci.yml)
 [![Security](https://github.com/Sharath-J-Rao/Solar-PV-Thermography-Issues-Detection/actions/workflows/security.yml/badge.svg)](https://github.com/Sharath-J-Rao/Solar-PV-Thermography-Issues-Detection/actions/workflows/security.yml)
+![Release](https://img.shields.io/badge/release-v2.1.10.20-orange)
+![Python](https://img.shields.io/badge/python-3.10%20%7C%203.12-blue)
+![Model](https://img.shields.io/badge/model-YOLO26--OBB-7b2cbf)
+![Classes](https://img.shields.io/badge/QC%20classes-41-success)
+![Platform](https://img.shields.io/badge/platform-Windows%20first-lightgrey)
 
-Local-first application for detecting and reviewing defects in drone thermal (IR) imagery of solar PV plants. It covers ingestion, annotation, YOLO26-OBB training, inference on raw thermal images and orthomosaics, human review, and georeferenced export.
+</div>
 
-**Current release: v2.1.10.20** (Python >= 3.10, Windows-first launchers, loopback-only API)
+---
 
-## Features
+## ✨ What it does
 
-- 41-class QC defect taxonomy with oriented bounding boxes (YOLO26-OBB, N/S/M/L/X, seven optimizer options)
-- Folder-level class-selective supervision and explicit negative-sample pool
-- Three inference modes: raw thermal images (whole-image), orthomosaic GeoTIFF (overlapping tiles), and raw-image-primary with orthomosaic gap-fill
-- `.pt` and validated ONNX inference/export backends (CUDA with CPU fallback)
-- SQLite-backed projects, runs, detections, review events and lineage (schema v6)
-- Georeferenced GeoJSON export, images ZIP with metadata-preserving OBB-annotated copies, module-dimension metadata, support bundles, backup/restore with symlink-safe file handling
+A **local-first** desktop-style application (FastAPI backend + browser UI, bound to `127.0.0.1` only) that takes a drone IR survey from raw frames to a reviewed, georeferenced defect map.
 
-## Quick start (Windows)
+| | |
+|---|---|
+| 🎯 **Detect** | 41-class QC taxonomy with **oriented bounding boxes** on YOLO26-OBB (N / S / M / L / X) |
+| 🗺️ **Map** | Raw-image and orthomosaic inference with feature-verified registration to GeoTIFF |
+| 🧑‍🔬 **Review** | Accept / reject / annotate detections; full review history and run lineage |
+| 🏋️ **Train** | Class-selective folder supervision, explicit negative samples, seven optimizers |
+| 📦 **Export** | GeoJSON, review CSV/JSON, and an images ZIP with original + OBB-annotated copies (EXIF/GPS/ICC/XMP preserved) |
+| 🛡️ **Operate** | SQLite store, rotating logs, support bundles, symlink-safe backup / restore |
 
-1. Install Python 3.10.
-2. Run `Install_Training_Components.bat` (training/ONNX) and optionally `Install_Advanced_Localization_Components.bat`.
-3. Start with `Launch_Solar_PV_Thermography_Detection_App.bat`.
+## 🧭 How it fits together
+
+```mermaid
+flowchart LR
+    A[Drone IR frames<br/>+ orthomosaic GeoTIFF] --> B[Ingest & validate]
+    B --> C[Annotate / Make Dataset]
+    C --> D[Train<br/>YOLO26-OBB]
+    D --> E[(Model registry<br/>.pt / .onnx)]
+    B --> F[Detect<br/>3 inference modes]
+    E --> F
+    F --> G[Review<br/>& reconcile]
+    G --> H[Export<br/>GeoJSON · CSV · Images ZIP]
+    G -. missed issues .-> C
+```
+
+### Three inference modes
+
+1. **Raw thermal images** — each frame processed whole; anomalous frames copied to a sibling `images detected with anomaly` folder.
+2. **Orthomosaic GeoTIFF** — overlapping tiles, OBBs restored to map space, cross-tile duplicates merged.
+3. **Option 2: raw-image primary** — raw detections are authoritative once registered to the orthomosaic; orthomosaic detections fill gaps (`orthomosaic_gap_fill`).
+
+> Any oriented box with a corner outside the source image is discarded whole — never clamped.
+
+## 🚀 Quick start
+
+### Windows
+
+1. Install **Python 3.10**.
+2. Run `Install_Training_Components.bat` (training + ONNX). Optional: `Install_Advanced_Localization_Components.bat`.
+3. Launch with `Launch_Solar_PV_Thermography_Detection_App.bat`.
 
 ### Developer install
 
 ```bash
-python -m pip install -e ".[test,raster,image,inference]"   # add ,training or ,localization as needed
+python -m pip install -e ".[test,raster,image,inference]"   # add: training, localization
 python -m pytest -q
 ```
 
-## Repository layout
-
-| Path | Contents |
+| Extra | Adds |
 |---|---|
-| `thermoai/` | Application package (API, UI, training, inference, store, geo) |
-| `config/`, `schemas/` | Default settings, class taxonomy, JSON schemas |
-| `tests/` | Regression suite |
-| `docs/` | Release notes, validation reports, audits, implementation logs |
-| `STATUS.md` | Current implementation status and open gates |
+| `inference` | ONNX Runtime |
+| `raster` | rasterio, tifffile |
+| `image` | Pillow, OpenCV (headless) |
+| `training` | PyTorch, ONNX, pinned Ultralytics |
+| `localization` | PyTorch, pycolmap |
+| `test` | pytest, httpx, jsonschema |
 
-## Security and CI
+## 🗂️ Repository layout
 
-- `ci.yml`: Python 3.10/3.12 (Ubuntu) and 3.10 (Windows) test matrix plus the pinned YOLO26-OBB runtime contract.
-- `security.yml`: CodeQL (Python and GitHub Actions), Bandit high-confidence scan and pip-audit for the inference/imaging, training and localization dependency profiles. Dependabot checks dependencies weekly.
-- The API binds to `127.0.0.1` only; backup/restore and support bundles reject symlinks and keep output under the selected application home.
+```text
+thermoai/      application package (API, UI, training, inference, store, geo, export)
+config/        default settings and the 41-class taxonomy
+schemas/       JSON schemas (annotations, review manifest, GeoJSON)
+tests/         regression suite
+docs/          release notes · validation · audits · implementation logs
+.github/       CI, security scanning, Dependabot, issue / PR templates
+STATUS.md      what is implemented and what is still open
+```
 
-## Validation notice
+## 🔐 Security & CI
 
-This release does not claim zero defects or production certification. Windows/CUDA training, vendor radiometry (DJI/FLIR/Sentera), native localization, backup/restore acceptance and field accuracy remain open gates. No tests were run for v2.1.10.20; the new security workflows are configured but their first results are pending. See `docs/validation/VALIDATION_v2.1.10.20.md` and `STATUS.md`.
+- **CI** — Python 3.10 / 3.12 on Ubuntu, 3.10 on Windows, plus the pinned YOLO26-OBB runtime contract.
+- **Security** — CodeQL (Python + Actions), Bandit, pip-audit across dependency profiles; Dependabot weekly.
+- **Runtime** — loopback-only API, Host-header and cross-origin write protection, symlink-safe backup and support bundles.
 
-## Roadmap
+See [SECURITY.md](SECURITY.md) to report a vulnerability.
 
-AI Review Assistant and Gemini-assisted reclassification are deferred to the final implementation stage; the current release contains no AI-service code or credentials.
+## ⚠️ Validation notice
 
-## History
+This project does **not** claim zero defects or production certification. Open gates: Windows/CUDA training, DJI/FLIR/Sentera radiometry, native localization, backup/restore acceptance on real databases, and flight-level accuracy. The v2.1.10.20 notes record that no tests were run for this increment and the new security workflows have no results yet. See [`docs/validation/VALIDATION_v2.1.10.20.md`](docs/validation/VALIDATION_v2.1.10.20.md) and [`STATUS.md`](STATUS.md).
 
-Latest notes: `docs/release-notes/RELEASE_NOTES_v2.1.10.20.md`. Earlier releases are in `docs/release-notes/`.
+## 🛣️ Roadmap
+
+- AI Review Assistant and Gemini-assisted reclassification (final implementation stage; no AI code or credentials today)
+- Compulsory module-dimension entry in the final version
+- Vendor radiometric adapters and reference-temperature validation
+- External platform connector
+
+## 📚 Documentation
+
+Start at the [docs index](docs/README.md). Latest: [release notes v2.1.10.20](docs/release-notes/RELEASE_NOTES_v2.1.10.20.md).
+
+## 🤝 Contributing
+
+Issues and pull requests are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
+
+<div align="center"><sub>Built by <a href="https://github.com/Sharath-J-Rao">Sharath J Rao</a> · v2.1.10.20</sub></div>
