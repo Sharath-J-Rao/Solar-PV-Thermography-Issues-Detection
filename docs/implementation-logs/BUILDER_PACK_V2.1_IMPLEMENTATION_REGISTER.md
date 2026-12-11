@@ -109,4 +109,12 @@ No tests were run, edited, added or removed. The 18 existing test files are byte
 - Build a real Make Dataset from a representative GeoTIFF/GeoJSON and train from it.
 - Complete end-to-end reviewer-correction training acceptance.
 - Verify `.pt`/ONNX numerical parity, localization/control-point accuracy and site-level detection metrics.
-- Publish the actual source tree to GitHub; repository currently has only its README commit.
+- The v2.1.10.19 source tree was published to the GitHub `main` branch on 2026-12-11. Keep subsequent release source synchronized with the repository.
+
+
+## v2.1.10.20 — filesystem privacy/security and CI security controls
+
+- Backup/restore and support-bundle log collection now reject or skip symbolic links and non-regular managed files; log reads verify the opened file identity and support-bundle output is contained beneath application home.
+- CodeQL, high-confidence Bandit, pip-audit (separate inference/imaging, training and localization dependency profiles) and weekly Dependabot workflows are configured. Actual workflow reports remain pending execution.
+- AI Review Assistant/Gemini integration is deliberately reserved for the final implementation stage.
+- No tests were executed or changed.

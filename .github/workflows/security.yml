@@ -1,0 +1,81 @@
+name: Solar PV Thermography Security
+
+on:
+  push:
+    branches: [main, "release/**"]
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  codeql:
+    name: CodeQL (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [python, actions]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+          config-file: ./.github/codeql/codeql-config.yml
+      - uses: github/codeql-action/analyze@v4
+        with:
+          category: "/language:${{ matrix.language }}"
+
+  bandit:
+    name: High-confidence Python security lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.10"
+          cache: pip
+      - name: Install Bandit
+        run: python -m pip install --upgrade pip bandit
+      - name: Scan application source
+        run: bandit --recursive thermoai --severity-level high --confidence-level high --format screen
+
+  dependency-audit:
+    name: Dependency vulnerability audit (${{ matrix.profile }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - profile: inference-and-imaging
+            extras: "raster,image,inference,test"
+          - profile: training
+            extras: "training"
+          - profile: localization
+            extras: "localization"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.10"
+          cache: pip
+      - name: Install the selected supported dependency profile
+        run: python -m pip install -e ".[${{ matrix.extras }}]"
+      - name: Install pip-audit
+        run: python -m pip install --upgrade pip-audit
+      - name: Audit installed dependency tree
+        run: python -m pip_audit --local --strict --progress-spinner=off

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import stat
 from pathlib import Path
 
 
@@ -54,3 +55,11 @@ def resolve_within_root(
         raise
     except (OSError, RuntimeError, ValueError) as exc:
         raise PathBoundaryError(f"{label} cannot be resolved safely within the selected root: {exc}") from exc
+
+
+def is_regular_nonsymlink_file(path: str | Path) -> bool:
+    """Return True only for an existing regular file, without following symlinks."""
+    try:
+        return stat.S_ISREG(Path(path).lstat().st_mode)
+    except (OSError, RuntimeError):
+        return False

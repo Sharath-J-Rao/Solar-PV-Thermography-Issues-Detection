@@ -55,7 +55,7 @@ Run_5.1 checkpoint files are outside this workflow. This change does not delete,
 7. **Sensor adapters:** real DJI/FLIR/Sentera radiometric samples plus vendor reference temperatures.
 8. **Windows deployment/security:** clean-machine install, process lifecycle, filesystem/API security review, dependency licensing.
 9. **Field accuracy:** real site precision/recall, missed issue analysis, localization error and runtime/throughput.
-10. **GitHub source publication:** repository currently has only the README commit; this ZIP/source tree has not been pushed.
+10. **GitHub source publication:** resolved after this audit; v2.1.10.19 source tree was committed to the repository `main` branch on 2026-12-11.
 
 ## Test policy
 

@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__ as APP_VERSION
+from .filesystem import is_regular_nonsymlink_file
 from .store import SCHEMA_VERSION, SQLiteStore, StoreError
 
 BACKUP_FORMAT = "solarpv-thermography-app-backup"
@@ -68,6 +69,8 @@ def _validate_config_file(path: Path, filename: str) -> None:
 
 def _check_database(path: Path, *, allow_older_schema: bool = False) -> int:
     """Validate SQLite integrity and schema compatibility without mutating the file."""
+    if not is_regular_nonsymlink_file(path):
+        raise BackupError("Application database must be a regular, non-symlink file.")
     try:
         connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=10)
         try:
@@ -95,8 +98,8 @@ def _prune_backups(backup_dir: Path) -> None:
     candidates = []
     for path in backup_dir.glob("application-backup-*.zip"):
         try:
-            if path.is_file():
-                candidates.append((path.stat().st_mtime, path))
+            if is_regular_nonsymlink_file(path):
+                candidates.append((path.lstat().st_mtime, path))
         except OSError:
             continue
     candidates.sort(key=lambda item: item[0], reverse=True)
@@ -124,7 +127,9 @@ def create_backup_file(store: SQLiteStore, app_home: str | Path, destination: st
         staged_files = {DB_NAME: database_copy}
         for name in CONFIG_NAMES:
             source = home / name
-            if source.is_file():
+            if source.is_symlink() or (source.exists() and not is_regular_nonsymlink_file(source)):
+                raise BackupError(f"Application configuration must be a regular, non-symlink file: {name}")
+            if is_regular_nonsymlink_file(source):
                 _validate_config_file(source, name)
                 staged = work / name
                 shutil.copy2(source, staged)
@@ -241,6 +246,13 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
     archive_file = Path(archive_path).expanduser().resolve()
     manifest = _validate_archive(archive_file)
     home.mkdir(parents=True, exist_ok=True)
+    managed_paths = [store.path, *(home / name for name in CONFIG_NAMES)]
+    for managed_path in managed_paths:
+        if managed_path.is_symlink() or (managed_path.exists() and not is_regular_nonsymlink_file(managed_path)):
+            raise BackupError(
+                f"Refusing to restore while a managed application file is not a regular, non-symlink file: "
+                f"{managed_path.name}"
+            )
     backup_dir = home / "backups"
     backup_dir.mkdir(parents=True, exist_ok=True)
 
@@ -254,8 +266,7 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
     rollback_dir = home / f".restore-rollback-{uuid.uuid4().hex}"
     stage_dir.mkdir()
     rollback_dir.mkdir()
-    managed_paths = [store.path, *(home / name for name in CONFIG_NAMES)]
-    existed_before = {path: path.is_file() for path in managed_paths}
+    existed_before = {path: is_regular_nonsymlink_file(path) for path in managed_paths}
     try:
         with zipfile.ZipFile(archive_file, "r") as archive:
             for name in manifest["files"]:
@@ -275,7 +286,7 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
 
         # Keep byte-for-byte rollback copies for each managed file.
         for path in managed_paths:
-            if path.is_file():
+            if is_regular_nonsymlink_file(path):
                 shutil.copy2(path, rollback_dir / path.name)
 
         # WAL must be checkpointed before replacing the main database file.
@@ -312,7 +323,7 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
         # Roll back each managed file if any apply/validation step failed.
         for path in managed_paths:
             backup_copy = rollback_dir / path.name
-            if backup_copy.is_file():
+            if is_regular_nonsymlink_file(backup_copy):
                 os.replace(backup_copy, path)
             elif not existed_before.get(path, False):
                 path.unlink(missing_ok=True)

@@ -1,9 +1,9 @@
 @echo off
 setlocal EnableExtensions
-title Solar PV Thermography Detection App v2.1.10.19
+title Solar PV Thermography Detection App v2.1.10.20
 for %%I in ("%~dp0.") do set "APP_ROOT=%%~fI"
 cd /d "%APP_ROOT%"
-set "APP_VERSION=2.1.10.19"
+set "APP_VERSION=2.1.10.20"
 set "RUNTIME_DEPS_REV=2"
 set "INSTALL_DIR="
 

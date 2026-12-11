@@ -1,4 +1,6 @@
-# Solar PV Thermography Detection App v2.1.10.19
+# Solar PV Thermography Detection App v2.1.10.20
+
+**Current release: v2.1.10.20** (Python >= 3.10, Windows-first launchers, loopback-only API)
 ## v2.1.10.12 — operational recovery and support diagnostics
 
 - Add OS process-start identity to training and inference workers so restart recovery can distinguish the original live worker from a recycled PID. Legacy jobs without an identity retain the previous PID-only recovery behaviour for backwards compatibility.
@@ -186,3 +188,13 @@ Run `Install_Advanced_Localization_Components.bat` to install the optional compo
 - See `IMPLEMENTATION_LOG_v2.1.10.19.md`, `AUDIT_v2.1.10.19.md`, `DUPLICATION_AUDIT_v2.1.10.19.md` and `VALIDATION_v2.1.10.19.md`.
 
 **Validation:** static syntax/JSON/UI checks only. No tests were run, edited, added or removed. Windows/GPU, real image metadata, dataset build, sensor and field acceptance remain outstanding.
+
+## v2.1.10.20 — security boundary and automated scanning
+
+- Backup/restore now rejects symbolic links and non-regular managed database/configuration files instead of reading or copying their targets.
+- Support-bundle collection ignores linked log directories/files, verifies the opened file identity before reading, and keeps bundle output within the selected application folder.
+- Added scheduled CodeQL and high-confidence Bandit analysis, pip-audit coverage for the inference/imaging, training and localization dependency profiles, and weekly Dependabot updates.
+- The existing v2.1.10.2+ product workflow, 41-class taxonomy, inference priority rules and model/training architecture are unchanged.
+- No tests were run or modified in this increment. See `IMPLEMENTATION_LOG_v2.1.10.20.md`, `AUDIT_v2.1.10.20.md` and `VALIDATION_v2.1.10.20.md`.
+
+Current release: **v2.1.10.20**.

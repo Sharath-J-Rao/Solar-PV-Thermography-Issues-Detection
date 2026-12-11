@@ -13,12 +13,15 @@ import os
 import platform
 import re
 import sqlite3
+import stat
 import tempfile
 import zipfile
 from datetime import datetime, timezone
 from importlib import metadata
 from pathlib import Path
 from typing import Any
+
+from .filesystem import is_regular_nonsymlink_file, resolve_within_root
 
 LOG_MAX_BYTES = 4 * 1024 * 1024
 LOG_BACKUP_COUNT = 4
@@ -60,9 +63,15 @@ class _JsonLogFormatter(logging.Formatter):
 
 def configure_app_logging(app_home: str | Path) -> Path:
     """Install one rotating log per process without duplicating handlers."""
-    log_dir = Path(app_home).expanduser().resolve() / "logs"
+    home = Path(app_home).expanduser().resolve()
+    log_dir = home / "logs"
+    if log_dir.is_symlink():
+        raise RuntimeError("The application logs directory must not be a symbolic link.")
     log_dir.mkdir(parents=True, exist_ok=True)
+    log_dir = resolve_within_root(home, log_dir, label="Application logs directory")
     log_path = log_dir / f"application-{os.getpid()}.jsonl"
+    if log_path.is_symlink():
+        raise RuntimeError("The application log file must not be a symbolic link.")
     root_logger = logging.getLogger()
     target = str(log_path)
     if any(getattr(handler, "_solarpv_log_path", None) == target for handler in root_logger.handlers):
@@ -91,14 +100,17 @@ def _redact_text(value: str, app_home: Path) -> str:
 
 
 def _database_diagnostics(database_path: Path) -> dict[str, Any]:
+    safe_database_file = is_regular_nonsymlink_file(database_path)
     result: dict[str, Any] = {
-        "exists": database_path.is_file(),
-        "size_bytes": database_path.stat().st_size if database_path.is_file() else 0,
+        "exists": safe_database_file,
+        "size_bytes": database_path.lstat().st_size if safe_database_file else 0,
         "integrity": "not_checked",
         "foreign_key_violations": None,
         "schema_version": None,
     }
-    if not database_path.is_file():
+    if not safe_database_file:
+        if database_path.is_symlink():
+            result["integrity"] = "unsafe_symlink"
         return result
     try:
         # as_uri() percent-encodes spaces, #, ?, and Windows drive paths.
@@ -148,8 +160,19 @@ def _dependency_versions() -> dict[str, str | None]:
 
 
 def _read_log_tail(path: Path, app_home: Path) -> bytes:
+    """Read a bounded log tail without following a replaced or linked file."""
+    descriptor = None
     try:
-        with path.open("rb") as stream:
+        before = path.lstat()
+        if not stat.S_ISREG(before.st_mode):
+            return b"[log omitted: not a regular file]\n"
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(path, flags)
+        opened = os.fstat(descriptor)
+        if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(before, opened):
+            return b"[log omitted: file changed during collection]\n"
+        with os.fdopen(descriptor, "rb") as stream:
+            descriptor = None  # The context manager now owns and closes the descriptor.
             stream.seek(0, os.SEEK_END)
             length = stream.tell()
             stream.seek(max(0, length - SUPPORT_LOG_LIMIT), os.SEEK_SET)
@@ -159,18 +182,26 @@ def _read_log_tail(path: Path, app_home: Path) -> bytes:
         return _redact_text(content, app_home).encode("utf-8")
     except OSError:
         return b"[log could not be read]\n"
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
 
 
 def build_support_bundle(app_home: str | Path, database_path: str | Path, app_version: str) -> Path:
     """Create a temporary, bounded support ZIP without copying private project data."""
     home = Path(app_home).expanduser().resolve()
-    db_path = Path(database_path).expanduser().resolve()
+    db_path = Path(database_path).expanduser()
     log_dir = home / "logs"
-    logs = sorted(
-        (path for path in log_dir.glob("application-*.jsonl*") if path.is_file()),
-        key=lambda path: path.stat().st_mtime,
-        reverse=True,
-    )[:SUPPORT_MAX_LOGS]
+    log_warning = None
+    logs = []
+    if log_dir.is_symlink():
+        log_warning = "Log collection skipped because the application logs directory is a symbolic link."
+    elif log_dir.is_dir():
+        logs = sorted(
+            (path for path in log_dir.glob("application-*.jsonl*") if is_regular_nonsymlink_file(path)),
+            key=lambda path: path.lstat().st_mtime,
+            reverse=True,
+        )[:SUPPORT_MAX_LOGS]
     diagnostics = {
         "created_utc": datetime.now(timezone.utc).isoformat(),
         "app_version": str(app_version),
@@ -182,13 +213,18 @@ def build_support_bundle(app_home: str | Path, database_path: str | Path, app_ve
         "dependencies": _dependency_versions(),
         "database": _database_diagnostics(db_path),
         "included_log_files": [path.name for path in logs],
+        "log_collection_warning": log_warning,
         "privacy_notice": (
             "The bundle excludes the SQLite database, user settings, UI state, source imagery, "
             "datasets, model weights and exported deliverables. Log secrets and common home paths are redacted."
         ),
     }
-    output_dir = home / "cache" / "support_bundles"
+    cache_dir = home / "cache"
+    output_dir = cache_dir / "support_bundles"
+    if cache_dir.is_symlink() or output_dir.is_symlink():
+        raise RuntimeError("The support-bundle cache path must not contain symbolic links.")
     output_dir.mkdir(parents=True, exist_ok=True)
+    output_dir = resolve_within_root(home, output_dir, label="Support-bundle output directory")
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     output_path = output_dir / f"solarpv-support-{stamp}.zip"
     with tempfile.NamedTemporaryFile(prefix="solarpv-support-", suffix=".json", delete=False) as temp:

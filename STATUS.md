@@ -1,4 +1,4 @@
-# v2.1.10.19 status
+# v2.1.10.20 status
 
 ## Implemented in v2.1.10.19
 
@@ -11,6 +11,16 @@
 - All 18 existing tests are unchanged; no tests were run or modified. Static checks are detailed in `VALIDATION_v2.1.10.19.md`.
 
 
+
+## Implemented in v2.1.10.20
+
+- Managed database/settings backup and restore paths are checked with lstat-based regular-file validation; symbolic links and non-regular managed files are rejected before copying or replacing state.
+- Support-bundle collection refuses linked log directories/files, verifies file identity after opening before reading the bounded log tail, and confines its output directory beneath the selected application home.
+- SQLite diagnostics do not follow a linked database path.
+- Added scheduled CodeQL Python and GitHub Actions analysis, high-confidence Bandit scanning, pip-audit checks for inference/imaging, training and localization dependency profiles, and weekly Dependabot updates.
+- Version metadata and Windows launch/installer banners are synchronized to 2.1.10.20.
+- AI Review Assistant/Gemini remains deferred to the final implementation stage.
+- No tests were changed or executed; see `VALIDATION_v2.1.10.20.md`.
 
 ## Implemented in v2.1.10.15
 

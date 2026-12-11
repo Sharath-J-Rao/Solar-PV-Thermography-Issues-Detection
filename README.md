@@ -1,10 +1,11 @@
 # Solar PV Thermography Issues Detection
 
 [![CI](https://github.com/Sharath-J-Rao/Solar-PV-Thermography-Issues-Detection/actions/workflows/ci.yml/badge.svg)](https://github.com/Sharath-J-Rao/Solar-PV-Thermography-Issues-Detection/actions/workflows/ci.yml)
+[![Security](https://github.com/Sharath-J-Rao/Solar-PV-Thermography-Issues-Detection/actions/workflows/security.yml/badge.svg)](https://github.com/Sharath-J-Rao/Solar-PV-Thermography-Issues-Detection/actions/workflows/security.yml)
 
 Local-first application for detecting and reviewing defects in drone thermal (IR) imagery of solar PV plants. It covers ingestion, annotation, YOLO26-OBB training, inference on raw thermal images and orthomosaics, human review, and georeferenced export.
 
-**Current release: v2.1.10.19** (Python >= 3.10, Windows-first launchers, loopback-only API)
+**Current release: v2.1.10.20** (Python >= 3.10, Windows-first launchers, loopback-only API)
 
 ## Features
 
@@ -13,7 +14,7 @@ Local-first application for detecting and reviewing defects in drone thermal (IR
 - Three inference modes: raw thermal images (whole-image), orthomosaic GeoTIFF (overlapping tiles), and raw-image-primary with orthomosaic gap-fill
 - `.pt` and validated ONNX inference/export backends (CUDA with CPU fallback)
 - SQLite-backed projects, runs, detections, review events and lineage (schema v6)
-- Georeferenced GeoJSON export, images ZIP with metadata-preserving OBB-annotated copies, module-dimension metadata, support bundles, backup/restore
+- Georeferenced GeoJSON export, images ZIP with metadata-preserving OBB-annotated copies, module-dimension metadata, support bundles, backup/restore with symlink-safe file handling
 
 ## Quick start (Windows)
 
@@ -38,10 +39,20 @@ python -m pytest -q
 | `docs/` | Release notes, validation reports, audits, implementation logs |
 | `STATUS.md` | Current implementation status and open gates |
 
+## Security and CI
+
+- `ci.yml`: Python 3.10/3.12 (Ubuntu) and 3.10 (Windows) test matrix plus the pinned YOLO26-OBB runtime contract.
+- `security.yml`: CodeQL (Python and GitHub Actions), Bandit high-confidence scan and pip-audit for the inference/imaging, training and localization dependency profiles. Dependabot checks dependencies weekly.
+- The API binds to `127.0.0.1` only; backup/restore and support bundles reject symlinks and keep output under the selected application home.
+
 ## Validation notice
 
-This release does not claim zero defects or production certification. Windows/CUDA training, vendor radiometry (DJI/FLIR/Sentera), native localization, backup/restore acceptance and field accuracy remain open gates. No tests were run for v2.1.10.19; see `docs/validation/VALIDATION_v2.1.10.19.md` and `STATUS.md`.
+This release does not claim zero defects or production certification. Windows/CUDA training, vendor radiometry (DJI/FLIR/Sentera), native localization, backup/restore acceptance and field accuracy remain open gates. No tests were run for v2.1.10.20; the new security workflows are configured but their first results are pending. See `docs/validation/VALIDATION_v2.1.10.20.md` and `STATUS.md`.
+
+## Roadmap
+
+AI Review Assistant and Gemini-assisted reclassification are deferred to the final implementation stage; the current release contains no AI-service code or credentials.
 
 ## History
 
-Latest notes: `docs/release-notes/RELEASE_NOTES_v2.1.10.19.md`. Earlier releases are in `docs/release-notes/`.
+Latest notes: `docs/release-notes/RELEASE_NOTES_v2.1.10.20.md`. Earlier releases are in `docs/release-notes/`.
