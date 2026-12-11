@@ -11,6 +11,7 @@ import csv
 import hashlib
 import json
 import math
+import os
 import random
 import re
 import shutil
@@ -174,6 +175,74 @@ def discover_dataset_yamls(parent_dir: str | Path) -> list[Path]:
         found.append(candidate.resolve())
     return sorted(set(found), key=lambda p: str(p).casefold())
 
+
+def infer_dataset_parent_from_prepared_summary(summary: dict[str, Any] | None) -> Path:
+    """Recover the durable source parent from a legacy prepared-dataset response.
+
+    Older GUI clients submitted a temporary ``virtual_merge_.../data.yaml`` path.
+    When that cache has been cleaned, the source paths in the server-generated
+    preparation summary allow us to rebuild a fresh merge without relying on the
+    expired cache. Reviewer-only supplemental datasets are excluded from inference
+    of the selected source parent because they live in a separate project folder.
+    """
+    summary = summary if isinstance(summary, dict) else {}
+    declared_parent = str(summary.get("source_parent") or "").strip()
+    if declared_parent:
+        try:
+            candidate = Path(declared_parent).expanduser().resolve(strict=True)
+            if (candidate.is_dir() and not candidate.name.casefold().startswith("virtual_merge_")
+                    and discover_dataset_yamls(candidate)):
+                return candidate
+        except (OSError, RuntimeError, ValueError):
+            pass
+
+    source_dirs: list[Path] = []
+    expected_yamls: list[Path] = []
+    for record in summary.get("sources") or []:
+        if not isinstance(record, dict):
+            continue
+        if record.get("reviewed_missed_issues") or record.get("training_only"):
+            continue
+        raw_dir = str(record.get("dataset") or "").strip()
+        raw_yaml = str(record.get("yaml") or "").strip()
+        if not raw_dir or not raw_yaml:
+            continue
+        try:
+            source_dir = Path(raw_dir).expanduser().resolve(strict=True)
+            source_yaml = Path(raw_yaml).expanduser().resolve(strict=True)
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if (not source_dir.is_dir() or not source_yaml.is_file()
+                or source_yaml.name.casefold() != "data.yaml" or source_yaml.parent != source_dir):
+            continue
+        source_dirs.append(source_dir)
+        expected_yamls.append(source_yaml)
+
+    if not source_dirs:
+        raise TrainingDataError(
+            "The prepared virtual dataset cache has expired and its original dataset parent could not be recovered. "
+            "In Train → Training, select the real Datasets parent folder (not Files\\cache\\datasets\\virtual_merge_...), "
+            "click Scan & prepare, then start training again."
+        )
+    try:
+        common = Path(os.path.commonpath([str(path) for path in source_dirs])).resolve(strict=True)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise TrainingDataError(
+            "The original source dataset folders do not share a recoverable parent. Select their real common parent "
+            "folder in Train → Training and scan again."
+        ) from exc
+    if (not common.is_dir() or common == Path(common.anchor)
+            or common.name.casefold().startswith("virtual_merge_")):
+        raise TrainingDataError(
+            "The prepared summary does not identify a safe dataset parent. Select the real Datasets folder and scan again."
+        )
+    discovered = set(discover_dataset_yamls(common))
+    if not set(expected_yamls).issubset(discovered):
+        raise TrainingDataError(
+            "The original source dataset YAMLs have changed or are no longer under their common parent. "
+            "Select the real Datasets folder and click Scan & prepare again."
+        )
+    return common
 
 
 def _remove_deleted_images_from_image_lists(
@@ -890,6 +959,7 @@ def prepare_virtual_dataset(
     }
     (merged_dir / "dataset_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return {
+        "source_parent": str(parent),
         "dataset_dir": str(merged_dir),
         "data_yaml": str(data_yaml),
         "train_list": str(train_file),

@@ -57,6 +57,7 @@ class TrainRequest(BaseModel):
     validation_fraction: float = Field(default=0.2, ge=0.05, le=0.5)
     split_seed: int = Field(default=42, ge=0, le=2147483647)
     split_strategy: str = Field(default="image", pattern="^(image|source_folder)$")
+    include_reviewed_missed_issues: bool = False
     variant: str | None = None
     epochs: int | None = Field(default=None, ge=1, le=2000)
     batch: int | None = Field(default=None, ge=1, le=512)
@@ -109,7 +110,7 @@ class MakeDatasetRequest(BaseModel):
     out_dir: str = Field(min_length=1)
     tile_width: int = Field(default=640, ge=64, le=8192)
     tile_height: int = Field(default=512, ge=64, le=8192)
-    overlap: float = Field(default=0.2, ge=0.0, lt=1.0)
+    overlap: float = Field(default=0.2, ge=0.0, le=0.8)
     min_area_px: float = Field(default=4.0, gt=0.0)
     geojson_crs: str | None = Field(default=None, max_length=128)
     include_background_tiles: bool = False
@@ -864,11 +865,44 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
         except TrainingDataError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    def normalize_legacy_virtual_dataset_request(request: TrainRequest) -> TrainRequest:
+        """Replace legacy temporary virtual-merge YAML paths with their durable source parent.
+
+        This runs both before a worker is launched and again inside the worker. It
+        protects new requests, queued requests and jobs recovered after a restart
+        from depending on a disposable cache folder.
+        """
+        if request.dataset_parent or not request.data_yaml:
+            return request
+        candidate = Path(request.data_yaml).expanduser().resolve()
+        cache_root = (app_home / "cache" / "datasets").resolve()
+        try:
+            relative = candidate.relative_to(cache_root)
+        except ValueError:
+            return request
+        if (candidate.name.casefold() != "data.yaml" or len(relative.parts) != 2
+                or not relative.parts[0].casefold().startswith("virtual_merge_")):
+            return request
+        from .training import TrainingDataError, infer_dataset_parent_from_prepared_summary
+        try:
+            source_parent = infer_dataset_parent_from_prepared_summary(request.prepared_dataset_summary)
+        except TrainingDataError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        logging.warning(
+            "Normalizing legacy virtual dataset request for job: cache_yaml=%s source_parent=%s",
+            candidate, source_parent,
+        )
+        return request.model_copy(update={"dataset_parent": str(source_parent), "data_yaml": None})
+
     def launch_training_worker(request: TrainRequest) -> dict[str, Any]:
         """Run the existing training handler in a dedicated child process."""
         import subprocess
         import sys
 
+        # Convert legacy cache YAMLs to durable source parents before persisting
+        # the worker context. A queued/restarted worker must never depend on a
+        # disposable virtual_merge directory.
+        request = normalize_legacy_virtual_dataset_request(request)
         if not app.state.training_run_lock.acquire(blocking=False):
             raise HTTPException(status_code=409, detail="A training run is already active. Wait for it to finish before starting another.")
         job_id = uuid.uuid4().hex
@@ -972,9 +1006,12 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
         if getattr(app.state, "training_worker_context", None) is None:
             return launch_training_worker(request)
 
+        # Recovered jobs may contain a request serialized by an earlier release.
+        # Normalize it again before any cache-path validation or trainer setup.
+        request = normalize_legacy_virtual_dataset_request(request)
         from .yolo26_obb import YOLO26OBBAdapter, YOLO26OBBConfig, YOLO26OBBError
         from .training import (TrainingDataError, read_run_metrics, prepare_virtual_dataset,
-                               _safe_yaml_load, _class_names)
+                               infer_dataset_parent_from_prepared_summary, _safe_yaml_load, _class_names)
         from .config import class_map_from_names, validate_class_names
 
         if not app.state.training_run_lock.acquire(blocking=False):
@@ -983,6 +1020,9 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
         log_path: Path | None = None
         run_dir: Path | None = None
         virtual_dataset_dir: Path | None = None
+        preview_dataset_dir: Path | None = None
+        virtual_dataset_manifest: dict[str, Any] | None = None
+        lineage_source_records: list[dict[str, Any]] = []
         auto_clear_dataset_cache = True
         cache_cleanup: dict[str, Any] = {"enabled": False, "cleared": False}
         try:
@@ -1003,35 +1043,187 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
             raise HTTPException(status_code=500, detail=f"Could not attach to persistent training record: {exc}") from exc
 
         def cleanup_virtual_dataset_cache() -> dict[str, Any]:
-            """Delete only this run's generated virtual-merge folder, never source data or model outputs."""
-            if not auto_clear_dataset_cache or virtual_dataset_dir is None:
-                return {"enabled": auto_clear_dataset_cache, "cleared": False,
+            """Remove only this request's preview and run-owned virtual datasets."""
+            if not auto_clear_dataset_cache:
+                return {"enabled": False, "cleared": False,
+                        "reason": "Automatic dataset-cache cleanup is disabled in settings."}
+            cache_root = app_home / "cache" / "datasets"
+            cache_root.mkdir(parents=True, exist_ok=True)
+            cache_root = cache_root.resolve(strict=True)
+            targets = []
+            if virtual_dataset_dir is not None:
+                targets.append(("training", virtual_dataset_dir))
+            if preview_dataset_dir is not None and preview_dataset_dir != virtual_dataset_dir:
+                targets.append(("preview", preview_dataset_dir))
+            if not targets:
+                return {"enabled": True, "cleared": False,
                         "reason": "No generated virtual dataset cache was associated with this run."}
+            cleared: list[str] = []
+            missing: list[str] = []
+            errors: list[str] = []
+            preserved_for_other_jobs: list[str] = []
+            # A preview cache can be referenced by an older queued, interrupted,
+            # or restart-recovered request. Never remove a directory while another
+            # retryable job record still points into it. New requests are normalized
+            # to the original dataset parent, but this protects legacy records too.
+            referenced_by_other_jobs: set[Path] = set()
             try:
-                cache_root = resolve_within_root(
-                    app_home, Path("cache") / "datasets", label="Dataset cache root", must_exist=True
-                )
-                target = resolve_within_root(
-                    cache_root, virtual_dataset_dir, label="Generated virtual dataset", must_exist=True
-                )
-            except PathBoundaryError:
+                other_jobs = store.list_records("jobs", training_project["id"])
+            except Exception:
+                other_jobs = []
+                logging.exception("Could not inspect persisted jobs before dataset-cache cleanup; preserving caches")
+                # Fail closed: cleanup is deferred if reference inspection fails.
                 return {"enabled": True, "cleared": False,
-                        "reason": "Safety check prevented deleting a path outside the generated virtual-dataset cache."}
-            if target.parent != cache_root or not target.name.startswith("virtual_merge_"):
-                return {"enabled": True, "cleared": False,
-                        "reason": "Safety check prevented deleting a path outside the generated virtual-dataset cache."}
-            try:
-                if target.exists():
+                        "reason": "Cache cleanup deferred because other persisted job references could not be checked."}
+            for other_job in other_jobs:
+                if str(other_job.get("id") or other_job.get("job_id") or "") == training_job_id:
+                    continue
+                if str(other_job.get("status") or "").casefold() not in {"queued", "running", "cancelling", "interrupted"}:
+                    continue
+                request_data = other_job.get("request") if isinstance(other_job.get("request"), dict) else {}
+                progress_data = other_job.get("progress") if isinstance(other_job.get("progress"), dict) else {}
+                possible_refs = (
+                    request_data.get("prepared_dataset_dir"),
+                    request_data.get("data_yaml"),
+                    progress_data.get("virtual_dataset_dir"),
+                    progress_data.get("virtual_dataset_yaml"),
+                )
+                for raw_ref in possible_refs:
+                    if not raw_ref:
+                        continue
+                    try:
+                        reference = Path(str(raw_ref)).expanduser().resolve()
+                    except (OSError, RuntimeError, ValueError):
+                        continue
+                    ref_dir = reference.parent if reference.name.casefold() == "data.yaml" else reference
+                    if ref_dir.parent == cache_root and ref_dir.name.startswith("virtual_merge_"):
+                        referenced_by_other_jobs.add(ref_dir)
+            for label, raw_target in targets:
+                try:
+                    target = resolve_within_root(
+                        cache_root, raw_target, label=f"{label.title()} virtual dataset", must_exist=False
+                    )
+                except PathBoundaryError as exc:
+                    errors.append(f"{label}: {exc}")
+                    continue
+                if target.parent != cache_root or not target.name.startswith("virtual_merge_"):
+                    errors.append(f"{label}: path is not a direct generated virtual-merge child")
+                    continue
+                if target in referenced_by_other_jobs:
+                    preserved_for_other_jobs.append(str(target))
+                    continue
+                if not target.exists():
+                    missing.append(str(target))
+                    continue
+                try:
                     shutil.rmtree(target)
-                return {"enabled": True, "cleared": True, "path": str(target)}
-            except OSError as cleanup_error:
-                return {"enabled": True, "cleared": False, "path": str(target), "reason": str(cleanup_error)}
+                    cleared.append(str(target))
+                except OSError as cleanup_error:
+                    errors.append(f"{label}: {cleanup_error}")
+            return {
+                "enabled": True,
+                "cleared": bool(cleared),
+                "paths": cleared,
+                "missing_paths": missing,
+                "preserved_for_other_jobs": preserved_for_other_jobs,
+                "reason": "; ".join(errors) if errors else None,
+            }
+
+        def persist_training_dataset_lineage() -> dict[str, Any]:
+            """Link verified source folders, reviewed corrections and negative samples to this run."""
+            linked_sources = 0
+            linked_reviewed = 0
+            linked_negatives = 0
+            source_metadata: list[dict[str, Any]] = []
+            review_root = (app_home / "reviewed_missed_issues" / training_project["id"]).resolve()
+            for source_record in lineage_source_records:
+                source_dir = Path(str(source_record.get("dataset") or "")).expanduser().resolve()
+                source_yaml = Path(str(source_record.get("yaml") or "")).expanduser().resolve()
+                if source_record.get("reviewed_missed_issues"):
+                    # Reuse the existing project-level Reviewed Missed Issues record.
+                    existing = next((item for item in store.list_project_records(training_project["id"], "datasets")
+                                     if Path(str(item.get("path") or "")).resolve() == review_root), None)
+                    review_dataset_id = (str(existing["id"]) if existing else store.register_dataset(
+                        training_project["id"], "Reviewed Missed Issues", review_root,
+                        taxonomy_profile=dataset_class_map.profile,
+                        summary={"kind": "reviewed_missed_issues", "training_only": True},
+                    ))
+                    store.link_run_dataset(
+                        training_run_id, review_dataset_id, role="reviewed_missed_issues",
+                        metadata={"training_only": True, "source_dataset": str(source_dir),
+                                  "source_yaml": str(source_yaml),
+                                  "image_count": int(source_record.get("images", 0) or 0),
+                                  "active_classes": list(source_record.get("active_classes") or [])},
+                    )
+                    linked_reviewed += 1
+                else:
+                    source_dataset_id = store.register_dataset(
+                        training_project["id"], source_dir.name or "Training source dataset", source_dir,
+                        taxonomy_profile=dataset_class_map.profile,
+                        summary={"source_yaml": str(source_yaml),
+                                 "training_only": bool(source_record.get("training_only", False)),
+                                 "split": source_record.get("split"),
+                                 "active_classes": list(source_record.get("active_classes") or []),
+                                 "image_count": int(source_record.get("images", 0) or 0)},
+                    )
+                    store.link_run_dataset(
+                        training_run_id, source_dataset_id, role="source",
+                        metadata={"source_yaml": str(source_yaml), "split": source_record.get("split"),
+                                  "active_classes": list(source_record.get("active_classes") or []),
+                                  "image_count": int(source_record.get("images", 0) or 0)},
+                    )
+                    linked_sources += 1
+                source_metadata.append({"dataset": str(source_dir), "yaml": str(source_yaml),
+                                        "reviewed_missed_issues": bool(source_record.get("reviewed_missed_issues")),
+                                        "split": source_record.get("split")})
+
+            if virtual_dataset_manifest:
+                for negative_source in virtual_dataset_manifest.get("negative_sources") or []:
+                    if not isinstance(negative_source, dict) or not negative_source.get("folder"):
+                        continue
+                    negative_dir = Path(str(negative_source["folder"])).expanduser().resolve()
+                    if not negative_dir.is_dir():
+                        continue
+                    negative_dataset_id = store.register_dataset(
+                        training_project["id"], negative_dir.name or "Negative Samples", negative_dir,
+                        taxonomy_profile=dataset_class_map.profile,
+                        summary={"kind": "negative_samples", "category": negative_source.get("category"),
+                                 "image_count": int(negative_source.get("images", 0) or 0)},
+                    )
+                    store.link_run_dataset(
+                        training_run_id, negative_dataset_id, role="negative_samples",
+                        metadata={"category": negative_source.get("category"),
+                                  "image_count": int(negative_source.get("images", 0) or 0)},
+                    )
+                    linked_negatives += 1
+            return {"source_datasets_linked": linked_sources,
+                    "reviewed_missed_issue_sources_linked": linked_reviewed,
+                    "negative_sample_sources_linked": linked_negatives,
+                    "sources": source_metadata}
 
         update_training_snapshot(status="preparing", run_name=None, run_dir=None, metrics=None,
                                  started_utc=None, ended_utc=None, error=None, cache_cleanup=None)
         try:
-            if bool(request.data_yaml) == bool(request.dataset_parent):
-                raise ValueError("Provide exactly one of data_yaml or dataset_parent")
+            # New GUI clients submit the durable source parent, never a temporary
+            # virtual_merge data.yaml. Older clients may still submit only the cached
+            # YAML. If that cache has expired, reconstruct the parent from the source
+            # records in the server-generated preparation summary and build a fresh merge.
+            dataset_parent_value = str(request.dataset_parent or "").strip() or None
+            data_yaml_value = str(request.data_yaml or "").strip() or None
+            dataset_summary = request.prepared_dataset_summary or {}
+            if dataset_parent_value and data_yaml_value:
+                raise ValueError("Provide either the real dataset parent folder or a standalone data.yaml, not both")
+            if not dataset_parent_value and not data_yaml_value:
+                raise ValueError("Select the real source dataset parent folder and click Scan & prepare before training")
+            if not dataset_parent_value and data_yaml_value:
+                candidate_yaml = Path(data_yaml_value).expanduser().resolve()
+                if not candidate_yaml.is_file():
+                    raise TrainingDataError(
+                        f"Dataset YAML does not exist: {candidate_yaml}. If this was a prepared virtual merge, "
+                        "rescan the original Datasets parent folder; the app cannot safely infer an unrelated "
+                        "standalone YAML path."
+                    )
+
             all_saved_settings = settings.get()
             saved = all_saved_settings["TRAINING"]
             auto_clear_dataset_cache = bool(
@@ -1045,24 +1237,88 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                         raise SettingsError(f"Unknown training setting: {key}")
                     saved[key] = coerce(FIELDS["TRAINING"][key], value)
 
-            if request.dataset_parent:
+            if dataset_parent_value:
+                selected_parent = Path(dataset_parent_value).expanduser().resolve()
+                cache_parent = (app_home / "cache" / "datasets").resolve()
+                is_cache_path = False
+                try:
+                    selected_parent.relative_to(cache_parent)
+                    is_cache_path = True
+                except ValueError:
+                    pass
+                if is_cache_path or selected_parent.name.casefold().startswith("virtual_merge_"):
+                    raise TrainingDataError(
+                        "A temporary virtual_merge cache folder was selected as the dataset source. "
+                        "Select the original Datasets parent folder (for example, Training Data\\Datasets) instead; "
+                        "the app will generate a fresh virtual merge for this run."
+                    )
+                dataset_parent_value = str(selected_parent)
+                # The UI preview is disposable. Validate its path only for cleanup;
+                # training always receives a fresh run-owned virtual dataset.
+                if request.prepared_dataset_dir:
+                    try:
+                        cache_root = app_home / "cache" / "datasets"
+                        cache_root.mkdir(parents=True, exist_ok=True)
+                        cache_root = cache_root.resolve(strict=True)
+                        preview_dataset_dir = resolve_within_root(
+                            cache_root, request.prepared_dataset_dir, label="Prepared preview dataset", must_exist=False
+                        )
+                        if preview_dataset_dir.parent != cache_root or not preview_dataset_dir.name.startswith("virtual_merge_"):
+                            raise TrainingDataError("Prepared preview dataset path is outside the generated dataset cache")
+                        if not preview_dataset_dir.exists():
+                            preview_dataset_dir = None
+                    except PathBoundaryError as exc:
+                        raise TrainingDataError("Prepared preview dataset path is invalid or outside the application cache") from exc
+                include_reviewed = bool(
+                    request.include_reviewed_missed_issues
+                    or dataset_summary.get("reviewed_missed_issues_included", False)
+                )
+                review_yamls = []
+                if include_reviewed:
+                    from .annotation import list_review_dataset_yamls
+                    review_root = app_home / "reviewed_missed_issues" / training_project["id"]
+                    review_yamls = list_review_dataset_yamls(review_root)
+                    if not review_yamls:
+                        raise TrainingDataError(
+                            "Include Reviewed Missed Issues is enabled, but no reviewed missed-issue datasets are available. "
+                            "Save the reviewed corrections first, then scan the dataset again."
+                        )
                 prepared = prepare_virtual_dataset(
-                    request.dataset_parent,
+                    dataset_parent_value,
                     app_home / "cache" / "datasets",
                     validation_fraction=request.validation_fraction,
                     seed=request.split_seed,
                     split_strategy=request.split_strategy,
                     negative_samples=negative_sample_store().collect_images(),
+                    training_only_yamls=review_yamls,
                 )
+                prepared["reviewed_missed_issues_included"] = bool(review_yamls)
+                prepared["reviewed_missed_issue_dataset_yamls"] = [str(path) for path in review_yamls]
                 data_yaml = Path(prepared["data_yaml"]).resolve()
                 virtual_dataset_dir = Path(prepared["dataset_dir"]).resolve()
                 dataset_summary = prepared
+                # Persist the durable source parent and the job-owned cache path so
+                # diagnostics/recovery never mistake the temporary YAML for source data.
+                current_job = store.get_job(training_job_id) or {}
+                job_progress = dict(current_job.get("progress") or {})
+                job_progress.update({
+                    "dataset_source_parent": str(dataset_parent_value),
+                    "virtual_dataset_dir": str(virtual_dataset_dir),
+                    "virtual_dataset_yaml": str(data_yaml),
+                    "virtual_dataset_owner_job_id": training_job_id,
+                })
+                store.update_job(training_job_id, progress=job_progress,
+                                 phase="dataset_prepared",
+                                 message="Fresh virtual training dataset prepared from the selected source folder.")
             else:
-                data_yaml = Path(str(request.data_yaml)).expanduser().resolve()
+                data_yaml = Path(str(data_yaml_value)).expanduser().resolve()
                 if not data_yaml.is_file():
-                    raise TrainingDataError(f"Dataset YAML does not exist: {data_yaml}")
-                dataset_summary = request.prepared_dataset_summary or {"data_yaml": str(data_yaml), "virtual_merge": False}
+                    raise TrainingDataError(
+                        f"Standalone dataset YAML does not exist: {data_yaml}. Browse to the original data.yaml or select its dataset parent folder."
+                    )
+                dataset_summary = dataset_summary or {"data_yaml": str(data_yaml), "virtual_merge": False}
                 if request.prepared_dataset_dir:
+                    # Legacy prepared cache path remains supported only while it exists.
                     try:
                         cache_root = resolve_within_root(
                             app_home, Path("cache") / "datasets", label="Dataset cache root", must_exist=True
@@ -1075,13 +1331,37 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                         )
                     except PathBoundaryError as exc:
                         raise TrainingDataError(
-                            "Prepared virtual dataset path is invalid or outside the application cache"
+                            "Prepared virtual dataset cache has expired or is outside the application cache. "
+                            "Select the real dataset parent folder and scan again."
                         ) from exc
                     if candidate_dir.parent != cache_root or not candidate_dir.name.startswith("virtual_merge_") or not candidate_dir.is_dir() or not data_yaml.is_file():
-                        raise TrainingDataError("Prepared virtual dataset path is invalid or outside the application cache")
+                        raise TrainingDataError("Prepared virtual dataset cache has expired or is invalid; select the real dataset parent and scan again")
                     virtual_dataset_dir = candidate_dir
                     dataset_summary.update({"virtual_merge": True, "dataset_dir": str(candidate_dir),
                                             "data_yaml": str(data_yaml), "positive_source_images_copied": False})
+                else:
+                    # Older callers sometimes sent only the temporary data.yaml, without
+                    # the parent directory field. Recognize an extant app-owned cache so
+                    # its manifest/lineage and run-scoped cleanup are still applied.
+                    try:
+                        cache_root = app_home / "cache" / "datasets"
+                        cache_root.mkdir(parents=True, exist_ok=True)
+                        cache_root = cache_root.resolve(strict=True)
+                        cached_yaml = resolve_within_root(
+                            cache_root, data_yaml, label="Legacy virtual dataset YAML", must_exist=True
+                        )
+                        if (cached_yaml.name.casefold() == "data.yaml"
+                                and cached_yaml.parent.parent == cache_root
+                                and cached_yaml.parent.name.startswith("virtual_merge_")):
+                            virtual_dataset_dir = cached_yaml.parent
+                            dataset_summary.update({"virtual_merge": True,
+                                                     "dataset_dir": str(virtual_dataset_dir),
+                                                     "data_yaml": str(cached_yaml),
+                                                     "positive_source_images_copied": False})
+                            data_yaml = cached_yaml
+                    except PathBoundaryError:
+                        # External standalone YAMLs are intentionally allowed outside the app cache.
+                        pass
 
             # Record a real split only for application-prepared virtual datasets; an external YAML
             # may define its own split and must not be mislabeled as image-level or source-folder.
@@ -1089,6 +1369,50 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                 str(dataset_summary.get("split_strategy", request.split_strategy))
                 if dataset_summary.get("virtual_merge") else "external_data_yaml"
             )
+
+            # The virtual dataset manifest is server-generated and stored beside the
+            # validated cached data.yaml. Use it as the source of truth for lineage;
+            # never trust a source-folder list supplied by the browser.
+            if virtual_dataset_dir is not None:
+                manifest_path = resolve_within_root(
+                    virtual_dataset_dir, "dataset_manifest.json",
+                    label="Prepared dataset manifest", must_exist=True,
+                )
+                if manifest_path.is_symlink() or not manifest_path.is_file():
+                    raise TrainingDataError("Prepared virtual dataset manifest is missing or unsafe; scan the dataset again.")
+                try:
+                    virtual_dataset_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError) as exc:
+                    raise TrainingDataError(f"Prepared virtual dataset manifest is invalid: {exc}") from exc
+                if not isinstance(virtual_dataset_manifest, dict) or not isinstance(virtual_dataset_manifest.get("sources"), list):
+                    raise TrainingDataError("Prepared virtual dataset manifest has no valid source lineage list.")
+                lineage_source_records = [item for item in virtual_dataset_manifest["sources"] if isinstance(item, dict)]
+                review_root = (app_home / "reviewed_missed_issues" / training_project["id"]).resolve()
+                for source_record in lineage_source_records:
+                    source_dir = Path(str(source_record.get("dataset") or "")).expanduser().resolve()
+                    source_yaml = Path(str(source_record.get("yaml") or "")).expanduser().resolve()
+                    if not source_dir.is_dir() or not source_yaml.is_file():
+                        raise TrainingDataError(
+                            f"A source dataset referenced by the prepared manifest is missing: {source_record.get('dataset')}"
+                        )
+                    try:
+                        source_yaml.relative_to(source_dir)
+                    except ValueError as exc:
+                        raise TrainingDataError("A source dataset YAML points outside its source dataset folder.") from exc
+                    if source_record.get("reviewed_missed_issues"):
+                        if not source_record.get("training_only"):
+                            raise TrainingDataError("Reviewed Missed Issues must remain training-only and cannot enter validation.")
+                        try:
+                            source_dir.relative_to(review_root)
+                        except ValueError as exc:
+                            raise TrainingDataError("Reviewed Missed Issues source path is outside this project's reviewed dataset folder.") from exc
+                dataset_summary = {
+                    **dataset_summary,
+                    "sources": lineage_source_records,
+                    "reviewed_missed_issues_included": any(bool(item.get("reviewed_missed_issues")) for item in lineage_source_records),
+                    "reviewed_missed_issues_images": int(virtual_dataset_manifest.get("reviewed_missed_issues_images", 0) or 0),
+                    "negative_sources": list(virtual_dataset_manifest.get("negative_sources") or []),
+                }
 
             # The model output width and class semantics must exactly match the dataset YAML.
             # Never silently train a 4-class model against the full 41-class QC taxonomy.
@@ -1176,7 +1500,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
             started_utc = datetime.now(timezone.utc).isoformat(timespec="seconds")
             initial_metadata = {
                 "run_name": run_name, "variant": variant, "started_utc": started_utc,
-                "data_yaml": str(data_yaml.resolve()), "dataset": dataset_summary,
+                "data_yaml": str(data_yaml.resolve()), "dataset_parent": str(dataset_parent_value or ""),
+                "dataset": dataset_summary,
                 "epochs_requested": epochs, "batch": batch,
                 "optimizer_requested": str(over.get("optimizer", saved.get("Optimizer", "auto"))),
                 "split_strategy": split_strategy_used,
@@ -1242,9 +1567,14 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                     summary={**dataset_summary, "class_count": len(dataset_class_map.model_by_index),
                              "class_map_hash": dataset_class_map.hash, "split_strategy": split_strategy_used},
                 )
+                store.link_run_dataset(training_run_id, dataset_id, role="training",
+                                       metadata={"split_strategy": split_strategy_used,
+                                                 "cancelled": True, "data_yaml": str(data_yaml)})
+                dataset_lineage = persist_training_dataset_lineage()
                 cancelled_result = {"status": "cancelled", "run_name": run_name,
                                     "run_dir": str(run_dir.resolve()), "dataset_id": dataset_id,
                                     "partial_metrics": partial_metrics, "cache_cleanup": cache_cleanup,
+                                    "dataset_lineage": dataset_lineage,
                                     "cancellation_requested": True}
                 store.update_job(training_job_id, status="cancelled", phase="cancelled",
                                  message="Training stopped at a safe batch/epoch boundary.", result=cancelled_result)
@@ -1278,6 +1608,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                 "ended_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 "status": "completed",
                 "data_yaml": str(data_yaml.resolve()),
+                "dataset_parent": str(dataset_parent_value or ""),
                 "model_config_yaml": str(adapter.generated_yaml_path) if adapter.generated_yaml_path else None,
                 "dataset": dataset_summary,
                 "epochs_requested": epochs,
@@ -1312,6 +1643,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                           "class_map_hash": dataset_class_map.hash,
                           "data_yaml": str(Path(data_yaml).resolve())},
             )
+            dataset_lineage = persist_training_dataset_lineage()
             model_artifact = Path(model_copy) if model_copy else (best_weights if best_weights.is_file() else run_dir / "weights" / "last.pt")
             model_id = None
             if model_artifact.is_file():
@@ -1330,7 +1662,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                                "model_id": model_id, "dataset_id": dataset_id,
                                "model_path": model_copy, "metrics": metrics,
                                "variant": variant, "optimizer_requested": str(over.get("optimizer", saved.get("Optimizer", "auto"))),
-                               "optimizer_resolved": actual_optimizer, "split_strategy": split_strategy_used}
+                               "optimizer_resolved": actual_optimizer, "split_strategy": split_strategy_used,
+                               "dataset_lineage": dataset_lineage}
             store.update_job(training_job_id, status="completed", phase="completed",
                              message="Training completed.", result=training_result)
             update_training_snapshot(
@@ -1583,8 +1916,15 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
             if index < 0 or index >= len(class_entries):
                 raise ValueError(f"Model emitted class index outside the canonical taxonomy: {index}")
             entry = class_entries[index]
+            source_detection_id = getattr(detection, "source_detection_id", None)
+            detection_id = (
+                f"det-{job_id[:12]}-src-{source_detection_id}"
+                if source_detection_id else f"det-{job_id[:12]}-{asset_number:03d}-{det_number:05d}"
+            )
             detections.append({
-                "id": f"det-{job_id[:12]}-{asset_number:03d}-{det_number:05d}",
+                "id": detection_id,
+                "source_detection_id": source_detection_id,
+                "source_detection_aliases": list(getattr(detection, "source_detection_aliases", ()) or ()),
                 "class_index": index,
                 "class_name": entry["name"],
                 "class_display_name": entry["display_name"],
@@ -1767,6 +2107,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                     cancel_check=cancellation_requested,
                 )
                 results = []
+                image_source_results = []
                 raw_source_root = Path(request.raw_folder_path).expanduser().resolve() if request.raw_folder_path else None
                 anomaly_output_folder = (raw_source_root.parent / "images detected with anomaly") if raw_source_root else None
                 raw_manifest = None
@@ -1787,6 +2128,10 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                                else [fallback["orthomosaic"]])
                     if fallback.get("raw_batch"):
                         results.extend(fallback["raw_batch"]["results"])
+                        # The image_results collection retains original full-frame
+                        # pixel polygons even where registered map copies are the
+                        # authoritative editable layer in Option 2.
+                        image_source_results = list(fallback["raw_batch"].get("image_results") or [])
                         raw_manifest = fallback["raw_batch"]["manifest"]
                 elif mode == InferenceMode.STANDALONE_THERMAL_BATCH:
                     report_progress({"phase": "processing_images", "message": f"Processing {len(raw_paths)} raw images…", "asset_current": 0, "asset_total": len(raw_paths)})
@@ -1795,11 +2140,43 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                         source_root=raw_source_root,
                         anomaly_output_folder=anomaly_output_folder,
                     )
+                    image_source_results = list(results)
                 else:
                     raise ValueError(f"Unsupported inference mode: {mode}")
 
                 class_entries = [cmap.model_by_index[i] for i in sorted(cmap.model_by_index)]
                 assets = [_asset_result_payload(i, result, class_entries, job_id) for i, result in enumerate(results, start=1)]
+                # Keep the source-image coordinate records separately from the
+                # fused orthomosaic review layer so the ZIP contains the original
+                # pixel-space polygons even after successful geographic mapping.
+                image_detection_assets = [
+                    _asset_result_payload(100000 + index, result, class_entries, job_id)
+                    for index, result in enumerate(image_source_results, start=1)
+                    if result.detections
+                ]
+                # Map every raw-frame observation identity (including detections
+                # absorbed during cross-frame deduplication) to the canonical
+                # persisted review detection ID. This keeps image ZIP and map
+                # review records traceable to one detection decision.
+                detection_id_by_source_observation: dict[str, str] = {}
+                for map_asset in assets:
+                    for map_detection in map_asset.get("detections") or []:
+                        canonical_id = str(map_detection.get("id") or "")
+                        if not canonical_id:
+                            continue
+                        for observation_id in [map_detection.get("source_detection_id"),
+                                                *(map_detection.get("source_detection_aliases") or [])]:
+                            if observation_id:
+                                detection_id_by_source_observation.setdefault(str(observation_id), canonical_id)
+                for image_asset in image_detection_assets:
+                    for image_detection in image_asset.get("detections") or []:
+                        observation_id = str(image_detection.get("source_detection_id") or "")
+                        canonical_id = detection_id_by_source_observation.get(observation_id)
+                        if canonical_id:
+                            image_detection["id"] = canonical_id
+                            image_detection["canonical_review_detection_id"] = canonical_id
+                        else:
+                            image_detection["canonical_review_detection_id"] = image_detection.get("id")
                 module_dimensions_enabled = bool(request.use_module_dimensions)
                 module_dimension_payload = ([item.model_dump() for item in request.module_dimensions]
                                              if module_dimensions_enabled else [])
@@ -1838,6 +2215,77 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                                     "orthomosaic_duplicates_suppressed": int(fallback.get("orthomosaic_duplicates_suppressed", 0)) if mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK and 'fallback' in locals() else 0,
                                     "unmapped_raw_detection_count": int(fallback.get("unmapped_raw_detection_count", 0)) if mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK and 'fallback' in locals() else 0,
                                     "error": "; ".join(errors) if errors else None}
+                image_zip_descriptor = None
+                image_zip_error = None
+                if image_detection_assets and raw_source_root is not None:
+                    try:
+                        from .export import create_image_detection_zip
+                        from .config import load_class_map
+
+                        requested_base = (Path(request.asset_path).stem if request.asset_path
+                                          else Path(request.raw_folder_path or "thermal_images").name)
+                        safe_base = re.sub(r"[^A-Za-z0-9._ -]+", "_", str(requested_base)).strip(" ._-")[:100]
+                        if not safe_base:
+                            safe_base = "image_detections"
+                        if safe_base.upper() in {"CON", "PRN", "AUX", "NUL",
+                                                  *(f"COM{i}" for i in range(1, 10)),
+                                                  *(f"LPT{i}" for i in range(1, 10))}:
+                            safe_base = "_" + safe_base
+                        job_record = store.get_job(job_id) or {}
+                        project_id = str(job_record.get("project_id") or "")
+                        if not project_id:
+                            raise ValueError("The inference job has no persistent project association.")
+                        export_dir = app_home / "projects" / project_id / "exports"
+                        export_dir.mkdir(parents=True, exist_ok=True)
+                        storage_name = f"{safe_base}_{job_id[:8]}_image_detections.zip"
+                        archive_path = export_dir / storage_name
+                        image_zip_metadata = {
+                            "job_id": job_id, "run_id": run_id, "project_id": project_id,
+                            "inference_mode": mode.value,
+                            "source_orthomosaic": Path(request.asset_path).name if request.asset_path else None,
+                            "source_images_folder": raw_source_root.name,
+                            "module_dimensions_enabled": module_dimensions_enabled,
+                            "module_dimensions": module_dimension_payload,
+                            "module_dimension_unit": "mm",
+                            "option2_policy": ("raw_image_pixel_detections_preserved; mapped detections also represented in primary map; orthomosaic is gap-fill only"
+                                               if mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK else "standalone raw-image batch"),
+                        }
+                        image_zip_result = create_image_detection_zip(
+                            image_detection_assets, source_root=raw_source_root,
+                            anomaly_output_folder=(raw_manifest or {}).get("anomaly_output_folder"),
+                            output_path=archive_path, archive_root_name=safe_base,
+                            metadata=image_zip_metadata, class_map=load_class_map(),
+                        )
+                        export_id = store.register_export(
+                            project_id, "image_detection_zip", archive_path, run_id=run_id,
+                            job_id=job_id, sha256=image_zip_result["sha256"],
+                            metadata={"file_name": f"{safe_base}.zip",
+                                      "image_count": image_zip_result["image_count"],
+                                      "annotated_image_count": image_zip_result.get("annotated_image_count", 0),
+                                      "metadata_inventory_count": image_zip_result.get("metadata_inventory_count", 0),
+                                      "detection_count": image_zip_result["detection_count"],
+                                      "omitted_image_count": image_zip_result["omitted_image_count"],
+                                      "coordinate_space": "image_pixels", **image_zip_metadata},
+                        )
+                        image_zip_descriptor = {
+                            "export_id": export_id, "file_name": f"{safe_base}.zip",
+                            "storage_name": storage_name,
+                            "download_url": f"/api/v1/detect/{job_id}/export-image-zip",
+                            "image_count": image_zip_result["image_count"],
+                            "annotated_image_count": image_zip_result.get("annotated_image_count", 0),
+                            "metadata_inventory_count": image_zip_result.get("metadata_inventory_count", 0),
+                            "detection_count": image_zip_result["detection_count"],
+                            "omitted_image_count": image_zip_result["omitted_image_count"],
+                            "sha256": image_zip_result["sha256"],
+                            "file_size_bytes": image_zip_result["file_size_bytes"],
+                        }
+                    except Exception as archive_exc:
+                        image_zip_error = f"Image-detection ZIP could not be prepared: {type(archive_exc).__name__}: {archive_exc}"
+                        logging.exception("Could not create image-detection ZIP for inference job %s", job_id)
+                if image_zip_descriptor is not None:
+                    completed_result["image_detection_zip"] = image_zip_descriptor
+                if image_zip_error:
+                    completed_result["image_detection_zip_error"] = image_zip_error
                 # Save normalized detections before exposing the run as completed.
                 # If persistence fails, the job is marked failed rather than reporting
                 # a completed but unrecorded inference run.
@@ -2154,6 +2602,30 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
         if persisted is None or persisted.get("kind") != "inference":
             raise HTTPException(status_code=404, detail="Inference job not found.")
         return persisted
+
+    @app.get("/api/v1/detect/{job_id}/export-image-zip")
+    def download_image_detection_zip(job_id: str):
+        """Download the immutable per-image detection package created by this inference job."""
+        job = store.get_job(job_id)
+        if job is None or job.get("kind") != "inference":
+            raise HTTPException(status_code=404, detail="Inference job not found.")
+        if job.get("status") != "completed":
+            raise HTTPException(status_code=409, detail="Image-detection ZIP is available after inference has completed.")
+        descriptor = ((job.get("result") or {}).get("image_detection_zip") or {})
+        storage_name = str(descriptor.get("storage_name") or "")
+        if not storage_name or Path(storage_name).name != storage_name:
+            raise HTTPException(status_code=404, detail="This inference job has no image-detection ZIP export.")
+        exports_root = app_home / "projects" / str(job["project_id"]) / "exports"
+        try:
+            export_path = resolve_within_root(exports_root, storage_name,
+                                              label="Image-detection ZIP", must_exist=True)
+        except PathBoundaryError as exc:
+            raise HTTPException(status_code=404, detail="The registered image-detection ZIP is unavailable.") from exc
+        if not export_path.is_file() or export_path.suffix.lower() != ".zip":
+            raise HTTPException(status_code=404, detail="The registered image-detection ZIP is unavailable.")
+        return FileResponse(export_path, media_type="application/zip",
+                            filename=str(descriptor.get("file_name") or f"{job_id[:8]}_images.zip"),
+                            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
 
     @app.post("/api/v1/detect/{job_id}/export-geojson")
     def export_detection_geojson(job_id: str, request: GeoJSONExportRequest) -> dict[str, Any]:

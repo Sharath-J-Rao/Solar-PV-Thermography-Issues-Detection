@@ -1,7 +1,7 @@
 """Oriented bounding-box geometry helpers."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 from typing import Iterable
 import numpy as np
@@ -104,6 +104,11 @@ class OBBDetection:
     confidence: float
     class_index: int
     source_id: str | None = None
+    # Stable identity of one source-frame observation. It remains constant when
+    # that observation is registered into map coordinates or deduplicated.
+    source_detection_id: str | None = None
+    # Additional raw-frame observations represented by one deduplicated map box.
+    source_detection_aliases: tuple[str, ...] = ()
 
 
 def deduplicate_detections(
@@ -159,9 +164,9 @@ def deduplicate_tile_detections(
 
     metadata = {id(det): center_and_scale(det) for det in items}
     for _, candidate in ordered:
-        duplicate = False
+        duplicate_index = None
         cx, cy, scale = metadata[id(candidate)]
-        for other in kept:
+        for kept_index, other in enumerate(kept):
             # Same-tile duplicates are handled by the detector's own NMS and
             # should not be silently removed by this cross-tile reconciliation.
             if candidate.source_id and other.source_id and candidate.source_id == other.source_id:
@@ -173,8 +178,19 @@ def deduplicate_tile_detections(
             ox, oy, other_scale = metadata[id(other)]
             distance = math.hypot(cx - ox, cy - oy)
             if distance <= center_distance_ratio * min(scale, other_scale):
-                duplicate = True
+                duplicate_index = kept_index
                 break
-        if not duplicate:
+        if duplicate_index is None:
             kept.append(candidate)
+        else:
+            # Keep one canonical geometric detection while retaining the IDs of
+            # every source-frame observation it represents. Review/export can map
+            # all corresponding raw images to the same persistent review record.
+            canonical = kept[duplicate_index]
+            aliases = set(canonical.source_detection_aliases)
+            aliases.update(candidate.source_detection_aliases)
+            if candidate.source_detection_id and candidate.source_detection_id != canonical.source_detection_id:
+                aliases.add(candidate.source_detection_id)
+            aliases.discard(canonical.source_detection_id)
+            kept[duplicate_index] = replace(canonical, source_detection_aliases=tuple(sorted(aliases)))
     return kept

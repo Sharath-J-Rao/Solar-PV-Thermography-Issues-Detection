@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from typing import Iterator, Any
 
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 CURRENT_TAXONOMY_PROFILE = "solar_pv_qc_full_taxonomy_v1"
 DEFAULT_PROJECT_ID = "00000000-0000-4000-8000-000000000041"
 
@@ -193,6 +193,12 @@ add:idx_detections_run_active
 preserve:all_existing_detection_and_review_event_rows
 """
 
+_MIGRATION_V7 = """
+add:run_assets.retired_at_soft_reconciliation_state
+add:idx_run_assets_run_active
+preserve:all_existing_run_asset_links_and_lineage
+"""
+
 
 class StoreError(RuntimeError):
     """Raised when a persisted object is missing or violates a store invariant."""
@@ -289,6 +295,15 @@ class SQLiteStore:
             if not applied_v6:
                 self._apply_v6(conn)
                 conn.execute("INSERT INTO schema_migrations(id,applied_at,checksum) VALUES(6,?,?)", (_now(), v6_checksum))
+                conn.commit()
+
+            v7_checksum = hashlib.sha256(_MIGRATION_V7.encode("utf-8")).hexdigest()
+            applied_v7 = conn.execute("SELECT checksum FROM schema_migrations WHERE id=7").fetchone()
+            if applied_v7 and applied_v7["checksum"] != v7_checksum:
+                raise StoreError("Schema migration v7 checksum mismatch; refusing to change an applied migration")
+            if not applied_v7:
+                self._apply_v7(conn)
+                conn.execute("INSERT INTO schema_migrations(id,applied_at,checksum) VALUES(7,?,?)", (_now(), v7_checksum))
                 conn.commit()
 
     @staticmethod
@@ -538,6 +553,23 @@ class SQLiteStore:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_detections_run_asset_active "
                 "ON detections(run_id,asset_id,retired_at)"
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
+    @staticmethod
+    def _apply_v7(conn: sqlite3.Connection) -> None:
+        """Allow run-input links to be reconciled without deleting lineage history."""
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            columns = {str(row["name"]) for row in conn.execute("PRAGMA table_info(run_assets)")}
+            if "retired_at" not in columns:
+                conn.execute("ALTER TABLE run_assets ADD COLUMN retired_at TEXT")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_run_assets_run_active "
+                "ON run_assets(run_id,retired_at,asset_id)"
             )
             conn.commit()
         except Exception:
@@ -1073,6 +1105,12 @@ class SQLiteStore:
                 "SUM(CASE WHEN retired_at IS NOT NULL THEN 1 ELSE 0 END) AS retired "
                 "FROM detections WHERE run_id=?", (run_id,)
             ).fetchone()
+            asset_link_counts = conn.execute(
+                "SELECT COUNT(*) AS total, "
+                "SUM(CASE WHEN retired_at IS NULL THEN 1 ELSE 0 END) AS active, "
+                "SUM(CASE WHEN retired_at IS NOT NULL THEN 1 ELSE 0 END) AS retired "
+                "FROM run_assets WHERE run_id=?", (run_id,)
+            ).fetchone()
         model_payload = None
         if model is not None:
             model_payload = dict(model)
@@ -1089,6 +1127,9 @@ class SQLiteStore:
             "detections": {"total": int(detection_counts["total"] or 0),
                            "active": int(detection_counts["active"] or 0),
                            "retired": int(detection_counts["retired"] or 0)},
+            "asset_links": {"total": int(asset_link_counts["total"] or 0),
+                            "active": int(asset_link_counts["active"] or 0),
+                            "retired": int(asset_link_counts["retired"] or 0)},
             "exports": [{**dict(row), "metadata": _load(row["metadata_json"], {})} for row in exports],
         }
 
@@ -1224,8 +1265,8 @@ class SQLiteStore:
             if run["project_id"] != asset["project_id"]:
                 raise StoreError("A run can only link assets belonging to the same project")
             conn.execute(
-                "INSERT INTO run_assets(run_id,asset_id,role,metadata_json) VALUES(?,?,?,?) "
-                "ON CONFLICT(run_id,asset_id,role) DO UPDATE SET metadata_json=excluded.metadata_json",
+                "INSERT INTO run_assets(run_id,asset_id,role,metadata_json,retired_at) VALUES(?,?,?,?,NULL) "
+                "ON CONFLICT(run_id,asset_id,role) DO UPDATE SET metadata_json=excluded.metadata_json,retired_at=NULL",
                 (run_id, asset_id, str(role), _json(metadata or {})),
             )
 
@@ -1255,7 +1296,11 @@ class SQLiteStore:
             # temp table instead of a large NOT IN parameter list (solar sites can exceed
             # SQLite's host-parameter limit by many thousands of detections).
             conn.execute("CREATE TEMP TABLE IF NOT EXISTS current_detection_ids (id TEXT PRIMARY KEY)")
+            conn.execute("CREATE TEMP TABLE IF NOT EXISTS current_run_assets (asset_id TEXT NOT NULL, role TEXT NOT NULL, PRIMARY KEY(asset_id,role))")
+            conn.execute("CREATE TEMP TABLE IF NOT EXISTS protected_asset_ids (asset_id TEXT PRIMARY KEY)")
             conn.execute("DELETE FROM temp.current_detection_ids")
+            conn.execute("DELETE FROM temp.current_run_assets")
+            conn.execute("DELETE FROM temp.protected_asset_ids")
             run = conn.execute("SELECT project_id FROM runs WHERE id=?", (run_id,)).fetchone()
             if run is None or run["project_id"] != project_id:
                 raise StoreError("Inference job and run project lineage is inconsistent")
@@ -1316,10 +1361,22 @@ class SQLiteStore:
                     "height": asset.get("height"),
                 }
                 conn.execute(
-                    "INSERT INTO run_assets(run_id,asset_id,role,metadata_json) VALUES(?,?,?,?) "
-                    "ON CONFLICT(run_id,asset_id,role) DO UPDATE SET metadata_json=excluded.metadata_json",
+                    "INSERT INTO run_assets(run_id,asset_id,role,metadata_json,retired_at) VALUES(?,?,?,?,NULL) "
+                    "ON CONFLICT(run_id,asset_id,role) DO UPDATE SET metadata_json=excluded.metadata_json,retired_at=NULL",
                     (run_id, db_asset_id, role, _json(run_asset_metadata)),
                 )
+                conn.execute(
+                    "INSERT OR IGNORE INTO temp.current_run_assets(asset_id,role) VALUES(?,?)",
+                    (db_asset_id, role),
+                )
+                asset_status = str(asset.get("status") or "").strip().lower()
+                asset_failed = bool(asset.get("error")) or asset_status in {
+                    "decode_error", "inference_error", "failed", "error", "unreadable"
+                }
+                if asset_failed:
+                    # Failed assets remain linked for diagnostics, but their previous
+                    # detections must not be retired merely because this attempt emitted none.
+                    conn.execute("INSERT OR IGNORE INTO temp.protected_asset_ids(asset_id) VALUES(?)", (db_asset_id,))
 
                 detections = asset.get("detections") or []
                 if not isinstance(detections, list):
@@ -1370,11 +1427,14 @@ class SQLiteStore:
                     standard_keys = {
                         "id", "class_index", "class_name", "class_display_name", "class_id",
                         "confidence", "polygon", "review_status", "notes",
+                        "source_detection_id", "source_detection_aliases",
                     }
                     measurement = {
                         "detection_source": detection.get("detection_source"),
                         "source_image": detection.get("source_image"),
                         "source_id": detection.get("source_id"),
+                        "source_detection_id": detection.get("source_detection_id"),
+                        "source_detection_aliases": list(detection.get("source_detection_aliases") or []),
                         "source_type": asset.get("source_type"),
                         "coordinate_space": asset.get("coordinate_space"),
                         "registration_method": asset.get("registration_method"),
@@ -1406,13 +1466,27 @@ class SQLiteStore:
                         raise StoreError(f"Detection identifier belongs to a different run: {detection_id}")
                     saved += 1
 
-            # Soft-retire detections omitted from this authoritative full-result snapshot.
-            # Rows are never deleted, so reviewer notes and review_events remain queryable.
+            # Soft-retire run-input links missing from the new authoritative snapshot.
+            # A link is retained when an asset was part of the attempt, including a
+            # failed asset; it is retired only when it disappeared from the result.
+            retired_asset_cursor = conn.execute(
+                "UPDATE run_assets SET retired_at=? WHERE run_id=? AND retired_at IS NULL "
+                "AND NOT EXISTS (SELECT 1 FROM temp.current_run_assets current "
+                "WHERE current.asset_id=run_assets.asset_id AND current.role=run_assets.role)",
+                (now, run_id),
+            )
+            retired_asset_link_count = max(int(retired_asset_cursor.rowcount or 0), 0)
+
+            # Soft-retire detections omitted from a successful asset snapshot. Failed
+            # assets are protected from reconciliation because an empty result for a
+            # decode/inference failure is not evidence that earlier detections vanished.
             retired_cursor = conn.execute(
                 "UPDATE detections SET retired_at=? "
                 "WHERE run_id=? AND retired_at IS NULL "
                 "AND NOT EXISTS (SELECT 1 FROM temp.current_detection_ids current "
-                "WHERE current.id=detections.id)",
+                "WHERE current.id=detections.id) "
+                "AND NOT EXISTS (SELECT 1 FROM temp.protected_asset_ids protected "
+                "WHERE protected.asset_id=detections.asset_id)",
                 (now, run_id),
             )
             retired_count = max(int(retired_cursor.rowcount or 0), 0)
@@ -1420,6 +1494,8 @@ class SQLiteStore:
                 conn, job_id, "detections_reconciled", str(job["status"]),
                 "persistence", "Inference detection snapshot persisted and reconciled.",
                 {"saved_detection_count": saved, "retired_detection_count": retired_count,
+                 "retired_asset_link_count": retired_asset_link_count,
+                 "protected_failed_asset_count": conn.execute("SELECT COUNT(*) FROM temp.protected_asset_ids").fetchone()[0],
                  "current_detection_count": len(seen_detection_ids)},
                 created_at=now,
             )
@@ -1436,7 +1512,7 @@ class SQLiteStore:
         with self.connect() as conn:
             rows = conn.execute(
                 "SELECT a.id AS asset_id,a.path,ra.role FROM run_assets ra "
-                "JOIN assets a ON a.id=ra.asset_id WHERE ra.run_id=?",
+                "JOIN assets a ON a.id=ra.asset_id WHERE ra.run_id=? AND ra.retired_at IS NULL",
                 (job["run_id"],),
             ).fetchall()
         match = None
@@ -1476,7 +1552,7 @@ class SQLiteStore:
                 raise StoreError("The inference job is not complete or is no longer available")
             run_id, project_id = job["run_id"], job["project_id"]
             linked = conn.execute(
-                "SELECT 1 FROM run_assets WHERE run_id=? AND asset_id=?", (run_id, asset_id)
+                "SELECT 1 FROM run_assets WHERE run_id=? AND asset_id=? AND retired_at IS NULL", (run_id, asset_id)
             ).fetchone()
             if linked is None:
                 raise StoreError("The selected source asset is not linked to this inference run")

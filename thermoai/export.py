@@ -1,11 +1,21 @@
 """GeoJSON and image-coordinate export service (WP-09)."""
 from __future__ import annotations
 
+import base64
+import colorsys
+import csv
+import hashlib
+import io
 import json
-from dataclasses import dataclass
-from pathlib import Path
-from typing import Any
 import math
+import os
+import re
+import tempfile
+import zipfile
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path, PurePosixPath
+from typing import Any
 
 from pyproj import CRS, Transformer
 from shapely.geometry import Polygon
@@ -177,6 +187,830 @@ def build_inference_geojson(
     if metadata_payload.get("crs") != "EPSG:4326":
         raise ExportError("GeoJSON coordinates must be exported as EPSG:4326.")
     return {"type": "FeatureCollection", "metadata": metadata_payload, "features": features}
+
+
+def _metadata_json_value(value: Any) -> Any:
+    """Convert Pillow EXIF values into stable JSON-safe values without losing tag identity."""
+    if value is None or isinstance(value, (str, int, bool)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else str(value)
+    if isinstance(value, bytes):
+        return {"type": "bytes", "base64": base64.b64encode(value).decode("ascii")}
+    if hasattr(value, "numerator") and hasattr(value, "denominator"):
+        numerator = int(value.numerator)
+        denominator = int(value.denominator)
+        return {"numerator": numerator, "denominator": denominator,
+                "value": (numerator / denominator) if denominator else None}
+    if isinstance(value, (tuple, list)):
+        return [_metadata_json_value(item) for item in value]
+    try:
+        return str(value)
+    except Exception:
+        return repr(value)
+
+
+def _rational_float(value: Any) -> float | None:
+    """Convert an EXIF rational value to a finite float."""
+    try:
+        if hasattr(value, "numerator") and hasattr(value, "denominator"):
+            denominator = float(value.denominator)
+            result = float(value.numerator) / denominator if denominator else float("nan")
+        elif isinstance(value, (tuple, list)) and len(value) == 2:
+            denominator = float(value[1])
+            result = float(value[0]) / denominator if denominator else float("nan")
+        else:
+            result = float(value)
+        return result if math.isfinite(result) else None
+    except (TypeError, ValueError, ZeroDivisionError, OverflowError):
+        return None
+
+
+def _gps_decimal(gps_ifd: dict[str, Any]) -> dict[str, float] | None:
+    """Convert standard EXIF GPS degree/minute/second IFD values to decimal coordinates."""
+    try:
+        latitude_values = gps_ifd.get(2)
+        latitude_ref = str(gps_ifd.get(1, "N")).upper()
+        longitude_values = gps_ifd.get(4)
+        longitude_ref = str(gps_ifd.get(3, "E")).upper()
+        if not latitude_values or not longitude_values or len(latitude_values) != 3 or len(longitude_values) != 3:
+            return None
+        latitude_parts = [_rational_float(value) for value in latitude_values]
+        longitude_parts = [_rational_float(value) for value in longitude_values]
+        if any(value is None for value in (*latitude_parts, *longitude_parts)):
+            return None
+        latitude = latitude_parts[0] + latitude_parts[1] / 60.0 + latitude_parts[2] / 3600.0
+        longitude = longitude_parts[0] + longitude_parts[1] / 60.0 + longitude_parts[2] / 3600.0
+        if latitude_ref == "S":
+            latitude = -latitude
+        if longitude_ref == "W":
+            longitude = -longitude
+        if not (-90.0 <= latitude <= 90.0 and -180.0 <= longitude <= 180.0):
+            return None
+        return {"latitude": latitude, "longitude": longitude}
+    except (TypeError, ValueError, IndexError):
+        return None
+
+
+def _read_embedded_image_metadata(path: Path) -> dict[str, Any]:
+    """Read embedded EXIF/GPS, ICC and XMP metadata without modifying the source image."""
+    try:
+        from PIL import ExifTags, Image
+    except ImportError as exc:
+        raise ExportError("Pillow is required to create metadata-preserving annotated images.") from exc
+
+    with Image.open(path) as image:
+        exif = image.getexif()
+        exif_bytes = exif.tobytes() if exif else b""
+        tags: list[dict[str, Any]] = []
+        for tag_id, value in sorted(exif.items(), key=lambda item: int(item[0])):
+            tags.append({"tag_id": int(tag_id), "tag_name": ExifTags.TAGS.get(int(tag_id), f"Unknown_{tag_id}"),
+                         "value": _metadata_json_value(value)})
+        # Pillow exposes the main TIFF/EXIF IFD separately from ExifIFD,
+        # InteropIFD and GPSIFD. Preserve all of them in both the rendered copy
+        # where the format supports it and the metadata inventory sidecar.
+        def read_ifd(tag_id: int) -> dict[str, Any]:
+            if not exif:
+                return {}
+            try:
+                return dict(exif.get_ifd(tag_id) or {})
+            except Exception:
+                return {}
+
+        exif_ifd = read_ifd(34665)
+        interop_ifd = {}
+        try:
+            interop_pointer = exif_ifd.get(40965)
+            if interop_pointer is not None:
+                interop_ifd = read_ifd(40965)
+        except Exception:
+            interop_ifd = {}
+        gps_ifd = read_ifd(34853)
+
+        def tag_inventory(values: dict[str, Any], names: dict[int, str]) -> list[dict[str, Any]]:
+            return [
+                {"tag_id": int(tag_id), "tag_name": names.get(int(tag_id), f"Unknown_{tag_id}"),
+                 "value": _metadata_json_value(value)}
+                for tag_id, value in sorted(values.items(), key=lambda item: int(item[0]))
+            ]
+
+        exif_ifd_tags = tag_inventory(exif_ifd, getattr(ExifTags, "TAGS", {}))
+        interop_tags = tag_inventory(interop_ifd, getattr(ExifTags, "TAGS", {}))
+        gps_tags = tag_inventory(gps_ifd, getattr(ExifTags, "GPSTAGS", {}))
+        xmp_value = image.info.get("xmp", image.info.get("XML:com.adobe.xmp"))
+        if isinstance(xmp_value, str):
+            xmp_bytes = xmp_value.encode("utf-8")
+        elif isinstance(xmp_value, bytes):
+            xmp_bytes = xmp_value
+        else:
+            xmp_bytes = b""
+        icc_profile = image.info.get("icc_profile")
+        if not isinstance(icc_profile, bytes):
+            icc_profile = b""
+        dpi = image.info.get("dpi")
+        orientation = exif.get(274) if exif else None
+
+        # Non-EXIF TIFF tags and harmless container metadata are retained in
+        # the inventory even when a rendered PNG/JPEG cannot represent them.
+        tiff_tags: list[dict[str, Any]] = []
+        tag_v2 = getattr(image, "tag_v2", None)
+        if tag_v2 is not None:
+            try:
+                tiff_tags = tag_inventory(dict(tag_v2.items()), getattr(ExifTags, "TAGS", {}))
+            except Exception:
+                tiff_tags = []
+        container_info = {
+            str(key): _metadata_json_value(value)
+            for key, value in sorted(image.info.items(), key=lambda item: str(item[0]))
+            if str(key).casefold() not in {"exif", "icc_profile", "xmp", "xml:com.adobe.xmp"}
+        }
+        return {
+            "exif_bytes": exif_bytes,
+            "exif_tag_count": len(tags),
+            "exif_tags": tags,
+            "exif_ifd_tags": exif_ifd_tags,
+            "interop_tags": interop_tags,
+            "gps_tag_count": len(gps_tags),
+            "gps_tags": gps_tags,
+            "gps_decimal": _gps_decimal(gps_ifd) if gps_ifd else None,
+            "orientation": int(orientation) if orientation is not None else None,
+            "icc_profile": icc_profile,
+            "xmp_bytes": xmp_bytes,
+            "dpi": dpi,
+            "tiff_tags": tiff_tags,
+            "container_info": container_info,
+            "format": image.format,
+            "mode": image.mode,
+            "width": int(image.width),
+            "height": int(image.height),
+        }
+
+
+def _review_overlay_color(status: str) -> tuple[int, int, int]:
+    """Return high-contrast outline colors reflecting the current review decision."""
+    return {
+        "confirmed": (22, 163, 74),
+        "approved": (22, 163, 74),
+        "rejected": (220, 38, 38),
+        "needs_review": (245, 158, 11),
+        "pending": (245, 158, 11),
+        "unclassified": (100, 116, 139),
+    }.get(str(status or "needs_review").lower(), (245, 158, 11))
+
+
+def _render_annotated_image(
+    source_path: Path,
+    detections: list[dict[str, Any]],
+    class_map: ClassMap,
+    output_path: Path,
+) -> dict[str, Any]:
+    """Render OBB overlays into a separate image while preserving embedded EXIF/GPS.
+
+    Coordinates remain in the stored source-pixel system. The source image is never
+    modified. EXIF main/Exif/GPS/Interop IFD values are compared after rendering;
+    an annotated copy is rejected rather than silently losing camera metadata.
+    """
+    try:
+        from PIL import Image, ImageDraw, ImageFont, PngImagePlugin
+        from .ingest import inspect_asset
+        from .inference import _open_asset_window_reader, _to_rgb_uint8
+    except ImportError as exc:
+        raise ExportError("Pillow and the image-ingestion dependencies are required for annotated image export.") from exc
+
+    source_metadata = _read_embedded_image_metadata(source_path)
+    info = inspect_asset(source_path, calculate_hash=False)
+    if info.width <= 0 or info.height <= 0:
+        raise ExportError(f"Cannot annotate an image with invalid dimensions: {source_path.name}.")
+
+    # Use the same asset-wide range and palette conversion as inference; do not
+    # stretch each annotation image or tile independently.
+    with _open_asset_window_reader(source_path, info) as (read_window, value_range):
+        raw, valid = read_window(0, 0, int(info.width), int(info.height))
+        rgb = _to_rgb_uint8(raw, valid, value_range=value_range)
+
+    canvas = Image.fromarray(rgb)
+    draw = ImageDraw.Draw(canvas)
+    font_size = max(12, min(28, int(round(min(info.width, info.height) / 70.0))))
+    try:
+        font = ImageFont.load_default(size=font_size)
+    except TypeError:
+        font = ImageFont.load_default()
+    stroke = max(2, min(10, int(round(min(info.width, info.height) / 450.0))))
+    radius = max(3, stroke * 2)
+    width, height = canvas.size
+    rendered_detection_ids: list[str] = []
+
+    for detection in detections:
+        points_raw = detection.get("polygon_px") or detection.get("polygon") or []
+        if len(points_raw) != 4:
+            raise ExportError(
+                f"Detection {detection.get('detection_id') or detection.get('id') or '[unknown]'} "
+                "is not a four-corner OBB."
+            )
+        points = [(float(point[0]), float(point[1])) for point in points_raw]
+        if not all(math.isfinite(value) for point in points for value in point):
+            raise ExportError("Cannot draw a detection with non-finite coordinates.")
+        if any(x < 0 or y < 0 or x >= width or y >= height for x, y in points):
+            raise ExportError("Cannot draw an OBB that extends beyond its original image bounds.")
+
+        class_index = int(detection.get("class_index", -1))
+        class_info = class_map.model_class(class_index)
+        class_color_value = str(class_info.get("color") or "#f97316").lstrip("#")
+        try:
+            if len(class_color_value) != 6:
+                raise ValueError("invalid class color")
+            class_color = tuple(int(class_color_value[i:i + 2], 16) for i in (0, 2, 4))
+        except ValueError:
+            hue = (class_index * 0.61803398875) % 1.0
+            class_color = tuple(int(value * 255) for value in colorsys.hsv_to_rgb(hue, 0.9, 1.0))
+
+        review_status = str(detection.get("review_status") or "needs_review").lower()
+        review_color = _review_overlay_color(review_status)
+        draw.line([*points, points[0]], fill=class_color, width=stroke + 3, joint="curve")
+        draw.line([*points, points[0]], fill=review_color, width=stroke, joint="curve")
+        for x, y in points:
+            draw.ellipse(
+                (x - radius, y - radius, x + radius, y + radius),
+                fill=review_color, outline=(255, 255, 255), width=max(1, stroke // 2),
+            )
+
+        confidence = float(detection.get("confidence", 0.0))
+        if not math.isfinite(confidence) or not 0.0 <= confidence <= 1.0:
+            raise ExportError("Cannot draw a detection with invalid confidence.")
+        detection_id = str(detection.get("detection_id") or detection.get("id") or "")
+        label = f"{class_info['display_name']}  {confidence:.1%}  [{review_status.upper()}]  {detection_id}"
+        text_box = draw.textbbox((0, 0), label, font=font)
+        label_width = max(1, text_box[2] - text_box[0])
+        label_height = max(1, text_box[3] - text_box[1])
+        anchor_x = max(0, min(int(min(x for x, _ in points)), max(0, width - label_width - 12)))
+        anchor_y = int(min(y for _, y in points)) - label_height - 12
+        if anchor_y < 0:
+            anchor_y = min(max(0, int(max(y for _, y in points)) + 5), max(0, height - label_height - 10))
+        draw.rounded_rectangle(
+            (anchor_x, anchor_y, anchor_x + label_width + 12, anchor_y + label_height + 10),
+            radius=3, fill=class_color, outline=review_color, width=max(1, stroke // 2),
+        )
+        draw.text((anchor_x + 6, anchor_y + 4), label, fill=(255, 255, 255), font=font)
+        rendered_detection_ids.append(detection_id)
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    source_suffix = source_path.suffix.lower()
+    output_format = "JPEG" if source_suffix in {".jpg", ".jpeg"} else "PNG"
+    save_kwargs: dict[str, Any] = {}
+    exif_bytes = source_metadata["exif_bytes"]
+    if exif_bytes:
+        save_kwargs["exif"] = exif_bytes
+    if source_metadata["icc_profile"]:
+        save_kwargs["icc_profile"] = source_metadata["icc_profile"]
+    dpi = source_metadata.get("dpi")
+    if isinstance(dpi, (tuple, list)) and len(dpi) >= 2:
+        try:
+            save_kwargs["dpi"] = (float(dpi[0]), float(dpi[1]))
+        except (TypeError, ValueError):
+            pass
+    xmp_bytes = source_metadata.get("xmp_bytes") or b""
+    if output_format == "JPEG":
+        if xmp_bytes:
+            save_kwargs["xmp"] = xmp_bytes
+        canvas.save(output_path, format="JPEG", quality=96, subsampling=0, optimize=True, **save_kwargs)
+    else:
+        png_info = PngImagePlugin.PngInfo()
+        if xmp_bytes:
+            try:
+                png_info.add_itxt("XML:com.adobe.xmp", xmp_bytes.decode("utf-8"))
+            except UnicodeDecodeError as exc:
+                raise ExportError(f"Embedded XMP is not UTF-8 and cannot be preserved in the annotated PNG: {source_path.name}.") from exc
+        canvas.save(output_path, format="PNG", compress_level=6, pnginfo=png_info, **save_kwargs)
+
+    # Read the rendered result back and compare complete tag/value inventories,
+    # not merely tag IDs or the GPS latitude/longitude pair.
+    rendered_metadata = _read_embedded_image_metadata(output_path)
+    compared_fields = ("exif_tags", "exif_ifd_tags", "interop_tags", "gps_tags")
+    mismatches = [field for field in compared_fields if source_metadata[field] != rendered_metadata[field]]
+    if mismatches:
+        raise ExportError(
+            f"Annotated image did not retain every EXIF/GPS value from {source_path.name}: {', '.join(mismatches)}."
+        )
+    if source_metadata.get("gps_decimal") != rendered_metadata.get("gps_decimal"):
+        raise ExportError(f"GPS coordinates changed in the annotated copy of {source_path.name}.")
+    if bool(source_metadata["icc_profile"]) != bool(rendered_metadata["icc_profile"]):
+        raise ExportError(f"ICC profile was lost from the annotated copy of {source_path.name}.")
+    if source_metadata["icc_profile"] and hashlib.sha256(source_metadata["icc_profile"]).digest() != hashlib.sha256(rendered_metadata["icc_profile"]).digest():
+        raise ExportError(f"ICC profile changed in the annotated copy of {source_path.name}.")
+    if xmp_bytes != rendered_metadata.get("xmp_bytes", b""):
+        raise ExportError(f"Embedded XMP metadata was lost or changed in the annotated copy of {source_path.name}.")
+
+    def compact_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "format": metadata.get("format"),
+            "mode": metadata.get("mode"),
+            "width": metadata.get("width"),
+            "height": metadata.get("height"),
+            "orientation": metadata.get("orientation"),
+            "exif_tags": metadata.get("exif_tags", []),
+            "exif_ifd_tags": metadata.get("exif_ifd_tags", []),
+            "interop_tags": metadata.get("interop_tags", []),
+            "gps_tags": metadata.get("gps_tags", []),
+            "gps_decimal": metadata.get("gps_decimal"),
+            "tiff_tags": metadata.get("tiff_tags", []),
+            "container_info": metadata.get("container_info", {}),
+            "dpi": _metadata_json_value(metadata.get("dpi")),
+            "exif_sha256": hashlib.sha256(metadata.get("exif_bytes") or b"").hexdigest() if metadata.get("exif_bytes") else None,
+            "icc_profile_sha256": hashlib.sha256(metadata.get("icc_profile") or b"").hexdigest()
+                if metadata.get("icc_profile") else None,
+            "xmp_sha256": hashlib.sha256(metadata.get("xmp_bytes") or b"").hexdigest()
+                if metadata.get("xmp_bytes") else None,
+        }
+
+    return {
+        "width": int(info.width),
+        "height": int(info.height),
+        "source_format": source_metadata.get("format"),
+        "annotated_format": output_format,
+        "exif_tag_count": len(source_metadata["exif_tags"]),
+        "exif_ifd_tag_count": len(source_metadata["exif_ifd_tags"]),
+        "gps_tag_count": len(source_metadata["gps_tags"]),
+        "gps_decimal": source_metadata.get("gps_decimal"),
+        "orientation": source_metadata.get("orientation"),
+        "exif_embedded_in_annotated_image": bool(exif_bytes),
+        "gps_embedded_in_annotated_image": bool(source_metadata["gps_tags"] and source_metadata["gps_tags"] == rendered_metadata["gps_tags"]),
+        "icc_embedded_in_annotated_image": bool(source_metadata["icc_profile"]),
+        "xmp_embedded_in_annotated_image": bool(xmp_bytes),
+        "rendered_detection_ids": rendered_detection_ids,
+        "review_status_colors": {"confirmed/approved": "green", "rejected": "red",
+                                  "needs_review/pending": "amber", "unclassified": "slate"},
+        "metadata_inventory": {
+            "source": compact_metadata(source_metadata),
+            "annotated": compact_metadata(rendered_metadata),
+            "preservation_checks": {
+                "exif_main_and_nested_ifds_equal": not mismatches,
+                "gps_all_tags_equal": source_metadata["gps_tags"] == rendered_metadata["gps_tags"],
+                "gps_latitude_longitude_equal": source_metadata.get("gps_decimal") == rendered_metadata.get("gps_decimal"),
+                "icc_profile_equal": source_metadata["icc_profile"] == rendered_metadata["icc_profile"],
+                "embedded_xmp_equal": xmp_bytes == rendered_metadata.get("xmp_bytes", b""),
+            },
+        },
+    }
+
+
+def _create_image_detection_zip_impl(
+    image_assets: list[dict[str, Any]],
+    *,
+    source_root: str | Path,
+    anomaly_output_folder: str | Path | None,
+    output_path: str | Path,
+    archive_root_name: str,
+    metadata: dict[str, Any] | None = None,
+    class_map: ClassMap | None = None,
+    _render_directory: Path,
+) -> dict[str, Any]:
+    """Create a ZIP with untouched originals, annotated copies and full metadata inventories.
+
+    Every original is stored byte-for-byte. Annotated images are separate renderings;
+    embedded EXIF/GPS/XMP values are carried forward and compared before publication.
+    Annotation sidecars keep original full-frame image-pixel coordinates and stable IDs.
+    """
+    cmap = class_map or load_class_map(DEFAULT_CLASSES_PATH)
+    source = Path(source_root).expanduser()
+    if source.is_symlink():
+        raise ExportError("The selected raw-image source folder cannot be a symbolic link.")
+    try:
+        source = source.resolve(strict=True)
+    except OSError as exc:
+        raise ExportError(f"The selected raw-image source folder is unavailable: {exc}") from exc
+    if not source.is_dir():
+        raise ExportError("The selected raw-image source path is not a directory.")
+
+    anomaly_root: Path | None = None
+    if anomaly_output_folder:
+        candidate_root = Path(anomaly_output_folder).expanduser()
+        if candidate_root.is_symlink():
+            raise ExportError("The managed anomaly-image folder cannot be a symbolic link.")
+        try:
+            anomaly_root = candidate_root.resolve(strict=True)
+        except OSError:
+            anomaly_root = None
+        if anomaly_root is not None and (
+            not anomaly_root.is_dir() or anomaly_root.name != "images detected with anomaly"
+            or anomaly_root.parent != source.parent
+        ):
+            raise ExportError("The anomaly-image folder is not the expected sibling of the selected source folder.")
+
+    root_name = re.sub(r"[^A-Za-z0-9._ -]+", "_", str(archive_root_name or "").strip())
+    root_name = root_name.strip(" ._-")[:100] or "image_detections"
+    if root_name.upper() in {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}:
+        root_name = f"_{root_name}"
+
+    export_path = Path(output_path).expanduser()
+    if export_path.is_symlink():
+        raise ExportError("The image-detection ZIP output cannot be a symbolic link.")
+    export_path.parent.mkdir(parents=True, exist_ok=True)
+    if export_path.exists():
+        raise ExportError(f"The image-detection ZIP already exists and will not be overwritten: {export_path.name}")
+    _render_directory.mkdir(parents=True, exist_ok=True)
+
+    archive_images: list[dict[str, Any]] = []
+    all_detection_rows: list[dict[str, Any]] = []
+    omitted_images: list[dict[str, str]] = []
+    omitted_metadata_sidecars: list[dict[str, str]] = []
+    seen_archive_paths: set[str] = set()
+    seen_detection_ids: set[str] = set()
+
+    for asset in image_assets:
+        detections = list(asset.get("detections") or [])
+        if not detections:
+            continue
+        original_value = str(asset.get("asset_path") or asset.get("path") or "").strip()
+        if not original_value:
+            omitted_images.append({"asset": str(asset.get("asset_name") or "[unknown]"), "reason": "Missing source path."})
+            continue
+        original_path = Path(original_value).expanduser()
+        if original_path.is_symlink():
+            omitted_images.append({"asset": original_path.name, "reason": "Source is a symbolic link."})
+            continue
+        try:
+            original_resolved = original_path.resolve(strict=True)
+            original_relative = original_resolved.relative_to(source)
+        except (OSError, ValueError, RuntimeError):
+            omitted_images.append({"asset": original_path.name, "reason": "Source image is unavailable or outside the selected folder."})
+            continue
+        if not original_resolved.is_file():
+            omitted_images.append({"asset": original_path.name, "reason": "Source path is not a regular file."})
+            continue
+
+        # The original is always exported from the selected source root. This is
+        # deliberate: no intermediate anomaly-copy file can replace the evidence.
+        relative_posix = PurePosixPath(*original_relative.parts).as_posix()
+        image_arcname = f"{root_name}/images/{relative_posix}"
+        image_arcname_key = image_arcname.casefold()
+        if image_arcname_key in seen_archive_paths:
+            omitted_images.append({"asset": original_path.name, "reason": "Duplicate source-relative archive path (case-insensitive)."})
+            continue
+        seen_archive_paths.add(image_arcname_key)
+
+        per_image_detections: list[dict[str, Any]] = []
+        for index, detection in enumerate(detections, start=1):
+            if not isinstance(detection, dict):
+                raise ExportError(f"Image {original_path.name} contains an invalid detection record.")
+            try:
+                class_index = int(detection.get("class_index", -1))
+                class_info = cmap.model_class(class_index)
+                polygon = detection.get("polygon_px") or detection.get("polygon") or []
+                if not isinstance(polygon, list) or len(polygon) != 4:
+                    raise ExportError("Each YOLO-OBB image detection must contain exactly four polygon corners.")
+                points = [[float(point[0]), float(point[1])] for point in polygon]
+                if any(not math.isfinite(value) for point in points for value in point):
+                    raise ExportError("OBB polygon contains non-finite pixel coordinates.")
+                width, height = int(asset.get("width") or 0), int(asset.get("height") or 0)
+                if width > 0 and height > 0 and any(
+                    x < 0 or y < 0 or x >= width or y >= height for x, y in points
+                ):
+                    raise ExportError("OBB polygon extends beyond the original image pixel bounds.")
+                confidence = float(detection.get("confidence", 0.0))
+                if not math.isfinite(confidence) or not 0.0 <= confidence <= 1.0:
+                    raise ExportError("Detection confidence must be finite and between 0 and 1.")
+                detection_id = str(detection.get("detection_id") or detection.get("id") or "").strip()
+                if not detection_id:
+                    identity = f"{relative_posix}|{index}|{points}|{class_index}|{confidence:.8f}"
+                    detection_id = "exp-" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24]
+                source_detection_id = str(detection.get("source_detection_id") or "").strip() or None
+                observation_key = source_detection_id or f"{relative_posix}|{detection_id}"
+                if len(detection_id) > 200 or len(observation_key) > 260 or observation_key in seen_detection_ids:
+                    raise ExportError(f"Missing, oversized or duplicate image detection/observation ID: {detection_id!r}.")
+                seen_detection_ids.add(observation_key)
+                row = {
+                    "detection_id": detection_id,
+                    "source_detection_id": source_detection_id,
+                    "canonical_review_detection_id": str(detection.get("canonical_review_detection_id") or detection_id),
+                    "image": relative_posix,
+                    "class_index": class_index,
+                    "class_id": int(class_info["class_id"]),
+                    "class_name": str(class_info["name"]),
+                    "class_display_name": str(class_info["display_name"]),
+                    "confidence": confidence,
+                    "review_status": str(detection.get("review_status") or "needs_review"),
+                    "notes": str(detection.get("notes") or ""),
+                    "polygon_px": points,
+                    "source_id": detection.get("source_id"),
+                    "detection_source": str(detection.get("detection_source") or "raw_image"),
+                    "coordinate_space": "image_pixels",
+                }
+            except ExportError:
+                raise
+            except Exception as exc:
+                raise ExportError(f"Could not prepare image detection for {original_path.name}: {exc}") from exc
+            per_image_detections.append(row)
+            all_detection_rows.append(row)
+
+        # Discover external XMP sidecars using both common vendor conventions.
+        metadata_sidecars: list[dict[str, Any]] = []
+        sidecar_names = {f"{original_resolved.stem}.xmp".casefold(), f"{original_resolved.name}.xmp".casefold()}
+        try:
+            sibling_candidates = sorted(original_resolved.parent.iterdir(), key=lambda item: item.name.casefold())
+        except OSError as exc:
+            sibling_candidates = []
+            omitted_metadata_sidecars.append({"image": relative_posix, "reason": f"Could not inspect sidecar folder: {exc}"})
+        for sidecar_candidate in sibling_candidates:
+            if sidecar_candidate.name.casefold() not in sidecar_names:
+                continue
+            if sidecar_candidate.is_symlink():
+                omitted_metadata_sidecars.append({"image": relative_posix, "sidecar": sidecar_candidate.name,
+                                                   "reason": "XMP sidecar is a symbolic link."})
+                continue
+            try:
+                sidecar_resolved = sidecar_candidate.resolve(strict=True)
+                sidecar_relative = sidecar_resolved.relative_to(source)
+            except (OSError, ValueError, RuntimeError):
+                omitted_metadata_sidecars.append({"image": relative_posix, "sidecar": sidecar_candidate.name,
+                                                   "reason": "XMP sidecar is unavailable or outside the source folder."})
+                continue
+            if not sidecar_resolved.is_file():
+                continue
+            sidecar_posix = PurePosixPath(*sidecar_relative.parts).as_posix()
+            sidecar_arcname = f"{root_name}/images/{sidecar_posix}"
+            sidecar_arcname_key = sidecar_arcname.casefold()
+            if sidecar_arcname_key in seen_archive_paths:
+                omitted_metadata_sidecars.append({"image": relative_posix, "sidecar": sidecar_posix,
+                                                   "reason": "Duplicate archive path (case-insensitive)."})
+                continue
+            seen_archive_paths.add(sidecar_arcname_key)
+            metadata_sidecars.append({
+                "relative_path": sidecar_posix,
+                "archive_path": sidecar_arcname,
+                "sha256": _sha256_file(sidecar_resolved),
+            })
+
+        # Create a visually annotated copy next to a full metadata inventory.
+        annotated_suffix = ".jpg" if original_resolved.suffix.lower() in {".jpg", ".jpeg"} else ".png"
+        # Keep the source suffix in the annotated name so e.g. tile.jpg and tile.tif
+        # cannot collide after both are rendered to a common JPEG/PNG format.
+        annotated_name = f"{original_resolved.name}.annotated{annotated_suffix}"
+        annotated_relative = PurePosixPath(*original_relative.parts[:-1], annotated_name).as_posix()
+        annotated_arcname = f"{root_name}/annotated_images/{annotated_relative}"
+        annotated_arcname_key = annotated_arcname.casefold()
+        if annotated_arcname_key in seen_archive_paths:
+            raise ExportError(f"Annotated image archive path collision: {annotated_relative}.")
+        seen_archive_paths.add(annotated_arcname_key)
+        annotated_path = _render_directory.joinpath(*PurePosixPath(annotated_relative).parts)
+        render_metadata = _render_annotated_image(original_resolved, per_image_detections, cmap, annotated_path)
+        annotated_sha256 = _sha256_file(annotated_path)
+
+        # Keep XMP files as independently accessible metadata sidecars and map
+        # them back to both original and annotated photographs in the inventory.
+        sidecar_metadata_paths: list[dict[str, Any]] = []
+        for sidecar in metadata_sidecars:
+            metadata_arcname = f"{root_name}/metadata/xmp/{sidecar['relative_path']}"
+            metadata_arcname_key = metadata_arcname.casefold()
+            if metadata_arcname_key in seen_archive_paths:
+                continue
+            seen_archive_paths.add(metadata_arcname_key)
+            sidecar_metadata_paths.append({**sidecar, "metadata_archive_path": metadata_arcname})
+
+        annotation_arcname = f"{root_name}/annotations/{relative_posix}.json"
+        inventory_arcname = f"{root_name}/metadata/{relative_posix}.json"
+        original_sha256 = _sha256_file(original_resolved)
+        metadata_inventory = {
+            "schema_version": "1.0.0",
+            "image": relative_posix,
+            "annotated_image": annotated_relative,
+            "original_image_sha256": original_sha256,
+            "annotated_image_sha256": annotated_sha256,
+            "metadata_sidecars": sidecar_metadata_paths,
+            "annotated_image_metadata": render_metadata["metadata_inventory"],
+            "metadata_policy": (
+                "Original image bytes are byte-identical. Annotated image is a separately rendered copy; "
+                "all EXIF main, Exif, Interop and GPS IFD values are verified after save. Embedded XMP and "
+                "ICC profile are preserved/verified where present; external XMP sidecars are included byte-for-byte."
+            ),
+        }
+        image_payload = {
+            "schema_version": "1.0.0",
+            "image": relative_posix,
+            "annotated_image": annotated_relative,
+            "metadata_inventory": inventory_arcname,
+            "coordinate_space": "image_pixels",
+            "coordinate_origin": "top_left",
+            "width": asset.get("width"),
+            "height": asset.get("height"),
+            "image_sha256": original_sha256,
+            "annotated_image_sha256": annotated_sha256,
+            "embedded_metadata_preserved": True,
+            "gps_metadata_preserved_when_present": render_metadata["gps_embedded_in_annotated_image"],
+            "metadata_sidecars": sidecar_metadata_paths,
+            "registration_status": asset.get("registration_status"),
+            "registration_method": asset.get("registration_method"),
+            "mapped_detection_count": int(asset.get("mapped_detection_count") or 0),
+            "detections": per_image_detections,
+        }
+        archive_images.append({
+            "relative_path": relative_posix,
+            "original_path": original_resolved,
+            "original_archive_path": image_arcname,
+            "original_sha256": original_sha256,
+            "annotated_path": annotated_path,
+            "annotated_relative_path": annotated_relative,
+            "annotated_archive_path": annotated_arcname,
+            "annotated_sha256": annotated_sha256,
+            "annotation_archive_path": annotation_arcname,
+            "annotation_payload": image_payload,
+            "metadata_inventory_archive_path": inventory_arcname,
+            "metadata_inventory": metadata_inventory,
+            "metadata_sidecars": metadata_sidecars,
+            "metadata_sidecar_inventory": sidecar_metadata_paths,
+            "detection_ids": [item["detection_id"] for item in per_image_detections],
+            "image_origin": "original_source",
+        })
+
+    if not archive_images:
+        raise ExportError("No detected source images are available to include in the ZIP archive.")
+
+    manifest = {
+        "schema_version": "1.1.0",
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "archive_root": root_name,
+        "coordinate_space": "image_pixels",
+        "coordinate_origin": "top_left",
+        "image_count": len(archive_images),
+        "annotated_image_count": len(archive_images),
+        "metadata_inventory_count": len(archive_images),
+        "detection_count": len(all_detection_rows),
+        "omitted_images": omitted_images,
+        "omitted_metadata_sidecars": omitted_metadata_sidecars,
+        "metadata_preservation_policy": (
+            "Every included original image is copied byte-for-byte. A separate annotated image is rendered with "
+            "the original full-frame OBB geometry, class, confidence, review status and detection ID. Complete EXIF "
+            "main/Exif/Interop/GPS IFD values are checked for equality after rendering; embedded XMP and ICC are "
+            "also preserved and checked when present. Full source and rendered metadata inventories are included."
+        ),
+        "images": [{
+            "image": item["relative_path"],
+            "original_archive_path": item["original_archive_path"],
+            "original_sha256": item["original_sha256"],
+            "annotated_image": item["annotated_relative_path"],
+            "annotated_archive_path": item["annotated_archive_path"],
+            "annotated_sha256": item["annotated_sha256"],
+            "annotation_archive_path": item["annotation_archive_path"],
+            "metadata_inventory_archive_path": item["metadata_inventory_archive_path"],
+            "metadata_sidecars": item["metadata_sidecar_inventory"],
+            "detection_ids": item["detection_ids"],
+        } for item in archive_images],
+    }
+    manifest.update(metadata or {})
+
+    csv_buffer = io.StringIO(newline="")
+    fieldnames = ["image", "detection_id", "source_detection_id", "canonical_review_detection_id", "class_index", "class_id", "class_name",
+                  "class_display_name", "confidence", "review_status", "notes", "polygon_px"]
+    writer = csv.DictWriter(csv_buffer, fieldnames=fieldnames, extrasaction="ignore")
+    writer.writeheader()
+    for row in all_detection_rows:
+        writer.writerow({**row, "polygon_px": json.dumps(row["polygon_px"], separators=(",", ":"))})
+
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(prefix=f".{root_name}_", suffix=".zip.tmp",
+                                         dir=export_path.parent, delete=False) as temporary:
+            temporary_path = Path(temporary.name)
+        with zipfile.ZipFile(temporary_path, "w", allowZip64=True) as archive:
+            for item in archive_images:
+                archive.write(item["original_path"], item["original_archive_path"], compress_type=zipfile.ZIP_STORED)
+                archive.write(item["annotated_path"], item["annotated_archive_path"], compress_type=zipfile.ZIP_STORED)
+                for sidecar in item["metadata_sidecars"]:
+                    sidecar_path = source / Path(*PurePosixPath(sidecar["relative_path"]).parts)
+                    archive.write(sidecar_path, sidecar["archive_path"], compress_type=zipfile.ZIP_STORED)
+                for sidecar in item["metadata_sidecar_inventory"]:
+                    sidecar_path = source / Path(*PurePosixPath(sidecar["relative_path"]).parts)
+                    archive.write(sidecar_path, sidecar["metadata_archive_path"], compress_type=zipfile.ZIP_STORED)
+                archive.writestr(
+                    item["annotation_archive_path"],
+                    json.dumps(item["annotation_payload"], ensure_ascii=False, indent=2, allow_nan=False),
+                    compress_type=zipfile.ZIP_DEFLATED,
+                )
+                archive.writestr(
+                    item["metadata_inventory_archive_path"],
+                    json.dumps(item["metadata_inventory"], ensure_ascii=False, indent=2, allow_nan=False),
+                    compress_type=zipfile.ZIP_DEFLATED,
+                )
+            archive.writestr(
+                f"{root_name}/detections.json",
+                json.dumps({"schema_version": "1.1.0", "coordinate_space": "image_pixels",
+                            "detections": all_detection_rows}, ensure_ascii=False, indent=2, allow_nan=False),
+                compress_type=zipfile.ZIP_DEFLATED,
+            )
+            archive.writestr(f"{root_name}/detections.csv", csv_buffer.getvalue(), compress_type=zipfile.ZIP_DEFLATED)
+            archive.writestr(
+                f"{root_name}/manifest.json",
+                json.dumps(manifest, ensure_ascii=False, indent=2, allow_nan=False),
+                compress_type=zipfile.ZIP_DEFLATED,
+            )
+            archive.writestr(
+                f"{root_name}/README.txt",
+                "Solar PV Thermography — image detection export\n\n"
+                "images/ contains byte-for-byte source image copies with original embedded metadata.\n"
+                "annotated_images/ contains separate rendered copies with OBB polygons and class/confidence/review labels.\n"
+                "Annotated copies retain verified EXIF main/Exif/Interop/GPS values, plus embedded XMP and ICC where present.\n"
+                "annotations/ contains the pixel-space OBB sidecars. metadata/ contains complete metadata inventories and XMP copies.\n"
+                "detections.json and detections.csv contain the combined records. Polygon coordinates use the original stored image pixels,\n"
+                "origin at top-left; they are not geographic coordinates. The original image files are never modified.\n",
+                compress_type=zipfile.ZIP_DEFLATED,
+            )
+
+        # Verify CRC and SHA-256 for source images, annotated images and all XMP copies.
+        with zipfile.ZipFile(temporary_path, "r") as verification_archive:
+            bad_member = verification_archive.testzip()
+            if bad_member:
+                raise ExportError(f"The generated ZIP failed its CRC check at {bad_member}.")
+            for item in archive_images:
+                for archive_key, digest_key, description in (
+                    ("original_archive_path", "original_sha256", "Original image"),
+                    ("annotated_archive_path", "annotated_sha256", "Annotated image"),
+                ):
+                    with verification_archive.open(item[archive_key], "r") as stream:
+                        archived_hash = _sha256_stream(stream)
+                    if archived_hash != item[digest_key]:
+                        raise ExportError(f"{description} bytes changed during ZIP packaging: {item['relative_path']}.")
+                for sidecar in item["metadata_sidecars"]:
+                    with verification_archive.open(sidecar["archive_path"], "r") as stream:
+                        sidecar_hash = _sha256_stream(stream)
+                    if sidecar_hash != sidecar["sha256"]:
+                        raise ExportError(f"XMP sidecar bytes changed during ZIP packaging: {sidecar['relative_path']}.")
+                for sidecar in item["metadata_sidecar_inventory"]:
+                    with verification_archive.open(sidecar["metadata_archive_path"], "r") as stream:
+                        sidecar_hash = _sha256_stream(stream)
+                    if sidecar_hash != sidecar["sha256"]:
+                        raise ExportError(f"Metadata inventory XMP copy changed during ZIP packaging: {sidecar['relative_path']}.")
+        if export_path.exists():
+            raise ExportError(f"The image-detection ZIP already exists and will not be overwritten: {export_path.name}")
+        os.replace(temporary_path, export_path)
+        temporary_path = None
+    except ExportError:
+        raise
+    except Exception as exc:
+        raise ExportError(f"Could not create image-detection ZIP: {type(exc).__name__}: {exc}") from exc
+    finally:
+        if temporary_path is not None:
+            try:
+                temporary_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    archive_hash = _sha256_file(export_path)
+    return {
+        "path": str(export_path),
+        "file_name": f"{root_name}.zip",
+        "image_count": len(archive_images),
+        "annotated_image_count": len(archive_images),
+        "metadata_inventory_count": len(archive_images),
+        "detection_count": len(all_detection_rows),
+        "omitted_image_count": len(omitted_images),
+        "omitted_images": omitted_images,
+        "sha256": archive_hash,
+        "file_size_bytes": export_path.stat().st_size,
+    }
+
+
+def create_image_detection_zip(
+    image_assets: list[dict[str, Any]],
+    *,
+    source_root: str | Path,
+    anomaly_output_folder: str | Path | None,
+    output_path: str | Path,
+    archive_root_name: str,
+    metadata: dict[str, Any] | None = None,
+    class_map: ClassMap | None = None,
+) -> dict[str, Any]:
+    """Public API used by the inference worker to build its downloadable image ZIP."""
+    archive_path = Path(output_path).expanduser()
+    archive_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with tempfile.TemporaryDirectory(prefix=".solarpv_annotated_images_", dir=archive_path.parent) as render_dir:
+            return _create_image_detection_zip_impl(
+                image_assets,
+                source_root=source_root,
+                anomaly_output_folder=anomaly_output_folder,
+                output_path=archive_path,
+                archive_root_name=archive_root_name,
+                metadata=metadata,
+                class_map=class_map,
+                _render_directory=Path(render_dir),
+            )
+    except ExportError:
+        raise
+    except Exception as exc:
+        raise ExportError(f"Could not prepare image annotation workspace: {type(exc).__name__}: {exc}") from exc
+
+
+def _sha256_stream(stream: Any) -> str:
+    """Hash an already-open binary stream without loading the whole file into memory."""
+    digest = hashlib.sha256()
+    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _sha256_file(path: Path) -> str:
+    """Hash a file incrementally so export packaging stays memory-bounded."""
+    with path.open("rb") as stream:
+        return _sha256_stream(stream)
 
 
 class ExportService:

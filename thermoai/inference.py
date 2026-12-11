@@ -9,6 +9,7 @@ from typing import Any, Callable
 
 import numpy as np
 import math
+import hashlib
 
 from .ingest import IngestError, inspect_asset
 from .manifest import new_manifest
@@ -270,6 +271,8 @@ def _map_tile_detection_to_parent(det: OBBDetection, win: TileWindow) -> OBBDete
         confidence=float(det.confidence),
         class_index=int(det.class_index),
         source_id=det.source_id or win.tile_id,
+        source_detection_id=det.source_detection_id,
+        source_detection_aliases=det.source_detection_aliases,
     )
 
 
@@ -775,9 +778,23 @@ class InferencePipeline:
                                 source_type="raw_image",
                             )
                         else:
-                            kept = tuple(
+                            accepted = [
                                 det for det in detections
                                 if np.isfinite(float(det.confidence)) and float(det.confidence) >= self.config.conf_thresh
+                            ]
+                            # Stable source-frame identity survives geographic mapping. The
+                            # file digest avoids collisions between same-named images in
+                            # different folders; the ordinal distinguishes boxes in a frame.
+                            frame_key = hashlib.sha256(
+                                str(Path(asset).resolve()).casefold().encode("utf-8")
+                            ).hexdigest()[:16]
+                            kept = tuple(
+                                replace(
+                                    det,
+                                    source_id=f"raw:{Path(asset).name}",
+                                    source_detection_id=f"{frame_key}-{det_index:05d}",
+                                )
+                                for det_index, det in enumerate(accepted, start=1)
                             )
                             result = AssetInferenceResult(
                                 asset_path=str(asset), coordinate_space="image_pixels",
@@ -885,8 +902,14 @@ class InferencePipeline:
             coords = np.asarray(clipped.exterior.coords[:-1], dtype=float)
             if len(coords) < 3 or len(coords) > 16 or not np.isfinite(coords).all():
                 return None
-            return OBBDetection(tuple((float(x), float(y)) for x, y in coords),
-                                float(det.confidence), int(det.class_index), f"raw:{source_name}")
+            return OBBDetection(
+                polygon=tuple((float(x), float(y)) for x, y in coords),
+                confidence=float(det.confidence),
+                class_index=int(det.class_index),
+                source_id=f"raw:{source_name}",
+                source_detection_id=det.source_detection_id,
+                source_detection_aliases=det.source_detection_aliases,
+            )
         except Exception:
             return None
 
@@ -1113,9 +1136,15 @@ class InferencePipeline:
             sum(len(result.detections) for result in raw_results if result.detections and not result.detail_only)
             + sum(len(result.detections) for result in unmapped_raw_assets)
         )
-        # Mapped raw detections now exist only once, on the primary map layer.
-        # Remove their source-frame duplicate result instead of exposing an
-        # editable preview whose changes would not update the exported map.
+        # Preserve every full-frame source result before removing mapped image
+        # previews from the ordinary review layer. The image-coordinate archive
+        # needs the original pixel polygons; map-layer polygons cannot be
+        # transformed back reliably after registration and deduplication.
+        raw_image_results = list(raw_results)
+
+        # Mapped raw detections now exist only once on the primary map review
+        # layer. Remove their duplicate preview from the ordinary editable
+        # result list, but retain the source-frame records separately for export.
         raw_results = [result for result in raw_results if not result.detail_only]
         raw_results.extend(unmapped_raw_assets)
         manifest["option2_source_priority"] = "raw_image_primary_orthomosaic_gap_fill"
@@ -1140,7 +1169,7 @@ class InferencePipeline:
             "used_fallback": bool(orthomosaic_error or ortho_res.status in {"decode_error", "inference_error"}),
             "orthomosaic": ortho_res,
             "primary_map": primary_map,
-            "raw_batch": {"results": raw_results, "manifest": manifest},
+            "raw_batch": {"results": raw_results, "image_results": raw_image_results, "manifest": manifest},
             "registration": manifest["image_registration"],
             "mapped_raw_detection_count": mapped_count,
             "orthomosaic_gap_fill_count": len(retained_ortho),

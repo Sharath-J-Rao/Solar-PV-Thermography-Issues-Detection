@@ -59,10 +59,54 @@ The Builder Pack v2.1 audit remains the master checklist. The current applicatio
 - Tests were not run, edited or added.
 
 
-## Current v2.1.10.16 update
+## Current v2.1.10.17 update
 - Ingestion validates supported file type and metadata before hashing, rejects invalid windows/bands, excludes non-finite raster samples, checks complete palette bounds and caps ordinary still-image dimensions. The image cap intentionally does not prohibit large windowed GeoTIFFs.
 - Annotation tile reads reuse the inspected asset kind and avoid repeated source-wide SHA-256 calculation on every tile request.
 - Filesystem root containment is centralized in `filesystem.resolve_within_root` and applied to Label Inspector, training run directories, prepared virtual-dataset paths and generated-cache cleanup.
 - Inference-only dependencies were already separated from training dependencies; `.16` retains that design rather than rebuilding it.
 - Two implementation sequences are addressed: ingestion boundary/performance hardening, and path/deployment boundary hardening with existing inference-only profile retained.
 - No tests were run, edited or added.
+
+
+## Current v2.1.10.17 update — Make Dataset reliability
+
+- Make Dataset now reuses the inference asset reader for consistent asset-wide display scaling, embedded palette conversion, and one open raster handle across the tile build.
+- It supports one/two/three/four-band raster sources consistently with inference (two-band sources use the same first-band display policy as inference).
+- Builds are staged under a unique temporary sibling directory and atomically promoted only after all tiles, labels, YAML and manifest are complete; failed builds remove their staging directory.
+- The build manifest and UI report candidate/written/omitted tiles and features without any complete tile.
+- Overlap is restricted to the UI-declared 0–80% range, and a 50,000-tile preflight limit prevents accidental oversized builds.
+- The 41-class mapping, Hotspot remap list, Coldspot exclusion, independent feature labels and explicit Negative Samples design are unchanged.
+
+
+## v2.1.10.17 — Make Dataset repair
+
+Status: implemented in source. Make Dataset now shares inference raster conversion, supports palette and two-band input handling, reads the source raster once, stages final datasets transactionally, and bounds/report tile omissions. End-to-end dataset usability remains subject to separate user-side training validation.
+
+## v2.1.10.18 — Image-detection ZIP delivery
+
+Status: implemented in source. Completed inference results with raw-image detections expose an Images ZIP download in Detect & Review. The ZIP is named from the orthomosaic stem (Option 2) or the selected raw-image folder name (standalone mode), contains source-relative original files plus image-pixel OBB JSON and combined CSV/JSON, and preserves embedded metadata byte-for-byte. Matching XMP sidecars are included. SHA-256 member identity and ZIP CRC are checked before publication.
+
+
+## v2.1.10.19 — first five production integration workstreams
+
+Status: implemented in source and packaged locally; runtime acceptance remains open.
+
+1. Image-detection ZIP: byte-identical originals plus separate OBB-annotated copies, metadata inventories, EXIF/GPS/ICC/XMP value checks and stable raw-frame IDs.
+2. Persistence: non-destructive detection reconciliation, failed-asset protection, reviewer-history preservation and source-frame identity lineage.
+3. Make Dataset: inference-consistent raster conversion, staged promotion and structural 41-class OBB dataset validation.
+4. Review-to-training: opt-in Reviewed Missed Issues input through the existing annotation exporter and virtual dataset builder, with training-only lineage.
+5. Duplication: existing shared class parser and augmentation pair-selection consolidation retained; differing runtime adapters left separate.
+
+Additional correction: legacy requests carrying stale `Files/cache/datasets/virtual_merge_.../data.yaml` are normalized to the real dataset parent before worker creation. Restarted legacy jobs repeat normalization. Fresh run-owned virtual merges are built, and cache cleanup protects paths referenced by other retryable jobs.
+
+No tests were run, edited, added or removed. The 18 existing test files are byte-identical to `.18`. See the `.19` implementation log, engineering audit, duplication audit and validation report.
+
+## Remaining acceptance after v2.1.10.19
+
+- Execute the unchanged suite only when authorised by the user.
+- Validate on clean Windows/Python environments and real CUDA/Ultralytics runtime.
+- Use representative DJI/FLIR/Sentera data for EXIF/XMP/radiometry validation.
+- Build a real Make Dataset from a representative GeoTIFF/GeoJSON and train from it.
+- Complete end-to-end reviewer-correction training acceptance.
+- Verify `.pt`/ONNX numerical parity, localization/control-point accuracy and site-level detection metrics.
+- Publish the actual source tree to GitHub; repository currently has only its README commit.

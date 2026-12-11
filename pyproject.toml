@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "drone-thermoai-engine"
-version = "2.1.10.16"
+version = "2.1.10.19"
 description = "Solar PV thermography defect detection: 41-class YOLO26-OBB training, inference, review and georeferenced export"
 readme = "README.md"
 requires-python = ">=3.10"

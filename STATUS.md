@@ -1,4 +1,16 @@
-# v2.1.10.16 status
+# v2.1.10.19 status
+
+## Implemented in v2.1.10.19
+
+- Images ZIP includes byte-identical original images and separate OBB-annotated copies. Annotated JPEG/PNG files are checked for EXIF main/nested IFDs, GPS, ICC and XMP preservation; TIFF-specific tag/container values are retained in the metadata inventory.
+- Raw-image observation IDs persist through registration and map deduplication aliases.
+- Detection reconciliation soft-retires stale rows and protects existing detections for failed assets, preserving review history.
+- Make Dataset shares inference raster conversion, validates staged images/OBB labels against the canonical 41-class manifest, and promotes output only after validation.
+- Reviewed Missed Issues are an opt-in, project-scoped, training-only supplement using the existing annotation exporter and dataset builder.
+- Legacy virtual-merge YAML requests are converted to durable source-parent requests before worker launch and again during job recovery. Every run builds a fresh virtual merge; cleanup protects caches referenced by other retryable jobs.
+- All 18 existing tests are unchanged; no tests were run or modified. Static checks are detailed in `VALIDATION_v2.1.10.19.md`.
+
+
 
 ## Implemented in v2.1.10.15
 
@@ -32,7 +44,7 @@
 - Real `.pt`/ONNX, CPU/CUDA and clean Windows deployment verification.
 - Real-flight localization and independent control-point accuracy verification.
 - DJI/FLIR/Sentera radiometric adapters and reference-temperature validation.
-- Ingestion boundary hardening, broader API/filesystem security and production operations acceptance.
+- Additional vendor-specific ingestion acceptance, broader API/filesystem security review and production operations acceptance.
 - Make module dimension entry compulsory in the final version; any geometry adjustment requires validated image-to-module calibration.
 - External platform connector, deferred until its interface is available.
 
@@ -59,3 +71,21 @@ No test files were touched and no tests were executed for this increment. Static
 - Real-site precision/recall and production-scale performance.
 
 No tests were run, edited or added for v2.1.10.16.
+
+
+## Implemented in v2.1.10.17
+
+- Make Dataset shares the inference raster conversion range and palette-aware reading; two-band inputs use the shared first-band policy.
+- Raster input is read once during tile construction. Staged dataset publication prevents partial output folders blocking later retries.
+- Overlap limits are consistent across UI/API/builder and planned tile count is bounded. Omitted tile/issue counts are reported.
+
+## Implemented in v2.1.10.18
+
+- Detect & Review exposes the per-image detection ZIP download after inference completes.
+- ZIP file name uses the orthomosaic stem for Option 2 and the raw-image folder name for standalone mode.
+- Source image files are byte-for-byte copies; embedded EXIF/GPS and TIFF/ICC/vendor metadata are retained. Matching XMP sidecars are included when present.
+- Per-image annotation sidecars, combined JSON/CSV and a metadata-preservation manifest are included. SHA-256 member identity and ZIP CRC are checked before the export is finalized.
+
+## Test policy
+
+No tests were run, added, modified or removed for v2.1.10.18.

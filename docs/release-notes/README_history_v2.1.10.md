@@ -1,4 +1,4 @@
-# Solar PV Thermography Detection App v2.1.10.16
+# Solar PV Thermography Detection App v2.1.10.19
 ## v2.1.10.12 — operational recovery and support diagnostics
 
 - Add OS process-start identity to training and inference workers so restart recovery can distinguish the original live worker from a recycled PID. Legacy jobs without an identity retain the previous PID-only recovery behaviour for backwards compatibility.
@@ -150,3 +150,39 @@ Run `Install_Advanced_Localization_Components.bat` to install the optional compo
 - A shared symlink-aware filesystem containment helper is used by Label Inspector dataset paths, configured training run folders, prepared virtual-dataset YAMLs and generated-cache cleanup.
 - The inference-only installation profile was already implemented and is retained: ONNX Runtime belongs to the inference extra, while PyTorch, ONNX export and pinned Ultralytics remain in the separate training extra. No duplicate deployment installer was introduced.
 - No tests were run, edited or added. See `IMPLEMENTATION_LOG_v2.1.10.16.md`, `AUDIT_v2.1.10.16.md` and `VALIDATION_v2.1.10.16.md`.
+
+
+## v2.1.10.17 — Make Dataset reliability
+
+- Make Dataset uses the same asset-wide raster display conversion as inference. A tile no longer derives an independent contrast stretch; palette-indexed rasters use their embedded color table, and two-band inputs follow the shared first-band display policy.
+- The source raster reader remains open across tile generation rather than re-inspecting/re-opening and hashing the whole source for each tile.
+- Dataset generation is staged and published only after images, OBB labels, YAML and manifests are complete. Failed builds clean their staging output instead of leaving a partial final dataset folder.
+- Tile preflight reports candidate omissions and issue features without a complete tile. UI, API and builder overlap limits are aligned, with a hard cap on planned tile count.
+- Existing 41-class labels and optional Hotspot remapping (ten designated source classes; Coldspot excluded) remain unchanged.
+
+## v2.1.10.18 — downloadable image-detection ZIP and metadata preservation
+
+- Expose the existing per-image detection ZIP through a visible Detect & Review **Images ZIP** download action after a completed run. The button reports the number of included original images.
+- ZIP naming follows the source: the orthomosaic base name for Option 2, or the selected raw-image folder name for standalone raw-image inference.
+- Original image files are copied into the archive without decoding or re-encoding and are stored without ZIP compression. Embedded EXIF/GPS, TIFF tags, ICC profiles and vendor metadata remain byte-for-byte intact.
+- Same-basename XMP sidecars are included when present, to retain separate camera/GPS metadata used by some capture workflows.
+- The archive contains per-image OBB JSON sidecars, combined detections JSON/CSV and a manifest in source-image pixel coordinates. Original image paths are preserved relative to the selected images folder.
+- The ZIP writer verifies every archived image and XMP sidecar with SHA-256 and checks the ZIP CRC before publishing the file.
+- The source export API and persistent export registration remain the existing server-side implementation; this increment adds the missing UI download handoff and byte-integrity guarantees.
+
+**Metadata boundary:** exact byte preservation guarantees that metadata embedded in the source file is retained. Matching XMP sidecars are included. Unrelated sidecar formats are not automatically copied.
+
+**Test policy:** no test files were touched and no tests were executed for v2.1.10.18. Static syntax/configuration checks and ZIP integrity checks are recorded in `VALIDATION_v2.1.10.18.md`.
+
+
+## v2.1.10.19 — production integration and training cache recovery
+
+- The Detect & Review Images ZIP contains byte-identical originals and separate OBB-annotated copies with class/confidence/review labels. Embedded EXIF/GPS, ICC and XMP values are checked for the rendered copies; source TIFF-specific tag/container metadata is included in a metadata inventory.
+- Raw-image source-frame IDs survive mapping and map deduplication through aliases.
+- Inference persistence soft-retires stale detections and protects prior detections for failed assets; review history is not deleted.
+- Make Dataset uses inference-consistent, asset-wide raster conversion and validates staged tiles, 41-class YAML and OBB labels before promotion.
+- Reviewed Missed Issues can be included as training-only samples using the existing annotation and dataset-builder pipeline.
+- Legacy temporary `virtual_merge_.../data.yaml` training requests are normalized to the real dataset parent before worker launch; restart recovery repeats the check. A fresh per-run virtual dataset is built and referenced caches are protected during cleanup.
+- See `IMPLEMENTATION_LOG_v2.1.10.19.md`, `AUDIT_v2.1.10.19.md`, `DUPLICATION_AUDIT_v2.1.10.19.md` and `VALIDATION_v2.1.10.19.md`.
+
+**Validation:** static syntax/JSON/UI checks only. No tests were run, edited, added or removed. Windows/GPU, real image metadata, dataset build, sensor and field acceptance remain outstanding.

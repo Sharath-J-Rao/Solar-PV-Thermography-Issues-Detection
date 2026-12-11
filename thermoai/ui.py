@@ -1,4 +1,4 @@
-"""Local browser GUI for Solar PV Thermography Detection App v2.1.10.16."""
+"""Local browser GUI for Solar PV Thermography Detection App v2.1.10.19."""
 from __future__ import annotations
 
 
@@ -495,7 +495,10 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
      <div class="cardx"><h2><span class="num pill s-ok">1</span>Dataset parent folder</h2>
       <label for="datasetParent" style="margin-top:0">Parent folder containing dataset folders</label>
       <div class="in-row"><input id="datasetParent" placeholder="Select the parent folder…" /><button class="btn" onclick="browseInto('datasetParent','dir','Select Dataset Parent Folder')"><svg class="ic"><use href="#i-folder"/></svg>Browse…</button></div>
+      <div class="hint">Select the original <b>Training Data\Datasets</b> folder or a specific site dataset folder. Do not select <code>Files\cache\datasets\virtual_merge_...</code>; those folders are temporary and are rebuilt automatically for each training run.</div>
       <div class="row" style="margin-top:10px;align-items:end"><div style="min-width:130px"><label for="valFraction" style="margin:0">Validation fraction</label><select id="valFraction" style="max-width:130px"><option value="0.2" selected>20% validation</option><option value="0.15">15% validation</option><option value="0.1">10% validation</option></select></div><div style="min-width:220px;flex:1"><label for="splitStrategy" style="margin:0">Virtual split strategy</label><select id="splitStrategy"><option value="image" selected>Image-level (within folders)</option><option value="source_folder">Source-folder holdout</option></select></div><button class="btn" id="btnScanDatasets" onclick="prepareTrainingDataset()">Scan &amp; prepare</button></div>
+      <label class="check" style="margin-top:10px"><input id="includeReviewedMissedIssues" type="checkbox" /> Include Reviewed Missed Issues in training (training-only; never validation)</label>
+      <div class="hint">This opt-in adds reviewer-drawn missed issues from Detect &amp; Review using the existing annotation exporter and dataset builder. Changing it requires a new Scan &amp; prepare so the virtual split is rebuilt.</div>
       <div class="hint">Choose separately for each run. <b>Image-level:</b> each source folder contributes images to both train and validation; useful when you have only one source folder, but overlapping tiles can leak spatial context. <b>Source-folder holdout:</b> entire dataset folders go to either train or validation; stronger separation, but requires at least two eligible folders. The app keeps any folder with an active class not represented in another folder in training. Folder-level class masks are still derived automatically and work with either split. Mosaic/MixUp/CutMix only mix sources with matching masks.</div>
       <div id="datasetScan" class="dataset-summary hint">Select a parent folder and scan it to inspect the datasets.</div>
       <button class="btn link" id="useLastExport" style="display:none;margin-top:6px" onclick="useLastExport()">Use the dataset I just exported</button>
@@ -624,6 +627,7 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
       <i class="sep"></i>
       <button class="btn" onclick="exportReview('csv')" title="Export review as CSV"><svg class="ic"><use href="#i-download"/></svg>CSV</button>
       <button class="btn" onclick="exportReview('json')" title="Export review as JSON"><svg class="ic"><use href="#i-download"/></svg>JSON</button>
+      <button class="btn" id="btnImageDetectionZip" onclick="downloadImageDetectionZip()" title="Download untouched originals plus OBB-annotated image copies, pixel-space annotations and metadata inventories" hidden><svg class="ic"><use href="#i-download"/></svg>Images ZIP <span id="imageDetectionZipCount"></span></button>
       <button class="btn primary" onclick="exportGeoJSON()" title="Export georeferenced detections as WGS84 GeoJSON"><svg class="ic"><use href="#i-download"/></svg>GeoJSON</button>
     </div>
   </div>
@@ -1465,11 +1469,13 @@ async function makeDataset() {
   const map_selected_classes_to_hotspot = $('mdMapHotspot').checked;
   if (!tif_path || !geojson_path || !out_dir) { toast('Choose the orthomosaic, issue GeoJSON and output folder.', 'warn'); return; }
   const [tile_width, tile_height] = mdTileSize(), overlap = Number($('mdOverlap').value) / 100;
-  if (!Number.isFinite(overlap) || overlap < 0 || overlap >= 1) { toast('Overlap must be between 0 and 99%.', 'warn'); return; }
+  if (!Number.isFinite(overlap) || overlap < 0 || overlap > 0.8) { toast('Overlap must be between 0 and 80%.', 'warn'); return; }
   $('mdResult').textContent = 'Building dataset…';
   try {
     const res = await withBusy($('btnMakeDataset'), 'Building…', () => post('/api/v1/dataset/make', {tif_path, geojson_path, out_dir, tile_width, tile_height, overlap, geojson_crs, map_selected_classes_to_hotspot}));
-    $('mdResult').innerHTML = '<div class="banner"><span class="pill s-ok">Dataset created</span> ' + res.tiles_written + ' tiles · ' + res.label_instances_written + ' OBB labels · ' + (res.classes_used || []).length + ' class(es) present · ' + ' labelled tiles only · no automatic negatives<br>Native CRS: ' + esc(res.orthomosaic_crs || 'not reported') + '<br>GSD: ' + (res.orthomosaic_gsd && res.orthomosaic_gsd.mean_m_per_px ? Number(res.orthomosaic_gsd.mean_m_per_px).toFixed(4) + ' m/px (native; not normalized)' : 'not calculated') + '<br>Hotspot remap: ' + (res.hotspot_remap_enabled ? 'enabled' : 'off') + '<br><span class="mono" style="word-break:break-all">' + esc(res.dataset_dir) + '</span><div style="margin-top:8px"><button class="btn primary sm" id="useMadeDatasetBtn">Use this dataset in Train →</button></div></div>';
+    const missingFeatures = res.features_without_any_complete_tile || [];
+    const skippedTiles = Number(res.tiles_omitted_due_to_partial_issues || 0);
+    $('mdResult').innerHTML = '<div class="banner"><span class="pill s-ok">Dataset created</span> ' + res.tiles_written + ' / ' + (res.tiles_considered || res.tiles_written) + ' candidate tiles written · ' + res.label_instances_written + ' OBB labels · ' + (res.classes_used || []).length + ' class(es) present · labelled tiles only · no automatic negatives<br>Tiles omitted to avoid cropped issues: ' + skippedTiles + '<br>Features without a complete tile: ' + missingFeatures.length + (missingFeatures.length ? ' <span class="warn">— inspect export_manifest.json before training.</span>' : '') + '<br>Native CRS: ' + esc(res.orthomosaic_crs || 'not reported') + '<br>GSD: ' + (res.orthomosaic_gsd && res.orthomosaic_gsd.mean_m_per_px ? Number(res.orthomosaic_gsd.mean_m_per_px).toFixed(4) + ' m/px (native; not normalized)' : 'not calculated') + '<br>Hotspot remap: ' + (res.hotspot_remap_enabled ? 'enabled' : 'off') + '<br><span class="mono" style="word-break:break-all">' + esc(res.dataset_dir) + '</span><div style="margin-top:8px"><button class="btn primary sm" id="useMadeDatasetBtn">Use this dataset in Train →</button></div></div>';
     $('useMadeDatasetBtn').addEventListener('click', () => useMadeDataset(res.dataset_dir), {once: true});
     $('mdOut').dispatchEvent(new Event('change'));
     toast('Dataset created', 'ok');
@@ -1502,20 +1508,29 @@ function showTrainSubtab(view) {
   if (metrics) loadTrainingRuns();
   if (negative) loadNegativeSamples();
 }
+$('includeReviewedMissedIssues').addEventListener('change', () => {
+  preparedDataset = null;
+  $('datasetScan').textContent = 'Reviewed Missed Issues selection changed. Click Scan & prepare to rebuild the training-only virtual split.';
+});
+
 async function prepareTrainingDataset() {
   const parent_dir = $('datasetParent').value.trim();
   if (!parent_dir) { toast('Select a dataset parent folder first.', 'warn'); return; }
   const T = SET.TRAINING || {}, seed = Math.max(0, Number(T.Seed) || 42), validation_fraction = Number($('valFraction').value) || 0.2;
   const split_strategy = $('splitStrategy').value || 'image';
+  const include_reviewed_missed_issues = $('includeReviewedMissedIssues').checked;
   preparedDataset = null; $('datasetScan').textContent = 'Scanning dataset folders and preparing the selected virtual split…';
   try {
-    const res = await withBusy($('btnScanDatasets'), 'Scanning…', () => post('/api/v1/train/prepare', {parent_dir, validation_fraction, seed, split_strategy}));
+    const res = await withBusy($('btnScanDatasets'), 'Scanning…', () => post('/api/v1/train/prepare', {parent_dir, validation_fraction, seed, split_strategy, include_reviewed_missed_issues}));
     preparedDataset = res;
+    // Keep the durable source folder in the visible field. The generated
+    // virtual_merge cache is only a disposable preview and is never the training source.
+    if (res.source_parent) $('datasetParent').value = res.source_parent;
     const boundary = res.boundary_cleanup || {};
     $('datasetScan').innerHTML = '<div class="row" style="flex-wrap:wrap"><span class="chip good">' + res.sources.length + ' source dataset(s)</span><span class="chip">' + res.train_images + ' train images</span><span class="chip">' + res.val_images + ' validation images</span><span class="chip">' + res.classes.length + ' classes</span></div>'
       + '<div class="scroll" style="margin-top:8px"><table><thead><tr><th>Source dataset</th><th>Split</th><th>Images</th><th>Train</th><th>Val</th><th>Active classes (folder-level)</th><th>Verified absent</th></tr></thead><tbody>'
       + res.sources.map(src => '<tr><td>' + esc(src.dataset.split(/[\\/]/).slice(-1)[0]) + '</td><td>' + esc(src.split || '—') + '</td><td>' + src.images + '</td><td>' + src.train_images + '</td><td>' + src.val_images + '</td><td>' + esc((src.active_classes || []).join(', ')) + '</td><td>' + esc((src.known_absent_classes || []).join(', ') || '—') + '</td></tr>').join('') + '</tbody></table></div>'
-      + '<div class="hint">Split strategy: <b>' + esc(res.split_strategy_label || res.split_strategy) + '</b> · Folder-level supervision groups: ' + ((res.folder_level_supervision && res.folder_level_supervision.group_count) || 0) + '. Active classes are derived from each folder’s labelled-class union; no per-image mask entry is required. Boundary cleanup: ' + (boundary.rows_removed || 0) + ' rows removed · ' + (boundary.label_files_modified || 0) + ' label files modified · ' + (boundary.images_removed || 0) + ' images removed and backed up. Explicit negative samples: ' + (res.negative_images || 0) + ' (' + (res.negative_train_images || 0) + ' train / ' + (res.negative_val_images || 0) + ' validation). Split seed: ' + res.seed + ' · validation target: ' + Math.round(res.validation_fraction * 100) + '%.</div>'
+      + '<div class="hint">Split strategy: <b>' + esc(res.split_strategy_label || res.split_strategy) + '</b> · Folder-level supervision groups: ' + ((res.folder_level_supervision && res.folder_level_supervision.group_count) || 0) + '. Active classes are derived from each folder’s labelled-class union; no per-image mask entry is required. Boundary cleanup: ' + (boundary.rows_removed || 0) + ' rows removed · ' + (boundary.label_files_modified || 0) + ' label files modified · ' + (boundary.images_removed || 0) + ' images removed and backed up. Explicit negative samples: ' + (res.negative_images || 0) + ' (' + (res.negative_train_images || 0) + ' train / ' + (res.negative_val_images || 0) + ' validation). Reviewed Missed Issues: ' + (res.reviewed_missed_issues_images || 0) + ' training-only image(s); never used for validation. Split seed: ' + res.seed + ' · validation target: ' + Math.round(res.validation_fraction * 100) + '%.</div>'
       + (res.validation_warning ? '<div class="banner warn">' + esc(res.validation_warning) + '</div>' : '')
       + (res.negative_split_warnings && res.negative_split_warnings.length ? '<div class="banner warn">' + esc(res.negative_split_warnings.join(' ')) + '</div>' : '');
     toast('Dataset split prepared', 'ok');
@@ -1543,15 +1558,35 @@ async function startTraining() {
   if (trainBusy) return;
   if (!preparedDataset || preparedDataset.data_yaml == null) { toast('Scan and prepare the selected dataset folder first.', 'warn'); return; }
   const selectedSplit = $('splitStrategy').value || 'image';
-  if ((preparedDataset.split_strategy || 'image') !== selectedSplit) { toast('The split strategy changed after the dataset was prepared. Click Scan & prepare again before training.', 'warn', 7000); return; }
-  const data_yaml = preparedDataset.data_yaml, prepared_dataset_dir = preparedDataset.dataset_dir || null;
   const T = SET.TRAINING || {}, [h, w] = $('tileProfile').value.split('x').map(Number);
+  const validation_fraction = Number($('valFraction').value) || 0.2;
+  const split_seed = Math.max(0, Number(T.Seed) || 42);
+  if ((preparedDataset.split_strategy || 'image') !== selectedSplit) { toast('The split strategy changed after the dataset was prepared. Click Scan & prepare again before training.', 'warn', 7000); return; }
+  if (Boolean(preparedDataset.reviewed_missed_issues_included) !== $('includeReviewedMissedIssues').checked) { toast('The Reviewed Missed Issues selection changed after scanning. Click Scan & prepare again before training.', 'warn', 7000); return; }
+  if (Math.abs(Number(preparedDataset.validation_fraction ?? 0.2) - validation_fraction) > 1e-9 || Number(preparedDataset.seed ?? 42) !== split_seed) {
+    toast('The validation percentage or split seed changed after scanning. Click Scan & prepare again before training.', 'warn', 7000); return;
+  }
+  // Always send the durable source parent. The preview virtual_merge folder is disposable;
+  // the worker creates a fresh, job-owned merge so retries cannot reuse an expired data.yaml.
+  const dataset_parent = $('datasetParent').value.trim() || String(preparedDataset.source_parent || '').trim();
+  if (!dataset_parent) { toast('Select the original Datasets parent folder, not a virtual_merge cache path.', 'warn'); return; }
+  if (/(?:^|[\\/])cache[\\/]datasets[\\/]virtual_merge_/i.test(dataset_parent)) {
+    toast('This is a temporary prepared cache, not the source dataset. Select the original Training Data\\Datasets folder and scan again.', 'warn', 8000);
+    return;
+  }
+  const prepared_dataset_dir = preparedDataset.dataset_dir || null;
+  const include_reviewed_missed_issues = $('includeReviewedMissedIssues').checked;
   trainBusy = true; activeTrainingJobId = null; $('btnCancelTraining').disabled = true; $('btnCancelTraining').textContent = 'Cancel training safely';
   $('trainLog').innerHTML = ''; const t0 = Date.now(), timer = setInterval(() => { $('trainElapsed').textContent = Math.floor((Date.now() - t0) / 1000) + ' s'; }, 1000);
   $('trainBar').classList.add('indet'); trainState('Preparing…', 's-warn'); $('trainElapsed').textContent = '0 s';
   let requestFinished = false, startMessageWritten = false, liveState = null;
-  const trainRequest = post('/api/v1/train', {data_yaml, prepared_dataset_dir,
-    prepared_dataset_summary: preparedDataset, imgsz_h: h, imgsz_w: w});
+  const trainRequest = post('/api/v1/train', {
+    dataset_parent,
+    prepared_dataset_dir,
+    prepared_dataset_summary: {...preparedDataset, source_parent: preparedDataset.source_parent || dataset_parent},
+    validation_fraction, split_seed, split_strategy: selectedSplit, include_reviewed_missed_issues,
+    imgsz_h: h, imgsz_w: w
+  });
   trainRequest.then(() => { requestFinished = true; }, () => { requestFinished = true; });
   try {
     while (!requestFinished) {
@@ -1949,7 +1984,7 @@ function restoreModuleDimensionPreferences() {
   $('moduleDimensionRows').querySelectorAll('.module-dimension-row[data-extra="1"]').forEach(row => { row.hidden = value.multiple !== true; });
   if (value.enabled && !$('moduleDimensionRows').children.length) addModuleDimensionRow();
 }
-const D = {list: [], assets: [], assetIndex: -1, currentAssetPath: '', jobId: null, sourceWidth: 0, sourceHeight: 0, scaleX: 1, scaleY: 1, sel: null, img: null, dirty: false, running: false, rej: true, names: true, enh: false, classes: [], manSeq: 1, moduleDimensions: []};
+const D = {list: [], assets: [], assetIndex: -1, currentAssetPath: '', jobId: null, imageDetectionZip: null, sourceWidth: 0, sourceHeight: 0, scaleX: 1, scaleY: 1, sel: null, img: null, dirty: false, running: false, rej: true, names: true, enh: false, classes: [], manSeq: 1, moduleDimensions: []};
 const dC = $('detectCanvas'), dX = dC.getContext('2d');
 const VD = new View($('detWrap'), dC, v => { $('zoomD').textContent = Math.round(v.s * 100) + '%'; drawDetect(); });
 async function loadDetClasses(weightsPath = '') {
@@ -2073,7 +2108,8 @@ async function runDetection() {
   try { moduleDimensionConfig = collectModuleDimensionConfig(); }
   catch (error) { toast(error.message, 'warn'); $('useModuleDimensions').focus(); return; }
   saveModuleDimensionPreferences();
-  const t0 = Date.now(); D.running = true; D.jobId = null;
+  const t0 = Date.now(); D.running = true; D.jobId = null; D.imageDetectionZip = null;
+  $('btnImageDetectionZip').hidden = true; $('imageDetectionZipCount').textContent = '';
   $('btnDetect').disabled = true; $('btnCancelDetection').disabled = true; $('btnCancelDetection').textContent = 'Cancel detection safely';
   const timer = setInterval(() => { $('detElapsed').textContent = Math.floor((Date.now() - t0) / 1000) + ' s'; }, 1000);
   $('detElapsed').textContent = '0 s'; $('detBusy').hidden = false; $('detEmpty').hidden = true;
@@ -2104,6 +2140,14 @@ async function runDetection() {
     }
     const res = job.result;
     if (!res || !Array.isArray(res.assets) || !res.assets.length) throw new Error('Inference finished without returning any image results.');
+    D.imageDetectionZip = res.image_detection_zip || null;
+    if (D.imageDetectionZip && D.imageDetectionZip.download_url) {
+      $('btnImageDetectionZip').hidden = false;
+      $('imageDetectionZipCount').textContent = '(' + Number(D.imageDetectionZip.image_count || 0) + ')';
+      $('btnImageDetectionZip').title = 'Download ' + (D.imageDetectionZip.file_name || 'image detections ZIP') +
+        '; ' + Number(D.imageDetectionZip.image_count || 0) + ' original image(s) + ' + Number(D.imageDetectionZip.annotated_image_count || 0) + ' annotated image(s), ' +
+        Number(D.imageDetectionZip.detection_count || 0) + ' detection(s). Originals are byte-identical; annotated copies retain verified EXIF/GPS/ICC/XMP metadata.';
+    }
     if (Array.isArray(res.classes) && res.classes.length) {
       D.classes = res.classes;
       $('detClass').innerHTML = D.classes.map(c => '<option value="' + c.index + '">' + esc(c.display_name || c.name) + '</option>').join('');
@@ -2137,8 +2181,12 @@ async function runDetection() {
       ? ' · ' + Number(res.anomaly_image_count || 0) + ' anomalous image(s) copied to ' + res.anomaly_output_folder
       : '';
     const copyWarnings = Number(res.anomaly_copy_errors || 0) ? ' · ' + res.anomaly_copy_errors + ' image copy error(s)' : '';
-    $('detectOut').textContent = res.detection_count + ' detections across ' + (mode === 'orthomosaic_with_raw_fallback' ? res.asset_count + ' result layer(s)' : res.asset_count + ' image(s)') + ' · ' + processingSummary + registrationSummary + copySummary + copyWarnings + (res.error ? ' · ' + res.error : '');
-    toast(res.detection_count + ' detection(s) found' + (res.anomaly_output_folder ? '; ' + (res.anomaly_image_count || 0) + ' anomalous image(s) copied' : ''), res.detection_count ? 'ok' : 'info');
+    const imageZipSummary = D.imageDetectionZip
+      ? ' · Downloadable image ZIP: ' + D.imageDetectionZip.file_name + ' (' + D.imageDetectionZip.image_count + ' original + ' + (D.imageDetectionZip.annotated_image_count || 0) + ' annotated image(s), EXIF/GPS preserved)'
+      : (res.image_detection_zip_error ? ' · Image ZIP could not be prepared: ' + res.image_detection_zip_error : '');
+    $('detectOut').textContent = res.detection_count + ' detections across ' + (mode === 'orthomosaic_with_raw_fallback' ? res.asset_count + ' result layer(s)' : res.asset_count + ' image(s)') + ' · ' + processingSummary + registrationSummary + copySummary + copyWarnings + imageZipSummary + (res.error ? ' · ' + res.error : '');
+    toast(res.detection_count + ' detection(s) found' + (D.imageDetectionZip ? '; original and annotated detected images are ready to download as ' + D.imageDetectionZip.file_name : '') + (res.anomaly_output_folder ? '; ' + (res.anomaly_image_count || 0) + ' anomalous image(s) copied' : ''), res.detection_count ? 'ok' : 'info');
+    if (res.image_detection_zip_error) toast('Detected images were not packaged: ' + res.image_detection_zip_error, 'warn');
   } catch (e) {
     $('detectOut').textContent = 'Error: ' + e.message; toast('Detection failed: ' + e.message, 'err');
     if (!D.img) $('detEmpty').hidden = false;
@@ -2227,6 +2275,21 @@ async function saveMissedIssueToTraining() {
     button.disabled = false; button.textContent = 'Add existing drawn box to Reviewed Missed Issues';
     toast('Could not add missed issue: ' + error.message, 'err', 7000);
   }
+}
+
+function downloadImageDetectionZip() {
+  if (!D.jobId || !D.imageDetectionZip || !D.imageDetectionZip.download_url) {
+    toast('A downloadable detected-image ZIP is not available for this inference run.', 'warn');
+    return;
+  }
+  // The server validates the job/project/export path and supplies a safe filename.
+  const link = document.createElement('a');
+  link.href = '/api/v1/detect/' + encodeURIComponent(D.jobId) + '/export-image-zip';
+  link.download = D.imageDetectionZip.file_name || 'image_detections.zip';
+  link.rel = 'noopener';
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
 }
 
 async function exportGeoJSON() {

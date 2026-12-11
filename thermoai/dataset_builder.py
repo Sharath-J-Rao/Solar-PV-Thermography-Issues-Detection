@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 import math
 import re
+import shutil
+from uuid import uuid4
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -16,8 +18,8 @@ from shapely.strtree import STRtree
 
 from .geo import GeoError
 from .georeference import write_png_georeference
-from .ingest import IngestError, inspect_asset, read_raster_window
-from .inference import _pad_tile, _to_rgb_uint8
+from .ingest import IngestError, inspect_asset
+from .inference import _open_asset_window_reader, _pad_tile, _to_rgb_uint8
 from .tiling import make_tile_windows
 
 
@@ -71,7 +73,7 @@ def _polygon_parts(geometry: Any) -> list[Any]:
     return []
 
 
-def build_dataset_from_geojson(
+def _build_dataset_from_geojson_impl(
     tif_path: str | Path,
     geojson_path: str | Path,
     out_dir: str | Path,
@@ -101,8 +103,8 @@ def build_dataset_from_geojson(
         raise DatasetBuildError(f"Issue GeoJSON not found: {geojson_path}")
     if tile_width < 64 or tile_height < 64:
         raise DatasetBuildError("tile_width and tile_height must be at least 64 px")
-    if not math.isfinite(overlap) or not 0.0 <= overlap < 1.0:
-        raise DatasetBuildError("overlap must be finite and between 0 (inclusive) and 1 (exclusive)")
+    if not math.isfinite(overlap) or not 0.0 <= overlap <= 0.8:
+        raise DatasetBuildError("overlap must be finite and between 0% and 80%")
     if not math.isfinite(min_area_px) or min_area_px <= 0:
         raise DatasetBuildError("min_area_px must be finite and greater than zero")
     if include_background_tiles:
@@ -129,9 +131,9 @@ def build_dataset_from_geojson(
 
     width, height = int(info.width), int(info.height)
     taxonomy = canonical_class_taxonomy()
-    taxonomy_classes = sorted(taxonomy["classes"], key=lambda item: int(item["class_id"]))
+    taxonomy_classes = sorted(taxonomy["classes"], key=lambda item: int(item["model_index"]))
     names = [item["name"] for item in taxonomy_classes]
-    name_to_index = {name: index for index, name in enumerate(names)}
+    name_to_index = {str(item["name"]): int(item["model_index"]) for item in taxonomy_classes}
     class_by_id = {int(item["class_id"]): item for item in taxonomy_classes}
 
     # Preserve original feature boundaries. Two adjacent defects are never unioned.
@@ -240,6 +242,22 @@ def build_dataset_from_geojson(
     # STRtree avoids checking every defect against every tile on large orthomosaics.
     indexed_geometries = [item[4] for item in feature_polygons]
     spatial_index = STRtree(indexed_geometries)
+    # Estimate the full grid before materialising it so an accidental high-overlap
+    # setting cannot allocate an excessive number of windows on a large orthomosaic.
+    step_x = max(1, int(round(tile_width * (1.0 - overlap))))
+    step_y = max(1, int(round(tile_height * (1.0 - overlap))))
+    def axis_window_count(length: int, extent: int, step: int) -> int:
+        if length <= extent:
+            return 1
+        regular = (length - extent) // step + 1
+        last = length - extent
+        return regular + (1 if (regular - 1) * step != last else 0)
+    estimated_windows = axis_window_count(width, tile_width, step_x) * axis_window_count(height, tile_height, step_y)
+    if estimated_windows > 50000:
+        raise DatasetBuildError(
+            f"The selected tile profile and overlap would create {estimated_windows:,} tiles "
+            "(limit 50,000). Reduce overlap or choose a larger tile profile."
+        )
     windows = make_tile_windows(width, height, overlap_fraction=overlap,
                                 tile_width=tile_width, tile_height=tile_height)
     stem = re.sub(r"[^A-Za-z0-9._-]+", "_", tif_path.stem) or "orthomosaic"
@@ -251,110 +269,125 @@ def build_dataset_from_geojson(
     labels_dir.mkdir(parents=True)
 
     mapping = [
-        {"model_index": index, "class_id": int(item["class_id"]), "name": item["name"],
+        {"model_index": int(item["model_index"]), "class_id": int(item["class_id"]), "name": item["name"],
          "display_name": item["display_name"], "color": item["color"], "group": item["group"]}
-        for index, item in enumerate(taxonomy_classes)
+        for item in taxonomy_classes
     ]
     tile_records: list[dict[str, Any]] = []
     saved_tiles = saved_labels = negative_tiles = 0
     skipped_partial_tile_labels = 0
-    for window in windows:
-        tile_extent = box(window.x_off, window.y_off,
-                          window.x_off + window.width, window.y_off + window.height)
-        lines: list[str] = []
-        feature_ids: list[str] = []
-        tile_source_classes: set[str] = set()
-        tile_training_classes: set[str] = set()
-        partial_issue_in_tile = False
-        # Shapely 2 STRtree returns indices; sort to retain source-feature order deterministically.
-        candidate_indices = sorted(int(index) for index in spatial_index.query(tile_extent, predicate="intersects"))
-        for index in candidate_indices:
-            class_index, source_class_index, source_class_name, feature_id, polygon = feature_polygons[index]
-            # Never convert a defect clipped by a tile/image edge into a smaller,
-            # misleading bounding box. Keep the object only in tiles that contain
-            # the complete source polygon; overlapping neighbouring tiles can still
-            # provide a complete view of the same issue.
-            if not tile_extent.covers(polygon):
-                skipped_partial_tile_labels += 1
-                partial_issue_in_tile = True
-                continue
-            for component in _polygon_parts(polygon):
-                if component.area < min_area_px:
-                    continue
-                minimum_rectangle = component.minimum_rotated_rectangle
-                if minimum_rectangle.geom_type != "Polygon":
-                    continue
-                corners = list(minimum_rectangle.exterior.coords)[:4]
-                if len(corners) != 4:
-                    continue
-                # The minimum rotated rectangle can protrude beyond a tile even when
-                # the original polygon is contained. Reject it rather than clamp and
-                # create a truncated, misleading label at the image boundary.
-                eps = 1e-7
-                if any(
-                    px < window.x_off - eps or px > window.x_off + window.width + eps
-                    or py < window.y_off - eps or py > window.y_off + window.height + eps
-                    for px, py in corners
-                ):
+    partial_tile_ids: set[str] = set()
+    assigned_feature_ids: set[str] = set()
+    all_feature_ids = {item[3] for item in feature_polygons}
+    # Reuse the inference reader so every tile uses one asset-wide display range.
+    # It also applies embedded palettes and handles one/two/three/four-band inputs consistently.
+    with _open_asset_window_reader(tif_path, info) as (read_window, value_range):
+        for window in windows:
+            tile_extent = box(window.x_off, window.y_off,
+                              window.x_off + window.width, window.y_off + window.height)
+            lines: list[str] = []
+            feature_ids: list[str] = []
+            tile_source_classes: set[str] = set()
+            tile_training_classes: set[str] = set()
+            partial_issue_in_tile = False
+            # Shapely 2 STRtree returns indices; sort to retain source-feature order deterministically.
+            candidate_indices = sorted(int(index) for index in spatial_index.query(tile_extent, predicate="intersects"))
+            for index in candidate_indices:
+                class_index, source_class_index, source_class_name, feature_id, polygon = feature_polygons[index]
+                # Never convert a defect clipped by a tile/image edge into a smaller,
+                # misleading bounding box. Keep the object only in tiles that contain
+                # the complete source polygon; overlapping neighbouring tiles can still
+                # provide a complete view of the same issue.
+                if not tile_extent.covers(polygon):
                     skipped_partial_tile_labels += 1
                     partial_issue_in_tile = True
                     continue
-                normalized = []
-                for px, py in corners:
-                    nx = (px - window.x_off) / window.tile_width
-                    ny = (py - window.y_off) / window.tile_height
-                    if not (-eps <= nx <= 1.0 + eps and -eps <= ny <= 1.0 + eps):
-                        normalized = []
-                        break
-                    normalized.extend((f"{min(1.0, max(0.0, nx)):.6f}", f"{min(1.0, max(0.0, ny)):.6f}"))
-                if len(normalized) != 8:
-                    skipped_partial_tile_labels += 1
-                    partial_issue_in_tile = True
-                    continue
-                # Exactly 9 fields: class index + four (x,y) pairs.
-                lines.append(f"{class_index} " + " ".join(normalized))
-                feature_ids.append(feature_id)
-                tile_source_classes.add(source_class_name)
-                tile_training_classes.add(names[class_index])
+                for component in _polygon_parts(polygon):
+                    if component.area < min_area_px:
+                        continue
+                    minimum_rectangle = component.minimum_rotated_rectangle
+                    if minimum_rectangle.geom_type != "Polygon":
+                        continue
+                    corners = list(minimum_rectangle.exterior.coords)[:4]
+                    if len(corners) != 4:
+                        continue
+                    # The minimum rotated rectangle can protrude beyond a tile even when
+                    # the original polygon is contained. Reject it rather than clamp and
+                    # create a truncated, misleading label at the image boundary.
+                    eps = 1e-7
+                    if any(
+                        px < window.x_off - eps or px > window.x_off + window.width + eps
+                        or py < window.y_off - eps or py > window.y_off + window.height + eps
+                        for px, py in corners
+                    ):
+                        skipped_partial_tile_labels += 1
+                        partial_issue_in_tile = True
+                        continue
+                    normalized = []
+                    for px, py in corners:
+                        nx = (px - window.x_off) / window.tile_width
+                        ny = (py - window.y_off) / window.tile_height
+                        if not (-eps <= nx <= 1.0 + eps and -eps <= ny <= 1.0 + eps):
+                            normalized = []
+                            break
+                        normalized.extend((f"{min(1.0, max(0.0, nx)):.6f}", f"{min(1.0, max(0.0, ny)):.6f}"))
+                    if len(normalized) != 8:
+                        skipped_partial_tile_labels += 1
+                        partial_issue_in_tile = True
+                        continue
+                    # Exactly 9 fields: class index + four (x,y) pairs.
+                    lines.append(f"{class_index} " + " ".join(normalized))
+                    feature_ids.append(feature_id)
+                    tile_source_classes.add(source_class_name)
+                    tile_training_classes.add(names[class_index])
 
-        # A tile containing any cropped part of an issue is omitted entirely;
-        # partial defects must never be treated as unlabelled background.
-        if partial_issue_in_tile:
-            continue
-        if not lines:
-            continue
-        raw, valid = read_raster_window(tif_path, window.x_off, window.y_off, window.width, window.height)
-        rgb = _pad_tile(_to_rgb_uint8(raw, valid), window)
-        image_name = f"{stem}_{window.tile_id}.png"
-        image_path = images_dir / image_name
-        Image.fromarray(rgb).save(image_path, format="PNG", optimize=True)
-        georef = write_png_georeference(image_path, source_transform, info.crs, window.x_off, window.y_off)
-        label_path = labels_dir / f"{stem}_{window.tile_id}.txt"
-        label_path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
-        saved_tiles += 1
-        saved_labels += len(lines)
-        if not lines:
-            negative_tiles += 1
-        tile_records.append({
-            "tile_id": window.tile_id, "image": f"images/{image_name}", "label": f"labels/{label_path.name}",
-            "x_off": window.x_off, "y_off": window.y_off,
-            "valid_width": window.width, "valid_height": window.height,
-            "output_width": window.tile_width, "output_height": window.tile_height,
-            "labels": len(lines), "feature_ids": feature_ids,
-            "source_classes": sorted(tile_source_classes),
-            "training_classes": sorted(tile_training_classes),
-            "georeference": georef,
-        })
+            # A tile containing any cropped part of an issue is omitted entirely;
+            # partial defects must never be treated as unlabelled background.
+            if partial_issue_in_tile:
+                partial_tile_ids.add(window.tile_id)
+                continue
+            if not lines:
+                continue
+            raw, valid = read_window(window.x_off, window.y_off, window.width, window.height)
+            rgb = _pad_tile(_to_rgb_uint8(raw, valid, value_range=value_range), window)
+            image_name = f"{stem}_{window.tile_id}.png"
+            image_path = images_dir / image_name
+            Image.fromarray(rgb).save(image_path, format="PNG", optimize=True)
+            georef = write_png_georeference(image_path, source_transform, info.crs, window.x_off, window.y_off)
+            label_path = labels_dir / f"{stem}_{window.tile_id}.txt"
+            label_path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+            saved_tiles += 1
+            assigned_feature_ids.update(feature_ids)
+            saved_labels += len(lines)
+            if not lines:
+                negative_tiles += 1
+            tile_records.append({
+                "tile_id": window.tile_id, "image": f"images/{image_name}", "label": f"labels/{label_path.name}",
+                "x_off": window.x_off, "y_off": window.y_off,
+                "valid_width": window.width, "valid_height": window.height,
+                "output_width": window.tile_width, "output_height": window.tile_height,
+                "labels": len(lines), "feature_ids": feature_ids,
+                "source_classes": sorted(tile_source_classes),
+                "training_classes": sorted(tile_training_classes),
+                "georeference": georef,
+            })
 
     if saved_tiles == 0:
-        raise DatasetBuildError("No tile intersected any issue with enough area; nothing was written")
+        raise DatasetBuildError(
+            "No usable training tiles were produced. The issue polygons may be too small, outside the raster, "
+            "or clipped by every candidate tile. Increase overlap, choose a different tile profile, or review "
+            "the GeoJSON CRS and issue geometry. "
+            f"Tiles considered: {len(windows)}; tiles blocked by partial issues: {len(partial_tile_ids)}; "
+            f"features without a complete tile: {len(all_feature_ids - assigned_feature_ids)}."
+        )
 
-    yaml_names = "\n".join(f"  {item['model_index']}: {item['name']}" for item in mapping)
+    yaml_names = "\n".join(f"  {item['model_index']}: {json.dumps(item['name'], ensure_ascii=False)}" for item in mapping)
     data_yaml_path = dataset_dir / "data.yaml"
     data_yaml_path.write_text(
-        "# Generated by Solar PV Thermography Detection App v2.1.10.16 All 41 configured QC classes are retained.\n"
+        "# Generated by Solar PV Thermography Detection App v2.1.10.19. All 41 configured QC classes are retained.\n"
         "# Training/validation are prepared by the Train workspace; do not use this single-folder YAML directly for final metrics.\n"
-        f"path: {dataset_dir.resolve().as_posix()}\ntrain: images\nval: images\nnc: {len(mapping)}\nnames:\n{yaml_names}\n",
+        f"path: {json.dumps(dataset_dir.resolve().as_posix(), ensure_ascii=False)}\n"
+        f"train: images\nval: images\nnc: {len(mapping)}\nnames:\n{yaml_names}\n",
         encoding="utf-8",
     )
     try:
@@ -423,7 +456,15 @@ def build_dataset_from_geojson(
             "coldspot_excluded": True,
             "feature_mapping": feature_class_mappings,
         },
-        "tiles_written": saved_tiles, "positive_label_instances": saved_labels,
+        "input_geojson_features": len(features),
+        "valid_polygon_features": len(all_feature_ids),
+        "tiles_considered": len(windows),
+        "tiles_written": saved_tiles,
+        "tiles_omitted_due_to_partial_issues": len(partial_tile_ids),
+        "partial_tile_ids": sorted(partial_tile_ids),
+        "features_without_any_complete_tile": sorted(all_feature_ids - assigned_feature_ids),
+        "features_with_complete_tile": sorted(assigned_feature_ids),
+        "positive_label_instances": saved_labels,
         "negative_tiles_written": negative_tiles, "tiles": tile_records,
         "skipped_invalid_features": skipped_invalid,
         "skipped_non_polygon_features": skipped_non_polygon,
@@ -431,12 +472,21 @@ def build_dataset_from_geojson(
         "adjacent_feature_policy": "Independent GeoJSON features are not unioned; neighbouring defects preserve their own class index and OBB row.",
         "crs_policy": "Issue coordinates are transformed to orthomosaic native CRS before pixel mapping. PNG tiles preserve the source CRS and per-tile affine transform through .pgw, .prj and GDAL PAM .aux.xml sidecars.",
         "gsd_policy": "Source GSD is recorded in metres per pixel where CRS units permit; imagery is never resampled or normalized to a common GSD.",
+        "tile_rgb_conversion": "Shared inference asset-wide display range; embedded single-band palettes are expanded to RGB; source pixels are not resampled.",
+        "tile_display_value_range": list(value_range) if value_range is not None else None,
     }
     (dataset_dir / "export_manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
     return {
         "dataset_dir": str(dataset_dir.resolve()), "data_yaml": str(data_yaml_path.resolve()),
-        "tiles_written": saved_tiles, "label_instances_written": saved_labels,
+        "input_geojson_features": len(features),
+        "valid_polygon_features": len(all_feature_ids),
+        "tiles_considered": len(windows),
+        "tiles_written": saved_tiles,
+        "tiles_omitted_due_to_partial_issues": len(partial_tile_ids),
+        "features_without_any_complete_tile": sorted(all_feature_ids - assigned_feature_ids),
+        "features_with_complete_tile": sorted(assigned_feature_ids),
+        "label_instances_written": saved_labels,
         "negative_tiles_written": negative_tiles, "classes": [item["display_name"] for item in taxonomy_classes],
         "classes_used": [item["name"] for item in taxonomy_classes if item["name"] in classes_used],
         "source_classes_used": [item["name"] for item in taxonomy_classes if item["name"] in source_classes_used],
@@ -448,3 +498,215 @@ def build_dataset_from_geojson(
         "skipped_non_polygon_features": skipped_non_polygon,
         "skipped_partial_tile_labels": skipped_partial_tile_labels,
     }
+
+def _validate_staged_dataset(dataset_dir: Path, result: dict[str, Any]) -> dict[str, Any]:
+    """Validate the generated YOLO-OBB package before its final folder is published.
+
+    This is a production build gate, not a test-suite invocation. It checks the
+    exact files and labels generated by Make Dataset so partially written or
+    misconfigured folders are never promoted to a user-visible dataset.
+    """
+    import yaml
+    from PIL import Image
+    from .config import canonical_class_taxonomy
+
+    root = dataset_dir.resolve(strict=True)
+    yaml_path = root / "data.yaml"
+    manifest_path = root / "export_manifest.json"
+    if not yaml_path.is_file() or yaml_path.is_symlink():
+        raise DatasetBuildError("Make Dataset did not produce a safe data.yaml file.")
+    if not manifest_path.is_file() or manifest_path.is_symlink():
+        raise DatasetBuildError("Make Dataset did not produce its export manifest.")
+    try:
+        config = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise DatasetBuildError(f"Generated dataset metadata is invalid: {exc}") from exc
+    if not isinstance(config, dict) or not isinstance(manifest, dict):
+        raise DatasetBuildError("Generated dataset YAML/manifest has an invalid structure.")
+
+    taxonomy = canonical_class_taxonomy()
+    expected_names = [item["name"] for item in sorted(taxonomy["classes"], key=lambda item: int(item["model_index"]))]
+    configured_names = config.get("names")
+    if isinstance(configured_names, dict):
+        try:
+            configured_names = [configured_names[index] for index in sorted(configured_names, key=lambda key: int(key))]
+        except (KeyError, TypeError, ValueError) as exc:
+            raise DatasetBuildError("Generated data.yaml class names are not indexed consecutively from zero.") from exc
+    if int(config.get("nc", -1)) != len(expected_names) or configured_names != expected_names:
+        raise DatasetBuildError("Generated data.yaml does not match the canonical 41-class taxonomy and order.")
+    if str(config.get("train")) != "images" or str(config.get("val")) != "images":
+        raise DatasetBuildError("Generated data.yaml must point train and val to the staged images folder.")
+    yaml_root = Path(str(config.get("path") or "")).expanduser()
+    if not yaml_root.is_absolute() or yaml_root.resolve() != root:
+        raise DatasetBuildError("Generated data.yaml root does not resolve to the staged dataset directory.")
+
+    tiles = manifest.get("tiles")
+    if not isinstance(tiles, list) or len(tiles) != int(result.get("tiles_written", -1)):
+        raise DatasetBuildError("Export manifest tile count does not match the generated build summary.")
+    tile_ids: set[str] = set()
+    total_labels = 0
+    for tile in tiles:
+        if not isinstance(tile, dict):
+            raise DatasetBuildError("Export manifest contains an invalid tile record.")
+        tile_id = str(tile.get("tile_id") or "")
+        if not tile_id or tile_id in tile_ids:
+            raise DatasetBuildError("Export manifest contains a missing or duplicate tile ID.")
+        tile_ids.add(tile_id)
+
+        resolved_paths: dict[str, Path] = {}
+        for field in ("image", "label"):
+            relative = Path(str(tile.get(field) or ""))
+            if relative.is_absolute() or not relative.parts or any(part in {"..", ""} for part in relative.parts):
+                raise DatasetBuildError(f"Tile {tile_id} has an unsafe {field} path.")
+            candidate = root.joinpath(relative)
+            if candidate.is_symlink():
+                raise DatasetBuildError(f"Tile {tile_id} {field} path must not be a symbolic link.")
+            try:
+                resolved = candidate.resolve(strict=True)
+                resolved.relative_to(root)
+            except (OSError, ValueError, RuntimeError) as exc:
+                raise DatasetBuildError(f"Tile {tile_id} {field} file is missing or escapes the dataset folder.") from exc
+            if not resolved.is_file():
+                raise DatasetBuildError(f"Tile {tile_id} {field} path is not a regular file.")
+            resolved_paths[field] = resolved
+
+        expected_width = int(tile.get("output_width") or 0)
+        expected_height = int(tile.get("output_height") or 0)
+        if expected_width < 1 or expected_height < 1:
+            raise DatasetBuildError(f"Tile {tile_id} has invalid expected output dimensions.")
+        try:
+            with Image.open(resolved_paths["image"]) as image:
+                image.verify()
+            with Image.open(resolved_paths["image"]) as image:
+                if image.size != (expected_width, expected_height):
+                    raise DatasetBuildError(
+                        f"Tile {tile_id} image size {image.size} does not match expected "
+                        f"{expected_width}×{expected_height}."
+                    )
+                if image.format != "PNG":
+                    raise DatasetBuildError(f"Tile {tile_id} is not a PNG training image.")
+        except DatasetBuildError:
+            raise
+        except Exception as exc:
+            raise DatasetBuildError(f"Tile {tile_id} image cannot be decoded: {exc}") from exc
+
+        try:
+            label_lines = [line.strip() for line in resolved_paths["label"].read_text(encoding="utf-8-sig").splitlines() if line.strip()]
+        except (OSError, UnicodeDecodeError) as exc:
+            raise DatasetBuildError(f"Tile {tile_id} label file cannot be read: {exc}") from exc
+        if not label_lines:
+            raise DatasetBuildError(f"Positive tile {tile_id} has an empty OBB label file.")
+        if len(label_lines) != int(tile.get("labels", -1)):
+            raise DatasetBuildError(f"Tile {tile_id} label count does not match its manifest.")
+        for line_number, line in enumerate(label_lines, 1):
+            values = line.split()
+            if len(values) != 9:
+                raise DatasetBuildError(f"Tile {tile_id} label line {line_number} must contain class + 8 OBB coordinates.")
+            try:
+                class_index = int(values[0])
+                coordinates = [float(value) for value in values[1:]]
+            except ValueError as exc:
+                raise DatasetBuildError(f"Tile {tile_id} label line {line_number} is not numeric.") from exc
+            if not 0 <= class_index < len(expected_names):
+                raise DatasetBuildError(f"Tile {tile_id} label line {line_number} uses class index {class_index} outside 0–40.")
+            if not all(math.isfinite(value) and 0.0 <= value <= 1.0 for value in coordinates):
+                raise DatasetBuildError(f"Tile {tile_id} label line {line_number} contains non-finite or non-normalized coordinates.")
+        total_labels += len(label_lines)
+
+    if total_labels != int(result.get("label_instances_written", -1)):
+        raise DatasetBuildError("Generated OBB label total does not match the build summary.")
+    if total_labels != int(manifest.get("positive_label_instances", -1)):
+        raise DatasetBuildError("Generated OBB label total does not match export_manifest.json.")
+
+    validation = {
+        "passed": True,
+        "scope": "pre-promotion structural validation; no model training or tests executed",
+        "validated_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "tile_count": len(tiles),
+        "label_instance_count": total_labels,
+        "class_count": len(expected_names),
+        "image_files_decoded": len(tiles),
+        "label_files_parsed": len(tiles),
+    }
+    manifest["post_build_validation"] = validation
+    temporary_manifest = manifest_path.with_suffix(".json.tmp")
+    temporary_manifest.write_text(json.dumps(manifest, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
+    temporary_manifest.replace(manifest_path)
+    return validation
+
+
+def build_dataset_from_geojson(
+    tif_path: str | Path,
+    geojson_path: str | Path,
+    out_dir: str | Path,
+    *,
+    tile_width: int = 640,
+    tile_height: int = 512,
+    overlap: float = 0.2,
+    min_area_px: float = 4.0,
+    geojson_crs: str | None = None,
+    include_background_tiles: bool = False,
+    map_selected_classes_to_hotspot: bool = False,
+) -> dict[str, Any]:
+    """Build a dataset transactionally; no partial final folder is left after failure."""
+    import yaml
+
+    tif = Path(tif_path).expanduser().resolve()
+    output_parent = Path(out_dir).expanduser().resolve()
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", tif.stem) or "orthomosaic"
+    final_dir = output_parent / f"{stem}_dataset"
+    output_parent.mkdir(parents=True, exist_ok=True)
+    if final_dir.exists():
+        raise FileExistsError(
+            f"Output folder already exists: {final_dir}. Choose another folder or remove it first."
+        )
+
+    # A unique staging parent is on the same filesystem so folder promotion is atomic.
+    staging_parent = output_parent / f".{final_dir.name}.{uuid4().hex}.building"
+    staging_parent.mkdir(parents=False, exist_ok=False)
+    promoted = False
+    try:
+        result = _build_dataset_from_geojson_impl(
+            tif, geojson_path, staging_parent,
+            tile_width=tile_width, tile_height=tile_height, overlap=overlap,
+            min_area_px=min_area_px, geojson_crs=geojson_crs,
+            include_background_tiles=include_background_tiles,
+            map_selected_classes_to_hotspot=map_selected_classes_to_hotspot,
+        )
+        staged_dir = Path(result["dataset_dir"]).resolve()
+        if not staged_dir.is_dir():
+            raise DatasetBuildError("Dataset builder finished without producing its staging directory")
+        # Do not publish the dataset until every tile, OBB label, class index and
+        # generated path has been validated against the authoritative manifest.
+        result["post_build_validation"] = _validate_staged_dataset(staged_dir, result)
+        if final_dir.exists():
+            raise FileExistsError(f"Output folder appeared during the build: {final_dir}")
+        staged_dir.replace(final_dir)
+        promoted = True
+
+        # data.yaml must reference the final promoted location, not the temporary staging path.
+        yaml_path = final_dir / "data.yaml"
+        yaml_text = yaml_path.read_text(encoding="utf-8")
+        old_root = json.dumps(staged_dir.as_posix(), ensure_ascii=False)
+        new_root = json.dumps(final_dir.as_posix(), ensure_ascii=False)
+        yaml_text = yaml_text.replace(f"path: {old_root}\n", f"path: {new_root}\n", 1)
+        temporary_yaml = yaml_path.with_suffix(".yaml.tmp")
+        temporary_yaml.write_text(yaml_text, encoding="utf-8")
+        temporary_yaml.replace(yaml_path)
+        try:
+            promoted_config = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise DatasetBuildError(f"Promoted data.yaml could not be re-read: {exc}") from exc
+        if Path(str((promoted_config or {}).get("path") or "")).resolve() != final_dir.resolve():
+            raise DatasetBuildError("Promoted data.yaml does not reference the final dataset folder.")
+
+        result["dataset_dir"] = str(final_dir)
+        result["data_yaml"] = str(yaml_path.resolve())
+        return result
+    except Exception:
+        if promoted:
+            shutil.rmtree(final_dir, ignore_errors=True)
+        raise
+    finally:
+        shutil.rmtree(staging_parent, ignore_errors=True)

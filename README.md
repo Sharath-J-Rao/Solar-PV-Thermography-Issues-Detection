@@ -13,7 +13,7 @@ Local-first application for detecting and reviewing defects in drone thermal (IR
 - Three inference modes: raw thermal images (whole-image), orthomosaic GeoTIFF (overlapping tiles), and raw-image-primary with orthomosaic gap-fill
 - `.pt` and validated ONNX inference/export backends (CUDA with CPU fallback)
 - SQLite-backed projects, runs, detections, review events and lineage (schema v6)
-- Georeferenced GeoJSON export, module-dimension metadata, support bundles, backup/restore
+- Georeferenced GeoJSON export, images ZIP with metadata-preserving OBB-annotated copies, module-dimension metadata, support bundles, backup/restore
 
 ## Quick start (Windows)
 
@@ -40,8 +40,8 @@ python -m pytest -q
 
 ## Validation notice
 
-This release does not claim zero defects or production certification. Windows/CUDA training, vendor radiometry (DJI/FLIR/Sentera), native localization, backup/restore acceptance and field accuracy remain open gates. No tests were run for v2.1.10.16; see `docs/validation/VALIDATION_v2.1.10.16.md` and `STATUS.md`.
+This release does not claim zero defects or production certification. Windows/CUDA training, vendor radiometry (DJI/FLIR/Sentera), native localization, backup/restore acceptance and field accuracy remain open gates. No tests were run for v2.1.10.19; see `docs/validation/VALIDATION_v2.1.10.19.md` and `STATUS.md`.
 
 ## History
 
-Latest notes: `docs/release-notes/RELEASE_NOTES_v2.1.10.16.md`. Earlier releases are in `docs/release-notes/`.
+Latest notes: `docs/release-notes/RELEASE_NOTES_v2.1.10.19.md`. Earlier releases are in `docs/release-notes/`.
