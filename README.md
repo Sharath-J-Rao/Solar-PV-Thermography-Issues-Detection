@@ -4,7 +4,7 @@
 
 Local-first application for detecting and reviewing defects in drone thermal (IR) imagery of solar PV plants. It covers ingestion, annotation, YOLO26-OBB training, inference on raw thermal images and orthomosaics, human review, and georeferenced export.
 
-**Current release: v2.1.10.16** (Python >= 3.10, Windows-first launchers, loopback-only API)
+**Current release: v2.1.10.19** (Python >= 3.10, Windows-first launchers, loopback-only API)
 
 ## Features
 
