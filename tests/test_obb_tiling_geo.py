@@ -1,0 +1,107 @@
+import numpy as np
+import pytest
+from affine import Affine
+from thermoai.obb import xywha_to_polygon, polygon_to_xywha, polygon_iou, OBBDetection, deduplicate_detections, OBBError
+from thermoai.tiling import make_tile_windows, extract_padded_tile, extract_padded_tile_with_mask, map_model_polygon_to_source, tile_affine
+from thermoai.geo import polygon_area_m2, build_feature, GeoError
+
+
+def test_obb_round_trip_preserves_geometry():
+    p = xywha_to_polygon(100, 80, 50, 20, 0.3)
+    cx, cy, w, h, a = polygon_to_xywha(p)
+    p2 = xywha_to_polygon(cx, cy, w, h, a)
+    assert polygon_iou(p, p2) == pytest.approx(1.0, abs=1e-7)
+
+
+def test_obb_invalid_values_rejected():
+    with pytest.raises(OBBError):
+        xywha_to_polygon(0, 0, -1, 3, 0)
+
+
+def test_polygon_iou_and_dedup():
+    p1 = ((0,0),(10,0),(10,10),(0,10)); p2 = ((1,1),(11,1),(11,11),(1,11))
+    assert polygon_iou(p1,p2) > 0.6
+    dets = [OBBDetection(p1,0.9,0), OBBDetection(p2,0.8,0), OBBDetection(p2,0.7,1)]
+    assert len(deduplicate_detections(dets, iou_threshold=0.5, class_aware=True)) == 2
+
+
+def test_legacy_square_tile_windows_cover_raster_and_pad():
+    windows = make_tile_windows(1500, 700, tile_size=640, overlap_fraction=0.2)
+    assert windows[0].x_off == 0 and windows[0].y_off == 0
+    assert max(w.x_off + w.width for w in windows) == 1500
+    assert max(w.y_off + w.height for w in windows) == 700
+    arr = np.ones((300,400), dtype=np.uint16)
+    w = make_tile_windows(400,300,640,0.2)[0]
+    padded = extract_padded_tile(arr,w)
+    assert padded.shape == (640,640)
+    assert np.all(padded[:300,:400] == 1)
+    assert np.all(padded[300:,:] == 0)
+
+
+def test_native_640x512_tiles_are_rectangular_and_dtype_preserving():
+    src = np.arange(1000*900, dtype=np.uint16).reshape(1000,900)
+    windows = make_tile_windows(900,1000,overlap_fraction=0.2,tile_width=640,tile_height=512)
+    assert windows
+    for win in windows:
+        tile, mask = extract_padded_tile_with_mask(src, win)
+        assert tile.shape == (512,640)
+        assert tile.dtype == np.uint16
+        assert mask.shape == (512,640)
+        assert mask.sum() == win.width * win.height
+    assert max(w.x_off + w.width for w in windows) == 900
+    assert max(w.y_off + w.height for w in windows) == 1000
+
+
+def test_native_h30t_1280x1024_tiles_and_partial_edge_mask():
+    src = np.ones((700,1900,3), dtype=np.uint8)
+    win = make_tile_windows(1900,700,tile_width=1280,tile_height=1024,overlap_fraction=0.2)[-1]
+    tile, mask = extract_padded_tile_with_mask(src, win)
+    assert tile.shape == (1024,1280,3)
+    assert mask.shape == (1024,1280)
+    assert mask.sum() == win.width * win.height
+    assert mask.sum() < 1280 * 1024
+
+
+def test_tile_to_source_transform_handles_padding_and_scale():
+    win = make_tile_windows(1000,1000,640,0.2)[0]
+    model_poly = np.array([[10,20],[110,20],[110,120],[10,120]], dtype=float)
+    mapped = map_model_polygon_to_source(model_poly,win,scale_x=2,scale_y=2,pad_left=10,pad_top=20)
+    assert mapped.tolist() == [[0,0],[50,0],[50,50],[0,50]]
+
+
+def test_tile_affine_preserves_pixel_size_and_offsets_origin():
+    source = Affine(0.05,0,500000,0,-0.05,1500000)
+    win = make_tile_windows(2000,1200,tile_width=640,tile_height=512)[2]
+    transformed = tile_affine(source,win)
+    assert transformed.a == source.a and transformed.e == source.e
+    assert transformed.c == pytest.approx(source.c + win.x_off * source.a)
+    assert transformed.f == pytest.approx(source.f + win.y_off * source.e)
+
+
+def test_area_is_never_computed_in_geographic_crs():
+    pts = [[500000,1500000],[500010,1500000],[500010,1500010],[500000,1500010]]
+    with pytest.raises(GeoError, match='geographic CRS'):
+        polygon_area_m2(pts,'EPSG:4326')
+    assert polygon_area_m2(pts,'EPSG:32643') == pytest.approx(100.0)
+
+
+def test_geojson_polygon_is_closed_and_area_metric():
+    pts = [[500000,1500000],[500010,1500000],[500010,1500010],[500000,1500010]]
+    feature = build_feature(pts,'EPSG:32643',{'detection_id':'d1','delta_t_c':None})
+    ring = feature['geometry']['coordinates'][0]
+    assert ring[0] == ring[-1]
+    assert feature['properties']['area_m2'] == pytest.approx(100.0)
+    assert feature['properties']['area_crs'] == 'EPSG:32643'
+
+
+def test_nms_free_onnx_decode_preserves_close_predictions():
+    from thermoai.config import load_class_map
+    from thermoai.yolo26_obb import DEFAULT_CLASSES_PATH, decode_yolo26_obb_onnx_output
+
+    class_map = load_class_map(DEFAULT_CLASSES_PATH)
+    # Both rows represent nearby same-class objects. The NMS-free layout must not run NMS again.
+    raw = np.array([[[100, 100, 20, 18, 0.92, 1, 0.0],
+                     [119, 100, 20, 18, 0.89, 1, 0.0]]], dtype=np.float32)
+    detections = decode_yolo26_obb_onnx_output(raw, class_map=class_map, conf_thresh=0.2)
+    assert len(detections) == 2
+    assert [item.class_index for item in detections] == [1, 1]

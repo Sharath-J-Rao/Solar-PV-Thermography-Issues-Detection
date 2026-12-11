@@ -1,0 +1,214 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/schemas/thermo-feature-collection.schema.json",
+  "title": "Thermography GeoJSON FeatureCollection",
+  "type": "object",
+  "required": [
+    "type",
+    "metadata",
+    "features"
+  ],
+  "properties": {
+    "type": {
+      "const": "FeatureCollection"
+    },
+    "metadata": {
+      "type": "object",
+      "required": [
+        "schema_version",
+        "run_id",
+        "profile",
+        "crs"
+      ],
+      "properties": {
+        "schema_version": {
+          "type": "string",
+          "const": "1.0.0"
+        },
+        "run_id": {
+          "type": "string"
+        },
+        "profile": {
+          "const": "solar_pv_qc_full_taxonomy_v1"
+        },
+        "crs": {
+          "const": "EPSG:4326"
+        },
+        "model_hash": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "class_map_hash": {
+          "type": "string",
+          "pattern": "^[a-fA-F0-9]{64}$"
+        },
+        "runtime_provider": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "measurement_policy": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": true
+    },
+    "features": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "type",
+          "geometry",
+          "properties"
+        ],
+        "properties": {
+          "type": {
+            "const": "Feature"
+          },
+          "geometry": {
+            "type": "object",
+            "required": [
+              "type",
+              "coordinates"
+            ],
+            "properties": {
+              "type": {
+                "enum": [
+                  "Polygon",
+                  "MultiPolygon"
+                ]
+              },
+              "coordinates": {
+                "type": "array"
+              }
+            },
+            "additionalProperties": false
+          },
+          "properties": {
+            "type": "object",
+            "required": [
+              "detection_id",
+              "class_id",
+              "class_name",
+              "model_index",
+              "confidence",
+              "review_status",
+              "measurement_state"
+            ],
+            "properties": {
+              "detection_id": {
+                "type": "string"
+              },
+              "run_id": {
+                "type": "string"
+              },
+              "asset_id": {
+                "type": "string"
+              },
+              "class_id": {
+                "type": "integer"
+              },
+              "class_name": {
+                "type": "string"
+              },
+              "model_index": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 40
+              },
+              "model_class_name": {
+                "type": "string"
+              },
+              "confidence": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              },
+              "t_max_c": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "t_ref_c": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "delta_t_c": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "delta_t_norm_c": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "measurement_state": {
+                "enum": [
+                  "radiometric_calibrated",
+                  "palette_calibrated",
+                  "relative_only",
+                  "raw_dn",
+                  "unavailable"
+                ]
+              },
+              "measurement_quality": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "irradiance_w_m2": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "area_m2": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "area_crs": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "source_type": {
+                "type": "string"
+              },
+              "source_frame": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "review_status": {
+                "enum": [
+                  "needs_review",
+                  "confirmed",
+                  "rejected",
+                  "unclassified"
+                ]
+              }
+            },
+            "additionalProperties": true
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "additionalProperties": false
+}

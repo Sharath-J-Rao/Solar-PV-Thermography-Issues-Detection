@@ -1,0 +1,540 @@
+"""Annotation workspace backend: class taxonomy, orthomosaic tiling and dataset export.
+
+Tiles are rendered with the same functions the inference pipeline uses
+(`make_tile_windows`, `read_raster_window`, `_to_rgb_uint8`, `_pad_tile`), so a tile
+that is annotated is pixel-identical to a tile the detector later sees.
+"""
+from __future__ import annotations
+
+import json
+import math
+import re
+from bisect import bisect_right
+from datetime import datetime, timezone
+from functools import lru_cache
+from io import BytesIO
+from pathlib import Path
+from typing import Any
+
+from fastapi import APIRouter, HTTPException, Query
+from fastapi.responses import Response
+from pydantic import BaseModel, Field
+
+from .config import canonical_class_taxonomy
+
+
+def load_annotation_classes() -> dict[str, Any]:
+    """Backward-compatible access to the canonical 41-class taxonomy.
+
+    Older annotation callers use this function name. Keep one taxonomy parser
+    in thermoai.config and expose its canonical document here for compatibility.
+    """
+    return canonical_class_taxonomy()
+from .ingest import inspect_asset, read_asset_window
+from .tiling import TileWindow, make_tile_windows
+
+_TILE_ID = re.compile(r"^r(\d{4,})_c(\d{4,})$")
+
+
+class AnnotationError(ValueError):
+    pass
+
+
+# ---------------------------------------------------------------- tiling helpers
+
+@lru_cache(maxsize=8)
+def _inspect_cached(path: str, mtime_ns: int, size: int):
+    return inspect_asset(path)
+
+
+def _inspect(path: str):
+    p = Path(path)
+    try:
+        st = p.stat()
+    except OSError as exc:
+        raise AnnotationError(f"Cannot access asset: {exc}") from exc
+    return _inspect_cached(str(p), st.st_mtime_ns, st.st_size)
+
+
+@lru_cache(maxsize=4)
+def _grid(width: int, height: int, tw: int, th: int, overlap: float):
+    windows = tuple(make_tile_windows(width, height, overlap_fraction=overlap, tile_width=tw, tile_height=th))
+    xs = sorted({w.x_off for w in windows})
+    ys = sorted({w.y_off for w in windows})
+    return windows, xs, ys
+
+
+def _window(info, tile_id: str, tw: int, th: int, overlap: float) -> TileWindow:
+    m = _TILE_ID.match(tile_id)
+    windows, xs, ys = _grid(info.width, info.height, tw, th, overlap)
+    if not m:
+        raise AnnotationError(f"Invalid tile id: {tile_id}")
+    row, col = int(m.group(1)), int(m.group(2))
+    if row >= len(ys) or col >= len(xs):
+        raise AnnotationError(f"Tile {tile_id} is outside the {len(ys)}x{len(xs)} grid")
+    win = windows[row * len(xs) + col]
+    if win.tile_id != tile_id:  # defensive: grid order must match the id scheme
+        raise AnnotationError(f"Tile grid mismatch for {tile_id}")
+    return win
+
+
+def render_tile_png(path: str, win: TileWindow, *, kind: str | None = None) -> bytes:
+    from PIL import Image
+    from .inference import _pad_tile, _to_rgb_uint8
+
+    arr, valid = read_asset_window(path, win.x_off, win.y_off, win.width, win.height, kind=kind)
+    rgb = _pad_tile(_to_rgb_uint8(arr, valid), win)
+    buf = BytesIO()
+    Image.fromarray(rgb).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def render_overview_png(path: str, width: int, height: int, max_side: int) -> bytes:
+    """Render a bounded overview for either GeoTIFF/raster or ordinary image assets."""
+    from PIL import Image
+
+    scale = min(1.0, max_side / max(width, height))
+    ow, oh = max(1, round(width * scale)), max(1, round(height * scale))
+    source_path = Path(path)
+    if source_path.suffix.lower() in {".tif", ".tiff", ".btf"}:
+        import numpy as np
+        import rasterio
+        from rasterio.enums import Resampling
+        from .inference import _to_rgb_uint8
+
+        with rasterio.open(source_path) as ds:
+            indexes = [1, 2, 3] if ds.count >= 3 else [1]
+            data = ds.read(indexes=indexes, out_shape=(len(indexes), oh, ow),
+                           resampling=Resampling.nearest, masked=True)
+        valid = ~np.ma.getmaskarray(data)
+        preview = Image.fromarray(_to_rgb_uint8(np.asarray(data.data), valid))
+    else:
+        with Image.open(source_path) as source:
+            source.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+            preview = source.convert("RGB").copy()
+
+    buf = BytesIO()
+    preview.save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
+
+
+# ---------------------------------------------------------------- export
+
+class LabelIn(BaseModel):
+    class_id: int
+    points: list[list[float]]
+
+
+class ExportRequest(BaseModel):
+    asset_path: str = Field(min_length=1)
+    out_dir: str = Field(min_length=1)
+    tile_width: int = Field(default=640, ge=64, le=4096)
+    tile_height: int = Field(default=512, ge=64, le=4096)
+    overlap: float = Field(default=0.2, ge=0.0, le=0.5)
+    labels: list[LabelIn] = Field(default_factory=list, max_length=200000)
+    reviewed_tile_ids: list[str] = Field(default_factory=list, max_length=500000)
+    # These optional fields let the existing annotation exporter create a reviewed-miss
+    # source without introducing a second crop/label/YAML implementation.
+    training_only: bool = False
+    reviewed_missed_issues: bool = False
+    known_active_classes: list[int] = Field(default_factory=list, max_length=41)
+    review_annotation_id: str | None = Field(default=None, max_length=80)
+    single_tile_per_label: bool = False
+
+
+def _axis_hits(starts: list[int], size: int, total: int, lo: float, hi: float) -> list[int]:
+    hits = []
+    for i in range(bisect_right(starts, lo) - 1, -1, -1):
+        s = starts[i]
+        if s + size < hi:
+            break
+        if s + min(size, total - s) >= hi:
+            hits.append(i)
+    return hits
+
+
+def export_dataset(req: ExportRequest, taxonomy: dict[str, Any]) -> dict[str, Any]:
+    info = _inspect(req.asset_path)
+    W, H = info.width, info.height
+    by_id = {c["class_id"]: c for c in taxonomy["classes"]}
+    windows, xs, ys = _grid(W, H, req.tile_width, req.tile_height, req.overlap)
+    cols = len(xs)
+
+    for i, lab in enumerate(req.labels):
+        if lab.class_id not in by_id:
+            raise AnnotationError(f"Label {i + 1}: class_id {lab.class_id} is not in the annotation taxonomy")
+        if len(lab.points) != 4 or any(len(p) != 2 or not all(math.isfinite(v) for v in p) for p in lab.points):
+            raise AnnotationError(f"Label {i + 1}: expected 4 finite [x, y] corner points")
+
+    # Keep every export on the same full taxonomy index order. If each dataset
+    # only included classes observed in that orthomosaic, a parent-folder merge
+    # could silently mix class 0 from one site with a different class 0 at another.
+    taxonomy_classes = sorted(taxonomy["classes"], key=lambda item: int(item["model_index"]))
+    model_index = {int(item["class_id"]): int(item["model_index"]) for item in taxonomy_classes}
+    used = sorted({lab.class_id for lab in req.labels})
+    requested_active = sorted({int(value) for value in req.known_active_classes})
+    valid_indices = set(model_index.values())
+    if any(index not in valid_indices for index in requested_active):
+        raise AnnotationError("known_active_classes contains an index outside the canonical 41-class taxonomy.")
+    label_indices = {model_index[cid] for cid in used}
+    if req.training_only and not req.reviewed_missed_issues:
+        raise AnnotationError("Training-only annotation exports must be explicitly marked as reviewed missed issues.")
+    if req.reviewed_missed_issues and not req.training_only:
+        raise AnnotationError("Reviewed missed-issue sources must be training-only.")
+    if req.reviewed_missed_issues and not label_indices:
+        raise AnnotationError("A reviewed missed-issue dataset must contain at least one labelled issue.")
+    if requested_active and not label_indices.issubset(set(requested_active)):
+        raise AnnotationError("The active supervision mask does not include every label class in this export.")
+    if req.reviewed_missed_issues and len(requested_active) != 1:
+        raise AnnotationError("Each reviewed-missed-issue source must activate exactly its annotated class.")
+
+    from shapely.geometry import Polygon, box
+    per_tile: dict[int, list[tuple[int, list[list[float]]]]] = {}
+    partial_tile_indices: set[int] = set()
+    unassigned: list[dict[str, Any]] = []
+    for i, lab in enumerate(req.labels):
+        px = [p[0] for p in lab.points]
+        py = [p[1] for p in lab.points]
+        area = 0.5 * abs(sum(px[k] * py[(k + 1) % 4] - px[(k + 1) % 4] * py[k] for k in range(4)))
+        polygon = Polygon(lab.points)
+        reason = None
+        if not polygon.is_valid or polygon.area < 1.0:
+            reason = "degenerate or invalid OBB polygon"
+        else:
+            outside_source = min(px) < 0 or min(py) < 0 or max(px) > W or max(py) > H
+            if outside_source:
+                reason = "outside raster bounds; entire OBB discarded"
+            else:
+                cx = _axis_hits(xs, req.tile_width, W, min(px), max(px))
+                cy = _axis_hits(ys, req.tile_height, H, min(py), max(py))
+                if not cx or not cy:
+                    reason = "does not fit entirely inside any single tile"
+                else:
+                    candidates = [r * cols + c for r in cy for c in cx]
+                    if req.single_tile_per_label:
+                        # Select the tile with the greatest minimum edge margin around
+                        # this OBB. This prevents duplicate copies of one reviewer issue.
+                        center_x = sum(px) / len(px)
+                        center_y = sum(py) / len(py)
+                        def tile_margin(tile_index: int) -> tuple[float, float]:
+                            win = windows[tile_index]
+                            left = min(px) - win.x_off
+                            top = min(py) - win.y_off
+                            right = win.x_off + win.width - max(px)
+                            bottom = win.y_off + win.height - max(py)
+                            return (min(left, top, right, bottom), -abs(center_x - (win.x_off + win.width / 2)) - abs(center_y - (win.y_off + win.height / 2)))
+                        chosen = max(candidates, key=tile_margin)
+                        per_tile.setdefault(chosen, []).append((lab.class_id, lab.points))
+                    else:
+                        for tile_index in candidates:
+                            per_tile.setdefault(tile_index, []).append((lab.class_id, lab.points))
+
+            # Do not export a tile containing only a cropped fragment of this issue.
+            # Also suppress it when another valid issue is present on the same tile;
+            # otherwise the cropped fragment would become an unlabelled defect.
+            min_x, max_x = min(px), max(px)
+            min_y, max_y = min(py), max(py)
+            for r, y in enumerate(ys):
+                valid_h = min(req.tile_height, H - y)
+                if y >= max_y or y + valid_h <= min_y:
+                    continue
+                for c, x in enumerate(xs):
+                    valid_w = min(req.tile_width, W - x)
+                    if x >= max_x or x + valid_w <= min_x:
+                        continue
+                    tile_index = r * cols + c
+                    tile_extent = box(x, y, x + valid_w, y + valid_h)
+                    intersection = polygon.intersection(tile_extent)
+                    if intersection.is_empty or intersection.area <= 1e-6:
+                        continue
+                    if outside_source or not tile_extent.covers(polygon):
+                        partial_tile_indices.add(tile_index)
+        if reason:
+            unassigned.append({"label_number": i + 1, "class_name": by_id[lab.class_id]["name"],
+                                "class_display_name": by_id[lab.class_id]["display_name"], "reason": reason})
+
+    # A partially intersected tile is never exported, even when it also contains
+    # another valid labelled issue; this avoids teaching YOLO that a cropped defect
+    # fragment is background. Empty tiles are never generated as negatives here.
+    for tile_index in partial_tile_indices:
+        per_tile.pop(tile_index, None)
+    used = sorted({class_id for tile_items in per_tile.values() for class_id, _ in tile_items})
+
+    # Marking a tile reviewed is a review-workflow action, not permission to
+    # create an implicit background training sample. Only tiles with valid OBBs export.
+    if not per_tile:
+        raise AnnotationError(
+            "No fully in-bounds labelled tiles are available to export. Reviewed/empty tiles are not exported as negatives. "
+            "Register background images explicitly under Train → Negative Samples."
+        )
+
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(req.asset_path).stem) or "asset"
+    root = Path(req.out_dir) / f"{stem}_dataset"
+    if root.exists():
+        raise FileExistsError(f"Output folder already exists: {root}. Choose another location or remove it first.")
+    (root / "images").mkdir(parents=True)
+    (root / "labels").mkdir()
+
+    tiles_meta: list[dict[str, Any]] = []
+    labelled = negatives = instances = 0
+    for idx in sorted(per_tile):
+        win = windows[idx]
+        items = per_tile.get(idx, [])
+        name = f"{stem}_{win.tile_id}"
+        image_path = root / "images" / f"{name}.png"
+        image_path.write_bytes(render_tile_png(info.path, win, kind=info.kind))
+        if info.crs and info.transform:
+            from .georeference import write_png_georeference
+            write_png_georeference(image_path, info.transform, info.crs, win.x_off, win.y_off)
+        lines = []
+        for cid, pts in items:
+            coords = []
+            for x, y in pts:
+                coords.append(f"{min(1.0, max(0.0, (x - win.x_off) / win.tile_width)):.6f}")
+                coords.append(f"{min(1.0, max(0.0, (y - win.y_off) / win.tile_height)):.6f}")
+            lines.append(f"{model_index[cid]} " + " ".join(coords))
+        (root / "labels" / f"{name}.txt").write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+        labelled += 1 if items else 0
+        negatives += 0 if items else 1
+        instances += len(items)
+        tiles_meta.append({"tile_id": win.tile_id, "x_off": win.x_off, "y_off": win.y_off,
+                           "valid_width": win.width, "valid_height": win.height,
+                           "image_path": str(image_path.resolve()),
+                           "label_path": str((root / "labels" / f"{name}.txt").resolve()),
+                           "labels": len(items), "negative": not items})
+
+    mapping = [
+        {"model_index": int(item["model_index"]), "class_id": int(item["class_id"]), "name": item["name"],
+         "display_name": item["display_name"], "color": item["color"], "group": item["group"]}
+        for item in taxonomy_classes
+    ]
+    names_yaml = "\n".join(f"  {m['model_index']}: {json.dumps(m['name'], ensure_ascii=False)}" for m in mapping)
+    yaml_fields = []
+    if req.training_only:
+        yaml_fields.append("training_only: true")
+    if req.reviewed_missed_issues:
+        yaml_fields.append("reviewed_missed_issues: true")
+    if requested_active:
+        yaml_fields.append("known_active_classes: [" + ", ".join(str(value) for value in requested_active) + "]")
+    if req.review_annotation_id:
+        yaml_fields.append("review_annotation_id: " + json.dumps(req.review_annotation_id))
+    yaml_extra = "\n".join(yaml_fields)
+    (root / "data.yaml").write_text(
+        "# Generated by Solar PV Thermography Detection App annotation export.\n"
+        + ("# This reviewer-derived source is training-only; it is excluded from validation.\n" if req.training_only else "")
+        + f"path: {root.resolve().as_posix()}\ntrain: images\nval: images\nnc: {len(mapping)}\nnames:\n{names_yaml}\n"
+        + (yaml_extra + "\n" if yaml_extra else ""),
+        encoding="utf-8")
+    (root / "export_manifest.json").write_text(json.dumps({
+        "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "asset_path": info.path, "asset_sha256": info.sha256, "asset_size_px": [W, H],
+        "native_crs": info.crs, "native_transform": list(info.transform) if info.transform else None,
+        "tile_width": req.tile_width, "tile_height": req.tile_height, "overlap": req.overlap,
+        "taxonomy_name": taxonomy["name"], "taxonomy_schema_version": taxonomy["schema_version"],
+        "taxonomy_hash": taxonomy["hash"], "num_classes": len(mapping),
+        "training_only": bool(req.training_only),
+        "reviewed_missed_issues": bool(req.reviewed_missed_issues),
+        "known_active_classes": requested_active,
+        "review_annotation_id": req.review_annotation_id,
+        "classes_used": [{"class_id": int(cid), "class_name": by_id[cid]["name"],
+                          "class_display_name": by_id[cid]["display_name"]} for cid in used],
+        "tiles": tiles_meta, "unassigned_labels": unassigned,
+        "labels_source_px": [{"class_id": l.class_id, "class_name": by_id[l.class_id]["name"],
+                              "class_display_name": by_id[l.class_id]["display_name"],
+                              "points": l.points} for l in req.labels],
+    }, indent=2), encoding="utf-8")
+
+    return {"dataset_dir": str(root.resolve()), "data_yaml": str((root / "data.yaml").resolve()),
+            "tiles_written": len(tiles_meta), "labelled_tiles": labelled, "negative_tiles": negatives,
+            "labels_total": len(req.labels), "label_instances_written": instances,
+            "image_paths": [item["image_path"] for item in tiles_meta],
+            "label_paths": [item["label_path"] for item in tiles_meta],
+            "training_only": bool(req.training_only),
+            "reviewed_missed_issues": bool(req.reviewed_missed_issues),
+            "known_active_classes": requested_active,
+            "taxonomy_hash": taxonomy["hash"], "num_classes": len(mapping),
+            "unassigned_count": len(unassigned), "unassigned": unassigned[:25], "classes": mapping}
+
+
+def export_reviewed_missed_issue(
+    *, asset_path: str | Path, polygon: list[list[float]], class_id: int,
+    class_index: int, output_root: str | Path, annotation_id: str,
+    project_id: str, job_id: str, taxonomy: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Export one existing manual OBB through the normal annotation tile exporter.
+
+    There is intentionally no second crop/OBB/YAML writer for the review workflow.
+    Stable sample identity makes repeat clicks idempotent; a changed correction with
+    the same identity is rejected rather than creating a second sample.
+    """
+    from uuid import NAMESPACE_URL, uuid5
+    from .config import canonical_class_taxonomy
+
+    document = taxonomy or canonical_class_taxonomy()
+    classes = sorted(document["classes"], key=lambda item: int(item["model_index"]))
+    class_item = next((item for item in classes if int(item["class_id"]) == int(class_id)
+                       and int(item["model_index"]) == int(class_index)), None)
+    if class_item is None:
+        raise AnnotationError("The supplied class_id and model_index do not match the canonical 41-class taxonomy.")
+    client_id = str(annotation_id)
+    if not re.fullmatch(r"man-[A-Za-z0-9._-]{8,72}", client_id):
+        raise AnnotationError("The annotation ID is not a valid existing manual Draw Box annotation ID.")
+    source = Path(asset_path).expanduser().resolve(strict=True)
+    info = _inspect(str(source))
+    points = [[float(point[0]), float(point[1])] for point in polygon]
+    if len(points) != 4 or any(len(point) != 2 or not all(math.isfinite(value) for value in point) for point in points):
+        raise AnnotationError("The existing manual OBB must contain four finite source-image corner points.")
+    if any(x < 0 or y < 0 or x > info.width or y > info.height for x, y in points):
+        raise AnnotationError("The existing manual OBB extends beyond the original image bounds.")
+    # The UUID is stable for this manual box, source asset, project and inference job.
+    identity = "|".join((str(project_id), str(job_id), info.sha256 or str(source), client_id))
+    sample_id = uuid5(NAMESPACE_URL, identity).hex
+    safe_class = re.sub(r"[^a-z0-9]+", "_", str(class_item["name"]).casefold()).strip("_") or "class"
+    resolved_root = Path(output_root).expanduser().resolve()
+    sample_parent = resolved_root / f"class_{int(class_index):02d}_{safe_class}" / sample_id
+    dataset_dir = sample_parent / f"{source.stem}_dataset"
+
+    # Search the entire project review pool by the existing manual annotation ID.
+    # This prevents a class edit or folder change from silently creating a second sample.
+    for manifest_path in resolved_root.glob("class_*/**/export_manifest.json"):
+        try:
+            existing = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if existing.get("review_annotation_id") != client_id:
+            continue
+        old_labels = existing.get("labels_source_px") or []
+        old_active = sorted(int(value) for value in existing.get("known_active_classes") or [])
+        same_sample = (
+            existing.get("asset_sha256") == info.sha256
+            and len(old_labels) == 1
+            and int(old_labels[0].get("class_id", -1)) == int(class_id)
+            and old_labels[0].get("points") == points
+            and old_active == [int(class_index)]
+            and existing.get("training_only") is True
+            and existing.get("reviewed_missed_issues") is True
+        )
+        if same_sample:
+            tile = next((item for item in existing.get("tiles", []) if int(item.get("labels", 0)) > 0), None)
+            existing_dir = manifest_path.parent
+            if tile and Path(tile.get("image_path", "")).is_file() and Path(tile.get("label_path", "")).is_file():
+                return {
+                    "annotation_id": client_id, "sample_id": sample_id,
+                    "dataset_dir": str(existing_dir), "dataset_yaml": str((existing_dir / "data.yaml").resolve()),
+                    "image_path": tile["image_path"], "label_path": tile["label_path"],
+                    "sample_count": len(list(resolved_root.glob("class_*/**/data.yaml"))),
+                    "created": False, "tiles_written": int(existing.get("tiles_written", 1)),
+                    "active_class_indices": [int(class_index)], "training_only": True,
+                }
+        raise AnnotationError(
+            "This manual Draw Box annotation ID is already registered in Reviewed Missed Issues. "
+            "It will not create a second sample. Update the existing saved annotation instead."
+        )
+
+    req = ExportRequest(
+        asset_path=str(source), out_dir=str(sample_parent), tile_width=1024, tile_height=1024,
+        overlap=0.20, labels=[LabelIn(class_id=int(class_id), points=points)],
+        training_only=True, reviewed_missed_issues=True,
+        known_active_classes=[int(class_index)], review_annotation_id=client_id,
+        single_tile_per_label=True,
+    )
+    exported = export_dataset(req, document)
+    if int(exported.get("label_instances_written", 0)) != 1 or len(exported.get("image_paths") or []) != 1:
+        raise AnnotationError("The existing annotation exporter did not create exactly one reviewed-miss sample. No duplicate sample was registered.")
+    return {
+        "annotation_id": client_id, "sample_id": sample_id,
+        "dataset_dir": exported["dataset_dir"], "dataset_yaml": exported["data_yaml"],
+        "image_path": exported["image_paths"][0], "label_path": exported["label_paths"][0],
+        "sample_count": len(list(Path(output_root).expanduser().resolve().glob("class_*/**/data.yaml"))),
+        "created": True, "tiles_written": exported["tiles_written"],
+        "active_class_indices": [int(class_index)], "training_only": True,
+    }
+
+
+def list_review_dataset_yamls(output_root: str | Path) -> list[Path]:
+    """Find non-empty reviewer-derived sources created by the canonical annotation exporter."""
+    root = Path(output_root).expanduser().resolve()
+    if not root.is_dir():
+        return []
+    try:
+        import yaml
+    except ImportError as exc:
+        raise AnnotationError("PyYAML is required to inspect reviewed-missed-issue datasets.") from exc
+    found: list[Path] = []
+    for candidate in sorted(root.glob("class_*/**/data.yaml"), key=lambda item: str(item).casefold()):
+        try:
+            config = yaml.safe_load(candidate.read_text(encoding="utf-8")) or {}
+        except Exception:
+            continue
+        if not (isinstance(config, dict) and config.get("training_only") is True
+                and config.get("reviewed_missed_issues") is True):
+            continue
+        images_dir, labels_dir = candidate.parent / "images", candidate.parent / "labels"
+        if not images_dir.is_dir() or not labels_dir.is_dir():
+            continue
+        images = [item for item in images_dir.iterdir() if item.is_file()]
+        labels = [item for item in labels_dir.glob("*.txt") if item.is_file()]
+        if images and labels:
+            found.append(candidate.resolve())
+    return found
+
+
+# ---------------------------------------------------------------- router
+
+def build_router() -> APIRouter:
+    router = APIRouter(prefix="/api/v1/annotation")
+
+    def fail(exc: Exception, code: int = 422) -> HTTPException:
+        return HTTPException(status_code=code, detail=str(exc))
+
+    @router.get("/classes")
+    def classes() -> dict[str, Any]:
+        try:
+            return canonical_class_taxonomy()
+        except AnnotationError as exc:
+            raise fail(exc) from exc
+
+    @router.get("/asset")
+    def asset(path: str = Query(..., min_length=1), tile_width: int = Query(640, ge=64, le=4096),
+              tile_height: int = Query(512, ge=64, le=4096), overlap: float = Query(0.2, ge=0.0, le=0.5)) -> dict[str, Any]:
+        try:
+            info = _inspect(path)
+            windows, xs, ys = _grid(info.width, info.height, tile_width, tile_height, overlap)
+        except Exception as exc:
+            raise fail(exc) from exc
+        return {"path": info.path, "kind": info.kind, "width": info.width, "height": info.height,
+                "band_count": info.band_count, "dtypes": list(info.dtypes), "crs": info.crs,
+                "georeferenced": info.crs is not None, "calibration_state": info.calibration_state,
+                "warnings": list(info.warnings), "sha256": info.sha256,
+                "tile_width": tile_width, "tile_height": tile_height, "overlap": overlap,
+                "rows": len(ys), "cols": len(xs), "tile_count": len(windows), "x_starts": xs, "y_starts": ys}
+
+    @router.get("/tile")
+    def tile(path: str = Query(..., min_length=1), tile_id: str = Query(...), tile_width: int = Query(640, ge=64, le=4096),
+             tile_height: int = Query(512, ge=64, le=4096), overlap: float = Query(0.2, ge=0.0, le=0.5)) -> Response:
+        try:
+            info = _inspect(path)
+            png = render_tile_png(info.path, _window(info, tile_id, tile_width, tile_height, overlap), kind=info.kind)
+        except Exception as exc:
+            raise fail(exc) from exc
+        return Response(content=png, media_type="image/png", headers={"Cache-Control": "private, max-age=3600"})
+
+    @router.get("/overview")
+    def overview(path: str = Query(..., min_length=1), max_side: int = Query(768, ge=128, le=2048)) -> Response:
+        try:
+            info = _inspect(path)
+            png = render_overview_png(info.path, info.width, info.height, max_side)
+        except Exception as exc:
+            raise fail(exc) from exc
+        return Response(content=png, media_type="image/png", headers={"Cache-Control": "private, max-age=3600"})
+
+    @router.post("/export-dataset")
+    def export(request: ExportRequest) -> dict[str, Any]:
+        try:
+            return export_dataset(request, canonical_class_taxonomy())
+        except FileExistsError as exc:
+            raise fail(exc, 409) from exc
+        except Exception as exc:
+            raise fail(exc) from exc
+
+    return router

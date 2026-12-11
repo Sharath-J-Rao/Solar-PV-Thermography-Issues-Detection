@@ -1,0 +1,132 @@
+{
+  "schema_version": "2.1.7-legacy-reference",
+  "app": {
+    "name": "Solar PV Thermography Detection App",
+    "profile": "solar_pv_qc_full_taxonomy_v1",
+    "host": "127.0.0.1",
+    "port": 8765,
+    "open_browser": true,
+    "offline_mode": true
+  },
+  "storage": {
+    "sqlite_path": "%LOCALAPPDATA%/DroneThermoAI/data/app.sqlite3",
+    "project_root": "%USERPROFILE%/DroneThermoAI/projects",
+    "output_root": "%USERPROFILE%/DroneThermoAI/output",
+    "cache_root": "%LOCALAPPDATA%/DroneThermoAI/cache",
+    "sqlite_journal_mode": "WAL",
+    "busy_timeout_ms": 10000,
+    "backup_before_migration": true
+  },
+  "tiling": {
+    "tile_selection": "source_sensor_native",
+    "default_overlap_fraction": 0.2,
+    "profiles": {
+      "standard_thermal_640x512": {
+        "width": 640,
+        "height": 512,
+        "description": "Common thermal source profile; selected only when the camera metadata/source dimensions confirm it."
+      },
+      "dji_h20t_640x512": {
+        "width": 640,
+        "height": 512,
+        "description": "DJI H20T native thermal image profile; verify exact asset metadata."
+      },
+      "dji_h30t_1280x1024": {
+        "width": 1280,
+        "height": 1024,
+        "description": "DJI H30T native thermal photo profile."
+      },
+      "yolo26_orthomosaic_1024x1024": {
+        "width": 1024,
+        "height": 1024,
+        "description": "Default YOLO26-OBB square tile profile for orthomosaic annotation, training and inference."
+      }
+    },
+    "auto_detect_from_image_dimensions": true,
+    "camera_profile_match_required_for_named_profile": true,
+    "custom_sensor_profile_allowed": true,
+    "ambiguous_profile_requires_user_selection": true,
+    "do_not_resize_archival_tiles": true,
+    "preserve_parent_affine_and_crs": true,
+    "record_gsd_and_sensor_profile_per_tile": true,
+    "padding_pixels_are_invalid": true,
+    "compute_limited_native_patch": {
+      "enabled": true,
+      "width": 640,
+      "height": 512,
+      "overlap_fraction": 0.2,
+      "resample": false,
+      "purpose": "Subdivide larger native tiles into model-size patches without shrinking source pixels."
+    },
+    "default_profile": "standard_thermal_640x512"
+  },
+  "inference": {
+    "default_backend": "onnxruntime",
+    "default_provider": "CPUExecutionProvider",
+    "cuda_provider_optional": true,
+    "directml_provider_enabled": false,
+    "model_canvas_long_edge": "sensor_native_or_patch_profile",
+    "model_input_resize": "aspect_preserving_only_with_exact_transform_manifest",
+    "model_input_size_is_separate_from_archival_tile_size": true,
+    "tile_overlap_fraction": 0.2,
+    "confidence_threshold": 0.25,
+    "max_detections_per_tile": 1000,
+    "batch_size": "auto",
+    "fp32_is_reference": true,
+    "int8_requires_accuracy_and_geometry_parity_gate": true,
+    "rectangular_batching": true,
+    "model_input_size": [
+      512,
+      640
+    ],
+    "default_head": "one_to_one_nms_free",
+    "nms_free_prediction_argument": "nms=False"
+  },
+  "radiometry": {
+    "uncalibrated_temperature_output": null,
+    "raw_dn_to_celsius_requires_sensor_adapter": true,
+    "palette_temperature_requires_validated_lut_and_range": true,
+    "palette_temperature_is_approximate": true,
+    "per_tile_percentile_normalisation": false,
+    "irradiance_normalisation_enabled": false,
+    "delta_t_hot_statistic": "p99",
+    "t_max_statistic": "max",
+    "delta_t_baseline": "qualified_peer_region",
+    "baseline_minimum_pixel_count": 20
+  },
+  "review": {
+    "all_model_detections_require_review": true,
+    "uncertain_frames_flagged": true,
+    "decode_errors_are_clean": false,
+    "inference_errors_are_clean": false,
+    "auto_promote_ai_labels_to_ground_truth": false
+  },
+  "deployment": {
+    "local_only": true,
+    "allow_remote_bind": false,
+    "network_update_checks": false,
+    "verify_model_hashes": true,
+    "safe_model_formats": [
+      "onnx"
+    ],
+    "training_environment_separate": true
+  },
+  "training": {
+    "enabled": true,
+    "separate_environment": true,
+    "default_model_id": "pv_yolo26m_obb_41_class",
+    "group_split_keys": [
+      "site_id",
+      "flight_id",
+      "source_asset_id"
+    ],
+    "prevent_overlapping_tile_leakage": true,
+    "recommended_min_independent_sites_for_holdout": 3,
+    "readiness_thresholds_are_heuristics_not_accuracy_guarantees": true,
+    "small_target_p2_experiment_enabled": false,
+    "native_resolution_first": true,
+    "h30t_low_vram_patch_profile": "640x512_native_pixel_crops_no_downsampling",
+    "rectangular_training": true
+  },
+  "_note": "Legacy reference configuration. The active browser UI and API settings are defined in thermoai.settings and stored in Files/user_settings.json."
+}

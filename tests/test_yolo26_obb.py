@@ -1,0 +1,220 @@
+import os
+from pathlib import Path
+
+import numpy as np
+import pytest
+torch = pytest.importorskip("torch")
+
+from thermoai.onnx_detector import ONNXDetector
+from thermoai.yolo26_obb import (
+    PINNED_ULTRALYTICS_VERSION,
+    YOLO26OBBAdapter,
+    YOLO26OBBConfig,
+    YOLO26OBBError,
+    decode_yolo26_obb_onnx_output,
+    resolve_yolo26_obb_yaml,
+)
+
+
+@pytest.fixture(autouse=True)
+def _yolo_config_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("YOLO_CONFIG_DIR", str(tmp_path / ".ultralytics"))
+
+
+def test_resolve_yolo26_obb_yaml_and_hash() -> None:
+    pytest.importorskip("ultralytics")
+    yaml_path, digest = resolve_yolo26_obb_yaml("yolo26n-obb")
+    assert yaml_path.is_file()
+    assert len(digest) == 64
+    with pytest.raises(YOLO26OBBError):
+        resolve_yolo26_obb_yaml("invalid-variant")
+
+
+def test_build_model_full_taxonomy_and_forward_backward() -> None:
+    pytest.importorskip("ultralytics")
+    adapter = YOLO26OBBAdapter(YOLO26OBBConfig(variant="yolo26n-obb", imgsz=(512, 640), device="cpu"))
+    model = adapter.build_model()
+    assert model.model.model[-1].nc == 41
+
+    # Eval forward pass on rectangular 512x640 input -> (1, 4+41+1=46, N)
+    model.model.eval()
+    x = torch.zeros(1, 3, 512, 640, dtype=torch.float32)
+    with torch.no_grad():
+        out = model.model(x)
+    pred = out[0] if isinstance(out, (tuple, list)) else out
+    assert pred.shape[0] == 1
+    assert pred.shape[1] == 46
+
+    # Train mode forward + backward pass
+    model.model.train()
+    x_train = torch.randn(1, 3, 512, 640, dtype=torch.float32, requires_grad=True)
+    out_train = model.model(x_train)
+    assert isinstance(out_train, (dict, list, tuple))
+    # Sum all tensor leaves from the raw head output to verify gradient flow
+    def _sum_tensors(obj: object) -> torch.Tensor:
+        if isinstance(obj, torch.Tensor):
+            return obj.sum()
+        if isinstance(obj, dict):
+            return sum((_sum_tensors(v) for v in obj.values()), torch.tensor(0.0))
+        if isinstance(obj, (list, tuple)):
+            return sum((_sum_tensors(v) for v in obj), torch.tensor(0.0))
+        return torch.tensor(0.0)
+
+    loss = _sum_tensors(out_train)
+    loss.backward()
+    assert x_train.grad is not None
+
+
+def test_onnx_export_and_runtime_parity(tmp_path: Path) -> None:
+    pytest.importorskip("ultralytics")
+    pytest.importorskip("onnxruntime")
+    adapter = YOLO26OBBAdapter(YOLO26OBBConfig(variant="yolo26n-obb", imgsz=(512, 640), device="cpu"))
+    adapter.build_model()
+    adapter.model.model.eval()
+
+    onnx_target = tmp_path / "pv_yolo26n_obb.onnx"
+    meta = adapter.export_onnx(output_path=onnx_target, opset=17, dynamic=False)
+    assert meta.ultralytics_version == PINNED_ULTRALYTICS_VERSION
+    assert meta.num_classes == 41
+    assert meta.onnx_path == str(onnx_target)
+    assert onnx_target.is_file()
+    assert meta.onnx_sha256 is not None and len(meta.onnx_sha256) == 64
+
+    # Compare PyTorch eval output vs ONNX Runtime output
+    rng = np.random.default_rng(42)
+    inp_np = rng.uniform(0.0, 1.0, size=(1, 3, 512, 640)).astype(np.float32)
+    with torch.no_grad():
+        pt_out = adapter.model.model(torch.from_numpy(inp_np))
+    pt_tensor = (pt_out[0] if isinstance(pt_out, (tuple, list)) else pt_out).cpu().numpy()
+
+    detector = ONNXDetector(onnx_target, prefer_cuda=False)
+    detector.load()
+    raw = detector.infer_raw(inp_np)
+    assert len(raw.outputs) >= 1
+    ort_tensor = raw.outputs[0]
+    assert ort_tensor.shape == pt_tensor.shape
+    np.testing.assert_allclose(ort_tensor, pt_tensor, rtol=1e-3, atol=1e-4)
+
+    # Verify decoder runs cleanly on ONNX output
+    detections = decode_yolo26_obb_onnx_output(ort_tensor, conf_thresh=0.99, iou_thresh=0.45)
+    assert isinstance(detections, list)
+
+
+def test_generated_model_yaml_persists_until_training_finishes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ultralytics must still be able to read its model YAML after build_model returns."""
+    import sys
+    import types
+    from types import SimpleNamespace
+
+    base_yaml = tmp_path / "yolo26-obb.yaml"
+    base_yaml.write_text("nc: 80\nbackbone: []\nhead: []\n", encoding="utf-8")
+
+    ultralytics = types.ModuleType("ultralytics")
+    ultralytics.__version__ = PINNED_ULTRALYTICS_VERSION
+
+    class FakeYOLO:
+        def __init__(self, model_path: str, task: str):
+            self.model_yaml_path = Path(model_path)
+            self.task = task
+            self.model = SimpleNamespace(model=SimpleNamespace(names={}))
+
+        def train(self, **kwargs):
+            # This is the delayed file access that failed in the previous release.
+            assert self.model_yaml_path.is_file()
+            return {"model_yaml": str(self.model_yaml_path), **kwargs}
+
+    ultralytics.YOLO = FakeYOLO
+    utils_module = types.ModuleType("ultralytics.utils")
+    utils_module.__path__ = []
+    checks_module = types.ModuleType("ultralytics.utils.checks")
+    checks_module.check_yaml = lambda _name: str(base_yaml)
+    monkeypatch.setitem(sys.modules, "ultralytics", ultralytics)
+    monkeypatch.setitem(sys.modules, "ultralytics.utils", utils_module)
+    monkeypatch.setitem(sys.modules, "ultralytics.utils.checks", checks_module)
+
+    adapter = YOLO26OBBAdapter(
+        YOLO26OBBConfig(variant="yolo26s-obb", imgsz=(640, 512)),
+        model_yaml_dir=tmp_path / "persistent_app_cache" / "model_yamls",
+    )
+    model = adapter.build_model()
+
+    assert adapter.generated_yaml_path is not None
+    assert adapter.generated_yaml_path.is_file()
+    assert adapter.generated_yaml_path.parent == (tmp_path / "persistent_app_cache" / "model_yamls")
+    assert model.model_yaml_path == adapter.generated_yaml_path
+
+    # The production trainer must receive a valid prepared dataset with automatic
+    # folder supervision; this fixture used to omit data.yaml and test an invalid path.
+    import json
+    import yaml
+    from thermoai.config import canonical_class_entries
+
+    names = [item["name"] for item in canonical_class_entries()]
+    group_mask = [0, 1]
+    manifest_path = tmp_path / "supervision_manifest.json"
+    manifest_path.write_text(json.dumps({
+        "schema_version": "1.0.0",
+        "class_count": 41,
+        "classes": names,
+        "group_masks": {"mask_01": group_mask},
+        "group_class_names": {"mask_01": [names[index] for index in group_mask]},
+        "image_groups": {str((tmp_path / "image.png").resolve()): "mask_01"},
+        "source_folders": [],
+        "negative_group": None,
+        "split_strategy": "image",
+    }), encoding="utf-8")
+    data_yaml = tmp_path / "data.yaml"
+    data_yaml.write_text(yaml.safe_dump({
+        "nc": 41,
+        "names": {index: name for index, name in enumerate(names)},
+        "train": "train.txt",
+        "val": "val.txt",
+        "supervision_manifest": str(manifest_path),
+    }), encoding="utf-8")
+
+    # Keep the unit test independent from the heavyweight, version-pinned Ultralytics module.
+    trainer_module = types.ModuleType("thermoai.folder_supervision")
+    class FakeTrainer:  # noqa: D401 - test-only marker class
+        pass
+    trainer_module.get_folder_supervision_trainer = lambda: FakeTrainer
+    monkeypatch.setitem(sys.modules, "thermoai.folder_supervision", trainer_module)
+
+    # Reserved dataset/model arguments cannot be replaced by arbitrary UI overrides.
+    result = adapter.train(
+        data_yaml,
+        epochs=1,
+        batch=1,
+        data=str(tmp_path / "untrusted.yaml"),
+        imgsz=[999, 999],
+        trainer=object(),
+        task="detect",
+        model="untrusted-model.yaml",
+    )
+    assert result["model_yaml"] == str(adapter.generated_yaml_path)
+    assert result["trainer"] is FakeTrainer
+    assert result["data"] == str(data_yaml.resolve())
+    assert result["imgsz"] == [640, 512]
+    assert "task" not in result and "model" not in result
+    assert adapter.generated_yaml_path.is_file(), "The generated YAML must not be deleted after training starts."
+
+
+def test_invalid_supervision_fails_before_model_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A malformed dataset must be rejected before Ultralytics/model construction."""
+    import yaml
+    from thermoai.config import canonical_class_entries
+
+    names = [item["name"] for item in canonical_class_entries()]
+    data_yaml = tmp_path / "data.yaml"
+    data_yaml.write_text(yaml.safe_dump({"nc": 41, "names": names}), encoding="utf-8")
+    monkeypatch.setattr(
+        "thermoai.yolo26_obb.resolve_yolo26_obb_yaml",
+        lambda _variant: (data_yaml, "0" * 64),
+    )
+    adapter = YOLO26OBBAdapter(YOLO26OBBConfig(variant="yolo26m-obb", imgsz=(640, 512)))
+
+    def unexpected_build():
+        raise AssertionError("Model construction must not occur for an invalid supervision manifest")
+
+    monkeypatch.setattr(adapter, "build_model", unexpected_build)
+    with pytest.raises(YOLO26OBBError, match="supervision validation"):
+        adapter.train(data_yaml)

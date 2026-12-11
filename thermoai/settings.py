@@ -1,0 +1,414 @@
+"""User-editable application settings (Training Parameters + Global Settings).
+
+The layout mirrors the FLIR thermal app's Settings and Training Parameters tabs, but every
+field is declared once here so the browser UI is rendered from this schema and the backend
+validates values with the same rules.
+
+``wired`` marks whether the running engine already consumes the value.  Values that are only
+stored (for upcoming radiometry / sensor-adapter work) are flagged so the UI never implies an
+effect that does not exist yet.
+"""
+from __future__ import annotations
+
+import json
+import os
+import threading
+from pathlib import Path
+from typing import Any
+
+
+class SettingsError(ValueError):
+    """Raised when a settings value is invalid."""
+
+
+def F(key, label, typ, default, hint="", **kw):
+    return {"key": key, "label": label, "type": typ, "default": default, "hint": hint, **kw}
+
+
+_DEVICES = ["auto", "cpu", "cuda", "0", "1", "0,1"]
+_OPTIMIZERS = ["auto", "SGD", "Adam", "AdamW", "NAdam", "RAdam", "RMSProp"]
+
+# --------------------------------------------------------------------------- schema
+# Each section: id, title, accent, groups -> [{title, fields}]
+SCHEMA: list[dict[str, Any]] = [
+    {
+        "id": "TRAINING", "title": "Training Parameters", "accent": "#3498db", "page": "training",
+        "groups": [
+            {"title": "Base model & run", "fields": [
+                F("Variant", "Model variant", "select", "yolo26m-obb", "Select the model scale for this training run. M is the default; N/S are smaller and L/X are larger.",
+                  options=["yolo26n-obb", "yolo26s-obb", "yolo26m-obb", "yolo26l-obb", "yolo26x-obb"]),
+                F("BaseModel", "Base model weights", "path", "",
+                  "Optional .pt to start from (blank = pretrained-free build of the selected variant)", pathkind="file"),
+                F("RunName", "Training run name", "str", "pv_yolo26m_obb", "Folder name inside the runs directory"),
+                F("FineTune", "Fine-tune from saved model", "bool", False,
+                  "Checked: start from Base model weights. Unchecked: fresh training"),
+                F("ResumeFromLast", "Resume from last.pt", "bool", False, "Continue the previous run with the same name"),
+            ]},
+            {"title": "Basic training parameters", "fields": [
+                F("Device", "Device", "select", "auto", "cpu / cuda / auto", options=_DEVICES),
+                F("Epochs", "Epochs", "int", 100, "Total training epochs", min=1, max=2000, arg="epochs"),
+                F("Batch", "Batch size", "int", 8, "Images per batch (reduce on GPU out-of-memory)", min=1, max=512, arg="batch"),
+                F("LR0", "Learning rate (lr0)", "float", 0.01, "Initial learning rate", min=0, max=1, arg="lr0"),
+                F("Patience", "Patience", "int", 8, "Early-stopping patience (epochs)", min=0, max=1000, arg="patience"),
+            ]},
+            {"title": "Optimizer & learning rate", "fields": [
+                F("Optimizer", "Optimizer", "select", "auto", "Choose per new training run. Auto lets pinned Ultralytics choose the optimizer and learning rate from estimated iterations; resume restores the checkpoint optimizer.", options=_OPTIMIZERS, arg="optimizer"),
+                F("Momentum", "Momentum", "float", 0.937, "SGD momentum", min=0, max=1, arg="momentum"),
+                F("Weight_Decay", "Weight decay", "float", 0.0005, "L2 regularisation", min=0, max=1, arg="weight_decay"),
+                F("LR_Final", "LR final (lrf)", "float", 0.01, "Final LR as a fraction of lr0", min=0, max=1, arg="lrf"),
+                F("Workers", "Workers", "int", 0, "Data loading threads (0 is safest on Windows)", min=0, max=64, arg="workers"),
+                F("NBS", "NBS (nominal batch)", "int", 64, "Nominal batch size for loss normalisation", min=1, max=4096, arg="nbs"),
+                F("Cos_LR", "Cosine LR", "bool", False, "Use a cosine LR scheduler", arg="cos_lr"),
+            ]},
+            {"title": "Data augmentation", "fields": [
+                F("Mosaic", "Mosaic", "float", 1.0, "Mosaic probability (0-1)", min=0, max=1, arg="mosaic"),
+                F("MixUp", "MixUp", "float", 0.0, "MixUp probability (0-1)", min=0, max=1, arg="mixup"),
+                F("CopyPaste", "Copy-paste", "float", 0.0, "Copy-paste probability", min=0, max=1, arg="copy_paste"),
+                F("Perspective", "Perspective", "float", 0.0, "Perspective transform (0-0.001)", min=0, max=0.001, arg="perspective"),
+                F("Erasing", "Erasing", "float", 0.4, "Random erasing probability", min=0, max=0.9, arg="erasing"),
+                F("CutMix", "CutMix", "float", 0.0, "CutMix probability", min=0, max=1, arg="cutmix"),
+                F("HSV_H", "HSV hue", "float", 0.015, "Hue variation", min=0, max=1, arg="hsv_h"),
+                F("HSV_S", "HSV saturation", "float", 0.7, "Saturation variation", min=0, max=1, arg="hsv_s"),
+                F("HSV_V", "HSV value", "float", 0.4, "Brightness variation", min=0, max=1, arg="hsv_v"),
+                F("Degrees", "Rotation (deg)", "float", 0.0, "Random rotation degrees", min=0, max=180, arg="degrees"),
+                F("Translate", "Translation", "float", 0.1, "Translation ratio", min=0, max=1, arg="translate"),
+                F("Scale", "Scale", "float", 0.5, "Scaling ratio", min=0, max=1, arg="scale"),
+                F("Shear", "Shear", "float", 0.0, "Shear degrees", min=0, max=180, arg="shear"),
+                F("FlipLR", "Flip left-right", "float", 0.5, "Horizontal flip probability", min=0, max=1, arg="fliplr"),
+                F("FlipUD", "Flip up-down", "float", 0.0, "Vertical flip probability", min=0, max=1, arg="flipud"),
+                F("BGR", "BGR shuffle", "float", 0.0, "BGR channel shuffle probability", min=0, max=1, arg="bgr"),
+                F("AutoAugment", "Auto augment", "select", "None", "Auto-augmentation policy",
+                  options=["None", "randaugment", "autoaugment", "augmix"], arg="auto_augment"),
+            ]},
+            {"title": "Loss weights", "fields": [
+                F("Box", "Box loss", "float", 7.5, "Box regression loss weight", min=0, max=100, arg="box"),
+                F("Cls", "Cls loss", "float", 0.5, "Classification loss weight", min=0, max=100, arg="cls"),
+                F("DFL", "DFL loss", "float", 1.5,
+                  "Distribution focal loss weight (legacy: YOLO26 is DFL-free; sent only if changed)",
+                  min=0, max=100, arg="dfl", legacy=True),
+            ]},
+            {"title": "Advanced settings", "fields": [
+                F("Freeze", "Freeze layers", "int", 0, "Number of leading layers to freeze", min=0, max=500, arg="freeze"),
+                F("Warmup_Epochs", "Warmup epochs", "float", 3.0, "Warmup duration", min=0, max=100, arg="warmup_epochs"),
+                F("Warmup_Momentum", "Warmup momentum", "float", 0.8, "Warmup momentum", min=0, max=1, arg="warmup_momentum"),
+                F("Warmup_Bias_LR", "Warmup bias LR", "float", 0.1, "Warmup bias learning rate", min=0, max=1, arg="warmup_bias_lr"),
+                F("Label_Smoothing", "Label smoothing", "float", 0.0, "Label smoothing epsilon", min=0, max=1, arg="label_smoothing"),
+                F("Close_Mosaic", "Close mosaic", "int", 10, "Disable mosaic for the last N epochs", min=0, max=1000, arg="close_mosaic"),
+                F("Dropout", "Dropout", "float", 0.0, "Dropout probability", min=0, max=1, arg="dropout"),
+                F("AMP", "AMP", "bool", False,
+                  "Automatic mixed precision (engine default is off until validated on the target GPU)", arg="amp"),
+                F("Fraction", "Dataset fraction", "float", 1.0, "Fraction of the dataset to use (0-1)", min=0.01, max=1, arg="fraction"),
+                F("Multi_Scale", "Multi-scale", "bool", False, "Multi-scale training", arg="multi_scale"),
+            ]},
+            {"title": "Directory configuration", "fields": [
+                F("RunsDir", "Runs directory", "path", "runs/obb", "Where training runs are written", pathkind="dir"),
+            ]},
+            {"title": "Training behaviour & reproducibility", "fields": [
+                F("SavePlots", "Save plots", "bool", True, "Save training metric plots to the runs dir", arg="plots"),
+                F("Rect", "Rectangular", "bool", False,
+                  "Disabled by default for the 640x512 rectangular tile profile; enable only when the dataset is consistently rectangular", arg="rect"),
+                F("Deterministic", "Deterministic", "bool", True, "Force deterministic CUDA ops", arg="deterministic"),
+                F("Seed", "Random seed", "int", 42, "RNG seed (0 = random each run)", min=0, max=2**31 - 1),
+                F("SavePeriod", "Save period", "int", -1, "Checkpoint every N epochs (-1 = off)", min=-1, max=1000, arg="save_period"),
+                F("TimeLimit", "Time limit (h)", "float", 0.0, "Max training hours (0 = no limit)", min=0, max=1000),
+                F("Cache", "Cache", "select", "False", "Cache images to RAM/disk", options=["False", "True", "ram", "disk"]),
+                F("CopyPasteMode", "Copy-paste mode", "select", "flip", "Strategy when copy-paste > 0",
+                  options=["flip", "mixup"], arg="copy_paste_mode"),
+                F("TrainDevice", "Train device", "select", "auto", "Overrides Device above when not 'auto'", options=_DEVICES),
+            ]},
+        ],
+    },
+    {
+        "id": "DETECTION", "title": "Detection Thresholds & Options", "accent": "#3498db", "page": "settings",
+        "groups": [
+            {"title": "Detection thresholds", "fields": [
+                F("Conf", "Confidence threshold", "float", 0.25, "0.01-1.0 minimum confidence kept", min=0.01, max=1, wired=True),
+                F("NMS_IOU", "NMS IoU threshold", "float", 0.45, "0.05-1.0 overlap above which boxes are merged",
+                  min=0.05, max=1, wired=True),
+                F("MaxDetections", "Max detections / tile", "int", 1000, "Upper bound per tile", min=1, max=10000, wired=True),
+                F("TileOverlap", "Inference tile overlap", "float", 0.2, "0-0.5 fraction", min=0, max=0.5, wired=False),
+                F("DeltaTHotStat", "Delta-T hot statistic", "select", "p99", "Hot-spot statistic used for Delta-T",
+                  options=["p95", "p99", "max"], wired=False),
+            ]},
+            {"title": "Detection options", "fields": [
+                F("UseCache", "Use tile cache", "bool", True, "Reuse decoded tiles between runs", wired=False),
+                F("SaveDetectionInput", "Save detection input tiles", "bool", False, "Keep the tiles fed to the model", wired=False),
+                F("Provider", "ONNX provider", "select", "CPUExecutionProvider", "Inference execution provider",
+                  options=["CPUExecutionProvider", "CUDAExecutionProvider", "DmlExecutionProvider"], wired=False),
+                F("Device", "YOLO inference device", "select", "auto", "Auto selects CUDA when PyTorch reports an available NVIDIA GPU; choose CPU to force CPU inference.", options=_DEVICES, wired=True),
+                F("RawBatchSize", "Raw-image GPU batch size", "int", 8, "Number of complete raw images sent together through the single loaded YOLO model. Reduce if GPU memory is exhausted.", min=1, max=32, wired=True),
+                F("RawLoadWorkers", "Raw-image loading workers", "int", 4, "CPU threads that decode and prepare raw images in parallel before GPU batching. Does not create extra YOLO models.", min=1, max=16, wired=True),
+                F("TileBatchSize", "Orthomosaic GPU tile batch size", "int", 8, "Number of orthomosaic tiles sent together to the single loaded YOLO model. Reduce if GPU memory is exhausted.", min=1, max=32, wired=True),
+            ]},
+        ],
+    },
+    {
+        "id": "GENERAL", "title": "Units & Tiling Defaults", "accent": "#1abc9c", "page": "settings",
+        "groups": [
+            {"title": "Temperature unit & tile defaults", "fields": [
+                F("TempUnit", "Temperature unit", "select", "C", "Display unit for radiometric values",
+                  options=["C", "F"], wired=False),
+                F("TileProfile", "Default tile profile", "select", "640x512", "Default YOLO26-OBB orthomosaic profile; camera-native thermal profiles remain selectable",
+                  options=["1024x1024", "640x512", "1280x1024"], wired=True),
+                F("TileOverlapPct", "Default tile overlap (%)", "int", 20, "Used when opening a source", min=0, max=50, wired=True),
+            ]},
+        ],
+    },
+    {
+        "id": "ATMOSPHERE", "title": "Atmospheric & Emissivity Overrides", "accent": "#e67e22", "page": "settings",
+        "groups": [
+            {"title": "Radiometric override (replaces image metadata when enabled)", "fields": [
+                F("UseOverride", "Enable override", "bool", False,
+                  "Replaces image metadata for ALL images in a run", wired=False),
+                F("Emissivity", "Emissivity", "float", 0.85, "0.01-1.00 (glass-covered PV approx. 0.85-0.92)",
+                  min=0.01, max=1, wired=False),
+                F("ObjectDistance", "Object distance (m)", "float", 30.0, "Camera-to-target metres", min=0, max=5000, wired=False),
+                F("ReflectedApparentTemperature", "Reflected apparent temp (C)", "float", 20.0,
+                  "Background reflected temperature", min=-100, max=500, wired=False),
+                F("AtmosphericTemperature", "Atmospheric temp (C)", "float", 20.0, "Ambient air temperature",
+                  min=-100, max=100, wired=False),
+                F("RelativeHumidity", "Relative humidity (%)", "float", 50.0, "0-100", min=0, max=100, wired=False),
+                F("IRWindowTemperature", "IR window temp (C)", "float", 20.0, "Temperature of any IR window",
+                  min=-100, max=500, wired=False),
+                F("IRWindowTransmission", "IR window transmission", "float", 1.0, "0-1 (1 = no window)",
+                  min=0, max=1, wired=False),
+            ]},
+        ],
+    },
+    {
+        "id": "PATHS", "title": "Folder Paths", "accent": "#9b59b6", "page": "settings",
+        "groups": [
+            {"title": "Folder paths (persist across sessions)", "fields": [
+                F("TrainingInputFolder", "Training input", "path", "", "Source folder for dataset preparation", pathkind="dir", wired=True),
+                F("DetectInputFolder", "Detect input", "path", "", "Source folder for detection runs", pathkind="dir", wired=True),
+                F("ExportDatasetFolder", "Export dataset", "path", "", "YOLO-OBB dataset export root (Annotate)", pathkind="dir", wired=True),
+                F("WeightsFolder", "Model weights", "path", "", "Default folder for .pt / .onnx weights", pathkind="dir", wired=True),
+                F("ReviewExportFolder", "Review export", "path", "", "Where review CSV/JSON exports are saved", pathkind="dir", wired=False),
+                F("AutoClearDatasetCacheAfterRun", "Automatically clear temporary training dataset cache after each run", "bool", True,
+                  "Removes only the generated virtual-merge folder after training succeeds or fails. Source datasets, runs, checkpoints and model weights are never deleted.", wired=True),
+            ]},
+        ],
+    },
+    {
+        "id": "UI", "title": "UI Appearance", "accent": "#1abc9c", "page": "settings",
+        "groups": [
+            {"title": "UI appearance", "fields": [
+                F("Theme", "Theme", "select", "dark", "Light or dark", options=["dark", "light"], wired=True),
+                F("AccentColor", "Accent colour", "color", "#00adb5", "Active tab / button colour", wired=True),
+                F("BGColor", "Background colour", "color", "#1a1a2e", "Window background (dark theme)", wired=True),
+            ]},
+        ],
+    },
+]
+
+# Hard-coded presets taken from the thermal app (Quick Presets).
+PRESETS: dict[str, dict[str, Any]] = {
+    "rgb_cpu": {"Epochs": 50, "Batch": 8, "Workers": 4, "LR0": 0.01, "Mosaic": 1.0, "Degrees": 5.0, "FlipLR": 0.5},
+    "rgb_gpu": {"Epochs": 100, "Batch": 32, "Workers": 8, "LR0": 0.01, "Mosaic": 1.0, "Degrees": 5.0, "FlipLR": 0.5},
+    "ir_cpu": {"Epochs": 75, "Batch": 8, "Workers": 4, "LR0": 0.005, "Mosaic": 0.5, "Degrees": 0.0, "FlipLR": 0.3},
+    "ir_gpu": {"Epochs": 150, "Batch": 24, "Workers": 8, "LR0": 0.005, "Mosaic": 0.5, "Degrees": 0.0, "FlipLR": 0.3},
+}
+
+
+def _fields() -> dict[str, dict[str, dict[str, Any]]]:
+    out: dict[str, dict[str, dict[str, Any]]] = {}
+    for sec in SCHEMA:
+        out[sec["id"]] = {f["key"]: f for g in sec["groups"] for f in g["fields"]}
+    return out
+
+
+FIELDS = _fields()
+
+
+def defaults() -> dict[str, dict[str, Any]]:
+    return {sid: {k: f["default"] for k, f in fs.items()} for sid, fs in FIELDS.items()}
+
+
+def coerce(field: dict[str, Any], value: Any) -> Any:
+    """Validate and convert one value to the field type. Raises SettingsError."""
+    label, typ = field["label"], field["type"]
+    try:
+        if typ == "bool":
+            if isinstance(value, bool):
+                return value
+            if str(value).strip().lower() in ("true", "1", "yes", "on"):
+                return True
+            if str(value).strip().lower() in ("false", "0", "no", "off"):
+                return False
+            raise ValueError("expected true/false")
+        if typ in ("int", "float"):
+            if isinstance(value, bool) or value is None or str(value).strip() == "":
+                raise ValueError("expected a number")
+            try:
+                num = int(float(value)) if typ == "int" else float(value)
+            except (ValueError, TypeError, OverflowError):
+                raise ValueError("expected a number") from None
+            if typ == "int" and float(value) != num:
+                raise ValueError("expected a whole number")
+            if num != num or num in (float("inf"), float("-inf")):
+                raise ValueError("must be finite")
+            if "min" in field and num < field["min"]:
+                raise ValueError(f"must be >= {field['min']}")
+            if "max" in field and num > field["max"]:
+                raise ValueError(f"must be <= {field['max']}")
+            return num
+        if typ == "select":
+            if str(value) not in [str(o) for o in field["options"]]:
+                raise ValueError("choose one of: " + ", ".join(map(str, field["options"])))
+            return str(value)
+        if typ == "color":
+            s = str(value).strip()
+            if len(s) != 7 or not s.startswith("#") or any(c not in "0123456789abcdefABCDEF" for c in s[1:]):
+                raise ValueError("expected #RRGGBB")
+            return s.lower()
+        s = "" if value is None else str(value).strip()
+        if len(s) > 1024:
+            raise ValueError("too long")
+        return s
+    except (ValueError, TypeError) as exc:
+        raise SettingsError(f"{label}: {exc}") from exc
+
+
+class SettingsStore:
+    """JSON-file backed settings with validation. Thread-safe, atomic writes."""
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        self._lock = threading.Lock()
+
+    def _read(self) -> dict[str, dict[str, Any]]:
+        data = defaults()
+        try:
+            raw = self.path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return data
+        except OSError as exc:
+            raise SettingsError(f"Could not read saved settings: {exc}") from exc
+        try:
+            saved = json.loads(raw)
+        except json.JSONDecodeError:
+            # Keep the damaged file for diagnosis and recover with safe defaults.
+            backup = self.path.with_name(f"{self.path.name}.corrupt-{os.getpid()}")
+            try:
+                os.replace(self.path, backup)
+            except OSError:
+                pass
+            return data
+        if not isinstance(saved, dict):
+            # Preserve structurally invalid JSON (for example, a list at the root) for diagnosis.
+            backup = self.path.with_name(f"{self.path.name}.invalid-{os.getpid()}")
+            try:
+                os.replace(self.path, backup)
+            except OSError:
+                pass
+            return data
+        for sid, vals in saved.items():
+            if sid in data and isinstance(vals, dict):
+                for k, v in vals.items():
+                    if k in FIELDS[sid]:
+                        try:
+                            data[sid][k] = coerce(FIELDS[sid][k], v)
+                        except SettingsError:
+                            pass  # a corrupted value falls back to its default
+        return data
+
+    def get(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            return self._read()
+
+    def update(self, patch: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            data = self._read()
+            clean: dict[str, dict[str, Any]] = {}
+            for sid, vals in patch.items():
+                if sid not in FIELDS or not isinstance(vals, dict):
+                    raise SettingsError(f"Unknown settings section: {sid}")
+                for k, v in vals.items():
+                    if k not in FIELDS[sid]:
+                        raise SettingsError(f"Unknown setting: {sid}.{k}")
+                    clean.setdefault(sid, {})[k] = coerce(FIELDS[sid][k], v)
+            for sid, vals in clean.items():
+                data[sid].update(vals)
+            self._write(data)
+            return data
+
+    def reset(self, sections: list[str] | None = None) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            data = self._read()
+            base = defaults()
+            for sid in sections or list(base):
+                if sid not in base:
+                    raise SettingsError(f"Unknown settings section: {sid}")
+                data[sid] = base[sid]
+            self._write(data)
+            return data
+
+    def _write(self, data: dict[str, dict[str, Any]]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}.tmp")
+        try:
+            tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, self.path)
+        except OSError as exc:
+            raise SettingsError(f"Could not save settings to {self.path}: {exc}") from exc
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def apply_preset(store: SettingsStore, name: str) -> dict[str, dict[str, Any]]:
+    if name not in PRESETS:
+        raise SettingsError(f"Unknown preset: {name}")
+    return store.update({"TRAINING": PRESETS[name]})
+
+
+def resolve_device(value: str) -> str | int | None:
+    """Map a UI device string to an Ultralytics ``device`` argument."""
+    if value in ("", "auto"):
+        try:
+            import torch
+
+            return 0 if torch.cuda.is_available() else "cpu"
+        except Exception:
+            return "cpu"
+    if value == "cuda":
+        return 0
+    if value.isdigit():
+        return int(value)
+    return value  # "cpu" or "0,1"
+
+
+def training_overrides(train: dict[str, Any]) -> dict[str, Any]:
+    """Convert saved TRAINING settings to Ultralytics ``model.train`` keyword arguments.
+
+    Seed 0 means "random each run". ``legacy`` arguments are only sent when changed from default so an
+    Ultralytics build that dropped them (e.g. DFL in YOLO26) is not broken by an untouched default.
+    """
+    import random
+
+    fields = FIELDS["TRAINING"]
+    out: dict[str, Any] = {}
+    for key, f in fields.items():
+        arg = f.get("arg")
+        if not arg:
+            continue
+        val = train.get(key, f["default"])
+        if f.get("legacy") and val == f["default"]:
+            continue
+        if arg == "auto_augment":
+            if val == "None":
+                continue
+        out[arg] = val
+    seed = int(train.get("Seed", 42))
+    out["seed"] = seed if seed > 0 else random.randint(1, 2**31 - 1)
+    cache = str(train.get("Cache", "False"))
+    out["cache"] = {"False": False, "True": True}.get(cache, cache)
+    tl = float(train.get("TimeLimit", 0.0))
+    if tl > 0:
+        out["time"] = tl
+    dev = train.get("TrainDevice", "auto")
+    out["device"] = resolve_device(dev if dev != "auto" else train.get("Device", "auto"))
+    out["workers"] = int(train.get("Workers", 0))
+    return out

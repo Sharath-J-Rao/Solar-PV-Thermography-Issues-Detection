@@ -1,0 +1,1007 @@
+"""Dataset discovery, virtual train/validation splitting and training metrics helpers.
+
+The virtual merge writes path-list/YAML/manifest files. Existing source labels receive a
+one-time cleanup of OBB rows outside normalized image bounds, with backups under
+_label_backups. Images left with no valid boxes after that cleanup are removed from the
+active source dataset and backed up, rather than converted to background samples.
+"""
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+import math
+import random
+import re
+import shutil
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterable
+
+from .filesystem import normalized_path_key as _path_key
+
+
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
+EXCLUDED_DIRS = {".git", ".venv", "venv", "__pycache__", "runs", "models", "logs", "cache", "dist", "build", "node_modules"}
+
+
+class TrainingDataError(ValueError):
+    """Invalid or incompatible training datasets."""
+
+
+def _safe_yaml_load(path: Path) -> dict[str, Any]:
+    try:
+        import yaml
+    except ImportError as exc:  # pragma: no cover - installed by the app requirements
+        raise TrainingDataError("PyYAML is missing. Re-run the launcher to install app requirements.") from exc
+    try:
+        value = yaml.safe_load(path.read_text(encoding="utf-8-sig"))
+    except Exception as exc:
+        raise TrainingDataError(f"Cannot read dataset YAML {path}: {exc}") from exc
+    if not isinstance(value, dict):
+        raise TrainingDataError(f"Dataset YAML must contain a mapping: {path}")
+    return value
+
+
+def _class_names(config: dict[str, Any], yaml_path: Path) -> list[str]:
+    """Normalize dataset names through the shared configuration parser."""
+    from .config import ConfigError, normalize_dataset_class_names
+
+    try:
+        return normalize_dataset_class_names(
+            config.get("names"), source=f"dataset YAML {yaml_path}", declared_count=config.get("nc")
+        )
+    except ConfigError as exc:
+        raise TrainingDataError(str(exc)) from exc
+
+
+def _dataset_root(config: dict[str, Any], yaml_path: Path) -> Path:
+    raw = config.get("path")
+    if raw in (None, ""):
+        return yaml_path.parent.resolve()
+    value = Path(str(raw)).expanduser()
+    return (value if value.is_absolute() else yaml_path.parent / value).resolve()
+
+
+def _resolve_entry(entry: str, root: Path) -> Path:
+    value = Path(entry).expanduser()
+    return (value if value.is_absolute() else root / value).resolve()
+
+
+def _read_image_list_file(path: Path, root: Path) -> list[Path]:
+    try:
+        lines = path.read_text(encoding="utf-8-sig").splitlines()
+    except OSError as exc:
+        raise TrainingDataError(f"Cannot read image-list file {path}: {exc}") from exc
+    output: list[Path] = []
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        candidate = Path(line).expanduser()
+        output.append((candidate if candidate.is_absolute() else root / candidate).resolve())
+    return output
+
+
+def _expand_image_entry(entry: Any, root: Path) -> list[Path]:
+    if entry is None or entry == "":
+        return []
+    entries = entry if isinstance(entry, list) else [entry]
+    result: list[Path] = []
+    for raw in entries:
+        path = _resolve_entry(str(raw), root)
+        if path.is_file() and path.suffix.lower() == ".txt":
+            result.extend(_read_image_list_file(path, root))
+        elif path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS:
+            result.append(path)
+        elif path.is_dir():
+            result.extend(p.resolve() for p in path.rglob("*") if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS)
+        else:
+            raise TrainingDataError(f"Training image path does not exist or is unsupported: {path}")
+    return result
+
+
+def _image_label_path(image_path: Path) -> Path:
+    parts = list(image_path.parts)
+    indexes = [i for i, part in enumerate(parts) if part.lower() == "images"]
+    if not indexes:
+        raise TrainingDataError(
+            f"Image path must be inside an 'images' directory so its paired YOLO label can be found: {image_path}"
+        )
+    parts[indexes[-1]] = "labels"
+    return Path(*parts).with_suffix(".txt")
+
+
+def _validate_obb_labels(label_paths: Iterable[Path], class_count: int, yaml_path: Path) -> tuple[int, int]:
+    from shapely.geometry import Polygon
+
+    labelled = 0
+    missing = 0
+    for label_path in label_paths:
+        if not label_path.is_file():
+            missing += 1
+            continue
+        labelled += 1
+        try:
+            lines = label_path.read_text(encoding="utf-8-sig").splitlines()
+        except OSError as exc:
+            raise TrainingDataError(f"Cannot read label file {label_path}: {exc}") from exc
+        for line_no, line in enumerate(lines, 1):
+            if not line.strip():
+                continue
+            fields = line.split()
+            if len(fields) != 9:
+                raise TrainingDataError(
+                    f"Expected YOLO-OBB rows with 9 values (class + 4 XY corners), found {len(fields)} "
+                    f"at {label_path}:{line_no}. This app expects oriented-box labels."
+                )
+            try:
+                cls = int(fields[0])
+                coords = [float(value) for value in fields[1:]]
+            except ValueError as exc:
+                raise TrainingDataError(f"Non-numeric YOLO-OBB label at {label_path}:{line_no}") from exc
+            if not 0 <= cls < class_count:
+                raise TrainingDataError(
+                    f"Class index {cls} is outside 0..{class_count - 1} at {label_path}:{line_no}"
+                )
+            if not all(math.isfinite(value) and 0.0 <= value <= 1.0 for value in coords):
+                raise TrainingDataError(f"OBB coordinates must be finite and normalized to 0..1 at {label_path}:{line_no}")
+            points = [(coords[i], coords[i + 1]) for i in range(0, 8, 2)]
+            if len(set(points)) != 4:
+                raise TrainingDataError(f"OBB must contain four distinct corners at {label_path}:{line_no}")
+            polygon = Polygon(points)
+            if not polygon.is_valid or polygon.area <= 1e-8:
+                raise TrainingDataError(f"OBB corners form an invalid or zero-area polygon at {label_path}:{line_no}")
+    return labelled, missing
+
+
+def discover_dataset_yamls(parent_dir: str | Path) -> list[Path]:
+    """Find data.yaml files under a selected parent, or accept a dataset folder directly."""
+    parent = Path(parent_dir).expanduser()
+    if not parent.exists() or not parent.is_dir():
+        raise TrainingDataError(f"Dataset parent folder does not exist: {parent}")
+    direct = parent / "data.yaml"
+    if direct.is_file():
+        return [direct.resolve()]
+    found: list[Path] = []
+    for candidate in parent.rglob("data.yaml"):
+        try:
+            relative_parts = candidate.relative_to(parent).parts[:-1]
+        except ValueError:
+            continue
+        if any(part.lower() in EXCLUDED_DIRS or part.startswith(".") for part in relative_parts):
+            continue
+        found.append(candidate.resolve())
+    return sorted(set(found), key=lambda p: str(p).casefold())
+
+
+
+def _remove_deleted_images_from_image_lists(
+    config: dict[str, Any], root: Path, removed_images: Iterable[str], yaml_path: Path
+) -> int:
+    """Remove migrated-away image paths from train/val .txt lists, backing up each list."""
+    removed = {str(Path(item).expanduser().resolve()).casefold() for item in removed_images}
+    if not removed:
+        return 0
+    changed = 0
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+    backup_root = yaml_path.parent / "_label_backups" / stamp / "image_lists"
+    for key in ("train", "val"):
+        entries = config.get(key)
+        for raw in (entries if isinstance(entries, list) else [entries]):
+            if raw in (None, ""):
+                continue
+            list_path = _resolve_entry(str(raw), root)
+            if not list_path.is_file() or list_path.suffix.lower() != ".txt":
+                continue
+            try:
+                original = list_path.read_text(encoding="utf-8-sig")
+            except OSError as exc:
+                raise TrainingDataError(f"Cannot update image-list file after boundary cleanup: {list_path}: {exc}") from exc
+            kept: list[str] = []
+            removed_any = False
+            for line in original.splitlines():
+                clean = line.strip()
+                if not clean or clean.startswith("#"):
+                    kept.append(line)
+                    continue
+                item = Path(clean).expanduser()
+                image_path = (item if item.is_absolute() else root / item).resolve()
+                if str(image_path).casefold() in removed:
+                    removed_any = True
+                else:
+                    kept.append(line)
+            if removed_any:
+                try:
+                    relative = list_path.resolve().relative_to(yaml_path.parent.resolve())
+                except ValueError:
+                    relative = Path("external") / list_path.name
+                backup = backup_root / relative
+                backup.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(list_path, backup)
+                temporary = list_path.with_name(list_path.name + ".cleanup.tmp")
+                body = "\n".join(kept)
+                temporary.write_text(body + ("\n" if original.endswith(("\n", "\r")) else ""), encoding="utf-8")
+                temporary.replace(list_path)
+                changed += 1
+    return changed
+
+
+def _known_absent_indices(config: dict[str, Any], names: list[str], yaml_path: Path) -> list[int]:
+    """Resolve optional folder-level confirmed-absence classes from data.yaml."""
+    raw = config.get("known_absent_classes", [])
+    if raw in (None, ""):
+        return []
+    values = raw if isinstance(raw, list) else [raw]
+    name_lookup = {name.casefold(): index for index, name in enumerate(names)}
+    try:
+        from .config import canonical_class_taxonomy
+        taxonomy = canonical_class_taxonomy()
+        display_lookup = {str(item["display_name"]).casefold(): int(item["model_index"])
+                          for item in taxonomy["classes"]}
+        stable_id_lookup = {int(item["class_id"]): int(item["model_index"])
+                            for item in taxonomy["classes"]}
+    except Exception:
+        display_lookup, stable_id_lookup = {}, {}
+
+    resolved: set[int] = set()
+    for value in values:
+        if isinstance(value, bool):
+            raise TrainingDataError(f"Invalid known_absent_classes value {value!r} in {yaml_path}")
+        if isinstance(value, int) or (isinstance(value, str) and value.strip().isdigit()):
+            number = int(value)
+            if 0 <= number < len(names):
+                resolved.add(number)
+            elif number in stable_id_lookup:
+                resolved.add(stable_id_lookup[number])
+            else:
+                raise TrainingDataError(
+                    f"known_absent_classes entry {value!r} is neither a model index 0..{len(names)-1} "
+                    f"nor a configured stable class_id in {yaml_path}"
+                )
+            continue
+        text = str(value).strip().casefold()
+        index = name_lookup.get(text, display_lookup.get(text))
+        if index is None or index >= len(names):
+            raise TrainingDataError(
+                f"Unknown known_absent_classes entry {value!r} in {yaml_path}. "
+                "Use a configured class name, display name, model index or stable class_id."
+            )
+        resolved.add(index)
+    return sorted(resolved)
+
+
+def _load_source(yaml_path: Path) -> dict[str, Any]:
+    config = _safe_yaml_load(yaml_path)
+    names = _class_names(config, yaml_path)
+    root = _dataset_root(config, yaml_path)
+    paths = _expand_image_entry(config.get("train"), root) + _expand_image_entry(config.get("val"), root)
+    if not paths and (root / "images").is_dir():
+        paths = _expand_image_entry("images", root)
+    # Missing paths are genuine source-data errors; detect them before the boundary migration.
+    missing_files = [str(p) for p in paths if not p.is_file()]
+    if missing_files:
+        raise TrainingDataError(f"{len(missing_files)} image paths listed in {yaml_path} do not exist; first: {missing_files[0]}")
+    images = sorted({p.resolve() for p in paths if p.is_file()}, key=lambda p: str(p).casefold())
+    if not images:
+        raise TrainingDataError(f"No supported training images were found from train/val entries in {yaml_path}")
+
+    # Migrate already-created datasets in place: remove OBB rows that extend beyond
+    # the image boundary, with original labels/images recoverable from _label_backups.
+    from .label_cleanup import clean_out_of_bounds_pairs
+    label_pairs = [(image, _image_label_path(image)) for image in images]
+    try:
+        cleanup = clean_out_of_bounds_pairs(label_pairs, yaml_path.parent)
+        if cleanup["removed_images"]:
+            cleanup["image_list_files_updated"] = _remove_deleted_images_from_image_lists(
+                config, root, cleanup["removed_images"], yaml_path
+            )
+        else:
+            cleanup["image_list_files_updated"] = 0
+    except Exception as exc:
+        raise TrainingDataError(f"Could not clean out-of-image OBB labels for {yaml_path}: {exc}") from exc
+
+    # Ordinary source folders are positive datasets only. YOLO treats a missing or
+    # empty label file as a background image, so exclude those images here; background
+    # samples may enter training only through the explicitly registered Negative Samples pool.
+    images = [image for image in images if image.is_file()]
+    if not images:
+        raise TrainingDataError(
+            f"All images in {yaml_path} were removed because every annotation extended outside its image. "
+            "Original files were backed up under _label_backups. Review the source dataset before training."
+        )
+    labelled_images: list[Path] = []
+    missing_label_files = 0
+    empty_label_files = 0
+    for image in images:
+        label_path = _image_label_path(image)
+        if not label_path.is_file():
+            missing_label_files += 1
+            continue
+        try:
+            has_rows = any(
+                line.strip() and not line.lstrip().startswith("#")
+                for line in label_path.read_text(encoding="utf-8-sig").splitlines()
+            )
+        except OSError as exc:
+            raise TrainingDataError(f"Cannot read label file {label_path}: {exc}") from exc
+        if not has_rows:
+            empty_label_files += 1
+            continue
+        labelled_images.append(image)
+    images = labelled_images
+    if not images:
+        raise TrainingDataError(
+            f"No labelled positive images remain in {yaml_path}. Images with missing or empty labels are excluded. "
+            "To use background images, add them explicitly under Train → Negative Samples."
+        )
+    labels = [_image_label_path(image) for image in images]
+    labelled_count, missing_labels = _validate_obb_labels(labels, len(names), yaml_path)
+    if labelled_count == 0:
+        raise TrainingDataError(f"No valid labelled positive images were found in {yaml_path}")
+
+    # Folder-level supervision is the union of every class reviewed in this source dataset.
+    classes_present: set[int] = set()
+    for label_path in labels:
+        for line in label_path.read_text(encoding="utf-8-sig").splitlines():
+            fields = line.split()
+            if fields and not fields[0].startswith("#"):
+                classes_present.add(int(fields[0]))
+    known_absent = set(_known_absent_indices(config, names, yaml_path))
+    overlap = classes_present & known_absent
+    if overlap:
+        conflict_names = [names[index] for index in sorted(overlap)]
+        raise TrainingDataError(
+            f"Dataset folder {yaml_path.parent} marks classes both present and confirmed absent: {conflict_names}"
+        )
+    folder_known_classes = sorted(classes_present | known_absent)
+    if not folder_known_classes:
+        raise TrainingDataError(f"No supervised classes could be derived from labelled data in {yaml_path}")
+
+    return {
+        "yaml_path": yaml_path,
+        "dataset_dir": yaml_path.parent,
+        "names": names,
+        "images": images,
+        "training_only": bool(config.get("training_only", False)),
+        "reviewed_missed_issues": bool(config.get("reviewed_missed_issues", False)),
+        "classes_present": sorted(classes_present),
+        "known_absent_classes": sorted(known_absent),
+        "folder_known_classes": folder_known_classes,
+        "labelled_images": labelled_count,
+        "missing_labels": missing_labels + missing_label_files,
+        "empty_labels_excluded": empty_label_files,
+        "unlabelled_images_excluded": missing_label_files + empty_label_files,
+        "boundary_rows_removed": int(cleanup["rows_removed"]),
+        "boundary_label_files_modified": int(cleanup["files_modified"]),
+        "boundary_images_removed": int(cleanup["images_removed"]),
+        "boundary_image_list_files_updated": int(cleanup.get("image_list_files_updated", 0)),
+        "boundary_backup_directory": cleanup["backup_directory"],
+    }
+
+
+def _select_validation_source_folders(
+    sources: list[dict[str, Any]],
+    source_images: list[list[Path]],
+    validation_fraction: float,
+    seed: int,
+) -> tuple[set[int], dict[str, Any]]:
+    """Choose whole source folders for validation without removing a class from training.
+
+    A folder is only eligible when every class annotated in it is also annotated in at
+    least one other source folder. The greedy selection then rechecks class coverage after
+    every selection, so two folders cannot jointly remove a class from training.
+    """
+    # Training-only sources (reviewer-created missed issues) can contribute class coverage,
+    # but must never be selected as validation folders.
+    available = [index for index, images in enumerate(source_images) if images]
+    candidates = [index for index in available if not sources[index].get("training_only", False)]
+    if len(candidates) < 2:
+        raise TrainingDataError(
+            "Source-folder holdout needs at least two ordinary dataset folders with unique images. "
+            "Reviewer-created missed-issue samples remain training-only and cannot serve as validation. "
+            "Choose Image-level split when fewer than two ordinary source folders are available."
+        )
+
+    # Build class coverage from every source because training-only reviewer crops remain in training.
+    class_sources: dict[int, set[int]] = {}
+    for index in available:
+        for class_index in sources[index]["folder_known_classes"]:
+            class_sources.setdefault(int(class_index), set()).add(index)
+
+    # Start with reproducible ordinary-folder candidates; training-only sources are never candidates.
+    candidates = list(candidates)
+    random.Random(int(seed)).shuffle(candidates)
+    desired_count = min(len(candidates) - 1, max(1, int(round(len(candidates) * validation_fraction))))
+    selected: set[int] = set()
+
+    # Add a candidate only when every class still has at least one source in training.
+    for candidate in candidates:
+        if len(selected) >= desired_count:
+            break
+        candidate_classes = [int(value) for value in sources[candidate]["folder_known_classes"]]
+        if all(len(class_sources.get(class_index, set()) - selected - {candidate}) >= 1
+               for class_index in candidate_classes):
+            selected.add(candidate)
+
+    # An empty validation set would quietly defeat the requested folder-holdout strategy.
+    if not selected:
+        raise TrainingDataError(
+            "Source-folder holdout cannot be created safely: every dataset folder contains at least one "
+            "class that has no positive examples in another folder. Those unique-class folders must stay "
+            "in training. Add another source folder covering the same classes, or choose Image-level split."
+        )
+
+    # Report when the class-coverage safeguard had to reduce the requested validation size.
+    total_images = sum(len(source_images[index]) for index in available)
+    validation_images = sum(len(source_images[index]) for index in selected)
+    summary = {
+        "available_source_folders": len(candidates),
+        "training_only_source_folders": sum(1 for index in available if sources[index].get("training_only", False)),
+        "selected_validation_folders": len(selected),
+        "requested_validation_folders": desired_count,
+        "actual_validation_folder_fraction": len(selected) / len(candidates),
+        "actual_validation_image_fraction": validation_images / total_images if total_images else 0.0,
+        "training_class_coverage_preserved": True,
+        "validation_folders": [str(sources[index]["dataset_dir"]) for index in sorted(selected)],
+        "training_only_folders": [
+            str(sources[index]["dataset_dir"])
+            for index in available if index not in selected
+        ],
+    }
+    return selected, summary
+
+
+def _split_negative_records_by_source_folder(
+    negative_records: list[dict[str, Any]],
+    validation_fraction: float,
+    seed: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+    """Hold out registered negative-sample folders as groups, without category leakage."""
+    source_groups: dict[str, list[dict[str, Any]]] = {}
+    for record in negative_records:
+        source_name = str(record.get("source", record["source_path"].parent))
+        source_key = source_name.casefold()
+        source_groups.setdefault(source_key, []).append(record)
+
+    # A negative category needs at least one registered source folder left in training.
+    category_sources: dict[str, set[str]] = {}
+    for source_key, records in source_groups.items():
+        for category in {str(record["category"]) for record in records}:
+            category_sources.setdefault(category, set()).add(source_key)
+
+    # A source is eligible only when its categories also exist in another source folder.
+    candidates = [
+        source_key for source_key, records in source_groups.items()
+        if all(len(category_sources.get(category, set())) > 1
+               for category in {str(record["category"]) for record in records})
+    ]
+    # Keep every negative source in training when there is no safe whole-folder validation source.
+    if not candidates:
+        return list(negative_records), [], [
+            "Registered Negative Samples were kept in training because no negative source folder could be held out "
+            "without removing a category completely from negative-sample training."
+        ]
+
+    # Select at least one but never all negative source folders for validation.
+    desired_count = min(len(source_groups) - 1, max(1, int(round(len(source_groups) * validation_fraction))))
+    random.Random(int(seed) + 991).shuffle(candidates)
+    selected: set[str] = set()
+    for candidate in candidates:
+        if len(selected) >= desired_count:
+            break
+        candidate_categories = {
+            str(record["category"]) for record in source_groups[candidate]
+        }
+        # Preserve at least one training source for every negative category.
+        if all(len(category_sources[category] - selected - {candidate}) >= 1
+               for category in candidate_categories):
+            selected.add(candidate)
+
+    # Partition by original registered folder so related crops cannot cross the split.
+    training = [record for source_key, records in source_groups.items() if source_key not in selected for record in records]
+    validation = [record for source_key, records in source_groups.items() if source_key in selected for record in records]
+    warnings = []
+    if len(selected) < desired_count:
+        warnings.append(
+            "Fewer negative-sample folders were held out than requested to preserve at least one training source "
+            "for every negative category."
+        )
+    return training, validation, warnings
+
+def prepare_virtual_dataset(
+    parent_dir: str | Path,
+    output_root: str | Path,
+    *,
+    validation_fraction: float = 0.2,
+    seed: int = 42,
+    split_strategy: str = "image",
+    negative_samples: list[dict[str, str]] | None = None,
+    training_only_yamls: list[str | Path] | None = None,
+) -> dict[str, Any]:
+    """Create path lists and a YOLO YAML while preserving positive source datasets.
+
+    ``image`` preserves the existing per-folder image split. ``source_folder`` assigns each
+    entire dataset folder to train or validation and protects classes that have only one source.
+    Positive sources remain in place; curated negatives are staged into the temporary cache.
+    """
+    if not 0.05 <= float(validation_fraction) <= 0.5:
+        raise TrainingDataError("Validation fraction must be between 0.05 and 0.50")
+    if split_strategy not in {"image", "source_folder"}:
+        raise TrainingDataError("Split strategy must be 'image' or 'source_folder'")
+    parent = Path(parent_dir).expanduser().resolve()
+    yaml_files = discover_dataset_yamls(parent)
+    extra_yaml_files: list[Path] = []
+    for value in training_only_yamls or []:
+        candidate = Path(value).expanduser().resolve(strict=True)
+        if not candidate.is_file() or candidate.name.casefold() != "data.yaml":
+            raise TrainingDataError(f"Invalid additional training-only dataset YAML: {candidate}")
+        if candidate not in yaml_files and candidate not in extra_yaml_files:
+            extra_yaml_files.append(candidate)
+    yaml_files = list(yaml_files) + extra_yaml_files
+    if not yaml_files:
+        raise TrainingDataError(f"No data.yaml files were found inside: {parent}")
+    sources = [_load_source(path) for path in yaml_files]
+    # Additional review-derived sources are explicitly training-only. Do not accept
+    # arbitrary YAML files through this optional API parameter.
+    extra_set = set(extra_yaml_files)
+    for source in sources:
+        if source["yaml_path"] in extra_set and not source.get("training_only", False):
+            raise TrainingDataError(
+                f"Additional source {source['yaml_path']} is not marked training_only: true. "
+                "Only reviewer-derived training-only datasets can use this input."
+            )
+    from .config import validate_class_names
+    for source in sources:
+        try:
+            validate_class_names(source["names"], source=f"dataset YAML {source['yaml_path']}")
+        except Exception as exc:
+            raise TrainingDataError(str(exc)) from exc
+    canonical_names = sources[0]["names"]
+    for source in sources[1:]:
+        if source["names"] != canonical_names:
+            raise TrainingDataError(
+                "Cannot virtually merge these datasets because their class names or class-index order differ. "
+                f"Expected {canonical_names} from {sources[0]['yaml_path']}, but found {source['names']} "
+                f"in {source['yaml_path']}. Harmonize class mappings before training."
+            )
+
+    rng = random.Random(int(seed))
+    train_images: list[Path] = []
+    val_images: list[Path] = []
+    source_summaries: list[dict[str, Any]] = []
+    globally_seen: set[Path] = set()
+    image_groups: dict[str, str] = {}
+    group_masks: dict[str, list[int]] = {}
+    group_labels: dict[str, list[str]] = {}
+    source_group_records: list[dict[str, Any]] = []
+
+    # Resolve duplicate source-image paths once, before choosing a split strategy.
+    unique_source_images: list[list[Path]] = []
+    for source in sources:
+        unique_images = [image for image in source["images"] if image not in globally_seen]
+        globally_seen.update(unique_images)
+        unique_source_images.append(unique_images)
+
+    # Choose held-out folders only after all class occurrences are known.
+    source_split_details: dict[str, Any] = {}
+    validation_source_indices: set[int] = set()
+    if split_strategy == "source_folder":
+        validation_source_indices, source_split_details = _select_validation_source_folders(
+            sources, unique_source_images, validation_fraction, int(seed)
+        )
+
+    for source_index, source in enumerate(sources):
+        active_classes = list(source["folder_known_classes"])
+        # Equal masks share an augmentation group; dissimilar masks never share Mosaic/MixUp sources.
+        group_hash = hashlib.sha256(",".join(str(item) for item in active_classes).encode("ascii")).hexdigest()[:12]
+        group_id = f"mask_{group_hash}"
+        group_masks[group_id] = active_classes
+        group_labels[group_id] = [source["names"][index] for index in active_classes]
+        for image in source["images"]:
+            key = _path_key(image)
+            existing = image_groups.get(key)
+            if existing is not None and existing != group_id:
+                raise TrainingDataError(
+                    f"Image {image} appears in multiple source folders with conflicting folder-level class masks. "
+                    "Separate the source datasets or make their supervision masks identical."
+                )
+            image_groups[key] = group_id
+
+        images = unique_source_images[source_index]
+        if not images:
+            raise TrainingDataError(
+                f"Dataset '{source['dataset_dir']}' contributes no unique images after duplicate-path removal. "
+                "Remove duplicate dataset entries or consolidate the source folders."
+            )
+        if source.get("training_only", False):
+            # Reviewer-created missed-issue crops are always supplemental training data.
+            # They can never leak into validation metrics under either split strategy.
+            training, validation = list(images), []
+            split_label = "training-only"
+        elif split_strategy == "image":
+            # Preserve the original per-folder image-level split behaviour.
+            if len(images) < 2:
+                raise TrainingDataError(
+                    f"Dataset '{source['dataset_dir']}' has only {len(images)} unique image(s). At least 2 are "
+                    "required for Image-level splitting; choose Source-folder holdout when multiple folders exist."
+                )
+            shuffled = list(images)
+            rng.shuffle(shuffled)
+            validation_count = min(len(shuffled) - 1, max(1, int(round(len(shuffled) * validation_fraction))))
+            validation = shuffled[:validation_count]
+            training = shuffled[validation_count:]
+            split_label = "image-level"
+        else:
+            # Source-folder mode assigns each ordinary folder to exactly one split.
+            validation = images if source_index in validation_source_indices else []
+            training = [] if source_index in validation_source_indices else images
+            split_label = "validation" if validation else "train"
+
+        train_images.extend(training)
+        val_images.extend(validation)
+        source_summaries.append({
+            "dataset": str(source["dataset_dir"]),
+            "yaml": str(source["yaml_path"]),
+            "images": len(images),
+            "training_only": bool(source.get("training_only", False)),
+            "reviewed_missed_issues": bool(source.get("reviewed_missed_issues", False)),
+            "labelled_images": source["labelled_images"],
+            "missing_label_files": source["missing_labels"],
+            "empty_label_images_excluded": source.get("empty_labels_excluded", 0),
+            "unlabelled_images_excluded": source.get("unlabelled_images_excluded", 0),
+            "out_of_bounds_label_rows_removed": source.get("boundary_rows_removed", 0),
+            "out_of_bounds_label_files_modified": source.get("boundary_label_files_modified", 0),
+            "images_removed_no_valid_boxes": source.get("boundary_images_removed", 0),
+            "image_list_files_updated": source.get("boundary_image_list_files_updated", 0),
+            "label_backup_directory": source.get("boundary_backup_directory"),
+            "classes_present_indices": source["classes_present"],
+            "classes_present": [source["names"][index] for index in source["classes_present"]],
+            "known_absent_class_indices": source["known_absent_classes"],
+            "known_absent_classes": [source["names"][index] for index in source["known_absent_classes"]],
+            "active_class_indices": active_classes,
+            "active_classes": [source["names"][index] for index in active_classes],
+            "supervision_group": group_id,
+            "split": split_label,
+            "train_images": len(training),
+            "val_images": len(validation),
+        })
+        source_group_records.append({
+            "dataset": str(source["dataset_dir"]),
+            "yaml": str(source["yaml_path"]),
+            "supervision_group": group_id,
+            "active_class_indices": active_classes,
+            "active_classes": [source["names"][index] for index in active_classes],
+            "split": split_label,
+            "training_only": bool(source.get("training_only", False)),
+        })
+
+    if not train_images or not val_images:
+        raise TrainingDataError("The combined dataset did not produce both training and validation images")
+
+    # Deduplicate curated background images by source path and content hash.
+    negative_records: list[dict[str, Any]] = []
+    negative_seen_paths: set[str] = set()
+    negative_seen_hashes: set[str] = set()
+    positive_paths = {str(item).casefold() for item in globally_seen}
+    positive_hashes: set[str] = set()
+    duplicate_negative_images_skipped = 0
+    # Only hash the positive pool when shared negatives exist; this prevents the same
+    # physical image from appearing once with boxes and again as a background-only sample.
+    if negative_samples:
+        for positive_image in globally_seen:
+            try:
+                hasher = hashlib.sha256()
+                with positive_image.open("rb") as image_handle:
+                    for chunk in iter(lambda: image_handle.read(1024 * 1024), b""):
+                        hasher.update(chunk)
+                positive_hashes.add(hasher.hexdigest())
+            except OSError as exc:
+                raise TrainingDataError(f"Cannot read positive dataset image {positive_image}: {exc}") from exc
+    for sample in negative_samples or []:
+        try:
+            source_image = Path(str(sample.get("path", ""))).expanduser().resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise TrainingDataError(f"A registered negative-sample image is unavailable: {sample.get('path')}: {exc}") from exc
+        if not source_image.is_file() or source_image.suffix.lower() not in IMAGE_EXTENSIONS:
+            raise TrainingDataError(f"Unsupported or missing negative-sample image: {source_image}")
+        path_key = str(source_image).casefold()
+        if path_key in positive_paths or path_key in negative_seen_paths:
+            duplicate_negative_images_skipped += 1
+            continue
+        try:
+            hasher = hashlib.sha256()
+            with source_image.open("rb") as image_handle:
+                for chunk in iter(lambda: image_handle.read(1024 * 1024), b""):
+                    hasher.update(chunk)
+            digest = hasher.hexdigest()
+        except OSError as exc:
+            raise TrainingDataError(f"Cannot read negative-sample image {source_image}: {exc}") from exc
+        if digest in negative_seen_hashes or digest in positive_hashes:
+            duplicate_negative_images_skipped += 1
+            continue
+        negative_seen_paths.add(path_key)
+        negative_seen_hashes.add(digest)
+        negative_records.append({"source_path": source_image, "category": str(sample.get("category", "other")),
+                                 "source": str(sample.get("source", source_image.parent)), "sha256": digest})
+
+    out_base = Path(output_root).expanduser().resolve()
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+    safe_parent = re.sub(r"[^A-Za-z0-9._-]+", "_", parent.name) or "datasets"
+    merged_dir = out_base / f"virtual_merge_{safe_parent}_{stamp}"
+    merged_dir.mkdir(parents=True, exist_ok=False)
+    negative_train_images: list[Path] = []
+    negative_val_images: list[Path] = []
+    negative_source_counts: dict[tuple[str, str], int] = {}
+    negative_split_warnings: list[str] = []
+    negative_category_splits: dict[str, dict[str, int]] = {}
+    if negative_records:
+        # Put copied negatives in a normal images/labels layout so Ultralytics resolves empty labels.
+        negative_root = merged_dir / "negative_samples"
+        negative_images_dir = negative_root / "images"
+        negative_labels_dir = negative_root / "labels"
+        negative_images_dir.mkdir(parents=True)
+        negative_labels_dir.mkdir(parents=True)
+        negative_training: list[dict[str, Any]] = []
+        negative_validation: list[dict[str, Any]] = []
+        if split_strategy == "source_folder":
+            # Keep crops from the same registered negative source folder together.
+            negative_training, negative_validation, negative_split_warnings = _split_negative_records_by_source_folder(
+                negative_records, validation_fraction, int(seed)
+            )
+            for category in sorted({str(record["category"]) for record in negative_records}):
+                negative_category_splits[category] = {
+                    "train": sum(1 for record in negative_training if str(record["category"]) == category),
+                    "validation": sum(1 for record in negative_validation if str(record["category"]) == category),
+                }
+        else:
+            # Preserve the existing category-stratified image-level split for curated negatives.
+            negative_groups: dict[str, list[dict[str, Any]]] = {}
+            for record in negative_records:
+                negative_groups.setdefault(record["category"], []).append(record)
+            for category, category_records in sorted(negative_groups.items()):
+                category_seed = int(seed) + int(hashlib.sha256(category.encode("utf-8")).hexdigest()[:8], 16)
+                random.Random(category_seed).shuffle(category_records)
+                val_count = (min(len(category_records) - 1,
+                                 max(1, int(round(len(category_records) * validation_fraction))))
+                             if len(category_records) >= 2 else 0)
+                category_validation = category_records[:val_count]
+                category_training = category_records[val_count:]
+                negative_training.extend(category_training)
+                negative_validation.extend(category_validation)
+                negative_category_splits[category] = {"train": len(category_training), "validation": len(category_validation)}
+        for split_items, split_paths in ((negative_training, negative_train_images),
+                                         (negative_validation, negative_val_images)):
+            for record in split_items:
+                source_image = record["source_path"]
+                safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", source_image.stem)[:60] or "background"
+                output_name = f"{record['sha256'][:16]}_{safe_stem}{source_image.suffix.lower()}"
+                target_image = negative_images_dir / output_name
+                shutil.copy2(source_image, target_image)
+                # Empty YOLO-OBB label files mark the complete image as a background sample.
+                (negative_labels_dir / f"{target_image.stem}.txt").write_text("", encoding="utf-8")
+                split_paths.append(target_image.resolve())
+                image_groups[_path_key(target_image)] = "all_classes_negative"
+                source_key = (record["source"], record["category"])
+                negative_source_counts[source_key] = negative_source_counts.get(source_key, 0) + 1
+        train_images.extend(negative_train_images)
+        val_images.extend(negative_val_images)
+
+    # Explicitly registered negative samples are verified background for every configured class.
+    if negative_records:
+        group_masks["all_classes_negative"] = list(range(len(canonical_names)))
+        group_labels["all_classes_negative"] = list(canonical_names)
+
+    train_file = merged_dir / "train.txt"
+    val_file = merged_dir / "val.txt"
+    train_file.write_text("\n".join(p.as_posix() for p in train_images) + "\n", encoding="utf-8")
+    val_file.write_text("\n".join(p.as_posix() for p in val_images) + "\n", encoding="utf-8")
+
+    try:
+        import yaml
+    except ImportError as exc:  # pragma: no cover
+        raise TrainingDataError("PyYAML is required to write the virtual dataset YAML") from exc
+    data_yaml = merged_dir / "data.yaml"
+    supervision_manifest_path = merged_dir / "supervision_manifest.json"
+    supervision_manifest = {
+        "schema_version": "1.0.0",
+        "class_count": len(canonical_names),
+        "classes": canonical_names,
+        "group_masks": group_masks,
+        "group_class_names": group_labels,
+        "image_groups": image_groups,
+        "source_folders": source_group_records,
+        "negative_group": "all_classes_negative" if negative_records else None,
+        "split_strategy": split_strategy,
+        "source_folder_split": source_split_details if split_strategy == "source_folder" else None,
+        "policy": (
+            "Known classes are derived automatically as the union of class indices annotated anywhere in each source "
+            "dataset folder plus data.yaml known_absent_classes. All images and tiles from a folder share that mask. "
+            "Registered Negative Samples activate every class. Unlisted classes remain unknown."
+        ),
+    }
+    supervision_manifest_path.write_text(json.dumps(supervision_manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    data_yaml.write_text(yaml.safe_dump({
+        "path": "/",
+        "train": train_file.as_posix(),
+        "val": val_file.as_posix(),
+        "nc": len(canonical_names),
+        "names": {index: name for index, name in enumerate(canonical_names)},
+        "supervision_manifest": supervision_manifest_path.resolve().as_posix(),
+    }, sort_keys=False, allow_unicode=True), encoding="utf-8")
+
+    manifest = {
+        "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "source_parent": str(parent),
+        "virtual_merge": True,
+        "positive_source_images_copied": False,
+        "negative_samples_staged_to_cache": len(negative_records),
+        "validation_fraction": float(validation_fraction),
+        "seed": int(seed),
+        "split_strategy": split_strategy,
+        "split_strategy_label": "Image-level (within source folders)" if split_strategy == "image" else "Source-folder holdout",
+        "training_only_images": sum(len(unique_source_images[index]) for index, source in enumerate(sources) if source.get("training_only", False)),
+        "reviewed_missed_issues_images": sum(len(unique_source_images[index]) for index, source in enumerate(sources) if source.get("reviewed_missed_issues", False)),
+        "split_policy": (
+            "deterministic, independently shuffled image-level split within each source dataset folder"
+            if split_strategy == "image" else
+            "deterministic whole-source-folder holdout; folders containing active classes with no other active source are kept in training"
+        ),
+        "source_folder_split": source_split_details if split_strategy == "source_folder" else None,
+        "validation_warning": (
+            "Validation images are split within each source dataset folder. Neighbouring tiles from an orthomosaic may "
+            "therefore occur in both sets; use independent held-out orthomosaics or sites for final generalisation claims."
+            if split_strategy == "image" else
+            ("Source-folder holdout kept the complete folders separate. Some folders were retained in training because "
+             "they contain active classes not represented in any other folder. A folder holdout is not necessarily a site holdout "
+             "when multiple folders belong to the same site." if source_split_details.get("selected_validation_folders", 0) < source_split_details.get("requested_validation_folders", 0) else
+             "Entire source folders are held out. Confirm that the selected folders represent independent sites or flight areas before treating the metrics as site-level generalisation.")
+        ),
+        "negative_split_warnings": negative_split_warnings,
+        "classes": canonical_names,
+        "supervision_manifest": str(supervision_manifest_path.resolve()),
+        "folder_level_supervision": {
+            "group_count": len(group_masks),
+            "source_folders": source_group_records,
+            "unknown_classes_are_masked": True,
+            "registered_negative_samples_activate_all_classes": True,
+        },
+        "boundary_cleanup": {
+            "rows_removed": sum(int(source.get("boundary_rows_removed", 0)) for source in sources),
+            "label_files_modified": sum(int(source.get("boundary_label_files_modified", 0)) for source in sources),
+            "images_removed": sum(int(source.get("boundary_images_removed", 0)) for source in sources),
+            "image_list_files_updated": sum(int(source.get("boundary_image_list_files_updated", 0)) for source in sources),
+            "backup_directories": sorted({source.get("boundary_backup_directory") for source in sources if source.get("boundary_backup_directory")}),
+        },
+        "train_images": len(train_images),
+        "val_images": len(val_images),
+        "positive_train_images": len(train_images) - len(negative_train_images),
+        "positive_val_images": len(val_images) - len(negative_val_images),
+        "negative_train_images": len(negative_train_images),
+        "negative_val_images": len(negative_val_images),
+        "negative_images": len(negative_records),
+        "negative_category_splits": negative_category_splits if negative_records else {},
+        "negative_duplicate_images_skipped": duplicate_negative_images_skipped,
+        "negative_sources": [
+            {"folder": folder, "category": category, "category_label": category.replace("_", " "), "images": count}
+            for (folder, category), count in sorted(negative_source_counts.items())
+        ],
+        "sources": source_summaries,
+    }
+    (merged_dir / "dataset_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    return {
+        "dataset_dir": str(merged_dir),
+        "data_yaml": str(data_yaml),
+        "train_list": str(train_file),
+        "val_list": str(val_file),
+        "classes": canonical_names,
+        "supervision_manifest": str(supervision_manifest_path.resolve()),
+        "folder_level_supervision": {
+            "group_count": len(group_masks),
+            "source_folders": source_group_records,
+            "unknown_classes_are_masked": True,
+            "registered_negative_samples_activate_all_classes": True,
+        },
+        "boundary_cleanup": {
+            "rows_removed": sum(int(source.get("boundary_rows_removed", 0)) for source in sources),
+            "label_files_modified": sum(int(source.get("boundary_label_files_modified", 0)) for source in sources),
+            "images_removed": sum(int(source.get("boundary_images_removed", 0)) for source in sources),
+            "image_list_files_updated": sum(int(source.get("boundary_image_list_files_updated", 0)) for source in sources),
+            "backup_directories": sorted({source.get("boundary_backup_directory") for source in sources if source.get("boundary_backup_directory")}),
+        },
+        "train_images": len(train_images),
+        "val_images": len(val_images),
+        "positive_train_images": len(train_images) - len(negative_train_images),
+        "positive_val_images": len(val_images) - len(negative_val_images),
+        "negative_images": len(negative_records),
+        "negative_category_splits": negative_category_splits if negative_records else {},
+        "negative_train_images": len(negative_train_images),
+        "negative_val_images": len(negative_val_images),
+        "negative_duplicate_images_skipped": duplicate_negative_images_skipped,
+        "negative_split_warnings": negative_split_warnings,
+        "negative_sources": [
+            {"folder": folder, "category": category, "images": count}
+            for (folder, category), count in sorted(negative_source_counts.items())
+        ],
+        "sources": source_summaries,
+        "seed": int(seed),
+        "validation_fraction": float(validation_fraction),
+        "split_strategy": split_strategy,
+        "split_strategy_label": "Image-level (within source folders)" if split_strategy == "image" else "Source-folder holdout",
+        "training_only_images": sum(len(unique_source_images[index]) for index, source in enumerate(sources) if source.get("training_only", False)),
+        "reviewed_missed_issues_images": sum(len(unique_source_images[index]) for index, source in enumerate(sources) if source.get("reviewed_missed_issues", False)),
+        "source_folder_split": source_split_details if split_strategy == "source_folder" else None,
+        "validation_warning": (
+            "Validation images are split within each source dataset folder. Neighbouring tiles from an orthomosaic may occur in both sets; use independent held-out orthomosaics or sites for generalisation claims."
+            if split_strategy == "image" else
+            ("Source-folder holdout kept complete folders separate. Some folders remained in training because they contain active classes not represented in any other folder. A folder holdout is not necessarily a site holdout when multiple folders belong to the same site."
+             if source_split_details.get("selected_validation_folders", 0) < source_split_details.get("requested_validation_folders", 0) else
+             "Entire source folders are held out. Confirm that the selected folders represent independent sites or flight areas before treating the metrics as site-level generalisation.")
+        ),
+    }
+
+
+def _numeric_row(row: dict[str, str]) -> dict[str, float | int | None]:
+    output: dict[str, float | int | None] = {}
+    for key, value in row.items():
+        clean = (value or "").strip()
+        if not clean:
+            output[key.strip()] = None
+            continue
+        try:
+            number = float(clean)
+            output[key.strip()] = int(number) if key.strip().lower() == "epoch" and number.is_integer() else number
+        except ValueError:
+            output[key.strip()] = None
+    return output
+
+
+def read_run_metrics(run_dir: str | Path) -> dict[str, Any]:
+    """Read Ultralytics results.csv and run metadata for the Metrics sub-tab."""
+    folder = Path(run_dir)
+    csv_path = folder / "results.csv"
+    rows: list[dict[str, float | int | None]] = []
+    columns: list[str] = []
+    if csv_path.is_file():
+        try:
+            with csv_path.open("r", encoding="utf-8-sig", newline="") as handle:
+                reader = csv.DictReader(handle, skipinitialspace=True)
+                columns = [str(column).strip() for column in (reader.fieldnames or [])]
+                rows = [_numeric_row(row) for row in reader]
+        except OSError as exc:
+            raise TrainingDataError(f"Cannot read training metrics {csv_path}: {exc}") from exc
+    metadata_path = folder / "run_metadata.json"
+    metadata: dict[str, Any] = {}
+    if metadata_path.is_file():
+        try:
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            metadata = {}
+    return {
+        "run_name": folder.name,
+        "run_dir": str(folder.resolve()),
+        "columns": columns,
+        "rows": rows,
+        "final": rows[-1] if rows else {},
+        "metadata": metadata,
+        "metrics_available": bool(rows),
+    }
+
+
+def list_training_runs(runs_root: str | Path, limit: int = 30) -> list[dict[str, Any]]:
+    root = Path(runs_root)
+    if not root.is_dir():
+        return []
+    folders = [p for p in root.iterdir() if p.is_dir() and (p / "results.csv").is_file()]
+    folders.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    result = []
+    for folder in folders[: max(1, min(int(limit), 100))]:
+        metrics = read_run_metrics(folder)
+        result.append({
+            "run_name": metrics["run_name"],
+            "run_dir": metrics["run_dir"],
+            "epochs_recorded": len(metrics["rows"]),
+            "final": metrics["final"],
+            "metadata": metrics["metadata"],
+        })
+    return result

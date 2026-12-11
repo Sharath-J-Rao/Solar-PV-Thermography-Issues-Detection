@@ -1,0 +1,202 @@
+"""Load and validate the one canonical Solar PV thermal class taxonomy."""
+from __future__ import annotations
+from dataclasses import dataclass
+from hashlib import sha256
+import json
+from pathlib import Path
+from typing import Any
+
+
+DEFAULT_CLASSES_PATH = Path(__file__).resolve().parents[1] / "config" / "classes.json"
+
+
+class ConfigError(ValueError):
+    """Raised when canonical configuration is missing, malformed, or inconsistent."""
+
+
+def normalize_dataset_class_names(
+    value: Any,
+    *,
+    source: str = "dataset YAML",
+    declared_count: Any = None,
+) -> list[str]:
+    """Normalize and validate dataset class names from list or indexed-map form.
+
+    This is the shared parsing boundary used by training preparation and the
+    lightweight API supervision validator.  It deliberately does not impose the
+    application's canonical class taxonomy; callers apply that policy separately.
+    """
+    if isinstance(value, dict):
+        indexed: list[tuple[int, str]] = []
+        try:
+            for raw_index, raw_name in value.items():
+                if isinstance(raw_index, bool):
+                    raise ValueError("boolean class indices are invalid")
+                if isinstance(raw_index, int):
+                    index = raw_index
+                elif isinstance(raw_index, str) and raw_index.strip().lstrip("+").isdigit():
+                    index = int(raw_index.strip())
+                else:
+                    raise ValueError(f"invalid class index {raw_index!r}")
+                indexed.append((index, str(raw_name).strip()))
+            indexed.sort(key=lambda item: item[0])
+            indices = [index for index, _ in indexed]
+            if indices != list(range(len(indexed))):
+                raise ValueError("class indices are not contiguous from zero")
+            names = [name for _, name in indexed]
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(f"{source} has invalid class names mapping: {exc}") from exc
+    elif isinstance(value, (list, tuple)):
+        names = [str(name).strip() for name in value]
+    else:
+        raise ConfigError(f"{source} must contain class names as a list or numeric-key mapping")
+
+    if not names or any(not name for name in names) or len(set(names)) != len(names):
+        raise ConfigError(f"{source} class names must be non-empty, unique and ordered")
+    if declared_count is not None:
+        if isinstance(declared_count, bool):
+            raise ConfigError(f"{source} declares an invalid class count: {declared_count!r}")
+        try:
+            count = int(declared_count)
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(f"{source} declares an invalid class count: {declared_count!r}") from exc
+        if count != len(names):
+            raise ConfigError(f"{source} declares nc={declared_count}, but contains {len(names)} class names")
+    return names
+
+
+def _canonical_json(value: Any) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def stable_hash(value: Any) -> str:
+    return sha256(_canonical_json(value)).hexdigest()
+
+
+@dataclass(frozen=True)
+class ClassMap:
+    schema_version: str
+    profile: str
+    class_by_id: dict[int, dict[str, Any]]
+    model_by_index: dict[int, dict[str, Any]]
+    model_index_by_name: dict[str, int]
+    hash: str
+
+    def model_class(self, index: int) -> dict[str, Any]:
+        try:
+            return self.model_by_index[int(index)]
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ConfigError(f"Unknown model class index: {index}") from exc
+
+    def class_by_stable_id(self, class_id: int) -> dict[str, Any]:
+        try:
+            return self.class_by_id[int(class_id)]
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ConfigError(f"Unknown Solar PV pattern class ID: {class_id}") from exc
+
+
+def load_class_map(path: str | Path = DEFAULT_CLASSES_PATH) -> ClassMap:
+    """Load the canonical 41-class map; indices are never inferred from old sidecars."""
+    path = Path(path)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ConfigError(f"Cannot read canonical class taxonomy {path}: {exc}") from exc
+    try:
+        classes = data["classes"]
+        expected = int(data["num_detector_classes"])
+        schema_version = str(data["schema_version"])
+        profile = str(data["profile"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ConfigError("Canonical class taxonomy is missing required fields") from exc
+    if not isinstance(classes, list) or len(classes) != expected or expected != 41:
+        raise ConfigError(f"Expected 41 canonical taxonomy classes; found {len(classes) if isinstance(classes, list) else 'non-list'}")
+
+    by_id: dict[int, dict[str, Any]] = {}
+    by_index: dict[int, dict[str, Any]] = {}
+    names: dict[str, int] = {}
+    for item in classes:
+        try:
+            cid = int(item["class_id"])
+            index = int(item["model_index"])
+            name = str(item["name"]).strip()
+            display = str(item["display_name"]).strip()
+            color = str(item["color"]).strip()
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ConfigError(f"Malformed canonical class entry: {item!r}") from exc
+        if cid <= 0 or index < 0 or not name or not display or not color:
+            raise ConfigError(f"Invalid class id/index/name/display/color in {item!r}")
+        if cid in by_id or index in by_index or name in names:
+            raise ConfigError(f"Duplicate class id, index or name in {item!r}")
+        normal = dict(item)
+        normal["class_id"] = cid
+        normal["stable_class_id"] = cid
+        normal["model_index"] = index
+        normal["name"] = name
+        normal["display_name"] = display
+        by_id[cid] = normal
+        by_index[index] = normal
+        names[name] = index
+
+    if sorted(by_index) != list(range(expected)):
+        raise ConfigError(f"Canonical model indices must be contiguous 0..{expected - 1}")
+    ordered_ids = [int(by_index[index]["class_id"]) for index in range(expected)]
+    if ordered_ids != sorted(ordered_ids):
+        raise ConfigError("Canonical model indices must follow ascending stable class_id order")
+    return ClassMap(schema_version, profile, by_id, by_index, names, stable_hash(data))
+
+
+def load_json_config(path: str | Path) -> dict[str, Any]:
+    path = Path(path)
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ConfigError(f"Cannot read configuration {path}: {exc}") from exc
+    if not isinstance(value, dict):
+        raise ConfigError(f"Configuration root must be an object: {path}")
+    return value
+
+
+def canonical_class_entries() -> list[dict[str, Any]]:
+    """Return the canonical class entries in exact model-index order."""
+    class_map = load_class_map()
+    return [dict(class_map.model_by_index[index]) for index in range(len(class_map.model_by_index))]
+
+
+def validate_class_names(names: list[str] | tuple[str, ...], *, source: str = "dataset YAML") -> None:
+    """Require all canonical class keys in their exact model-index order."""
+    clean_names = [str(name).strip() for name in names]
+    canonical = [item["name"] for item in canonical_class_entries()]
+    if clean_names != canonical:
+        if len(clean_names) != len(canonical):
+            detail = f"Expected all {len(canonical)} canonical classes; found {len(clean_names)}."
+        else:
+            mismatch = next((i for i, (got, want) in enumerate(zip(clean_names, canonical)) if got != want), None)
+            detail = (f"Class order differs at model index {mismatch}: expected '{canonical[mismatch]}', "
+                      f"found '{clean_names[mismatch]}'." if mismatch is not None else "Class mapping differs.")
+        raise ConfigError(
+            f"The {source} must use the complete configured QC taxonomy (all 41 canonical classes) in exact model-index order. "
+            f"{detail} Regenerate this dataset with the current application taxonomy."
+        )
+
+
+def class_map_from_names(names: list[str] | tuple[str, ...]) -> ClassMap:
+    """Validate dataset YAML names and return the canonical map itself."""
+    clean_names = [str(name).strip() for name in names]
+    if not clean_names or any(not name for name in clean_names) or len(set(clean_names)) != len(clean_names):
+        raise ConfigError("Dataset class names must be non-empty, unique and ordered")
+    validate_class_names(clean_names)
+    return load_class_map()
+
+
+
+def canonical_class_taxonomy() -> dict[str, Any]:
+    """Return the one canonical taxonomy document in stable model-index order."""
+    class_map = load_class_map()
+    entries = canonical_class_entries()
+    return {
+        "name": class_map.profile,
+        "schema_version": class_map.schema_version,
+        "hash": class_map.hash,
+        "classes": entries,
+    }

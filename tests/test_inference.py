@@ -1,0 +1,94 @@
+from pathlib import Path
+
+import numpy as np
+import rasterio
+from rasterio.transform import from_origin
+
+from thermoai.inference import InferenceConfig, InferencePipeline
+from thermoai.obb import OBBDetection, xywha_to_polygon
+
+
+def _write_rgb_geotiff(path: Path, width: int, height: int) -> None:
+    data = np.zeros((3, height, width), dtype=np.uint8)
+    with rasterio.open(
+        path,
+        "w",
+        driver="GTiff",
+        height=height,
+        width=width,
+        count=3,
+        dtype="uint8",
+        crs="EPSG:32632",
+        transform=from_origin(500000.0, 5000000.0, 0.05, 0.05),
+    ) as dst:
+        dst.write(data)
+
+
+def test_orthomosaic_tile_merge_and_dedup(tmp_path: Path) -> None:
+    ortho = tmp_path / "ortho.tif"
+    _write_rgb_geotiff(ortho, width=900, height=700)
+
+    # Emit a detection at parent (500, 300) whenever a tile covers it
+    call_idx = {"n": 0}
+
+    def fake_detector(tile_rgb: np.ndarray) -> list[OBBDetection]:
+        assert tile_rgb.shape == (512, 640, 3)
+        call_idx["n"] += 1
+        # Tile 1 (x_off=0, y_off=0) -> parent (500, 300) is local (500, 300)
+        if call_idx["n"] == 1:
+            poly = tuple((float(x), float(y)) for x, y in xywha_to_polygon(500.0, 300.0, 20.0, 20.0, 0.0))
+            return [OBBDetection(polygon=poly, confidence=0.9, class_index=0)]
+        # Tile 2 (x_off=260, y_off=0) -> parent (500, 300) is local (240, 300)
+        if call_idx["n"] == 2:
+            poly = tuple((float(x), float(y)) for x, y in xywha_to_polygon(240.0, 300.0, 20.0, 20.0, 0.0))
+            return [OBBDetection(polygon=poly, confidence=0.85, class_index=0)]
+        return []
+
+    pipeline = InferencePipeline(fake_detector, InferenceConfig(tile_width=640, tile_height=512, overlap_fraction=0.2))
+    res = pipeline.run_orthomosaic(ortho)
+    assert res.coordinate_space == "georeferenced"
+    assert res.status == "needs_review", res.error
+    assert res.tile_count == 4
+    assert len(res.detections) == 1
+    assert res.detections[0].confidence == 0.9
+
+
+def test_standalone_batch_no_failed_as_clean(tmp_path: Path) -> None:
+    valid = tmp_path / "valid.tif"
+    _write_rgb_geotiff(valid, width=640, height=512)
+    missing = tmp_path / "missing.tif"
+
+    pipeline = InferencePipeline(lambda _tile: [])
+    results, manifest = pipeline.run_standalone_batch([valid, missing], batch_id="batch-01")
+    assert len(results) == 2
+    assert results[0].status == "clean"
+    assert results[0].coordinate_space == "image_pixels"
+    assert results[1].status == "decode_error"
+    assert manifest["items"][1]["status"] == "decode_error"
+
+
+def test_orthomosaic_with_raw_fallback(tmp_path: Path) -> None:
+    missing_ortho = tmp_path / "missing_ortho.tif"
+    raw_img = tmp_path / "raw_01.tif"
+    _write_rgb_geotiff(raw_img, width=640, height=512)
+
+    pipeline = InferencePipeline(lambda _tile: [])
+    out = pipeline.run_orthomosaic_with_raw_fallback(missing_ortho, [raw_img], batch_id="fb-01")
+    assert out["used_fallback"] is True
+    assert out["orthomosaic"].status == "decode_error"
+    assert out["raw_batch"]["results"][0].status == "clean"
+
+
+def test_rgb_normalization_ignores_invalid_pixels():
+    from thermoai.inference import _to_rgb_uint8
+    import numpy as np
+
+    values = np.array([[[10, 10], [20, 20]], [[9999, 9999], [9999, 9999]], [[30, 30], [40, 40]]], dtype=np.uint16)
+    valid = np.array([[[True, True], [True, True]], [[False, False], [False, False]], [[True, True], [True, True]]])
+    rgb = _to_rgb_uint8(values, valid)
+    assert rgb.shape == (2, 2, 3)
+    # The second input band is invalid at every pixel; valid red/blue channels are retained.
+    assert rgb[1, 1, 1] == 0
+    assert rgb[1, 1, 0] > 0 and rgb[1, 1, 2] > 0
+    assert np.any(rgb[0, 0] != 0)  # Valid pixels remain available to the model
+    assert rgb.max() == 255

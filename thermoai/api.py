@@ -1,0 +1,2258 @@
+"""Minimal local API foundation. This is not yet the full product GUI/API."""
+from __future__ import annotations
+from pathlib import Path
+from typing import Any
+import os
+import re
+import json
+import shutil
+import logging
+import tempfile
+import threading
+import uuid
+import time
+import math
+from contextlib import redirect_stdout, redirect_stderr
+from datetime import datetime, timezone
+from urllib.parse import urlsplit
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, HTMLResponse, Response
+from starlette.background import BackgroundTask
+from pydantic import BaseModel, Field
+from . import __version__
+from .store import SQLiteStore, StoreError, SCHEMA_VERSION, process_identity_for_pid
+from .filesystem import PathBoundaryError, resolve_within_root
+from .backup import BackupError, MAX_ARCHIVE_BYTES, create_backup_file, restore_backup_file
+from .diagnostics import build_support_bundle, configure_app_logging
+from .ui import render_ui_html
+from .annotation import build_router as build_annotation_router
+from .labelinspector import build_router as build_label_router
+from .settings import (FIELDS, PRESETS, SCHEMA, SettingsError, SettingsStore, apply_preset,
+                       training_overrides)
+from .ui_state import UIStateError, UIStateStore
+
+
+class CreateProjectRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=160)
+    settings: dict[str, Any] = Field(default_factory=dict)
+
+
+class CreateRunRequest(BaseModel):
+    mode: str
+    config: dict[str, Any] = Field(default_factory=dict)
+    model_id: str | None = None
+
+
+class ReviewDecisionRequest(BaseModel):
+    status: str = Field(pattern="^(confirmed|rejected|needs_review|unclassified)$")
+    notes: str = Field(default="", max_length=1000)
+
+
+class TrainRequest(BaseModel):
+    """Training run. Select either one data.yaml or a parent folder containing dataset folders."""
+    data_yaml: str | None = None
+    dataset_parent: str | None = None
+    prepared_dataset_dir: str | None = None
+    prepared_dataset_summary: dict[str, Any] | None = None
+    validation_fraction: float = Field(default=0.2, ge=0.05, le=0.5)
+    split_seed: int = Field(default=42, ge=0, le=2147483647)
+    split_strategy: str = Field(default="image", pattern="^(image|source_folder)$")
+    variant: str | None = None
+    epochs: int | None = Field(default=None, ge=1, le=2000)
+    batch: int | None = Field(default=None, ge=1, le=512)
+    imgsz_h: int = Field(default=512, ge=64)
+    imgsz_w: int = Field(default=640, ge=64)
+    params: dict[str, Any] | None = None
+
+
+class PrepareDatasetRequest(BaseModel):
+    parent_dir: str = Field(min_length=1)
+    validation_fraction: float = Field(default=0.2, ge=0.05, le=0.5)
+    seed: int = Field(default=42, ge=0, le=2147483647)
+    split_strategy: str = Field(default="image", pattern="^(image|source_folder)$")
+    include_reviewed_missed_issues: bool = False
+
+
+class ReviewedMissedIssueRequest(BaseModel):
+    asset_path: str = Field(min_length=1, max_length=4096)
+    annotation_id: str = Field(min_length=1, max_length=80)
+    class_index: int = Field(ge=0, le=40)
+    polygon: list[list[float]] = Field(min_length=4, max_length=4)
+    notes: str = Field(default="", max_length=1000)
+
+
+class NegativeSampleAddRequest(BaseModel):
+    path: str = Field(min_length=1, max_length=2048)
+    category: str = Field(default="other", min_length=1, max_length=64)
+
+
+class NegativeSamplePreviewRequest(BaseModel):
+    path: str = Field(min_length=1, max_length=2048)
+
+
+class NegativeSampleClipRequest(BaseModel):
+    source_path: str = Field(min_length=1, max_length=2048)
+    x: int = Field(ge=0)
+    y: int = Field(ge=0)
+    width: int = Field(ge=16, le=250000)
+    height: int = Field(ge=16, le=250000)
+    category: str = Field(default="other", min_length=1, max_length=64)
+    tile_orthomosaic: bool = False
+    tile_width: int = Field(default=1024, ge=64, le=8192)
+    tile_height: int = Field(default=1024, ge=64, le=8192)
+    overlap: float = Field(default=0.10, ge=0.0, lt=0.5)
+
+
+class MakeDatasetRequest(BaseModel):
+    tif_path: str = Field(min_length=1)
+    geojson_path: str = Field(min_length=1)
+    out_dir: str = Field(min_length=1)
+    tile_width: int = Field(default=640, ge=64, le=8192)
+    tile_height: int = Field(default=512, ge=64, le=8192)
+    overlap: float = Field(default=0.2, ge=0.0, lt=1.0)
+    min_area_px: float = Field(default=4.0, gt=0.0)
+    geojson_crs: str | None = Field(default=None, max_length=128)
+    include_background_tiles: bool = False
+    map_selected_classes_to_hotspot: bool = False
+
+
+class SettingsPatch(BaseModel):
+    values: dict[str, dict[str, Any]]
+
+
+class SettingsReset(BaseModel):
+    sections: list[str] | None = None
+
+
+class UIStatePatch(BaseModel):
+    values: dict[str, Any] = Field(default_factory=dict)
+
+
+class ModuleDimensionSet(BaseModel):
+    """Physical dimensions for one photovoltaic module family; canonical unit is millimetres."""
+    name: str = Field(min_length=1, max_length=80)
+    length_mm: float = Field(ge=50, le=10000)
+    height_mm: float = Field(ge=50, le=10000)
+
+
+class DetectRequest(BaseModel):
+    mode: str = Field(default="orthomosaic_only")
+    asset_path: str | None = Field(default=None, max_length=2048)
+    raw_folder_path: str | None = Field(default=None, max_length=2048)
+    calibration_path: str | None = Field(default=None, max_length=2048)
+    calibration_crs: str | None = Field(default=None, max_length=128)
+    weights_path: str | None = Field(default=None, max_length=2048)
+    use_module_dimensions: bool = False
+    multiple_module_dimensions: bool = False
+    module_dimensions: list[ModuleDimensionSet] = Field(default_factory=list, max_length=20)
+    conf: float = Field(default=0.25, ge=0.01, le=1.0)
+    iou: float = Field(default=0.45, ge=0.05, le=1.0)
+
+
+class GeoJSONDetectionInput(BaseModel):
+    id: str = Field(min_length=1, max_length=128)
+    class_index: int = Field(ge=0, le=40)
+    confidence: float = Field(ge=0.0, le=1.0)
+    polygon: list[list[float]] = Field(min_length=3, max_length=16)
+    review_status: str = Field(default="needs_review", pattern="^(confirmed|rejected|needs_review|unclassified)$")
+    detection_source: str | None = Field(default=None, max_length=64)
+    source_image: str | None = Field(default=None, max_length=512)
+
+
+class GeoJSONAssetInput(BaseModel):
+    asset_id: str = Field(min_length=1, max_length=128)
+    detections: list[GeoJSONDetectionInput] = Field(default_factory=list, max_length=50000)
+
+
+class GeoJSONExportRequest(BaseModel):
+    assets: list[GeoJSONAssetInput] = Field(min_length=1, max_length=100)
+
+
+class ExportONNXRequest(BaseModel):
+    weights_path: str = Field(min_length=1, max_length=2048)
+    output_dir: str = Field(min_length=1, max_length=2048)
+    opset: int = Field(default=17, ge=12, le=20)
+    dynamic: bool = False
+
+
+class BrowseRequest(BaseModel):
+    kind: str = Field(default="file", pattern="^(file|dir)$")
+    title: str = Field(default="Select path")
+    initial_dir: str = Field(default="", max_length=1024)
+
+class ChangeFolderRequest(BaseModel):
+    path: str = Field(min_length=1, max_length=2048)
+
+
+# Tk must own the process main thread, but FastAPI runs sync handlers in a worker thread
+# ("main thread is not in main loop"). The dialog therefore runs in a short-lived child process.
+_DIALOG_SCRIPT = r"""
+import json, sys
+kind, title, initial = sys.argv[1:4]
+import tkinter as tk
+from tkinter import filedialog
+root = tk.Tk()
+root.withdraw()
+try:
+    root.attributes("-topmost", True)
+except Exception:
+    pass
+root.update()
+opts = {"title": title}
+if initial:
+    opts["initialdir"] = initial
+sel = filedialog.askdirectory(**opts) if kind == "dir" else filedialog.askopenfilename(**opts)
+root.destroy()
+sys.stdout.write("\n" + json.dumps({"path": sel or ""}) + "\n")
+"""
+
+
+class DialogUnavailable(RuntimeError):
+    pass
+
+
+def run_native_dialog(kind: str, title: str, initial_dir: str = "", timeout: float = 600.0) -> str:
+    """Show a native file/folder chooser in a child process and return the chosen path ('' if cancelled)."""
+    import json
+    import subprocess
+    import sys
+
+    try:
+        proc = subprocess.run([sys.executable, "-c", _DIALOG_SCRIPT, kind, title, initial_dir],
+                              capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise DialogUnavailable("dialog timed out") from exc
+    except OSError as exc:
+        raise DialogUnavailable(str(exc)) from exc
+    if proc.returncode != 0:
+        lines = [ln for ln in proc.stderr.strip().splitlines() if ln.strip()]
+        raise DialogUnavailable(lines[-1] if lines else f"dialog process exited with code {proc.returncode}")
+    for line in reversed(proc.stdout.strip().splitlines()):
+        try:
+            return str(json.loads(line)["path"])
+        except (ValueError, KeyError, TypeError):
+            continue
+    raise DialogUnavailable("dialog returned no result")
+
+
+def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastAPI:
+    database_path = Path(database_path).expanduser().resolve()
+    app_home = Path(os.environ.get("SOLARPV_HOME") or database_path.parent).expanduser().resolve()
+    app_home.mkdir(parents=True, exist_ok=True)
+    configure_app_logging(app_home)
+
+    def resolve_configured_runs_dir(value: str | Path | None) -> Path:
+        """Resolve configured model outputs without allowing symlink/path escapes."""
+        configured = Path(value or "runs/obb").expanduser()
+        try:
+            return resolve_within_root(app_home, configured, label="RunsDir", must_exist=False)
+        except PathBoundaryError as exc:
+            raise SettingsError("RunsDir must remain inside the selected installation folder") from exc
+
+    store = SQLiteStore(database_path)
+    # In-process daemon jobs cannot be resumed safely after a service restart.
+    # Mark them interrupted durably; their completed results remain retrievable.
+    recovered_jobs = store.recover_interrupted_jobs() if recover_jobs else 0
+    app = FastAPI(title="Solar PV Thermography Detection App", version=__version__)
+    # The product is a desktop-local service, not a network API. Refuse host-header
+    # rebinding and cross-origin browser writes even if a user later changes the runner.
+    @app.middleware("http")
+    async def local_api_security(request, call_next):
+        host_header = request.headers.get("host", "")
+        try:
+            request_host = urlsplit(f"//{host_header}").hostname
+            request_port = urlsplit(f"//{host_header}").port
+        except ValueError:
+            request_host, request_port = None, None
+        allowed_hosts = {"127.0.0.1", "localhost", "::1", "testserver"}
+        if request_host not in allowed_hosts:
+            return Response(content='{"detail":"This application accepts local requests only."}',
+                            status_code=400, media_type="application/json")
+
+        origin = request.headers.get("origin")
+        if origin and request.method.upper() in {"POST", "PUT", "PATCH", "DELETE"}:
+            try:
+                parsed_origin = urlsplit(origin)
+                origin_port = parsed_origin.port or (443 if parsed_origin.scheme == "https" else 80)
+            except ValueError:
+                parsed_origin, origin_port = None, None
+            origin_host = parsed_origin.hostname if parsed_origin else None
+            expected_port = request_port or (443 if request.url.scheme == "https" else 80)
+            if (parsed_origin is None or parsed_origin.scheme not in {"http", "https"}
+                    or origin_host != request_host or origin_port != expected_port):
+                return Response(content='{"detail":"Cross-origin requests are not permitted."}',
+                                status_code=403, media_type="application/json")
+
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault("Cache-Control", "no-store")
+        return response
+
+    app.state.store = store
+    app.state.recovered_jobs = recovered_jobs
+    app.state.home_dir = app_home
+    app.state.database_path = database_path
+    app.state.backup_lock = threading.RLock()
+    app.state.inference_processes = {}
+    app.state.inference_processes_lock = threading.RLock()
+    settings = SettingsStore(app_home / "user_settings.json")
+    app.state.settings = settings
+    ui_state = UIStateStore(app_home / "ui_state.json")
+    app.state.ui_state = ui_state
+    app.state.training_snapshot = {"status": "idle", "run_name": None, "run_dir": None, "metrics": None,
+                                   "started_utc": None, "ended_utc": None, "error": None}
+    app.state.training_snapshot_lock = threading.RLock()
+    app.state.active_training_job_id = None
+    app.state.training_worker_context = None
+    app.state.training_executor = None
+    app.state.training_run_lock = threading.Lock()
+    app.state.detection_jobs = {}
+    app.state.detection_jobs_lock = threading.RLock()
+    app.state.job_persist_clock = {}
+    app.state.detection_run_lock = threading.Lock()
+    app.state.inference_adapter_cache = {"key": None, "adapter": None}
+    app.state.inference_adapter_lock = threading.RLock()
+    app.state.onnx_export_lock = threading.Lock()
+    active_training = store.get_latest_active_job("training")
+    if active_training:
+        app.state.active_training_job_id = active_training["job_id"]
+
+    def update_training_snapshot(**values: Any) -> None:
+        with app.state.training_snapshot_lock:
+            app.state.training_snapshot.update(values)
+            snapshot = dict(app.state.training_snapshot)
+        # The database is authoritative. In a child worker, preserve its PID/type
+        # in the progress document so the API can distinguish a live process from
+        # an abandoned in-process thread after restart.
+        job_id = getattr(app.state, "active_training_job_id", None)
+        if job_id:
+            status_value = str(values.get("status", snapshot.get("status", "running")))
+            status_map = {"preparing": "running", "running": "running", "completed": "completed", "failed": "failed", "cancelled": "cancelled"}
+            mapped_status = status_map.get(status_value)
+            if mapped_status:
+                progress = {key: value for key, value in snapshot.items()
+                            if key not in {"status", "error", "metrics"}}
+                try:
+                    existing = store.get_job(job_id)
+                    if existing:
+                        progress = {**(existing.get("progress") or {}), **progress}
+                    worker_context = getattr(app.state, "training_worker_context", None)
+                    if worker_context:
+                        progress.update({"worker_type": "training_process", "worker_pid": os.getpid(),
+                                         "worker_identity": process_identity_for_pid(os.getpid()),
+                                         "worker_run_id": worker_context.get("run_id")})
+                    store.update_job(job_id, status=mapped_status, phase=status_value,
+                                     message=str(values.get("message") or f"Training {status_value}…"),
+                                     progress=progress,
+                                     error=values.get("error") if mapped_status == "failed" else None)
+                except Exception:
+                    logging.exception("Could not persist training job %s", job_id)
+
+    def get_training_snapshot() -> dict[str, Any]:
+        with app.state.training_snapshot_lock:
+            snapshot = dict(app.state.training_snapshot)
+        job_id = getattr(app.state, "active_training_job_id", None)
+        if not job_id:
+            latest = store.get_latest_active_job("training")
+            if latest:
+                job_id = latest["job_id"]
+                app.state.active_training_job_id = job_id
+        if job_id:
+            job = store.get_job(job_id)
+            if job and job.get("kind") == "training":
+                progress = job.get("progress") or {}
+                snapshot = {**snapshot, **progress, "status": ("cancelling" if job.get("phase") == "cancelling" else job.get("status")),
+                            "job_id": job_id, "run_id": job.get("run_id"),
+                            "error": job.get("error")}
+                result = job.get("result") or {}
+                if result:
+                    snapshot.update({key: value for key, value in result.items() if key not in snapshot})
+        return snapshot
+
+    def installation_path_state_files() -> tuple[Path, Path]:
+        """Return version-scoped and shared path records used by the Windows launcher."""
+        version = os.environ.get("SOLARPV_VERSION", app.version)
+        explicit = os.environ.get("SOLARPV_VERSION_STATE_FILE")
+        if explicit:
+            version_file = Path(explicit).expanduser()
+            shared_file = Path(os.environ.get("SOLARPV_SHARED_STATE_DIR", version_file.parent.parent)).expanduser() / "last_installation_path.txt"
+        else:
+            base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / ".local" / "share")) / "SolarPV_Thermography_AI"
+            version_file = base / "versions" / version / "installation_path.txt"
+            shared_file = base / "last_installation_path.txt"
+        return version_file, shared_file
+
+    def atomic_write_path(path: Path, value: str) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temp_path = path.with_name(path.name + f".{os.getpid()}.tmp")
+        try:
+            temp_path.write_text(value + "\n", encoding="utf-8")
+            os.replace(temp_path, path)
+        finally:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+    app.include_router(build_annotation_router())
+    app.include_router(build_label_router())
+
+    @app.get("/api/v1/settings/schema")
+    def settings_schema() -> dict[str, Any]:
+        return {"sections": SCHEMA, "presets": PRESETS}
+
+    @app.get("/api/v1/settings")
+    def get_settings() -> dict[str, Any]:
+        return settings.get()
+
+    @app.put("/api/v1/settings")
+    def put_settings(request: SettingsPatch) -> dict[str, Any]:
+        try:
+            # Coordinate settings writes with backup snapshots and restore replacement.
+            with app.state.backup_lock:
+                return settings.update(request.values)
+        except SettingsError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/v1/settings/reset")
+    def reset_settings(request: SettingsReset) -> dict[str, Any]:
+        try:
+            with app.state.backup_lock:
+                return settings.reset(request.sections)
+        except SettingsError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/v1/settings/preset/{name}")
+    def load_preset(name: str) -> dict[str, Any]:
+        try:
+            with app.state.backup_lock:
+                return apply_preset(settings, name)
+        except SettingsError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.get("/api/v1/ui-state")
+    def get_ui_state() -> dict[str, dict[str, str]]:
+        try:
+            return {"values": ui_state.get()}
+        except UIStateError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.put("/api/v1/ui-state")
+    @app.post("/api/v1/ui-state")
+    def put_ui_state(request: UIStatePatch) -> dict[str, Any]:
+        try:
+            with app.state.backup_lock:
+                saved = ui_state.update(request.values)
+            return {"saved": True, "count": len(saved)}
+        except UIStateError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.get("/", response_class=HTMLResponse)
+    def index() -> str:
+        return render_ui_html()
+
+    @app.get("/api/v1/backup")
+    def download_application_backup() -> FileResponse:
+        """Create a portable database/settings backup and return it as a ZIP download."""
+        backup_dir = app_home / "backups"
+        filename = f"application-backup-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')}.zip"
+        destination = backup_dir / filename
+        try:
+            with app.state.backup_lock:
+                created = create_backup_file(store, app_home, destination)
+            return FileResponse(created, media_type="application/zip", filename=filename,
+                                headers={"Cache-Control": "no-store"})
+        except BackupError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except (OSError, StoreError) as exc:
+            raise HTTPException(status_code=500, detail=f"Could not create backup: {exc}") from exc
+
+    @app.post("/api/v1/backup/restore")
+    async def restore_application_backup(request: Request) -> dict[str, Any]:
+        """Restore a raw ZIP request body after checksum/schema/job-state validation."""
+        # A restore while workers are active could replace their durable job database.
+        with store.connect() as connection:
+            active_jobs = connection.execute(
+                "SELECT COUNT(*) FROM jobs WHERE status IN ('queued','running')"
+            ).fetchone()[0]
+            active_runs = connection.execute(
+                "SELECT COUNT(*) FROM runs WHERE status IN ('queued','running')"
+            ).fetchone()[0]
+        if active_jobs or active_runs:
+            raise HTTPException(status_code=409, detail="Stop or wait for all active jobs before restoring a backup.")
+
+        content_length = request.headers.get("content-length")
+        if content_length:
+            try:
+                if int(content_length) > MAX_ARCHIVE_BYTES:
+                    raise HTTPException(status_code=413, detail="Backup archive exceeds the upload size limit.")
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail="Invalid Content-Length header.") from exc
+
+        upload_path = app_home / f".restore-upload-{uuid.uuid4().hex}.zip"
+        total = 0
+        try:
+            with upload_path.open("xb") as upload:
+                async for chunk in request.stream():
+                    total += len(chunk)
+                    if total > MAX_ARCHIVE_BYTES:
+                        raise HTTPException(status_code=413, detail="Backup archive exceeds the upload size limit.")
+                    upload.write(chunk)
+            if total == 0:
+                raise HTTPException(status_code=400, detail="Upload a Solar PV Thermography backup ZIP.")
+            with app.state.backup_lock, store.maintenance_lock:
+                # Hold the same lock used by all in-process database transactions from the
+                # final active-job check until restore finishes; this closes the queue/restore race.
+                with store.connect() as connection:
+                    active_jobs = connection.execute(
+                        "SELECT COUNT(*) FROM jobs WHERE status IN ('queued','running')"
+                    ).fetchone()[0]
+                    active_runs = connection.execute(
+                        "SELECT COUNT(*) FROM runs WHERE status IN ('queued','running')"
+                    ).fetchone()[0]
+                if active_jobs or active_runs:
+                    raise HTTPException(status_code=409, detail="An application job started during upload; restore was not applied.")
+                return restore_backup_file(store, app_home, upload_path)
+        except BackupError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except (OSError, StoreError) as exc:
+            raise HTTPException(status_code=500, detail=f"Could not restore backup: {exc}") from exc
+        finally:
+            upload_path.unlink(missing_ok=True)
+
+    @app.get("/api/v1/support/bundle")
+    def download_support_bundle() -> FileResponse:
+        """Download privacy-filtered app diagnostics without copying project data."""
+        try:
+            bundle_path = build_support_bundle(app_home, store.path, app.version)
+            return FileResponse(
+                bundle_path, media_type="application/zip", filename=bundle_path.name,
+                headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+                background=BackgroundTask(lambda: bundle_path.unlink(missing_ok=True)),
+            )
+        except (OSError, RuntimeError, StoreError) as exc:
+            logging.exception("Could not generate support bundle")
+            raise HTTPException(status_code=500, detail=f"Could not generate support bundle: {type(exc).__name__}") from exc
+
+    @app.get("/api/v1/health")
+    def health() -> dict[str, Any]:
+        return {"status": "ok", "profile": "solar_pv_qc_full_taxonomy_v1", "class_count": 41,
+                "storage": "sqlite", "schema_version": SCHEMA_VERSION, "recovered_interrupted_jobs": recovered_jobs}
+
+    @app.get("/api/v1/projects")
+    def list_projects() -> list[dict[str, Any]]:
+        return store.list_projects()
+
+    @app.post("/api/v1/projects", status_code=201)
+    def create_project(request: CreateProjectRequest) -> dict[str, Any]:
+        try:
+            return store.create_project(request.name, request.settings)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.get("/api/v1/projects/{project_id}/datasets")
+    def list_project_datasets(project_id: str) -> list[dict[str, Any]]:
+        try:
+            return store.list_project_records(project_id, "datasets")
+        except StoreError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/v1/projects/{project_id}/models")
+    def list_project_models(project_id: str) -> list[dict[str, Any]]:
+        try:
+            return store.list_project_records(project_id, "models")
+        except StoreError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/v1/projects/{project_id}/runs")
+    def list_project_runs(project_id: str) -> list[dict[str, Any]]:
+        try:
+            return store.list_project_records(project_id, "runs")
+        except StoreError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/v1/projects/{project_id}/jobs")
+    def list_project_jobs(project_id: str) -> list[dict[str, Any]]:
+        try:
+            return store.list_project_records(project_id, "jobs")
+        except StoreError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/v1/projects/{project_id}/run-datasets")
+    def list_project_run_datasets(project_id: str) -> list[dict[str, Any]]:
+        try:
+            return store.list_project_records(project_id, "run_datasets")
+        except StoreError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/v1/projects/{project_id}/exports")
+    def list_project_exports(project_id: str) -> list[dict[str, Any]]:
+        try:
+            return store.list_project_records(project_id, "exports")
+        except StoreError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/v1/jobs/{job_id}")
+    def get_persisted_job(job_id: str) -> dict[str, Any]:
+        item = store.get_job(job_id)
+        if item is None:
+            raise HTTPException(status_code=404, detail="Job not found.")
+        return item
+
+    @app.get("/api/v1/jobs/{job_id}/events")
+    def get_persisted_job_events(job_id: str, limit: int = Query(default=1000, ge=1, le=5000)) -> list[dict[str, Any]]:
+        """Return chronological persisted lifecycle/progress events for an existing job."""
+        try:
+            return store.get_job_events(job_id, limit=limit)
+        except StoreError as exc:
+            raise HTTPException(status_code=404, detail="Job not found.") from exc
+
+    @app.post("/api/v1/jobs/{job_id}/cancel")
+    def cancel_persisted_job(job_id: str) -> dict[str, Any]:
+        item = store.get_job(job_id)
+        if item is None:
+            raise HTTPException(status_code=404, detail="Job not found.")
+        kind = str(item.get("kind"))
+        if kind not in {"training", "inference"}:
+            raise HTTPException(status_code=409, detail="This job kind does not support cancellation.")
+        if item.get("status") not in {"queued", "running"}:
+            raise HTTPException(status_code=409, detail=f"This job is already {item.get('status')}.")
+        progress = dict(item.get("progress") or {})
+        worker_folder = "training_workers" if kind == "training" else "inference_workers"
+        worker_root = (app_home / "cache" / worker_folder).resolve()
+        cancel_path = Path(str(progress.get("cancel_file") or (worker_root / f"{job_id}.cancel"))).expanduser().resolve()
+        if cancel_path.parent != worker_root:
+            raise HTTPException(status_code=422, detail="The saved cancellation path is outside the worker directory.")
+        cancel_path.parent.mkdir(parents=True, exist_ok=True)
+        cancel_path.write_text(datetime.now(timezone.utc).isoformat(timespec="seconds"), encoding="utf-8")
+        progress.update({"cancel_file": str(cancel_path), "cancel_requested": True,
+                         "cancel_requested_utc": datetime.now(timezone.utc).isoformat(timespec="seconds")})
+        message = ("Cancellation requested; waiting for a safe training batch/epoch boundary."
+                   if kind == "training" else "Cancellation requested; waiting for a safe inference tile/image boundary.")
+        store.update_job(job_id, phase="cancelling", message=message, progress=progress)
+        return {"job_id": job_id, "status": "cancelling", "message": message}
+
+    @app.post("/api/v1/projects/{project_id}/runs", status_code=202)
+    def create_run(project_id: str, request: CreateRunRequest) -> dict[str, str]:
+        try:
+            run_id = store.create_run(project_id, request.mode, request.config, request.model_id)
+            return {"run_id": run_id, "status": "queued"}
+        except (ValueError, StoreError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/v1/detections/{detection_id}/review")
+    def review_detection(detection_id: str, request: ReviewDecisionRequest) -> dict[str, Any]:
+        try:
+            return store.review_detection(detection_id, request.model_dump())
+        except StoreError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/v1/runs/{run_id}/lineage")
+    def get_run_lineage(run_id: str) -> dict[str, Any]:
+        lineage = store.get_run_lineage(run_id)
+        if lineage is None:
+            raise HTTPException(status_code=404, detail="Run not found.")
+        return lineage
+
+    @app.get("/api/v1/runs/{run_id}/detections")
+    def list_run_detections(
+        run_id: str,
+        limit: int = Query(default=50000, ge=1, le=50000),
+        include_retired: bool = Query(default=False),
+    ) -> list[dict[str, Any]]:
+        try:
+            return store.list_detections(run_id, limit=limit, include_retired=include_retired)
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"Could not retrieve run detections: {exc}") from exc
+
+    @app.post("/api/v1/detect/{job_id}/reviewed-missed-issues")
+    def add_reviewed_missed_issue(job_id: str, request: ReviewedMissedIssueRequest) -> dict[str, Any]:
+        """Save an existing manually drawn OBB as a separate training-only sample."""
+        from .config import canonical_class_entries, canonical_class_taxonomy
+        from .annotation import AnnotationError as ReviewDatasetError, export_reviewed_missed_issue, list_review_dataset_yamls
+
+        try:
+            # Only IDs created by the existing Detect & Review Draw Box tool are accepted.
+            if not request.annotation_id.startswith("man-"):
+                raise ValueError("Select a manually drawn missed-issue box. Existing model detections are not duplicated into this dataset.")
+            job = store.get_job(job_id)
+            if job is None or job.get("kind") != "inference" or job.get("status") != "completed":
+                raise ValueError("Run inference to completion before saving missed issues to the training dataset.")
+            source = Path(request.asset_path).expanduser().resolve(strict=True)
+            result = job.get("result") or {}
+            source_asset = None
+            for item in result.get("assets") or []:
+                try:
+                    if Path(str(item.get("asset_path", ""))).expanduser().resolve(strict=True) == source:
+                        source_asset = item
+                        break
+                except (OSError, RuntimeError):
+                    continue
+            if source_asset is None:
+                raise ValueError("The selected image does not belong to this inference result.")
+            if source_asset.get("coordinate_space") not in {"image_pixels", "georeferenced"}:
+                raise ValueError("The selected asset does not have a supported source-image coordinate space.")
+            width, height = int(source_asset.get("width") or 0), int(source_asset.get("height") or 0)
+            if width < 1 or height < 1:
+                raise ValueError("The selected image dimensions are unavailable.")
+            context = store.get_review_asset_context(job_id, source)
+            entries = sorted(canonical_class_entries(), key=lambda item: int(item["model_index"]))
+            class_item = next((item for item in entries if int(item["model_index"]) == request.class_index), None)
+            if class_item is None:
+                raise ValueError("The selected class is not part of the canonical 41-class taxonomy.")
+
+            output_root = app_home / "reviewed_missed_issues" / context["project_id"]
+            saved = export_reviewed_missed_issue(
+                asset_path=source, polygon=request.polygon,
+                class_id=int(class_item["class_id"]), class_index=request.class_index,
+                output_root=output_root, annotation_id=request.annotation_id,
+                project_id=context["project_id"], job_id=job_id, taxonomy=canonical_class_taxonomy(),
+            )
+            taxonomy = canonical_class_taxonomy()
+            dataset_id = store.register_dataset(
+                context["project_id"], "Reviewed Missed Issues", output_root,
+                taxonomy_profile=taxonomy["name"],
+                summary={"kind": "reviewed_missed_issues", "training_only": True,
+                         "class_count": 41, "sample_count": saved["sample_count"],
+                         "taxonomy_hash": taxonomy["hash"]},
+            )
+            record = store.record_reviewed_missed_issue(
+                job_id=job_id, asset_id=context["asset_id"], dataset_id=dataset_id,
+                annotation_id=request.annotation_id, model_index=request.class_index,
+                class_id=int(class_item["class_id"]), class_name=str(class_item["name"]),
+                class_display_name=str(class_item["display_name"]), polygon=request.polygon,
+                coordinate_space=str(source_asset.get("coordinate_space")), width=width, height=height,
+                sample_image_path=saved["image_path"], sample_label_path=saved["label_path"],
+                notes=request.notes,
+            )
+            return {**saved, **record, "dataset_path": str(output_root),
+                    "dataset_yaml": saved["dataset_yaml"], "sample_count": saved["sample_count"],
+                    "active_class_indices": [request.class_index],
+                    "training_only": True, "taxonomy_profile": taxonomy["name"]}
+        except (ReviewDatasetError, StoreError, OSError, ValueError, StopIteration) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    def negative_sample_store():
+        from .negative_samples import NegativeSampleStore
+        return NegativeSampleStore(app_home / "negative_samples" / "negative_samples.json")
+
+    @app.get("/api/v1/train/negative-samples")
+    def list_negative_sample_sources() -> dict[str, Any]:
+        try:
+            sources = negative_sample_store().list_sources()
+            return {"sources": sources, "image_count": sum(item["image_count"] for item in sources)}
+        except ValueError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/v1/train/negative-samples/preview")
+    def preview_negative_sample(request: NegativeSamplePreviewRequest) -> dict[str, Any]:
+        try:
+            from .negative_samples import preview_negative_source
+            return preview_negative_source(request.path)
+        except (ValueError, OSError, RuntimeError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/v1/train/negative-samples/clip")
+    def clip_negative_sample(request: NegativeSampleClipRequest) -> dict[str, Any]:
+        try:
+            result = negative_sample_store().clip_region(
+                request.source_path, request.x, request.y, request.width, request.height,
+                request.category, tile_orthomosaic=request.tile_orthomosaic,
+                tile_width=request.tile_width, tile_height=request.tile_height, overlap=request.overlap,
+            )
+            sources = negative_sample_store().list_sources()
+            result["sources"] = sources
+            result["image_count"] = sum(item["image_count"] for item in sources)
+            return result
+        except (ValueError, OSError, RuntimeError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/v1/train/negative-samples")
+    def add_negative_sample_source(request: NegativeSampleAddRequest) -> dict[str, Any]:
+        try:
+            result = negative_sample_store().add_folder(request.path, request.category)
+            return {"source": result, "sources": negative_sample_store().list_sources()}
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.delete("/api/v1/train/negative-samples/{source_id}")
+    def remove_negative_sample_source(source_id: str) -> dict[str, Any]:
+        try:
+            removed = negative_sample_store().remove(source_id)
+            if not removed:
+                raise HTTPException(status_code=404, detail="Negative-sample folder was not found")
+            sources = negative_sample_store().list_sources()
+            return {"removed": True, "sources": sources,
+                    "image_count": sum(item["image_count"] for item in sources)}
+        except ValueError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/v1/train/prepare")
+    def prepare_training_dataset(request: PrepareDatasetRequest) -> dict[str, Any]:
+        from .training import TrainingDataError, prepare_virtual_dataset
+
+        try:
+            negative_images = negative_sample_store().collect_images()
+            review_yamls = []
+            if request.include_reviewed_missed_issues:
+                from .annotation import list_review_dataset_yamls
+                project = store.ensure_default_project()
+                review_root = app_home / "reviewed_missed_issues" / project["id"]
+                review_yamls = list_review_dataset_yamls(review_root)
+                if not review_yamls:
+                    raise TrainingDataError(
+                        "Include Reviewed Missed Issues is enabled, but no reviewer-drawn missed issues have been saved yet. "
+                        "Use Detect & Review → existing Draw Box tool → Add to Reviewed Missed Issues first."
+                    )
+            result = prepare_virtual_dataset(
+                request.parent_dir,
+                app_home / "cache" / "datasets",
+                validation_fraction=request.validation_fraction,
+                seed=request.seed,
+                split_strategy=request.split_strategy,
+                negative_samples=negative_images,
+                training_only_yamls=review_yamls,
+            )
+            result["reviewed_missed_issues_included"] = bool(review_yamls)
+            result["reviewed_missed_issue_dataset_yamls"] = [str(path) for path in review_yamls]
+            return result
+        except (TrainingDataError, OSError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.get("/api/v1/train/live-metrics")
+    def live_training_metrics() -> dict[str, Any]:
+        """Return the current run state and latest results.csv rows while Ultralytics is training."""
+        from .training import TrainingDataError, read_run_metrics
+
+        snapshot = get_training_snapshot()
+        run_dir = snapshot.get("run_dir")
+        if not run_dir:
+            return snapshot
+        try:
+            metrics = read_run_metrics(run_dir)
+        except (TrainingDataError, OSError):
+            metrics = {"run_name": snapshot.get("run_name"), "run_dir": run_dir,
+                       "columns": [], "rows": [], "final": {}, "metadata": {}, "metrics_available": False}
+        return {**snapshot, "metrics": metrics}
+
+    @app.get("/api/v1/train/runs")
+    def training_runs() -> list[dict[str, Any]]:
+        from .training import list_training_runs
+
+        saved = settings.get()["TRAINING"]
+        try:
+            runs_dir = resolve_configured_runs_dir(saved.get("RunsDir"))
+        except SettingsError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return list_training_runs(runs_dir)
+
+    @app.get("/api/v1/train/metrics")
+    def training_metrics(run_name: str = Query(..., min_length=1, max_length=160)) -> dict[str, Any]:
+        from .training import TrainingDataError, read_run_metrics
+
+        saved = settings.get()["TRAINING"]
+        try:
+            runs_dir = resolve_configured_runs_dir(saved.get("RunsDir"))
+        except SettingsError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        candidate = resolve_within_root(runs_dir, run_name, label="Training run path", must_exist=False)
+        if candidate.parent != runs_dir or not candidate.is_dir():
+            raise HTTPException(status_code=404, detail="Training run was not found")
+        try:
+            return read_run_metrics(candidate)
+        except TrainingDataError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    def launch_training_worker(request: TrainRequest) -> dict[str, Any]:
+        """Run the existing training handler in a dedicated child process."""
+        import subprocess
+        import sys
+
+        if not app.state.training_run_lock.acquire(blocking=False):
+            raise HTTPException(status_code=409, detail="A training run is already active. Wait for it to finish before starting another.")
+        job_id = uuid.uuid4().hex
+        run_id = None
+        project = None
+        context_path = None
+        worker_log = None
+        process = None
+        try:
+            project = store.ensure_default_project()
+            try:
+                run_id = store.create_training_run_job_if_idle(job_id, project["id"], request.model_dump())
+            except StoreError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            app.state.active_training_job_id = job_id
+            worker_dir = app_home / "cache" / "training_workers"
+            worker_dir.mkdir(parents=True, exist_ok=True)
+            context_path = worker_dir / f"{job_id}.json"
+            cancel_file = worker_dir / f"{job_id}.cancel"
+            context = {
+                "database_path": str(database_path), "app_home": str(app_home),
+                "project_id": project["id"], "run_id": run_id, "job_id": job_id,
+                "cancel_file": str(cancel_file.resolve()),
+                "request": request.model_dump(),
+            }
+            temporary_context = context_path.with_suffix(".json.tmp")
+            temporary_context.write_text(json.dumps(context, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(temporary_context, context_path)
+            logs_dir = app_home / "logs"
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            worker_log = logs_dir / f"training_worker_{job_id}.log"
+            package_root = Path(__file__).resolve().parents[1]
+            worker_script = package_root / "run_training_worker.py"
+            if not worker_script.is_file():
+                raise RuntimeError(f"Training worker launcher is missing: {worker_script}")
+            environment = os.environ.copy()
+            environment["SOLARPV_HOME"] = str(app_home)
+            existing_pythonpath = environment.get("PYTHONPATH", "")
+            environment["PYTHONPATH"] = str(package_root) + (os.pathsep + existing_pythonpath if existing_pythonpath else "")
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+            with worker_log.open("a", encoding="utf-8") as log_handle:
+                process = subprocess.Popen(
+                    [sys.executable, str(worker_script), "--context", str(context_path)],
+                    cwd=str(package_root), env=environment, stdout=log_handle, stderr=subprocess.STDOUT,
+                    creationflags=creationflags,
+                )
+                store.attach_worker_process(
+                    job_id, "training_process", process.pid, process_identity_for_pid(process.pid),
+                    metadata={"worker_log": str(worker_log.resolve()),
+                              "request_file": str(context_path.resolve()),
+                              "cancel_file": str(cancel_file.resolve())},
+                )
+                # Keep the established UI contract: it polls live metrics while this
+                # request waits for the child process to finish.
+                while process.poll() is None:
+                    time.sleep(0.5)
+            persisted = store.get_job(job_id)
+            if persisted is None:
+                raise RuntimeError("The training worker exited but its persistent job record is missing.")
+            if persisted["status"] in {"completed", "cancelled"}:
+                result = persisted.get("result") or {}
+                return {
+                    **result, "status": persisted["status"], "job_id": job_id, "run_id": run_id,
+                    "project_id": project["id"], "run": result.get("run_dir"),
+                    "worker_log": str(worker_log.resolve()) if worker_log else None,
+                    "worker_exit_code": process.returncode,
+                }
+            if persisted["status"] not in {"failed", "cancelled", "interrupted"}:
+                detail = f"Training worker exited with code {process.returncode} before recording a terminal state."
+                store.update_job(job_id, status="failed", phase="worker_failed", message=detail,
+                                 error={"type": "WorkerExit", "message": detail})
+                persisted = store.get_job(job_id) or persisted
+            error = persisted.get("error") or {}
+            message = error.get("message") or persisted.get("message") or "Training worker did not complete."
+            raise HTTPException(status_code=422, detail=str(message))
+        except HTTPException:
+            raise
+        except Exception as exc:
+            if run_id:
+                try:
+                    store.update_job(job_id, status="failed", phase="worker_failed",
+                                     message="Could not start or supervise the training worker.",
+                                     error={"type": type(exc).__name__, "message": str(exc)})
+                except Exception:
+                    logging.exception("Could not persist failed training worker launch")
+            raise HTTPException(status_code=500, detail=f"Could not start isolated training worker: {exc}") from exc
+        finally:
+            if context_path is not None:
+                context_path.unlink(missing_ok=True)
+            if "cancel_file" in locals():
+                Path(cancel_file).unlink(missing_ok=True)
+            if getattr(app.state, "active_training_job_id", None) == job_id:
+                app.state.active_training_job_id = None
+            if app.state.training_run_lock.locked():
+                app.state.training_run_lock.release()
+
+    @app.post("/api/v1/train")
+    def start_training(request: TrainRequest) -> dict[str, Any]:
+        # The HTTP API owns the job and launches the child. The child re-enters
+        # this exact handler with a persisted context, so there is only one trainer.
+        if getattr(app.state, "training_worker_context", None) is None:
+            return launch_training_worker(request)
+
+        from .yolo26_obb import YOLO26OBBAdapter, YOLO26OBBConfig, YOLO26OBBError
+        from .training import (TrainingDataError, read_run_metrics, prepare_virtual_dataset,
+                               _safe_yaml_load, _class_names)
+        from .config import class_map_from_names, validate_class_names
+
+        if not app.state.training_run_lock.acquire(blocking=False):
+            raise HTTPException(status_code=409, detail="A training run is already active. Wait for it to finish before starting another.")
+        run_name = ""
+        log_path: Path | None = None
+        run_dir: Path | None = None
+        virtual_dataset_dir: Path | None = None
+        auto_clear_dataset_cache = True
+        cache_cleanup: dict[str, Any] = {"enabled": False, "cleared": False}
+        try:
+            worker_context = app.state.training_worker_context
+            training_project = next(
+                (item for item in store.list_projects() if item["id"] == worker_context.get("project_id")), None
+            )
+            if training_project is None:
+                raise StoreError("The training worker project no longer exists")
+            training_run_id = str(worker_context.get("run_id") or "")
+            training_job_id = str(worker_context.get("job_id") or "")
+            persistent_job = store.get_job(training_job_id)
+            if not training_run_id or not persistent_job or persistent_job.get("run_id") != training_run_id:
+                raise StoreError("The training worker context does not match its persistent run/job record")
+            app.state.active_training_job_id = training_job_id
+        except Exception as exc:
+            app.state.training_run_lock.release()
+            raise HTTPException(status_code=500, detail=f"Could not attach to persistent training record: {exc}") from exc
+
+        def cleanup_virtual_dataset_cache() -> dict[str, Any]:
+            """Delete only this run's generated virtual-merge folder, never source data or model outputs."""
+            if not auto_clear_dataset_cache or virtual_dataset_dir is None:
+                return {"enabled": auto_clear_dataset_cache, "cleared": False,
+                        "reason": "No generated virtual dataset cache was associated with this run."}
+            try:
+                cache_root = resolve_within_root(
+                    app_home, Path("cache") / "datasets", label="Dataset cache root", must_exist=True
+                )
+                target = resolve_within_root(
+                    cache_root, virtual_dataset_dir, label="Generated virtual dataset", must_exist=True
+                )
+            except PathBoundaryError:
+                return {"enabled": True, "cleared": False,
+                        "reason": "Safety check prevented deleting a path outside the generated virtual-dataset cache."}
+            if target.parent != cache_root or not target.name.startswith("virtual_merge_"):
+                return {"enabled": True, "cleared": False,
+                        "reason": "Safety check prevented deleting a path outside the generated virtual-dataset cache."}
+            try:
+                if target.exists():
+                    shutil.rmtree(target)
+                return {"enabled": True, "cleared": True, "path": str(target)}
+            except OSError as cleanup_error:
+                return {"enabled": True, "cleared": False, "path": str(target), "reason": str(cleanup_error)}
+
+        update_training_snapshot(status="preparing", run_name=None, run_dir=None, metrics=None,
+                                 started_utc=None, ended_utc=None, error=None, cache_cleanup=None)
+        try:
+            if bool(request.data_yaml) == bool(request.dataset_parent):
+                raise ValueError("Provide exactly one of data_yaml or dataset_parent")
+            all_saved_settings = settings.get()
+            saved = all_saved_settings["TRAINING"]
+            auto_clear_dataset_cache = bool(
+                all_saved_settings.get("PATHS", {}).get("AutoClearDatasetCacheAfterRun", True)
+            )
+            if request.params:
+                from .settings import coerce
+
+                for key, value in request.params.items():
+                    if key not in FIELDS["TRAINING"]:
+                        raise SettingsError(f"Unknown training setting: {key}")
+                    saved[key] = coerce(FIELDS["TRAINING"][key], value)
+
+            if request.dataset_parent:
+                prepared = prepare_virtual_dataset(
+                    request.dataset_parent,
+                    app_home / "cache" / "datasets",
+                    validation_fraction=request.validation_fraction,
+                    seed=request.split_seed,
+                    split_strategy=request.split_strategy,
+                    negative_samples=negative_sample_store().collect_images(),
+                )
+                data_yaml = Path(prepared["data_yaml"]).resolve()
+                virtual_dataset_dir = Path(prepared["dataset_dir"]).resolve()
+                dataset_summary = prepared
+            else:
+                data_yaml = Path(str(request.data_yaml)).expanduser().resolve()
+                if not data_yaml.is_file():
+                    raise TrainingDataError(f"Dataset YAML does not exist: {data_yaml}")
+                dataset_summary = request.prepared_dataset_summary or {"data_yaml": str(data_yaml), "virtual_merge": False}
+                if request.prepared_dataset_dir:
+                    try:
+                        cache_root = resolve_within_root(
+                            app_home, Path("cache") / "datasets", label="Dataset cache root", must_exist=True
+                        )
+                        candidate_dir = resolve_within_root(
+                            cache_root, request.prepared_dataset_dir, label="Prepared dataset path", must_exist=True
+                        )
+                        data_yaml = resolve_within_root(
+                            candidate_dir, data_yaml, label="Prepared dataset YAML", must_exist=True
+                        )
+                    except PathBoundaryError as exc:
+                        raise TrainingDataError(
+                            "Prepared virtual dataset path is invalid or outside the application cache"
+                        ) from exc
+                    if candidate_dir.parent != cache_root or not candidate_dir.name.startswith("virtual_merge_") or not candidate_dir.is_dir() or not data_yaml.is_file():
+                        raise TrainingDataError("Prepared virtual dataset path is invalid or outside the application cache")
+                    virtual_dataset_dir = candidate_dir
+                    dataset_summary.update({"virtual_merge": True, "dataset_dir": str(candidate_dir),
+                                            "data_yaml": str(data_yaml), "positive_source_images_copied": False})
+
+            # Record a real split only for application-prepared virtual datasets; an external YAML
+            # may define its own split and must not be mislabeled as image-level or source-folder.
+            split_strategy_used = (
+                str(dataset_summary.get("split_strategy", request.split_strategy))
+                if dataset_summary.get("virtual_merge") else "external_data_yaml"
+            )
+
+            # The model output width and class semantics must exactly match the dataset YAML.
+            # Never silently train a 4-class model against the full 41-class QC taxonomy.
+            dataset_config = _safe_yaml_load(data_yaml)
+            dataset_class_names = _class_names(dataset_config, data_yaml)
+            validate_class_names(dataset_class_names, source=f"dataset YAML {data_yaml}")
+            dataset_class_map = class_map_from_names(dataset_class_names)
+
+            over = training_overrides(saved)
+            variant = request.variant or saved["Variant"]
+            from .yolo26_obb import SUPPORTED_VARIANTS
+            if variant not in SUPPORTED_VARIANTS:
+                raise YOLO26OBBError(
+                    f"Unsupported model variant {variant!r}. Choose one of: {', '.join(SUPPORTED_VARIANTS)}."
+                )
+            epochs = request.epochs or int(over.get("epochs", saved["Epochs"]))
+            batch = request.batch or int(over.get("batch", saved["Batch"]))
+            over.pop("epochs", None)
+            over.pop("batch", None)
+
+            runs_dir = resolve_configured_runs_dir(saved["RunsDir"])
+            runs_dir.mkdir(parents=True, exist_ok=True)
+            base_name = re.sub(r"[^A-Za-z0-9._-]+", "_", str(saved["RunName"] or "pv_yolo26m_obb"))
+            if base_name == "pv_yolo26m_obb":
+                base_name = f"pv_{variant.replace('-', '_')}"
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+            resume_dir: Path | None = None
+            if saved["ResumeFromLast"]:
+                candidates = [
+                    item for item in runs_dir.iterdir()
+                    if item.is_dir() and item.name.startswith(base_name)
+                    and (item / "weights" / "last.pt").is_file()
+                ]
+                if not candidates:
+                    raise YOLO26OBBError(
+                        f"Cannot resume: no run beginning '{base_name}' with weights/last.pt was found in {runs_dir}"
+                    )
+                resume_dir = max(candidates, key=lambda item: item.stat().st_mtime)
+                run_name = resume_dir.name
+            else:
+                run_name = f"{base_name}_{stamp}"
+            run_dir = runs_dir / run_name
+            log_dir = app_home / "logs"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            log_path = log_dir / f"training_{run_name}_{stamp}.log"
+
+            weights = None
+            if resume_dir is not None:
+                weights = resume_dir / "weights" / "last.pt"
+                over = {"resume": True}
+            elif saved["FineTune"]:
+                if not saved["BaseModel"]:
+                    raise YOLO26OBBError("Fine-tune is on but no Base model weights file is set")
+                weights = saved["BaseModel"]
+
+            cfg = YOLO26OBBConfig(
+                variant=variant,
+                imgsz=(request.imgsz_h, request.imgsz_w),
+                rect=bool(saved["Rect"]),
+                seed=int(over.get("seed", 42)),
+            )
+            adapter = YOLO26OBBAdapter(
+                cfg,
+                class_map=dataset_class_map,
+                model_yaml_dir=app_home / "cache" / "model_yamls",
+            )
+            adapter.build_model(weights=weights)
+            if weights is not None:
+                checkpoint_names = adapter.class_names
+                if checkpoint_names != dataset_class_names:
+                    raise YOLO26OBBError(
+                        "Selected checkpoint does not match the complete configured QC taxonomy in exact order. "
+                        "Legacy four-class checkpoints and reordered/custom checkpoints are unsupported; "
+                        "train a new model with the v2.1.1 dataset YAML."
+                    )
+            over.pop("rect", None)
+            over.pop("seed", None)
+            over.pop("amp", None)
+            over.pop("workers", None)
+
+            root_logger = logging.getLogger()
+            file_handler = logging.FileHandler(log_path, encoding="utf-8")
+            file_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+            root_logger.addHandler(file_handler)
+            started_utc = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            initial_metadata = {
+                "run_name": run_name, "variant": variant, "started_utc": started_utc,
+                "data_yaml": str(data_yaml.resolve()), "dataset": dataset_summary,
+                "epochs_requested": epochs, "batch": batch,
+                "optimizer_requested": str(over.get("optimizer", saved.get("Optimizer", "auto"))),
+                "split_strategy": split_strategy_used,
+                "image_size_hw": [request.imgsz_h, request.imgsz_w],
+                "class_map_hash": dataset_class_map.hash,
+                "class_map_schema_version": dataset_class_map.schema_version,
+                "class_map_profile": dataset_class_map.profile,
+                "num_classes": len(dataset_class_map.model_by_index),
+                "run_dir": str(run_dir.resolve()),
+                "install_folder": str(app_home), "status": "running",
+            }
+            run_dir.mkdir(parents=True, exist_ok=True)
+            (run_dir / "run_metadata.json").write_text(
+                __import__("json").dumps(initial_metadata, indent=2), encoding="utf-8"
+            )
+            update_training_snapshot(
+                status="running", run_name=run_name, run_dir=str(run_dir.resolve()),
+                started_utc=started_utc, ended_utc=None, error=None,
+                epochs_requested=epochs, variant=variant,
+                auto_clear_dataset_cache=auto_clear_dataset_cache, cache_cleanup=None,
+            )
+            try:
+                with log_path.open("a", encoding="utf-8") as log_handle, redirect_stdout(log_handle), redirect_stderr(log_handle):
+                    adapter.train(
+                        data_yaml,
+                        epochs=epochs,
+                        batch=batch,
+                        project=str(runs_dir),
+                        name=run_name,
+                        # run_name contains microseconds and run_dir is pre-created for live metadata.
+                        # exist_ok=True keeps Ultralytics writing to the exact directory polled by the API.
+                        exist_ok=True,
+                        **over,
+                        amp=bool(saved.get("AMP", False)),
+                        workers=int(saved.get("Workers", 0)),
+                        cancel_file=(app.state.training_worker_context or {}).get("cancel_file"),
+                    )
+            finally:
+                root_logger.removeHandler(file_handler)
+                file_handler.close()
+
+            run_dir.mkdir(parents=True, exist_ok=True)
+            if log_path.is_file():
+                shutil.copy2(log_path, run_dir / "training.log")
+            cancel_file_value = (app.state.training_worker_context or {}).get("cancel_file")
+            cancellation_requested = bool(cancel_file_value and Path(cancel_file_value).is_file())
+            if cancellation_requested:
+                ended_utc = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                try:
+                    partial_metrics = read_run_metrics(run_dir)
+                except Exception:
+                    partial_metrics = None
+                cache_cleanup = cleanup_virtual_dataset_cache()
+                cancelled_metadata = {**initial_metadata, "ended_utc": ended_utc, "status": "cancelled",
+                                      "cancellation_requested": True, "partial_metrics_available": bool(partial_metrics)}
+                (run_dir / "run_metadata.json").write_text(
+                    __import__("json").dumps(cancelled_metadata, indent=2), encoding="utf-8"
+                )
+                dataset_record_path = request.dataset_parent or str(data_yaml)
+                dataset_id = store.register_dataset(
+                    training_project["id"], Path(dataset_record_path).name or "Training dataset",
+                    dataset_record_path, taxonomy_profile=dataset_class_map.profile,
+                    summary={**dataset_summary, "class_count": len(dataset_class_map.model_by_index),
+                             "class_map_hash": dataset_class_map.hash, "split_strategy": split_strategy_used},
+                )
+                cancelled_result = {"status": "cancelled", "run_name": run_name,
+                                    "run_dir": str(run_dir.resolve()), "dataset_id": dataset_id,
+                                    "partial_metrics": partial_metrics, "cache_cleanup": cache_cleanup,
+                                    "cancellation_requested": True}
+                store.update_job(training_job_id, status="cancelled", phase="cancelled",
+                                 message="Training stopped at a safe batch/epoch boundary.", result=cancelled_result)
+                update_training_snapshot(status="cancelled", run_name=run_name, run_dir=str(run_dir.resolve()),
+                                         ended_utc=ended_utc, metrics=partial_metrics,
+                                         cache_cleanup=cache_cleanup, error=None)
+                return {**cancelled_result, "job_id": training_job_id, "run_id": training_run_id,
+                        "project_id": training_project["id"], "started_utc": started_utc,
+                        "ended_utc": ended_utc}
+            trainer = getattr(adapter.model, "trainer", None)
+            optimizer_object = getattr(trainer, "optimizer", None)
+            # Ultralytics keeps args.optimizer as the requested value (often "auto").
+            # Record the actual instantiated optimizer class instead, including Auto resolution.
+            actual_optimizer = (
+                type(optimizer_object).__name__
+                if optimizer_object is not None
+                else str(over.get("optimizer", saved.get("Optimizer", "auto")))
+            )
+            best_weights = run_dir / "weights" / "best.pt"
+            model_copy = None
+            if best_weights.is_file():
+                models_dir = app_home / "models"
+                models_dir.mkdir(parents=True, exist_ok=True)
+                model_target = models_dir / f"{run_name}_best.pt"
+                shutil.copy2(best_weights, model_target)
+                model_copy = str(model_target.resolve())
+            metadata = {
+                "run_name": run_name,
+                "variant": variant,
+                "started_utc": started_utc,
+                "ended_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "status": "completed",
+                "data_yaml": str(data_yaml.resolve()),
+                "model_config_yaml": str(adapter.generated_yaml_path) if adapter.generated_yaml_path else None,
+                "dataset": dataset_summary,
+                "epochs_requested": epochs,
+                "batch": batch,
+                "optimizer_requested": str(over.get("optimizer", saved.get("Optimizer", "auto"))),
+                "optimizer_resolved": actual_optimizer,
+                "split_strategy": split_strategy_used,
+                "image_size_hw": [request.imgsz_h, request.imgsz_w],
+                "num_classes": len(dataset_class_map.model_by_index),
+                "class_map_schema_version": dataset_class_map.schema_version,
+                "class_map_profile": dataset_class_map.profile,
+                "class_map_hash": dataset_class_map.hash,
+                "run_dir": str(run_dir.resolve()),
+                "model_copy": model_copy,
+                "install_folder": str(app_home),
+            }
+            (run_dir / "run_metadata.json").write_text(__import__("json").dumps(metadata, indent=2), encoding="utf-8")
+            metrics = read_run_metrics(run_dir)
+            cache_cleanup = cleanup_virtual_dataset_cache()
+            ended_utc = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            dataset_record_path = request.dataset_parent or str(data_yaml)
+            dataset_id = store.register_dataset(
+                training_project["id"], Path(dataset_record_path).name or "Training dataset",
+                dataset_record_path, taxonomy_profile=dataset_class_map.profile,
+                summary={**dataset_summary, "class_count": len(dataset_class_map.model_by_index),
+                         "class_map_hash": dataset_class_map.hash,
+                         "split_strategy": split_strategy_used},
+            )
+            store.link_run_dataset(
+                training_run_id, dataset_id, role="training",
+                metadata={"split_strategy": split_strategy_used,
+                          "class_map_hash": dataset_class_map.hash,
+                          "data_yaml": str(Path(data_yaml).resolve())},
+            )
+            model_artifact = Path(model_copy) if model_copy else (best_weights if best_weights.is_file() else run_dir / "weights" / "last.pt")
+            model_id = None
+            if model_artifact.is_file():
+                model_id = store.register_model_version(
+                    training_project["id"], model_artifact.stem, model_artifact,
+                    framework="ultralytics-yolo26-obb", variant=variant, dataset_id=dataset_id,
+                    taxonomy_profile=dataset_class_map.profile, class_map_sha256=dataset_class_map.hash,
+                    metadata={"training_run_id": training_run_id, "training_job_id": training_job_id,
+                              "optimizer_requested": str(over.get("optimizer", saved.get("Optimizer", "auto"))),
+                              "optimizer_resolved": actual_optimizer, "split_strategy": split_strategy_used,
+                              "num_classes": len(dataset_class_map.model_by_index),
+                              "run_metadata_path": str((run_dir / "run_metadata.json").resolve())},
+                )
+                store.link_run_model(training_run_id, model_id, output_path=run_dir)
+            training_result = {"run_name": run_name, "run_dir": str(run_dir.resolve()),
+                               "model_id": model_id, "dataset_id": dataset_id,
+                               "model_path": model_copy, "metrics": metrics,
+                               "variant": variant, "optimizer_requested": str(over.get("optimizer", saved.get("Optimizer", "auto"))),
+                               "optimizer_resolved": actual_optimizer, "split_strategy": split_strategy_used}
+            store.update_job(training_job_id, status="completed", phase="completed",
+                             message="Training completed.", result=training_result)
+            update_training_snapshot(
+                status="completed", run_name=run_name, run_dir=str(run_dir.resolve()),
+                ended_utc=ended_utc, metrics=metrics, cache_cleanup=cache_cleanup, error=None,
+            )
+            return {
+                "status": "completed",
+                "run_id": training_run_id,
+                "job_id": training_job_id,
+                "project_id": training_project["id"],
+                "dataset_id": dataset_id,
+                "model_id": model_id,
+                "variant": variant,
+                "optimizer_requested": str(over.get("optimizer", saved.get("Optimizer", "auto"))),
+                "optimizer_resolved": actual_optimizer,
+                "split_strategy": split_strategy_used,
+                "epochs": epochs,
+                "run_name": run_name,
+                "run": str(run_dir.resolve()),
+                "model_path": model_copy,
+                "model_config_yaml": str(adapter.generated_yaml_path) if adapter.generated_yaml_path else None,
+                "log_path": str((run_dir / "training.log").resolve()) if (run_dir / "training.log").is_file() else str(log_path.resolve()),
+                "metrics": metrics,
+                "cache_cleanup": cache_cleanup,
+                "started_utc": started_utc,
+                "ended_utc": ended_utc,
+            }
+        except Exception as exc:
+            cache_cleanup = cleanup_virtual_dataset_cache()
+            update_training_snapshot(
+                status="failed", run_name=run_name or None,
+                run_dir=str(run_dir.resolve()) if run_dir is not None else None,
+                ended_utc=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                error=f"{type(exc).__name__}: {exc}", cache_cleanup=cache_cleanup,
+            )
+            if log_path is not None:
+                try:
+                    log_path.parent.mkdir(parents=True, exist_ok=True)
+                    with log_path.open("a", encoding="utf-8") as handle:
+                        handle.write(f"\nTRAINING ERROR: {type(exc).__name__}: {exc}\n")
+                except OSError:
+                    pass
+            try:
+                store.update_job(training_job_id, status="failed", phase="failed",
+                                 message="Training failed.", error={"type": type(exc).__name__, "message": str(exc)})
+            except Exception:
+                logging.exception("Could not persist failed training job %s", training_job_id)
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        finally:
+            if getattr(app.state, "active_training_job_id", None) == training_job_id:
+                app.state.active_training_job_id = None
+            if app.state.training_run_lock.locked():
+                app.state.training_run_lock.release()
+
+    @app.post("/api/v1/dataset/make")
+    def make_dataset(request: MakeDatasetRequest) -> dict[str, Any]:
+        from .dataset_builder import DatasetBuildError, build_dataset_from_geojson
+
+        try:
+            return build_dataset_from_geojson(
+                request.tif_path,
+                request.geojson_path,
+                request.out_dir,
+                tile_width=request.tile_width,
+                tile_height=request.tile_height,
+                overlap=request.overlap,
+                min_area_px=request.min_area_px,
+                geojson_crs=request.geojson_crs,
+                include_background_tiles=request.include_background_tiles,
+                map_selected_classes_to_hotspot=request.map_selected_classes_to_hotspot,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/v1/browse")
+    def browse_path(request: BrowseRequest) -> dict[str, str]:
+        start = request.initial_dir if request.initial_dir and Path(request.initial_dir).is_dir() else ""
+        try:
+            return {"path": run_native_dialog(request.kind, request.title, start)}
+        except DialogUnavailable as exc:
+            raise HTTPException(status_code=500, detail=f"Browse dialog failed: {exc}") from exc
+
+    @app.get("/api/v1/system/folder-path")
+    def get_application_folder_path() -> dict[str, Any]:
+        return {"path": str(app_home), "restart_required": False}
+
+    @app.post("/api/v1/system/folder-path")
+    def change_application_folder_path(request: ChangeFolderRequest) -> dict[str, Any]:
+        """Save a manually entered data/environment path for the next launch."""
+        selected = request.path.strip()
+        if not selected:
+            raise HTTPException(status_code=422, detail="Enter an application folder path")
+        target = Path(selected).expanduser()
+        if not target.is_absolute():
+            raise HTTPException(status_code=422, detail="The application folder must be an absolute path")
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+            # Verify that the chosen folder can store app data and a private Python environment.
+            with tempfile.NamedTemporaryFile(prefix=".solarpv-write-check-", dir=target, delete=True):
+                pass
+            version_file, shared_file = installation_path_state_files()
+            atomic_write_path(version_file, str(target.resolve()))
+            atomic_write_path(shared_file, str(target.resolve()))
+        except OSError as exc:
+            raise HTTPException(status_code=422, detail=f"The application folder is not writable: {exc}") from exc
+        return {
+            "path": str(target.resolve()),
+            "restart_required": True,
+            "current_path": str(app_home),
+            "data_moved": False,
+            "message": "The folder path is saved for the next launch. Existing data was not moved; keep the previous folder until you have copied anything you still need.",
+        }
+
+    @app.get("/api/v1/detection/classes")
+    def detection_classes(weights_path: str | None = Query(default=None, max_length=2048)) -> dict[str, Any]:
+        """Return canonical class metadata without loading model weights."""
+        from .config import load_class_map
+
+        if weights_path:
+            weights = Path(weights_path).expanduser()
+            if not weights.is_file():
+                raise HTTPException(status_code=404, detail=f"Model weights were not found: {weights}")
+        cmap = load_class_map()
+        return {"classes": [{"index": i, "name": c["name"],
+                             "display_name": c["display_name"],
+                             "class_id": c["class_id"], "group": c.get("group", "issues"),
+                             "color": c.get("color", "#f97316")}
+                            for i, c in sorted(cmap.model_by_index.items())]}
+
+    @app.get("/api/v1/image")
+    def preview_image(path: str = Query(..., min_length=1), max_edge: int = Query(default=4096, ge=256, le=8192)) -> Response:
+        """Return a full-extent thumbnail and source dimensions in response headers."""
+        from io import BytesIO
+        import numpy as np
+        from PIL import Image
+        from .ingest import inspect_asset
+        from .inference import _to_rgb_uint8
+
+        try:
+            asset = Path(path).expanduser()
+            info = inspect_asset(asset, calculate_hash=False)
+            scale = min(1.0, float(max_edge) / max(info.width, info.height))
+            out_w = max(1, int(round(info.width * scale)))
+            out_h = max(1, int(round(info.height * scale)))
+            if info.kind == "raster":
+                import rasterio
+                from rasterio.enums import Resampling
+                with rasterio.open(asset) as ds:
+                    indexes = [1, 2, 3] if ds.count >= 3 else [1]
+                    data = ds.read(indexes=indexes, out_shape=(len(indexes), out_h, out_w),
+                                   resampling=Resampling.bilinear, masked=True)
+                    palette = None
+                    if ds.count == 1 and "palette" in str(ds.colorinterp[0]).lower():
+                        try:
+                            cmap = ds.colormap(1)
+                            lut = np.zeros((max(cmap) + 1, 3), dtype=np.uint8)
+                            for index, color in cmap.items():
+                                lut[int(index)] = np.asarray(color[:3], dtype=np.uint8)
+                            palette = lut
+                        except Exception:
+                            palette = None
+                    if palette is not None:
+                        idx = np.clip(np.asarray(data.data[0]).astype(np.int64), 0, len(palette) - 1)
+                        rgb = palette[idx]
+                        mask = ~np.ma.getmaskarray(data)[0]
+                        rgb[~mask] = 0
+                    else:
+                        rgb = _to_rgb_uint8(np.asarray(data.data), ~np.ma.getmaskarray(data))
+                preview = Image.fromarray(rgb)
+            else:
+                with Image.open(asset) as source:
+                    source.load()
+                    preview = source.copy()
+                preview.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+                preview = preview.convert("RGB")
+            buf = BytesIO()
+            preview.save(buf, format="JPEG", quality=88, optimize=True)
+            headers = {
+                "X-Source-Width": str(info.width),
+                "X-Source-Height": str(info.height),
+                "X-Preview-Width": str(preview.width),
+                "X-Preview-Height": str(preview.height),
+                "Cache-Control": "no-store",
+            }
+            return Response(content=buf.getvalue(), media_type="image/jpeg", headers=headers)
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    def _raw_image_paths(folder_value: str | None) -> list[Path]:
+        if not folder_value:
+            raise HTTPException(status_code=422, detail="Select a folder containing raw thermal images.")
+        folder = Path(folder_value).expanduser()
+        if folder.is_symlink() or not folder.is_dir():
+            raise HTTPException(status_code=422, detail=f"Raw-image folder does not exist or is a symbolic link: {folder}")
+        if folder.name.casefold() == "images detected with anomaly":
+            raise HTTPException(status_code=422, detail="Select the original raw-image folder, not the generated anomaly-output folder.")
+        folder = folder.resolve(strict=True)
+        supported = {".tif", ".tiff", ".btf", ".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+        files: list[Path] = []
+        # Do not follow symlink directories/files: the user selected this folder,
+        # not arbitrary paths elsewhere on the machine.
+        for current, directories, filenames in os.walk(folder, topdown=True, followlinks=False):
+            current_path = Path(current)
+            directories[:] = [
+                name for name in directories
+                if name.casefold() != "images detected with anomaly"
+                and not (current_path / name).is_symlink()
+            ]
+            for filename in filenames:
+                candidate = current_path / filename
+                if candidate.is_symlink() or candidate.suffix.lower() not in supported:
+                    continue
+                try:
+                    resolved = candidate.resolve(strict=True)
+                    resolved.relative_to(folder)
+                except (OSError, RuntimeError, ValueError):
+                    continue
+                if resolved.is_file():
+                    files.append(resolved)
+        files.sort(key=lambda item: str(item).casefold())
+        if not files:
+            raise HTTPException(status_code=422, detail=f"No supported thermal images were found in: {folder}")
+        return files
+
+    def _job_update(job_id: str, **updates: Any) -> None:
+        now = time.time()
+        with app.state.detection_jobs_lock:
+            job = app.state.detection_jobs.get(job_id)
+            if job is not None:
+                job.update(updates)
+                job["updated_at"] = now
+        # Progress events can arrive for every tile. Persist at most once per
+        # second unless a lifecycle transition/result/error needs immediate save.
+        terminal_or_transition = any(k in updates for k in ("status", "result", "error"))
+        last_saved = app.state.job_persist_clock.get(job_id, 0.0)
+        if terminal_or_transition or now - last_saved >= 1.0:
+            persistent = {k: v for k, v in updates.items() if k in {"status", "phase", "message", "progress", "result", "error"}}
+            if persistent:
+                try:
+                    store.update_job(job_id, **persistent)
+                    app.state.job_persist_clock[job_id] = now
+                except Exception:
+                    logging.exception("Could not persist inference job %s", job_id)
+
+    def _asset_result_payload(asset_number: int, result: Any, class_entries: list[dict[str, Any]], job_id: str) -> dict[str, Any]:
+        detections = []
+        for det_number, detection in enumerate(result.detections, start=1):
+            index = int(detection.class_index)
+            if index < 0 or index >= len(class_entries):
+                raise ValueError(f"Model emitted class index outside the canonical taxonomy: {index}")
+            entry = class_entries[index]
+            detections.append({
+                "id": f"det-{job_id[:12]}-{asset_number:03d}-{det_number:05d}",
+                "class_index": index,
+                "class_name": entry["name"],
+                "class_display_name": entry["display_name"],
+                "class_id": int(entry["class_id"]),
+                "confidence": round(float(detection.confidence), 4),
+                "polygon": [[float(x), float(y)] for x, y in detection.polygon],
+                "review_status": "needs_review",
+                "notes": "",
+                "source_id": getattr(detection, "source_id", None),
+                "detection_source": (
+                    "raw_image" if str(getattr(detection, "source_id", "") or "").startswith("raw:")
+                    else "orthomosaic_gap_fill" if getattr(detection, "source_id", None) == "orthomosaic_gap_fill"
+                    else ("raw_image" if str(result.source_type).startswith("raw_image") else "orthomosaic")
+                ),
+                "source_image": (str(getattr(detection, "source_id", "")).split("raw:", 1)[1]
+                                 if str(getattr(detection, "source_id", "") or "").startswith("raw:")
+                                 else (Path(result.asset_path).name if str(result.source_type).startswith("raw_image") else None)),
+            })
+        return {
+            "asset_id": f"asset-{asset_number:03d}",
+            "asset_path": result.asset_path,
+            "asset_name": Path(result.asset_path).name,
+            "label": result.display_name or Path(result.asset_path).name,
+            "source_type": result.source_type,
+            "detail_only": bool(result.detail_only),
+            "registration_status": result.registration_status,
+            "registration_method": result.registration_method,
+            "registration_inliers": int(result.registration_inliers),
+            "registration_matches": int(result.registration_matches),
+            "registration_inlier_ratio": result.registration_inlier_ratio,
+            "registration_error": result.registration_error,
+            "registration_message": result.registration_message,
+            "mapped_detection_count": int(result.mapped_detection_count),
+            "coordinate_space": result.coordinate_space,
+            "status": result.status,
+            "tile_count": int(result.tile_count),
+            "processing_unit": result.processing_unit,
+            "anomaly_copy_path": result.anomaly_copy_path,
+            "anomaly_copy_error": result.anomaly_copy_error,
+            "width": result.width,
+            "height": result.height,
+            "crs": result.crs,
+            "transform": list(result.transform) if result.transform else None,
+            "sha256": result.sha256,
+            "error": result.error,
+            "detection_count": len(detections),
+            "detections": detections,
+        }
+
+    def _run_detection_job(job_id: str, request: DetectRequest, mode: Any, raw_paths: list[Path]) -> None:
+        # Only one GPU inference run at a time; avoids simultaneous model loads and VRAM spikes.
+        with app.state.detection_run_lock:
+            try:
+                from .inference import InferenceCancelled
+                existing_job = store.get_job(job_id) or {}
+                worker_progress = dict(existing_job.get("progress") or {})
+                worker_progress.update({"worker_type": "inference_process", "worker_pid": os.getpid(),
+                                        "worker_identity": process_identity_for_pid(os.getpid()),
+                                        "worker_started_utc": datetime.now(timezone.utc).isoformat(timespec="seconds")})
+                _job_update(job_id, status="running", phase="validating_input", message="Inference child process started; validating inputs…", progress=worker_progress)
+                from .config import load_class_map
+                from .inference import InferenceConfig, InferenceMode, InferencePipeline
+                from .settings import resolve_device
+                from .yolo26_obb import YOLO26OBBAdapter, YOLO26OBBConfig
+
+                orthomosaic_info = None
+                orthomosaic_error = None
+                if mode != InferenceMode.STANDALONE_THERMAL_BATCH:
+                    _job_update(job_id, phase="inspecting_orthomosaic", message="Inspecting orthomosaic metadata…")
+                    from .ingest import inspect_asset
+                    try:
+                        # Hashing multi-gigabyte rasters is not required for inference.
+                        orthomosaic_info = inspect_asset(request.asset_path, calculate_hash=False)
+                        if orthomosaic_info.kind != "raster":
+                            raise ValueError("The selected orthomosaic is not a readable GeoTIFF raster.")
+                        if not orthomosaic_info.crs or not orthomosaic_info.transform:
+                            raise ValueError("The selected GeoTIFF has no valid CRS/affine transform.")
+                    except Exception as exc:
+                        if mode == InferenceMode.ORTHOMOSAIC_ONLY:
+                            raise ValueError(f"Orthomosaic validation failed: {exc}") from exc
+                        orthomosaic_error = f"Orthomosaic could not be used; raw-folder fallback will run: {exc}"
+                        # Keep any readable raster dimensions for the result preview.
+                        # No CRS is claimed when this validation failed.
+
+                _job_update(job_id, phase="loading_model", message="Loading selected model on configured device…")
+                general = settings.get().get("GENERAL", {})
+                detection_settings = settings.get().get("DETECTION", {})
+                profile = str(general.get("TileProfile", "640x512"))
+                try:
+                    tile_width, tile_height = (int(value) for value in profile.split("x", 1))
+                except (TypeError, ValueError):
+                    raise ValueError(f"Invalid saved tile profile: {profile!r}")
+                if tile_width < 64 or tile_height < 64:
+                    raise ValueError(f"Invalid inference tile dimensions: {tile_width}×{tile_height}")
+                overlap = float(general.get("TileOverlapPct", 20)) / 100.0
+                device = resolve_device(str(detection_settings.get("Device", "auto")))
+                max_det = int(detection_settings.get("MaxDetections", 1000))
+                raw_batch_size = int(detection_settings.get("RawBatchSize", 8))
+                raw_workers = int(detection_settings.get("RawLoadWorkers", 4))
+                tile_batch_size = int(detection_settings.get("TileBatchSize", 8))
+                if max_det < 1:
+                    raise ValueError("Maximum detections per tile must be at least 1")
+                if not 1 <= raw_batch_size <= 32:
+                    raise ValueError("Raw-image GPU batch size must be between 1 and 32")
+                if not 1 <= raw_workers <= 16:
+                    raise ValueError("Raw-image loading workers must be between 1 and 16")
+                if not 1 <= tile_batch_size <= 32:
+                    raise ValueError("Orthomosaic tile batch size must be between 1 and 32")
+                cmap = load_class_map()
+                adapter_key = (
+                    str(Path(request.weights_path).expanduser().resolve()) if request.weights_path else "<default-model>",
+                    (Path(request.weights_path).expanduser().stat().st_mtime_ns,
+                     Path(request.weights_path).expanduser().stat().st_size) if request.weights_path else None,
+                    str(device), tile_height, tile_width, max_det,
+                )
+                with app.state.inference_adapter_lock:
+                    cache = app.state.inference_adapter_cache
+                    adapter = cache.get("adapter") if cache.get("key") == adapter_key else None
+                    if adapter is None:
+                        model_suffix = Path(request.weights_path).suffix.lower() if request.weights_path else ".pt"
+                        if model_suffix == ".onnx":
+                            from .onnx_detector import ONNXRuntimeOBBAdapter
+                            adapter = ONNXRuntimeOBBAdapter(
+                                request.weights_path, class_map=cmap,
+                                prefer_cuda=str(device).lower() not in {"cpu", "mps"},
+                                max_det=max_det,
+                            )
+                            provider_selection = adapter.load()
+                            backend_label = f"ONNX Runtime / {provider_selection.provider}"
+                        elif model_suffix == ".pt":
+                            adapter = YOLO26OBBAdapter(
+                                YOLO26OBBConfig(device=device, max_det=max_det),
+                                class_map=cmap,
+                                model_yaml_dir=app_home / "cache" / "model_yamls",
+                            )
+                            adapter.build_model(weights=request.weights_path)
+                            backend_label = f"PyTorch / Ultralytics ({device})"
+                        else:
+                            raise ValueError("Unsupported model file. Select a YOLO26-OBB .pt checkpoint or a validated 41-class .onnx export.")
+                        app.state.inference_adapter_cache = {"key": adapter_key, "adapter": adapter,
+                                                              "backend": backend_label}
+                    else:
+                        backend_label = cache.get("backend", f"PyTorch / Ultralytics ({device})")
+
+                _job_update(
+                    job_id,
+                    phase="model_ready",
+                    message=(
+                        f"Model ready via {backend_label}; orthomosaic tiles {tile_width}×{tile_height}; "
+                        f"model input {adapter.predict_imgsz[1]}×{adapter.predict_imgsz[0]}; "
+                        f"orthomosaic tile batches {tile_batch_size}; raw-image batches {raw_batch_size} with {raw_workers} CPU loading workers."
+                    ),
+                )
+
+                cancel_path = (app_home / "cache" / "inference_workers" / f"{job_id}.cancel").resolve()
+
+                def cancellation_requested() -> bool:
+                    return cancel_path.is_file()
+
+                def report_progress(event: dict[str, Any]) -> None:
+                    latest = store.get_job(job_id)
+                    persisted_progress = dict((latest or {}).get("progress") or {})
+                    persisted_progress.update(event)
+                    persisted_progress.update({"worker_type": "inference_process", "worker_pid": os.getpid(),
+                                               "worker_identity": process_identity_for_pid(os.getpid()),
+                                               "cancel_file": str(cancel_path)})
+                    _job_update(job_id, phase=event.get("phase", "processing"),
+                                message=event.get("message", "Processing…"), progress=persisted_progress)
+
+                pipeline = InferencePipeline(
+                    lambda tile: adapter.predict(tile, conf=request.conf, iou=request.iou),
+                    InferenceConfig(mode=mode, tile_width=tile_width, tile_height=tile_height,
+                                    overlap_fraction=overlap, conf_thresh=request.conf,
+                                    iou_thresh=request.iou, raw_batch_size=raw_batch_size,
+                                    raw_workers=raw_workers, tile_batch_size=tile_batch_size),
+                    progress_callback=report_progress,
+                    batch_detector_fn=lambda images: adapter.predict_batch(
+                        images, conf=request.conf, iou=request.iou
+                    ),
+                    cancel_check=cancellation_requested,
+                )
+                results = []
+                raw_source_root = Path(request.raw_folder_path).expanduser().resolve() if request.raw_folder_path else None
+                anomaly_output_folder = (raw_source_root.parent / "images detected with anomaly") if raw_source_root else None
+                raw_manifest = None
+                if mode == InferenceMode.ORTHOMOSAIC_ONLY:
+                    # Preflight above has already confirmed raster, CRS and affine transform.
+                    results = [pipeline.run_orthomosaic(request.asset_path, inspection=orthomosaic_info)]
+                elif mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK:
+                    fallback = pipeline.run_orthomosaic_with_raw_fallback(
+                        request.asset_path, raw_paths, batch_id=uuid.uuid4().hex[:12],
+                        orthomosaic_inspection=orthomosaic_info,
+                        orthomosaic_error=orthomosaic_error,
+                        raw_source_root=raw_source_root,
+                        anomaly_output_folder=anomaly_output_folder,
+                        calibration_path=request.calibration_path,
+                        calibration_crs=request.calibration_crs,
+                    )
+                    results = ([fallback["primary_map"]] if fallback.get("primary_map") is not None
+                               else [fallback["orthomosaic"]])
+                    if fallback.get("raw_batch"):
+                        results.extend(fallback["raw_batch"]["results"])
+                        raw_manifest = fallback["raw_batch"]["manifest"]
+                elif mode == InferenceMode.STANDALONE_THERMAL_BATCH:
+                    report_progress({"phase": "processing_images", "message": f"Processing {len(raw_paths)} raw images…", "asset_current": 0, "asset_total": len(raw_paths)})
+                    results, raw_manifest = pipeline.run_standalone_batch(
+                        raw_paths, batch_id=uuid.uuid4().hex[:12],
+                        source_root=raw_source_root,
+                        anomaly_output_folder=anomaly_output_folder,
+                    )
+                else:
+                    raise ValueError(f"Unsupported inference mode: {mode}")
+
+                class_entries = [cmap.model_by_index[i] for i in sorted(cmap.model_by_index)]
+                assets = [_asset_result_payload(i, result, class_entries, job_id) for i, result in enumerate(results, start=1)]
+                module_dimensions_enabled = bool(request.use_module_dimensions)
+                module_dimension_payload = ([item.model_dump() for item in request.module_dimensions]
+                                             if module_dimensions_enabled else [])
+                for asset_result in assets:
+                    asset_result["module_dimensions_enabled"] = module_dimensions_enabled
+                    asset_result["module_dimensions"] = module_dimension_payload
+                total_detections = sum(item["detection_count"] for item in assets if not item.get("detail_only"))
+                if mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK and 'fallback' in locals():
+                    # The fused map layer already contains all successfully mapped image detections.
+                    # Count only image detections that could not be mapped in addition to that layer.
+                    primary_map_result = fallback.get("primary_map")
+                    total_detections = (
+                        len(primary_map_result.detections) if primary_map_result is not None else 0
+                    ) + int(fallback.get("unmapped_raw_detection_count", 0))
+                total_tiles = sum(item["tile_count"] for item in assets)
+                errors = [f"{item['asset_name']}: {item['error']}" for item in assets if item.get("error")]
+                coordinate_spaces = sorted({item["coordinate_space"] for item in assets})
+                classes = [{"index": i, "name": entry["name"], "display_name": entry["display_name"],
+                            "class_id": entry["class_id"], "group": entry.get("group", "issues"),
+                            "color": entry.get("color", "#f97316")}
+                           for i, entry in enumerate(class_entries)]
+                completed_result = {"mode": mode.value, "assets": assets, "classes": classes,
+                                    "module_dimensions_enabled": module_dimensions_enabled,
+                                    "multiple_module_dimensions": bool(request.multiple_module_dimensions),
+                                    "module_dimensions": module_dimension_payload,
+                                    "asset_count": len(assets), "tile_count": total_tiles,
+                                    "detection_count": total_detections,
+                                    "coordinate_space": coordinate_spaces[0] if len(coordinate_spaces) == 1 else "mixed",
+                                    "anomaly_output_folder": raw_manifest.get("anomaly_output_folder") if raw_manifest else None,
+                                    "anomaly_image_count": int(raw_manifest.get("anomaly_image_count", 0)) if raw_manifest else 0,
+                                    "anomaly_copy_errors": int(raw_manifest.get("anomaly_copy_errors", 0)) if raw_manifest else 0,
+                                    "raw_image_count": int(raw_manifest.get("raw_image_count", 0)) if raw_manifest else 0,
+                                    "registration": fallback.get("registration") if mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK and 'fallback' in locals() else None,
+                                    "mapped_raw_detection_count": int(fallback.get("mapped_raw_detection_count", 0)) if mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK and 'fallback' in locals() else 0,
+                                    "orthomosaic_gap_fill_count": int(fallback.get("orthomosaic_gap_fill_count", 0)) if mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK and 'fallback' in locals() else 0,
+                                    "orthomosaic_duplicates_suppressed": int(fallback.get("orthomosaic_duplicates_suppressed", 0)) if mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK and 'fallback' in locals() else 0,
+                                    "unmapped_raw_detection_count": int(fallback.get("unmapped_raw_detection_count", 0)) if mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK and 'fallback' in locals() else 0,
+                                    "error": "; ".join(errors) if errors else None}
+                # Save normalized detections before exposing the run as completed.
+                # If persistence fails, the job is marked failed rather than reporting
+                # a completed but unrecorded inference run.
+                persisted_count = store.persist_inference_result(job_id, completed_result)
+                completed_result["persisted_detection_count"] = persisted_count
+                _job_update(job_id, status="completed", phase="completed", message="Inference completed.", result=completed_result)
+                cancel_path.unlink(missing_ok=True)
+            except InferenceCancelled as exc:
+                cancel_file = app_home / "cache" / "inference_workers" / f"{job_id}.cancel"
+                cancel_file.unlink(missing_ok=True)
+                _job_update(job_id, status="cancelled", phase="cancelled", message=str(exc),
+                            error={"type": "cancelled", "message": str(exc)})
+            except Exception as exc:
+                _job_update(job_id, status="failed", phase="failed", message="Inference failed.",
+                            error={"type": type(exc).__name__, "message": str(exc)})
+
+    @app.post("/api/v1/model/export-onnx")
+    def export_model_onnx(request: ExportONNXRequest) -> dict[str, Any]:
+        """Export a trained .pt checkpoint to a user-selected ONNX folder."""
+        import json
+        import shutil
+        import tempfile
+        from dataclasses import asdict
+        from datetime import datetime, timezone
+
+        source_raw = Path(request.weights_path).expanduser()
+        output_raw = Path(request.output_dir).expanduser()
+        if source_raw.is_symlink():
+            raise HTTPException(status_code=422, detail="The source checkpoint cannot be a symbolic link.")
+        if not source_raw.is_file() or source_raw.suffix.lower() != ".pt":
+            raise HTTPException(status_code=422, detail="Select an existing trained .pt checkpoint.")
+        if output_raw.is_symlink() or not output_raw.is_dir():
+            raise HTTPException(status_code=422, detail="Select an existing output folder that is not a symbolic link.")
+        source = source_raw.resolve(strict=True)
+        output_dir = output_raw.resolve(strict=True)
+        target = output_dir / f"{source.stem}.onnx"
+        metadata_path = output_dir / f"{source.stem}.onnx.metadata.json"
+        if target.exists() or target.is_symlink() or metadata_path.exists() or metadata_path.is_symlink():
+            raise HTTPException(
+                status_code=409,
+                detail=f"Export would overwrite an existing ONNX file or metadata sidecar: {target}. Choose another output folder or rename the existing files.",
+            )
+        training_state = get_training_snapshot()
+        if training_state.get("status") in {"preparing", "running"}:
+            raise HTTPException(status_code=409, detail="Wait for training to finish before exporting a checkpoint.")
+        active_training = store.get_latest_active_job("training")
+        active_inference = store.get_latest_active_job("inference")
+        if active_training or active_inference:
+            active = active_training or active_inference
+            raise HTTPException(status_code=409, detail=f"Wait for active {active.get('kind')} job {active.get('job_id')} before exporting a checkpoint.")
+        if not app.state.onnx_export_lock.acquire(blocking=False):
+            raise HTTPException(status_code=409, detail="Another ONNX export is already running.")
+        # Hold the same lock used by inference for the whole export. This prevents
+        # model export and GPU inference from competing for VRAM simultaneously.
+        if not app.state.detection_run_lock.acquire(blocking=False):
+            app.state.onnx_export_lock.release()
+            raise HTTPException(status_code=409, detail="Wait for active inference to finish before exporting ONNX.")
+
+        created_target = False
+        metadata_created = False
+        try:
+            from .config import load_class_map
+            from .settings import resolve_device
+            from .yolo26_obb import YOLO26OBBAdapter, YOLO26OBBConfig, sha256_file
+
+            saved = settings.get()
+            training = saved.get("TRAINING", {})
+            detection = saved.get("DETECTION", {})
+            variant = str(training.get("Variant", "yolo26m-obb"))
+            device = resolve_device(str(training.get("Device", detection.get("Device", "auto"))))
+            max_det = int(detection.get("MaxDetections", 1000))
+            if max_det < 1:
+                raise ValueError("Maximum detections setting must be at least 1.")
+
+            # Export from a staged copy so Ultralytics writes its intermediate .onnx
+            # inside a temporary subfolder, never beside or over the user's .pt file.
+            with tempfile.TemporaryDirectory(prefix=".onnx_export_", dir=str(output_dir)) as stage_name:
+                stage_dir = Path(stage_name)
+                staged_weights = stage_dir / source.name
+                shutil.copy2(source, staged_weights)
+                adapter = YOLO26OBBAdapter(
+                    YOLO26OBBConfig(variant=variant, device=device, max_det=max_det),
+                    class_map=load_class_map(),
+                    model_yaml_dir=app_home / "cache" / "model_yamls",
+                )
+                adapter.build_model(weights=staged_weights)
+                release = adapter.export_onnx(output_path=target, opset=request.opset, dynamic=request.dynamic)
+                created_target = target.is_file()
+            try:
+                project = store.ensure_default_project()
+                cmap = __import__("thermoai.config", fromlist=["load_class_map"]).load_class_map()
+                onnx_model_id = store.register_model_version(
+                    project["id"], target.stem, target, framework="onnx-export",
+                    variant=variant, taxonomy_profile=cmap.profile, class_map_sha256=cmap.hash,
+                    metadata={"source_checkpoint": str(source_raw.resolve()), "opset": request.opset,
+                              "dynamic": request.dynamic, "inference_enabled": True, "inference_backend": "onnxruntime-obb",
+                              "note": "ONNX Runtime OBB backend is enabled; validate output parity on representative site imagery before production rollout."},
+                )
+            except Exception:
+                logging.exception("ONNX export succeeded but model registry update failed")
+                onnx_model_id = None
+
+            class_map = load_class_map()
+            payload = asdict(release)
+            payload.update({
+                "source_checkpoint": str(source),
+                "source_checkpoint_sha256": sha256_file(source),
+                "onnx_path": str(target),
+                "onnx_sha256": sha256_file(target),
+                "opset": request.opset,
+                "dynamic": bool(request.dynamic),
+                "task": "obb",
+                "class_count": len(class_map.model_by_index),
+                "input_size_hw": list(adapter.predict_imgsz),
+                "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "class_map": [
+                    {"index": index, "class_id": entry["class_id"], "name": entry["name"],
+                     "display_name": entry["display_name"]}
+                    for index, entry in sorted(class_map.model_by_index.items())
+                ],
+            })
+            # Exclusive creation means an unexpected sidecar that appeared during
+            # export is never silently overwritten.
+            with metadata_path.open("x", encoding="utf-8", newline="\n") as metadata_stream:
+                metadata_created = True
+                json.dump(payload, metadata_stream, indent=2, ensure_ascii=False)
+                metadata_stream.write("\n")
+            return {"status": "completed", "onnx_path": str(target),
+                    "metadata_path": str(metadata_path), "onnx_sha256": payload["onnx_sha256"],
+                    "class_count": len(payload["class_map"]), "input_size_hw": payload["input_size_hw"],
+                    "opset": request.opset, "dynamic": bool(request.dynamic),
+                    "provider_note": "The ONNX Runtime OBB inference backend is available. CUDAExecutionProvider is used when installed and selected; CPUExecutionProvider is the fallback. Validate output parity on representative site imagery before production rollout.",
+                    "model_id": onnx_model_id}
+        except HTTPException:
+            if metadata_created:
+                metadata_path.unlink(missing_ok=True)
+            if created_target:
+                target.unlink(missing_ok=True)
+            raise
+        except Exception as exc:
+            if metadata_created:
+                metadata_path.unlink(missing_ok=True)
+            if created_target:
+                target.unlink(missing_ok=True)
+            raise HTTPException(status_code=422, detail=f"ONNX export failed: {type(exc).__name__}: {exc}") from exc
+        finally:
+            app.state.detection_run_lock.release()
+            app.state.onnx_export_lock.release()
+
+    @app.post("/api/v1/detect", status_code=202)
+    def run_detection(request: DetectRequest) -> dict[str, Any]:
+        from .inference import InferenceMode
+        try:
+            mode = InferenceMode(request.mode)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=f"Unknown inference mode: {request.mode}") from exc
+
+        # Module dimensions are optional in this release, but when enabled the
+        # complete dimension profile is validated before creating a persistent run.
+        dimension_sets = request.module_dimensions
+        if request.use_module_dimensions:
+            expected_minimum = 2 if request.multiple_module_dimensions else 1
+            expected_maximum = 20 if request.multiple_module_dimensions else 1
+            if not expected_minimum <= len(dimension_sets) <= expected_maximum:
+                message = ("Add at least two valid module dimension sets when multiple sets are enabled."
+                           if request.multiple_module_dimensions else
+                           "Enter exactly one module length and height, or enable multiple dimension sets.")
+                raise HTTPException(status_code=422, detail=message)
+            for item in dimension_sets:
+                item.name = item.name.strip()
+            names = [item.name.casefold() for item in dimension_sets]
+            if any(not name for name in names) or len(names) != len(set(names)):
+                raise HTTPException(status_code=422, detail="Module dimension set names must be non-empty and unique.")
+            for item in dimension_sets:
+                if not all(math.isfinite(value) for value in (item.length_mm, item.height_mm)):
+                    raise HTTPException(status_code=422, detail="Module dimensions must be finite positive millimetre values.")
+        elif request.multiple_module_dimensions or dimension_sets:
+            raise HTTPException(status_code=422, detail="Module dimensions were supplied while the module-dimensions toggle is disabled.")
+
+        raw_paths: list[Path] = []
+        if mode == InferenceMode.ORTHOMOSAIC_ONLY:
+            if not request.asset_path:
+                raise HTTPException(status_code=422, detail="Select one orthomosaic GeoTIFF file.")
+            ortho = Path(request.asset_path).expanduser()
+            if not ortho.is_file():
+                raise HTTPException(status_code=422, detail=f"Orthomosaic file not found: {ortho}")
+        elif mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK:
+            if not request.asset_path:
+                raise HTTPException(status_code=422, detail="Select one orthomosaic GeoTIFF file.")
+            ortho = Path(request.asset_path).expanduser()
+            if not ortho.is_file():
+                raise HTTPException(status_code=422, detail=f"Orthomosaic file not found: {ortho}")
+            raw_paths = _raw_image_paths(request.raw_folder_path)
+            if request.calibration_path:
+                calibration_input = Path(request.calibration_path).expanduser()
+                if calibration_input.is_symlink() or not calibration_input.exists() or not (calibration_input.is_file() or calibration_input.is_dir()):
+                    raise HTTPException(status_code=422, detail=f"Calibration/POS export path is invalid: {calibration_input}")
+            if request.calibration_crs:
+                try:
+                    from pyproj import CRS
+                    CRS.from_user_input(request.calibration_crs)
+                except Exception as exc:
+                    raise HTTPException(status_code=422, detail=f"The supplied calibration coordinate system is invalid: {request.calibration_crs}") from exc
+        else:
+            if request.asset_path:
+                raise HTTPException(status_code=422, detail="Standalone thermal batch uses a folder of raw images, not an orthomosaic file.")
+            raw_paths = _raw_image_paths(request.raw_folder_path)
+        if not request.weights_path:
+            raise HTTPException(status_code=422, detail="Select a trained YOLO26-OBB .pt checkpoint or validated .onnx export. The untrained default architecture must not be used for defect detection.")
+        weights = Path(request.weights_path).expanduser()
+        model_format = weights.suffix.lower()
+        if not weights.is_file() or model_format not in {".pt", ".onnx"}:
+            raise HTTPException(status_code=422, detail=f"Select an existing YOLO26-OBB .pt or .onnx model file: {weights}")
+        job_id = uuid.uuid4().hex
+        now = time.time()
+        try:
+            project = store.ensure_default_project()
+            db_mode = {
+                InferenceMode.ORTHOMOSAIC_ONLY: "ortho_only",
+                InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK: "hybrid_ortho_frames",
+                InferenceMode.STANDALONE_THERMAL_BATCH: "images_only_batch",
+            }[mode]
+            from .config import load_class_map
+            inference_class_map = load_class_map()
+            model_metadata = {
+                "role": "inference_checkpoint", "format": model_format.lstrip("."),
+                "class_count": len(inference_class_map.model_by_index),
+                "taxonomy_profile": inference_class_map.profile,
+                "class_map_sha256": inference_class_map.hash,
+            }
+            if model_format == ".pt":
+                model_metadata["variant_note"] = "Variant not inferred from filename; checkpoint remains authoritative."
+            else:
+                model_metadata["inference_backend"] = "onnxruntime-obb"
+                model_metadata["note"] = "ONNX metadata and 41-class model contract are validated when the inference worker loads the session."
+            model_id = store.register_model_version(
+                project["id"], weights.stem, weights,
+                framework=("onnxruntime-yolo26-obb" if model_format == ".onnx" else "ultralytics-yolo26-obb-pt"),
+                variant=None, taxonomy_profile=inference_class_map.profile,
+                class_map_sha256=inference_class_map.hash, metadata=model_metadata,
+            )
+            run_config = {**request.model_dump(), "model_format": model_format.lstrip("."),
+                          "taxonomy_profile": inference_class_map.profile,
+                          "class_map_sha256": inference_class_map.hash,
+                          "class_count": len(inference_class_map.model_by_index),
+                          "detection_priority": "raw_image_primary_orthomosaic_gap_fill" if mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK else "single_source"}
+            run_id = store.create_inference_run_job_if_idle(
+                job_id, project["id"], db_mode, model_id, run_config
+            )
+        except StoreError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Could not create persistent inference record: {exc}") from exc
+        with app.state.detection_jobs_lock:
+            # Keep only a small hot cache; completed jobs remain in SQLite.
+            for old_id, old_job in list(app.state.detection_jobs.items()):
+                if old_job.get("status") in {"completed", "failed", "interrupted"} and now - old_job.get("updated_at", now) > 3600:
+                    app.state.detection_jobs.pop(old_id, None)
+            app.state.detection_jobs[job_id] = {"job_id": job_id, "run_id": run_id, "project_id": project["id"],
+                                                "status": "queued", "phase": "queued", "message": "Inference queued…",
+                                                "progress": {}, "result": None, "error": None,
+                                                "created_at": now, "updated_at": now}
+        import subprocess
+        import sys
+        worker_log_dir = app_home / "logs" / "inference_workers"
+        worker_log_dir.mkdir(parents=True, exist_ok=True)
+        worker_log_path = worker_log_dir / f"{job_id}.log"
+        worker_env = os.environ.copy()
+        package_root = str(Path(__file__).resolve().parent.parent)
+        existing_pythonpath = worker_env.get("PYTHONPATH", "")
+        worker_env["PYTHONPATH"] = package_root + (os.pathsep + existing_pythonpath if existing_pythonpath else "")
+        try:
+            with worker_log_path.open("ab") as worker_log:
+                process = subprocess.Popen(
+                    [sys.executable, "-m", "thermoai.inference_worker",
+                     "--database", str(database_path), "--job-id", job_id],
+                    cwd=package_root, env=worker_env,
+                    stdin=subprocess.DEVNULL, stdout=worker_log, stderr=subprocess.STDOUT,
+                    close_fds=(os.name != "nt"),
+                )
+        except OSError as exc:
+            store.update_job(job_id, status="failed", phase="worker_start_failed",
+                             message="Could not start the isolated inference worker.",
+                             error={"type": type(exc).__name__, "message": str(exc)})
+            raise HTTPException(status_code=500, detail=f"Could not start inference worker: {exc}") from exc
+        store.attach_worker_process(
+            job_id, "inference_process", process.pid, process_identity_for_pid(process.pid),
+            metadata={"worker_log": str(worker_log_path),
+                      "cancel_file": str(app_home / "cache" / "inference_workers" / f"{job_id}.cancel")},
+        )
+        with app.state.inference_processes_lock:
+            app.state.inference_processes[job_id] = process
+
+        def supervise_inference_worker() -> None:
+            exit_code = process.wait()
+            latest = store.get_job(job_id)
+            if latest and latest.get("status") in {"queued", "running"}:
+                detail = (f"Inference worker exited unexpectedly with code {exit_code}."
+                          if exit_code else "Inference worker exited without writing a terminal job state.")
+                store.update_job(job_id, status="failed", phase="worker_exit", message=detail,
+                                 error={"type": "worker_exit", "exit_code": exit_code,
+                                         "log_path": str(worker_log_path)})
+            with app.state.inference_processes_lock:
+                app.state.inference_processes.pop(job_id, None)
+
+        threading.Thread(target=supervise_inference_worker, daemon=True,
+                         name=f"inference-supervisor-{job_id[:8]}").start()
+        return {"job_id": job_id, "run_id": run_id, "project_id": project["id"], "model_id": model_id,
+                "worker_pid": process.pid, "status": "queued"}
+
+    @app.get("/api/v1/detect/{job_id}")
+    def get_detection_job(job_id: str) -> dict[str, Any]:
+        persisted = store.get_job(job_id)
+        if persisted is None or persisted.get("kind") != "inference":
+            raise HTTPException(status_code=404, detail="Inference job not found.")
+        return persisted
+
+    @app.post("/api/v1/detect/{job_id}/export-geojson")
+    def export_detection_geojson(job_id: str, request: GeoJSONExportRequest) -> dict[str, Any]:
+        """Export reviewed orthomosaic detections as a compact WGS84 FeatureCollection."""
+        from .config import load_class_map
+        from .export import ExportError, build_inference_geojson
+
+        job = store.get_job(job_id)
+        if job is None or job.get("kind") != "inference":
+            raise HTTPException(status_code=404, detail="Inference job not found.")
+        if job.get("status") != "completed" or not isinstance(job.get("result"), dict):
+            raise HTTPException(status_code=409, detail="GeoJSON export is available after inference has completed.")
+        stored_assets = list(job["result"].get("assets") or [])
+
+        stored_by_id = {str(asset.get("asset_id")): asset for asset in stored_assets}
+        export_assets: list[dict[str, Any]] = []
+        seen_asset_ids: set[str] = set()
+        for submitted in request.assets:
+            asset_id = submitted.asset_id
+            if asset_id in seen_asset_ids:
+                raise HTTPException(status_code=422, detail=f"Duplicate asset submitted for GeoJSON export: {asset_id}")
+            seen_asset_ids.add(asset_id)
+            stored = stored_by_id.get(asset_id)
+            if stored is None:
+                raise HTTPException(status_code=404, detail=f"Asset does not belong to this inference job: {asset_id}")
+            if stored.get("coordinate_space") != "georeferenced":
+                raise HTTPException(status_code=422, detail="Raw-image pixel detections cannot be exported as geographic GeoJSON.")
+            stored_detections = {str(item.get("id")): item for item in (stored.get("detections") or [])}
+            submitted_detections = []
+            for item in submitted.detections:
+                original = stored_detections.get(item.id)
+                if original is None:
+                    raise HTTPException(status_code=422, detail=f"Detection does not belong to the selected inference asset: {item.id}")
+                detection_payload = item.model_dump()
+                # Preserve source provenance from the server-side inference record.
+                detection_payload["detection_source"] = original.get("detection_source")
+                detection_payload["source_image"] = original.get("source_image")
+                detection_payload["review_status"] = original.get("review_status", "needs_review")
+                detection_payload["notes"] = original.get("notes", "")
+                submitted_detections.append(detection_payload)
+            export_assets.append({
+                "asset_id": asset_id,
+                "asset_path": stored.get("asset_path"),
+                "asset_name": stored.get("asset_name"),
+                "coordinate_space": stored.get("coordinate_space"),
+                "crs": stored.get("crs"),
+                "transform": stored.get("transform"),
+                "width": stored.get("width"),
+                "height": stored.get("height"),
+                "detections": submitted_detections,
+            })
+
+        try:
+            request_record = job.get("request") or {}
+            module_dimension_metadata = {
+                "module_dimensions_enabled": bool(request_record.get("use_module_dimensions", False)),
+                "multiple_module_dimensions": bool(request_record.get("multiple_module_dimensions", False)),
+                "module_dimensions": request_record.get("module_dimensions", []) or [],
+                "module_dimension_unit": "mm",
+            }
+            payload = build_inference_geojson(
+                export_assets, class_map=load_class_map(), metadata=module_dimension_metadata
+            )
+            # Preserve the exact RFC 7946 payload returned to the browser and also
+            # save an immutable copy linked to project/run/job for future adapters.
+            export_dir = app_home / "projects" / job["project_id"] / "exports"
+            export_dir.mkdir(parents=True, exist_ok=True)
+            export_path = export_dir / f"{job_id}_{uuid.uuid4().hex[:8]}_reviewed.geojson"
+            temp_path = export_path.with_suffix(export_path.suffix + ".tmp")
+            export_bytes = (json.dumps(payload, ensure_ascii=False, allow_nan=False, indent=2) + "\n").encode("utf-8")
+            temp_path.write_bytes(export_bytes)
+            os.replace(temp_path, export_path)
+            export_sha256 = __import__("hashlib").sha256(export_bytes).hexdigest()
+            export_id = store.register_export(
+                job["project_id"], "geojson", export_path, run_id=job.get("run_id"),
+                job_id=job_id, sha256=export_sha256,
+                metadata={"feature_count": len(payload.get("features", [])),
+                          "coordinate_reference_system": "EPSG:4326",
+                          "reviewed": True, "source_job_id": job_id,
+                          **module_dimension_metadata},
+            )
+        except ExportError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Could not save/register GeoJSON export: {exc}") from exc
+        return payload
+
+
+    def execute_persisted_inference_job(job_id: str) -> None:
+        """Reload an inference request from SQLite and execute it in this worker process."""
+        item = store.get_job(job_id)
+        if item is None or item.get("kind") != "inference":
+            raise RuntimeError(f"Inference job {job_id} was not found in the database.")
+        request = DetectRequest.model_validate(item.get("request") or {})
+        from .inference import InferenceMode
+        mode = InferenceMode(request.mode)
+        raw_paths = _raw_image_paths(request.raw_folder_path) if request.raw_folder_path else []
+        _run_detection_job(job_id, request, mode, raw_paths)
+
+    app.state.execute_persisted_inference_job = execute_persisted_inference_job
+    app.state.training_executor = start_training
+    return app

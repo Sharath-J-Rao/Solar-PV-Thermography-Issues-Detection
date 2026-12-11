@@ -1,0 +1,211 @@
+"""Operational logging and privacy-filtered support bundle generation.
+
+Support bundles contain environment metadata, SQLite health checks, recent job
+summaries and bounded/redacted application logs. They deliberately exclude the
+application database, user settings, imagery, datasets and model weights.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import logging.handlers
+import os
+import platform
+import re
+import sqlite3
+import tempfile
+import zipfile
+from datetime import datetime, timezone
+from importlib import metadata
+from pathlib import Path
+from typing import Any
+
+LOG_MAX_BYTES = 4 * 1024 * 1024
+LOG_BACKUP_COUNT = 4
+SUPPORT_LOG_LIMIT = 512 * 1024
+SUPPORT_MAX_LOGS = 5
+SUPPORT_MAX_BUNDLE_BYTES = 8 * 1024 * 1024
+
+_SECRET_PATTERNS = (
+    re.compile(r"(?i)(authorization\s*:\s*bearer\s+)[A-Za-z0-9._~+/-]+=*"),
+    re.compile(r"(?i)((?:password|passwd|secret|token|api[_-]?key)\s*[:=]\s*)([^\s,;]+)"),
+)
+
+
+class _JsonLogFormatter(logging.Formatter):
+    """Emit one compact JSON object per log record for predictable support logs."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        try:
+            message = record.getMessage()
+        except Exception:
+            message = "Log message formatting failed"
+        for pattern in _SECRET_PATTERNS:
+            message = pattern.sub(r"\1[REDACTED]", message)
+        payload: dict[str, Any] = {
+            "timestamp_utc": datetime.fromtimestamp(record.created, timezone.utc).isoformat(),
+            "level": record.levelname,
+            "logger": record.name,
+            "message": message,
+            "process_id": record.process,
+            "thread": record.threadName,
+        }
+        if record.exc_info:
+            exception_text = self.formatException(record.exc_info)
+            for pattern in _SECRET_PATTERNS:
+                exception_text = pattern.sub(r"\1[REDACTED]", exception_text)
+            payload["exception"] = exception_text[-12000:]
+        return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def configure_app_logging(app_home: str | Path) -> Path:
+    """Install one rotating log per process without duplicating handlers."""
+    log_dir = Path(app_home).expanduser().resolve() / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / f"application-{os.getpid()}.jsonl"
+    root_logger = logging.getLogger()
+    target = str(log_path)
+    if any(getattr(handler, "_solarpv_log_path", None) == target for handler in root_logger.handlers):
+        return log_path
+    handler = logging.handlers.RotatingFileHandler(
+        log_path, maxBytes=LOG_MAX_BYTES, backupCount=LOG_BACKUP_COUNT,
+        encoding="utf-8", delay=True,
+    )
+    handler.setFormatter(_JsonLogFormatter())
+    handler._solarpv_log_path = target  # type: ignore[attr-defined]
+    root_logger.addHandler(handler)
+    if root_logger.level > logging.INFO:
+        root_logger.setLevel(logging.INFO)
+    return log_path
+
+
+def _redact_text(value: str, app_home: Path) -> str:
+    text = value
+    replacements = {str(app_home): "<APP_HOME>", str(Path.home()): "<USER_HOME>"}
+    for original, replacement in sorted(replacements.items(), key=lambda item: len(item[0]), reverse=True):
+        if original:
+            text = re.sub(re.escape(original), replacement, text, flags=re.IGNORECASE)
+    for pattern in _SECRET_PATTERNS:
+        text = pattern.sub(r"\1[REDACTED]", text)
+    return text
+
+
+def _database_diagnostics(database_path: Path) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "exists": database_path.is_file(),
+        "size_bytes": database_path.stat().st_size if database_path.is_file() else 0,
+        "integrity": "not_checked",
+        "foreign_key_violations": None,
+        "schema_version": None,
+    }
+    if not database_path.is_file():
+        return result
+    try:
+        # as_uri() percent-encodes spaces, #, ?, and Windows drive paths.
+        # Keep support diagnostics read-only and portable across platforms.
+        connection = sqlite3.connect(database_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
+        try:
+            result["integrity"] = connection.execute("PRAGMA integrity_check").fetchone()[0]
+            result["foreign_key_violations"] = len(connection.execute("PRAGMA foreign_key_check").fetchall())
+            try:
+                row = connection.execute("SELECT MAX(id) FROM schema_migrations").fetchone()
+                result["schema_version"] = int(row[0] or 0)
+            except sqlite3.Error:
+                result["schema_version"] = "unavailable"
+            try:
+                rows = connection.execute(
+                    "SELECT kind,status,phase,created_at,updated_at FROM jobs "
+                    "ORDER BY created_at DESC LIMIT 50"
+                ).fetchall()
+                result["recent_jobs"] = [
+                    {"kind": row[0], "status": row[1], "phase": row[2],
+                     "created_at": row[3], "updated_at": row[4]}
+                    for row in rows
+                ]
+            except sqlite3.Error:
+                result["recent_jobs"] = "unavailable"
+        finally:
+            connection.close()
+    except (OSError, sqlite3.Error) as exc:
+        result["integrity"] = "error"
+        result["error_type"] = type(exc).__name__
+    return result
+
+
+def _dependency_versions() -> dict[str, str | None]:
+    packages = (
+        "numpy", "shapely", "pyproj", "fastapi", "pydantic", "uvicorn",
+        "rasterio", "Pillow", "opencv-python-headless", "onnxruntime",
+        "torch", "ultralytics", "pycolmap",
+    )
+    versions: dict[str, str | None] = {}
+    for package in packages:
+        try:
+            versions[package] = metadata.version(package)
+        except metadata.PackageNotFoundError:
+            versions[package] = None
+    return versions
+
+
+def _read_log_tail(path: Path, app_home: Path) -> bytes:
+    try:
+        with path.open("rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            length = stream.tell()
+            stream.seek(max(0, length - SUPPORT_LOG_LIMIT), os.SEEK_SET)
+            content = stream.read(SUPPORT_LOG_LIMIT).decode("utf-8", errors="replace")
+        if "\n" in content:
+            content = content.split("\n", 1)[-1]
+        return _redact_text(content, app_home).encode("utf-8")
+    except OSError:
+        return b"[log could not be read]\n"
+
+
+def build_support_bundle(app_home: str | Path, database_path: str | Path, app_version: str) -> Path:
+    """Create a temporary, bounded support ZIP without copying private project data."""
+    home = Path(app_home).expanduser().resolve()
+    db_path = Path(database_path).expanduser().resolve()
+    log_dir = home / "logs"
+    logs = sorted(
+        (path for path in log_dir.glob("application-*.jsonl*") if path.is_file()),
+        key=lambda path: path.stat().st_mtime,
+        reverse=True,
+    )[:SUPPORT_MAX_LOGS]
+    diagnostics = {
+        "created_utc": datetime.now(timezone.utc).isoformat(),
+        "app_version": str(app_version),
+        "python_version": platform.python_version(),
+        "python_implementation": platform.python_implementation(),
+        "platform": platform.platform(),
+        "machine": platform.machine(),
+        "architecture": platform.architecture()[0],
+        "dependencies": _dependency_versions(),
+        "database": _database_diagnostics(db_path),
+        "included_log_files": [path.name for path in logs],
+        "privacy_notice": (
+            "The bundle excludes the SQLite database, user settings, UI state, source imagery, "
+            "datasets, model weights and exported deliverables. Log secrets and common home paths are redacted."
+        ),
+    }
+    output_dir = home / "cache" / "support_bundles"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    output_path = output_dir / f"solarpv-support-{stamp}.zip"
+    with tempfile.NamedTemporaryFile(prefix="solarpv-support-", suffix=".json", delete=False) as temp:
+        manifest_path = Path(temp.name)
+        temp.write(json.dumps(diagnostics, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8"))
+    try:
+        temporary_zip = output_path.with_name(output_path.name + ".tmp")
+        try:
+            with zipfile.ZipFile(temporary_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
+                archive.write(manifest_path, "diagnostics.json")
+                for index, path in enumerate(logs, start=1):
+                    archive.writestr(f"logs/{index:02d}-{path.name}.tail", _read_log_tail(path, home))
+            if temporary_zip.stat().st_size > SUPPORT_MAX_BUNDLE_BYTES:
+                raise RuntimeError("Generated support bundle exceeds the 8 MiB safety limit.")
+            os.replace(temporary_zip, output_path)
+        finally:
+            temporary_zip.unlink(missing_ok=True)
+    finally:
+        manifest_path.unlink(missing_ok=True)
+    return output_path

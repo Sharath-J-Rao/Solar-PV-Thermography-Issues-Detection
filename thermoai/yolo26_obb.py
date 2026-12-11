@@ -1,0 +1,523 @@
+"""Pinned YOLO26 OBB baseline adapter, trainer, and ONNX output decoder (WP-06)."""
+from __future__ import annotations
+
+import hashlib
+import os
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from .config import ClassMap, load_class_map, validate_class_names
+from .filesystem import sha256_file
+from .obb import OBBDetection, deduplicate_detections, xywha_to_polygon
+
+
+class YOLO26OBBError(RuntimeError):
+    pass
+
+
+PINNED_ULTRALYTICS_VERSION = "8.4.231"
+SUPPORTED_VARIANTS = tuple(f"yolo26{scale}-obb" for scale in ("n", "s", "m", "l", "x"))
+
+
+
+DEFAULT_CLASSES_PATH = Path(__file__).resolve().parents[1] / "config" / "classes.json"
+
+
+def _base_yaml_name(variant: str) -> str:
+    # Ultralytics stores scale-agnostic YAMLs (e.g. yolo26-obb.yaml for yolo26m-obb)
+    if variant.endswith("-obb") and len(variant) > 5 and variant[-5] in ("n", "s", "m", "l", "x"):
+        return f"{variant[:-5]}-obb.yaml"
+    return f"{variant}.yaml"
+
+
+def resolve_yolo26_obb_yaml(variant: str = "yolo26m-obb") -> tuple[Path, str]:
+    """Resolve the official upstream YOLO26 OBB YAML from the pinned Ultralytics package."""
+    if variant not in SUPPORTED_VARIANTS:
+        raise YOLO26OBBError(f"Unsupported YOLO26 OBB variant: {variant!r}")
+    try:
+        import ultralytics
+        from ultralytics.utils.checks import check_yaml
+    except ImportError as exc:
+        raise YOLO26OBBError(
+            "Ultralytics is not installed in this application environment. Close the app, run "
+            "Install_Training_Components.bat from the extracted application folder, wait for "
+            "the installer to report that PyTorch and Ultralytics are installed, then restart the app."
+        ) from exc
+
+    if ultralytics.__version__ != PINNED_ULTRALYTICS_VERSION:
+        raise YOLO26OBBError(
+            f"Expected pinned ultralytics=={PINNED_ULTRALYTICS_VERSION}, got {ultralytics.__version__}"
+        )
+    yaml_path = Path(check_yaml(_base_yaml_name(variant)))
+    if not yaml_path.is_file():
+        raise YOLO26OBBError(f"Resolved YAML does not exist: {yaml_path}")
+    return yaml_path, sha256_file(yaml_path)
+
+
+@dataclass(frozen=True)
+class YOLO26OBBConfig:
+    variant: str = "yolo26m-obb"
+    imgsz: tuple[int, int] = (1024, 1024)  # (height, width); official YOLO26-OBB scale
+    rect: bool = False
+    nms_free: bool = True
+    max_det: int = 1000
+    seed: int = 42
+    device: str | int = "cpu"
+
+
+@dataclass(frozen=True)
+class ModelReleaseMetadata:
+    variant: str
+    ultralytics_version: str
+    yaml_path: str
+    yaml_sha256: str
+    class_map_hash: str
+    num_classes: int
+    imgsz: tuple[int, int]
+    rect: bool
+    nms_free: bool = True
+    max_det: int = 1000
+    onnx_path: str | None = None
+    onnx_sha256: str | None = None
+
+
+class YOLO26OBBAdapter:
+    """Adapter for the unchanged pinned YOLO26 OBB baseline."""
+
+    def __init__(
+        self,
+        config: YOLO26OBBConfig | None = None,
+        class_map: ClassMap | None = None,
+        model_yaml_dir: str | Path | None = None,
+    ):
+        self.config = config or YOLO26OBBConfig()
+        self.class_map = class_map or load_class_map(DEFAULT_CLASSES_PATH)
+        self.class_names_expected = [self.class_map.model_by_index[i]["name"] for i in sorted(self.class_map.model_by_index)]
+        validate_class_names(self.class_names_expected, source="model class map")
+        self.yaml_path, self.yaml_sha256 = resolve_yolo26_obb_yaml(self.config.variant)
+        # Keep generated model YAMLs in persistent application storage, not the OS temp folder.
+        # Ultralytics may reopen this path later when train() starts, after build_model() returns.
+        self.model_yaml_dir = Path(model_yaml_dir).expanduser() if model_yaml_dir else self._default_model_yaml_dir()
+        self.generated_yaml_path: Path | None = None
+        self.model: Any = None
+        self.predict_imgsz: tuple[int, int] = tuple(int(v) for v in self.config.imgsz)
+
+    @staticmethod
+    def _default_model_yaml_dir() -> Path:
+        """Return a persistent cache directory when the caller does not provide app storage."""
+        app_home = os.environ.get("SOLARPV_HOME")
+        if app_home:
+            return Path(app_home).expanduser() / "cache" / "model_yamls"
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        if local_app_data:
+            return Path(local_app_data) / "SolarPV_Thermography_AI" / "cache" / "model_yamls"
+        cache_home = os.environ.get("XDG_CACHE_HOME")
+        if cache_home:
+            return Path(cache_home) / "SolarPV_Thermography_AI" / "model_yamls"
+        return Path.home() / ".cache" / "SolarPV_Thermography_AI" / "model_yamls"
+
+    def _write_persistent_model_yaml(self, cfg: dict[str, Any]) -> Path:
+        """Write the configured YOLO model YAML atomically and keep it for later Ultralytics reads."""
+        import yaml
+
+        self.model_yaml_dir.mkdir(parents=True, exist_ok=True)
+        yaml_text = yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True)
+        digest = hashlib.sha256(yaml_text.encode("utf-8")).hexdigest()[:16]
+        target = self.model_yaml_dir / f"{self.config.variant}_{digest}.yaml"
+        if not target.is_file() or target.read_text(encoding="utf-8") != yaml_text:
+            temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.writing")
+            try:
+                temporary.write_text(yaml_text, encoding="utf-8")
+                os.replace(temporary, target)
+            finally:
+                temporary.unlink(missing_ok=True)
+        self.generated_yaml_path = target.resolve()
+        return self.generated_yaml_path
+
+    @property
+    def class_names(self) -> list[str]:
+        """Return the ordered class names from the loaded/trained checkpoint."""
+        names = getattr(self.model, "names", None) if self.model is not None else None
+        if isinstance(names, dict):
+            try:
+                return [str(names[index]) for index in sorted(names, key=lambda value: int(value))]
+            except (KeyError, TypeError, ValueError):
+                return [str(value) for _, value in sorted(names.items(), key=lambda item: str(item[0]))]
+        if isinstance(names, (list, tuple)):
+            return [str(value) for value in names]
+        return [self.class_map.model_by_index[index]["name"] for index in sorted(self.class_map.model_by_index)]
+
+    @staticmethod
+    def _normalise_imgsz(value: Any) -> tuple[int, int] | None:
+        """Normalize Ultralytics checkpoint imgsz metadata to (height, width)."""
+        if isinstance(value, (int, float)) and int(value) >= 64:
+            size = int(value)
+            return size, size
+        if isinstance(value, (list, tuple)) and len(value) == 2:
+            try:
+                height, width = int(value[0]), int(value[1])
+            except (TypeError, ValueError, OverflowError):
+                return None
+            if height >= 64 and width >= 64:
+                return height, width
+        return None
+
+    def _checkpoint_image_size(self) -> tuple[int, int]:
+        """Read the training image size from checkpoint metadata when available."""
+        candidates: list[Any] = []
+        checkpoint = getattr(self.model, "ckpt", None)
+        if isinstance(checkpoint, dict):
+            # Prefer explicit saved training arguments over runtime defaults.
+            for key in ("train_args", "args"):
+                saved_args = checkpoint.get(key)
+                if isinstance(saved_args, dict):
+                    candidates.append(saved_args.get("imgsz"))
+        for attribute in ("args", "overrides"):
+            saved_args = getattr(self.model, attribute, None)
+            if isinstance(saved_args, dict):
+                candidates.append(saved_args.get("imgsz"))
+            elif saved_args is not None:
+                candidates.append(getattr(saved_args, "imgsz", None))
+        for value in candidates:
+            normalized = self._normalise_imgsz(value)
+            if normalized is not None:
+                return normalized
+        # Older checkpoints may not contain train_args; use the configured
+        # project fallback (1024x1024 for this release) rather than tile size.
+        return tuple(int(v) for v in self.config.imgsz)
+
+    def build_model(self, weights: str | Path | None = None) -> Any:
+        """Construct the official YOLO26 OBB model with the configured or checkpoint taxonomy."""
+        try:
+            from ultralytics import YOLO
+        except ImportError as exc:
+            raise YOLO26OBBError(
+                "Ultralytics is not installed in this application environment. Close the app, run "
+                "Install_Training_Components.bat from the extracted application folder, wait for "
+                "the installer to finish successfully, then restart the app."
+            ) from exc
+
+        if weights is not None:
+            w_path = Path(weights)
+            if not w_path.is_file():
+                raise YOLO26OBBError(f"Weights file not found: {w_path}")
+            self.model = YOLO(str(w_path), task="obb")
+            self.predict_imgsz = self._checkpoint_image_size()
+            # Enforce the selected model scale when the checkpoint retains its model YAML metadata.
+            checkpoint_yaml = getattr(getattr(self.model, "model", None), "yaml", {}) or {}
+            checkpoint_scale = checkpoint_yaml.get("scale") if isinstance(checkpoint_yaml, dict) else None
+            expected_scale = self.config.variant.replace("yolo26", "").replace("-obb", "")
+            if checkpoint_scale and str(checkpoint_scale).lower() != expected_scale:
+                self.model = None
+                raise YOLO26OBBError(
+                    f"The selected checkpoint is YOLO26-{str(checkpoint_scale).upper()}-OBB, but the chosen run variant "
+                    f"is YOLO26-{expected_scale.upper()}-OBB. Select a matching checkpoint or start from the selected architecture."
+                )
+            # This release intentionally does not load the retired four-class model profile.
+            checkpoint_names = self.class_names
+            if checkpoint_names != self.class_names_expected:
+                self.model = None
+                raise YOLO26OBBError(
+                    "Checkpoint class mapping does not match the complete configured QC taxonomy. "
+                    f"Expected {len(self.class_names_expected)} classes in stable order; "
+                    f"checkpoint contains {len(checkpoint_names)} classes. Train a new v2.1.6 model."
+                )
+        else:
+            import yaml
+
+            nc = len(self.class_map.model_by_index)
+            with self.yaml_path.open("r", encoding="utf-8") as f:
+                cfg = yaml.safe_load(f)
+            cfg["nc"] = nc
+            scale = self.config.variant.replace("yolo26", "").replace("-obb", "")
+            if scale in ("n", "s", "m", "l", "x"):
+                cfg["scale"] = scale
+
+            # Do not use NamedTemporaryFile here. Ultralytics can reopen the model YAML
+            # during train(), after this method has returned. Keep the file in app cache.
+            persistent_yaml = self._write_persistent_model_yaml(cfg)
+            self.model = YOLO(str(persistent_yaml), task="obb")
+            self.predict_imgsz = tuple(int(v) for v in self.config.imgsz)
+            self.model.model.names = {
+                idx: info["name"] for idx, info in self.class_map.model_by_index.items()
+            }
+        return self.model
+
+    def predict_batch(
+        self,
+        images: list[np.ndarray],
+        *,
+        conf: float = 0.25,
+        iou: float = 0.45,
+    ) -> list[list[OBBDetection]]:
+        """Run one bounded in-memory batch and return detections per source image.
+
+        Callers must pass small chunks (not an entire directory). The pinned
+        Ultralytics in-memory loader treats the supplied list as one batch.
+        """
+        if self.model is None:
+            raise YOLO26OBBError("Call build_model() before predict_batch()")
+        if not images:
+            return []
+        # The inference pipeline normalizes source data to RGB. Ultralytics expects
+        # NumPy colour inputs in BGR order and converts them internally to RGB, so
+        # reverse exactly once here. Repeated-channel thermal grayscale is unchanged.
+        model_inputs = [
+            np.ascontiguousarray(image[:, :, ::-1]) if image.ndim == 3 and image.shape[2] >= 3 else image
+            for image in images
+        ]
+        results = self.model.predict(
+            model_inputs,
+            imgsz=list(self.predict_imgsz),
+            conf=conf,
+            iou=iou,
+            nms=not self.config.nms_free,
+            max_det=self.config.max_det,
+            device=self.config.device,
+            rect=True,
+            stream=False,
+            verbose=False,
+        )
+        if results is None:
+            return [[] for _ in images]
+        if not isinstance(results, (list, tuple)):
+            results = list(results)
+        if len(results) != len(images):
+            raise YOLO26OBBError(
+                f"YOLO returned {len(results)} result objects for a batch of {len(images)} images."
+            )
+
+        batch_detections: list[list[OBBDetection]] = []
+        for result in results:
+            obb = getattr(result, "obb", None)
+            if obb is None or len(obb) == 0:
+                batch_detections.append([])
+                continue
+            xywhr = obb.xywhr.detach().cpu().numpy()
+            confs = obb.conf.detach().cpu().numpy()
+            clss = obb.cls.detach().cpu().numpy().astype(int)
+            detections: list[OBBDetection] = []
+            for (cx, cy, w, h, angle_rad), score, cls_id in zip(xywhr, confs, clss):
+                polygon = xywha_to_polygon(float(cx), float(cy), float(w), float(h), float(angle_rad))
+                detections.append(OBBDetection(
+                    polygon=tuple((float(x), float(y)) for x, y in polygon),
+                    confidence=float(score),
+                    class_index=int(cls_id),
+                ))
+            batch_detections.append(detections)
+        return batch_detections
+
+    def predict(
+        self,
+        image: np.ndarray,
+        *,
+        conf: float = 0.25,
+        iou: float = 0.45,
+    ) -> list[OBBDetection]:
+        """Run inference on one (H, W, 3) image using the shared batch adapter."""
+        return self.predict_batch([image], conf=conf, iou=iou)[0]
+
+    def train(
+        self,
+        data_yaml: str | Path,
+        *,
+        epochs: int = 1,
+        batch: int = 2,
+        project: str | Path = "runs/obb",
+        name: str = "pv_yolo26m_obb",
+        exist_ok: bool = True,
+        amp: bool = False,
+        workers: int = 0,
+        cancel_file: str | Path | None = None,
+        **overrides: Any,
+    ) -> Any:
+        """Run OBB training with the configured rectangular-batching policy.
+
+        ``overrides`` are extra Ultralytics train arguments (from the Training Parameters panel).
+        They replace the pinned defaults of the same name, except ``imgsz`` which always follows
+        the configured native tile size.
+        """
+        # Reject invalid or unsafe dataset metadata before constructing a model or touching the GPU.
+        try:
+            from .supervision import validate_training_artifacts
+            validate_training_artifacts(data_yaml)
+        except Exception as exc:
+            raise YOLO26OBBError(f"Prepared training data failed supervision validation: {exc}") from exc
+        if self.model is None:
+            self.build_model()
+        kwargs: dict[str, Any] = dict(
+            data=str(data_yaml),
+            epochs=epochs,
+            batch=batch,
+            imgsz=list(self.config.imgsz),
+            rect=self.config.rect,
+            seed=self.config.seed,
+            device=self.config.device,
+            project=str(project),
+            name=name,
+            exist_ok=exist_ok,
+            amp=amp,
+            workers=workers,
+            verbose=False,
+        )
+        for protected_key in ("data", "imgsz", "trainer", "task", "model"):
+            overrides.pop(protected_key, None)
+        kwargs.update(overrides)
+        kwargs["data"] = str(Path(data_yaml).expanduser().resolve())
+        kwargs["imgsz"] = list(self.config.imgsz)
+        # Always use the app's folder-mask-aware trainer. A stock trainer would silently
+        # interpret every unlabelled class as absent and invalidate partial supervision.
+        from .folder_supervision import get_folder_supervision_trainer
+        cancel_path = Path(cancel_file).expanduser().resolve() if cancel_file else None
+        if cancel_path is not None:
+            def request_safe_stop(trainer: Any) -> None:
+                # Ultralytics resets trainer.stop during setup, so this callback is
+                # registered after setup as well as at safe batch/epoch boundaries.
+                if cancel_path.is_file():
+                    trainer.stop = True
+            self.model.add_callback("on_pretrain_routine_end", request_safe_stop)
+            self.model.add_callback("on_train_batch_end", request_safe_stop)
+            self.model.add_callback("on_train_epoch_end", request_safe_stop)
+        return self.model.train(trainer=get_folder_supervision_trainer(), **kwargs)
+
+    def export_onnx(
+        self,
+        output_path: str | Path | None = None,
+        *,
+        opset: int = 17,
+        dynamic: bool = False,
+    ) -> ModelReleaseMetadata:
+        """Export FP32 ONNX model and return release metadata with SHA-256."""
+        if self.model is None:
+            raise YOLO26OBBError("Call build_model() before export_onnx()")
+        exported = Path(
+            self.model.export(
+                format="onnx",
+                # Export at the checkpoint's recorded training size where available;
+                # older checkpoints fall back to the configured model size.
+                imgsz=list(self.predict_imgsz),
+                opset=opset,
+                dynamic=dynamic,
+                half=False,
+                simplify=False,
+                nms=False if self.config.nms_free else None,
+                max_det=self.config.max_det,
+                device=self.config.device,
+            )
+        )
+        if output_path is not None:
+            import shutil
+
+            target = Path(output_path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.exists() or target.is_symlink():
+                raise FileExistsError(f"Refusing to overwrite existing ONNX export: {target}")
+            if exported.resolve() != target.resolve():
+                created_target = False
+                try:
+                    # Exclusive creation prevents a race from overwriting a user file.
+                    with target.open("xb") as target_stream:
+                        created_target = True
+                        with exported.open("rb") as exported_stream:
+                            shutil.copyfileobj(exported_stream, target_stream, length=1024 * 1024)
+                except Exception:
+                    if created_target:
+                        target.unlink(missing_ok=True)
+                    raise
+                exported = target
+        return ModelReleaseMetadata(
+            variant=self.config.variant,
+            ultralytics_version=PINNED_ULTRALYTICS_VERSION,
+            yaml_path=str(self.yaml_path),
+            yaml_sha256=self.yaml_sha256,
+            class_map_hash=self.class_map.hash,
+            num_classes=len(self.class_map.model_by_index),
+            imgsz=self.predict_imgsz,
+            rect=self.config.rect,
+            nms_free=self.config.nms_free,
+            max_det=self.config.max_det,
+            onnx_path=str(exported),
+            onnx_sha256=sha256_file(exported),
+        )
+
+
+def decode_yolo26_obb_onnx_output(
+    raw_output: np.ndarray,
+    *,
+    class_map: ClassMap | None = None,
+    conf_thresh: float = 0.25,
+    iou_thresh: float = 0.45,
+) -> list[OBBDetection]:
+    """Decode either raw one-to-many (NMS) or end-to-end one-to-one YOLO26 OBB output.
+
+    Raw output is (1, 4 + nc + 1, N) or (1, N, 4 + nc + 1):
+    cx, cy, w, h, class scores..., angle.  NMS-free output is (1, N, 7)
+    or (1, 7, N): cx, cy, w, h, confidence, class index, angle.
+    """
+    cmap = class_map or load_class_map(DEFAULT_CLASSES_PATH)
+    validate_class_names([cmap.model_by_index[i]["name"] for i in sorted(cmap.model_by_index)],
+                         source="ONNX decoder class map")
+    nc = len(cmap.model_by_index)
+    arr = np.asarray(raw_output, dtype=np.float32)
+    if arr.ndim != 3 or arr.shape[0] != 1:
+        raise YOLO26OBBError(f"Expected (1, C, N) or (1, N, C) tensor, got {arr.shape}")
+
+    expected_c = 4 + nc + 1
+    end2end = False
+    if arr.shape[1] == expected_c:
+        preds = arr[0].T
+    elif arr.shape[2] == expected_c:
+        preds = arr[0]
+    elif arr.shape[2] == 7:
+        preds = arr[0]
+        end2end = True
+    elif arr.shape[1] == 7:
+        preds = arr[0].T
+        end2end = True
+    else:
+        raise YOLO26OBBError(
+            f"Output shape {arr.shape} is neither raw OBB (4 + {nc} classes + angle) "
+            "nor NMS-free OBB (7 values per detection)."
+        )
+
+    candidates: list[OBBDetection] = []
+    if end2end:
+        # YOLO26 one-to-one head emits one row per retained detection, without NMS.
+        for row in preds:
+            cx, cy, w, h, score, raw_cls, angle_rad = map(float, row)
+            cls_id = int(round(raw_cls))
+            if (not np.isfinite(row).all() or score < conf_thresh or w <= 0 or h <= 0
+                    or abs(raw_cls - cls_id) > 1e-3 or not 0 <= cls_id < nc):
+                continue
+            polygon = xywha_to_polygon(cx, cy, w, h, angle_rad)
+            candidates.append(OBBDetection(
+                polygon=tuple((float(x), float(y)) for x, y in polygon),
+                confidence=score,
+                class_index=cls_id,
+            ))
+        # Do not apply NMS a second time: overlapping/adjacent predictions are preserved.
+        return candidates
+
+    boxes = preds[:, :4]
+    cls_scores = preds[:, 4:4 + nc]
+    angles_rad = preds[:, 4 + nc]
+    finite = np.isfinite(preds).all(axis=1)
+    best_cls = np.argmax(cls_scores, axis=1)
+    best_conf = cls_scores[np.arange(len(preds)), best_cls]
+    keep = finite & (best_conf >= conf_thresh)
+    for (cx, cy, w, h), score, cls_id, angle_rad in zip(
+        boxes[keep], best_conf[keep], best_cls[keep], angles_rad[keep]
+    ):
+        if w <= 0 or h <= 0:
+            continue
+        polygon = xywha_to_polygon(float(cx), float(cy), float(w), float(h), float(angle_rad))
+        candidates.append(OBBDetection(
+            polygon=tuple((float(x), float(y)) for x, y in polygon),
+            confidence=float(score),
+            class_index=int(cls_id),
+        ))
+    return deduplicate_detections(candidates, iou_threshold=iou_thresh, class_aware=True)

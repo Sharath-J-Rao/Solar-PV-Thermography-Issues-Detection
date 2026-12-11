@@ -1,0 +1,101 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/schemas/review-manifest.schema.json",
+  "title": "Images-only review manifest",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "batch_id",
+    "profile",
+    "items"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "2.0.0"
+    },
+    "batch_id": {
+      "type": "string"
+    },
+    "profile": {
+      "const": "solar_pv_qc_full_taxonomy_v1"
+    },
+    "created_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "source_path",
+          "source_sha256",
+          "status",
+          "measurement_state",
+          "warnings"
+        ],
+        "properties": {
+          "source_path": {
+            "type": "string"
+          },
+          "source_sha256": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{64}$"
+          },
+          "status": {
+            "enum": [
+              "manual_review",
+              "clean",
+              "needs_review",
+              "decode_error",
+              "inference_error"
+            ]
+          },
+          "measurement_state": {
+            "enum": [
+              "radiometric_calibrated",
+              "palette_calibrated",
+              "relative_only",
+              "raw_dn",
+              "unavailable"
+            ]
+          },
+          "detections": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "review_image": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "clean_output": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": true
+      }
+    },
+    "class_count": {
+      "const": 41
+    },
+    "class_map_hash": {
+      "type": "string",
+      "pattern": "^[a-fA-F0-9]{64}$"
+    }
+  },
+  "additionalProperties": false
+}

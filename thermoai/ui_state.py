@@ -1,0 +1,111 @@
+"""Persistent browser/UI preferences stored alongside the selected application data folder."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import threading
+import uuid
+from pathlib import Path
+from typing import Any
+
+
+class UIStateError(ValueError):
+    """Raised when a UI-state update is invalid or exceeds safe storage limits."""
+
+
+class UIStateStore:
+    """Small JSON-backed key/value store for UI preferences and annotation autosaves.
+
+    Keys and values are strings because the browser's existing state helper stores strings.
+    Writes are atomic so a process interruption cannot leave a half-written JSON document.
+    """
+
+    MAX_KEY_BYTES = 4096
+    MAX_VALUE_BYTES = 2 * 1024 * 1024
+    MAX_TOTAL_BYTES = 32 * 1024 * 1024
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        self._lock = threading.RLock()
+
+    @staticmethod
+    def _valid_key(key: Any) -> bool:
+        if not isinstance(key, str) or not key.strip():
+            return False
+        if any(ord(char) < 32 or ord(char) == 127 for char in key):
+            return False
+        return len(key.encode("utf-8")) <= UIStateStore.MAX_KEY_BYTES
+
+    def _read(self) -> dict[str, str]:
+        try:
+            raw = self.path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return {}
+        except OSError as exc:
+            raise UIStateError(f"Could not read saved UI state: {exc}") from exc
+
+        try:
+            saved = json.loads(raw)
+        except json.JSONDecodeError:
+            # Preserve a damaged file for diagnosis instead of silently destroying it.
+            backup = self.path.with_name(f"{self.path.name}.corrupt-{uuid.uuid4().hex[:8]}")
+            try:
+                os.replace(self.path, backup)
+            except OSError:
+                pass
+            return {}
+
+        if not isinstance(saved, dict):
+            # Preserve valid JSON with an invalid root type (for example, a list) for recovery.
+            backup = self.path.with_name(f"{self.path.name}.invalid-{uuid.uuid4().hex[:8]}")
+            try:
+                os.replace(self.path, backup)
+            except OSError:
+                pass
+            return {}
+        clean: dict[str, str] = {}
+        for key, value in saved.items():
+            if self._valid_key(key) and isinstance(value, str):
+                if len(value.encode("utf-8")) <= self.MAX_VALUE_BYTES:
+                    clean[key] = value
+        return clean
+
+    def get(self) -> dict[str, str]:
+        with self._lock:
+            return self._read()
+
+    def update(self, values: dict[str, Any]) -> dict[str, str]:
+        if not isinstance(values, dict):
+            raise UIStateError("UI state values must be an object")
+
+        clean: dict[str, str] = {}
+        for key, value in values.items():
+            if not self._valid_key(key):
+                raise UIStateError("UI state contains an invalid or excessively long key")
+            if not isinstance(value, str):
+                raise UIStateError(f"UI state value for {key!r} must be a string")
+            if len(value.encode("utf-8")) > self.MAX_VALUE_BYTES:
+                raise UIStateError(f"UI state value for {key!r} exceeds 2 MiB")
+            clean[key] = value
+
+        with self._lock:
+            data = self._read()
+            data.update(clean)
+            encoded = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+            if len(encoded) > self.MAX_TOTAL_BYTES:
+                raise UIStateError("Saved UI state would exceed the 32 MiB storage limit")
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = self.path.with_name(f".{self.path.name}.{uuid.uuid4().hex}.tmp")
+            try:
+                temporary.write_bytes(encoded)
+                os.replace(temporary, self.path)
+            except OSError as exc:
+                raise UIStateError(f"Could not save UI state: {exc}") from exc
+            finally:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    # A cleanup failure must not turn a successful atomic save into a false error.
+                    pass
+            return data

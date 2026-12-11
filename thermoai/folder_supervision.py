@@ -1,0 +1,513 @@
+"""Folder-level partial-label supervision for the selectable pinned YOLO26-OBB variants."""
+from __future__ import annotations
+
+import copy
+import json
+import random
+from pathlib import Path
+from typing import Any
+
+from .config import canonical_class_entries
+from .filesystem import normalized_path_key as _path_key
+
+import numpy as np
+import torch
+import torch.distributed as dist
+import torch.nn.functional as F
+from torch import nn
+
+# This module is imported only when a training run starts, after the private app
+# environment has installed the pinned Ultralytics package.
+from ultralytics.data.augment import (
+    Albumentations,
+    Compose,
+    CopyPaste,
+    CutMix,
+    Format,
+    LetterBox,
+    MixUp,
+    Mosaic,
+    RandomFlip,
+    RandomHSV,
+    RandomPerspective,
+)
+from ultralytics.data.dataset import YOLODataset
+from ultralytics.data.utils import get_split_fraction
+from ultralytics.models.yolo.obb import OBBTrainer, OBBValidator
+from ultralytics.nn.tasks import E2ELoss, OBBModel
+from ultralytics.utils import RANK, colorstr
+from ultralytics.utils.loss import v8OBBLoss
+from ultralytics.utils.torch_utils import unwrap_model
+
+
+
+class _MaskAwareBCE:
+    """Return per-anchor BCE only for classes that are known in each image."""
+
+    def __init__(self, criterion: Any):
+        self.criterion = criterion
+
+    def __call__(self, prediction: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        known = self.criterion._active_known_classes
+        if known is None:
+            raise RuntimeError("Folder-level class mask was not set before the OBB BCE loss")
+        if known.ndim != 2 or known.shape[0] != prediction.shape[0] or known.shape[1] != prediction.shape[2]:
+            raise RuntimeError(
+                f"Invalid known_classes shape {tuple(known.shape)} for OBB class scores {tuple(prediction.shape)}"
+            )
+        raw = F.binary_cross_entropy_with_logits(prediction, target, reduction="none")
+        return raw * known[:, None, :].to(device=raw.device, dtype=raw.dtype)
+
+
+class FolderMaskedOBBLoss(v8OBBLoss):
+    """Pinned v8OBBLoss with class-selective BCE for both YOLO26 E2E branches."""
+
+    def __init__(self, model: torch.nn.Module, tal_topk: int = 10, tal_topk2: int | None = None):
+        super().__init__(model, tal_topk=tal_topk, tal_topk2=tal_topk2)
+        self._active_known_classes: torch.Tensor | None = None
+        self.bce = _MaskAwareBCE(self)
+
+    def loss(self, preds: dict[str, torch.Tensor], batch: dict[str, torch.Tensor]):
+        known = batch.get("known_classes")
+        if known is None:
+            raise RuntimeError(
+                "Training batch has no known_classes tensor. Refusing to fall back to ordinary YOLO BCE, "
+                "which would train unknown classes as negatives."
+            )
+        self._active_known_classes = known.to(device=self.device, dtype=torch.bool)
+        try:
+            return super().loss(preds, batch)
+        finally:
+            self._active_known_classes = None
+
+
+def _build_masked_obb_criterion(model: torch.nn.Module):
+    """Build the exact YOLO26 OBB E2E criterion with masked BCE in both branches."""
+    return E2ELoss(model, FolderMaskedOBBLoss)
+
+
+class FolderMaskedOBBModel(OBBModel):
+    """Pickle-safe YOLO26 OBB model that creates the custom loss after device placement."""
+
+    def init_criterion(self):
+        # Ultralytics calls this lazily during the first loss pass, after moving the model to CUDA/CPU.
+        return _build_masked_obb_criterion(self)
+
+
+def _class_output_convolutions(model: torch.nn.Module) -> list[nn.Conv2d]:
+    """Return every per-class final projection in cv3 and one2one_cv3."""
+    native = unwrap_model(model)
+    if hasattr(native, "student_model"):
+        native = native.student_model
+    head = native.model[-1]
+    class_count = int(getattr(head, "nc", 0))
+    modules: list[nn.Conv2d] = []
+    for branch_name in ("cv3", "one2one_cv3"):
+        branch = getattr(head, branch_name, None)
+        if branch is None:
+            continue
+        for scale_head in branch:
+            candidate = scale_head[-1]
+            if isinstance(candidate, nn.Conv2d) and candidate.out_channels == class_count:
+                modules.append(candidate)
+    # YOLO26-OBB uses a three-scale E2E head: 3 cv3 + 3 one2one_cv3 projections.
+    if len(modules) != 6:
+        raise RuntimeError(
+            "Unexpected YOLO26-OBB classification head layout. Expected six final class projections "
+            f"(cv3 and one2one_cv3 across three scales), found {len(modules)}."
+        )
+    return modules
+
+
+class _FolderMaskFormat(Format):
+    """Keep the image's folder-level active-class vector in each returned sample."""
+
+    def apply_instances(self, labels: dict[str, Any], params: dict[str, Any] | None = None):
+        known = labels.get("known_classes")
+        if known is None:
+            raise RuntimeError("A source image has no folder-level known_classes metadata")
+        labels = super().apply_instances(labels, params)
+        labels["known_classes"] = torch.as_tensor(np.asarray(known, dtype=np.bool_), dtype=torch.bool)
+        return labels
+
+
+class _CompatibleMosaic(Mosaic):
+    """Only combine source images whose source-folder class masks are identical."""
+
+    def _compatible(self) -> list[int]:
+        return self.dataset.compatible_indices_for_current_sample()
+
+    def __call__(self, labels: dict[str, Any]) -> dict[str, Any]:
+        if len(self._compatible()) < self.n:
+            return labels
+        return super().__call__(labels)
+
+    def get_indexes(self):
+        candidates = self._compatible()
+        if not candidates:
+            return []
+        if self.buffer_enabled:
+            candidate_set = set(candidates)
+            buffered = [index for index in self.dataset.buffer if index in candidate_set]
+            candidates = buffered or candidates
+        return random.choices(candidates, k=self.n - 1)
+
+
+class _CompatiblePairSource:
+    """Share same-supervision-group source selection across mix augmentations."""
+
+    def get_indexes(self):
+        candidates = self.dataset.compatible_indices_for_current_sample()
+        return random.choice(candidates) if candidates else []
+
+
+class _CompatiblePairAugmentation(_CompatiblePairSource):
+    """Skip pairwise transforms when fewer than two compatible samples exist."""
+
+    def __call__(self, labels: dict[str, Any]) -> dict[str, Any]:
+        if len(self.dataset.compatible_indices_for_current_sample()) < 2:
+            return labels
+        return super().__call__(labels)
+
+
+class _CompatibleMixUp(_CompatiblePairAugmentation, MixUp):
+    """Keep both MixUp sources in the same active-class mask group."""
+
+
+class _CompatibleCutMix(_CompatiblePairAugmentation, CutMix):
+    """Keep both CutMix sources in the same active-class mask group."""
+
+
+class _CompatibleCopyPaste(_CompatiblePairSource, CopyPaste):
+    """Constrain MixUp-mode Copy-Paste while retaining independent flip mode."""
+
+    def __call__(self, labels: dict[str, Any]) -> dict[str, Any]:
+        if self.mode == "mixup" and len(self.dataset.compatible_indices_for_current_sample()) < 2:
+            return labels
+        return super().__call__(labels)
+
+
+class FolderMaskYOLODataset(YOLODataset):
+    """YOLO OBB dataset with manifest-attached folder masks and compatible mix augmentation."""
+
+    def __init__(self, *args, **kwargs):
+        manifest_path = kwargs.pop("supervision_manifest", None)
+        if not manifest_path:
+            manifest_path = (kwargs.get("data") or {}).get("supervision_manifest")
+        if not manifest_path or not Path(str(manifest_path)).is_file():
+            raise RuntimeError(
+                "Folder-level supervision manifest is missing. Prepare the dataset through Train → "
+                "Scan & prepare before starting training."
+            )
+        try:
+            from .supervision import load_manifest_file
+            canonical_names = [str(item["name"]) for item in canonical_class_entries()]
+            self.supervision_manifest = load_manifest_file(manifest_path, expected_names=canonical_names)
+        except Exception as exc:
+            raise RuntimeError(f"Cannot read valid supervision manifest {manifest_path}: {exc}") from exc
+        self.image_groups = self.supervision_manifest["image_groups"]
+        self.group_masks = self.supervision_manifest["group_masks"]
+        self._current_group_id: str | None = None
+        self._indices_by_group: dict[str, list[int]] = {}
+        super().__init__(*args, **kwargs)
+        for index, label in enumerate(self.labels):
+            group_id = label.get("supervision_group")
+            if not group_id:
+                raise RuntimeError(f"Image has no supervision group: {label.get('im_file')}")
+            self._indices_by_group.setdefault(group_id, []).append(index)
+
+    def get_labels(self):
+        labels = super().get_labels()
+        class_count = int(self.data.get("nc", len(self.data.get("names", []))))
+        if int(self.supervision_manifest.get("class_count", -1)) != class_count:
+            raise RuntimeError(
+                "Supervision manifest class count does not match the dataset YAML; re-scan and prepare the dataset."
+            )
+        for label in labels:
+            image_path = label.get("im_file")
+            group_id = self.image_groups.get(_path_key(image_path))
+            if not group_id:
+                raise RuntimeError(
+                    f"No folder-level class mask is registered for image {image_path}. "
+                    "Re-scan and prepare the dataset before training."
+                )
+            active = self.group_masks.get(group_id)
+            if not isinstance(active, list) or not active:
+                raise RuntimeError(f"Supervision group {group_id!r} has no active classes")
+            mask = np.zeros(class_count, dtype=np.bool_)
+            for class_index in active:
+                index = int(class_index)
+                if not 0 <= index < class_count:
+                    raise RuntimeError(f"Invalid class index {index} in supervision group {group_id}")
+                mask[index] = True
+            label["known_classes"] = mask
+            label["supervision_group"] = group_id
+        return labels
+
+    def __getitem__(self, index: int) -> dict[str, Any]:
+        """Set the primary sample's group while its transforms request compatible partners."""
+        self._current_group_id = self.labels[index].get("supervision_group")
+        try:
+            return self.transforms(self.get_image_and_label(index))
+        finally:
+            self._current_group_id = None
+
+    def get_image_and_label(self, index: int, full: bool = False):
+        # Secondary images loaded by Mosaic/MixUp/CutMix must not overwrite the primary
+        # sample's active group; __getitem__ owns that context for the transform call.
+        label = super().get_image_and_label(index, full)
+        label.pop("supervision_group", None)
+        return label
+
+    def compatible_indices_for_current_sample(self) -> list[int]:
+        """Return indices sharing the mask of the primary sample currently being transformed."""
+        if self._current_group_id is None:
+            return []
+        return self._indices_by_group.get(self._current_group_id, [])
+
+    def build_transforms(self, hyp):
+        if not self.augment:
+            transforms = Compose([LetterBox(new_shape=self.imgsz, scaleup=False)])
+        else:
+            hyp.mosaic = hyp.mosaic if self.augment and not self.rect else 0.0
+            hyp.mixup = hyp.mixup if self.augment and not self.rect else 0.0
+            hyp.cutmix = hyp.cutmix if self.augment and not self.rect else 0.0
+            mosaic = _CompatibleMosaic(self, imgsz=self.imgsz, p=hyp.mosaic)
+            affine = RandomPerspective(
+                degrees=hyp.degrees, translate=hyp.translate, scale=hyp.scale,
+                shear=hyp.shear, perspective=hyp.perspective,
+                size=(self.imgsz, self.imgsz), preserve_obb=self.use_obb,
+            )
+            pre_transform = Compose([mosaic, affine])
+            if hyp.copy_paste_mode == "flip":
+                pre_transform.insert(1, CopyPaste(self, p=hyp.copy_paste, mode=hyp.copy_paste_mode))
+            else:
+                copy_paste_pre = Compose([_CompatibleMosaic(self, imgsz=self.imgsz, p=hyp.mosaic), affine])
+                pre_transform.append(
+                    _CompatibleCopyPaste(
+                        self, pre_transform=copy_paste_pre,
+                        p=hyp.copy_paste, mode=hyp.copy_paste_mode,
+                    )
+                )
+            flip_idx = self.data.get("flip_idx", [])
+            if self.use_keypoints:
+                kpt_shape = self.data.get("kpt_shape", None)
+                if not flip_idx and (hyp.fliplr > 0.0 or hyp.flipud > 0.0):
+                    hyp.fliplr = hyp.flipud = 0.0
+                elif flip_idx and len(flip_idx) != kpt_shape[0]:
+                    raise ValueError(
+                        f"data.yaml flip_idx={flip_idx} length must equal kpt_shape[0]={kpt_shape[0]}"
+                    )
+            transforms = Compose([
+                pre_transform,
+                _CompatibleMixUp(self, pre_transform=pre_transform, p=hyp.mixup),
+                _CompatibleCutMix(self, pre_transform=pre_transform, p=hyp.cutmix),
+                Albumentations(p=1.0, transforms=getattr(hyp, "augmentations", None), flip_idx=flip_idx),
+                RandomHSV(hgain=hyp.hsv_h, sgain=hyp.hsv_s, vgain=hyp.hsv_v),
+                RandomFlip(direction="vertical", p=hyp.flipud, flip_idx=flip_idx),
+                RandomFlip(direction="horizontal", p=hyp.fliplr, flip_idx=flip_idx),
+            ])
+        transforms.append(_FolderMaskFormat(
+            bbox_format="xywh", normalize=True,
+            return_mask=self.use_segments, return_keypoint=self.use_keypoints,
+            return_obb=self.use_obb, batch_idx=True,
+            mask_ratio=hyp.mask_ratio, mask_overlap=hyp.overlap_mask and self.augment,
+            bgr=hyp.bgr if self.augment else 0.0,
+        ))
+        return transforms
+
+    @staticmethod
+    def collate_fn(batch: list[dict]) -> dict:
+        packed = YOLODataset.collate_fn(batch)
+        masks = packed.get("known_classes")
+        if not isinstance(masks, torch.Tensor):
+            packed["known_classes"] = torch.stack(list(masks), dim=0)
+        return packed
+
+
+class FolderMaskOBBValidator(OBBValidator):
+    """Ignore predicted classes that are unknown in the validation image's source folder."""
+
+    def update_metrics(self, preds, batch):
+        known_batch = batch.get("known_classes")
+        if known_batch is None:
+            raise RuntimeError("Validation batch has no known_classes tensor")
+        filtered = []
+        for sample_index, prediction in enumerate(preds):
+            active = known_batch[sample_index].to(device=prediction["cls"].device, dtype=torch.bool)
+            classes = prediction["cls"].long()
+            valid = (classes >= 0) & (classes < active.numel())
+            keep = torch.zeros_like(valid)
+            if valid.any():
+                keep[valid] = active[classes[valid]]
+            record = dict(prediction)
+            for key, value in record.items():
+                if isinstance(value, torch.Tensor) and value.ndim > 0 and value.shape[0] == keep.shape[0]:
+                    record[key] = value[keep]
+            filtered.append(record)
+        return super().update_metrics(filtered, batch)
+
+
+class FolderMaskOBBTrainer(OBBTrainer):
+    """YOLO26 OBB trainer with folder masks, compatible augmentation and per-step row protection."""
+
+    def __init__(self, *args, **kwargs):
+        self._step_active_classes: torch.Tensor | None = None
+        super().__init__(*args, **kwargs)
+
+    def _build_train_pipeline(self):
+        """Discard partial active-class state whenever Ultralytics rebuilds a loader (including OOM retry)."""
+        self._step_active_classes = None
+        return super()._build_train_pipeline()
+
+    def build_dataset(self, img_path: str, mode: str = "train", batch: int | None = None):
+        if self.args.single_cls:
+            raise RuntimeError("Single-class mode is incompatible with the 41-class folder-supervision workflow.")
+        if self.args.classes not in (None, []):
+            raise RuntimeError("Class-subset training is disabled; all 41 configured classes must retain their stable indices.")
+        stride = max(int(unwrap_model(self.model).stride.max()), 32)
+        fraction = 1.0 if self.data.get("complete") else get_split_fraction(
+            self.args.fraction, "train" if mode == "train" else getattr(self.args, "split", "val")
+        )
+        return FolderMaskYOLODataset(
+            img_path=img_path,
+            imgsz=self.args.imgsz,
+            batch_size=batch or self.args.batch,
+            augment=mode == "train",
+            hyp=self.args,
+            rect=self.args.rect or mode == "val",
+            cache=self.args.cache or None,
+            single_cls=self.args.single_cls or False,
+            stride=stride,
+            pad=0.0 if mode == "train" else 0.5,
+            prefix=colorstr(f"{mode}: "),
+            task="obb",
+            classes=self.args.classes,
+            data=self.data,
+            fraction=fraction,
+            tile=getattr(self.args, "tile", False),
+            supervision_manifest=folder_supervision_manifest_path(self.args.data),
+        )
+
+    def build_optimizer(self, model, name="auto", lr=0.001, momentum=0.9, decay=1e-5, iterations=1e5):
+        """Delegate the selected optimizer to pinned Ultralytics without changing it.
+
+        Inactive class rows are protected after every optimizer step by snapshotting and restoring
+        their parameter rows and any optimizer-state tensors whose shape matches those parameters.
+        This supports the configured Adam/SGD-family optimizers without forcing AdamW.
+        """
+        return super().build_optimizer(
+            model=model, name=name, lr=lr, momentum=momentum, decay=decay, iterations=iterations
+        )
+
+    def get_model(self, cfg=None, weights=None, verbose=True):
+        # Use a module-level model subclass so the custom criterion factory is stable across
+        # Windows spawn workers and PyTorch checkpoint serialization.
+        model = self.set_model_names_for_load(
+            FolderMaskedOBBModel(
+                cfg, nc=self.data["nc"], ch=self.data["channels"], verbose=verbose and RANK == -1
+            )
+        )
+        if weights:
+            model.load(weights)
+        return model
+
+    def get_validator(self):
+        return FolderMaskOBBValidator(
+            self.test_loader, save_dir=self.save_dir,
+            args=copy.copy(self.args), _callbacks=self.callbacks,
+        )
+
+    def preprocess_batch(self, batch):
+        batch = super().preprocess_batch(batch)
+        known = batch.get("known_classes")
+        if known is None:
+            raise RuntimeError("Training batch has no known_classes tensor")
+        active_this_batch = known.to(dtype=torch.bool).any(dim=0)
+        if self._step_active_classes is None:
+            self._step_active_classes = active_this_batch.clone()
+        else:
+            self._step_active_classes |= active_this_batch
+        return batch
+
+    @staticmethod
+    def _snapshot_inactive_rows(model, optimizer, active: torch.Tensor):
+        """Snapshot inactive class projection rows and same-shaped optimizer state tensors."""
+        snapshots = []
+        inactive = ~active
+        for convolution in _class_output_convolutions(model):
+            for parameter in (convolution.weight, convolution.bias):
+                if parameter is None:
+                    continue
+                parameter_state = optimizer.state.get(parameter, {})
+                state_snapshot = {}
+                for state_name, state_value in parameter_state.items():
+                    if isinstance(state_value, torch.Tensor) and state_value.shape == parameter.shape:
+                        state_snapshot[state_name] = state_value.detach()[inactive].clone()
+                snapshots.append((parameter, inactive.clone(), parameter.detach()[inactive].clone(), state_snapshot))
+        return snapshots
+
+    @staticmethod
+    def _restore_inactive_rows(snapshots, optimizer):
+        """Restore inactive weights, biases and Adam/SGD per-row state after an optimizer step."""
+        with torch.no_grad():
+            for parameter, inactive, parameter_values, state_snapshot in snapshots:
+                parameter.data[inactive] = parameter_values
+                parameter_state = optimizer.state.get(parameter, {})
+                for state_name, state_value in parameter_state.items():
+                    if isinstance(state_value, torch.Tensor) and state_value.shape == parameter.shape:
+                        if state_name in state_snapshot:
+                            state_value[inactive] = state_snapshot[state_name]
+                        else:
+                            state_value[inactive] = 0
+
+    def optimizer_step(self):
+        """Protect any class inactive across the entire (possibly accumulated) optimizer step."""
+        if self._step_active_classes is None:
+            raise RuntimeError("No active-class union was accumulated before optimizer_step")
+        active = self._step_active_classes.to(device=self.device, dtype=torch.int32)
+        if dist.is_available() and dist.is_initialized():
+            dist.all_reduce(active, op=dist.ReduceOp.MAX)
+        active = active.bool()
+        self.scaler.unscale_(self.optimizer)
+        if self.device.type == "npu":
+            torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=10.0, foreach=False)
+        else:
+            torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=10.0)
+        snapshots = self._snapshot_inactive_rows(self.model, self.optimizer, active)
+        ema_snapshots = self._snapshot_inactive_rows(self.ema.ema, self.optimizer, active) if self.ema else []
+        self.scaler.step(self.optimizer)
+        self.scaler.update()
+        self._restore_inactive_rows(snapshots, self.optimizer)
+        self.optimizer.zero_grad()
+        if self.ema:
+            self.ema.update(self.model)
+            # EMA averages can otherwise move a class row even when its model row is frozen.
+            self._restore_ema_rows(ema_snapshots)
+        self._step_active_classes = None
+
+    @staticmethod
+    def _restore_ema_rows(snapshots):
+        """Restore inactive EMA classifier rows so unknown classes do not drift through averaging."""
+        with torch.no_grad():
+            for parameter, inactive, parameter_values, _ in snapshots:
+                parameter.data[inactive] = parameter_values
+
+
+def get_folder_supervision_trainer():
+    """Return the custom trainer class for the installed pinned Ultralytics version."""
+    return FolderMaskOBBTrainer
+
+
+def folder_supervision_manifest_path(data_yaml: str | Path) -> Path | None:
+    """Resolve a manifest path relative to the dataset YAML, never the process CWD."""
+    import yaml
+    yaml_path = Path(data_yaml).expanduser().resolve()
+    config = yaml.safe_load(yaml_path.read_text(encoding="utf-8-sig")) or {}
+    raw = config.get("supervision_manifest")
+    if not raw:
+        return None
+    manifest_path = Path(str(raw)).expanduser()
+    if not manifest_path.is_absolute():
+        manifest_path = yaml_path.parent / manifest_path
+    return manifest_path.resolve()

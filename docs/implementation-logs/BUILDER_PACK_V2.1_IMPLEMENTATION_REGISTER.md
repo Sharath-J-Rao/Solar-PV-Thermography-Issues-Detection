@@ -1,0 +1,68 @@
+# Builder Pack v2.1 — implementation register
+
+The Builder Pack v2.1 audit remains the master checklist. The current application remains authoritative for the 41-class taxonomy and existing UX. The Builder Pack's four-class proposal is not adopted. Do not remove or replace working v2.1.10.2+ functionality.
+
+| Work package / requirement | Current state | Notes / next work |
+|---|---|---|
+| WP-00 bootstrap and app shell | Implemented / partial | Local FastAPI/browser GUI exists; clean-machine validation remains. |
+| WP-01 config and persistence | Implemented / partial acceptance | Schema v6; 41-class detections, soft-retirement reconciliation, review history, projects, runs, jobs, datasets, explicit run-dataset lineage, model versions, exports and append-only job events are persisted. Backup/restore is implemented; migration and disaster-recovery acceptance on representative existing databases remains. |
+| WP-02 ingestion | Implemented / partial acceptance | v2.1.10.16 validates file paths, metadata, bands, windows, finite sample masks and image pixel limits; tile reads no longer hash the entire source repeatedly. Proprietary sensor decoding and reference validation remain separate. |
+| WP-03 sensor adapters | Pending validation | DJI/FLIR/Sentera proprietary radiometric paths require representative samples, vendor reference outputs and licence review. |
+| WP-04 native tiles and geometry | Implemented / partial | Tiling, georeferencing and OBB geometry exist; real flight/control-point validation remains. |
+| WP-05 annotation and dataset | Implemented / partial | Existing Draw Box action connects to Reviewed Missed Issues through the canonical annotation exporter and dataset builder; Windows GUI field validation remains. |
+| WP-06 model and training | Partial | YOLO26-OBB controls/supervision retained; child-process worker and safe cancellation added. Real target GPU run and licensing gate remain. |
+| WP-07 inference | Partial | Three modes, raw-image-primary Option 2, ONNX Runtime adapter and v2.1.10.9 isolated inference worker/cancellation exist. Real model/site parity remains. |
+| WP-08 radiometry and review | Partial | Review status/notes persist; severity intentionally excluded. Proprietary radiometric validation remains. |
+| WP-09 geospatial storage and API | Partial | CRS-aware records, registration and exports exist; full fallback localization and production acceptance remain. |
+| WP-10 security and Windows deployment | Implemented / partial acceptance | Loopback Host/Origin checks, baseline response headers and shared symlink-aware containment for Label Inspector, training run paths, prepared virtual datasets and cache cleanup are implemented. Clean-machine Windows install and broad production acceptance remain. |
+| WP-11 field validation and release | Pending | Requires actual flight datasets, control/reference coordinates and model-quality acceptance. |
+
+## Current v2.1.10.13 audit update
+- Training manifest preflight validates the full canonical 41-class supervision contract before model build.
+- Local API Host/Origin safeguards and ordinary-image annotation overview support are implemented.
+- Schema v5 records run-dataset lineage and job event history; inference detection upserts preserve review decisions and notes.
+- v2.1.10.12 adds worker process identity, rotating logs, support bundles and guarded backup/restore.
+- Windows clean-machine validation, malformed-ingestion hardening, vendor radiometric validation, ONNX/provider parity and field accuracy remain open. See `AUDIT_v2.1.10.13.md`.
+
+## Additional requirements
+- Training job process isolation: implemented by child-process runner reusing the existing training handler. Actual target Windows/GPU training remains unverified.
+- Training cancellation: cooperative stop at Ultralytics callback boundaries; not a force-kill.
+- Inference jobs: child-process execution with API supervisor thread, persisted worker state and cooperative cancellation are implemented in v2.1.10.9; production restart/recovery and Windows process-lifecycle acceptance remain pending.
+- ONNX Runtime inference: implemented through the existing inference pipeline and OBB decoder; real export/runtime/field parity remains to be tested. CPU provider is baseline; CUDA provider is selected only when available.
+- LightGlue/ALIKED optional matching and PyCOLMAP-assisted correspondence verification: implemented in v2.1.10.10 with safe fallback; native Windows/CUDA runtime and real-flight accuracy validation remain pending.
+- External production-platform adapter: deferred until the target API and authentication contract are supplied.
+- Severity: not required; excluded.
+
+## Fixed product invariants
+- 41 classes; model indices 0–40; never replace with Builder Pack's four-class example.
+- Raw-image detections are primary in Option 2; orthomosaic detections only fill unmatched issues.
+- Existing Draw Box is the only missed-issue annotation interaction.
+- Reuse canonical annotation exporter and existing dataset builder; no parallel review exporter.
+- Reviewer-derived data is training-only and cannot leak into validation.
+- Preserve N/S/M/L/X model variants, all current optimizer choices, both virtual split strategies, folder-level supervision, Negative Samples crop/1024×1024 tiling, three inference modes and existing geospatial export.
+
+
+## Current v2.1.10.14 update
+- Detect & Review accepts optional module length/height profiles in millimetres. A separate multiple-set toggle allows 2–20 named profiles. The toggle remains optional in this transitional release; the final production workflow is intended to make it compulsory.
+- Module profiles are validated by the UI and API, persisted in the inference run/job request, returned with completed results, and included in GeoJSON and review CSV/JSON metadata.
+- Physical dimension metadata does not itself establish a pixel-to-module scale or identify which module family a detection belongs to. OBB geometry therefore remains sourced from the detector and validated georeferencing; automatic module-footprint fitting remains pending calibrated association.
+- Model N/S/M/L/X selections, all seven optimizer choices, 41-class supervision masks, both OBB heads, compatible augmentations, and optimizer-step classifier-state protection are unchanged.
+
+
+## Current v2.1.10.15 update
+- Schema v6 adds `detections.retired_at` and an active-detection index without deleting detection or review-event records.
+- Full inference snapshots reconcile stale detections through soft retirement; empty snapshots and duplicate detection IDs are rejected. Returning IDs are reactivated. Retired rows are audit-visible but read-only.
+- The default detections API returns active rows; `include_retired=true` includes historical rows. Run lineage includes total/active/retired counts.
+- Dataset class-name normalization is centralized in `config.normalize_dataset_class_names`; training and supervision wrap its shared validation errors in their domain-specific exception types.
+- Compatible MixUp/CutMix pair checks and source selection now share a mixin. CopyPaste shares source selection but preserves its separate flip-mode behaviour.
+- The duplication audit intentionally leaves router-local error adapters, store/API endpoint wrappers, settings/UI-state/negative-sample persistence classes, and the separate PyTorch/ONNX inference adapters distinct because their responsibilities and contracts differ.
+- Tests were not run, edited or added.
+
+
+## Current v2.1.10.16 update
+- Ingestion validates supported file type and metadata before hashing, rejects invalid windows/bands, excludes non-finite raster samples, checks complete palette bounds and caps ordinary still-image dimensions. The image cap intentionally does not prohibit large windowed GeoTIFFs.
+- Annotation tile reads reuse the inspected asset kind and avoid repeated source-wide SHA-256 calculation on every tile request.
+- Filesystem root containment is centralized in `filesystem.resolve_within_root` and applied to Label Inspector, training run directories, prepared virtual-dataset paths and generated-cache cleanup.
+- Inference-only dependencies were already separated from training dependencies; `.16` retains that design rather than rebuilding it.
+- Two implementation sequences are addressed: ingestion boundary/performance hardening, and path/deployment boundary hardening with existing inference-only profile retained.
+- No tests were run, edited or added.

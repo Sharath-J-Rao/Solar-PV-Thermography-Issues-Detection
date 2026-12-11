@@ -1,0 +1,111 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/schemas/annotation.schema.json",
+  "title": "Canonical annotation",
+  "type": "object",
+  "required": [
+    "annotation_id",
+    "asset_id",
+    "class_id",
+    "class_name",
+    "geometry",
+    "image_width",
+    "image_height",
+    "status"
+  ],
+  "properties": {
+    "annotation_id": {
+      "type": "string"
+    },
+    "asset_id": {
+      "type": "string"
+    },
+    "frame_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "class_id": {
+      "type": "integer"
+    },
+    "class_name": {
+      "type": "string"
+    },
+    "geometry": {
+      "type": "object",
+      "required": [
+        "type",
+        "coordinates"
+      ],
+      "properties": {
+        "type": {
+          "const": "Polygon"
+        },
+        "coordinates": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "array",
+            "minItems": 4,
+            "items": {
+              "type": "array",
+              "prefixItems": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "minItems": 2,
+              "maxItems": 2
+            }
+          }
+        }
+      }
+    },
+    "image_width": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "image_height": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "coordinate_space": {
+      "const": "image_px"
+    },
+    "status": {
+      "enum": [
+        "draft",
+        "reviewed",
+        "approved",
+        "rejected",
+        "ignore"
+      ]
+    },
+    "annotator": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "difficult": {
+      "type": "boolean"
+    },
+    "occluded": {
+      "type": "boolean"
+    },
+    "truncated": {
+      "type": "boolean"
+    },
+    "notes": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "additionalProperties": true
+}

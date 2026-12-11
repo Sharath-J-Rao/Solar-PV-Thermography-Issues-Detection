@@ -1,0 +1,330 @@
+"""Validated application-database and settings backup/restore support.
+
+The archive intentionally stores the SQLite application registry and small app
+configuration files. It does not copy external source images, datasets, exported
+rasters, or model weights; those locations are reported in the backup manifest.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import sqlite3
+import tempfile
+import uuid
+import zipfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from . import __version__ as APP_VERSION
+from .store import SCHEMA_VERSION, SQLiteStore, StoreError
+
+BACKUP_FORMAT = "solarpv-thermography-app-backup"
+BACKUP_VERSION = 1
+MAX_ARCHIVE_BYTES = 512 * 1024 * 1024
+MAX_MEMBER_BYTES = 1024 * 1024 * 1024
+MAX_CONFIG_BYTES = 8 * 1024 * 1024
+MAX_RETAINED_BACKUPS = 10
+DB_NAME = "database.sqlite3"
+CONFIG_NAMES = ("user_settings.json", "ui_state.json")
+ALLOWED_MEMBERS = {"manifest.json", DB_NAME, *CONFIG_NAMES}
+
+
+class BackupError(ValueError):
+    """Raised when a backup cannot be safely created, validated or restored."""
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while chunk := stream.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _atomic_json(path: Path, payload: dict[str, Any]) -> None:
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+                             encoding="utf-8")
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _validate_config_file(path: Path, filename: str) -> None:
+    if path.stat().st_size > MAX_CONFIG_BYTES:
+        raise BackupError(f"Backup configuration file is too large: {filename}")
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise BackupError(f"Backup configuration file is invalid: {filename}") from exc
+    if not isinstance(value, dict):
+        raise BackupError(f"Backup configuration must contain a JSON object: {filename}")
+
+
+def _check_database(path: Path, *, allow_older_schema: bool = False) -> int:
+    """Validate SQLite integrity and schema compatibility without mutating the file."""
+    try:
+        connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=10)
+        try:
+            integrity = connection.execute("PRAGMA integrity_check").fetchone()[0]
+            if integrity != "ok":
+                raise BackupError(f"SQLite integrity check failed: {integrity}")
+            migrations = int(connection.execute("SELECT MAX(id) FROM schema_migrations").fetchone()[0] or 0)
+            compatible = (1 <= migrations <= SCHEMA_VERSION) if allow_older_schema else migrations == SCHEMA_VERSION
+            if not compatible:
+                expectation = f"1..{SCHEMA_VERSION}" if allow_older_schema else str(SCHEMA_VERSION)
+                raise BackupError(
+                    f"Database schema version {migrations!r} is incompatible; expected {expectation}."
+                )
+            foreign_key_errors = connection.execute("PRAGMA foreign_key_check").fetchmany(1)
+            if foreign_key_errors:
+                raise BackupError("SQLite backup contains foreign-key violations.")
+        finally:
+            connection.close()
+        return migrations
+    except sqlite3.Error as exc:
+        raise BackupError(f"Backup does not contain a readable application database: {exc}") from exc
+
+
+def _prune_backups(backup_dir: Path) -> None:
+    candidates = []
+    for path in backup_dir.glob("application-backup-*.zip"):
+        try:
+            if path.is_file():
+                candidates.append((path.stat().st_mtime, path))
+        except OSError:
+            continue
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    candidates = [item[1] for item in candidates]
+    for obsolete in candidates[MAX_RETAINED_BACKUPS:]:
+        try:
+            obsolete.unlink()
+        except OSError:
+            # Retention is best-effort; never turn a successful backup into a failure.
+            pass
+
+
+def create_backup_file(store: SQLiteStore, app_home: str | Path, destination: str | Path) -> Path:
+    """Create a checksummed ZIP using SQLite's online backup API."""
+    home = Path(app_home).expanduser().resolve()
+    output = Path(destination).expanduser().resolve()
+    output.parent.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(prefix="solarpv-backup-") as temp_dir:
+        work = Path(temp_dir)
+        database_copy = work / DB_NAME
+        store.backup_to(database_copy)
+        _check_database(database_copy)
+        files = {DB_NAME: {"sha256": _sha256_file(database_copy), "size": database_copy.stat().st_size}}
+        staged_files = {DB_NAME: database_copy}
+        for name in CONFIG_NAMES:
+            source = home / name
+            if source.is_file():
+                _validate_config_file(source, name)
+                staged = work / name
+                shutil.copy2(source, staged)
+                staged_files[name] = staged
+                files[name] = {"sha256": _sha256_file(staged), "size": staged.stat().st_size}
+
+        manifest = {
+            "format": BACKUP_FORMAT,
+            "backup_version": BACKUP_VERSION,
+            "app_version": APP_VERSION,
+            "schema_version": SCHEMA_VERSION,
+            "created_utc": datetime.now(timezone.utc).isoformat(),
+            "files": files,
+            "external_references_included": False,
+            "external_references_note": (
+                "Source imagery, original thermal files, dataset folders, model weights, and exported outputs "
+                "remain at their registered filesystem paths and are not embedded in this archive. Back up "
+                "those external files separately."
+            ),
+        }
+        manifest_path = work / "manifest.json"
+        _atomic_json(manifest_path, manifest)
+        temporary_output = output.with_name(f".{output.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            with zipfile.ZipFile(temporary_output, "w", compression=zipfile.ZIP_DEFLATED,
+                                 compresslevel=6, allowZip64=True) as archive:
+                archive.write(manifest_path, "manifest.json")
+                for name, staged in staged_files.items():
+                    archive.write(staged, name)
+            if temporary_output.stat().st_size > MAX_ARCHIVE_BYTES:
+                raise BackupError("Created backup exceeds the configured archive size limit.")
+            with zipfile.ZipFile(temporary_output, "r") as archive:
+                bad_member = archive.testzip()
+                if bad_member:
+                    raise BackupError(f"Created backup failed ZIP verification at {bad_member}.")
+            os.replace(temporary_output, output)
+        finally:
+            temporary_output.unlink(missing_ok=True)
+
+    if output.parent == home / "backups":
+        _prune_backups(output.parent)
+    return output
+
+
+def _validate_archive(archive_path: Path) -> dict[str, Any]:
+    if not archive_path.is_file():
+        raise BackupError("Backup file was not found.")
+    if archive_path.stat().st_size > MAX_ARCHIVE_BYTES:
+        raise BackupError("Backup archive exceeds the upload size limit.")
+    try:
+        with zipfile.ZipFile(archive_path, "r") as archive:
+            infos = archive.infolist()
+            names = [info.filename for info in infos]
+            if len(names) != len(set(names)):
+                raise BackupError("Backup contains duplicate archive entries.")
+            if not names or set(names) - ALLOWED_MEMBERS or "manifest.json" not in names or DB_NAME not in names:
+                raise BackupError("Backup contains missing or unsupported archive entries.")
+            total_uncompressed = 0
+            for info in infos:
+                name = info.filename
+                if name.startswith(("/", "\\")) or ".." in Path(name).parts or "\\" in name:
+                    raise BackupError("Backup contains an unsafe archive path.")
+                if info.is_dir() or (info.external_attr >> 16) & 0o170000 == 0o120000:
+                    raise BackupError("Backup cannot contain directories or symbolic links.")
+                if info.flag_bits & 0x1:
+                    raise BackupError("Encrypted backup entries are not supported.")
+                member_limit = 1024 * 1024 if name == "manifest.json" else (
+                    MAX_CONFIG_BYTES if name in CONFIG_NAMES else MAX_MEMBER_BYTES
+                )
+                if info.file_size > member_limit:
+                    raise BackupError(f"Backup member is too large: {name}")
+                total_uncompressed += info.file_size
+            if total_uncompressed > MAX_MEMBER_BYTES:
+                raise BackupError("Backup expands beyond the allowed total size.")
+            try:
+                manifest = json.loads(archive.read("manifest.json").decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError, KeyError) as exc:
+                raise BackupError("Backup manifest is missing or invalid JSON.") from exc
+            if not isinstance(manifest, dict) or manifest.get("format") != BACKUP_FORMAT:
+                raise BackupError("File is not a Solar PV Thermography application backup.")
+            if manifest.get("backup_version") != BACKUP_VERSION:
+                raise BackupError("Backup format version is not supported by this application.")
+            manifest_schema = manifest.get("schema_version")
+            if isinstance(manifest_schema, bool) or not isinstance(manifest_schema, int) or not 1 <= manifest_schema <= SCHEMA_VERSION:
+                raise BackupError(
+                    f"Backup schema version {manifest_schema!r} is not supported; "
+                    f"this application can migrate schemas 1 through {SCHEMA_VERSION}."
+                )
+            manifest_files = manifest.get("files")
+            if not isinstance(manifest_files, dict) or set(manifest_files) != set(names) - {"manifest.json"}:
+                raise BackupError("Backup manifest file inventory does not match the ZIP contents.")
+            for name, metadata in manifest_files.items():
+                expected_digest = metadata.get("sha256") if isinstance(metadata, dict) else None
+                if not isinstance(expected_digest, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_digest):
+                    raise BackupError(f"Backup checksum metadata is missing or malformed for {name}.")
+                if metadata.get("size") != archive.getinfo(name).file_size:
+                    raise BackupError(f"Backup size metadata does not match {name}.")
+                digest = hashlib.sha256()
+                with archive.open(name, "r") as member:
+                    while chunk := member.read(1024 * 1024):
+                        digest.update(chunk)
+                if digest.hexdigest() != expected_digest:
+                    raise BackupError(f"Backup checksum verification failed for {name}.")
+            return manifest
+    except BackupError:
+        raise
+    except Exception as exc:
+        raise BackupError(f"Backup archive could not be read: {type(exc).__name__}: {exc}") from exc
+
+
+def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archive_path: str | Path) -> dict[str, Any]:
+    """Restore a validated backup, leaving a pre-restore safety archive and rollback copy."""
+    home = Path(app_home).expanduser().resolve()
+    archive_file = Path(archive_path).expanduser().resolve()
+    manifest = _validate_archive(archive_file)
+    home.mkdir(parents=True, exist_ok=True)
+    backup_dir = home / "backups"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+
+    # Snapshot current state before touching any active file. This safety ZIP is
+    # retained separately so a user can recover even after a successful restore.
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    safety_path = backup_dir / f"application-backup-pre-restore-{timestamp}.zip"
+    create_backup_file(store, home, safety_path)
+
+    stage_dir = home / f".restore-stage-{uuid.uuid4().hex}"
+    rollback_dir = home / f".restore-rollback-{uuid.uuid4().hex}"
+    stage_dir.mkdir()
+    rollback_dir.mkdir()
+    managed_paths = [store.path, *(home / name for name in CONFIG_NAMES)]
+    existed_before = {path: path.is_file() for path in managed_paths}
+    try:
+        with zipfile.ZipFile(archive_file, "r") as archive:
+            for name in manifest["files"]:
+                target = stage_dir / name
+                with archive.open(name, "r") as source, target.open("wb") as destination:
+                    shutil.copyfileobj(source, destination, length=1024 * 1024)
+                if name == DB_NAME:
+                    staged_schema = _check_database(target, allow_older_schema=True)
+                    if staged_schema != int(manifest.get("schema_version", -1)):
+                        raise BackupError("Backup manifest schema version does not match the embedded SQLite database.")
+                else:
+                    _validate_config_file(target, name)
+
+        staged_db = stage_dir / DB_NAME
+        if not staged_db.is_file():
+            raise BackupError("Backup does not contain the application database.")
+
+        # Keep byte-for-byte rollback copies for each managed file.
+        for path in managed_paths:
+            if path.is_file():
+                shutil.copy2(path, rollback_dir / path.name)
+
+        # WAL must be checkpointed before replacing the main database file.
+        with store.connect() as connection:
+            connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        for suffix in ("-wal", "-shm"):
+            Path(str(store.path) + suffix).unlink(missing_ok=True)
+
+        os.replace(staged_db, store.path)
+        for name in CONFIG_NAMES:
+            target = home / name
+            staged = stage_dir / name
+            if staged.is_file():
+                os.replace(staged, target)
+            else:
+                target.unlink(missing_ok=True)
+
+        # Re-open through the production store to validate schema/migrations.
+        restored_store = SQLiteStore(store.path)
+        _check_database(restored_store.path)
+        _prune_backups(backup_dir)
+        return {
+            "restored": True,
+            "schema_version": SCHEMA_VERSION,
+            "backup_created_utc": manifest.get("created_utc"),
+            "safety_backup": str(safety_path),
+            "external_references_included": False,
+        }
+    except Exception as exc:
+        # Close any transient SQLite sidecars before restoring the previous main DB.
+        # A WAL belonging to the failed incoming DB must never be replayed over the rollback copy.
+        for suffix in ("-wal", "-shm"):
+            Path(str(store.path) + suffix).unlink(missing_ok=True)
+        # Roll back each managed file if any apply/validation step failed.
+        for path in managed_paths:
+            backup_copy = rollback_dir / path.name
+            if backup_copy.is_file():
+                os.replace(backup_copy, path)
+            elif not existed_before.get(path, False):
+                path.unlink(missing_ok=True)
+        if isinstance(exc, BackupError):
+            raise
+        raise BackupError(f"Backup restore failed and the previous app state was restored: {exc}") from exc
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        shutil.rmtree(rollback_dir, ignore_errors=True)
+
+
+def restore_backup_file(store: SQLiteStore, app_home: str | Path, archive_path: str | Path) -> dict[str, Any]:
+    """Serialize the complete restore transaction with all in-process DB writes."""
+    with store.maintenance_lock:
+        return _restore_backup_file_locked(store, app_home, archive_path)

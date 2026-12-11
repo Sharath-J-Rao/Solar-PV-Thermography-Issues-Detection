@@ -1,0 +1,73 @@
+@echo off
+setlocal EnableExtensions
+title Install Solar PV Thermography Advanced Localization Components v2.1.10.16
+for %%I in ("%~dp0.") do set "APP_ROOT=%%~fI"
+cd /d "%APP_ROOT%"
+set "STATE_DIR=%LOCALAPPDATA%\SolarPV_Thermography_AI"
+set "APP_VERSION=2.1.10.16"
+set "VERSION_STATE_DIR=%STATE_DIR%\versions\%APP_VERSION%"
+set "STATE_FILE=%VERSION_STATE_DIR%\installation_path.txt"
+set "LEGACY_STATE_FILE=%STATE_DIR%\installation_path.txt"
+if not exist "%VERSION_STATE_DIR%" mkdir "%VERSION_STATE_DIR%" >nul 2>nul
+set "RESOLVED_PATH_FILE=%TEMP%\solarpv_localization_path_%RANDOM%_%RANDOM%.txt"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%APP_ROOT%\Resolve_Application_Folder.ps1" -StateDir "%STATE_DIR%" -VersionStateFile "%STATE_FILE%" -LegacyStateFile "%LEGACY_STATE_FILE%" -DefaultPath "%USERPROFILE%\Documents\SolarPV_Thermography_AI" -OutputFile "%RESOLVED_PATH_FILE%"
+if errorlevel 1 goto :pathfail
+if not exist "%RESOLVED_PATH_FILE%" goto :pathfail
+set /p "INSTALL_DIR="<"%RESOLVED_PATH_FILE%"
+del /q "%RESOLVED_PATH_FILE%" >nul 2>nul
+if not defined INSTALL_DIR goto :pathfail
+if not exist "%INSTALL_DIR%\venv\Scripts\python.exe" goto :venvfail
+set "PYTHON=%INSTALL_DIR%\venv\Scripts\python.exe"
+if not exist "%INSTALL_DIR%\logs" mkdir "%INSTALL_DIR%\logs" >nul 2>nul
+echo Installing optional LightGlue/ALIKED and PyCOLMAP localization support.
+echo Existing base inference remains available; SIFT is still the first registration engine.
+echo The installer preserves an existing PyTorch installation when present.
+"%PYTHON%" -c "import torch; print('Using existing PyTorch',torch.__version__)" >nul 2>nul
+if errorlevel 1 goto :install_torch
+
+goto :install_pycolmap
+
+:install_torch
+echo PyTorch is not installed. Installing the standard PyPI build; install the matching CUDA wheel manually for GPU acceleration if required.
+"%PYTHON%" -m pip install "torch>=2.2" --disable-pip-version-check --no-input --progress-bar on --log "%INSTALL_DIR%\logs\localization_dependencies_install.log"
+if errorlevel 1 goto :installfail
+
+:install_pycolmap
+where git >nul 2>nul
+if errorlevel 1 goto :gitmissing
+"%PYTHON%" -m pip install -e "%APP_ROOT%[localization]" --disable-pip-version-check --no-input --progress-bar on --log "%INSTALL_DIR%\logs\localization_dependencies_install.log"
+if errorlevel 1 goto :installfail
+"%PYTHON%" -m pip install "git+https://github.com/cvg/LightGlue.git" --disable-pip-version-check --no-input --progress-bar on --log "%INSTALL_DIR%\logs\localization_dependencies_install.log"
+if errorlevel 1 goto :installfail
+"%PYTHON%" -m pip check
+if errorlevel 1 goto :installfail
+"%PYTHON%" -c "import torch,pycolmap; from lightglue import ALIKED,LightGlue; print('PyTorch',torch.__version__); print('PyCOLMAP',getattr(pycolmap,'__version__','installed')); print('LightGlue/ALIKED: installed')"
+if errorlevel 1 goto :installfail
+echo.
+echo Advanced localization components are installed and verified.
+echo SIFT remains the first-choice matcher; optional learned and COLMAP stages run only when available.
+echo Details: %INSTALL_DIR%\logs\localization_dependencies_install.log
+pause
+exit /b 0
+
+:pathfail
+echo Could not resolve the permanent application folder. Check the path resolver log.
+pause
+exit /b 1
+
+:venvfail
+echo Run Launch_Solar_PV_Thermography_Detection_App.bat first to create the private venv.
+pause
+exit /b 1
+
+:installfail
+echo Optional localization installation failed. Base SIFT registration remains available.
+echo Check: %INSTALL_DIR%\logs\localization_dependencies_install.log
+pause
+exit /b 1
+
+:gitmissing
+echo Git for Windows is required to install the upstream LightGlue package.
+echo Install Git, then rerun this script. Base SIFT localization remains available.
+pause
+exit /b 1

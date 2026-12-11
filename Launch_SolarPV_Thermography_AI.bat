@@ -1,0 +1,155 @@
+@echo off
+setlocal EnableExtensions
+title Solar PV Thermography Detection App v2.1.10.16
+for %%I in ("%~dp0.") do set "APP_ROOT=%%~fI"
+cd /d "%APP_ROOT%"
+set "APP_VERSION=2.1.10.16"
+set "RUNTIME_DEPS_REV=2"
+set "INSTALL_DIR="
+
+rem Resolve only a valid absolute saved folder; reject stale values such as "ECHO is off".
+set "STATE_DIR=%LOCALAPPDATA%\SolarPV_Thermography_AI"
+set "VERSION_STATE_DIR=%STATE_DIR%\versions\%APP_VERSION%"
+set "STATE_FILE=%VERSION_STATE_DIR%\installation_path.txt"
+set "LAST_STATE_FILE=%STATE_DIR%\last_installation_path.txt"
+set "LEGACY_STATE_FILE=%STATE_DIR%\installation_path.txt"
+set "PYTHON_FILE=%STATE_DIR%\python_executable.txt"
+set "SOLARPV_VERSION=%APP_VERSION%"
+set "SOLARPV_VERSION_STATE_FILE=%STATE_FILE%"
+set "SOLARPV_SHARED_STATE_DIR=%STATE_DIR%"
+if not exist "%VERSION_STATE_DIR%" mkdir "%VERSION_STATE_DIR%" >nul 2>nul
+
+set "RESOLVED_PATH_FILE=%TEMP%\solarpv_path_%RANDOM%_%RANDOM%.txt"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%APP_ROOT%\Resolve_Application_Folder.ps1" -StateDir "%STATE_DIR%" -VersionStateFile "%STATE_FILE%" -LegacyStateFile "%LEGACY_STATE_FILE%" -DefaultPath "%USERPROFILE%\Documents\SolarPV_Thermography_AI" -OutputFile "%RESOLVED_PATH_FILE%"
+if errorlevel 1 goto :folderfail
+if not exist "%RESOLVED_PATH_FILE%" goto :folderfail
+set /p "INSTALL_DIR="<"%RESOLVED_PATH_FILE%"
+del /q "%RESOLVED_PATH_FILE%" >nul 2>nul
+if not defined INSTALL_DIR goto :folderfail
+
+rem Persist the validated shared path so the training installer and later versions resolve identically.
+if not exist "%INSTALL_DIR%" mkdir "%INSTALL_DIR%" >nul 2>nul
+if not exist "%INSTALL_DIR%" goto :folderfail
+>"%STATE_FILE%" echo(%INSTALL_DIR%
+>"%LAST_STATE_FILE%" echo(%INSTALL_DIR%
+echo [1/6] Using the validated permanent application folder:
+echo       %INSTALL_DIR%
+echo       No startup folder selection is required.
+
+rem Create persistent data locations without using a parenthesized block around user paths.
+call :ensure_dir "%INSTALL_DIR%\data"
+if errorlevel 1 goto :folderfail
+call :ensure_dir "%INSTALL_DIR%\runs"
+if errorlevel 1 goto :folderfail
+call :ensure_dir "%INSTALL_DIR%\models"
+if errorlevel 1 goto :folderfail
+call :ensure_dir "%INSTALL_DIR%\logs"
+if errorlevel 1 goto :folderfail
+call :ensure_dir "%INSTALL_DIR%\cache"
+if errorlevel 1 goto :folderfail
+
+rem Reuse the persistent private environment when it already runs Python 3.10 or newer.
+echo [2/6] Checking the Python environment...
+if exist "%INSTALL_DIR%\venv\Scripts\python.exe" goto :check_existing_venv
+
+rem Discover the user's existing Python even when it is not on PATH; never install system Python.
+set "PY_CREATE="
+echo       Searching saved Python path, Python Launcher, Windows registry and common install folders...
+for /f "usebackq delims=" %%P in (`powershell -NoProfile -ExecutionPolicy Bypass -File "%APP_ROOT%\Find_Python310.ps1" -SavedPathFile "%PYTHON_FILE%" -BrowseIfMissing`) do set "PY_CREATE=%%P"
+if not defined PY_CREATE goto :pythonfail
+echo       Found existing Python: "%PY_CREATE%"
+echo       Creating the private environment with that interpreter...
+"%PY_CREATE%" -m venv "%INSTALL_DIR%\venv"
+if errorlevel 1 goto :fail
+set "PYTHON=%INSTALL_DIR%\venv\Scripts\python.exe"
+goto :venv_ready
+
+:check_existing_venv
+set "PYTHON=%INSTALL_DIR%\venv\Scripts\python.exe"
+"%PYTHON%" -c "import sys; print('       Existing environment:',sys.version); raise SystemExit(0 if sys.version_info >= (3,10) else 1)"
+if errorlevel 1 goto :oldpythonfail
+echo       Reusing the existing private Python environment.
+:venv_ready
+"%PYTHON%" -c "import sys; print('       Using Python',sys.version); raise SystemExit(0 if sys.version_info >= (3,10) else 1)"
+if errorlevel 1 goto :pythonfail
+
+rem Set all app data/cache paths before importing the application.
+set "SOLARPV_HOME=%INSTALL_DIR%"
+set "DRONETHERMO_DATA=%INSTALL_DIR%\data"
+set "YOLO_CONFIG_DIR=%INSTALL_DIR%\.ultralytics"
+set "MPLCONFIGDIR=%INSTALL_DIR%\.matplotlib"
+set "PYTHONPATH=%APP_ROOT%"
+
+rem Check runtime dependencies and always display step 4, including the already-installed path.
+echo [3/6] Checking application runtime dependency state...
+set "RUNTIME_MARKER=%INSTALL_DIR%\runtime_dependencies_v%RUNTIME_DEPS_REV%.txt"
+echo [4/6] Verifying application runtime dependencies...
+if not exist "%RUNTIME_MARKER%" goto :install_runtime
+"%PYTHON%" -c "import fastapi,uvicorn,yaml,numpy,shapely,pyproj,rasterio,PIL,cv2,onnxruntime" >nul 2>nul
+if errorlevel 1 goto :install_runtime
+echo       Runtime dependencies are already installed; installation skipped.
+goto :dependencies_ready
+
+:install_runtime
+echo       Installing missing application runtime dependencies now.
+echo       Progress is displayed below; training components remain a separate optional install.
+"%PYTHON%" -m pip install -e "%APP_ROOT%[raster,image,inference]" --disable-pip-version-check --no-input --progress-bar on --log "%INSTALL_DIR%\logs\runtime_dependencies_install.log"
+if errorlevel 1 goto :installfail
+"%PYTHON%" -m pip check
+if errorlevel 1 goto :installfail
+"%PYTHON%" -c "import fastapi,uvicorn,yaml,numpy,shapely,pyproj,rasterio,PIL,cv2,onnxruntime; print('       All runtime dependencies imported successfully.')"
+if errorlevel 1 goto :installfail
+>"%RUNTIME_MARKER%" echo %RUNTIME_DEPS_REV%
+
+:dependencies_ready
+>"%INSTALL_DIR%\installed_app_version.txt" echo %APP_VERSION%
+echo [5/6] Application runtime is ready.
+echo [6/6] Starting Solar PV Thermography Detection App v%APP_VERSION%...
+echo       Saved data folder: %INSTALL_DIR%
+echo       Application log: %INSTALL_DIR%\logs\application.log
+echo       The browser will open after the web server reports healthy startup.
+echo       Keep this window open while the app is running.
+"%PYTHON%" run_api.py >> "%INSTALL_DIR%\logs\application.log" 2>&1
+if errorlevel 1 goto :fail
+exit /b 0
+
+:ensure_dir
+if not exist "%~1" mkdir "%~1" >nul 2>nul
+if not exist "%~1" exit /b 1
+exit /b 0
+
+:folderfail
+echo.
+echo ERROR: Could not resolve or create the permanent application folder.
+echo Check the path resolver log under: %STATE_DIR%\path_resolution.log
+echo The default location is under your Documents folder: SolarPV_Thermography_AI
+pause
+exit /b 1
+
+:pythonfail
+echo.
+echo ERROR: A working Python 3.10+ interpreter was not found or selected.
+echo The launcher did not install or change system Python.
+pause
+exit /b 1
+
+:oldpythonfail
+echo.
+echo ERROR: The saved private environment uses Python older than 3.10.
+echo Rename only the venv folder to recreate it; data, models and runs are separate.
+pause
+exit /b 1
+
+:installfail
+echo.
+echo ERROR: Application runtime dependency installation or verification failed.
+echo Review: %INSTALL_DIR%\logs\runtime_dependencies_install.log
+pause
+exit /b 1
+
+:fail
+echo.
+echo ERROR: Startup failed. Saved application folder: %INSTALL_DIR%
+echo Review logs under: %INSTALL_DIR%\logs
+pause
+exit /b 1

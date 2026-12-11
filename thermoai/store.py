@@ -1,0 +1,1706 @@
+"""SQLite persistence for local projects, assets, runs, detections and production history."""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from pathlib import Path
+import hashlib
+import math
+import json
+import sqlite3
+import uuid
+import os
+import errno
+import threading
+from datetime import datetime, timezone
+from typing import Iterator, Any
+
+
+SCHEMA_VERSION = 6
+CURRENT_TAXONOMY_PROFILE = "solar_pv_qc_full_taxonomy_v1"
+DEFAULT_PROJECT_ID = "00000000-0000-4000-8000-000000000041"
+
+
+
+def process_identity_for_pid(pid: int | str | None) -> str | None:
+    """Return a stable identity for a live process, not merely its reusable PID.
+
+    Windows uses the OS process creation FILETIME. Linux uses the boot ID plus
+    the process start-time tick count from /proc. On other platforms, psutil is
+    used when installed; unsupported/unreadable processes return None.
+    """
+    try:
+        process_id = int(pid)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if process_id <= 0:
+        return None
+
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class _FileTime(ctypes.Structure):
+                _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.GetProcessTimes.argtypes = [
+                wintypes.HANDLE, ctypes.POINTER(_FileTime), ctypes.POINTER(_FileTime),
+                ctypes.POINTER(_FileTime), ctypes.POINTER(_FileTime),
+            ]
+            kernel32.GetProcessTimes.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+            handle = kernel32.OpenProcess(0x1000, False, process_id)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not handle:
+                return None
+            try:
+                created, exited, kernel_time, user_time = (_FileTime() for _ in range(4))
+                if not kernel32.GetProcessTimes(
+                    handle, ctypes.byref(created), ctypes.byref(exited),
+                    ctypes.byref(kernel_time), ctypes.byref(user_time),
+                ):
+                    return None
+                ticks = (int(created.dwHighDateTime) << 32) | int(created.dwLowDateTime)
+                return f"windows-filetime:{ticks}"
+            finally:
+                kernel32.CloseHandle(handle)
+        except (AttributeError, OSError, ValueError):
+            return None
+
+    proc_stat = Path(f"/proc/{process_id}/stat")
+    if proc_stat.is_file():
+        try:
+            raw = proc_stat.read_text(encoding="utf-8")
+            closing = raw.rfind(")")
+            fields = raw[closing + 2:].split() if closing >= 0 else []
+            # Field 22 (starttime) follows the command name; the remainder
+            # begins at field 3, so starttime is index 19.
+            start_ticks = fields[19]
+            boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+            if start_ticks.isdigit() and boot_id:
+                return f"linux-proc:{boot_id}:{start_ticks}"
+        except (OSError, IndexError, UnicodeDecodeError):
+            return None
+
+    try:
+        import psutil  # Optional; only needed on non-Windows, non-Linux systems.
+        return f"psutil-create-time:{psutil.Process(process_id).create_time():.6f}"
+    except Exception:
+        return None
+
+# This is the original v1 schema. It is intentionally retained so existing
+# installations can be identified and upgraded deterministically.
+_SCHEMA_V1 = """
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    id INTEGER PRIMARY KEY,
+    applied_at TEXT NOT NULL,
+    checksum TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS projects (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    profile TEXT NOT NULL CHECK(profile IN ('solar_pv_module_front_face_thermal_v1')),
+    settings_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS assets (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    path TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    metadata_json TEXT NOT NULL,
+    calibration_state TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(project_id, sha256)
+);
+CREATE INDEX IF NOT EXISTS idx_assets_project ON assets(project_id);
+CREATE TABLE IF NOT EXISTS runs (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    mode TEXT NOT NULL CHECK(mode IN ('ortho_only','hybrid_ortho_frames','images_only_batch')),
+    model_id TEXT,
+    status TEXT NOT NULL CHECK(status IN ('queued','running','completed','failed','cancelled','interrupted')),
+    config_json TEXT NOT NULL,
+    output_path TEXT,
+    error_json TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_runs_project_created ON runs(project_id, created_at);
+CREATE TABLE IF NOT EXISTS detections (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    asset_id TEXT REFERENCES assets(id) ON DELETE SET NULL,
+    model_index INTEGER NOT NULL CHECK(model_index BETWEEN 0 AND 3),
+    class_id INTEGER NOT NULL,
+    confidence REAL NOT NULL CHECK(confidence BETWEEN 0 AND 1),
+    geometry_json TEXT NOT NULL,
+    measurement_json TEXT NOT NULL,
+    severity_json TEXT NOT NULL,
+    review_status TEXT NOT NULL CHECK(review_status IN ('pending','approved','rejected','needs_review')),
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_detections_run ON detections(run_id);
+CREATE INDEX IF NOT EXISTS idx_detections_review ON detections(review_status);
+CREATE TABLE IF NOT EXISTS review_events (
+    id TEXT PRIMARY KEY,
+    detection_id TEXT NOT NULL REFERENCES detections(id) ON DELETE CASCADE,
+    action TEXT NOT NULL,
+    old_value_json TEXT,
+    new_value_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+"""
+
+# Migration v2 removes obsolete taxonomy restrictions and adds durable
+# production-workflow records. File bytes remain outside SQLite.
+_MIGRATION_V2 = """
+projects:remove-single-profile-check
+assets:allow-missing-content-hash
+runs:add-training-mode
+runs:preserve-existing-run-records
+ detections:allow-41-class-indices-and-current-review-values
+add:datasets,model_versions,jobs,run_assets,exports
+"""
+
+_MIGRATION_V3 = """
+detections:remove-severity-column
+ detections:store-review-notes-directly
+review_events:remove-severity-values
+"""
+
+_MIGRATION_V4 = """
+add:review_annotations
+add:review_annotation_events
+reviewed_missed_issues:training_only_41_class_obb_dataset
+"""
+
+_MIGRATION_V5 = """
+add:run_datasets_explicit_dataset_lineage
+add:job_events_append_only_lifecycle_and_progress_history
+backfill:training_run_dataset_links_from_existing_model_versions
+backfill:job_event_snapshot_for_existing_jobs
+"""
+
+_MIGRATION_V6 = """
+add:detections.retired_at_soft_reconciliation_state
+add:idx_detections_run_active
+preserve:all_existing_detection_and_review_event_rows
+"""
+
+
+class StoreError(RuntimeError):
+    """Raised when a persisted object is missing or violates a store invariant."""
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+
+
+def _load(value: str | None, default: Any = None) -> Any:
+    if value is None:
+        return default
+    try:
+        return json.loads(value)
+    except (TypeError, ValueError):
+        return default
+
+
+class SQLiteStore:
+    def __init__(self, path: str | Path, *, busy_timeout_ms: int = 10000):
+        self.path = Path(path)
+        self.busy_timeout_ms = int(busy_timeout_ms)
+        if self.busy_timeout_ms < 1:
+            raise ValueError("busy_timeout_ms must be positive")
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        # All in-process mutations and backup/restore maintenance share this lock.
+        # SQLite still provides cross-process locking through its own transaction layer.
+        self.maintenance_lock = threading.RLock()
+        self.initialize()
+
+    def connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.path, timeout=self.busy_timeout_ms / 1000.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute(f"PRAGMA busy_timeout={self.busy_timeout_ms}")
+        return conn
+
+    def initialize(self) -> None:
+        """Create legacy tables if needed and apply forward-only migrations."""
+        v1_checksum = hashlib.sha256(_SCHEMA_V1.encode("utf-8")).hexdigest()
+        v2_checksum = hashlib.sha256(_MIGRATION_V2.encode("utf-8")).hexdigest()
+        with self.connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.executescript(_SCHEMA_V1)
+            applied_v1 = conn.execute("SELECT checksum FROM schema_migrations WHERE id=1").fetchone()
+            if applied_v1 and applied_v1["checksum"] != v1_checksum:
+                raise StoreError("Original schema migration checksum mismatch; database was modified unexpectedly")
+            if not applied_v1:
+                conn.execute("INSERT INTO schema_migrations(id,applied_at,checksum) VALUES(1,?,?)", (_now(), v1_checksum))
+                conn.commit()
+            applied_v2 = conn.execute("SELECT checksum FROM schema_migrations WHERE id=2").fetchone()
+            if applied_v2 and applied_v2["checksum"] != v2_checksum:
+                raise StoreError("Schema migration v2 checksum mismatch; refusing to change an applied migration")
+            if not applied_v2:
+                self._apply_v2(conn)
+                conn.execute("INSERT INTO schema_migrations(id,applied_at,checksum) VALUES(2,?,?)", (_now(), v2_checksum))
+                conn.commit()
+
+            v3_checksum = hashlib.sha256(_MIGRATION_V3.encode("utf-8")).hexdigest()
+            applied_v3 = conn.execute("SELECT checksum FROM schema_migrations WHERE id=3").fetchone()
+            if applied_v3 and applied_v3["checksum"] != v3_checksum:
+                raise StoreError("Schema migration v3 checksum mismatch; refusing to change an applied migration")
+            if not applied_v3:
+                self._apply_v3(conn)
+                conn.execute("INSERT INTO schema_migrations(id,applied_at,checksum) VALUES(3,?,?)", (_now(), v3_checksum))
+                conn.commit()
+
+            v4_checksum = hashlib.sha256(_MIGRATION_V4.encode("utf-8")).hexdigest()
+            applied_v4 = conn.execute("SELECT checksum FROM schema_migrations WHERE id=4").fetchone()
+            if applied_v4 and applied_v4["checksum"] != v4_checksum:
+                raise StoreError("Schema migration v4 checksum mismatch; refusing to change an applied migration")
+            if not applied_v4:
+                self._apply_v4(conn)
+                conn.execute("INSERT INTO schema_migrations(id,applied_at,checksum) VALUES(4,?,?)", (_now(), v4_checksum))
+                conn.commit()
+
+            v5_checksum = hashlib.sha256(_MIGRATION_V5.encode("utf-8")).hexdigest()
+            applied_v5 = conn.execute("SELECT checksum FROM schema_migrations WHERE id=5").fetchone()
+            if applied_v5 and applied_v5["checksum"] != v5_checksum:
+                raise StoreError("Schema migration v5 checksum mismatch; refusing to change an applied migration")
+            if not applied_v5:
+                self._apply_v5(conn)
+                conn.execute("INSERT INTO schema_migrations(id,applied_at,checksum) VALUES(5,?,?)", (_now(), v5_checksum))
+                conn.commit()
+
+            v6_checksum = hashlib.sha256(_MIGRATION_V6.encode("utf-8")).hexdigest()
+            applied_v6 = conn.execute("SELECT checksum FROM schema_migrations WHERE id=6").fetchone()
+            if applied_v6 and applied_v6["checksum"] != v6_checksum:
+                raise StoreError("Schema migration v6 checksum mismatch; refusing to change an applied migration")
+            if not applied_v6:
+                self._apply_v6(conn)
+                conn.execute("INSERT INTO schema_migrations(id,applied_at,checksum) VALUES(6,?,?)", (_now(), v6_checksum))
+                conn.commit()
+
+    @staticmethod
+    def _apply_v3(conn: sqlite3.Connection) -> None:
+        """Remove the unused severity feature while preserving review notes/history."""
+        conn.commit()
+        conn.execute("PRAGMA foreign_keys=OFF")
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            rows = conn.execute("SELECT * FROM detections ORDER BY id").fetchall()
+            conn.execute("""CREATE TABLE detections_v3 (
+                id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+                asset_id TEXT REFERENCES assets(id) ON DELETE SET NULL,
+                model_index INTEGER NOT NULL CHECK(model_index BETWEEN 0 AND 40),
+                class_id INTEGER NOT NULL,
+                confidence REAL NOT NULL CHECK(confidence BETWEEN 0 AND 1),
+                geometry_json TEXT NOT NULL,
+                measurement_json TEXT NOT NULL,
+                notes TEXT NOT NULL DEFAULT '',
+                review_status TEXT NOT NULL CHECK(review_status IN ('pending','approved','rejected','needs_review','confirmed','unclassified')),
+                created_at TEXT NOT NULL
+            )""")
+            for row in rows:
+                legacy_review = _load(row["severity_json"], {})
+                notes = legacy_review.get("notes", "") if isinstance(legacy_review, dict) else ""
+                conn.execute(
+                    "INSERT INTO detections_v3(id,run_id,asset_id,model_index,class_id,confidence,geometry_json,measurement_json,notes,review_status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    (row["id"], row["run_id"], row["asset_id"], row["model_index"], row["class_id"],
+                     row["confidence"], row["geometry_json"], row["measurement_json"], str(notes or ""),
+                     row["review_status"], row["created_at"]),
+                )
+            conn.execute("DROP TABLE detections")
+            conn.execute("ALTER TABLE detections_v3 RENAME TO detections")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_detections_run ON detections(run_id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_detections_review ON detections(review_status)")
+
+            # Existing review audit events remain, but obsolete severity keys are removed.
+            for event in conn.execute("SELECT id,old_value_json,new_value_json FROM review_events").fetchall():
+                cleaned = []
+                for raw in (event["old_value_json"], event["new_value_json"]):
+                    value = _load(raw, None)
+                    if isinstance(value, dict):
+                        value = {key: item for key, item in value.items() if "severity" not in key.casefold()}
+                    cleaned.append(_json(value) if value is not None else None)
+                conn.execute("UPDATE review_events SET old_value_json=?,new_value_json=? WHERE id=?",
+                             (cleaned[0], cleaned[1], event["id"]))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.execute("PRAGMA foreign_keys=ON")
+
+    @staticmethod
+    def _apply_v2(conn: sqlite3.Connection) -> None:
+        """Rebuild only constrained tables; preserve all existing row values."""
+        conn.execute("PRAGMA foreign_keys=OFF")
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            # Projects: retain old profile strings for historical records, while
+            # allowing new 41-class profile identifiers going forward.
+            conn.execute("CREATE TABLE projects_v2 (id TEXT PRIMARY KEY, name TEXT NOT NULL, profile TEXT NOT NULL, settings_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)")
+            conn.execute("INSERT INTO projects_v2 SELECT id,name,profile,settings_json,created_at,updated_at FROM projects")
+            conn.execute("DROP TABLE projects")
+            conn.execute("ALTER TABLE projects_v2 RENAME TO projects")
+
+            # Run modes include the three existing inference workflows plus training.
+            # Rebuild the table while preserving all historical run identifiers and data.
+            conn.execute("CREATE TABLE runs_v2 (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, mode TEXT NOT NULL CHECK(mode IN ('ortho_only','hybrid_ortho_frames','images_only_batch','training')), model_id TEXT, status TEXT NOT NULL CHECK(status IN ('queued','running','completed','failed','cancelled','interrupted')), config_json TEXT NOT NULL, output_path TEXT, error_json TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)")
+            conn.execute("INSERT INTO runs_v2 SELECT id,project_id,mode,model_id,status,config_json,output_path,error_json,created_at,updated_at FROM runs")
+            conn.execute("DROP TABLE runs")
+            conn.execute("ALTER TABLE runs_v2 RENAME TO runs")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_project_created ON runs(project_id,created_at)")
+
+            # Assets: SHA-256 is optional for raw frames where hashing every
+            # source file would impose unnecessary IO. The path remains recorded.
+            conn.execute("CREATE TABLE assets_v2 (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, path TEXT NOT NULL, sha256 TEXT, kind TEXT NOT NULL, metadata_json TEXT NOT NULL, calibration_state TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(project_id,sha256))")
+            conn.execute("INSERT INTO assets_v2 SELECT id,project_id,path,sha256,kind,metadata_json,calibration_state,created_at FROM assets")
+            conn.execute("DROP TABLE assets")
+            conn.execute("ALTER TABLE assets_v2 RENAME TO assets")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_assets_project ON assets(project_id)")
+
+            # Detections: the prior 0..3 limit is replaced by the canonical
+            # 0..40 model-index range. Review values cover current UI terms and
+            # legacy values so existing records remain valid.
+            conn.execute("CREATE TABLE detections_v2 (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE, asset_id TEXT REFERENCES assets(id) ON DELETE SET NULL, model_index INTEGER NOT NULL CHECK(model_index BETWEEN 0 AND 40), class_id INTEGER NOT NULL, confidence REAL NOT NULL CHECK(confidence BETWEEN 0 AND 1), geometry_json TEXT NOT NULL, measurement_json TEXT NOT NULL, severity_json TEXT NOT NULL, review_status TEXT NOT NULL CHECK(review_status IN ('pending','approved','rejected','needs_review','confirmed','unclassified')), created_at TEXT NOT NULL)")
+            conn.execute("INSERT INTO detections_v2 SELECT id,run_id,asset_id,model_index,class_id,confidence,geometry_json,measurement_json,severity_json,review_status,created_at FROM detections")
+            conn.execute("DROP TABLE detections")
+            conn.execute("ALTER TABLE detections_v2 RENAME TO detections")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_detections_run ON detections(run_id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_detections_review ON detections(review_status)")
+
+            # Dataset and model registries store metadata and file references;
+            # large rasters, images and checkpoints remain on disk.
+            conn.execute("""CREATE TABLE datasets (
+                id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                name TEXT NOT NULL, path TEXT NOT NULL, sha256 TEXT, taxonomy_profile TEXT NOT NULL,
+                summary_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            )""")
+            conn.execute("CREATE INDEX idx_datasets_project ON datasets(project_id,created_at)")
+            conn.execute("""CREATE TABLE model_versions (
+                id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                dataset_id TEXT REFERENCES datasets(id) ON DELETE SET NULL, name TEXT NOT NULL,
+                variant TEXT, framework TEXT NOT NULL, weights_path TEXT NOT NULL, sha256 TEXT,
+                taxonomy_profile TEXT NOT NULL, class_map_sha256 TEXT, metadata_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )""")
+            conn.execute("CREATE INDEX idx_model_versions_project ON model_versions(project_id,created_at)")
+            conn.execute("""CREATE TABLE jobs (
+                id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                run_id TEXT REFERENCES runs(id) ON DELETE SET NULL, kind TEXT NOT NULL,
+                status TEXT NOT NULL CHECK(status IN ('queued','running','completed','failed','cancelled','interrupted')),
+                phase TEXT NOT NULL, message TEXT NOT NULL, progress_json TEXT NOT NULL,
+                request_json TEXT NOT NULL, result_json TEXT, error_json TEXT,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL, started_at TEXT, ended_at TEXT
+            )""")
+            conn.execute("CREATE INDEX idx_jobs_project_updated ON jobs(project_id,updated_at)")
+            conn.execute("CREATE INDEX idx_jobs_status ON jobs(status)")
+            conn.execute("""CREATE TABLE run_assets (
+                run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+                asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+                role TEXT NOT NULL DEFAULT 'input', metadata_json TEXT NOT NULL,
+                PRIMARY KEY(run_id,asset_id,role)
+            )""")
+            conn.execute("""CREATE TABLE exports (
+                id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                run_id TEXT REFERENCES runs(id) ON DELETE SET NULL,
+                job_id TEXT REFERENCES jobs(id) ON DELETE SET NULL,
+                export_type TEXT NOT NULL, path TEXT NOT NULL, sha256 TEXT,
+                metadata_json TEXT NOT NULL, created_at TEXT NOT NULL
+            )""")
+            conn.execute("CREATE INDEX idx_exports_project ON exports(project_id,created_at)")
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.execute("PRAGMA foreign_keys=ON")
+
+    @staticmethod
+    def _apply_v4(conn: sqlite3.Connection) -> None:
+        """Add persistent reviewer-created missed-issue annotations and history."""
+        with conn:
+            conn.execute("""CREATE TABLE IF NOT EXISTS review_annotations (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+                job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+                asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+                dataset_id TEXT REFERENCES datasets(id) ON DELETE SET NULL,
+                client_annotation_id TEXT NOT NULL,
+                model_index INTEGER NOT NULL CHECK(model_index BETWEEN 0 AND 40),
+                class_id INTEGER NOT NULL,
+                source_polygon_json TEXT NOT NULL,
+                coordinate_space TEXT NOT NULL,
+                source_width INTEGER NOT NULL CHECK(source_width > 0),
+                source_height INTEGER NOT NULL CHECK(source_height > 0),
+                sample_image_path TEXT NOT NULL,
+                sample_label_path TEXT NOT NULL,
+                notes TEXT NOT NULL DEFAULT '',
+                review_status TEXT NOT NULL CHECK(review_status IN ('confirmed','rejected','needs_review','unclassified')),
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(job_id,asset_id,client_annotation_id)
+            )""")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_review_annotations_project ON review_annotations(project_id,created_at)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_review_annotations_dataset ON review_annotations(dataset_id,created_at)")
+            conn.execute("""CREATE TABLE IF NOT EXISTS review_annotation_events (
+                id TEXT PRIMARY KEY,
+                annotation_id TEXT NOT NULL REFERENCES review_annotations(id) ON DELETE CASCADE,
+                action TEXT NOT NULL,
+                old_value_json TEXT,
+                new_value_json TEXT,
+                created_at TEXT NOT NULL
+            )""")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_review_annotation_events_annotation ON review_annotation_events(annotation_id,created_at)")
+
+    @staticmethod
+    def _apply_v5(conn: sqlite3.Connection) -> None:
+        """Add explicit dataset lineage and durable job-event history without rebuilding records."""
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute("""CREATE TABLE IF NOT EXISTS run_datasets (
+                run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+                dataset_id TEXT NOT NULL REFERENCES datasets(id) ON DELETE CASCADE,
+                role TEXT NOT NULL CHECK(role IN ('training','validation','source','reviewed_missed_issues','negative_samples','model_dataset')),
+                metadata_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY(run_id,dataset_id,role)
+            )""")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_run_datasets_dataset ON run_datasets(dataset_id,created_at)")
+            conn.execute("""CREATE TABLE IF NOT EXISTS job_events (
+                id TEXT PRIMARY KEY,
+                job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+                event_type TEXT NOT NULL,
+                status TEXT NOT NULL CHECK(status IN ('queued','running','completed','failed','cancelled','interrupted')),
+                phase TEXT NOT NULL,
+                message TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )""")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_job_events_job_created ON job_events(job_id,created_at,id)")
+
+            # Recover explicit dataset lineage for older training runs from the existing model registry.
+            lineage_rows = conn.execute(
+                "SELECT r.id AS run_id,m.dataset_id FROM runs r "
+                "JOIN model_versions m ON m.id=r.model_id "
+                "WHERE r.mode='training' AND m.dataset_id IS NOT NULL"
+            ).fetchall()
+            for row in lineage_rows:
+                conn.execute(
+                    "INSERT OR IGNORE INTO run_datasets(run_id,dataset_id,role,metadata_json,created_at) VALUES(?,?,?,?,?)",
+                    (row["run_id"], row["dataset_id"], "training", _json({"backfilled_from_model_registry": True}), _now()),
+                )
+
+            # Existing jobs receive a baseline snapshot; later transitions/progress are append-only events.
+            existing_jobs = conn.execute(
+                "SELECT id,status,phase,message,progress_json,created_at FROM jobs"
+            ).fetchall()
+            for row in existing_jobs:
+                if conn.execute("SELECT 1 FROM job_events WHERE job_id=? LIMIT 1", (row["id"],)).fetchone():
+                    continue
+                conn.execute(
+                    "INSERT INTO job_events(id,job_id,event_type,status,phase,message,payload_json,created_at) "
+                    "VALUES(?,?,?,?,?,?,?,?)",
+                    (str(uuid.uuid4()), row["id"], "migration_snapshot", row["status"], row["phase"],
+                     row["message"], row["progress_json"] or "{}", row["created_at"] or _now()),
+                )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
+    @staticmethod
+    def _apply_v6(conn: sqlite3.Connection) -> None:
+        """Add soft-retirement metadata without deleting detections or review history.
+
+        The migration is idempotent so an installation interrupted after ALTER TABLE
+        but before schema_migrations is committed can safely resume on next startup.
+        """
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            columns = {str(row["name"]) for row in conn.execute("PRAGMA table_info(detections)")}
+            if "retired_at" not in columns:
+                conn.execute("ALTER TABLE detections ADD COLUMN retired_at TEXT")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_detections_run_asset_active "
+                "ON detections(run_id,asset_id,retired_at)"
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
+    @staticmethod
+    def _append_job_event(
+        conn: sqlite3.Connection, job_id: str, event_type: str, status: str,
+        phase: str, message: str, payload: dict[str, Any] | None = None,
+        *, created_at: str | None = None,
+    ) -> None:
+        """Append a compact durable job event within the caller's transaction."""
+        conn.execute(
+            "INSERT INTO job_events(id,job_id,event_type,status,phase,message,payload_json,created_at) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            (str(uuid.uuid4()), job_id, str(event_type), str(status), str(phase), str(message),
+             _json(payload or {}), created_at or _now()),
+        )
+        event_count = conn.execute("SELECT COUNT(*) FROM job_events WHERE job_id=?", (job_id,)).fetchone()[0]
+        if int(event_count or 0) > 10000:
+            conn.execute(
+                "DELETE FROM job_events WHERE job_id=? AND id NOT IN ("
+                "SELECT id FROM job_events WHERE job_id=? ORDER BY created_at DESC,id DESC LIMIT 9000)",
+                (job_id, job_id),
+            )
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        # Prevent a restore from replacing the database while an application write
+        # transaction is active, and prevent new writes during the replacement.
+        with self.maintenance_lock:
+            conn = self.connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                yield conn
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+    def create_project(self, name: str, settings: dict[str, Any] | None = None) -> dict[str, Any]:
+        clean_name = str(name).strip()
+        if not clean_name or len(clean_name) > 160:
+            raise ValueError("Project name must contain 1..160 non-whitespace characters")
+        now = _now()
+        project = {"id": str(uuid.uuid4()), "name": clean_name, "profile": CURRENT_TAXONOMY_PROFILE,
+                   "settings": settings or {}, "created_at": now, "updated_at": now}
+        with self.transaction() as conn:
+            conn.execute("INSERT INTO projects(id,name,profile,settings_json,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+                         (project["id"], project["name"], project["profile"], _json(project["settings"]), now, now))
+        return project
+
+    def ensure_default_project(self) -> dict[str, Any]:
+        """Return a stable local workspace project for workflows started without a selected project."""
+        with self.transaction() as conn:
+            row = conn.execute("SELECT * FROM projects WHERE id=?", (DEFAULT_PROJECT_ID,)).fetchone()
+            if row is None:
+                now = _now()
+                settings = {"system_default": True, "purpose": "automatic local inference workspace"}
+                conn.execute("INSERT INTO projects(id,name,profile,settings_json,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+                             (DEFAULT_PROJECT_ID, "Local Workspace", CURRENT_TAXONOMY_PROFILE, _json(settings), now, now))
+                return {"id": DEFAULT_PROJECT_ID, "name": "Local Workspace", "profile": CURRENT_TAXONOMY_PROFILE,
+                        "settings": settings, "created_at": now, "updated_at": now}
+            return {"id": row["id"], "name": row["name"], "profile": row["profile"],
+                    "settings": _load(row["settings_json"], {}), "created_at": row["created_at"], "updated_at": row["updated_at"]}
+
+    def list_projects(self) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute("SELECT * FROM projects ORDER BY created_at DESC").fetchall()
+        return [{"id": r["id"], "name": r["name"], "profile": r["profile"],
+                 "settings": _load(r["settings_json"], {}), "created_at": r["created_at"],
+                 "updated_at": r["updated_at"]} for r in rows]
+
+    def create_run(self, project_id: str, mode: str, config: dict[str, Any], model_id: str | None = None) -> str:
+        allowed = {"ortho_only", "hybrid_ortho_frames", "images_only_batch", "training"}
+        if mode not in allowed:
+            raise ValueError(f"Unsupported run mode: {mode}")
+        run_id = str(uuid.uuid4())
+        now = _now()
+        with self.transaction() as conn:
+            exists = conn.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone()
+            if not exists:
+                raise StoreError(f"Unknown project: {project_id}")
+            conn.execute("INSERT INTO runs(id,project_id,mode,model_id,status,config_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
+                         (run_id, project_id, mode, model_id, "queued", _json(config), now, now))
+        return run_id
+
+    @staticmethod
+    def _file_sha256(path: str | Path, chunk_size: int = 1024 * 1024) -> str | None:
+        candidate = Path(path)
+        if not candidate.is_file():
+            return None
+        digest = hashlib.sha256()
+        with candidate.open("rb") as stream:
+            while chunk := stream.read(chunk_size):
+                digest.update(chunk)
+        return digest.hexdigest()
+
+    def register_dataset(self, project_id: str, name: str, path: str | Path, *,
+                         taxonomy_profile: str = CURRENT_TAXONOMY_PROFILE,
+                         sha256: str | None = None, summary: dict[str, Any] | None = None) -> str:
+        """Register dataset metadata and a path; dataset files remain outside SQLite."""
+        clean_name = str(name).strip() or Path(path).name or "Dataset"
+        resolved = str(Path(path).expanduser().resolve())
+        if not Path(resolved).exists():
+            raise StoreError(f"Dataset path does not exist: {resolved}")
+        digest = str(sha256 or "").strip() or (self._file_sha256(resolved) if Path(resolved).is_file() else None)
+        now = _now()
+        with self.transaction() as conn:
+            if conn.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone() is None:
+                raise StoreError(f"Unknown project: {project_id}")
+            row = conn.execute("SELECT id FROM datasets WHERE project_id=? AND path=? ORDER BY created_at DESC LIMIT 1",
+                               (project_id, resolved)).fetchone()
+            if row:
+                conn.execute("UPDATE datasets SET name=?,sha256=?,taxonomy_profile=?,summary_json=?,updated_at=? WHERE id=?",
+                             (clean_name, digest, taxonomy_profile, _json(summary or {}), now, row["id"]))
+                return str(row["id"])
+            dataset_id = str(uuid.uuid4())
+            conn.execute("INSERT INTO datasets(id,project_id,name,path,sha256,taxonomy_profile,summary_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                         (dataset_id, project_id, clean_name, resolved, digest, taxonomy_profile,
+                          _json(summary or {}), now, now))
+            return dataset_id
+
+    def link_run_dataset(self, run_id: str, dataset_id: str, *, role: str = "training",
+                         metadata: dict[str, Any] | None = None) -> None:
+        """Attach a dataset to a run with a validated, queryable lineage role."""
+        allowed_roles = {"training", "validation", "source", "reviewed_missed_issues",
+                         "negative_samples", "model_dataset"}
+        if role not in allowed_roles:
+            raise ValueError(f"Unsupported run/dataset lineage role: {role}")
+        now = _now()
+        with self.transaction() as conn:
+            run = conn.execute("SELECT project_id FROM runs WHERE id=?", (run_id,)).fetchone()
+            dataset = conn.execute("SELECT project_id FROM datasets WHERE id=?", (dataset_id,)).fetchone()
+            if run is None:
+                raise StoreError(f"Unknown run: {run_id}")
+            if dataset is None:
+                raise StoreError(f"Unknown dataset: {dataset_id}")
+            if run["project_id"] != dataset["project_id"]:
+                raise StoreError("A run can only link datasets belonging to the same project")
+            conn.execute(
+                "INSERT INTO run_datasets(run_id,dataset_id,role,metadata_json,created_at) VALUES(?,?,?,?,?) "
+                "ON CONFLICT(run_id,dataset_id,role) DO UPDATE SET metadata_json=excluded.metadata_json",
+                (run_id, dataset_id, role, _json(metadata or {}), now),
+            )
+
+    def register_model_version(self, project_id: str, name: str, weights_path: str | Path, *,
+                               framework: str, variant: str | None = None, dataset_id: str | None = None,
+                               taxonomy_profile: str = CURRENT_TAXONOMY_PROFILE,
+                               class_map_sha256: str | None = None, sha256: str | None = None,
+                               metadata: dict[str, Any] | None = None) -> str:
+        """Register a model artifact using its verified file hash and stable lineage metadata."""
+        resolved_path = Path(weights_path).expanduser().resolve(strict=True)
+        if not resolved_path.is_file():
+            raise StoreError(f"Model artifact does not exist: {resolved_path}")
+        clean_name = str(name).strip()
+        clean_framework = str(framework).strip()
+        if not clean_name or not clean_framework:
+            raise ValueError("Model name and framework are required")
+        computed_digest = self._file_sha256(resolved_path)
+        supplied_digest = str(sha256 or "").strip().lower() or None
+        if supplied_digest and computed_digest and supplied_digest != computed_digest:
+            raise StoreError("Model checkpoint checksum does not match the file on disk")
+        digest = computed_digest or supplied_digest
+        new_metadata = dict(metadata or {})
+        now = _now()
+        with self.transaction() as conn:
+            if conn.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone() is None:
+                raise StoreError(f"Unknown project: {project_id}")
+            if dataset_id and conn.execute(
+                "SELECT 1 FROM datasets WHERE id=? AND project_id=?", (dataset_id, project_id)
+            ).fetchone() is None:
+                raise StoreError(f"Dataset {dataset_id} does not belong to project {project_id}")
+            existing = conn.execute(
+                "SELECT * FROM model_versions WHERE project_id=? AND weights_path=? "
+                "AND COALESCE(sha256,'')=COALESCE(?,'') ORDER BY created_at DESC LIMIT 1",
+                (project_id, str(resolved_path), digest),
+            ).fetchone()
+            if existing:
+                if existing["taxonomy_profile"] != taxonomy_profile:
+                    raise StoreError("The same model artifact is already registered with a different taxonomy profile")
+                existing_class_hash = existing["class_map_sha256"]
+                if existing_class_hash and class_map_sha256 and existing_class_hash != class_map_sha256:
+                    raise StoreError("The same model artifact is already registered with a different class-map hash")
+                if existing["framework"] != clean_framework:
+                    raise StoreError("The same model artifact cannot be registered under a different framework")
+                stored_metadata = _load(existing["metadata_json"], {})
+                stored_metadata = stored_metadata if isinstance(stored_metadata, dict) else {}
+                merged = {**stored_metadata, **new_metadata}
+                for plural, singular in (("training_run_ids", "training_run_id"),
+                                         ("training_job_ids", "training_job_id"),
+                                         ("dataset_ids", "dataset_id")):
+                    history = list(stored_metadata.get(plural) or [])
+                    for candidate in (stored_metadata.get(singular), new_metadata.get(singular),
+                                      stored_metadata.get(plural), new_metadata.get(plural)):
+                        values = candidate if isinstance(candidate, list) else [candidate]
+                        for value in values:
+                            if value is not None and str(value) not in {str(item) for item in history}:
+                                history.append(str(value))
+                    if history:
+                        merged[plural] = history
+                conn.execute(
+                    "UPDATE model_versions SET metadata_json=?,dataset_id=COALESCE(dataset_id,?),"
+                    "class_map_sha256=COALESCE(class_map_sha256,?) WHERE id=?",
+                    (_json(merged), dataset_id, class_map_sha256, existing["id"]),
+                )
+                return str(existing["id"])
+            model_id = str(uuid.uuid4())
+            conn.execute(
+                "INSERT INTO model_versions(id,project_id,dataset_id,name,variant,framework,weights_path,sha256,"
+                "taxonomy_profile,class_map_sha256,metadata_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (model_id, project_id, dataset_id, clean_name, variant, clean_framework, str(resolved_path),
+                 digest, taxonomy_profile, class_map_sha256, _json(new_metadata), now),
+            )
+            return model_id
+
+    def link_run_model(self, run_id: str, model_id: str, *, output_path: str | Path | None = None) -> None:
+        with self.transaction() as conn:
+            run = conn.execute("SELECT project_id FROM runs WHERE id=?", (run_id,)).fetchone()
+            model = conn.execute("SELECT project_id FROM model_versions WHERE id=?", (model_id,)).fetchone()
+            if run is None:
+                raise StoreError(f"Unknown run: {run_id}")
+            if model is None:
+                raise StoreError(f"Unknown model version: {model_id}")
+            if run["project_id"] != model["project_id"]:
+                raise StoreError("A run can only link model versions belonging to the same project")
+            fields = ["model_id=?", "updated_at=?"]
+            values: list[Any] = [model_id, _now()]
+            if output_path is not None:
+                fields.append("output_path=?")
+                values.append(str(Path(output_path).expanduser().resolve()))
+            values.append(run_id)
+            conn.execute(f"UPDATE runs SET {','.join(fields)} WHERE id=?", values)
+
+    def list_project_records(self, project_id: str, record_type: str) -> list[dict[str, Any]]:
+        """List project datasets, model versions, jobs, runs or exports with decoded metadata."""
+        table_columns = {
+            "datasets": ("datasets", "summary_json"),
+            "models": ("model_versions", "metadata_json"),
+            "jobs": ("jobs", "progress_json"),
+            "runs": ("runs", "config_json"),
+            "exports": ("exports", "metadata_json"),
+            "run_datasets": ("run_datasets", "metadata_json"),
+        }
+        if record_type not in table_columns:
+            raise ValueError(f"Unsupported project record type: {record_type}")
+        table, json_column = table_columns[record_type]
+        with self.connect() as conn:
+            if conn.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone() is None:
+                raise StoreError(f"Unknown project: {project_id}")
+            if record_type == "run_datasets":
+                rows = conn.execute(
+                    "SELECT rd.* FROM run_datasets rd JOIN runs r ON r.id=rd.run_id "
+                    "WHERE r.project_id=? ORDER BY rd.created_at DESC", (project_id,)
+                ).fetchall()
+            else:
+                rows = conn.execute(f"SELECT * FROM {table} WHERE project_id=? ORDER BY created_at DESC", (project_id,)).fetchall()
+        output = []
+        for row in rows:
+            item = dict(row)
+            decoded = _load(item.pop(json_column), {})
+            if record_type == "datasets":
+                item["summary"] = decoded
+            elif record_type == "models":
+                item["metadata"] = decoded
+            elif record_type == "jobs":
+                item["progress"] = decoded
+                item["request"] = _load(item.pop("request_json", None), {})
+                item["result"] = _load(item.pop("result_json", None))
+                item["error"] = _load(item.pop("error_json", None))
+            elif record_type == "runs":
+                item["config"] = decoded
+                item["error"] = _load(item.pop("error_json", None))
+            elif record_type == "run_datasets":
+                item["metadata"] = decoded
+            else:
+                item["metadata"] = decoded
+            output.append(item)
+        return output
+
+    def create_job(self, job_id: str, project_id: str, run_id: str | None, kind: str,
+                   request: dict[str, Any], *, phase: str = "queued", message: str = "Queued") -> None:
+        now = _now()
+        with self.transaction() as conn:
+            project = conn.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone()
+            if project is None:
+                raise StoreError(f"Unknown project: {project_id}")
+            if run_id:
+                run = conn.execute("SELECT project_id FROM runs WHERE id=?", (run_id,)).fetchone()
+                if run is None or run["project_id"] != project_id:
+                    raise StoreError("The job run must belong to the selected project")
+            conn.execute(
+                "INSERT INTO jobs(id,project_id,run_id,kind,status,phase,message,progress_json,request_json,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (job_id, project_id, run_id, kind, "queued", phase, message, "{}", _json(request), now, now),
+            )
+            self._append_job_event(conn, job_id, "created", "queued", phase, message, {"kind": kind}, created_at=now)
+
+    def create_training_run_job_if_idle(self, job_id: str, project_id: str,
+                                        request: dict[str, Any]) -> str:
+        """Atomically reserve the single training slot and create its run/job records."""
+        now = _now()
+        run_id = str(uuid.uuid4())
+        with self.transaction() as conn:
+            active = conn.execute(
+                "SELECT id,kind FROM jobs WHERE kind IN ('training','inference') "
+                "AND status IN ('queued','running') ORDER BY created_at DESC LIMIT 1"
+            ).fetchone()
+            if active:
+                raise StoreError(f"Accelerator is reserved by {active['kind']} job {active['id']}.")
+            if not conn.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
+                raise StoreError(f"Unknown project: {project_id}")
+            conn.execute(
+                "INSERT INTO runs(id,project_id,mode,model_id,status,config_json,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (run_id, project_id, "training", None, "queued", _json(request), now, now),
+            )
+            conn.execute(
+                "INSERT INTO jobs(id,project_id,run_id,kind,status,phase,message,progress_json,request_json,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (job_id, project_id, run_id, "training", "queued", "queued",
+                 "Training worker queued…", "{}", _json(request), now, now),
+            )
+            self._append_job_event(conn, job_id, "created", "queued", "queued", "Training worker queued…", {"kind": "training"}, created_at=now)
+        return run_id
+
+    def create_inference_run_job_if_idle(self, job_id: str, project_id: str, mode: str,
+                                         model_id: str | None, request: dict[str, Any]) -> str:
+        """Atomically reserve the shared accelerator slot and create inference run/job records."""
+        now = _now()
+        run_id = str(uuid.uuid4())
+        with self.transaction() as conn:
+            active = conn.execute(
+                "SELECT id,kind FROM jobs WHERE kind IN ('training','inference') "
+                "AND status IN ('queued','running') ORDER BY created_at DESC LIMIT 1"
+            ).fetchone()
+            if active:
+                raise StoreError(f"Accelerator is reserved by {active['kind']} job {active['id']}.")
+            if not conn.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
+                raise StoreError(f"Unknown project: {project_id}")
+            conn.execute(
+                "INSERT INTO runs(id,project_id,mode,model_id,status,config_json,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (run_id, project_id, mode, model_id, "queued", _json(request), now, now),
+            )
+            conn.execute(
+                "INSERT INTO jobs(id,project_id,run_id,kind,status,phase,message,progress_json,request_json,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (job_id, project_id, run_id, "inference", "queued", "queued",
+                 "Inference worker queued…", "{}", _json(request), now, now),
+            )
+            self._append_job_event(conn, job_id, "created", "queued", "queued", "Inference worker queued…", {"kind": "inference", "mode": mode}, created_at=now)
+        return run_id
+
+    def attach_worker_process(self, job_id: str, worker_type: str, pid: int,
+                              identity: str | None, *, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Persist child-process identity without overwriting a fast worker's state.
+
+        The worker may update or even finish its job between Popen() and the
+        parent's first database write. This method merges process metadata and
+        only changes queued jobs to running, never regressing a terminal state.
+        """
+        now = _now()
+        with self.transaction() as conn:
+            row = conn.execute(
+                "SELECT run_id,status,progress_json FROM jobs WHERE id=?", (job_id,)
+            ).fetchone()
+            if row is None:
+                raise StoreError(f"Unknown job: {job_id}")
+            progress = _load(row["progress_json"], {})
+            if not isinstance(progress, dict):
+                progress = {}
+            progress.update(metadata or {})
+            progress.update({
+                "worker_type": str(worker_type),
+                "worker_pid": int(pid),
+                "worker_identity": identity,
+                "worker_attached_utc": now,
+            })
+            if row["status"] == "queued":
+                conn.execute(
+                    "UPDATE jobs SET status='running',phase='worker_starting',"
+                    "message='Isolated worker process started.',progress_json=?,updated_at=?,started_at=COALESCE(started_at,?) WHERE id=?",
+                    (_json(progress), now, now, job_id),
+                )
+                if row["run_id"]:
+                    conn.execute("UPDATE runs SET status='running',updated_at=? WHERE id=?", (now, row["run_id"]))
+            else:
+                conn.execute("UPDATE jobs SET progress_json=?,updated_at=? WHERE id=?",
+                             (_json(progress), now, job_id))
+            current = conn.execute("SELECT status,phase,message FROM jobs WHERE id=?", (job_id,)).fetchone()
+            self._append_job_event(
+                conn, job_id, "worker_attached", current["status"], current["phase"], current["message"],
+                {"worker_type": worker_type, "worker_pid": int(pid), "worker_identity": identity}, created_at=now,
+            )
+            return {"job_id": job_id, "status": row["status"], "progress": progress}
+
+    def update_job(self, job_id: str, **updates: Any) -> None:
+        """Persist a valid job transition and append its lifecycle/progress event."""
+        now = _now()
+        allowed = {"status", "phase", "message", "progress", "result", "error"}
+        unknown = set(updates) - allowed
+        if unknown:
+            raise ValueError(f"Unsupported job fields: {sorted(unknown)}")
+        valid_statuses = {"queued", "running", "completed", "failed", "cancelled", "interrupted"}
+        terminal_statuses = {"completed", "failed", "cancelled", "interrupted"}
+        with self.transaction() as conn:
+            current = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+            if current is None:
+                raise StoreError(f"Unknown job: {job_id}")
+            old_status = str(current["status"])
+            new_status = str(updates.get("status", old_status))
+            if new_status not in valid_statuses:
+                raise StoreError(f"Unsupported job status: {new_status}")
+            if old_status in terminal_statuses and new_status != old_status:
+                raise StoreError(f"Terminal job {job_id} cannot transition from {old_status} to {new_status}")
+            if old_status == "queued" and new_status not in {"queued", "running", "completed", "failed", "cancelled", "interrupted"}:
+                raise StoreError(f"Invalid job transition: {old_status} -> {new_status}")
+            if old_status == "running" and new_status not in {"running", "completed", "failed", "cancelled", "interrupted"}:
+                raise StoreError(f"Invalid job transition: {old_status} -> {new_status}")
+            if old_status in terminal_statuses and "status" not in updates:
+                # Ignore late progress from a worker after the final state is durable.
+                return
+
+            fields: dict[str, Any] = {"updated_at": now}
+            for key, value in updates.items():
+                if key == "progress":
+                    fields["progress_json"] = _json(value or {})
+                elif key == "result":
+                    fields["result_json"] = _json(value) if value is not None else None
+                elif key == "error":
+                    fields["error_json"] = _json(value) if value is not None else None
+                elif key in {"status", "phase", "message"}:
+                    fields[key] = str(value)
+            if new_status == "running" and not current["started_at"]:
+                fields["started_at"] = now
+            if new_status in terminal_statuses:
+                fields["ended_at"] = current["ended_at"] or now
+            assignments = ",".join(f"{name}=?" for name in fields)
+            conn.execute(f"UPDATE jobs SET {assignments} WHERE id=?", (*fields.values(), job_id))
+
+            if current["run_id"]:
+                run_fields = ["updated_at=?"]
+                run_values: list[Any] = [now]
+                if "status" in updates:
+                    run_fields.append("status=?")
+                    run_values.append(new_status)
+                if "error" in updates:
+                    run_fields.append("error_json=?")
+                    run_values.append(_json(updates["error"]) if updates["error"] is not None else None)
+                run_values.append(current["run_id"])
+                conn.execute(f"UPDATE runs SET {','.join(run_fields)} WHERE id=?", run_values)
+
+            event_type = ("status_changed" if new_status != old_status else
+                          "progress" if "progress" in updates else "updated")
+            event_payload = {key: value for key, value in updates.items() if key != "result"}
+            if "result" in updates:
+                result = updates.get("result")
+                event_payload["result_summary"] = ({
+                    "asset_count": result.get("asset_count"),
+                    "detection_count": result.get("detection_count"),
+                    "persisted_detection_count": result.get("persisted_detection_count"),
+                } if isinstance(result, dict) else {"present": result is not None})
+            self._append_job_event(
+                conn, job_id, event_type, new_status,
+                str(updates.get("phase", current["phase"])),
+                str(updates.get("message", current["message"])), event_payload, created_at=now,
+            )
+
+    def get_job_events(self, job_id: str, *, limit: int = 1000) -> list[dict[str, Any]]:
+        """Return the bounded chronological lifecycle/progress history for one job."""
+        bounded_limit = max(1, min(int(limit), 5000))
+        with self.connect() as conn:
+            if conn.execute("SELECT 1 FROM jobs WHERE id=?", (job_id,)).fetchone() is None:
+                raise StoreError(f"Unknown job: {job_id}")
+            rows = conn.execute(
+                "SELECT id,event_type,status,phase,message,payload_json,created_at "
+                "FROM job_events WHERE job_id=? ORDER BY created_at DESC,id DESC LIMIT ?",
+                (job_id, bounded_limit),
+            ).fetchall()
+        events = [{"id": row["id"], "event_type": row["event_type"], "status": row["status"],
+                   "phase": row["phase"], "message": row["message"],
+                   "payload": _load(row["payload_json"], {}), "created_at": row["created_at"]}
+                  for row in rows]
+        return list(reversed(events))
+
+    def get_run(self, run_id: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
+        if row is None:
+            return None
+        return {"id": row["id"], "project_id": row["project_id"], "mode": row["mode"],
+                "model_id": row["model_id"], "status": row["status"],
+                "config": _load(row["config_json"], {}), "output_path": row["output_path"],
+                "error": _load(row["error_json"]), "created_at": row["created_at"],
+                "updated_at": row["updated_at"]}
+
+    def get_model_version(self, model_id: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM model_versions WHERE id=?", (model_id,)).fetchone()
+        if row is None:
+            return None
+        item = dict(row)
+        item["metadata"] = _load(item.pop("metadata_json"), {})
+        return item
+
+    def get_run_lineage(self, run_id: str) -> dict[str, Any] | None:
+        """Return the persistent run, dataset, model, job and export relationships."""
+        with self.connect() as conn:
+            run = conn.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
+            if run is None:
+                return None
+            datasets = conn.execute(
+                "SELECT rd.*,d.name AS dataset_name,d.path AS dataset_path,d.sha256 AS dataset_sha256 "
+                "FROM run_datasets rd JOIN datasets d ON d.id=rd.dataset_id "
+                "WHERE rd.run_id=? ORDER BY rd.created_at,rd.dataset_id", (run_id,)
+            ).fetchall()
+            model = conn.execute("SELECT * FROM model_versions WHERE id=?", (run["model_id"],)).fetchone() if run["model_id"] else None
+            jobs = conn.execute(
+                "SELECT id,kind,status,phase,message,created_at,updated_at,started_at,ended_at "
+                "FROM jobs WHERE run_id=? ORDER BY created_at,id", (run_id,)
+            ).fetchall()
+            exports = conn.execute(
+                "SELECT id,job_id,export_type,path,sha256,metadata_json,created_at "
+                "FROM exports WHERE run_id=? ORDER BY created_at,id", (run_id,)
+            ).fetchall()
+            detection_counts = conn.execute(
+                "SELECT COUNT(*) AS total, "
+                "SUM(CASE WHEN retired_at IS NULL THEN 1 ELSE 0 END) AS active, "
+                "SUM(CASE WHEN retired_at IS NOT NULL THEN 1 ELSE 0 END) AS retired "
+                "FROM detections WHERE run_id=?", (run_id,)
+            ).fetchone()
+        model_payload = None
+        if model is not None:
+            model_payload = dict(model)
+            model_payload["metadata"] = _load(model_payload.pop("metadata_json"), {})
+        return {
+            "run": {"id": run["id"], "project_id": run["project_id"], "mode": run["mode"],
+                    "status": run["status"], "model_id": run["model_id"],
+                    "config": _load(run["config_json"], {}), "output_path": run["output_path"],
+                    "error": _load(run["error_json"]), "created_at": run["created_at"],
+                    "updated_at": run["updated_at"]},
+            "datasets": [{**dict(row), "metadata": _load(row["metadata_json"], {})} for row in datasets],
+            "model": model_payload,
+            "jobs": [dict(row) for row in jobs],
+            "detections": {"total": int(detection_counts["total"] or 0),
+                           "active": int(detection_counts["active"] or 0),
+                           "retired": int(detection_counts["retired"] or 0)},
+            "exports": [{**dict(row), "metadata": _load(row["metadata_json"], {})} for row in exports],
+        }
+
+    def get_job(self, job_id: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+        if row is None:
+            return None
+        result = _load(row["result_json"])
+        # The detection rows are authoritative for reviewer edits. Rehydrate the
+        # file-like result document so a restart never restores stale review badges.
+        if isinstance(result, dict) and row["run_id"]:
+            with self.connect() as conn:
+                review_rows = conn.execute(
+                    "SELECT id,review_status,notes FROM detections WHERE run_id=?", (row["run_id"],)
+                ).fetchall()
+            review_by_id = {item["id"]: item for item in review_rows}
+            for asset in result.get("assets") or []:
+                for detection in asset.get("detections") or []:
+                    latest = review_by_id.get(str(detection.get("id")))
+                    if latest:
+                        detection["review_status"] = latest["review_status"]
+                        detection["notes"] = latest["notes"]
+        return {"job_id": row["id"], "run_id": row["run_id"], "project_id": row["project_id"],
+                "kind": row["kind"], "status": row["status"], "phase": row["phase"], "message": row["message"],
+                "progress": _load(row["progress_json"], {}), "request": _load(row["request_json"], {}),
+                "result": result, "error": _load(row["error_json"]),
+                "created_at": row["created_at"], "updated_at": row["updated_at"],
+                "started_at": row["started_at"], "ended_at": row["ended_at"]}
+
+    @staticmethod
+    def _pid_is_running(pid: Any) -> bool:
+        """Return True only when an OS process with this PID is still reachable."""
+        try:
+            value = int(pid)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        if value <= 0:
+            return False
+        try:
+            os.kill(value, 0)
+            return True
+        except OSError as exc:
+            if exc.errno == errno.EPERM:
+                return True
+            return False
+
+    def recover_interrupted_jobs(self) -> int:
+        """Mark abandoned in-process jobs interrupted, but retain live child workers."""
+        now = _now()
+        interrupted = []
+        with self.transaction() as conn:
+            rows = conn.execute(
+                "SELECT id,run_id,progress_json FROM jobs WHERE status IN ('queued','running')"
+            ).fetchall()
+            for row in rows:
+                progress = _load(row["progress_json"], {})
+                worker_type = str(progress.get("worker_type", "")) if isinstance(progress, dict) else ""
+                worker_pid = progress.get("worker_pid") if isinstance(progress, dict) else None
+                worker_identity = progress.get("worker_identity") if isinstance(progress, dict) else None
+                # Only a process whose OS creation identity still matches the
+                # persisted worker may survive an API restart. This prevents a
+                # recycled PID from making an abandoned job appear active.
+                keep_live_worker = False
+                if worker_type in {"training_process", "inference_process"} and self._pid_is_running(worker_pid):
+                    if isinstance(worker_identity, str) and worker_identity:
+                        current_identity = process_identity_for_pid(worker_pid)
+                        keep_live_worker = bool(current_identity and current_identity == worker_identity)
+                    else:
+                        # Backward compatibility for pre-identity jobs. Their PID
+                        # is the only available evidence, so retain the old check.
+                        keep_live_worker = True
+                        if isinstance(progress, dict):
+                            progress["recovery_identity"] = "legacy_pid_only"
+                            conn.execute("UPDATE jobs SET progress_json=? WHERE id=?", (_json(progress), row["id"]))
+                if keep_live_worker:
+                    continue
+                interrupted.append(row)
+            for row in interrupted:
+                conn.execute(
+                    "UPDATE jobs SET status='interrupted',phase='interrupted',"
+                    "message='Application restarted and the recorded worker process is no longer the same live process.',updated_at=?,ended_at=? WHERE id=?",
+                    (now, now, row["id"]),
+                )
+                if row["run_id"]:
+                    conn.execute("UPDATE runs SET status='interrupted',updated_at=? WHERE id=?",
+                                 (now, row["run_id"]))
+                self._append_job_event(
+                    conn, row["id"], "recovered_interrupted", "interrupted", "interrupted",
+                    "Application restarted and the recorded worker process is no longer the same live process.",
+                    {"recovered_at": now}, created_at=now,
+                )
+        return len(interrupted)
+
+    def get_latest_active_job(self, kind: str) -> dict[str, Any] | None:
+        """Return the newest queued/running job of the requested worker kind."""
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT id FROM jobs WHERE kind=? AND status IN ('queued','running') ORDER BY created_at DESC LIMIT 1",
+                (str(kind),),
+            ).fetchone()
+        return self.get_job(row["id"]) if row else None
+
+    def register_asset(self, project_id: str, asset: dict[str, Any]) -> str:
+        path = str(asset.get("asset_path") or asset.get("path") or "").strip()
+        if not path:
+            raise ValueError("Asset path is required")
+        digest = str(asset.get("sha256") or "").strip() or None
+        now = _now()
+        metadata = {k: v for k, v in asset.items() if k not in {"asset_path", "path", "sha256", "asset_id", "detections"}}
+        with self.transaction() as conn:
+            if digest:
+                row = conn.execute("SELECT id FROM assets WHERE project_id=? AND sha256=?", (project_id, digest)).fetchone()
+            else:
+                row = conn.execute("SELECT id FROM assets WHERE project_id=? AND path=? AND sha256 IS NULL", (project_id, path)).fetchone()
+            if row:
+                asset_id = row["id"]
+                conn.execute("UPDATE assets SET metadata_json=? WHERE id=?", (_json(metadata), asset_id))
+                return asset_id
+            asset_id = str(uuid.uuid4())
+            kind = "raster" if str(asset.get("source_type", "")).lower().find("ortho") >= 0 else "image"
+            calibration_state = "available" if asset.get("crs") or asset.get("registration_status") == "registered" else "unknown"
+            conn.execute("INSERT INTO assets(id,project_id,path,sha256,kind,metadata_json,calibration_state,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                         (asset_id, project_id, path, digest, kind, _json(metadata), calibration_state, now))
+            return asset_id
+
+    def link_run_asset(self, run_id: str, asset_id: str, role: str, metadata: dict[str, Any] | None = None) -> None:
+        with self.transaction() as conn:
+            run = conn.execute("SELECT project_id FROM runs WHERE id=?", (run_id,)).fetchone()
+            asset = conn.execute("SELECT project_id FROM assets WHERE id=?", (asset_id,)).fetchone()
+            if run is None or asset is None:
+                raise StoreError("Both run and asset must exist before they can be linked")
+            if run["project_id"] != asset["project_id"]:
+                raise StoreError("A run can only link assets belonging to the same project")
+            conn.execute(
+                "INSERT INTO run_assets(run_id,asset_id,role,metadata_json) VALUES(?,?,?,?) "
+                "ON CONFLICT(run_id,asset_id,role) DO UPDATE SET metadata_json=excluded.metadata_json",
+                (run_id, asset_id, str(role), _json(metadata or {})),
+            )
+
+    def persist_inference_result(self, job_id: str, result: dict[str, Any]) -> int:
+        """Idempotently persist detections without erasing reviewer decisions or audit events."""
+        if not isinstance(result, dict) or not isinstance(result.get("assets"), list):
+            raise StoreError("Inference result must contain an assets list")
+        if not result["assets"]:
+            # This method reconciles a full authoritative snapshot. An empty payload
+            # is more likely a failed/truncated worker response than an intentional
+            # zero-asset run, and must never retire every saved detection.
+            raise StoreError("Inference result snapshot contains no assets; refusing detection reconciliation")
+        saved = 0
+        now = _now()
+        seen_detection_ids: set[str] = set()
+        valid_review_states = {"pending", "approved", "rejected", "needs_review", "confirmed", "unclassified"}
+        with self.transaction() as conn:
+            job = conn.execute(
+                "SELECT id,project_id,run_id,kind,status FROM jobs WHERE id=?", (job_id,)
+            ).fetchone()
+            if job is None or job["kind"] != "inference" or not job["run_id"]:
+                raise StoreError(f"Inference job is not linked to a run: {job_id}")
+            if job["status"] not in {"queued", "running", "completed"}:
+                raise StoreError(f"Cannot persist inference results for a {job['status']} job")
+            run_id, project_id = job["run_id"], job["project_id"]
+            # A full inference result is a snapshot of the current detection set. Use a
+            # temp table instead of a large NOT IN parameter list (solar sites can exceed
+            # SQLite's host-parameter limit by many thousands of detections).
+            conn.execute("CREATE TEMP TABLE IF NOT EXISTS current_detection_ids (id TEXT PRIMARY KEY)")
+            conn.execute("DELETE FROM temp.current_detection_ids")
+            run = conn.execute("SELECT project_id FROM runs WHERE id=?", (run_id,)).fetchone()
+            if run is None or run["project_id"] != project_id:
+                raise StoreError("Inference job and run project lineage is inconsistent")
+
+            for asset in result["assets"]:
+                if not isinstance(asset, dict):
+                    raise StoreError("Inference result contains an invalid asset record")
+                raw_path = str(asset.get("asset_path") or asset.get("path") or "").strip()
+                if not raw_path:
+                    raise StoreError("Inference result contains an asset without a path")
+                asset_path = str(Path(raw_path).expanduser().resolve())
+                digest = str(asset.get("sha256") or "").strip() or None
+                if digest:
+                    existing = conn.execute(
+                        "SELECT id FROM assets WHERE project_id=? AND sha256=?", (project_id, digest)
+                    ).fetchone()
+                else:
+                    existing = conn.execute(
+                        "SELECT id FROM assets WHERE project_id=? AND path=? AND sha256 IS NULL",
+                        (project_id, asset_path),
+                    ).fetchone()
+                metadata = {key: value for key, value in asset.items()
+                            if key not in {"asset_path", "path", "sha256", "asset_id", "detections"}}
+                calibration_state = (
+                    "available" if asset.get("crs") or asset.get("registration_status") == "registered"
+                    else "unknown"
+                )
+                if existing:
+                    db_asset_id = existing["id"]
+                    conn.execute(
+                        "UPDATE assets SET path=?,metadata_json=?,calibration_state=? WHERE id=?",
+                        (asset_path, _json(metadata), calibration_state, db_asset_id),
+                    )
+                else:
+                    db_asset_id = str(uuid.uuid4())
+                    kind = "raster" if "ortho" in str(asset.get("source_type", "")).lower() else "image"
+                    conn.execute(
+                        "INSERT INTO assets(id,project_id,path,sha256,kind,metadata_json,calibration_state,created_at) "
+                        "VALUES(?,?,?,?,?,?,?,?)",
+                        (db_asset_id, project_id, asset_path, digest, kind, _json(metadata), calibration_state, now),
+                    )
+
+                role = "detail" if asset.get("detail_only") else "inference_input"
+                run_asset_metadata = {
+                    "display_asset_id": asset.get("asset_id"),
+                    "coordinate_space": asset.get("coordinate_space"),
+                    "source_type": asset.get("source_type"),
+                    "registration_status": asset.get("registration_status"),
+                    "registration_method": asset.get("registration_method"),
+                    "registration_inliers": asset.get("registration_inliers"),
+                    "registration_matches": asset.get("registration_matches"),
+                    "registration_inlier_ratio": asset.get("registration_inlier_ratio"),
+                    "registration_error": asset.get("registration_error"),
+                    "registration_message": asset.get("registration_message"),
+                    "crs": asset.get("crs"),
+                    "transform": asset.get("transform"),
+                    "width": asset.get("width"),
+                    "height": asset.get("height"),
+                }
+                conn.execute(
+                    "INSERT INTO run_assets(run_id,asset_id,role,metadata_json) VALUES(?,?,?,?) "
+                    "ON CONFLICT(run_id,asset_id,role) DO UPDATE SET metadata_json=excluded.metadata_json",
+                    (run_id, db_asset_id, role, _json(run_asset_metadata)),
+                )
+
+                detections = asset.get("detections") or []
+                if not isinstance(detections, list):
+                    raise StoreError("Inference asset detections must be a list")
+                for detection in detections:
+                    if not isinstance(detection, dict):
+                        raise StoreError("Inference result contains an invalid detection record")
+                    detection_id = str(detection.get("id") or "").strip()
+                    if not detection_id or len(detection_id) > 200:
+                        raise StoreError("Inference detection identifier is missing or too long")
+                    if detection_id in seen_detection_ids:
+                        raise StoreError(f"Duplicate detection identifier in inference result: {detection_id}")
+                    seen_detection_ids.add(detection_id)
+                    conn.execute(
+                        "INSERT OR IGNORE INTO temp.current_detection_ids(id) VALUES(?)",
+                        (detection_id,),
+                    )
+
+                    index = int(detection.get("class_index", -1))
+                    class_id = int(detection.get("class_id", -1))
+                    confidence = float(detection.get("confidence", -1))
+                    if not 0 <= index <= 40 or class_id < 0 or not 0.0 <= confidence <= 1.0:
+                        raise StoreError(f"Detection violates the 41-class schema: {detection_id}")
+
+                    polygon = detection.get("polygon") or []
+                    if not isinstance(polygon, list) or len(polygon) != 4:
+                        raise StoreError(f"Detection {detection_id} must contain a four-corner OBB polygon")
+                    normalized_polygon: list[list[float]] = []
+                    for point in polygon:
+                        if not isinstance(point, (list, tuple)) or len(point) != 2:
+                            raise StoreError(f"Detection {detection_id} contains an invalid polygon coordinate")
+                        x_value, y_value = float(point[0]), float(point[1])
+                        if not math.isfinite(x_value) or not math.isfinite(y_value):
+                            raise StoreError(f"Detection {detection_id} contains non-finite geometry")
+                        normalized_polygon.append([x_value, y_value])
+
+                    requested_review_status = str(detection.get("review_status") or "needs_review")
+                    if requested_review_status not in valid_review_states:
+                        raise StoreError(f"Detection {detection_id} has an unsupported review status")
+                    geometry = {
+                        "polygon": normalized_polygon,
+                        "coordinate_space": asset.get("coordinate_space"),
+                        "crs": asset.get("crs"),
+                        "transform": asset.get("transform"),
+                        "width": asset.get("width"),
+                        "height": asset.get("height"),
+                    }
+                    standard_keys = {
+                        "id", "class_index", "class_name", "class_display_name", "class_id",
+                        "confidence", "polygon", "review_status", "notes",
+                    }
+                    measurement = {
+                        "detection_source": detection.get("detection_source"),
+                        "source_image": detection.get("source_image"),
+                        "source_id": detection.get("source_id"),
+                        "source_type": asset.get("source_type"),
+                        "coordinate_space": asset.get("coordinate_space"),
+                        "registration_method": asset.get("registration_method"),
+                        "registration_status": asset.get("registration_status"),
+                        "registration_inliers": asset.get("registration_inliers"),
+                        "registration_matches": asset.get("registration_matches"),
+                        "registration_inlier_ratio": asset.get("registration_inlier_ratio"),
+                        "registration_error": asset.get("registration_error"),
+                        "provenance": {
+                            key: value for key, value in detection.items() if key not in standard_keys
+                        },
+                    }
+                    cursor = conn.execute(
+                        "INSERT INTO detections(id,run_id,asset_id,model_index,class_id,confidence,geometry_json,measurement_json,notes,review_status,created_at) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?,?) "
+                        "ON CONFLICT(id) DO UPDATE SET "
+                        "asset_id=excluded.asset_id,model_index=excluded.model_index,class_id=excluded.class_id,"
+                        "confidence=excluded.confidence,geometry_json=excluded.geometry_json,"
+                        "measurement_json=excluded.measurement_json,"
+                        "notes=CASE WHEN TRIM(COALESCE(detections.notes,''))<>'' THEN detections.notes ELSE excluded.notes END,"
+                        "review_status=CASE WHEN detections.review_status IN ('pending','approved','rejected','confirmed','unclassified') "
+                        "THEN detections.review_status ELSE excluded.review_status END,"
+                        "retired_at=NULL "
+                        "WHERE detections.run_id=excluded.run_id",
+                        (detection_id, run_id, db_asset_id, index, class_id, confidence, _json(geometry),
+                         _json(measurement), str(detection.get("notes") or ""), requested_review_status, now),
+                    )
+                    if cursor.rowcount != 1:
+                        raise StoreError(f"Detection identifier belongs to a different run: {detection_id}")
+                    saved += 1
+
+            # Soft-retire detections omitted from this authoritative full-result snapshot.
+            # Rows are never deleted, so reviewer notes and review_events remain queryable.
+            retired_cursor = conn.execute(
+                "UPDATE detections SET retired_at=? "
+                "WHERE run_id=? AND retired_at IS NULL "
+                "AND NOT EXISTS (SELECT 1 FROM temp.current_detection_ids current "
+                "WHERE current.id=detections.id)",
+                (now, run_id),
+            )
+            retired_count = max(int(retired_cursor.rowcount or 0), 0)
+            self._append_job_event(
+                conn, job_id, "detections_reconciled", str(job["status"]),
+                "persistence", "Inference detection snapshot persisted and reconciled.",
+                {"saved_detection_count": saved, "retired_detection_count": retired_count,
+                 "current_detection_count": len(seen_detection_ids)},
+                created_at=now,
+            )
+        return saved
+
+    def get_review_asset_context(self, job_id: str, asset_path: str | Path) -> dict[str, Any]:
+        """Verify that a source image belongs to a completed inference job."""
+        job = self.get_job(job_id)
+        if not job or job.get("kind") != "inference":
+            raise StoreError("The supplied job is not an inference job")
+        if job.get("status") != "completed" or not job.get("run_id"):
+            raise StoreError("Missed-issue annotations can only be saved after inference has completed")
+        target = Path(asset_path).expanduser().resolve(strict=True)
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT a.id AS asset_id,a.path,ra.role FROM run_assets ra "
+                "JOIN assets a ON a.id=ra.asset_id WHERE ra.run_id=?",
+                (job["run_id"],),
+            ).fetchall()
+        match = None
+        for row in rows:
+            try:
+                candidate = Path(row["path"]).expanduser().resolve(strict=True)
+            except (OSError, RuntimeError):
+                continue
+            if candidate == target:
+                match = row
+                break
+        if match is None:
+            raise StoreError("The selected image is not an input asset belonging to this inference run")
+        return {
+            "job_id": job_id, "run_id": job["run_id"], "project_id": job["project_id"],
+            "asset_id": match["asset_id"], "asset_path": str(target), "role": match["role"],
+        }
+
+    def record_reviewed_missed_issue(
+        self, *, job_id: str, asset_id: str, dataset_id: str, annotation_id: str,
+        model_index: int, class_id: int, class_name: str, class_display_name: str,
+        polygon: list[list[float]], coordinate_space: str, width: int, height: int,
+        sample_image_path: str | Path, sample_label_path: str | Path, notes: str = "",
+    ) -> dict[str, Any]:
+        """Persist one reviewer-created missed issue and expose it in the inference result."""
+        if not 0 <= int(model_index) <= 40:
+            raise StoreError("Missed-issue class index is outside the canonical 41-class range")
+        if len(polygon) != 4 or int(width) < 1 or int(height) < 1:
+            raise StoreError("Missed-issue OBB or source-image dimensions are invalid")
+        now = _now()
+        sample_image = str(Path(sample_image_path).resolve())
+        sample_label = str(Path(sample_label_path).resolve())
+        record_id = str(uuid.uuid4())
+        with self.transaction() as conn:
+            job = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+            if job is None or job["kind"] != "inference" or job["status"] != "completed" or not job["run_id"]:
+                raise StoreError("The inference job is not complete or is no longer available")
+            run_id, project_id = job["run_id"], job["project_id"]
+            linked = conn.execute(
+                "SELECT 1 FROM run_assets WHERE run_id=? AND asset_id=?", (run_id, asset_id)
+            ).fetchone()
+            if linked is None:
+                raise StoreError("The selected source asset is not linked to this inference run")
+            dataset = conn.execute(
+                "SELECT id FROM datasets WHERE id=? AND project_id=?", (dataset_id, project_id)
+            ).fetchone()
+            if dataset is None:
+                raise StoreError("The reviewed missed-issues dataset is not registered in this project")
+            conn.execute(
+                "INSERT INTO run_datasets(run_id,dataset_id,role,metadata_json,created_at) VALUES(?,?,?,?,?) "
+                "ON CONFLICT(run_id,dataset_id,role) DO UPDATE SET metadata_json=excluded.metadata_json",
+                (run_id, dataset_id, "reviewed_missed_issues",
+                 _json({"source_job_id": job_id, "training_only": True}), now),
+            )
+
+            existing = conn.execute(
+                "SELECT * FROM review_annotations WHERE job_id=? AND asset_id=? AND client_annotation_id=?",
+                (job_id, asset_id, annotation_id),
+            ).fetchone()
+            unchanged_existing = False
+            if existing:
+                record_id = existing["id"]
+                old_value = {
+                    "model_index": existing["model_index"],
+                    "class_id": existing["class_id"],
+                    "source_polygon": _load(existing["source_polygon_json"], []),
+                    "notes": existing["notes"],
+                    "sample_image_path": existing["sample_image_path"],
+                    "sample_label_path": existing["sample_label_path"],
+                }
+                unchanged_existing = (
+                    int(existing["model_index"]) == int(model_index)
+                    and int(existing["class_id"]) == int(class_id)
+                    and old_value["source_polygon"] == polygon
+                    and str(existing["coordinate_space"]) == str(coordinate_space)
+                    and int(existing["source_width"]) == int(width)
+                    and int(existing["source_height"]) == int(height)
+                    and str(existing["sample_image_path"]) == sample_image
+                    and str(existing["sample_label_path"]) == sample_label
+                    and str(existing["notes"]) == str(notes or "")
+                    and str(existing["dataset_id"]) == str(dataset_id)
+                )
+                if not unchanged_existing:
+                    conn.execute(
+                        "UPDATE review_annotations SET dataset_id=?,model_index=?,class_id=?,source_polygon_json=?,"
+                        "coordinate_space=?,source_width=?,source_height=?,sample_image_path=?,sample_label_path=?,"
+                        "notes=?,review_status='confirmed',updated_at=? WHERE id=?",
+                        (dataset_id, int(model_index), int(class_id), _json(polygon), coordinate_space,
+                         int(width), int(height), sample_image, sample_label, str(notes or ""), now, record_id),
+                    )
+                    action = "update_missed_issue_training_sample"
+            else:
+                old_value = None
+                conn.execute(
+                    "INSERT INTO review_annotations(id,project_id,run_id,job_id,asset_id,dataset_id,client_annotation_id,"
+                    "model_index,class_id,source_polygon_json,coordinate_space,source_width,source_height,"
+                    "sample_image_path,sample_label_path,notes,review_status,created_at,updated_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (record_id, project_id, run_id, job_id, asset_id, dataset_id, annotation_id,
+                     int(model_index), int(class_id), _json(polygon), coordinate_space, int(width), int(height),
+                     sample_image, sample_label, str(notes or ""), "confirmed", now, now),
+                )
+                action = "add_missed_issue_training_sample"
+
+            # The same manual OBB is also added to the run's persistent detections so it
+            # survives reload and can participate in reviewed GeoJSON when georeferenced.
+            geometry = {"polygon": polygon, "coordinate_space": coordinate_space,
+                        "width": int(width), "height": int(height)}
+            measurement = {"detection_source": "reviewer_manual", "reviewed_missed_issue": True,
+                           "sample_image_path": sample_image, "sample_label_path": sample_label}
+            det = conn.execute("SELECT run_id FROM detections WHERE id=?", (annotation_id,)).fetchone()
+            if det and det["run_id"] != run_id:
+                raise StoreError("The manual annotation identifier is already used by another inference run")
+            conn.execute(
+                "INSERT INTO detections(id,run_id,asset_id,model_index,class_id,confidence,geometry_json,"
+                "measurement_json,notes,review_status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(id) DO UPDATE SET asset_id=excluded.asset_id,model_index=excluded.model_index,"
+                "class_id=excluded.class_id,confidence=excluded.confidence,geometry_json=excluded.geometry_json,"
+                "measurement_json=excluded.measurement_json,notes=excluded.notes,review_status='confirmed'",
+                (annotation_id, run_id, asset_id, int(model_index), int(class_id), 1.0,
+                 _json(geometry), _json(measurement), str(notes or ""), "confirmed", now),
+            )
+
+            # Keep the durable job result in sync with the database detection record.
+            result = _load(job["result_json"], {})
+            assets = result.get("assets") if isinstance(result, dict) else None
+            asset_path_row = conn.execute("SELECT path FROM assets WHERE id=?", (asset_id,)).fetchone()
+            if not isinstance(assets, list) or asset_path_row is None:
+                raise StoreError("The completed inference result no longer contains its source assets")
+            target_path = str(Path(asset_path_row["path"]).expanduser().resolve())
+            target_asset = None
+            for item in assets:
+                try:
+                    if str(Path(item.get("asset_path", "")).expanduser().resolve()) == target_path:
+                        target_asset = item
+                        break
+                except (OSError, RuntimeError):
+                    continue
+            if target_asset is None:
+                raise StoreError("The selected image is missing from the completed inference result")
+            detection_payload = {
+                "id": annotation_id, "class_index": int(model_index), "class_id": int(class_id),
+                "class_name": str(class_name), "class_display_name": str(class_display_name),
+                "confidence": 1.0, "polygon": polygon, "review_status": "confirmed",
+                "notes": str(notes or ""), "detection_source": "reviewer_manual",
+                "source_image": Path(target_path).name, "manual": True, "saved_to_training": True,
+            }
+            detections = target_asset.setdefault("detections", [])
+            previous_index = next((i for i, item in enumerate(detections)
+                                   if str(item.get("id")) == annotation_id), None)
+            if previous_index is None:
+                detections.append(detection_payload)
+            else:
+                detections[previous_index] = detection_payload
+            target_asset["detection_count"] = len(detections)
+            conn.execute("UPDATE jobs SET result_json=?,updated_at=? WHERE id=?",
+                         (_json(result), now, job_id))
+
+            new_value = {"model_index": int(model_index), "class_id": int(class_id),
+                         "source_polygon": polygon, "sample_image_path": sample_image,
+                         "sample_label_path": sample_label, "notes": str(notes or "")}
+            if not unchanged_existing:
+                conn.execute(
+                    "INSERT INTO review_annotation_events(id,annotation_id,action,old_value_json,new_value_json,created_at) "
+                    "VALUES(?,?,?,?,?,?)",
+                    (str(uuid.uuid4()), record_id, action, _json(old_value) if old_value is not None else None,
+                     _json(new_value), now),
+                )
+        return {"id": record_id, "detection_id": annotation_id, "job_id": job_id,
+                "run_id": run_id, "project_id": project_id, "asset_id": asset_id,
+                "dataset_id": dataset_id, "sample_image_path": sample_image,
+                "sample_label_path": sample_label, "status": "confirmed", "updated_at": now}
+
+    def review_detection(self, detection_id: str, decision: dict[str, Any]) -> dict[str, Any]:
+        """Persist the review status and notes, with an immutable audit event."""
+        now = _now()
+        with self.transaction() as conn:
+            row = conn.execute("SELECT * FROM detections WHERE id=?", (detection_id,)).fetchone()
+            if row is None:
+                raise StoreError(f"Unknown detection: {detection_id}")
+            if row["retired_at"] is not None:
+                raise StoreError("This detection is no longer part of the active inference result; its review history is retained read-only.")
+            old_value = {"review_status": row["review_status"], "notes": row["notes"]}
+            new_value = {"review_status": decision["status"], "notes": decision.get("notes", "")}
+            conn.execute("UPDATE detections SET review_status=?,notes=? WHERE id=?",
+                         (decision["status"], decision.get("notes", ""), detection_id))
+            conn.execute("INSERT INTO review_events(id,detection_id,action,old_value_json,new_value_json,created_at) VALUES(?,?,?,?,?,?)",
+                         (str(uuid.uuid4()), detection_id, "review_decision", _json(old_value), _json(new_value), now))
+        return {"detection_id": detection_id, "status": decision["status"],
+                "notes": decision.get("notes", ""), "updated_at": now}
+
+    def list_detections(
+        self, run_id: str, *, limit: int = 50000, include_retired: bool = False
+    ) -> list[dict[str, Any]]:
+        """List current detections; retired rows are opt-in for audit/lineage inspection."""
+        where = "d.run_id=?" if include_retired else "d.run_id=? AND d.retired_at IS NULL"
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"SELECT d.*,a.path AS asset_path FROM detections d "
+                f"LEFT JOIN assets a ON a.id=d.asset_id WHERE {where} "
+                "ORDER BY d.created_at,d.id LIMIT ?",
+                (run_id, int(limit)),
+            ).fetchall()
+        return [{"id": r["id"], "asset_path": r["asset_path"], "model_index": r["model_index"],
+                 "class_id": r["class_id"], "confidence": r["confidence"],
+                 "geometry": _load(r["geometry_json"], {}), "measurement": _load(r["measurement_json"], {}),
+                 "notes": r["notes"], "review_status": r["review_status"],
+                 "created_at": r["created_at"], "retired_at": r["retired_at"]} for r in rows]
+
+    def register_export(self, project_id: str, export_type: str, path: str | Path, *,
+                        run_id: str | None = None, job_id: str | None = None,
+                        sha256: str | None = None, metadata: dict[str, Any] | None = None) -> str:
+        export_path = Path(path).expanduser().resolve(strict=True)
+        if not export_path.is_file():
+            raise StoreError("Export path must point to an existing file")
+        actual_digest = self._file_sha256(export_path)
+        supplied_digest = str(sha256 or "").strip().lower() or None
+        if supplied_digest and actual_digest and supplied_digest != actual_digest:
+            raise StoreError("Export checksum does not match the file on disk")
+        digest = actual_digest or supplied_digest
+        export_id = str(uuid.uuid4())
+        with self.transaction() as conn:
+            project = conn.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone()
+            if project is None:
+                raise StoreError(f"Unknown project: {project_id}")
+            if run_id:
+                run = conn.execute("SELECT project_id FROM runs WHERE id=?", (run_id,)).fetchone()
+                if run is None or run["project_id"] != project_id:
+                    raise StoreError("The export run must belong to the selected project")
+            if job_id:
+                job = conn.execute("SELECT project_id,run_id FROM jobs WHERE id=?", (job_id,)).fetchone()
+                if job is None or job["project_id"] != project_id:
+                    raise StoreError("The export job must belong to the selected project")
+                if run_id and job["run_id"] != run_id:
+                    raise StoreError("The export job and run identifiers do not match")
+                if run_id is None:
+                    run_id = job["run_id"]
+            export_metadata = dict(metadata or {})
+            export_metadata.setdefault("file_size_bytes", export_path.stat().st_size)
+            export_metadata.setdefault("file_name", export_path.name)
+            conn.execute(
+                "INSERT INTO exports(id,project_id,run_id,job_id,export_type,path,sha256,metadata_json,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                (export_id, project_id, run_id, job_id, str(export_type), str(export_path), digest,
+                 _json(export_metadata), _now()),
+            )
+        return export_id
+
+    def backup_to(self, destination: str | Path) -> None:
+        dest = Path(destination)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with self.maintenance_lock:
+            source = self.connect()
+            target = sqlite3.connect(dest)
+            try:
+                source.backup(target)
+                target.commit()
+            finally:
+                target.close()
+                source.close()
+            check = sqlite3.connect(dest)
+            try:
+                result = check.execute("PRAGMA integrity_check").fetchone()[0]
+                if result != "ok":
+                    raise StoreError(f"Backup integrity check failed: {result}")
+            finally:
+                check.close()

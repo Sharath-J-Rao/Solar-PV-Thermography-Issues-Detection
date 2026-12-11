@@ -1,0 +1,381 @@
+{
+  "schema_version": "3.0.0",
+  "profile": "solar_pv_qc_full_taxonomy_v1",
+  "task": "oriented_object_detection",
+  "num_detector_classes": 41,
+  "class_id_policy": "Stable QC-config class IDs; model indices follow ascending class_id. Names and indices must match exactly across annotation, dataset YAML, training, checkpoint and inference.",
+  "classes": [
+    {
+      "class_id": 100,
+      "model_index": 0,
+      "name": "table",
+      "display_name": "Table",
+      "group": "issues",
+      "color": "#ffff00",
+      "default": true
+    },
+    {
+      "class_id": 101,
+      "model_index": 1,
+      "name": "hotspot",
+      "display_name": "Hotspot",
+      "group": "issues",
+      "color": "#7396f0",
+      "default": false
+    },
+    {
+      "class_id": 102,
+      "model_index": 2,
+      "name": "diode_failure",
+      "display_name": "Bypass Diode Active",
+      "group": "issues",
+      "color": "#42eef4",
+      "default": true
+    },
+    {
+      "class_id": 103,
+      "model_index": 3,
+      "name": "module_failure",
+      "display_name": "Module Hot",
+      "group": "issues",
+      "color": "#2ecc71",
+      "default": true
+    },
+    {
+      "class_id": 104,
+      "model_index": 4,
+      "name": "module_reverse_polarity",
+      "display_name": "Module Short Circuit",
+      "group": "issues",
+      "color": "#ff84dc",
+      "default": true
+    },
+    {
+      "class_id": 105,
+      "model_index": 5,
+      "name": "string_failure",
+      "display_name": "String Hot",
+      "group": "issues",
+      "color": "#2ecc71",
+      "default": true
+    },
+    {
+      "class_id": 106,
+      "model_index": 6,
+      "name": "string_reverse_polarity",
+      "display_name": "String Short Circuit",
+      "group": "issues",
+      "color": "#ff84dc",
+      "default": false
+    },
+    {
+      "class_id": 107,
+      "model_index": 7,
+      "name": "potential_induced_degradation",
+      "display_name": "Potential-induced degradation(PID)",
+      "group": "issues",
+      "color": "#4c0099",
+      "default": false
+    },
+    {
+      "class_id": 108,
+      "model_index": 8,
+      "name": "dirt",
+      "display_name": "Dirt",
+      "group": "issues",
+      "color": "#d3d3d3",
+      "default": true
+    },
+    {
+      "class_id": 109,
+      "model_index": 9,
+      "name": "vegetation",
+      "display_name": "Vegetation",
+      "group": "issues",
+      "color": "#228b22",
+      "default": true
+    },
+    {
+      "class_id": 110,
+      "model_index": 10,
+      "name": "tracker_malfunction",
+      "display_name": "Tracker Malfunction",
+      "group": "issues",
+      "color": "#c50000",
+      "default": false
+    },
+    {
+      "class_id": 111,
+      "model_index": 11,
+      "name": "cracked_modules",
+      "display_name": "Cracked Modules",
+      "group": "issues",
+      "color": "#9b9e33",
+      "default": false
+    },
+    {
+      "class_id": 201,
+      "model_index": 12,
+      "name": "modules",
+      "display_name": "Modules",
+      "group": "components",
+      "color": "#4c0099",
+      "default": false
+    },
+    {
+      "class_id": 202,
+      "model_index": 13,
+      "name": "strings",
+      "display_name": "Strings",
+      "group": "components",
+      "color": "#d3d3d3",
+      "default": false
+    },
+    {
+      "class_id": 203,
+      "model_index": 14,
+      "name": "combiner_boxes",
+      "display_name": "Combiner Boxes",
+      "group": "components",
+      "color": "#228b22",
+      "default": false
+    },
+    {
+      "class_id": 204,
+      "model_index": 15,
+      "name": "inverter",
+      "display_name": "Inverters",
+      "group": "components",
+      "color": "#fbff8f",
+      "default": false
+    },
+    {
+      "class_id": 301,
+      "model_index": 16,
+      "name": "single_cell_hotspot",
+      "display_name": "Single Cell Hotspot",
+      "group": "issues",
+      "color": "#7396f0",
+      "default": false
+    },
+    {
+      "class_id": 302,
+      "model_index": 17,
+      "name": "multicell_hotspot",
+      "display_name": "Multicell Hotspot",
+      "group": "issues",
+      "color": "#7396f0",
+      "default": false
+    },
+    {
+      "class_id": 303,
+      "model_index": 18,
+      "name": "shadow",
+      "display_name": "Shadow",
+      "group": "issues",
+      "color": "#d3d3d3",
+      "default": false
+    },
+    {
+      "class_id": 304,
+      "model_index": 19,
+      "name": "missing_module",
+      "display_name": "Missing Module",
+      "group": "issues",
+      "color": "#9b9e33",
+      "default": true
+    },
+    {
+      "class_id": 305,
+      "model_index": 20,
+      "name": "table_disorientation",
+      "display_name": "Table Disorientation",
+      "group": "issues",
+      "color": "#c50000",
+      "default": false
+    },
+    {
+      "class_id": 306,
+      "model_index": 21,
+      "name": "cell_failure",
+      "display_name": "Cell Failure",
+      "group": "issues",
+      "color": "#42eef4",
+      "default": false
+    },
+    {
+      "class_id": 307,
+      "model_index": 22,
+      "name": "shade_induced_module_short_circuit",
+      "display_name": "Shade Induced Hotspot",
+      "group": "issues",
+      "color": "#ff84dc",
+      "default": false
+    },
+    {
+      "class_id": 308,
+      "model_index": 23,
+      "name": "central_harness_hot",
+      "display_name": "Central Harness Hot",
+      "group": "issues",
+      "color": "#2ecc71",
+      "default": false
+    },
+    {
+      "class_id": 309,
+      "model_index": 24,
+      "name": "central_busbar_hot",
+      "display_name": "Central Busbar Hot",
+      "group": "issues",
+      "color": "#2ecc71",
+      "default": false
+    },
+    {
+      "class_id": 310,
+      "model_index": 25,
+      "name": "centre_brace_hot",
+      "display_name": "Centre Brace Hot",
+      "group": "issues",
+      "color": "#2ecc71",
+      "default": false
+    },
+    {
+      "class_id": 311,
+      "model_index": 26,
+      "name": "end_brace_hot",
+      "display_name": "End Brace Hot",
+      "group": "issues",
+      "color": "#2ecc71",
+      "default": false
+    },
+    {
+      "class_id": 312,
+      "model_index": 27,
+      "name": "coldspot",
+      "display_name": "Coldspot",
+      "group": "issues",
+      "color": "#4c0099",
+      "default": false
+    },
+    {
+      "class_id": 313,
+      "model_index": 28,
+      "name": "suspected_hotspot",
+      "display_name": "Suspected Hotspot",
+      "group": "issues",
+      "color": "#54b0ff",
+      "default": false
+    },
+    {
+      "class_id": 314,
+      "model_index": 29,
+      "name": "homerun",
+      "display_name": "Homerun",
+      "group": "issues",
+      "color": "#4c0099",
+      "default": false
+    },
+    {
+      "class_id": 315,
+      "model_index": 30,
+      "name": "suspected_soiling",
+      "display_name": "Suspected Soiling",
+      "group": "issues",
+      "color": "#ffffff",
+      "default": false
+    },
+    {
+      "class_id": 316,
+      "model_index": 31,
+      "name": "misaligned_module",
+      "display_name": "Shifted/Misaligned Module",
+      "group": "issues",
+      "color": "#e7ffac",
+      "default": false
+    },
+    {
+      "class_id": 317,
+      "model_index": 32,
+      "name": "to_be_investigated",
+      "display_name": "To be investigated",
+      "group": "issues",
+      "color": "#ba9e2d",
+      "default": false
+    },
+    {
+      "class_id": 318,
+      "model_index": 33,
+      "name": "clip_boundary",
+      "display_name": "Clip Boundary",
+      "group": "issues",
+      "color": "#c1c9a1",
+      "default": false
+    },
+    {
+      "class_id": 319,
+      "model_index": 34,
+      "name": "train_boundary",
+      "display_name": "Train Boundary",
+      "group": "issues",
+      "color": "#34a5c7",
+      "default": false
+    },
+    {
+      "class_id": 320,
+      "model_index": 35,
+      "name": "junction_box_hot",
+      "display_name": "Junction Box Hot",
+      "group": "issues",
+      "color": "#47f5be",
+      "default": false
+    },
+    {
+      "class_id": 321,
+      "model_index": 36,
+      "name": "full_interior_cell_hot",
+      "display_name": "Full Interior Cell Hot",
+      "group": "issues",
+      "color": "#d3ff4f",
+      "default": false
+    },
+    {
+      "class_id": 322,
+      "model_index": 37,
+      "name": "partial_interior_cell_hot",
+      "display_name": "Partial Interior Cell Hot",
+      "group": "issues",
+      "color": "#cfcdff",
+      "default": false
+    },
+    {
+      "class_id": 323,
+      "model_index": 38,
+      "name": "full_edge_cell_hot",
+      "display_name": "Full Edge Cell Hot",
+      "group": "issues",
+      "color": "#e6b400",
+      "default": false
+    },
+    {
+      "class_id": 324,
+      "model_index": 39,
+      "name": "partial_edge_cell_hot",
+      "display_name": "Partial Edge Cell Hot",
+      "group": "issues",
+      "color": "#bf9000",
+      "default": false
+    },
+    {
+      "class_id": 325,
+      "model_index": 40,
+      "name": "substring_short_circuit",
+      "display_name": "Substring in Short Circuit",
+      "group": "issues",
+      "color": "#b8d4bf",
+      "default": false
+    }
+  ],
+  "compatibility": {
+    "legacy_four_class_checkpoints": "unsupported"
+  }
+}
