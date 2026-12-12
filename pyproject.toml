@@ -4,20 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "drone-thermoai-engine"
-version = "2.1.10.52"
-description = "Local-first solar PV thermography defect detection: 41-class YOLO26-OBB training, inference, review and georeferenced export"
+version = "2.1.10.60"
+description = "Solar PV Thermography Detection App with full QC taxonomy"
 readme = "README.md"
 requires-python = ">=3.10"
-authors = [{ name = "Sharath J Rao" }]
-keywords = ["solar", "photovoltaic", "thermography", "drone", "YOLO", "oriented-bounding-box", "geospatial"]
-classifiers = [
-  "Programming Language :: Python :: 3",
-  "Programming Language :: Python :: 3.10",
-  "Programming Language :: Python :: 3.12",
-  "Intended Audience :: Science/Research",
-  "Topic :: Scientific/Engineering :: GIS",
-  "Topic :: Scientific/Engineering :: Image Recognition",
-]
 dependencies = [
   "numpy>=1.26,<3",
   "shapely>=2.0,<3",
@@ -26,11 +16,8 @@ dependencies = [
   "pydantic>=2.6,<3",
   "uvicorn[standard]>=0.27,<1",
   "PyYAML>=6.0,<7",
+  "cryptography>=42,<45",  # encrypts the AI Co-Pilot API key at rest (thermoai/secret_store.py)
 ]
-
-[project.urls]
-Homepage = "https://github.com/Sharath-J-Rao/Solar-PV-Thermography-Issues-Detection"
-Issues = "https://github.com/Sharath-J-Rao/Solar-PV-Thermography-Issues-Detection/issues"
 
 [project.optional-dependencies]
 inference = ["onnxruntime>=1.17"]

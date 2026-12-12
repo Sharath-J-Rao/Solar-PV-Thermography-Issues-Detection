@@ -13,11 +13,11 @@ import os
 import errno
 import logging
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Iterator, Any
 
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 CURRENT_TAXONOMY_PROFILE = "solar_pv_qc_full_taxonomy_v1"
 DEFAULT_PROJECT_ID = "00000000-0000-4000-8000-000000000041"
 
@@ -222,6 +222,11 @@ add:incremental_dataset_file_index_and_scan_history
 preserve:source_datasets_and_file_bytes
 """
 
+_MIGRATION_V12 = """
+add:bounded_sqlite_backed_ai_copilot_conversation_history
+retain:last_100_messages_per_conversation_and_90_days
+"""
+
 
 class StoreError(RuntimeError):
     """Raised when a persisted object is missing or violates a store invariant."""
@@ -365,6 +370,15 @@ class SQLiteStore:
                 conn.execute("INSERT INTO schema_migrations(id,applied_at,checksum) VALUES(11,?,?)", (_now(), v11_checksum))
                 conn.commit()
 
+            v12_checksum = hashlib.sha256(_MIGRATION_V12.encode("utf-8")).hexdigest()
+            applied_v12 = conn.execute("SELECT checksum FROM schema_migrations WHERE id=12").fetchone()
+            if applied_v12 and applied_v12["checksum"] != v12_checksum:
+                raise StoreError("Schema migration v12 checksum mismatch; refusing to change an applied migration")
+            if not applied_v12:
+                self._apply_v12(conn)
+                conn.execute("INSERT INTO schema_migrations(id,applied_at,checksum) VALUES(12,?,?)", (_now(), v12_checksum))
+                conn.commit()
+
     @staticmethod
     def _apply_v9(conn: sqlite3.Connection) -> None:
         """Add a composite index for stable keyset paging of a run's detections."""
@@ -451,6 +465,78 @@ class SQLiteStore:
         except Exception:
             conn.rollback()
             raise
+
+    @staticmethod
+    def _apply_v12(conn: sqlite3.Connection) -> None:
+        """Create compact, bounded conversation storage without retaining attachments."""
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute("""CREATE TABLE IF NOT EXISTS ai_chat_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                conversation_id TEXT NOT NULL,
+                role TEXT NOT NULL CHECK(role IN ('user','assistant')),
+                content TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )""")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_ai_chat_messages_conversation "
+                         "ON ai_chat_messages(conversation_id,id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_ai_chat_messages_created "
+                         "ON ai_chat_messages(created_at)")
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
+    def append_ai_chat_message(
+        self, conversation_id: str, role: str, content: str, *, max_messages: int = 100,
+    ) -> None:
+        """Append a bounded text-only Co-Pilot message and prune old rows."""
+        conversation = str(conversation_id).strip()
+        message_role = str(role).strip().lower()
+        message = str(content).strip()
+        if not conversation or len(conversation) > 64:
+            raise ValueError("Invalid AI conversation identifier.")
+        if message_role not in {"user", "assistant"}:
+            raise ValueError("Invalid AI conversation message role.")
+        if not message:
+            return
+        if isinstance(max_messages, bool) or not 2 <= int(max_messages) <= 500:
+            raise ValueError("AI conversation retention limit must be between 2 and 500 messages.")
+        now = _now()
+        with self.transaction() as conn:
+            conn.execute(
+                "INSERT INTO ai_chat_messages(conversation_id,role,content,created_at) VALUES(?,?,?,?)",
+                (conversation, message_role, message[:12000], now),
+            )
+            conn.execute(
+                "DELETE FROM ai_chat_messages WHERE conversation_id=? AND id NOT IN "
+                "(SELECT id FROM ai_chat_messages WHERE conversation_id=? ORDER BY id DESC LIMIT ?)",
+                (conversation, conversation, int(max_messages)),
+            )
+            # Expire inactive conversation messages after 90 days to keep the application DB bounded.
+            conn.execute(
+                "DELETE FROM ai_chat_messages WHERE created_at < ?",
+                ((datetime.now(timezone.utc) - timedelta(days=90)).isoformat(),),
+            )
+
+    def get_ai_chat_messages(self, conversation_id: str, *, limit: int = 48) -> list[dict[str, str]]:
+        """Return recent text-only messages in chronological order for one conversation."""
+        conversation = str(conversation_id).strip()
+        if not conversation or len(conversation) > 64:
+            raise ValueError("Invalid AI conversation identifier.")
+        if isinstance(limit, bool) or not 1 <= int(limit) <= 100:
+            raise ValueError("AI conversation read limit must be between 1 and 100 messages.")
+        with self.transaction() as conn:
+            # Expire inactive conversations on restore as well as on the next append.
+            conn.execute(
+                "DELETE FROM ai_chat_messages WHERE created_at < ?",
+                ((datetime.now(timezone.utc) - timedelta(days=90)).isoformat(),),
+            )
+            rows = conn.execute(
+                "SELECT role,content FROM ai_chat_messages WHERE conversation_id=? ORDER BY id DESC LIMIT ?",
+                (conversation, int(limit)),
+            ).fetchall()
+        return [{"role": str(row["role"]), "content": str(row["content"])} for row in reversed(rows)]
 
     def create_ai_training_recommendation(
         self, recommendation_id: str, project_id: str, dataset_fingerprint: str,
@@ -954,8 +1040,16 @@ class SQLiteStore:
                 existing_class_hash = existing["class_map_sha256"]
                 if existing_class_hash and class_map_sha256 and existing_class_hash != class_map_sha256:
                     raise StoreError("The same model artifact is already registered with a different class-map hash")
-                if existing["framework"] != clean_framework:
+                _onnx_frameworks = {"onnx-export", "onnxruntime-yolo26-obb"}
+                existing_fw = str(existing["framework"] or "").strip()
+                same_onnx_family = existing_fw in _onnx_frameworks and clean_framework in _onnx_frameworks
+                if existing_fw != clean_framework and not same_onnx_family:
                     raise StoreError("The same model artifact cannot be registered under a different framework")
+                effective_framework = (
+                    "onnxruntime-yolo26-obb"
+                    if same_onnx_family and "onnxruntime-yolo26-obb" in (existing_fw, clean_framework)
+                    else clean_framework
+                )
                 stored_metadata = _load(existing["metadata_json"], {})
                 stored_metadata = stored_metadata if isinstance(stored_metadata, dict) else {}
                 merged = {**stored_metadata, **new_metadata}
@@ -972,9 +1066,9 @@ class SQLiteStore:
                     if history:
                         merged[plural] = history
                 conn.execute(
-                    "UPDATE model_versions SET metadata_json=?,dataset_id=COALESCE(dataset_id,?),"
+                    "UPDATE model_versions SET framework=?,metadata_json=?,dataset_id=COALESCE(dataset_id,?),"
                     "class_map_sha256=COALESCE(class_map_sha256,?) WHERE id=?",
-                    (_json(merged), dataset_id, class_map_sha256, existing["id"]),
+                    (effective_framework, _json(merged), dataset_id, class_map_sha256, existing["id"]),
                 )
                 return str(existing["id"])
             model_id = str(uuid.uuid4())
@@ -1004,9 +1098,26 @@ class SQLiteStore:
             values.append(run_id)
             conn.execute(f"UPDATE runs SET {','.join(fields)} WHERE id=?", values)
 
+    def list_copilot_detection_input_references(self) -> list[str]:
+        """Return only run/asset path strings referencing ``ai_detection_inputs`` without decoding full tables."""
+        needle = "%ai_detection_inputs%"
+        refs: list[str] = []
+        with self.connect() as conn:
+            for row in conn.execute("SELECT path FROM assets WHERE path LIKE ?", (needle,)).fetchall():
+                if row["path"]:
+                    refs.append(str(row["path"]))
+            for row in conn.execute("SELECT config_json FROM runs WHERE config_json LIKE ?", (needle,)).fetchall():
+                cfg = _load(row["config_json"], {})
+                if isinstance(cfg, dict):
+                    for key in ("asset_path", "raw_folder_path"):
+                        if cfg.get(key):
+                            refs.append(str(cfg[key]))
+        return refs
+
     def list_project_records(self, project_id: str, record_type: str) -> list[dict[str, Any]]:
         """List project datasets, model versions, jobs, runs or exports with decoded metadata."""
         table_columns = {
+            "assets": ("assets", "metadata_json"),
             "datasets": ("datasets", "summary_json"),
             "models": ("model_versions", "metadata_json"),
             "jobs": ("jobs", "progress_json"),

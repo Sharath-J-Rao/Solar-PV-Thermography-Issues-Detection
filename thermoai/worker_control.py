@@ -106,22 +106,29 @@ class PersistentWorkerChannel:
                 except Exception:
                     logging.exception("Could not stop unusable persistent inference worker")
 
-    def stop(self, *, grace_seconds: float = 2.0) -> bool:
+    def stop_with_status(self, *, grace_seconds: float = 2.0) -> dict[str, Any]:
         """Send EOF and wait briefly; never kill an active inference during app shutdown."""
         with self.lock:
             process = self.process
             self.process = None
             self._dispatched_job_ids.clear()
-        if process is None or process.poll() is not None:
-            return True
+        if process is None:
+            return {"stopped": True, "already_stopped": True, "pid": None}
+        pid = getattr(process, "pid", None)
+        if process.poll() is not None:
+            return {"stopped": True, "already_stopped": True, "pid": pid, "returncode": process.returncode}
         try:
             if process.stdin is not None and not process.stdin.closed:
                 process.stdin.close()
-            process.wait(timeout=max(0.0, float(grace_seconds)))
-            return True
+            rc = process.wait(timeout=max(0.0, float(grace_seconds)))
+            return {"stopped": True, "already_stopped": False, "pid": pid, "returncode": rc}
         except subprocess.TimeoutExpired:
-            logging.info("Persistent inference worker %s is finishing an active job; it was not killed.", process.pid)
-            return False
-        except Exception:
-            logging.warning("Could not close persistent inference worker cleanly", exc_info=True)
-            return False
+            logging.info("Persistent inference worker %s is finishing an active job; it was not killed.", pid)
+            return {"stopped": False, "already_stopped": False, "pid": pid, "reason": "grace_timeout"}
+        except (OSError, ValueError) as exc:
+            logging.warning("Could not close persistent inference worker cleanly: %s", exc, exc_info=True)
+            return {"stopped": False, "already_stopped": False, "pid": pid, "reason": type(exc).__name__}
+
+    def stop(self, *, grace_seconds: float = 2.0) -> bool:
+        """Send EOF and wait briefly; never kill an active inference during app shutdown."""
+        return bool(self.stop_with_status(grace_seconds=grace_seconds).get("stopped"))

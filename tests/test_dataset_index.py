@@ -52,7 +52,7 @@ def test_incremental_index_tracks_new_changed_and_missing_files(tmp_path, monkey
     assert missing["total"] == 2
     assert sum(not item["present"] for item in missing["items"]) == 1
     assert service.get_scan(third["scan_id"])["status"] == "completed"
-    assert SCHEMA_VERSION == 11
+    assert SCHEMA_VERSION == 12
 
 
 def test_index_rejects_relative_roots_and_hosted_outside_roots(tmp_path):

@@ -28,6 +28,7 @@ class TrainingWorkerContext(BaseModel):
     run_id: str = Field(min_length=1, max_length=128)
     job_id: str = Field(min_length=1, max_length=128, pattern="^[A-Za-z0-9_-]+$")
     cancel_file: str = Field(min_length=1, max_length=4096)
+    pause_file: str | None = Field(default=None, max_length=4096)
     request: dict[str, Any]
 
     @classmethod
@@ -85,6 +86,8 @@ class TrainingWorkerService:
         finally:
             cancel_file = Path(self.context.cancel_file)
             cancel_file.unlink(missing_ok=True)
+            if self.context.pause_file:
+                Path(self.context.pause_file).unlink(missing_ok=True)
             self.context_path.unlink(missing_ok=True)
 
         job = self.store.get_job(self.context.job_id)

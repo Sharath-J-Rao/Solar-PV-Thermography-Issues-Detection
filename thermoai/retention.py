@@ -1,13 +1,12 @@
-"""Safe retention for application-owned temporary datasets and reviewed ZIPs."""
+"""Safe retention for application-owned temporary datasets, staged Co-Pilot inputs, and reviewed ZIPs."""
 from __future__ import annotations
 
 from datetime import datetime, timezone
 from pathlib import Path
-import logging
-import os
 import shutil
 from typing import Any
 
+from .ai_attachments import DEFAULT_DETECTION_INPUT_RETENTION_DAYS, sweep_unreferenced_detection_inputs
 from .filesystem import is_link_or_reparse_point, is_real_directory, is_regular_nonsymlink_file
 
 _ACTIVE_STATUSES = {"queued", "running", "cancelling", "interrupted"}
@@ -39,6 +38,24 @@ def _managed_direct_child(root: Path, candidate: str | Path, prefix: str) -> Pat
         return None
 
 
+def _collect_copilot_input_dir(copilot_inputs_root: Path, raw_ref: Any) -> Path | None:
+    """If ``raw_ref`` resolves to or inside ``cache/ai_detection_inputs/<32-hex>``, return that folder."""
+    if not raw_ref:
+        return None
+    try:
+        resolved_root = copilot_inputs_root.resolve(strict=False)
+        candidate = Path(str(raw_ref)).expanduser().resolve(strict=False)
+        if candidate.parent == resolved_root:
+            return candidate
+        if resolved_root in candidate.parents:
+            rel_parts = candidate.relative_to(resolved_root).parts
+            if rel_parts:
+                return resolved_root / rel_parts[0]
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return None
+
+
 def cleanup_managed_artifacts(
     app_home: str | Path,
     store: Any,
@@ -47,14 +64,16 @@ def cleanup_managed_artifacts(
     virtual_merge_retention_days: int = 14,
     reviewed_zip_retention_days: int = 30,
     evidence_retention_days: int = 90,
+    copilot_input_retention_days: int = DEFAULT_DETECTION_INPUT_RETENTION_DAYS,
 ) -> dict[str, Any]:
     """Delete only old, unreferenced generated artifacts under application-owned roots.
 
     If persisted references cannot be read, the sweep aborts without deleting anything.
-    Original image-detection ZIPs, active/retryable job caches and current reviewed ZIPs
-    are always retained.
+    Original image-detection ZIPs, active/retryable job caches, referenced Co-Pilot detection
+    inputs and current reviewed ZIPs are always retained.
     """
-    if min(virtual_merge_retention_days, reviewed_zip_retention_days, evidence_retention_days) < 1:
+    if min(virtual_merge_retention_days, reviewed_zip_retention_days,
+           evidence_retention_days, copilot_input_retention_days) < 1:
         raise ValueError("Artifact retention periods must be at least one day.")
     current = now or datetime.now(timezone.utc)
     if current.tzinfo is None:
@@ -62,9 +81,30 @@ def cleanup_managed_artifacts(
     current_ts = current.timestamp()
     home = Path(app_home).expanduser().resolve(strict=True)
 
-    # Read all required database references before touching the filesystem.
+    # Read required database references before touching the filesystem (fail closed).
     jobs = _all_project_records(store, "jobs")
     exports = _all_project_records(store, "exports")
+
+    copilot_inputs_root = home / "cache" / "ai_detection_inputs"
+    has_copilot_inputs_dir = copilot_inputs_root.exists()
+    referenced_copilot_inputs: set[Path] = set()
+    if has_copilot_inputs_dir:
+        if hasattr(store, "list_copilot_detection_input_references"):
+            for raw_ref in store.list_copilot_detection_input_references():
+                staged = _collect_copilot_input_dir(copilot_inputs_root, raw_ref)
+                if staged is not None:
+                    referenced_copilot_inputs.add(staged)
+        else:
+            for _project_id, run in _all_project_records(store, "runs"):
+                config = run.get("config") if isinstance(run.get("config"), dict) else {}
+                for raw_ref in (config.get("asset_path"), config.get("raw_folder_path")):
+                    staged = _collect_copilot_input_dir(copilot_inputs_root, raw_ref)
+                    if staged is not None:
+                        referenced_copilot_inputs.add(staged)
+            for _project_id, asset in _all_project_records(store, "assets"):
+                staged = _collect_copilot_input_dir(copilot_inputs_root, asset.get("path"))
+                if staged is not None:
+                    referenced_copilot_inputs.add(staged)
 
     active_dataset_refs: set[Path] = set()
     current_reviewed_names: set[tuple[str, str]] = set()
@@ -74,7 +114,7 @@ def cleanup_managed_artifacts(
         status = str(job.get("status") or "").casefold()
         request = job.get("request") if isinstance(job.get("request"), dict) else {}
         progress = job.get("progress") if isinstance(job.get("progress"), dict) else {}
-        result = job.get("result") if isinstance(job.get("result"), dict) else {}
+        result_meta = job.get("result") if isinstance(job.get("result"), dict) else {}
         if status in _ACTIVE_STATUSES:
             for raw_ref in (
                 request.get("prepared_dataset_dir"), request.get("data_yaml"),
@@ -87,16 +127,22 @@ def cleanup_managed_artifacts(
                     reference_dir = reference.parent if reference.name.casefold() == "data.yaml" else reference
                     active_dataset_refs.add(reference_dir)
                 except (OSError, RuntimeError, ValueError):
-                    # A malformed reference should not broaden deletion; fail safe by
-                    # preserving any candidate with the same lexical location later.
                     continue
-        task = progress.get("review_image_zip") or result.get("review_image_zip_task") or {}
+        if has_copilot_inputs_dir and (status in _ACTIVE_STATUSES or job.get("run_id")):
+            for raw_ref in (
+                request.get("asset_path"), request.get("raw_folder_path"),
+                result_meta.get("asset_path"), result_meta.get("raw_folder_path"),
+            ):
+                staged = _collect_copilot_input_dir(copilot_inputs_root, raw_ref)
+                if staged is not None:
+                    referenced_copilot_inputs.add(staged)
+        task = progress.get("review_image_zip") or result_meta.get("review_image_zip_task") or {}
         if isinstance(task, dict) and str(task.get("status") or "").casefold() in {"queued", "running"}:
             active_review_projects.add(project_id)
-        evidence_ref = str(result.get("image_detection_evidence_ref") or "").replace("\\", "/")
+        evidence_ref = str(result_meta.get("image_detection_evidence_ref") or "").replace("\\", "/")
         if evidence_ref:
             referenced_evidence.add(evidence_ref)
-        descriptor = result.get("image_detection_zip") or {}
+        descriptor = result_meta.get("image_detection_zip") or {}
         if isinstance(descriptor, dict):
             storage_name = str(descriptor.get("storage_name") or "")
             if storage_name and "_reviewed_" in storage_name.casefold():
@@ -105,6 +151,7 @@ def cleanup_managed_artifacts(
     result: dict[str, Any] = {
         "virtual_merge_removed": [], "virtual_merge_preserved": [], "reviewed_zip_removed": [],
         "reviewed_zip_preserved": [], "evidence_removed": [], "evidence_preserved": [],
+        "copilot_inputs_removed": [], "copilot_inputs_preserved": [],
         "errors": [], "aborted": False,
     }
 
@@ -136,12 +183,23 @@ def cleanup_managed_artifacts(
             except OSError as exc:
                 result["errors"].append(f"Dataset cache scan failed: {exc}")
 
-    # Evidence sidecars are durable project assets. Never remove a sidecar that
-    # is referenced by any saved job; prune only old, unreferenced generated files.
+    if has_copilot_inputs_dir:
+        copilot_removed, copilot_preserved, copilot_errors = sweep_unreferenced_detection_inputs(
+            copilot_inputs_root,
+            referenced_dirs=referenced_copilot_inputs,
+            max_age_seconds=copilot_input_retention_days * 86400.0,
+            now=current_ts,
+        )
+        result["copilot_inputs_removed"].extend(copilot_removed)
+        result["copilot_inputs_preserved"].extend(copilot_preserved)
+        result["errors"].extend(copilot_errors)
+
     evidence_cutoff = current_ts - evidence_retention_days * 86400
     evidence_roots = [home / "projects", home / "cache" / "inference_evidence"]
     for evidence_root in evidence_roots:
-        if not evidence_root.exists():
+        if is_link_or_reparse_point(evidence_root) or not is_real_directory(evidence_root):
+            if evidence_root.exists():
+                result["errors"].append(f"Evidence root is not a real directory; cleanup skipped: {evidence_root}")
             continue
         if is_link_or_reparse_point(evidence_root) or not is_real_directory(evidence_root):
             result["errors"].append(f"Evidence root is not a real directory; cleanup skipped: {evidence_root}")
@@ -185,7 +243,6 @@ def cleanup_managed_artifacts(
             continue
         try:
             if not managed.exists():
-                # Stale database rows can be removed only for the exact recorded export.
                 store.delete_export_record(str(export.get("id") or ""), expected_path=managed)
                 continue
             if not is_regular_nonsymlink_file(managed) or managed.stat().st_mtime > cutoff:
@@ -196,8 +253,12 @@ def cleanup_managed_artifacts(
         except OSError as exc:
             result["errors"].append(f"{managed.name}: {exc}")
 
-    result["removed_count"] = (len(result["virtual_merge_removed"]) + len(result["reviewed_zip_removed"])
-                              + len(result["evidence_removed"]))
-    result["preserved_count"] = (len(result["virtual_merge_preserved"]) + len(result["reviewed_zip_preserved"])
-                                 + len(result["evidence_preserved"]))
+    result["removed_count"] = (
+        len(result["virtual_merge_removed"]) + len(result["reviewed_zip_removed"])
+        + len(result["evidence_removed"]) + len(result["copilot_inputs_removed"])
+    )
+    result["preserved_count"] = (
+        len(result["virtual_merge_preserved"]) + len(result["reviewed_zip_preserved"])
+        + len(result["evidence_preserved"]) + len(result["copilot_inputs_preserved"])
+    )
     return result

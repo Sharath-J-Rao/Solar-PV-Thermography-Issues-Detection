@@ -105,6 +105,8 @@ button,input,select,textarea{font:inherit;color:inherit}
 .ai-msg.assistant{align-self:flex-start}.ai-msg.error{border-color:color-mix(in srgb,var(--red) 55%,var(--line))}
 .ai-compose{display:flex;align-items:end;gap:8px}.ai-compose textarea{min-height:54px;max-height:130px;resize:vertical}
 .ai-compose .btn{height:38px}.ai-disclosure{font-size:11px;color:var(--faint);margin-top:8px;line-height:1.4}
+.ai-dropzone{border:1px dashed var(--line2);border-radius:8px;padding:10px 12px;margin:6px 0;background:color-mix(in srgb,var(--panel) 75%,transparent);display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.ai-dropzone.dragover{border-color:var(--accent);background:var(--sel)}.ai-attachments{display:flex;gap:6px;flex-wrap:wrap}.ai-attachment{display:inline-flex;align-items:center;gap:5px;font-size:11px;padding:3px 7px;border:1px solid var(--line2);border-radius:99px;color:var(--muted)}
 .mcp-code{max-height:220px;overflow:auto;padding:12px;background:var(--deep);border:1px solid var(--line);border-radius:8px;white-space:pre-wrap;overflow-wrap:anywhere;font:11px/1.45 Consolas,monospace;color:var(--text)}
 .ai-status{display:inline-flex;align-items:center;border-radius:20px;padding:3px 9px;font-size:11px;font-weight:700;background:var(--deep);color:var(--muted)}
 .ai-status.ready{color:var(--green)}.ai-status.warn{color:var(--orange)}
@@ -573,12 +575,13 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
       <label for="tileProfile" style="margin-top:0">Native tile profile</label><select id="tileProfile"><option value="512x640" selected>640×512 (default; H20T profile)</option><option value="1024x1024">1024×1024 (square profile)</option><option value="1024x1280">1280×1024 (H30T native)</option></select>
       <div class="hint" id="trainSummary">Training settings are loaded from Training Parameters below and auto-saved.</div></div>
      <button class="btn primary lg block" id="btnTrain" onclick="startTraining()"><svg class="ic"><use href="#i-play"/></svg>Start training</button>
+     <div class="row" style="margin-top:7px;gap:7px"><button class="btn" id="btnPauseTraining" onclick="pauseTraining()" disabled>Pause training</button><button class="btn" id="btnResumeTraining" onclick="resumeTraining()" disabled>Resume training</button></div>
      <button class="btn block" id="btnCancelTraining" onclick="cancelTraining()" disabled style="margin-top:7px">Cancel training safely</button>
     </div>
     <div>
      <div class="cardx"><h2><span class="num pill s-ok">3</span>Run console <span class="sp"><span id="trainElapsed" class="mono"></span> <span class="pill s-ok" id="trainState">Idle</span></span></h2>
       <div class="bar" id="trainBar"><i></i></div><div class="console" id="trainLog" role="log" aria-live="polite"></div></div>
-     <div class="banner">Training metrics refresh live from the active run's results.csv. The Run Console reports when training starts and when it ends. Runs, checkpoints, best models and logs are saved under the permanent Files folder. PyTorch and Ultralytics are installed separately with Install_Training_Components.bat.</div>
+     <div class="banner">Epoch metrics refresh every four seconds from results.csv. The current batch loss and learning rate are also published after each training batch, including after a page reload or when a job was started from AI Co-Pilot/MCP. Pause/resume takes effect at a safe batch boundary; cancellation interrupts a pause. Runs, checkpoints, best models and logs are saved under the permanent Files folder. PyTorch and Ultralytics are installed separately with Install_Training_Components.bat.</div>
     </div>
    </div>
    <div class="cardx" id="paramsCard">
@@ -605,6 +608,7 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
   <div id="metricsView" hidden>
    <div class="cardx"><div class="row"><h2 style="margin:0">Training runs &amp; metrics</h2><span class="sp"></span><select id="metricsRunSelect" aria-label="Training run" style="max-width:360px" onchange="loadSelectedMetrics()"></select><button class="btn ghost" onclick="loadTrainingRuns()">Refresh</button></div>
     <div id="metricsRunInfo" class="hint" style="margin-top:10px">No training run selected.</div>
+    <div id="metricsLiveBatch" class="hint" aria-live="polite" style="margin-top:7px">Waiting for the first training batch snapshot…</div>
    </div>
    <div class="metric-grid">
     <div class="cardx"><h2>Training / validation loss</h2><canvas id="lossChart" class="metric-canvas" width="900" height="360"></canvas></div>
@@ -828,16 +832,22 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
 <section id="tab-ai" class="ws page" role="tabpanel">
  <div class="page-in">
   <h1>AI Co-Pilot</h1>
-  <p class="lead">Ask about SolarPV workflows and training. The chat is text-only and cannot run jobs or change files. Use the MCP connector below to let a compatible external MCP host call SolarPV tools.</p>
+  <p class="lead">Ask questions, inspect jobs and detections, and request SolarPV actions. Changes are shown for your approval before they run. Provider requests are paced to 3 per minute by default, with fallback to configured providers when one is unavailable.</p>
   <div class="ai-layout">
    <section class="cardx ai-chat" aria-label="SolarPV AI chat">
-    <div class="ai-chat-head"><h2>SolarPV Assistant</h2><span id="aiProviderBadge" class="ai-status warn">Checking provider…</span></div>
-    <p class="hint">To enable replies, set <code>SOLARPV_AI_API_KEY</code> and <code>SOLARPV_AI_MODEL</code> before launching SolarPV. Credentials stay in the process environment and are never saved in app settings.</p>
+    <div class="ai-chat-head"><h2>SolarPV Assistant</h2><span id="aiProviderBadge" class="ai-status warn">Checking provider…</span><button type="button" class="btn sm" onclick="startNewAIConversation()">New chat</button></div>
+    <p class="hint">Configure your AI provider, model, and encrypted API key in <b>Settings → AI Co-Pilot</b>, or override with <code>SOLARPV_AI_PROVIDER</code> / <code>SOLARPV_AI_FALLBACK_PROVIDERS</code> environment variables.</p>
     <div id="aiTranscript" class="ai-transcript" role="log" aria-live="polite" aria-label="Chat messages">
-     <div class="ai-msg assistant">Hi. I can help with dataset preparation, YOLO-OBB training settings, detection review, and SolarPV workflows. I can’t access your files or start jobs from chat.</div>
+     <div class="ai-msg assistant">Hi. I can inspect SolarPV jobs and detections, explain errors, and prepare settings, training, detection, and review actions for your approval.</div>
     </div>
-    <div class="ai-compose"><textarea id="aiChatInput" rows="2" maxlength="2000" placeholder="Ask a SolarPV or model-training question…" aria-label="Message the AI assistant"></textarea><button class="btn primary" id="btnAiSend" onclick="sendAIChat()">Send</button></div>
-    <div class="ai-disclosure">Your chat text is sent to the AI provider configured for SolarPV. Do not include API keys, secrets, or private imagery/data. Chat replies are advisory and do not trigger actions.</div>
+    <div id="aiDropzone" class="ai-dropzone" tabindex="0" role="button" aria-label="Attach images or a folder by dropping files here">
+     <span>Drop images or a folder here</span><button type="button" class="btn sm" onclick="event.stopPropagation();$('aiFileInput').click()">Add files</button><button type="button" class="btn sm" onclick="event.stopPropagation();$('aiFolderInput').click()">Add folder</button>
+     <input id="aiFileInput" type="file" accept=".jpg,.jpeg,.png,.bmp,.webp,.tif,.tiff,.btf" multiple hidden>
+     <input id="aiFolderInput" type="file" accept=".jpg,.jpeg,.png,.bmp,.webp,.tif,.tiff,.btf" multiple webkitdirectory directory hidden>
+    </div>
+    <div id="aiAttachments" class="ai-attachments"></div>
+    <div class="ai-compose"><textarea id="aiChatInput" rows="2" maxlength="4000" placeholder="Ask about a job, change a setting, or review a detection…" aria-label="Message the AI assistant"></textarea><button class="btn primary" id="btnAiSend" onclick="sendAIChat()">Send</button></div>
+    <div class="ai-disclosure">Messages and any attached imagery are sent to the selected provider. SolarPV does not run an action-changing tool call until you approve it below. Provider quotas still apply; requests are paced locally.</div>
    </section>
    <aside class="ai-side">
     <section class="cardx">
@@ -849,7 +859,9 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
     </section>
     <section class="cardx">
      <div class="row"><h2 style="margin:0">MCP connector</h2><span id="mcpStatusBadge" class="ai-status warn">Checking SDK…</span></div>
-     <p class="hint">SolarPV’s MCP server runs as a separate stdio process managed by an MCP host. This page gives you its client configuration; it cannot see whether the external host is connected.</p>
+     <p class="hint">SolarPV’s MCP server runs as a separate stdio process managed by your MCP host. Its SDK is installed in the same persistent private venv as the app, with pip downloads cached under the permanent app folder. The status below detects the server process; the host manages the protocol handshake.</p>
+     <div class="row" style="margin:8px 0;gap:8px"><b>Host session</b><span id="mcpConnectionBadge" class="ai-status warn">Checking…</span><span class="sp"></span><button class="btn sm ghost" onclick="refreshMcpConnectionStatus()">Refresh</button></div>
+     <div class="hint" id="mcpConnectionDetail" aria-live="polite">Checking for an active SolarPV MCP server process…</div>
      <div class="row" style="margin:8px 0"><code id="mcpInstallCommand" class="mono" style="font-size:11px;overflow-wrap:anywhere">Load configuration to see the install command.</code><button class="btn sm" onclick="copyMcpInstallCommand()">Copy install command</button></div>
      <label for="mcpClientConfig">MCP host configuration</label>
      <textarea id="mcpClientConfig" class="mcp-code" rows="10" readonly aria-label="MCP client configuration">Loading local connector details…</textarea>
@@ -1104,7 +1116,7 @@ function showTab(name) {
     if (name === 'inspector') { VI.refresh(); drawInsp(); }
     if (name === 'projects') updatePipeline();
     if (name === 'training') loadTrainingRuns();
-    if (name === 'ai') loadIntegrationStatus();
+    if (name === 'ai') { loadIntegrationStatus(); loadAIConversation(); }
   });
 }
 const curTab = () => (TABS.find(t => $('tab-' + t).classList.contains('active')) || 'projects');
@@ -1132,6 +1144,9 @@ const savedModuleType = store('p.moduleType');
 if (savedModuleType && $('moduleType') && [...$('moduleType').options].some(option => option.value === savedModuleType)) $('moduleType').value = savedModuleType;
 if ($('moduleType')) $('moduleType').addEventListener('change', () => { store('p.moduleType', $('moduleType').value); moduleTypeHint(); });
 if ($('moduleType')) moduleTypeHint();
+const savedInferMode = store('p.inferMode');
+if (savedInferMode && $('inferMode') && [...$('inferMode').options].some(option => option.value === savedInferMode)) $('inferMode').value = savedInferMode;
+if ($('inferMode')) $('inferMode').addEventListener('change', () => { store('p.inferMode', $('inferMode').value); modeHint(); });
 if ($('mdInputMode')) datasetInputMode();
 async function pollHealth() {
   try { await api('/api/v1/health'); $('healthDot').className = 'dot ok'; $('healthTxt').textContent = 'Engine online'; }
@@ -1745,99 +1760,107 @@ async function exportOnnxModel() {
   }
 }
 
-async function startTraining() {
-  if (trainBusy) return;
-  if (!preparedDataset || preparedDataset.data_yaml == null) { toast('Scan and prepare the selected dataset folder first.', 'warn'); return; }
-  const selectedSplit = $('splitStrategy').value || 'image';
-  const T = SET.TRAINING || {}, [h, w] = $('tileProfile').value.split('x').map(Number);
-  const validation_fraction = Number($('valFraction').value) || 0.2;
-  const split_seed = Math.max(0, Number(T.Seed) || 42);
-  if ((preparedDataset.split_strategy || 'image') !== selectedSplit) { toast('The split strategy changed after the dataset was prepared. Click Scan & prepare again before training.', 'warn', 7000); return; }
-  if (Boolean(preparedDataset.reviewed_missed_issues_included) !== $('includeReviewedMissedIssues').checked) { toast('The Reviewed Missed Issues selection changed after scanning. Click Scan & prepare again before training.', 'warn', 7000); return; }
-  if (Math.abs(Number(preparedDataset.validation_fraction ?? 0.2) - validation_fraction) > 1e-9 || Number(preparedDataset.seed ?? 42) !== split_seed) {
-    toast('The validation percentage or split seed changed after scanning. Click Scan & prepare again before training.', 'warn', 7000); return;
-  }
-  // Always send the durable source parent. The preview virtual_merge folder is disposable;
-  // the worker creates a fresh, job-owned merge so retries cannot reuse an expired data.yaml.
-  const dataset_parent = $('datasetParent').value.trim() || String(preparedDataset.source_parent || '').trim();
-  if (!dataset_parent) { toast('Select the original Datasets parent folder, not a virtual_merge cache path.', 'warn'); return; }
-  if (/(?:^|[\\/])cache[\\/]datasets[\\/]virtual_merge_/i.test(dataset_parent)) {
-    toast('This is a temporary prepared cache, not the source dataset. Select the original Training Data\\Datasets folder and scan again.', 'warn', 8000);
-    return;
-  }
-  const prepared_dataset_dir = preparedDataset.dataset_dir || null;
-  const include_reviewed_missed_issues = $('includeReviewedMissedIssues').checked;
-  trainBusy = true; activeTrainingJobId = null; $('btnCancelTraining').disabled = true; $('btnCancelTraining').textContent = 'Cancel training safely';
-  $('trainLog').innerHTML = ''; const t0 = Date.now(), timer = setInterval(() => { $('trainElapsed').textContent = Math.floor((Date.now() - t0) / 1000) + ' s'; }, 1000);
-  $('trainBar').classList.add('indet'); trainState('Preparing…', 's-warn'); $('trainElapsed').textContent = '0 s';
+let lastMetricsSig = '';
+function metricsSignature(metrics, state = {}) {
+  const rows = (metrics && metrics.rows) || [];
+  const lastRow = rows.length ? rows[rows.length - 1] : null;
+  return JSON.stringify([state.status || '', state.phase || '', state.run_name || '', rows.length, lastRow, (metrics && metrics.live_batch) || null]);
+}
+
+async function monitorTrainingJob(jobId, opts = {}) {
+  if (!jobId) return;
+  if (trainBusy && activeTrainingJobId === jobId) return;
+  const clearCacheOnFail = Boolean(opts.clearCacheOnFail);
   let startMessageWritten = false, liveState = null, statusPollErrors = 0;
-  let started;
-  try {
-    started = await post('/api/v1/train', {
-    dataset_parent,
-    prepared_dataset_dir,
-    prepared_dataset_summary: {...preparedDataset, source_parent: preparedDataset.source_parent || dataset_parent},
-    validation_fraction, split_seed, split_strategy: selectedSplit, include_reviewed_missed_issues,
-    imgsz_h: h, imgsz_w: w
-    });
-  } catch (startError) {
-    trainState('Error', 's-err');
-    toast('Could not start training: ' + startError.message, 'err', 9000);
-    clearInterval(timer); trainBusy = false; activeTrainingJobId = null;
-    $('btnCancelTraining').disabled = true; $('trainBar').classList.remove('indet');
-    return;
-  }
-  activeTrainingJobId = started.job_id;
-  if (!activeTrainingJobId) {
-    trainState('Error', 's-err'); toast('The training API did not return a persistent job ID.', 'err');
-    clearInterval(timer); trainBusy = false; $('btnCancelTraining').disabled = true;
-    $('trainBar').classList.remove('indet'); return;
-  }
+  let lastLoggedPhase = '';
+  trainBusy = true;
+  activeTrainingJobId = jobId;
+  lastMetricsSig = '';
   $('btnCancelTraining').disabled = false;
-  tlog('Training job queued · ' + activeTrainingJobId);
+  $('btnCancelTraining').textContent = 'Cancel training safely';
+  updateTrainingControlButtons('running');
+  $('trainLog').innerHTML = '';
+  const t0 = Date.now();
+  const timer = setInterval(() => { $('trainElapsed').textContent = Math.floor((Date.now() - t0) / 1000) + ' s'; }, 1000);
+  $('trainBar').classList.add('indet');
+  trainState('Preparing…', 's-warn');
+  $('trainElapsed').textContent = '0 s';
+  tlog('Training job queued · ' + jobId);
   try {
-    let jobStatus = null;
-    const refreshTrainingMetrics = async () => {
+    const refreshTrainingMetrics = async (forceRender = false) => {
       try {
         liveState = await api('/api/v1/train/live-metrics');
-        if (liveState.status === 'cancelling') {
+        if (liveState.status === 'cancelling' || liveState.phase === 'cancelling') {
           trainState('Cancelling', 's-warn');
           $('btnCancelTraining').disabled = true;
+          updateTrainingControlButtons('cancelling');
+        } else if (liveState.status === 'paused' || liveState.pause_state === 'paused') {
+          trainState('Paused', 's-warn');
+          updateTrainingControlButtons('paused');
+        } else if (liveState.pause_state === 'pause_requested') {
+          trainState('Pausing…', 's-warn');
+          updateTrainingControlButtons('pause_requested');
+        } else if (liveState.status === 'running') {
+          trainState('Training', 's-warn');
+          updateTrainingControlButtons('running');
         }
         if (liveState.started_utc && !startMessageWritten) {
-          tlog('Training started.'); startMessageWritten = true; trainState('Training', 's-warn');
+          tlog('Training started.');
+          startMessageWritten = true;
+          trainState('Training', 's-warn');
+        }
+        if (liveState.phase && liveState.phase !== lastLoggedPhase && !['queued', 'preparing'].includes(String(liveState.phase))) {
+          lastLoggedPhase = String(liveState.phase);
+          tlog('Phase: ' + liveState.phase + (liveState.message ? ' · ' + liveState.message : ''));
         }
         if (liveState.run_name) {
           const select = $('metricsRunSelect');
           if (![...select.options].some(option => option.value === liveState.run_name)) {
-            const option = document.createElement('option'); option.value = liveState.run_name;
-            option.textContent = liveState.run_name + ' · live'; select.add(option);
+            const option = document.createElement('option');
+            option.value = liveState.run_name;
+            option.textContent = liveState.run_name + ' · live';
+            select.add(option);
           }
           select.value = liveState.run_name;
         }
-        if (liveState.metrics) renderTrainingMetrics(liveState.metrics, liveState);
+        if (liveState.metrics) {
+          const sig = metricsSignature(liveState.metrics, liveState);
+          if (forceRender || sig !== lastMetricsSig) {
+            lastMetricsSig = sig;
+            renderTrainingMetrics(liveState.metrics, liveState);
+          }
+        }
       } catch (pollError) { console.debug('Live metric refresh:', pollError.message); }
     };
-    await refreshTrainingMetrics();
+    await refreshTrainingMetrics(true);
     let metricRefreshBusy = false;
     const metricTimer = setInterval(async () => {
       if (metricRefreshBusy) return;
       metricRefreshBusy = true;
-      try { await refreshTrainingMetrics(); } finally { metricRefreshBusy = false; }
+      try { await refreshTrainingMetrics(false); } finally { metricRefreshBusy = false; }
     }, 4000);
     try {
-      jobStatus = await waitForJobEvents(activeTrainingJobId, update => {
+      await waitForJobEvents(jobId, update => {
         if (update.status === 'cancelling' || update.phase === 'cancelling') {
-          trainState('Cancelling', 's-warn'); $('btnCancelTraining').disabled = true;
+          trainState('Cancelling', 's-warn'); $('btnCancelTraining').disabled = true; updateTrainingControlButtons('cancelling');
+        } else if (update.phase === 'paused') {
+          trainState('Paused', 's-warn'); updateTrainingControlButtons('paused');
+        } else if (update.phase === 'pause_requested') {
+          trainState('Pausing…', 's-warn'); updateTrainingControlButtons('pause_requested');
         } else if (update.status === 'running') {
-          trainState('Training', 's-warn');
+          trainState('Training', 's-warn'); updateTrainingControlButtons('running');
+        }
+        if (update.message && update.message !== lastLoggedPhase) {
+          lastLoggedPhase = String(update.message);
+          tlog(String(update.message));
         }
       });
     } catch (streamError) {
       console.warn('Training SSE unavailable; using compatibility status polling:', streamError.message);
       while (true) {
+        let jobStatus;
         try {
-          jobStatus = await api('/api/v1/jobs/' + encodeURIComponent(activeTrainingJobId) + '/status');
+          jobStatus = await api('/api/v1/jobs/' + encodeURIComponent(jobId) + '/status');
           statusPollErrors = 0;
         } catch (pollError) {
           statusPollErrors += 1;
@@ -1853,7 +1876,8 @@ async function startTraining() {
         await new Promise(resolve => setTimeout(resolve, 1500));
       }
     } finally { clearInterval(metricTimer); }
-    const persisted = await api('/api/v1/jobs/' + encodeURIComponent(activeTrainingJobId));
+    await refreshTrainingMetrics(true);
+    const persisted = await api('/api/v1/jobs/' + encodeURIComponent(jobId));
     const res = {...(persisted.result || {}), status: persisted.status, job_id: persisted.job_id,
       run_id: persisted.run_id, project_id: persisted.project_id, error: persisted.error};
     if (res.status === 'failed') throw new Error((res.error && res.error.message) || persisted.message || 'Training failed.');
@@ -1890,7 +1914,7 @@ async function startTraining() {
     } catch (_) {}
     tlog('Training ended with an error: ' + e.message + latestMetricsSummary, 'err');
     trainState('Error', 's-err'); toast('Training failed: ' + e.message, 'err');
-    if (prepared_dataset_dir && SET.PATHS && SET.PATHS.AutoClearDatasetCacheAfterRun !== false) {
+    if (clearCacheOnFail && SET.PATHS && SET.PATHS.AutoClearDatasetCacheAfterRun !== false) {
       preparedDataset = null;
       $('datasetScan').textContent = 'Temporary training dataset cache was cleared or cleanup was requested. Scan the dataset again before the next run.';
     }
@@ -1898,9 +1922,94 @@ async function startTraining() {
   } finally {
     clearInterval(timer); trainBusy = false; activeTrainingJobId = null;
     $('btnCancelTraining').disabled = true; $('btnCancelTraining').textContent = 'Cancel training safely';
+    updateTrainingControlButtons('idle');
     $('trainBar').classList.remove('indet');
   }
 }
+
+function updateTrainingControlButtons(state) {
+  const active = Boolean(activeTrainingJobId || state === 'running' || state === 'paused' || state === 'pause_requested' || state === 'cancelling');
+  $('btnPauseTraining').disabled = !active || state !== 'running';
+  $('btnResumeTraining').disabled = !active || !['paused', 'pause_requested'].includes(state);
+  if (state === 'idle' || state === 'completed' || state === 'failed' || state === 'cancelled') {
+    $('btnPauseTraining').disabled = true;
+    $('btnResumeTraining').disabled = true;
+  }
+}
+async function pauseTraining() {
+  const jobId = activeTrainingJobId;
+  if (!jobId) return;
+  $('btnPauseTraining').disabled = true;
+  try {
+    const result = await post('/api/v1/jobs/' + encodeURIComponent(jobId) + '/pause', {});
+    updateTrainingControlButtons('pause_requested');
+    toast(result.message || 'Training pause requested.', 'ok');
+  } catch (error) {
+    updateTrainingControlButtons('running');
+    toast('Could not pause training: ' + error.message, 'err');
+  }
+}
+async function resumeTraining() {
+  const jobId = activeTrainingJobId;
+  if (!jobId) return;
+  $('btnResumeTraining').disabled = true;
+  try {
+    const result = await post('/api/v1/jobs/' + encodeURIComponent(jobId) + '/resume', {});
+    updateTrainingControlButtons('running');
+    toast(result.message || 'Training resume requested.', 'ok');
+  } catch (error) {
+    updateTrainingControlButtons('paused');
+    toast('Could not resume training: ' + error.message, 'err');
+  }
+}
+
+async function startTraining() {
+  if (trainBusy) return;
+  if (!preparedDataset || preparedDataset.data_yaml == null) { toast('Scan and prepare the selected dataset folder first.', 'warn'); return; }
+  const selectedSplit = $('splitStrategy').value || 'image';
+  const T = SET.TRAINING || {}, [h, w] = $('tileProfile').value.split('x').map(Number);
+  const validation_fraction = Number($('valFraction').value) || 0.2;
+  const split_seed = Math.max(0, Number(T.Seed) || 42);
+  if ((preparedDataset.split_strategy || 'image') !== selectedSplit) { toast('The split strategy changed after the dataset was prepared. Click Scan & prepare again before training.', 'warn', 7000); return; }
+  if (Boolean(preparedDataset.reviewed_missed_issues_included) !== $('includeReviewedMissedIssues').checked) { toast('The Reviewed Missed Issues selection changed after scanning. Click Scan & prepare again before training.', 'warn', 7000); return; }
+  if (Math.abs(Number(preparedDataset.validation_fraction ?? 0.2) - validation_fraction) > 1e-9 || Number(preparedDataset.seed ?? 42) !== split_seed) {
+    toast('The validation percentage or split seed changed after scanning. Click Scan & prepare again before training.', 'warn', 7000); return; }
+  const dataset_parent = $('datasetParent').value.trim() || String(preparedDataset.source_parent || '').trim();
+  if (!dataset_parent) { toast('Select the original Datasets parent folder, not a virtual_merge cache path.', 'warn'); return; }
+  if (/(?:^|[\/])cache[\/]datasets[\/]virtual_merge_/i.test(dataset_parent)) {
+    toast('This is a temporary prepared cache, not the source dataset. Select the original Training Data\Datasets folder and scan again.', 'warn', 8000);
+    return;
+  }
+  const prepared_dataset_dir = preparedDataset.dataset_dir || null;
+  const include_reviewed_missed_issues = $('includeReviewedMissedIssues').checked;
+  trainBusy = true; activeTrainingJobId = null; $('btnCancelTraining').disabled = true; $('btnCancelTraining').textContent = 'Cancel training safely';
+  $('trainLog').innerHTML = ''; const t0 = Date.now(), timer = setInterval(() => { $('trainElapsed').textContent = Math.floor((Date.now() - t0) / 1000) + ' s'; }, 1000);
+  $('trainBar').classList.add('indet'); trainState('Preparing…', 's-warn'); $('trainElapsed').textContent = '0 s';
+  let started;
+  try {
+    started = await post('/api/v1/train', {
+    dataset_parent,
+    prepared_dataset_dir,
+    prepared_dataset_summary: {...preparedDataset, source_parent: preparedDataset.source_parent || dataset_parent},
+    validation_fraction, split_seed, split_strategy: selectedSplit, include_reviewed_missed_issues,
+    imgsz_h: h, imgsz_w: w
+    });
+  } catch (startError) {
+    trainState('Error', 's-err');
+    toast('Could not start training: ' + startError.message, 'err', 9000);
+    clearInterval(timer); trainBusy = false; activeTrainingJobId = null;
+    $('btnCancelTraining').disabled = true; $('trainBar').classList.remove('indet');
+    return;
+  }
+  clearInterval(timer);
+  trainBusy = false;
+  if (!started || !started.job_id) {
+    trainState('Error', 's-err'); toast('The training API did not return a persistent job ID.', 'err');
+    $('btnCancelTraining').disabled = true; $('trainBar').classList.remove('indet'); return;
+  }
+  await monitorTrainingJob(started.job_id, {clearCacheOnFail: Boolean(prepared_dataset_dir)});
+}
+
 let currentMetrics = null;
 function formatMetricCell(value, key) {
   if (value === null || value === undefined || value === '') return '—';
@@ -1940,18 +2049,50 @@ function renderTrainingMetrics(metrics, state = {}) {
   const meta = currentMetrics.metadata || {};
   const epoch = final.epoch || rows.length || 0;
   const expected = meta.epochs_requested || state.epochs_requested || '';
-  const status = state.status === 'running' ? ' · Training in progress' : state.status === 'completed' ? ' · Completed' : state.status === 'failed' ? ' · Failed' : '';
+  const status = state.status === 'paused' ? ' · Paused' : state.status === 'running' ? ' · Training in progress' : state.status === 'completed' ? ' · Completed' : state.status === 'failed' ? ' · Failed' : '';
   $('metricsRunInfo').textContent = (currentMetrics.run_dir || state.run_dir || '') + (meta.variant || state.variant ? ' · ' + (meta.variant || state.variant) : '') + (epoch ? ' · Epoch ' + epoch + (expected ? ' / ' + expected : '') : '') + status;
+  const batch = currentMetrics.live_batch || {};
+  if (batch.epoch) {
+    const losses = Object.entries(batch.losses || {}).map(([key, value]) => key + ' ' + formatMetricCell(value, key));
+    const rates = Object.entries(batch.learning_rates || {}).map(([key, value]) => key + ' LR ' + formatMetricCell(value, key));
+    $('metricsLiveBatch').textContent = 'Live batch · Epoch ' + batch.epoch + (batch.epochs ? ' / ' + batch.epochs : '')
+      + ' · Batch ' + batch.batch + (batch.batches ? ' / ' + batch.batches : '')
+      + (batch.progress_percent != null ? ' (' + batch.progress_percent + '%)' : '')
+      + (losses.length ? ' · ' + losses.join(' · ') : '') + (rates.length ? ' · ' + rates.join(' · ') : '')
+      + (batch.updated_utc ? ' · Updated ' + batch.updated_utc : '');
+  } else {
+    $('metricsLiveBatch').textContent = 'Waiting for the first training batch snapshot…';
+  }
 }
 async function refreshLiveTrainingMetrics() {
   const live = await api('/api/v1/train/live-metrics');
-  if (!live.run_name || !live.metrics) return;
+  if (!live.run_name || !live.metrics) return live;
   const select = $('metricsRunSelect');
   if (![...select.options].some(option => option.value === live.run_name)) {
     const option = document.createElement('option'); option.value = live.run_name; option.textContent = live.run_name + ' · live'; select.add(option);
   }
   select.value = live.run_name;
   renderTrainingMetrics(live.metrics, live);
+  return live;
+}
+
+// Keep the Metrics view live even when no page-level job monitor is attached (for example,
+// after a reload or when training was started from the AI Co-Pilot/MCP integration).
+let metricsTabPollBusy = false;
+async function pollActiveTrainingMetricsTab() {
+  if (document.hidden || curTab() !== 'training' || $('metricsView').hidden || trainBusy || metricsTabPollBusy) return;
+  metricsTabPollBusy = true;
+  try {
+    const live = await refreshLiveTrainingMetrics();
+    const activeStatuses = ['queued', 'preparing', 'running', 'paused', 'cancelling'];
+    if (live && live.job_id && activeStatuses.includes(String(live.status || '').toLowerCase()) && !trainBusy) {
+      monitorTrainingJob(live.job_id).catch(error => console.warn('Training monitor reconnect:', error.message));
+    }
+  } catch (error) {
+    console.debug('Metrics tab live refresh:', error.message);
+  } finally {
+    metricsTabPollBusy = false;
+  }
 }
 async function loadTrainingRuns() {
   try {
@@ -1963,7 +2104,10 @@ async function loadTrainingRuns() {
       options.unshift({run_name: live.run_name, epochs_recorded: live.metrics && live.metrics.rows ? live.metrics.rows.length : 0});
     }
     select.innerHTML = options.length ? options.map(run => '<option value="' + esc(run.run_name) + '">' + esc(run.run_name) + ' · ' + run.epochs_recorded + ' epochs</option>').join('') : '<option value="">No completed runs</option>';
-    if (live && live.status === 'running' && live.run_name) select.value = live.run_name;
+    if (live && ['queued', 'preparing', 'running', 'paused', 'cancelling'].includes(live.status) && live.run_name) select.value = live.run_name;
+    if (!trainBusy && live && live.job_id && ['queued', 'preparing', 'running', 'paused', 'cancelling'].includes(live.status)) {
+      monitorTrainingJob(live.job_id).catch(() => {});
+    }
     else if (options.some(run => run.run_name === old)) select.value = old;
     if (live && live.run_name === select.value && live.metrics) renderTrainingMetrics(live.metrics, live);
     else if (options.length) await loadSelectedMetrics();
@@ -3198,6 +3342,7 @@ function fieldRow(sec, f) {
   if (f.type === 'bool') ctl = '<input type="checkbox" id="' + id + '" ' + d + (v ? ' checked' : '') + '>';
   else if (f.type === 'select') ctl = '<select id="' + id + '" ' + d + '>' + f.options.map(o => '<option' + (String(o) === String(v) ? ' selected' : '') + '>' + esc(o) + '</option>').join('') + '</select>';
   else if (f.type === 'color') ctl = '<input type="color" id="' + id + '" ' + d + ' value="' + esc(v) + '">';
+  else if (f.type === 'secret') ctl = '<input type="password" id="' + id + '" ' + d + ' value="' + esc(v) + '" placeholder="Not set" autocomplete="off">';
   else if (f.type === 'path') ctl = '<div class="in-row"><input id="' + id + '" ' + d + ' value="' + esc(v) + '" placeholder="Not set"><button class="btn icon" data-browse="' + id + '" data-kind="' + f.pathkind + '" title="Browse…" aria-label="Browse"><svg class="ic"><use href="#i-folder"/></svg></button></div>';
   else ctl = '<input id="' + id + '" ' + d + ' type="' + (f.type === 'str' ? 'text' : 'number') + '" value="' + esc(v) + '"' + (f.min !== undefined ? ' min="' + f.min + '"' : '') + (f.max !== undefined ? ' max="' + f.max + '"' : '') + (f.type === 'float' ? ' step="any"' : f.type === 'int' ? ' step="1"' : '') + '>';
   const tag = f.wired === false ? ' <span class="tag nw" title="Saved, but the engine does not use this value yet">not yet applied</span>' : f.legacy ? ' <span class="tag nw" title="Only sent to Ultralytics when changed from the default">legacy</span>' : '';
@@ -3452,12 +3597,39 @@ async function inspSave() {
 /* ---------- AI Co-Pilot ---------- */
 let aiIntegrationStatus = null;
 let aiChatHistory = [];
+let aiConversationId = getAIConversationId();
+let aiConversationLoaded = false;
+let aiConversationLoadPromise = null;
 let aiRecommendation = null;
+let aiAttachments = [];
+let mcpStatusRequestInFlight = false;
+async function refreshMcpConnectionStatus() {
+  if (mcpStatusRequestInFlight) return;
+  mcpStatusRequestInFlight = true;
+  try {
+    const status = await api('/api/v1/system/mcp/status');
+    const badge = $('mcpConnectionBadge');
+    if (!status.available) {
+      badge.textContent = 'Unavailable'; badge.className = 'ai-status warn';
+      $('mcpConnectionDetail').textContent = status.message || 'MCP host status is unavailable in this deployment.';
+    } else if (status.connected) {
+      const count = Number(status.active_sessions || 0);
+      badge.textContent = 'Host session detected · ' + count; badge.className = 'ai-status ready';
+      $('mcpConnectionDetail').textContent = 'Detected ' + count + ' active SolarPV MCP server process' + (count === 1 ? '' : 'es') + '. The external MCP host manages the protocol connection.';
+    } else {
+      badge.textContent = 'Not connected'; badge.className = 'ai-status warn';
+      $('mcpConnectionDetail').textContent = 'No active SolarPV MCP server process detected. Start or reconnect SolarPV from your MCP host.';
+    }
+  } catch (error) {
+    $('mcpConnectionBadge').textContent = 'Status unavailable'; $('mcpConnectionBadge').className = 'ai-status warn';
+    $('mcpConnectionDetail').textContent = error.message;
+  } finally { mcpStatusRequestInFlight = false; }
+}
 async function loadIntegrationStatus() {
   try {
     aiIntegrationStatus = await api('/api/v1/system/integrations');
     const ai = aiIntegrationStatus.ai_chat || {};
-    $('aiProviderBadge').textContent = ai.configured ? 'Provider ready · ' + (ai.model || 'configured') : 'Provider not configured';
+    $('aiProviderBadge').textContent = ai.configured ? 'Provider ready · ' + (ai.providers || []).join(' → ') : 'Provider not configured';
     $('aiProviderBadge').className = 'ai-status ' + (ai.configured ? 'ready' : 'warn');
     const mcp = aiIntegrationStatus.mcp || {};
     $('mcpStatusBadge').textContent = mcp.available ? 'SDK installed' : 'SDK not installed';
@@ -3471,6 +3643,7 @@ async function loadIntegrationStatus() {
     $('mcpStatusBadge').textContent = 'Status unavailable'; $('mcpStatusBadge').className = 'ai-status warn';
     $('mcpClientConfig').value = 'Could not load local connector details: ' + error.message;
   }
+  refreshMcpConnectionStatus();
   updateAIRecommendationState();
 }
 function updateAIRecommendationState() {
@@ -3479,20 +3652,164 @@ function updateAIRecommendationState() {
   if (badge) { badge.textContent = ready ? 'Dataset prepared' : 'No dataset'; badge.className = 'ai-status ' + (ready ? 'ready' : ''); }
   const button = $('btnAiRecommend'); if (button) button.disabled = !ready;
 }
+function createAIConversationId() {
+  // Generate a browser-local UUID without syncing this identifier through shared application UI state.
+  const value = (typeof crypto !== 'undefined' && crypto.randomUUID) ? crypto.randomUUID() :
+    'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => { const r = Math.random() * 16 | 0; return (c === 'x' ? r : (r & 3 | 8)).toString(16); });
+  try { localStorage.setItem('tpai.aiConversationId', value); } catch (_error) {}
+  return value;
+}
+function getAIConversationId() {
+  try { const value = localStorage.getItem('tpai.aiConversationId'); if (/^[0-9a-f-]{36}$/i.test(value || '')) return value; } catch (_error) {}
+  return createAIConversationId();
+}
+async function loadAIConversation() {
+  if (aiConversationLoaded) return;
+  if (aiConversationLoadPromise) return aiConversationLoadPromise;
+  aiConversationLoadPromise = (async () => {
+    try {
+      const saved = await api('/api/v1/train/ai/conversation/' + encodeURIComponent(aiConversationId));
+      aiChatHistory = Array.isArray(saved.messages) ? saved.messages.slice(-48) : [];
+      const transcript = $('aiTranscript'); transcript.replaceChildren();
+      if (aiChatHistory.length) aiChatHistory.forEach(item => addAIChatMessage(item.role, item.content));
+      else addAIChatMessage('assistant', 'Hi. I can inspect SolarPV jobs and detections, explain errors, and prepare settings, training, detection, and review actions for your approval.');
+      aiConversationLoaded = true;
+    } catch (error) {
+      addAIChatMessage('assistant', 'Could not restore the saved Co-Pilot conversation: ' + error.message, true);
+    } finally { aiConversationLoadPromise = null; }
+  })();
+  return aiConversationLoadPromise;
+}
+function startNewAIConversation() {
+  aiConversationId = createAIConversationId(); aiChatHistory = []; aiConversationLoaded = true;
+  $('aiTranscript').replaceChildren();
+  addAIChatMessage('assistant', 'New conversation started. I can inspect SolarPV jobs and detections, explain errors, and prepare actions for your approval.');
+  $('aiChatInput').focus();
+}
 function addAIChatMessage(role, content, error = false) {
   const node = document.createElement('div'); node.className = 'ai-msg ' + role + (error ? ' error' : ''); node.textContent = content;
   $('aiTranscript').appendChild(node); $('aiTranscript').scrollTop = $('aiTranscript').scrollHeight;
+}
+async function uploadAIAttachments(fileList) {
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
+  if (aiAttachments.length + files.length > 50) { toast('Attach up to 50 files at a time.', 'warn'); return; }
+  const zone = $('aiDropzone'); zone.dataset.busy = '1';
+  for (const file of files) {
+    if (file.size > 512 * 1024 * 1024) { toast(file.name + ' exceeds the 512 MiB per-file limit.', 'warn', 6000); continue; }
+    try {
+      const response = await fetch('/api/v1/train/ai/attachments', {method:'POST', headers:{'X-Filename':encodeURIComponent(file.name)}, body:file});
+      const value = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(value.detail || 'Upload failed');
+      aiAttachments.push(value); renderAIAttachments();
+    } catch (error) { addAIChatMessage('assistant', 'Could not attach ' + file.name + ': ' + error.message, true); }
+  }
+  zone.dataset.busy = '';
+}
+function renderAIAttachments() {
+  const host = $('aiAttachments'); host.replaceChildren();
+  aiAttachments.forEach((item, index) => {
+    const chip = document.createElement('span'); chip.className = 'ai-attachment';
+    chip.textContent = item.name + ' · ' + Math.ceil(item.size / 1024) + ' KB';
+    const remove = document.createElement('button'); remove.type = 'button'; remove.className = 'btn link'; remove.textContent = '×'; remove.setAttribute('aria-label', 'Remove ' + item.name);
+    remove.onclick = () => { const [gone] = aiAttachments.splice(index, 1); renderAIAttachments();
+      if (gone && gone.attachment_id) fetch('/api/v1/train/ai/attachments/' + encodeURIComponent(gone.attachment_id), {method:'DELETE'}).catch(() => {}); };
+    chip.appendChild(remove); host.appendChild(chip);
+  });
+}
+for (const inputId of ['aiFileInput', 'aiFolderInput']) $(inputId).addEventListener('change', event => { uploadAIAttachments(event.target.files); event.target.value = ''; });
+const aiDropzone = $('aiDropzone');
+aiDropzone.addEventListener('click', event => { if (event.target === aiDropzone || event.target.tagName === 'SPAN') $('aiFileInput').click(); });
+aiDropzone.addEventListener('dragover', event => { event.preventDefault(); aiDropzone.classList.add('dragover'); });
+aiDropzone.addEventListener('dragleave', () => aiDropzone.classList.remove('dragover'));
+aiDropzone.addEventListener('drop', event => { event.preventDefault(); aiDropzone.classList.remove('dragover'); uploadAIAttachments(event.dataTransfer.files); });
+function addCopilotAction(action) {
+  const card = document.createElement('div'); card.className = 'cardx'; card.style.margin = '6px 0';
+  const title = document.createElement('b'); title.textContent = action.summary || 'SolarPV action needs approval'; card.appendChild(title);
+  if (Array.isArray(action.inherited_fields) && action.inherited_fields.length) {
+    const inherited = document.createElement('div'); inherited.className = 'hint'; inherited.style.marginTop = '4px';
+    inherited.textContent = 'Using current UI selections for: ' + action.inherited_fields.join(', ');
+    card.appendChild(inherited);
+  }
+  const controls = document.createElement('div'); controls.className = 'row'; controls.style.marginTop = '8px';
+  const approve = document.createElement('button'); approve.className = 'btn primary sm'; approve.textContent = 'Approve and run';
+  const decline = document.createElement('button'); decline.className = 'btn sm'; decline.textContent = 'Decline';
+  approve.onclick = async () => {
+    approve.disabled = true; decline.disabled = true; approve.textContent = 'Running…';
+    try {
+      const result = await post('/api/v1/train/ai/actions/execute', {action_token: action.token, confirmed: true});
+      if (action.tool === 'change_setting' && typeof loadSettings === 'function') loadSettings().catch(() => {});
+      addAIChatMessage('assistant', action.tool + ' result: ' + JSON.stringify(result.result));
+      aiChatHistory.push({role:'assistant',content:action.tool + ' result: ' + JSON.stringify(result.result)});
+      if (action.tool === 'start_training' && result.result && result.result.job_id && typeof monitorTrainingJob === 'function') {
+        showTab('training');
+        monitorTrainingJob(result.result.job_id).catch(() => {});
+      }
+    } catch (error) { addAIChatMessage('assistant', error.message, true); approve.disabled = false; decline.disabled = false; approve.textContent = 'Approve and run'; }
+  };
+  decline.onclick = () => {
+    if (action && action.token) post('/api/v1/train/ai/actions/decline', {action_token: action.token}).catch(() => {});
+    card.remove(); addAIChatMessage('assistant', 'Action declined; no change was made.');
+  };
+  controls.append(approve, decline); card.appendChild(controls); $('aiTranscript').appendChild(card);
+}
+function collectAIUiContext() {
+  // Snapshot of the current Detect/Train selections; the server allowlists, bounds and applies them.
+  const read = id => { const el = $(id); return el && typeof el.value === 'string' ? el.value.trim() : ''; };
+  const context = {active_tab: typeof curTab === 'function' ? curTab() : '',
+    weights_path: read('weightsPath'), module_type: read('moduleType'), mode: read('inferMode'),
+    asset_path: read('assetPath'), raw_folder_path: read('rawFolderPath'), calibration_path: read('calibrationPath'),
+    calibration_crs: read('calibrationCrs'), module_footprints_path: read('moduleFootprintsPath'),
+    conf: read('confThresh'), iou: String((SET && SET.DETECTION && SET.DETECTION.NMS_IOU) || 0.45),
+    dataset_parent: read('datasetParent')};
+  if ($('useModuleDimensions') && $('useModuleDimensions').checked) {
+    try {
+      const dimCfg = collectModuleDimensionConfig();
+      if (dimCfg && dimCfg.use_module_dimensions) {
+        context.use_module_dimensions = 'true';
+        context.multiple_module_dimensions = dimCfg.multiple_module_dimensions ? 'true' : 'false';
+        context.module_dimensions_json = JSON.stringify(dimCfg.module_dimensions || []);
+      }
+    } catch (_error) {}
+  }
+  for (const key of Object.keys(context)) if (!context[key] || context[key].length > 2048) delete context[key];
+  return context;
+}
+function formatAIToolResult(item) {
+  if (item.error) return item.tool + ' error: ' + item.error;
+  const res = item.result;
+  if ((item.tool === 'get_setting' || item.tool === 'list_settings') && res && typeof res === 'object') {
+    if (res.settings && typeof res.settings === 'object') {
+      return res.section + ' settings:\n' + Object.entries(res.settings).map(([k, v]) => '• ' + k + ': ' + JSON.stringify(v)).join('\n');
+    }
+    if (res.sections && typeof res.sections === 'object') {
+      return Object.entries(res.sections).map(([sec, vals]) => sec + ':\n' + Object.entries(vals || {}).map(([k, v]) => '  • ' + k + ': ' + JSON.stringify(v)).join('\n')).join('\n\n');
+    }
+    if (res.key) return res.section + '.' + res.key + ' = ' + JSON.stringify(res.value);
+  }
+  return item.tool + ': ' + JSON.stringify(res);
 }
 async function sendAIChat() {
   const input = $('aiChatInput'), content = input.value.trim();
   if (!content) return;
   const button = $('btnAiSend'); button.disabled = true; input.value = '';
+  await loadAIConversation();
   aiChatHistory.push({role:'user',content});
-  if (aiChatHistory.length > 10) aiChatHistory = aiChatHistory.slice(-10);
+  if (aiChatHistory.length > 48) aiChatHistory = aiChatHistory.slice(-48);
   addAIChatMessage('user', content);
   try {
-    const result = await post('/api/v1/train/ai/chat', {messages: aiChatHistory});
-    aiChatHistory.push({role:'assistant',content:result.reply}); addAIChatMessage('assistant', result.reply);
+    const result = await post('/api/v1/train/ai/chat', {conversation_id: aiConversationId, messages: [{role:'user',content}], attachment_ids: aiAttachments.map(item => item.attachment_id), ui_context: collectAIUiContext()});
+    const hasTools = Array.isArray(result.tool_results) && result.tool_results.length > 0;
+    const reply = result.reply || (result.pending_actions && result.pending_actions.length ? 'Review the proposed action below.' : (hasTools ? '' : 'I checked the requested SolarPV data.'));
+    if (reply) { aiChatHistory.push({role:'assistant',content:reply}); addAIChatMessage('assistant', reply); }
+    for (const item of (result.tool_results || [])) {
+      const line = formatAIToolResult(item);
+      if (item.error) addAIChatMessage('assistant', line, true);
+      else if (!reply || line !== reply) addAIChatMessage('assistant', line);
+      aiChatHistory.push({role:'assistant',content:line});
+    }
+    for (const action of (result.pending_actions || [])) addCopilotAction(action);
+    if (result.fallback_used) toast('Primary provider unavailable; used configured fallback provider ' + result.provider + '.', 'warn', 6500);
   } catch (error) { addAIChatMessage('assistant', error.message, true); }
   finally { button.disabled = false; input.focus(); }
 }
@@ -3521,6 +3838,9 @@ async function startAIRecommendedTraining() {
     const result = await post('/api/v1/train/ai/start', {recommendation_id:aiRecommendation.recommendation_id,confirmed:true});
     $('aiRecommendationResult').insertAdjacentHTML('beforeend','<div class="banner">Training job queued: '+esc(result.job_id||'accepted')+'</div>');
     $('btnAiStartRecommended').hidden = true; toast('Confirmed AI-recommended training job', 'ok'); showTab('training');
+    if (result && result.job_id && typeof monitorTrainingJob === 'function') {
+      monitorTrainingJob(result.job_id).catch(() => {});
+    }
   } catch (error) { $('aiRecommendationResult').insertAdjacentHTML('beforeend','<div class="banner warn">'+esc(error.message)+'</div>'); }
 }
 async function copyMcpConfig() { try { await navigator.clipboard.writeText($('mcpClientConfig').value); toast('MCP host configuration copied', 'ok'); } catch (error) { $('mcpClientConfig').focus(); $('mcpClientConfig').select(); toast('Select and copy the configuration text.', 'info'); } }
@@ -3581,6 +3901,9 @@ function initializeApplicationUI() {
   inspTool('select'); { const v = store('p.inspRoot'); if (v) $('inspRoot').value = v; }
   loadDetClasses($('weightsPath').value.trim()); loadSettings(); modeHint(); renderStats(); fillForm(); loadProjects(); loadClasses(); pollHealth(); setInterval(pollHealth, 10000);
   showTab(location.hash.slice(1) || store('tab') || 'projects');
+  // Poll only while the Metrics sub-tab is visible; the active job monitor handles its own poll.
+  setInterval(pollActiveTrainingMetricsTab, 4000);
+  setInterval(() => { if (curTab() === 'ai') refreshMcpConnectionStatus(); }, 5000);
 }
 restorePersistentUIState().finally(() => { restoreModuleDimensionPreferences(); initializeApplicationUI(); });
 </script>

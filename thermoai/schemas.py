@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class CreateProjectRequest(BaseModel):
@@ -50,7 +50,27 @@ class AIChatMessage(BaseModel):
 
 class AITrainingChatRequest(BaseModel):
     """Short, text-only chat for SolarPV workflow and training help."""
-    messages: list[AIChatMessage] = Field(min_length=1, max_length=12)
+    conversation_id: str | None = Field(default=None, max_length=36)
+    messages: list[AIChatMessage] = Field(min_length=1, max_length=50)
+    attachment_ids: list[str] = Field(default_factory=list, max_length=50)
+    ui_context: dict[str, str] = Field(default_factory=dict, max_length=16)
+
+    @field_validator("ui_context")
+    @classmethod
+    def _bounded_ui_context(cls, value: dict[str, str]) -> dict[str, str]:
+        # Keys are allowlisted later by ai_copilot.sanitize_ui_context; here we only bound size.
+        if any(len(str(key)) > 64 or len(str(item)) > 2048 for key, item in value.items()):
+            raise ValueError("ui_context entries are too long")
+        return value
+
+
+class AICopilotActionRequest(BaseModel):
+    action_token: str = Field(min_length=32, max_length=32, pattern="^[0-9a-f]{32}$")
+    confirmed: bool = False
+
+
+class AICopilotDeclineRequest(BaseModel):
+    action_token: str = Field(min_length=32, max_length=32, pattern="^[0-9a-f]{32}$")
 
 
 class PrepareDatasetRequest(BaseModel):

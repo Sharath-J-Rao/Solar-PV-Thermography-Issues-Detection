@@ -1,10 +1,10 @@
 @echo off
 setlocal EnableExtensions
-title Install Solar PV Thermography Advanced Localization Components v2.1.10.52
+title Install Solar PV Thermography Advanced Localization Components v2.1.10.60
 for %%I in ("%~dp0.") do set "APP_ROOT=%%~fI"
 cd /d "%APP_ROOT%"
 set "STATE_DIR=%LOCALAPPDATA%\SolarPV_Thermography_AI"
-set "APP_VERSION=2.1.10.52"
+set "APP_VERSION=2.1.10.60"
 set "VERSION_STATE_DIR=%STATE_DIR%\versions\%APP_VERSION%"
 set "STATE_FILE=%VERSION_STATE_DIR%\installation_path.txt"
 set "LEGACY_STATE_FILE=%STATE_DIR%\installation_path.txt"
@@ -20,6 +20,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "%APP_ROOT%\Check_Real_Direc
 if errorlevel 1 goto :pathfail
 if not exist "%INSTALL_DIR%\venv\Scripts\python.exe" goto :venvfail
 set "PYTHON=%INSTALL_DIR%\venv\Scripts\python.exe"
+set "PIP_CACHE_DIR=%INSTALL_DIR%\cache\pip"
+if not exist "%PIP_CACHE_DIR%" mkdir "%PIP_CACHE_DIR%" >nul 2>nul
+if not exist "%PIP_CACHE_DIR%" goto :pathfail
 if not exist "%INSTALL_DIR%\logs" mkdir "%INSTALL_DIR%\logs" >nul 2>nul
 echo Installing optional LightGlue/ALIKED and PyCOLMAP localization support.
 echo Existing base inference remains available; SIFT is still the first registration engine.

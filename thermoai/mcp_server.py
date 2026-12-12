@@ -12,11 +12,14 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from .filesystem import is_link_or_reparse_point, reject_linked_path_components
+from .filesystem import (is_link_or_reparse_point, is_regular_nonsymlink_file,
+                         reject_linked_path_components)
+from .store import process_identity_for_pid
 
 
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
@@ -103,6 +106,48 @@ class JSONLAuditLog:
         }
         with self.path.open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(record, ensure_ascii=True, separators=(",", ":")) + "\n")
+
+
+class MCPProcessPresence:
+    """Register this stdio server process so the desktop API can report host-launched sessions."""
+
+    def __init__(self, app_home: str | Path | None = None):
+        self.home = Path(app_home or _default_app_home()).expanduser().absolute()
+        if is_link_or_reparse_point(self.home) or not self.home.is_dir():
+            raise MCPConfigurationError("SolarPV application home is unavailable or unsafe.")
+        self.directory = self.home / "mcp_sessions"
+        self.marker: Path | None = None
+
+    def start(self) -> None:
+        identity = process_identity_for_pid(os.getpid())
+        if not identity:
+            raise MCPConfigurationError("Could not verify this MCP server process identity.")
+        directory = reject_linked_path_components(self.home, self.directory, label="MCP session directory")
+        directory.mkdir(parents=True, exist_ok=True)
+        reject_linked_path_components(self.home, directory, label="MCP session directory")
+        marker = directory / f"{os.getpid()}-{uuid.uuid4().hex}.json"
+        reject_linked_path_components(self.home, marker, label="MCP session status")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(str(marker), flags, 0o600)
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                descriptor = -1
+                json.dump({"pid": os.getpid(), "process_identity": identity,
+                           "started_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+        finally:
+            if descriptor >= 0:
+                os.close(descriptor)
+        self.marker = marker
+
+    def stop(self) -> None:
+        marker, self.marker = self.marker, None
+        if marker is None:
+            return
+        reject_linked_path_components(self.home, marker, label="MCP session status")
+        if is_regular_nonsymlink_file(marker):
+            marker.unlink()
 
 
 class SolarPVApiClient:
@@ -278,13 +323,31 @@ class SolarPVMCPService:
                                       tool="cancel_job", resource_id=job_id, sensitive=True)
         return _select(payload, ("job_id", "status", "message"))
 
+    def pause_job(self, job_id: str, *, confirmed: bool) -> dict[str, Any]:
+        """Pause an active training job only after explicit host-user approval."""
+        job_id = _safe_id(job_id, "job_id")
+        if confirmed is not True:
+            raise PermissionError("Pausing a job requires an explicit confirmed=true approval from the MCP host user.")
+        payload = self.client.request("POST", f"/api/v1/jobs/{job_id}/pause", payload={},
+                                      tool="pause_job", resource_id=job_id, sensitive=True)
+        return _select(payload, ("job_id", "status", "message"))
+
+    def resume_job(self, job_id: str, *, confirmed: bool) -> dict[str, Any]:
+        """Resume a cooperatively paused training job after explicit host-user approval."""
+        job_id = _safe_id(job_id, "job_id")
+        if confirmed is not True:
+            raise PermissionError("Resuming a job requires an explicit confirmed=true approval from the MCP host user.")
+        payload = self.client.request("POST", f"/api/v1/jobs/{job_id}/resume", payload={},
+                                      tool="resume_job", resource_id=job_id, sensitive=True)
+        return _select(payload, ("job_id", "status", "message"))
+
 
 def _job_summary(value: Any) -> dict[str, Any]:
     summary = _select(value, ("id", "job_id", "project_id", "run_id", "kind", "status", "phase",
                               "message", "progress_percent", "created_at", "updated_at"))
     progress = value.get("progress") if isinstance(value, dict) else None
     if isinstance(progress, dict):
-        summary["progress"] = _select(progress, ("percent", "current", "total", "stage", "completed", "processed", "skipped"))
+        summary["progress"] = _select(progress, ("percent", "current", "total", "stage", "completed", "processed", "skipped", "pause_state"))
     return summary
 
 
@@ -381,16 +444,39 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
             return {"status": "cancelled", "message": "User did not approve job cancellation."}
         return service.cancel_job(safe_job_id, confirmed=True)
 
+    @server.tool()
+    async def solarpv_pause_job(ctx: Context, job_id: str) -> dict[str, Any]:
+        """Request user confirmation, then pause training at the next safe batch boundary."""
+        safe_job_id = _safe_id(job_id, "job_id")
+        if not await _approved(ctx, f"Pause SolarPV training job {safe_job_id} at the next safe batch boundary?"):
+            _record_declined("pause_job", safe_job_id)
+            return {"status": "cancelled", "message": "User did not approve training pause."}
+        return service.pause_job(safe_job_id, confirmed=True)
+
+    @server.tool()
+    async def solarpv_resume_job(ctx: Context, job_id: str) -> dict[str, Any]:
+        """Request user confirmation, then resume a cooperatively paused training job."""
+        safe_job_id = _safe_id(job_id, "job_id")
+        if not await _approved(ctx, f"Resume SolarPV training job {safe_job_id}?"):
+            _record_declined("resume_job", safe_job_id)
+            return {"status": "cancelled", "message": "User did not approve training resume."}
+        return service.resume_job(safe_job_id, confirmed=True)
+
     return server
 
 
 def main() -> int:
     try:
         server = create_mcp_server()
+        presence = MCPProcessPresence()
+        presence.start()
     except (RuntimeError, MCPConfigurationError) as exc:
         print(f"SolarPV MCP startup failed: {exc}", file=sys.stderr)
         return 2
-    server.run(transport="stdio")
+    try:
+        server.run(transport="stdio")
+    finally:
+        presence.stop()
     return 0
 
 

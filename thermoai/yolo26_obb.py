@@ -372,6 +372,8 @@ class YOLO26OBBAdapter:
         amp: bool = False,
         workers: int = 0,
         cancel_file: str | Path | None = None,
+        pause_file: str | Path | None = None,
+        on_pause_state: Any | None = None,
         **overrides: Any,
     ) -> Any:
         """Run OBB training with the configured rectangular-batching policy.
@@ -412,13 +414,37 @@ class YOLO26OBBAdapter:
         # interpret every unlabelled class as absent and invalidate partial supervision.
         from .folder_supervision import get_folder_supervision_trainer
         cancel_path = Path(cancel_file).expanduser().resolve() if cancel_file else None
-        if cancel_path is not None:
+        pause_path = Path(pause_file).expanduser().resolve() if pause_file else None
+        if cancel_path is not None or pause_path is not None:
+            from .training_control import wait_if_training_paused
+
             def request_safe_stop(trainer: Any) -> None:
                 # Ultralytics resets trainer.stop during setup, so this callback is
                 # registered after setup as well as at safe batch/epoch boundaries.
-                if cancel_path.is_file():
+                if cancel_path is not None and cancel_path.is_file():
                     trainer.stop = True
+
+            def wait_at_safe_boundary(trainer: Any) -> None:
+                # Pause only after a batch has finished (before the next batch starts).
+                # A cancel signal interrupts a pause immediately and takes precedence.
+                wait_if_training_paused(
+                    trainer, pause_file=pause_path, cancel_file=cancel_path,
+                    on_state_change=on_pause_state,
+                )
+
+            def publish_live_batch_metrics(trainer: Any) -> None:
+                # The epoch CSV is written after validation; publish a small atomic
+                # snapshot after each batch so the Metrics tab can show current losses.
+                try:
+                    from .training_live_metrics import write_live_batch_metrics
+                    write_live_batch_metrics(trainer)
+                except Exception:
+                    import logging
+                    logging.getLogger(__name__).debug("Could not publish live batch metrics", exc_info=True)
+
             self.model.add_callback("on_pretrain_routine_end", request_safe_stop)
+            self.model.add_callback("on_train_batch_start", wait_at_safe_boundary)
+            self.model.add_callback("on_train_batch_end", publish_live_batch_metrics)
             self.model.add_callback("on_train_batch_end", request_safe_stop)
             self.model.add_callback("on_train_epoch_end", request_safe_stop)
         return self.model.train(trainer=get_folder_supervision_trainer(), **kwargs)

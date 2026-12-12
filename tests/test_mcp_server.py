@@ -107,6 +107,28 @@ def test_inference_requires_a_source_and_confirmation(tmp_path):
     assert len(opener.requests) == 1
 
 
+
+def test_pause_and_resume_require_confirmation_and_use_validated_job_ids(tmp_path):
+    opener = _Opener([
+        {"job_id": "train-1", "status": "pause_requested", "message": "Pause requested."},
+        {"job_id": "train-1", "status": "running", "message": "Resume requested."},
+    ])
+    service, _ = _service(tmp_path, opener=opener)
+    with pytest.raises(PermissionError, match="confirmed=true"):
+        service.pause_job("train-1", confirmed=False)
+    with pytest.raises(PermissionError, match="confirmed=true"):
+        service.resume_job("train-1", confirmed=False)
+    with pytest.raises(ValueError, match="job_id"):
+        service.pause_job("../bad", confirmed=True)
+    assert opener.requests == []
+
+    assert service.pause_job("train-1", confirmed=True)["status"] == "pause_requested"
+    assert service.resume_job("train-1", confirmed=True)["status"] == "running"
+    assert [request.full_url for request, _ in opener.requests] == [
+        "http://127.0.0.1:8765/api/v1/jobs/train-1/pause",
+        "http://127.0.0.1:8765/api/v1/jobs/train-1/resume",
+    ]
+
 def test_api_errors_do_not_echo_response_body_or_credentials(tmp_path):
     error = urllib.error.HTTPError(
         "http://127.0.0.1:8765/api/v1/projects", 500, "oops", {}, None
@@ -183,6 +205,14 @@ async def test_official_mcp_protocol_lists_and_calls_allowlisted_tools(tmp_path)
             assert confirmed is True
             return {"job_id": "j1", "status": "cancelling"}
 
+        def pause_job(self, _job_id, *, confirmed):
+            assert confirmed is True
+            return {"job_id": "j1", "status": "pause_requested"}
+
+        def resume_job(self, _job_id, *, confirmed):
+            assert confirmed is True
+            return {"job_id": "j1", "status": "running"}
+
     server = create_mcp_server(StubService())
     async def approve(_context, _params):
         return ElicitResult(action="accept", content={"approve": True})
@@ -195,7 +225,7 @@ async def test_official_mcp_protocol_lists_and_calls_allowlisted_tools(tmp_path)
         assert names == {
             "solarpv_health", "solarpv_list_projects", "solarpv_list_datasets", "solarpv_list_jobs",
             "solarpv_get_job_status", "solarpv_get_inference_summary", "solarpv_start_training",
-            "solarpv_start_inference", "solarpv_cancel_job",
+            "solarpv_start_inference", "solarpv_cancel_job", "solarpv_pause_job", "solarpv_resume_job",
         }
         training_tool = next(tool for tool in tools.tools if tool.name == "solarpv_start_training")
         assert "confirmed" not in training_tool.inputSchema["properties"]
@@ -205,6 +235,10 @@ async def test_official_mcp_protocol_lists_and_calls_allowlisted_tools(tmp_path)
             "data_yaml": "C:/datasets/data.yaml", "epochs": 5,
         })
         assert started.structuredContent == {"job_id": "j2", "status": "queued"}
+        paused = await session.call_tool("solarpv_pause_job", {"job_id": "j1"})
+        assert paused.structuredContent == {"job_id": "j1", "status": "pause_requested"}
+        resumed = await session.call_tool("solarpv_resume_job", {"job_id": "j1"})
+        assert resumed.structuredContent == {"job_id": "j1", "status": "running"}
 
 
 @pytest.mark.anyio

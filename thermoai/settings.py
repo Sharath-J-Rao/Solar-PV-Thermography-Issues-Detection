@@ -143,6 +143,34 @@ SCHEMA: list[dict[str, Any]] = [
         ],
     },
     {
+        "id": "AI_COPILOT", "title": "AI Co-Pilot", "accent": "#f39c12", "page": "settings",
+        "groups": [
+            {"title": "Provider", "fields": [
+                F("Provider", "AI provider", "select", "openai",
+                  "Used by the built-in AI Co-Pilot tab when no SOLARPV_AI_* environment variables are set.",
+                  options=["openai", "gemini", "anthropic"]),
+                F("Model", "AI model", "str", "",
+                  'Model name for the selected provider (e.g. "gpt-4o-mini", "gemini-2.5-flash", "claude-sonnet-5").'),
+                F("ApiKey", "AI API key", "secret", "",
+                  "Stored encrypted on disk in its own file, separate from this settings file -- never written here in "
+                  "plain text. Leave the mask unchanged to keep the current key; clear the field and save to remove it."),
+            ]},
+            {"title": "Chat attachments", "fields": [
+                F("AttachmentRetentionHours", "Attachment retention (hours)", "int", 24,
+                  "Chat attachments older than this are deleted automatically (checked at startup, chat, and upload). "
+                  "Files used by an approved detection are copied first, so a running job is not affected.",
+                  min=1, max=720),
+                F("AttachmentMaxTotalMiB", "Attachment storage cap (MiB)", "int", 4096,
+                  "When attachments exceed this total, the oldest are deleted first. Recent uploads (last 10 minutes) are never removed.",
+                  min=64, max=102400),
+                F("DetectionInputRetentionDays", "Staged detection input retention (days)", "int", 14,
+                  "Unreferenced attachment copies created for chat-approved detections under cache/ai_detection_inputs "
+                  "are deleted after this many days. Copies referenced by active jobs or saved runs are preserved.",
+                  min=1, max=365),
+            ]},
+        ],
+    },
+    {
         "id": "GENERAL", "title": "Tiling Defaults", "accent": "#1abc9c", "page": "settings",
         "groups": [
             {"title": "Tile defaults", "fields": [

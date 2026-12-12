@@ -14,4 +14,7 @@ foreach ($name in @('data', 'runs', 'models', 'logs', 'cache')) {
     if (-not (Test-Path -LiteralPath $path)) { New-Item -ItemType Directory -Path $path -Force | Out-Null }
     Assert-RealDirectory $path
 }
+$pipCache = Join-Path $Root 'cache\pip'
+if (-not (Test-Path -LiteralPath $pipCache)) { New-Item -ItemType Directory -Path $pipCache -Force | Out-Null }
+Assert-RealDirectory $pipCache
 exit 0

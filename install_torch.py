@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import subprocess
 import sys
@@ -40,6 +41,10 @@ def install(channel: str, log_path: Path) -> int:
         "--index-url", f"https://download.pytorch.org/whl/{index}", "--disable-pip-version-check",
         "--no-input", "--progress-bar", "on", "--log", str(log_path),
     ]
+    cache_dir = os.environ.get("PIP_CACHE_DIR", "").strip()
+    if cache_dir:
+        Path(cache_dir).mkdir(parents=True, exist_ok=True)
+        command.extend(["--cache-dir", cache_dir])
     print(f"Installing the {channel.upper()} PyTorch wheel from the official PyTorch wheel index.")
     return subprocess.run(command, check=False).returncode
 

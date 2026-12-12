@@ -1,9 +1,9 @@
 @echo off
 setlocal EnableExtensions
-title Solar PV Thermography Detection App v2.1.10.52
+title Solar PV Thermography Detection App v2.1.10.60
 for %%I in ("%~dp0.") do set "APP_ROOT=%%~fI"
 cd /d "%APP_ROOT%"
-set "APP_VERSION=2.1.10.52"
+set "APP_VERSION=2.1.10.60"
 set "RUNTIME_DEPS_REV=4"
 set "INSTALL_DIR="
 
@@ -77,6 +77,10 @@ set "DRONETHERMO_DATA=%INSTALL_DIR%\data"
 set "YOLO_CONFIG_DIR=%INSTALL_DIR%\.ultralytics"
 set "MPLCONFIGDIR=%INSTALL_DIR%\.matplotlib"
 set "PYTHONPATH=%APP_ROOT%"
+rem Keep pip downloads and build wheels inside the permanent app folder across sessions.
+set "PIP_CACHE_DIR=%INSTALL_DIR%\cache\pip"
+if not exist "%PIP_CACHE_DIR%" mkdir "%PIP_CACHE_DIR%" >nul 2>nul
+if not exist "%PIP_CACHE_DIR%" goto :folderfail
 
 rem Check runtime dependencies and always display step 4, including the already-installed path.
 echo [3/6] Checking application runtime dependency state...
@@ -148,7 +152,7 @@ exit /b 1
 
 :preflightfail
 echo.
-echo ERROR: Deployment preflight failed. Review: %INSTALL_DIR%\logs\deployment_preflight_v2.1.10.52.json
+echo ERROR: Deployment preflight failed. Review: %INSTALL_DIR%\logs\deployment_preflight_v2.1.10.60.json
 pause
 exit /b 1
 

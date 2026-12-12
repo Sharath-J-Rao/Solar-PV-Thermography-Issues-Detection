@@ -24,9 +24,11 @@ from starlette.background import BackgroundTask
 from . import __version__
 from .store import SQLiteStore, StoreError, SCHEMA_VERSION, process_identity_for_pid
 from .filesystem import (PathBoundaryError, is_link_or_reparse_point, is_real_directory,
-                         is_regular_nonsymlink_file, reject_linked_path_components, resolve_within_root)
+                         copy_regular_file_verified, is_regular_nonsymlink_file, open_regular_file_verified,
+                         reject_linked_path_components, resolve_within_root)
 from .backup import BackupError, MAX_ARCHIVE_BYTES, create_backup_file, restore_backup_file
 from .diagnostics import build_support_bundle, configure_app_logging
+from .secret_store import SecretStore
 from .settings import FIELDS, SettingsError, SettingsStore, training_overrides
 from .ui_state import UIStateStore
 from .telemetry import PhaseTelemetry
@@ -42,7 +44,7 @@ def _borrow_raster(dataset):
 
 
 from .schemas import (
-    AITrainingChatRequest, AITrainingRecommendationRequest, AITrainingStartRequest,
+    AICopilotActionRequest, AICopilotDeclineRequest, AITrainingChatRequest, AITrainingRecommendationRequest, AITrainingStartRequest,
     BrowseRequest, ChangeFolderRequest, CreateProjectRequest, CreateRunRequest,
     DetectRequest, DetectionEditRequest, ExportExcludedHardNegativesRequest,
     ExportONNXRequest, GeoJSONAssetInput, GeoJSONDetectionInput, GeoJSONExportRequest,
@@ -359,6 +361,42 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
     app.state.review_zip_tasks_lock = threading.RLock()
     settings = SettingsStore(app_home / "user_settings.json")
     app.state.settings = settings
+    # The AI Co-Pilot API key lives in its own encrypted file, never in user_settings.json
+    # (see thermoai/secret_store.py). configure_fallback() lets ai_provider.chat() read the
+    # Settings-UI provider/model/key when SOLARPV_AI_* environment variables aren't set.
+    ai_secret = SecretStore(app_home)
+    app.state.ai_secret = ai_secret
+    from .ai_provider import configure_fallback as _configure_ai_fallback
+    _configure_ai_fallback(settings, ai_secret)
+
+    copilot_sweep_state = {"last_monotonic": 0.0}
+    copilot_sweep_lock = threading.Lock()
+
+    def sweep_copilot_attachments(*, force: bool = True) -> None:
+        """Apply the attachment retention policy; never lets cleanup problems break the app."""
+        from .ai_attachments import DEFAULT_MAX_TOTAL_MIB, DEFAULT_RETENTION_HOURS, sweep_attachments
+        from .ai_copilot import pending_attachment_ids
+        now_mono = time.monotonic()
+        with copilot_sweep_lock:
+            if not force and (now_mono - copilot_sweep_state["last_monotonic"]) < 300.0:
+                return
+            copilot_sweep_state["last_monotonic"] = now_mono
+        try:
+            section = settings.get().get("AI_COPILOT", {})
+            hours = max(1, int(section.get("AttachmentRetentionHours", DEFAULT_RETENTION_HOURS)))
+            cap_mib = max(64, int(section.get("AttachmentMaxTotalMiB", DEFAULT_MAX_TOTAL_MIB)))
+            root = app_home / "cache" / "ai_attachments"
+            if not root.is_dir() or is_link_or_reparse_point(app_home / "cache") or is_link_or_reparse_point(root):
+                return
+            result = sweep_attachments(root, max_age_seconds=hours * 3600.0, max_total_bytes=cap_mib * 1024 * 1024,
+                                       protect=pending_attachment_ids())
+            if result.removed_attachments:
+                logging.getLogger(__name__).info("Co-Pilot attachment cleanup removed %d item(s), %d bytes",
+                                                 result.removed_attachments, result.removed_bytes)
+        except Exception:  # noqa: BLE001 - housekeeping must never block startup or uploads
+            logging.getLogger(__name__).warning("Co-Pilot attachment cleanup failed", exc_info=True)
+
+    sweep_copilot_attachments(force=True)
     ui_state = UIStateStore(app_home / "ui_state.json")
     app.state.ui_state = ui_state
     app.state.training_snapshot = {"status": "idle", "run_name": None, "run_dir": None, "metrics": None,
@@ -421,8 +459,9 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             job = store.get_job_status(job_id)
             if job and job.get("kind") == "training":
                 progress = job.get("progress") or {}
-                snapshot = {**snapshot, **progress,
-                            "status": ("cancelling" if job.get("phase") == "cancelling" else job.get("status")),
+                visible_status = ("cancelling" if job.get("phase") == "cancelling" else
+                                  "paused" if progress.get("pause_state") == "paused" else job.get("status"))
+                snapshot = {**snapshot, **progress, "status": visible_status,
                             "job_id": job_id, "run_id": job.get("run_id"), "error": job.get("error")}
         return snapshot
 
@@ -499,7 +538,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         from .routes.operations import build_router as build_operations_router
         from .routes.settings import build_router as build_settings_router
         from .routes.dataset_index import build_router as build_dataset_index_router
-        app.include_router(build_settings_router(settings=settings, ui_state=ui_state, backup_lock=app.state.backup_lock))
+        app.include_router(build_settings_router(settings=settings, ui_state=ui_state, backup_lock=app.state.backup_lock,
+                                                  secret_store=ai_secret))
         app.include_router(build_operations_router(
             state=app.state, store=store, version=app.version, deploy_mode=deploy_mode,
             schema_version=SCHEMA_VERSION, recovered_jobs=recovered_jobs,
@@ -696,6 +736,92 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         if item is None:
             raise HTTPException(status_code=404, detail="Job not found.")
         return item
+
+    def _training_control_paths(job_id: str, item: dict[str, Any]) -> tuple[Path, Path]:
+        """Validate the persistent training worker's pause/cancel signal paths."""
+        if item.get("kind") != "training":
+            raise HTTPException(status_code=409, detail="Only active training jobs support pause/resume.")
+        progress = item.get("progress") or {}
+        worker_root = app_home / "cache" / "training_workers"
+        try:
+            if is_link_or_reparse_point(app_home / "cache") or is_link_or_reparse_point(worker_root):
+                raise PathBoundaryError("Training worker control directory is a link or reparse point.")
+            worker_root.mkdir(parents=True, exist_ok=True)
+            reject_linked_path_components(app_home, worker_root, label="Training worker control directory")
+        except (OSError, PathBoundaryError) as exc:
+            raise HTTPException(status_code=409, detail=f"Training worker control directory is unsafe: {exc}") from exc
+        expected_pause = worker_root / f"{job_id}.pause"
+        expected_cancel = worker_root / f"{job_id}.cancel"
+        for field, expected in (("pause_file", expected_pause), ("cancel_file", expected_cancel)):
+            saved = progress.get(field)
+            if saved and os.path.normcase(str(Path(str(saved)).expanduser().absolute())) != os.path.normcase(str(expected.absolute())):
+                raise HTTPException(status_code=422, detail=f"The saved {field} path is outside the training worker directory.")
+        if is_link_or_reparse_point(expected_pause) or is_link_or_reparse_point(expected_cancel):
+            raise HTTPException(status_code=409, detail="Training worker control signals cannot be links or reparse points.")
+        return expected_pause, expected_cancel
+
+    def _write_training_control_state(job_id: str, item: dict[str, Any], *, state: str,
+                                      phase: str, message: str) -> dict[str, Any]:
+        progress = dict(item.get("progress") or {})
+        pause_path, _ = _training_control_paths(job_id, item)
+        progress.update({"pause_file": str(pause_path), "pause_state": state,
+                         "pause_requested": state in {"pause_requested", "paused"},
+                         "pause_updated_utc": datetime.now(timezone.utc).isoformat(timespec="seconds")})
+        store.update_job(job_id, phase=phase, message=message, progress=progress)
+        return {"job_id": job_id, "status": state, "message": message}
+
+    @app.post("/api/v1/jobs/{job_id}/pause")
+    def pause_training_job(job_id: str) -> dict[str, Any]:
+        item = store.get_job_status(job_id)
+        if item is None:
+            raise HTTPException(status_code=404, detail="Job not found.")
+        if item.get("status") != "running" or item.get("phase") == "cancelling":
+            raise HTTPException(status_code=409, detail=f"Training job cannot be paused while {item.get('status')}.")
+        pause_path, cancel_path = _training_control_paths(job_id, item)
+        if cancel_path.exists():
+            raise HTTPException(status_code=409, detail="A cancellation is already in progress; resume is not available.")
+        try:
+            if not pause_path.exists():
+                flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+                         | getattr(os, "O_NOFOLLOW", 0))
+                descriptor = os.open(str(pause_path), flags, 0o600)
+                with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                    stream.write(datetime.now(timezone.utc).isoformat(timespec="seconds"))
+                    stream.flush()
+                    os.fsync(stream.fileno())
+            elif not is_regular_nonsymlink_file(pause_path):
+                raise OSError("Existing pause signal is not a regular file.")
+        except OSError as exc:
+            raise HTTPException(status_code=409, detail=f"Could not safely request training pause: {exc}") from exc
+        return _write_training_control_state(
+            job_id, item, state="pause_requested", phase="pause_requested",
+            message="Pause requested; training will stop at the next safe batch boundary.",
+        )
+
+    @app.post("/api/v1/jobs/{job_id}/resume")
+    def resume_training_job(job_id: str) -> dict[str, Any]:
+        item = store.get_job_status(job_id)
+        if item is None:
+            raise HTTPException(status_code=404, detail="Job not found.")
+        if item.get("status") != "running" or item.get("phase") == "cancelling":
+            raise HTTPException(status_code=409, detail=f"Training job cannot be resumed while {item.get('status')}.")
+        pause_path, cancel_path = _training_control_paths(job_id, item)
+        if cancel_path.exists():
+            raise HTTPException(status_code=409, detail="A cancellation is in progress; this training job cannot be resumed.")
+        progress = dict(item.get("progress") or {})
+        if progress.get("pause_state") not in {"pause_requested", "paused"} and not pause_path.exists():
+            raise HTTPException(status_code=409, detail="Training job is not paused or awaiting pause.")
+        try:
+            if pause_path.exists():
+                if not is_regular_nonsymlink_file(pause_path):
+                    raise OSError("Pause signal is not a regular file.")
+                pause_path.unlink()
+        except OSError as exc:
+            raise HTTPException(status_code=409, detail=f"Could not safely resume training: {exc}") from exc
+        return _write_training_control_state(
+            job_id, item, state="running", phase="training",
+            message="Resume requested; training will continue at the next safe batch boundary.",
+        )
 
     @app.post("/api/v1/jobs/{job_id}/cancel")
     def cancel_persisted_job(job_id: str) -> dict[str, Any]:
@@ -1007,12 +1133,19 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         """Expose safe local setup information for the AI advisor and external MCP host."""
         import importlib.util
 
-        ai_configured = bool(os.environ.get("SOLARPV_AI_API_KEY", "").strip()
-                             and os.environ.get("SOLARPV_AI_MODEL", "").strip())
+        from .ai_provider import configured_providers
+        ai_providers = configured_providers()
+        ai_configured = bool(ai_providers)
+        try:
+            ai_max_rpm = max(1, min(60, int(os.environ.get("SOLARPV_AI_MAX_RPM", "3") or 3)))
+        except (TypeError, ValueError):
+            ai_max_rpm = 3
         default_project = store.ensure_default_project()
         result: dict[str, Any] = {
             "ai_chat": {"configured": ai_configured,
-                        "model": os.environ.get("SOLARPV_AI_MODEL", "").strip() if ai_configured else None,
+                        "model": ai_providers[0].model if ai_configured else None,
+                        "providers": [item.name for item in ai_providers],
+                        "max_rpm": ai_max_rpm,
                         "default_project_id": default_project["id"]},
             "mcp": {"available": False, "external_client_required": True},
         }
@@ -1022,31 +1155,571 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             except (ImportError, ValueError):
                 sdk_installed = False
             base_url = str(request.base_url).rstrip("/")
+            package_root = Path(__file__).resolve().parents[1]
+            mcp_installer = package_root / "Install_MCP_Components.bat"
+            pip_cache_dir = app_home / "cache" / "pip"
+            install_command = (
+                f'cmd.exe /c ""{mcp_installer}""'
+                if os.name == "nt" and mcp_installer.is_file()
+                else f'"{sys.executable}" -m pip install -e "{package_root}[mcp]" --cache-dir "{pip_cache_dir}"'
+            )
             result["mcp"] = {
                 "available": sdk_installed,
                 "external_client_required": True,
                 "python": sys.executable,
                 "app_home": str(app_home),
                 "api_url": base_url,
-                "install_command": f'"{sys.executable}" -m pip install "{Path(__file__).resolve().parents[1]}[mcp]"',
+                "pip_cache_dir": str(pip_cache_dir),
+                "install_command": install_command,
             }
         else:
             result["mcp"]["reason"] = "MCP setup details are available only in local desktop mode."
         return result
 
+    @app.get("/api/v1/system/mcp/status")
+    def mcp_connection_status() -> dict[str, Any]:
+        """Report live MCP stdio server processes launched by configured local MCP hosts."""
+        if deploy_mode != "desktop":
+            return {"available": False, "connected": False, "active_sessions": 0,
+                    "message": "MCP host-session status is available in local desktop mode."}
+        session_dir = app_home / "mcp_sessions"
+        if not session_dir.exists():
+            return {"available": True, "connected": False, "active_sessions": 0,
+                    "message": "No MCP host session is currently detected."}
+        try:
+            reject_linked_path_components(app_home, session_dir, label="MCP session directory")
+            if not is_real_directory(session_dir):
+                raise PathBoundaryError("MCP session directory is not a real directory.")
+            sessions: list[dict[str, str]] = []
+            for marker in list(session_dir.iterdir())[:64]:
+                if not re.fullmatch(r"[0-9]{1,10}-[0-9a-f]{32}\.json", marker.name):
+                    continue
+                try:
+                    with open_regular_file_verified(marker) as stream:
+                        record = json.loads(stream.read(4096).decode("utf-8"))
+                    pid = int(record.get("pid", 0))
+                    identity = str(record.get("process_identity", ""))
+                    if pid > 0 and identity and process_identity_for_pid(pid) == identity:
+                        sessions.append({"started_at": str(record.get("started_at", ""))[:40]})
+                except (OSError, ValueError, TypeError, UnicodeDecodeError, json.JSONDecodeError):
+                    continue
+        except (OSError, PathBoundaryError) as exc:
+            raise HTTPException(status_code=503, detail=f"MCP session status is unavailable: {exc}") from exc
+        return {"available": True, "connected": bool(sessions), "active_sessions": len(sessions),
+                "started_at": max((item["started_at"] for item in sessions), default=None),
+                "message": ("MCP server process detected; protocol connection is managed by the external host."
+                            if sessions else "No MCP host session is currently detected.")}
+
+    @app.post("/api/v1/train/ai/attachments")
+    async def upload_copilot_attachment(request: Request) -> dict[str, Any]:
+        """Stream one image/raster into a private temporary folder for AI review and detection."""
+        filename = __import__("urllib.parse", fromlist=["unquote"]).unquote(request.headers.get("x-filename", "")).strip()
+        safe_name = Path(filename).name
+        suffix = Path(safe_name).suffix.casefold()
+        if not safe_name or safe_name != filename or suffix not in {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".btf"}:
+            raise HTTPException(status_code=415, detail="Choose supported image files: JPG, PNG, BMP, WebP or GeoTIFF.")
+        upload_root = app_home / "cache" / "ai_attachments"
+        if is_link_or_reparse_point(app_home / "cache") or is_link_or_reparse_point(upload_root):
+            raise HTTPException(status_code=409, detail="Co-Pilot attachment folder is unsafe.")
+        upload_root.mkdir(parents=True, exist_ok=True)
+        try:
+            reject_linked_path_components(app_home, upload_root, label="Co-Pilot attachment folder")
+        except PathBoundaryError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        sweep_copilot_attachments()
+        attachment_id = uuid.uuid4().hex
+        target = upload_root / f"{attachment_id}{suffix}"
+        metadata = upload_root / f"{attachment_id}.json"
+        total = 0
+        maximum = 512 * 1024 * 1024
+        try:
+            with target.open("xb") as stream:
+                async for chunk in request.stream():
+                    total += len(chunk)
+                    if total > maximum:
+                        raise HTTPException(status_code=413, detail="Each Co-Pilot attachment must be 512 MiB or smaller.")
+                    stream.write(chunk)
+                stream.flush()
+                os.fsync(stream.fileno())
+            if total == 0:
+                raise HTTPException(status_code=400, detail="The selected file is empty.")
+            metadata.write_text(json.dumps({"id": attachment_id, "name": safe_name,
+                                            "suffix": suffix, "size": total,
+                                            "created_at": datetime.now(timezone.utc).isoformat()}), encoding="utf-8")
+            return {"attachment_id": attachment_id, "name": safe_name, "size": total, "suffix": suffix}
+        except HTTPException:
+            target.unlink(missing_ok=True)
+            raise
+        except OSError as exc:
+            target.unlink(missing_ok=True)
+            metadata.unlink(missing_ok=True)
+            raise HTTPException(status_code=507, detail=f"Could not save this Co-Pilot attachment: {exc}") from exc
+
+    @app.delete("/api/v1/train/ai/attachments/{attachment_id}")
+    def delete_copilot_attachment(attachment_id: str) -> dict[str, Any]:
+        """Remove one chat attachment (used when the operator removes it from the chat)."""
+        from .ai_attachments import delete_attachment
+        if not re.fullmatch(r"[0-9a-f]{32}", attachment_id):
+            raise HTTPException(status_code=422, detail="Invalid Co-Pilot attachment ID.")
+        root = app_home / "cache" / "ai_attachments"
+        if is_link_or_reparse_point(app_home / "cache") or is_link_or_reparse_point(root):
+            raise HTTPException(status_code=409, detail="Co-Pilot attachment folder is unsafe.")
+        return {"deleted_files": delete_attachment(root, attachment_id)}
+
+    def build_effective_copilot_ui_context(raw_context: dict[str, str]) -> dict[str, str]:
+        """Merge live browser UI selections on top of saved ui_state and settings defaults per key."""
+        from .ai_copilot import sanitize_ui_context
+        live = sanitize_ui_context(raw_context)
+        det_settings = settings.get().get("DETECTION", {})
+        try:
+            saved = ui_state.get()
+        except Exception:  # noqa: BLE001 - corrupt UI state must never break Co-Pilot chat
+            saved = {}
+        fallback: dict[str, str] = {
+            "active_tab": saved.get("tab", ""),
+            "weights_path": saved.get("p.weightsPath", ""),
+            "module_type": saved.get("p.moduleType", ""),
+            "mode": saved.get("p.inferMode", ""),
+            "asset_path": saved.get("p.assetPath", ""),
+            "raw_folder_path": saved.get("p.rawFolderPath", ""),
+            "calibration_path": saved.get("p.calibrationPath", ""),
+            "calibration_crs": saved.get("p.calibrationCrs", ""),
+            "module_footprints_path": saved.get("p.moduleFootprintsPath", ""),
+            "dataset_parent": saved.get("p.datasetParent", ""),
+        }
+        if "use_module_dimensions" not in live:
+            raw_dims = saved.get("detect.moduleDimensions", "")
+            if raw_dims:
+                try:
+                    parsed_dims = json.loads(raw_dims)
+                    if isinstance(parsed_dims, dict) and parsed_dims.get("enabled") is True:
+                        multiple = bool(parsed_dims.get("multiple"))
+                        source_rows = (parsed_dims.get("rows") or [])[:20]
+                        if not multiple:
+                            source_rows = source_rows[:1]
+                        rows = [
+                            {"name": str(item.get("name") or f"Module set {idx + 1}").strip(),
+                             "width_m": float(item["width_m"]),
+                             "height_m": float(item["height_m"])}
+                            for idx, item in enumerate(source_rows)
+                            if isinstance(item, dict) and item.get("width_m") not in (None, "") and item.get("height_m") not in (None, "")
+                        ]
+                        if (multiple and len(rows) >= 2) or (not multiple and len(rows) == 1):
+                            fallback["use_module_dimensions"] = "true"
+                            fallback["multiple_module_dimensions"] = "true" if multiple else "false"
+                            fallback["module_dimensions_json"] = json.dumps(rows)
+                except (ValueError, TypeError, json.JSONDecodeError):
+                    pass
+        merged = sanitize_ui_context(fallback)
+        merged.update(live)
+        if "conf" not in merged and det_settings.get("Conf") is not None:
+            merged["conf"] = str(det_settings["Conf"])
+        if "iou" not in merged and det_settings.get("NMS_IOU") is not None:
+            merged["iou"] = str(det_settings["NMS_IOU"])
+        return sanitize_ui_context(merged)
+
+    @app.get("/api/v1/train/ai/conversation/{conversation_id}")
+    def get_ai_training_conversation(conversation_id: str) -> dict[str, Any]:
+        """Restore a browser's bounded text-only Co-Pilot conversation."""
+        try:
+            normalized_id = str(uuid.UUID(conversation_id))
+        except (TypeError, ValueError, AttributeError) as exc:
+            raise HTTPException(status_code=422, detail="Invalid AI conversation identifier.") from exc
+        return {"conversation_id": normalized_id, "messages": store.get_ai_chat_messages(normalized_id, limit=48),
+                "retention": {"max_messages": 100, "max_age_days": 90}}
+
     @app.post("/api/v1/train/ai/chat")
     def ai_training_chat(request: AITrainingChatRequest) -> dict[str, Any]:
-        """Bounded text-only chat; it cannot invoke app tools or mutate jobs."""
-        from .ai_training import AITrainingError, request_training_chat
+        """Use provider tool calls for read access; stage every mutation for UI approval."""
+        from .ai_copilot import (TOOLS, READ_ONLY_TOOLS, apply_detection_context, apply_training_context,
+                                 create_pending_action, describe_ui_context, resolve_setting_key,
+                                 resolve_setting_section, tool_arguments, tool_name)
+        from .ai_provider import AIProviderError, chat
 
-        messages = [{"role": item.role, "content": item.content.strip()} for item in request.messages]
-        if not messages or messages[-1]["role"] != "user":
+        sweep_copilot_attachments(force=False)
+        submitted_messages = [{"role": item.role, "content": item.content.strip()} for item in request.messages]
+        if not submitted_messages or submitted_messages[-1]["role"] != "user":
             raise HTTPException(status_code=422, detail="The last chat message must be from the user.")
+        conversation_id = None
+        if request.conversation_id:
+            try:
+                conversation_id = str(uuid.UUID(request.conversation_id))
+            except (TypeError, ValueError, AttributeError) as exc:
+                raise HTTPException(status_code=422, detail="Invalid AI conversation identifier.") from exc
+            # The database is authoritative for prior turns; the client submits only the new user turn.
+            messages = store.get_ai_chat_messages(conversation_id, limit=47) + [submitted_messages[-1]]
+        else:
+            # Backward compatibility for older app UIs that still submit their complete short history.
+            messages = submitted_messages
+        if len(messages) > 48:
+            messages = messages[-48:]
+        ui_context = build_effective_copilot_ui_context(request.ui_context)
+        # Only the operator's current message can override current Detect/Train UI selections.
+        user_text = submitted_messages[-1]["content"]
+        attachment_ids = list(dict.fromkeys(request.attachment_ids))
+        if any(not re.fullmatch(r"[0-9a-f]{32}", item) for item in attachment_ids):
+            raise HTTPException(status_code=422, detail="Invalid Co-Pilot attachment ID.")
+        attachment_root = app_home / "cache" / "ai_attachments"
+        attachment_parts: list[dict[str, Any]] = []
+        attachment_descriptions: list[str] = []
+        for attachment_id in attachment_ids:
+            meta_path = attachment_root / f"{attachment_id}.json"
+            try:
+                with open_regular_file_verified(meta_path) as stream:
+                    meta = json.loads(stream.read(8192).decode("utf-8"))
+                extension = str(meta.get("suffix", ""))
+                image_path = attachment_root / f"{attachment_id}{extension}"
+                if extension not in {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".btf"}:
+                    raise ValueError("Unsupported attachment type")
+                reject_linked_path_components(app_home, image_path, label="Co-Pilot attachment")
+                attachment_descriptions.append(f"{attachment_id}: {str(meta.get('name', 'image'))[:160]} ({int(meta.get('size', 0))} bytes)")
+                if len(attachment_parts) < 4:
+                    try:
+                        import base64
+                        from io import BytesIO
+                        from PIL import Image
+                        with open_regular_file_verified(image_path) as stream:
+                            with Image.open(stream) as image:
+                                image.thumbnail((1024, 1024))
+                                buffer = BytesIO()
+                                image.convert("RGB").save(buffer, format="JPEG", quality=80, optimize=True)
+                        attachment_parts.append({"type": "image_url", "image_url": {
+                            "url": "data:image/jpeg;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")}})
+                    except Exception:
+                        # Large/unsupported raster formats remain usable for detection tools; omit vision preview.
+                        pass
+            except (OSError, ValueError, TypeError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+                raise HTTPException(status_code=404, detail=f"Co-Pilot attachment is missing or invalid: {exc}") from exc
+        if attachment_ids:
+            messages[-1]["content"] = [{"type": "text", "text": messages[-1]["content"] +
+                                        "\n\nAttachments available to inspect and detect: " + "; ".join(attachment_descriptions)},
+                                       *attachment_parts]
+        if conversation_id:
+            # Persist only the text the operator typed; attachment IDs and image bytes are not chat history.
+            store.append_ai_chat_message(conversation_id, "user", user_text)
         try:
-            return {"reply": request_training_chat(messages)}
-        except AITrainingError as exc:
-            status = 503 if "Configure SOLARPV_AI" in str(exc) or "provider failed" in str(exc) else 422
-            raise HTTPException(status_code=status, detail=str(exc)) from exc
+            system = {"role": "system", "content": (
+                "You are SolarPV Co-Pilot. Use tools for real app state and actions; never claim an action happened "
+                "unless its tool result confirms it. Read-only tools execute immediately. For every state-changing "
+                "tool, SolarPV asks the operator to confirm before execution. Never invent IDs, paths, classes, "
+                "or results. Valid settings sections are TRAINING, DETECTION, AI_COPILOT, GENERAL, PATHS, and UI; "
+                "use list_settings or get_setting with section only (omit key) to inspect all settings in a section "
+                "(e.g. TRAINING keys include Variant, BaseModel, RunName, Epochs, Batch, LR0, Patience, Optimizer, Device). "
+                "For image changes, inspect detections first, identify the exact box and class, then propose a specific edit. "
+                "Explain that adding a detection also records it as reviewed training feedback. "
+                "Attached image previews are user-provided; local attachment IDs may be used by start_detection. "
+                "Training jobs can be paused or resumed cooperatively at safe batch boundaries after explicit operator approval; you cannot edit application code. "
+                + describe_ui_context(ui_context)
+            )}
+            response = chat([system, *messages], tools=TOOLS, max_tokens=1600, temperature=0.1)
+        except AIProviderError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        results: list[dict[str, Any]] = []
+        actions: list[dict[str, Any]] = []
+        for call in (response.get("tool_calls") or [])[:5]:
+            try:
+                name = tool_name(call)
+                arguments = tool_arguments(call)
+                if name == "start_detection":
+                    requested_ids = arguments.get("attachment_ids") or attachment_ids
+                    if not isinstance(requested_ids, list) or any(value not in attachment_ids for value in requested_ids):
+                        raise ValueError("Detection can only use attachments selected in the current chat turn.")
+                    arguments["attachment_ids"] = requested_ids
+                    arguments = apply_detection_context(arguments, ui_context, user_text,
+                                                        has_attachments=bool(requested_ids))
+                elif name == "start_training":
+                    arguments = apply_training_context(arguments, ui_context, user_text)
+                elif name == "change_setting":
+                    sec = resolve_setting_section(arguments.get("section", ""))
+                    key = resolve_setting_key(sec, arguments.get("key", ""), allow_secret=False)
+                    arguments = {"section": sec, "key": key, "value": arguments.get("value")}
+                if name in READ_ONLY_TOOLS:
+                    value = execute_copilot_read(name, arguments)
+                    results.append({"tool": name, "result": value})
+                else:
+                    inherited_fields = list(arguments.pop("_inherited", []) or [])
+                    token = create_pending_action(name, arguments)
+                    actions.append({"token": token, "tool": name, "arguments": arguments,
+                                    "inherited_fields": inherited_fields,
+                                    "summary": copilot_action_summary(name, arguments, inherited_fields)})
+            except (ValueError, StoreError, SettingsError, HTTPException) as exc:
+                results.append({"tool": tool_name(call), "error": str(getattr(exc, "detail", exc))})
+        reply_text = str(response.get("content") or "").strip()
+        if not reply_text and results and not actions:
+            reply_text = format_copilot_read_summary(results)
+        if not reply_text and actions:
+            reply_text = "Review the proposed action below before it runs."
+        if conversation_id:
+            if reply_text:
+                store.append_ai_chat_message(conversation_id, "assistant", reply_text)
+            if results and response.get("content"):
+                summary = format_copilot_read_summary(results)
+                if summary:
+                    store.append_ai_chat_message(conversation_id, "assistant", "Read-only tool summary: " + summary)
+            if actions:
+                action_summary = "; ".join(str(item.get("summary") or item.get("tool")) for item in actions)
+                store.append_ai_chat_message(conversation_id, "assistant", "Proposed action(s), awaiting approval: " + action_summary)
+        return {"reply": reply_text, "tool_results": results,
+                "pending_actions": actions, "provider": response.get("provider"),
+                "fallback_used": bool(response.get("fallback")), "conversation_id": conversation_id}
+
+    def format_copilot_read_summary(tool_results: list[dict[str, Any]]) -> str:
+        """Build a readable assistant reply when a provider returns read-tool calls with empty content."""
+        lines: list[str] = []
+        for entry in tool_results:
+            if entry.get("error"):
+                lines.append(f"{entry.get('tool')}: {entry['error']}")
+                continue
+            tool = entry.get("tool")
+            res = entry.get("result")
+            if tool in {"get_setting", "list_settings"} and isinstance(res, dict):
+                if "sections" in res and isinstance(res["sections"], dict):
+                    for sec_id, sec_vals in res["sections"].items():
+                        pairs = ", ".join(f"{k}={v}" for k, v in sec_vals.items())
+                        lines.append(f"{sec_id}: {pairs}")
+                elif "settings" in res and isinstance(res["settings"], dict):
+                    pairs = ", ".join(f"{k}={v}" for k, v in res["settings"].items())
+                    lines.append(f"{res.get('section')} settings: {pairs}")
+                elif "key" in res:
+                    lines.append(f"{res.get('section')}.{res.get('key')} = {res.get('value')}")
+            elif tool == "list_jobs" and isinstance(res, list):
+                lines.append(f"Found {len(res)} job(s)." if res else "No jobs recorded yet.")
+            elif tool == "get_job" and isinstance(res, dict):
+                lines.append(f"Job {res.get('job_id')} ({res.get('kind')}): {res.get('status')} — {res.get('message') or res.get('phase')}")
+            elif tool == "list_detections" and isinstance(res, list):
+                lines.append(f"Retrieved {len(res)} detection(s).")
+        return "\n".join(lines) if lines else "Here is the requested SolarPV data."
+
+    def execute_copilot_read(name: str, arguments: dict[str, Any]) -> Any:
+        from .ai_copilot import resolve_setting_key, resolve_setting_section, sanitize_settings_section_values
+        from .settings import FIELDS
+        has_secret = bool(ai_secret is not None and ai_secret.has_value())
+        if name == "list_settings":
+            raw_sec = str(arguments.get("section") or "").strip()
+            current = settings.get()
+            if raw_sec and raw_sec not in {"*", "all", "ALL"}:
+                section = resolve_setting_section(raw_sec)
+                return {"section": section,
+                        "settings": sanitize_settings_section_values(section, current.get(section, {}), has_secret_key=has_secret)}
+            return {"sections": {
+                sec_id: sanitize_settings_section_values(sec_id, current.get(sec_id, {}), has_secret_key=has_secret)
+                for sec_id in FIELDS
+            }}
+        if name == "get_setting":
+            raw_sec = str(arguments.get("section") or "").strip()
+            raw_key = str(arguments.get("key") or "").strip()
+            current = settings.get()
+            if not raw_sec or raw_sec in {"*", "all", "ALL"}:
+                return {"sections": {
+                    sec_id: sanitize_settings_section_values(sec_id, current.get(sec_id, {}), has_secret_key=has_secret)
+                    for sec_id in FIELDS
+                }}
+            section = resolve_setting_section(raw_sec)
+            if not raw_key or raw_key in {"*", "all", "ALL"}:
+                return {"section": section,
+                        "settings": sanitize_settings_section_values(section, current.get(section, {}), has_secret_key=has_secret)}
+            key = resolve_setting_key(section, raw_key, allow_secret=False)
+            return {"section": section, "key": key, "value": current.get(section, {}).get(key)}
+        if name == "list_jobs":
+            jobs = []
+            for project in store.list_projects():
+                jobs.extend(store.list_project_records(project["id"], "jobs"))
+            jobs.sort(key=lambda item: str(item.get("updated_at", "")), reverse=True)
+            return [{"job_id": item.get("id"), "kind": item.get("kind"), "status": item.get("status"),
+                     "phase": item.get("phase"), "message": item.get("message"),
+                     "updated_at": item.get("updated_at")} for item in jobs[:30]]
+        if name == "get_job":
+            item = store.get_job_status(str(arguments.get("job_id", "")))
+            if not item:
+                raise ValueError("Job not found.")
+            error = item.get("error") or {}
+            if isinstance(error, dict):
+                error = {key: str(value)[:2000] for key, value in error.items()
+                         if key in {"type", "message", "exit_code"}}
+                for key, value in list(error.items()):
+                    error[key] = value.replace(str(app_home), "<APP_HOME>").replace(str(Path.home()), "<USER_HOME>")
+            progress = item.get("progress") or {}
+            return {"job_id": item.get("job_id"), "kind": item.get("kind"), "status": item.get("status"),
+                    "phase": item.get("phase"), "message": item.get("message"), "progress": progress,
+                    "error": error, "updated_at": item.get("updated_at")}
+        if name == "list_detections":
+            job = store.get_job(str(arguments.get("job_id", "")))
+            if not job or job.get("kind") != "inference" or not job.get("run_id"):
+                raise ValueError("Completed inference job not found.")
+            limit = min(100, max(1, int(arguments.get("limit", 50))))
+            return [{"id": item.get("id"), "asset_path": item.get("asset_path"),
+                     "class_index": item.get("class_index"), "class_name": item.get("class_name"),
+                     "confidence": item.get("confidence"), "polygon": item.get("polygon"),
+                     "excluded": bool(item.get("excluded")), "review_status": item.get("review_status")}
+                    for item in store.list_detections(job["run_id"], limit=limit, include_excluded=True)]
+        raise ValueError("This read tool is not available.")
+
+    def copilot_action_summary(name: str, arguments: dict[str, Any], inherited_fields: list[str] | None = None) -> str:
+        labels = {"change_setting": "Change application setting", "start_training": "Start training",
+                  "start_detection": "Start detection", "cancel_job": "Stop job", "reclassify_detection": "Reclassify detection",
+                  "remove_detection": "Exclude detection", "add_detection": "Add detection and training sample",
+                  }
+        suffix = f" (inherited from UI: {', '.join(inherited_fields)})" if inherited_fields else ""
+        return labels.get(name, "Approve SolarPV action") + suffix + ": " + json.dumps(arguments, ensure_ascii=False)[:1200]
+
+    def execute_copilot_action(name: str, arguments: dict[str, Any]) -> Any:
+        from .ai_copilot import resolve_setting_key, resolve_setting_section, sanitize_settings_section_values
+        if name == "change_setting":
+            section = resolve_setting_section(arguments.get("section", ""))
+            key = resolve_setting_key(section, arguments.get("key", ""), allow_secret=False)
+            updated = settings.update({section: {key: arguments.get("value")}})
+            has_secret = bool(ai_secret is not None and ai_secret.has_value())
+            return {"section": section, "key": key, "value": updated.get(section, {}).get(key),
+                    "section_settings": sanitize_settings_section_values(section, updated.get(section, {}), has_secret_key=has_secret)}
+        if name == "cancel_job":
+            return cancel_persisted_job(str(arguments.get("job_id", "")))
+        if name == "pause_job":
+            return pause_training_job(str(arguments.get("job_id", "")))
+        if name == "resume_job":
+            return resume_training_job(str(arguments.get("job_id", "")))
+        if name == "start_training":
+            from .training_models import TrainRequest as CopilotTrainRequest
+            request_value = CopilotTrainRequest(dataset_parent=str(arguments.get("dataset_parent", "")),
+                                                epochs=arguments.get("epochs"), batch=arguments.get("batch"))
+            return start_training(request_value)
+        if name == "start_detection":
+            from .inference import InferenceMode
+            mode = str(arguments.get("mode") or ("standalone_thermal_batch" if arguments.get("raw_folder_path") else "orthomosaic_only"))
+            asset_path, raw_folder_path = arguments.get("asset_path"), arguments.get("raw_folder_path")
+            selected = arguments.get("attachment_ids") or []
+            staged_root: Path | None = None
+            try:
+                if selected:
+                    inputs_parent = app_home / "cache" / "ai_detection_inputs"
+                    if is_link_or_reparse_point(app_home / "cache") or is_link_or_reparse_point(inputs_parent):
+                        raise ValueError("Co-Pilot detection input folder is unsafe.")
+                    candidate_root = inputs_parent / uuid.uuid4().hex
+                    reject_linked_path_components(app_home, candidate_root, label="Co-Pilot detection input")
+                    candidate_root.mkdir(parents=True, exist_ok=False)
+                    staged_root = candidate_root
+                    paths = []
+                    for attachment_id in selected:
+                        if not re.fullmatch(r"[0-9a-f]{32}", str(attachment_id)):
+                            raise ValueError("Invalid attachment ID for detection.")
+                        meta_path = app_home / "cache" / "ai_attachments" / f"{attachment_id}.json"
+                        with open_regular_file_verified(meta_path) as stream:
+                            metadata = json.loads(stream.read(8192).decode("utf-8"))
+                        suffix = str(metadata.get("suffix", "")).casefold()
+                        if suffix not in {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".btf"}:
+                            raise ValueError("Unsupported image attachment for detection.")
+                        source = app_home / "cache" / "ai_attachments" / f"{attachment_id}{suffix}"
+                        target = staged_root / (str(attachment_id) + suffix)
+                        copy_regular_file_verified(source, target, max_bytes=512 * 1024 * 1024)
+                        paths.append(target)
+                    if len(paths) == 1 and paths[0].suffix.casefold() in {".tif", ".tiff", ".btf"}:
+                        mode, asset_path, raw_folder_path = "orthomosaic_only", str(paths[0]), None
+                    else:
+                        mode, asset_path, raw_folder_path = "standalone_thermal_batch", None, str(staged_root)
+                extra: dict[str, Any] = {}
+                try:
+                    if arguments.get("conf") is not None:
+                        extra["conf"] = float(arguments["conf"])
+                except (TypeError, ValueError):
+                    raise ValueError("Invalid confidence threshold.")
+                try:
+                    if arguments.get("iou") is not None:
+                        extra["iou"] = float(arguments["iou"])
+                except (TypeError, ValueError):
+                    raise ValueError("Invalid NMS IoU threshold.")
+                if arguments.get("use_module_dimensions"):
+                    extra["use_module_dimensions"] = True
+                    extra["multiple_module_dimensions"] = bool(arguments.get("multiple_module_dimensions"))
+                    extra["module_dimensions"] = arguments.get("module_dimensions") or []
+                if mode == "orthomosaic_with_raw_fallback":
+                    extra["calibration_path"] = arguments.get("calibration_path") or None
+                    extra["calibration_crs"] = arguments.get("calibration_crs") or None
+                if mode != "standalone_thermal_batch":
+                    extra["module_footprints_path"] = arguments.get("module_footprints_path") or None
+                request_value = DetectRequest(mode=mode, module_type=str(arguments.get("module_type", "other")),
+                                              asset_path=asset_path, raw_folder_path=raw_folder_path,
+                                              weights_path=str(arguments.get("weights_path", "")), **extra)
+                return run_detection(request_value)
+            except Exception:
+                if staged_root is not None:
+                    shutil.rmtree(staged_root, ignore_errors=True)
+                raise
+        def _validate_obb_polygon(raw_poly: Any) -> list[list[float]]:
+            if not isinstance(raw_poly, list) or len(raw_poly) != 4:
+                raise ValueError("Detection polygon must contain exactly four [x, y] points.")
+            clean_poly: list[list[float]] = []
+            for pt in raw_poly:
+                if not isinstance(pt, (list, tuple)) or len(pt) != 2:
+                    raise ValueError("Each polygon vertex must be a finite [x, y] coordinate pair.")
+                x_val, y_val = float(pt[0]), float(pt[1])
+                if not (math.isfinite(x_val) and math.isfinite(y_val)):
+                    raise ValueError("Polygon coordinates must be finite numbers.")
+                clean_poly.append([x_val, y_val])
+            return clean_poly
+
+        if name == "reclassify_detection":
+            job_id, detection_id = str(arguments.get("job_id", "")), str(arguments.get("detection_id", ""))
+            job = store.get_job(job_id)
+            context = store.get_detection_inference_context(detection_id)
+            if not job or job.get("kind") != "inference" or not context or context["job_id"] != job_id:
+                raise ValueError("Detection does not belong to this inference job.")
+            matches = store.list_detections_by_ids(job["run_id"], [detection_id])
+            if not matches:
+                raise ValueError("Detection is no longer available.")
+            item = matches[0]
+            poly = _validate_obb_polygon(item.get("polygon"))
+            return edit_detection(job_id, detection_id, DetectionEditRequest(
+                asset_path=str(item["asset_path"]), class_index=int(arguments["class_index"]),
+                polygon=poly))
+        if name == "remove_detection":
+            job = store.get_job(str(arguments.get("job_id", "")))
+            detection_id = str(arguments.get("detection_id", ""))
+            context = store.get_detection_inference_context(detection_id)
+            if not job or not context or context["job_id"] != job.get("job_id"):
+                raise ValueError("Detection does not belong to this inference job.")
+            return store.set_detection_excluded(detection_id, True)
+        if name == "add_detection":
+            job_id = str(arguments.get("job_id", ""))
+            job = store.get_job(job_id)
+            if not job or job.get("kind") != "inference":
+                raise ValueError("Completed inference job not found.")
+            raw_asset = str(arguments.get("asset_path") or "").strip()
+            if not raw_asset:
+                raise ValueError("asset_path is required to add a detection.")
+            asset_candidate = Path(raw_asset).expanduser()
+            if is_link_or_reparse_point(asset_candidate) or not asset_candidate.is_file():
+                raise ValueError("asset_path must refer to a valid non-symlink image file.")
+            poly = _validate_obb_polygon(arguments.get("polygon"))
+            return add_reviewed_missed_issue(job_id, ReviewedMissedIssueRequest(
+                asset_path=str(asset_candidate.resolve()), annotation_id="man-" + uuid.uuid4().hex,
+                class_index=int(arguments["class_index"]), polygon=poly,
+                notes=str(arguments.get("notes", "AI-assisted manual detection; user approved."))))
+        if name == "propose_code_patch":
+            raise ValueError("Code patch generation is not enabled in this build.")
+        raise ValueError("This action is not available.")
+
+    @app.post("/api/v1/train/ai/actions/execute")
+    def execute_copilot_action_route(request: AICopilotActionRequest) -> dict[str, Any]:
+        from .ai_copilot import consume_pending_action
+        if request.confirmed is not True:
+            raise HTTPException(status_code=400, detail="Explicit approval is required.")
+        pending = consume_pending_action(request.action_token)
+        if pending is None:
+            raise HTTPException(status_code=404, detail="Action expired or was already used. Ask the Co-Pilot again.")
+        name, arguments = pending
+        try:
+            return {"tool": name, "result": execute_copilot_action(name, arguments)}
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"Could not complete {name}: {exc}") from exc
+
+    @app.post("/api/v1/train/ai/actions/decline")
+    def decline_copilot_action_route(request: AICopilotDeclineRequest) -> dict[str, Any]:
+        from .ai_copilot import discard_pending_action
+        declined = discard_pending_action(request.action_token)
+        if declined:
+            sweep_copilot_attachments(force=True)
+        return {"declined": declined}
 
     @app.post("/api/v1/train/ai/recommendations", status_code=201)
     def request_ai_training_recommendation(request: AITrainingRecommendationRequest) -> dict[str, Any]:
@@ -1249,13 +1922,15 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             reject_linked_path_components(app_home, worker_dir, label="Training worker directory")
             context_path = worker_dir / f"{job_id}.json"
             cancel_file = worker_dir / f"{job_id}.cancel"
+            pause_file = worker_dir / f"{job_id}.pause"
             temporary_context = context_path.with_suffix(".json.tmp")
-            if any(is_link_or_reparse_point(item) for item in (context_path, temporary_context, cancel_file)):
+            if any(is_link_or_reparse_point(item) for item in (context_path, temporary_context, cancel_file, pause_file)):
                 raise OSError("Training worker context/cancellation path cannot be a link or reparse point.")
             context = {
                 "database_path": str(database_path), "app_home": str(app_home),
                 "project_id": project["id"], "run_id": run_id, "job_id": job_id,
                 "cancel_file": str(cancel_file.resolve()),
+                "pause_file": str(pause_file.resolve()),
                 "request": request.model_dump(),
             }
             # Create the private worker context exclusively so a pre-existing path
@@ -1299,7 +1974,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                         job_id, "training_process", process.pid, process_identity_for_pid(process.pid),
                         metadata={"worker_log": str(worker_log.resolve()),
                                   "request_file": str(context_path.resolve()),
-                                  "cancel_file": str(cancel_file.resolve())},
+                                  "cancel_file": str(cancel_file.resolve()),
+                                  "pause_file": str(pause_file.resolve())},
                     )
                 except Exception as attach_error:
                     # A worker whose PID/identity was not saved must not remain orphaned.
@@ -1356,7 +2032,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                     except Exception:
                         logging.exception("Could not persist training supervision failure for %s", job_id)
                 finally:
-                    for cleanup_path in (context_path, Path(temporary_context), Path(cancel_file)):
+                    for cleanup_path in (context_path, Path(temporary_context), Path(cancel_file), Path(pause_file)):
                         try:
                             if cleanup_path is not None and not is_link_or_reparse_point(cleanup_path):
                                 cleanup_path.unlink(missing_ok=True)
@@ -1364,8 +2040,10 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                             logging.warning("Could not clean training worker file %s", cleanup_path, exc_info=True)
                     if getattr(app.state, "active_training_job_id", None) == job_id:
                         app.state.active_training_job_id = None
-                        if app.state.training_run_lock.locked():
-                            app.state.training_run_lock.release()
+                    try:
+                        app.state.training_run_lock.release()
+                    except RuntimeError:
+                        pass
 
             threading.Thread(
                 target=supervise_training_worker, daemon=True,
@@ -1401,7 +2079,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         finally:
             if not supervisor_started:
                 for cleanup_path in (context_path, Path(temporary_context) if "temporary_context" in locals() else None,
-                                     Path(cancel_file) if "cancel_file" in locals() else None):
+                                     Path(cancel_file) if "cancel_file" in locals() else None,
+                                     Path(pause_file) if "pause_file" in locals() else None):
                     try:
                         if cleanup_path is not None and not is_link_or_reparse_point(cleanup_path):
                             cleanup_path.unlink(missing_ok=True)
@@ -1965,6 +2644,31 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 epochs_requested=epochs, variant=variant,
                 auto_clear_dataset_cache=auto_clear_dataset_cache, cache_cleanup=None,
             )
+            def publish_training_pause_state(state: str) -> None:
+                """Persist cooperative pause acknowledgement from the worker process."""
+                try:
+                    current_job = store.get_job_status(training_job_id)
+                    if not current_job or current_job.get("status") not in {"queued", "running"}:
+                        return
+                    progress = dict(current_job.get("progress") or {})
+                    progress.update({
+                        "pause_state": state,
+                        "pause_updated_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    })
+                    if state == "paused":
+                        phase, message = "paused", "Training is paused safely between batches."
+                    elif state == "running":
+                        phase, message = "training", "Training resumed after the pause request."
+                    elif state == "cancelling":
+                        phase, message = "cancelling", "Cancellation requested while training was paused."
+                    else:
+                        phase, message = "training_control_error", "A training control signal became unsafe; stopping this run."
+                    store.update_job(training_job_id, phase=phase, message=message, progress=progress)
+                    update_training_snapshot(status=("paused" if state == "paused" else "running"),
+                                             pause_state=state)
+                except Exception:
+                    logging.exception("Could not persist training pause state %s for %s", state, training_job_id)
+
             try:
                 with log_path.open("a", encoding="utf-8") as log_handle, redirect_stdout(log_handle), redirect_stderr(log_handle):
                     adapter.train(
@@ -1980,6 +2684,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                         amp=bool(saved.get("AMP", False)),
                         workers=int(saved.get("Workers", 0)),
                         cancel_file=(app.state.training_worker_context or {}).get("cancel_file"),
+                        pause_file=(app.state.training_worker_context or {}).get("pause_file"),
+                        on_pause_state=publish_training_pause_state,
                     )
             finally:
                 root_logger.removeHandler(file_handler)
@@ -3905,9 +4611,14 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
 
             virtual_days = int(os.environ.get("SOLARPV_VIRTUAL_MERGE_RETENTION_DAYS", "14"))
             reviewed_days = int(os.environ.get("SOLARPV_REVIEWED_ZIP_RETENTION_DAYS", "30"))
+            copilot_days = max(1, int(os.environ.get(
+                "SOLARPV_COPILOT_INPUT_RETENTION_DAYS",
+                str(settings.get().get("AI_COPILOT", {}).get("DetectionInputRetentionDays", 14)),
+            )))
             app.state.managed_retention_report = cleanup_managed_artifacts(
                 app_home, store, virtual_merge_retention_days=virtual_days,
                 reviewed_zip_retention_days=reviewed_days,
+                copilot_input_retention_days=copilot_days,
             )
             logging.info("Managed artifact retention completed: %s", app.state.managed_retention_report)
         except Exception:

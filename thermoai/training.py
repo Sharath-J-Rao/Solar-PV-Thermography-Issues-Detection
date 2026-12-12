@@ -1134,6 +1134,28 @@ def read_run_metrics(run_dir: str | Path) -> dict[str, Any]:
                 rows = [_numeric_row(row) for row in reader]
         except OSError as exc:
             raise TrainingDataError(f"Cannot read training metrics {csv_path}: {exc}") from exc
+    live_batch: dict[str, Any] = {}
+    live_path = folder / "live_metrics.json"
+    if live_path.is_file() and not live_path.is_symlink():
+        try:
+            raw_live = json.loads(live_path.read_text(encoding="utf-8"))
+            if isinstance(raw_live, dict):
+                raw_losses = raw_live.get("losses") if isinstance(raw_live.get("losses"), dict) else {}
+                raw_rates = raw_live.get("learning_rates") if isinstance(raw_live.get("learning_rates"), dict) else {}
+                live_batch = {
+                    "epoch": int(raw_live.get("epoch", 0) or 0),
+                    "epochs": int(raw_live.get("epochs", 0) or 0),
+                    "batch": int(raw_live.get("batch", 0) or 0),
+                    "batches": int(raw_live.get("batches", 0) or 0),
+                    "progress_percent": raw_live.get("progress_percent"),
+                    "losses": {str(key)[:80]: float(value) for key, value in raw_losses.items()
+                               if isinstance(value, (int, float)) and math.isfinite(float(value))},
+                    "learning_rates": {str(key)[:80]: float(value) for key, value in raw_rates.items()
+                                        if isinstance(value, (int, float)) and math.isfinite(float(value))},
+                    "updated_utc": str(raw_live.get("updated_utc", ""))[:40],
+                }
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            live_batch = {}
     metadata_path = folder / "run_metadata.json"
     metadata: dict[str, Any] = {}
     if metadata_path.is_file():
@@ -1148,7 +1170,8 @@ def read_run_metrics(run_dir: str | Path) -> dict[str, Any]:
         "rows": rows,
         "final": rows[-1] if rows else {},
         "metadata": metadata,
-        "metrics_available": bool(rows),
+        "metrics_available": bool(rows or live_batch),
+        "live_batch": live_batch,
     }
 
 

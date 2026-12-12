@@ -388,3 +388,62 @@ def test_compacted_job_restores_raw_frame_evidence_only_for_legacy_full_job_rout
     full = client.get(f"/api/v1/detect/{job_id}")
     assert full.status_code == 200
     assert full.json()["result"]["image_detection_assets"] == evidence
+
+
+def test_training_pause_resume_routes_use_worker_scoped_signal_files(tmp_path: Path) -> None:
+    import os
+    from thermoai.store import process_identity_for_pid
+
+    app = create_app(tmp_path / "training-pause.sqlite")
+    client = TestClient(app)
+    store = app.state.store
+    project = store.ensure_default_project()
+    job_id = "pause-resume-job"
+    run_id = store.create_training_run_job_if_idle(job_id, project["id"], {"dataset_parent": "dataset"})
+    worker_root = app.state.home_dir / "cache" / "training_workers"
+    worker_root.mkdir(parents=True, exist_ok=True)
+    pause_file = worker_root / f"{job_id}.pause"
+    cancel_file = worker_root / f"{job_id}.cancel"
+    store.attach_worker_process(
+        job_id, "training_process", os.getpid(), process_identity_for_pid(os.getpid()),
+        metadata={"pause_file": str(pause_file), "cancel_file": str(cancel_file)},
+    )
+
+    paused = client.post(f"/api/v1/jobs/{job_id}/pause")
+    assert paused.status_code == 200, paused.text
+    assert paused.json()["status"] == "pause_requested"
+    assert pause_file.is_file()
+    latest = store.get_job_status(job_id)
+    assert latest["progress"]["pause_state"] == "pause_requested"
+
+    resumed = client.post(f"/api/v1/jobs/{job_id}/resume")
+    assert resumed.status_code == 200, resumed.text
+    assert resumed.json()["status"] == "running"
+    assert not pause_file.exists()
+    assert store.get_job_status(job_id)["progress"]["pause_state"] == "running"
+
+
+def test_training_pause_resume_rejects_non_training_and_tampered_worker_paths(tmp_path: Path) -> None:
+    import os
+    from thermoai.store import process_identity_for_pid
+
+    app = create_app(tmp_path / "training-pause-boundary.sqlite")
+    client = TestClient(app)
+    store = app.state.store
+    project = store.ensure_default_project()
+    other_job = "not-training-job"
+    run_id = store.create_inference_run_job_if_idle(other_job, project["id"], "images_only_batch", None, {})
+    store.attach_worker_process(other_job, "inference_process", os.getpid(), process_identity_for_pid(os.getpid()))
+    response = client.post(f"/api/v1/jobs/{other_job}/pause")
+    assert response.status_code == 409
+    store.update_job(other_job, status="completed", phase="completed", message="Test complete")
+
+    job_id = "tampered-pause-job"
+    store.create_training_run_job_if_idle(job_id, project["id"], {})
+    store.attach_worker_process(
+        job_id, "training_process", os.getpid(), process_identity_for_pid(os.getpid()),
+        metadata={"pause_file": str(tmp_path / "outside.pause")},
+    )
+    response = client.post(f"/api/v1/jobs/{job_id}/pause")
+    assert response.status_code == 422
+    assert not (tmp_path / "outside.pause").exists()
