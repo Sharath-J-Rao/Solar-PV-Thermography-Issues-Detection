@@ -7,7 +7,7 @@ from rasterio.enums import ColorInterp
 from rasterio.transform import from_origin
 
 from thermoai.annotation import render_tile_png
-from thermoai.inference import _open_asset_window_reader, _to_rgb_uint8, get_raster_display_profile
+from thermoai.inference import (_open_asset_window_reader, _to_rgb_uint8, get_raster_display_profile, raster_window_to_rgb)
 from thermoai.ingest import inspect_asset
 from thermoai.tiling import make_tile_windows
 
@@ -71,3 +71,17 @@ def test_asset_wide_display_profile_is_cached_by_file_identity(tmp_path):
     assert first == second
     assert first[0] == (1,)
     assert first[1] is not None
+
+
+def test_palette_display_helper_respects_alpha_mask():
+    indexes = np.array([[0, 1], [1, 0]], dtype=np.uint8)
+    valid = np.array([[True, False], [True, True]], dtype=bool)
+    palette = ((10, 20, 30), (200, 210, 220))
+
+    rendered = raster_window_to_rgb(indexes, valid, None, palette, channel_first=False)
+
+    assert rendered.shape == (2, 2, 3)
+    assert rendered.dtype == np.uint8
+    assert tuple(rendered[0, 0]) == (10, 20, 30)
+    assert tuple(rendered[0, 1]) == (0, 0, 0)
+    assert tuple(rendered[1, 0]) == (200, 210, 220)

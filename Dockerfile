@@ -1,0 +1,39 @@
+# Minimal hosted SolarPV inference service; CUDA and TensorRT remain optional.
+FROM python:3.12-slim
+
+# Keep Python output visible to the container runtime and avoid bytecode clutter.
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    SOLARPV_DEPLOY_MODE=hosted \
+    SOLARPV_HOME=/data \
+    SOLARPV_DATA_ROOT=/data \
+    PORT=8000
+
+# Install only shared runtime libraries required by raster/image inference wheels.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates libgomp1 libglib2.0-0 libgl1 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Choose exactly one ONNX Runtime provider profile at build time.
+# CPU default: raster,image,inference; NVIDIA: raster,image,cuda.
+ARG SOLARPV_EXTRAS=raster,image,inference
+WORKDIR /opt/solarpv
+COPY . .
+RUN python -m pip install --upgrade pip \
+    && python -m pip install ".[${SOLARPV_EXTRAS}]" \
+    && useradd --create-home --uid 10001 solarpv \
+    && mkdir -p /data \
+    && chown -R solarpv:solarpv /data /opt/solarpv
+
+# Run without root; persistent project/model/database files live on /data.
+USER solarpv
+VOLUME ["/data"]
+EXPOSE 8000
+
+# The API health endpoint is intentionally public for orchestrator liveness checks.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=45s --retries=3 \
+  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/healthz', timeout=3).read()" || exit 1
+
+# run_api.py enforces hosted token, host allowlist and data-root constraints.
+CMD ["python", "run_api.py"]

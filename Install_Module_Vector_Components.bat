@@ -1,10 +1,10 @@
 @echo off
 setlocal EnableExtensions
-title Install Solar PV Module Vector Support v2.1.10.44
+title Install Solar PV Module Vector Support v2.1.10.46
 for %%I in ("%~dp0.") do set "APP_ROOT=%%~fI"
 cd /d "%APP_ROOT%"
 set "STATE_DIR=%LOCALAPPDATA%\SolarPV_Thermography_AI"
-set "APP_VERSION=2.1.10.44"
+set "APP_VERSION=2.1.10.46"
 set "VERSION_STATE_DIR=%STATE_DIR%\versions\%APP_VERSION%"
 set "STATE_FILE=%VERSION_STATE_DIR%\installation_path.txt"
 set "LEGACY_STATE_FILE=%STATE_DIR%\installation_path.txt"

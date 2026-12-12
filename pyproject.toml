@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "drone-thermoai-engine"
-version = "2.1.10.44"
+version = "2.1.10.46"
 description = "Local-first solar PV thermography defect detection: 41-class YOLO26-OBB training, inference, review and georeferenced export"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -46,10 +46,27 @@ directml = ["onnxruntime-directml>=1.17"]
 # TensorRT is intentionally not installed or enabled by this extra.
 cuda = ["onnxruntime-gpu>=1.17"]
 test = ["pytest>=8", "httpx>=0.27", "jsonschema>=4.21"]
+quality = ["ruff>=0.11,<1", "mypy>=1.15,<2"]
 
 [tool.setuptools.packages.find]
 include = ["thermoai*"]
 
+[tool.setuptools.package-data]
+thermoai = ["web/*.html"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
+
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+
+[tool.mypy]
+python_version = "3.10"
+ignore_missing_imports = true
+follow_imports = "silent"
+check_untyped_defs = true
+warn_unused_ignores = true
+no_implicit_optional = true
+files = ["thermoai/inference_service.py", "thermoai/module_types.py", "thermoai/thermal_contrast.py"]

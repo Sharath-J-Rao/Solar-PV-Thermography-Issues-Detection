@@ -165,11 +165,17 @@ def scan_dataset(root: Path) -> list[tuple[Path, Path]]:
     return pairs
 
 
-def _safe(root: str, rel: str) -> tuple[Path, Path]:
+def _safe(root: str, rel: str, *, allowed_root: Path | None = None) -> tuple[Path, Path]:
     try:
         r = Path(root).expanduser().resolve(strict=True)
         if not r.is_dir():
             raise LabelError(f"Dataset root not found: {r}")
+        if allowed_root is not None:
+            boundary = allowed_root.expanduser().resolve(strict=True)
+            try:
+                r.relative_to(boundary)
+            except ValueError as exc:
+                raise LabelError("Hosted Label Inspector roots must remain inside SOLARPV_DATA_ROOT") from exc
         p = resolve_within_root(r, rel, label="Dataset path", must_exist=False)
         return r, p
     except PathBoundaryError as exc:
@@ -188,8 +194,13 @@ class SaveRequest(BaseModel):
     text: str = Field(max_length=2_000_000)
 
 
-def build_router() -> APIRouter:
+def build_router(*, allowed_root: str | Path | None = None) -> APIRouter:
+    """Build Label Inspector routes; hosted deployments may enforce a fixed data-root jail."""
     router = APIRouter(prefix="/api/v1/labels")
+    boundary = Path(allowed_root).expanduser().resolve(strict=True) if allowed_root is not None else None
+
+    def safe(root: str, rel: str) -> tuple[Path, Path]:
+        return _safe(root, rel, allowed_root=boundary)
 
     def fail(exc: Exception, code: int = 422) -> HTTPException:
         return HTTPException(status_code=code, detail=str(exc))
@@ -197,7 +208,7 @@ def build_router() -> APIRouter:
     @router.post("/open")
     def open_dataset(req: OpenRequest) -> dict[str, Any]:
         try:
-            root, _ = _safe(req.root, ".")
+            root, _ = safe(req.root, ".")
             names = _read_names(root)
             display_names = _read_display_names(root, names)
             nc = len(names) or None
@@ -227,7 +238,7 @@ def build_router() -> APIRouter:
     @router.get("/image")
     def image(root: str = Query(...), rel: str = Query(...)) -> Response:
         try:
-            _, p = _safe(root, rel)
+            _, p = safe(root, rel)
             if p.suffix.lower() not in IMG_EXTS or not p.is_file():
                 raise LabelError("Not an image file in the dataset")
             from PIL import Image
@@ -244,7 +255,7 @@ def build_router() -> APIRouter:
     @router.get("/label")
     def get_label(root: str = Query(...), rel: str = Query(...)) -> dict[str, Any]:
         try:
-            r, p = _safe(root, rel)
+            r, p = safe(root, rel)
             lab = _safe_label_path(r, p)
             names = _read_names(r)
             text = lab.read_text(encoding="utf-8", errors="replace") if lab.is_file() else ""
@@ -258,7 +269,7 @@ def build_router() -> APIRouter:
     @router.put("/label")
     def save_label(req: SaveRequest) -> dict[str, Any]:
         try:
-            r, p = _safe(req.root, req.image)
+            r, p = safe(req.root, req.image)
             names = _read_names(r)
             boxes, errors = parse_label_text(req.text, len(names) or None)
             if errors:

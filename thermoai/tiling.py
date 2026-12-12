@@ -20,6 +20,8 @@ class TileWindow:
     tile_height: int           # Requested output height, including padding
     pad_right: int
     pad_bottom: int
+    source_width: int | None = None
+    source_height: int | None = None
 
     @property
     def tile_size(self) -> int | None:
@@ -85,6 +87,7 @@ def make_tile_windows(
                 x_off=x, y_off=y, width=valid_w, height=valid_h,
                 tile_width=tile_width, tile_height=tile_height,
                 pad_right=tile_width - valid_w, pad_bottom=tile_height - valid_h,
+                source_width=width, source_height=height,
             ))
     return windows
 

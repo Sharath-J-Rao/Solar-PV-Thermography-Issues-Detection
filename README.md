@@ -6,7 +6,7 @@
 
 [![CI](https://github.com/Sharath-J-Rao/Solar-PV-Thermography-Issues-Detection/actions/workflows/ci.yml/badge.svg)](https://github.com/Sharath-J-Rao/Solar-PV-Thermography-Issues-Detection/actions/workflows/ci.yml)
 [![Security](https://github.com/Sharath-J-Rao/Solar-PV-Thermography-Issues-Detection/actions/workflows/security.yml/badge.svg)](https://github.com/Sharath-J-Rao/Solar-PV-Thermography-Issues-Detection/actions/workflows/security.yml)
-![Release](https://img.shields.io/badge/release-v2.1.10.44-orange)
+![Release](https://img.shields.io/badge/release-v2.1.10.46-orange)
 ![Python](https://img.shields.io/badge/python-3.10%20%7C%203.12-blue)
 ![Model](https://img.shields.io/badge/model-YOLO26--OBB-7b2cbf)
 ![Classes](https://img.shields.io/badge/QC%20classes-41-success)
@@ -30,7 +30,7 @@ A **local-first** desktop-style application (FastAPI backend + browser UI, bound
 | 📦 **Export** | GeoJSON, review CSV/JSON, and an images ZIP with original + OBB-annotated copies (EXIF/GPS/ICC/XMP preserved) |
 | 📖 **Guide** | Advisory field-guidance panel (thermal patterns, recommended checks) tied to the module technology of the run; never changes class, confidence or labels |
 | 📡 **Observe** | Live job progress over Server-Sent Events (polling fallback), per-phase timing, bounded paginated review API for very large runs |
-| ☁️ **Deploy** | Desktop by default; optional hosted mode via `SOLARPV_DEPLOY_MODE=hosted` |
+| ☁️ **Deploy** | Desktop by default; opt-in hosted mode (`SOLARPV_DEPLOY_MODE=hosted`) with token auth, data-root sandbox, chunked uploads, CPU/CUDA Docker images and compose file. See [HOSTED_DEPLOYMENT.md](HOSTED_DEPLOYMENT.md) |
 | ⚡ **Accelerate** | ONNX inference with explicit Auto / CPU / CUDA / DirectML selection, CPU fallback and persisted provider reporting |
 | 🛡️ **Operate** | SQLite store, rotating logs, support bundles, symlink-safe backup / restore, deployment preflight, disk-space guards, managed artifact retention |
 
@@ -85,16 +85,18 @@ python -m pytest -q
 | `directml` | ONNX Runtime DirectML (use instead of `inference` on Windows) |
 | `cuda` | ONNX Runtime GPU (mutually exclusive with the CPU and DirectML wheels) |
 | `test` | pytest, httpx, jsonschema |
+| `quality` | ruff, mypy |
 
 ## 🗂️ Repository layout
 
 ```text
-thermoai/      application package (API, UI, training, inference, store, geo, export)
+thermoai/      application package (API and routes, web UI, training, inference, store, geo, export, optional plugins)
 config/        default settings and the 41-class taxonomy
 schemas/       JSON schemas (annotations, review manifest, GeoJSON)
 tests/         regression suite
 reference/     supplied defect and remediation field guide (advisory source material)
 docs/          release notes · validation · audits · implementation logs · handoff notes
+Dockerfile · docker-compose.yml · HOSTED_DEPLOYMENT.md   container and hosted-mode deployment
 .github/       CI, security scanning, Dependabot, issue / PR templates
 deployment_preflight.py   environment / install check (also run by the launcher)
 Check_Real_Directory.ps1  managed-folder reparse-point check (Windows)
@@ -112,7 +114,7 @@ See [SECURITY.md](SECURITY.md) to report a vulnerability.
 
 ## ⚠️ Validation notice
 
-This project does **not** claim zero defects or production certification. Open gates: Windows/CUDA/DirectML runs, DJI/FLIR/Sentera radiometry, native localization, backup/restore acceptance on real databases, and flight-level accuracy. The last complete regression run (v2.1.10.40) recorded 215 passed. **v2.1.10.44 is untested**: no tests were run or modified for this release. Hosted CodeQL, Bandit and pip-audit results are not yet confirmed. See [`docs/validation/VALIDATION_v2.1.10.44.md`](docs/validation/VALIDATION_v2.1.10.44.md) and [`STATUS.md`](STATUS.md).
+This project does **not** claim zero defects or production certification. Open gates: Windows/CUDA/DirectML runs, DJI/FLIR/Sentera radiometry, native localization, backup/restore acceptance on real databases, and flight-level accuracy. The last complete regression run (v2.1.10.40) recorded 215 passed. **v2.1.10.46 is untested**: no tests were run or modified for this release. Hosted CodeQL, Bandit and pip-audit results are not yet confirmed. See [`docs/validation/VALIDATION_v2.1.10.46.md`](docs/validation/VALIDATION_v2.1.10.46.md) and [`STATUS.md`](STATUS.md).
 
 ## 🛣️ Roadmap
 
@@ -130,10 +132,10 @@ This project does **not** claim zero defects or production certification. Open g
 
 ## 📚 Documentation
 
-Start at the [docs index](docs/README.md). Latest: [release notes v2.1.10.44](docs/release-notes/RELEASE_NOTES_v2.1.10.44.md).
+Start at the [docs index](docs/README.md). Latest: [release notes v2.1.10.46](docs/release-notes/RELEASE_NOTES_v2.1.10.46.md).
 
 ## 🤝 Contributing
 
 Issues and pull requests are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
 
-<div align="center"><sub>Built by <a href="https://github.com/Sharath-J-Rao">Sharath J Rao</a> · v2.1.10.44</sub></div>
+<div align="center"><sub>Built by <a href="https://github.com/Sharath-J-Rao">Sharath J Rao</a> · v2.1.10.46</sub></div>

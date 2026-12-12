@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import sqlite3
 from bisect import bisect_right
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -79,22 +80,53 @@ def _window(info, tile_id: str, tw: int, th: int, overlap: float) -> TileWindow:
     return win
 
 
-def render_tile_png(path: str, win: TileWindow, *, kind: str | None = None) -> bytes:
+def _render_tile_png_with_reader(info, win: TileWindow, read_window, value_range) -> bytes:
+    """Render one tile using a caller-owned reader, allowing export workers to reuse handles."""
     from PIL import Image
-    from .inference import _open_asset_window_reader, _pad_tile, _to_rgb_uint8
+    from .inference import _pad_tile, _to_rgb_uint8
 
-    info = _inspect(path)
-    if kind and info.kind != kind:
-        raise AnnotationError(f"Requested asset kind {kind!r} does not match detected kind {info.kind!r}")
-    with _open_asset_window_reader(Path(path), info) as reader:
-        read_window, value_range = reader
-        arr, valid = read_window(win.x_off, win.y_off, win.width, win.height)
+    arr, valid = read_window(win.x_off, win.y_off, win.width, win.height)
     rgb = _pad_tile(
         _to_rgb_uint8(arr, valid, value_range=value_range, channel_first=(info.kind == "raster")), win
     )
     buf = BytesIO()
     Image.fromarray(rgb).save(buf, format="PNG")
     return buf.getvalue()
+
+
+def render_tile_png(path: str, win: TileWindow, *, kind: str | None = None) -> bytes:
+    from .inference import _open_asset_window_reader
+
+    info = _inspect(path)
+    if kind and info.kind != kind:
+        raise AnnotationError(f"Requested asset kind {kind!r} does not match detected kind {info.kind!r}")
+    with _open_asset_window_reader(Path(path), info) as (read_window, value_range):
+        return _render_tile_png_with_reader(info, win, read_window, value_range)
+
+
+def _write_annotation_tiles_bounded(info, windows, tile_indices, image_root: Path, stem: str, *, workers: int = 4) -> None:
+    """Render dataset tiles in parallel with one independent, reused reader per worker."""
+    from concurrent.futures import ThreadPoolExecutor
+    from .inference import _open_asset_window_reader
+
+    selected = list(tile_indices)
+    if not selected:
+        return
+    worker_count = min(max(1, int(workers)), len(selected))
+    chunks = [selected[index::worker_count] for index in range(worker_count)]
+
+    def write_chunk(indices):
+        # Each worker owns its own Rasterio/Pillow reader; handles are never shared.
+        with _open_asset_window_reader(Path(info.path), info) as (read_window, value_range):
+            for tile_index in indices:
+                win = windows[tile_index]
+                output = image_root / f"{stem}_{win.tile_id}.png"
+                output.write_bytes(_render_tile_png_with_reader(info, win, read_window, value_range))
+
+    with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="annotation-raster-reader") as pool:
+        futures = [pool.submit(write_chunk, chunk) for chunk in chunks]
+        for future in futures:
+            future.result()
 
 
 def render_overview_png(path: str, width: int, height: int, max_side: int) -> bytes:
@@ -108,7 +140,7 @@ def render_overview_png(path: str, width: int, height: int, max_side: int) -> by
         import numpy as np
         import rasterio
         from rasterio.enums import Resampling
-        from .inference import _to_rgb_uint8, get_raster_display_profile
+        from .inference import raster_window_to_rgb, get_raster_display_profile
 
         indexes, value_range, palette_values = get_raster_display_profile(source_path)
         with rasterio.open(source_path) as ds:
@@ -117,13 +149,9 @@ def render_overview_png(path: str, width: int, height: int, max_side: int) -> by
             dataset_valid = ds.dataset_mask(out_shape=(oh, ow), resampling=Resampling.nearest) > 0
         valid = ~np.ma.getmaskarray(data)
         valid &= dataset_valid[None, :, :]
-        if palette_values is not None:
-            palette = np.asarray(palette_values, dtype=np.uint8)
-            indexes_preview = np.clip(np.asarray(data.data[0]).astype(np.int64), 0, len(palette) - 1)
-            rgb = palette[indexes_preview]
-            rgb[~dataset_valid] = 0
-        else:
-            rgb = _to_rgb_uint8(np.asarray(data.data), valid, value_range=value_range, channel_first=True)
+        rgb = raster_window_to_rgb(
+            np.asarray(data.data), valid, value_range, palette_values, channel_first=True
+        )
         preview = Image.fromarray(rgb)
     else:
         with Image.open(source_path) as source:
@@ -294,12 +322,15 @@ def export_dataset(req: ExportRequest, taxonomy: dict[str, Any]) -> dict[str, An
 
     tiles_meta: list[dict[str, Any]] = []
     labelled = negatives = instances = 0
-    for idx in sorted(per_tile):
+    tile_indices = sorted(per_tile)
+    # Reuse one independent open reader per worker instead of reopening a multi-GB
+    # orthomosaic for every tile; bounded parallelism keeps memory and file handles capped.
+    _write_annotation_tiles_bounded(info, windows, tile_indices, root / "images", stem, workers=4)
+    for idx in tile_indices:
         win = windows[idx]
         items = per_tile.get(idx, [])
         name = f"{stem}_{win.tile_id}"
         image_path = root / "images" / f"{name}.png"
-        image_path.write_bytes(render_tile_png(info.path, win, kind=info.kind))
         if info.crs and info.transform:
             from .georeference import write_png_georeference
             write_png_georeference(image_path, info.transform, info.crs, win.x_off, win.y_off)
@@ -373,6 +404,108 @@ def export_dataset(req: ExportRequest, taxonomy: dict[str, Any]) -> dict[str, An
             "unassigned_count": len(unassigned), "unassigned": unassigned[:25], "classes": mapping}
 
 
+def _review_export_db(root: Path) -> sqlite3.Connection:
+    """Open the small SQLite index used for reviewer-derived dataset exports."""
+    root.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(root / ".review_export_index.sqlite3", timeout=10.0)
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA journal_mode=WAL")
+    connection.execute("PRAGMA synchronous=NORMAL")
+    connection.execute("""CREATE TABLE IF NOT EXISTS review_export_index (
+        annotation_id TEXT PRIMARY KEY,
+        manifest_path TEXT NOT NULL UNIQUE,
+        data_yaml_path TEXT NOT NULL,
+        asset_sha256 TEXT,
+        class_index INTEGER,
+        created_utc TEXT
+    )""")
+    connection.execute("CREATE INDEX IF NOT EXISTS idx_review_export_created ON review_export_index(created_utc)")
+    connection.execute("""CREATE TABLE IF NOT EXISTS review_export_index_meta (
+        key TEXT PRIMARY KEY, value TEXT NOT NULL
+    )""")
+    connection.commit()
+    return connection
+
+
+def _bootstrap_review_export_index(root: Path) -> None:
+    """Import legacy export manifests once; later lookups use SQLite only."""
+    connection = _review_export_db(root)
+    try:
+        ready = connection.execute(
+            "SELECT value FROM review_export_index_meta WHERE key='legacy_scan_complete'"
+        ).fetchone()
+        if ready and ready["value"] == "1":
+            return
+        for manifest_path in root.glob("class_*/**/export_manifest.json"):
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                annotation_id = str(manifest.get("review_annotation_id") or "")
+                if not annotation_id or manifest.get("training_only") is not True or manifest.get("reviewed_missed_issues") is not True:
+                    continue
+                active = manifest.get("known_active_classes") or []
+                class_index = int(active[0]) if len(active) == 1 else None
+                connection.execute(
+                    """INSERT OR IGNORE INTO review_export_index
+                    (annotation_id, manifest_path, data_yaml_path, asset_sha256, class_index, created_utc)
+                    VALUES (?, ?, ?, ?, ?, ?)""",
+                    (annotation_id, str(manifest_path.resolve()),
+                     str((manifest_path.parent / "data.yaml").resolve()),
+                     manifest.get("asset_sha256"), class_index, manifest.get("created_utc")),
+                )
+            except (OSError, json.JSONDecodeError, TypeError, ValueError):
+                continue
+        connection.execute(
+            "INSERT OR REPLACE INTO review_export_index_meta(key,value) VALUES('legacy_scan_complete','1')"
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def _register_review_export(root: Path, manifest_path: Path) -> None:
+    """Register one freshly written reviewed-miss dataset in the SQLite index."""
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    annotation_id = str(manifest.get("review_annotation_id") or "")
+    if not annotation_id:
+        return
+    active = manifest.get("known_active_classes") or []
+    class_index = int(active[0]) if len(active) == 1 else None
+    connection = _review_export_db(root)
+    try:
+        connection.execute(
+            """INSERT OR REPLACE INTO review_export_index
+            (annotation_id, manifest_path, data_yaml_path, asset_sha256, class_index, created_utc)
+            VALUES (?, ?, ?, ?, ?, ?)""",
+            (annotation_id, str(manifest_path.resolve()),
+             str((manifest_path.parent / "data.yaml").resolve()),
+             manifest.get("asset_sha256"), class_index, manifest.get("created_utc")),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def _review_export_rows(root: Path) -> list[sqlite3.Row]:
+    _bootstrap_review_export_index(root)
+    connection = _review_export_db(root)
+    try:
+        return connection.execute(
+            "SELECT * FROM review_export_index ORDER BY created_utc, annotation_id"
+        ).fetchall()
+    finally:
+        connection.close()
+
+
+def _review_export_count(root: Path) -> int:
+    _bootstrap_review_export_index(root)
+    connection = _review_export_db(root)
+    try:
+        row = connection.execute("SELECT COUNT(*) AS count FROM review_export_index").fetchone()
+        return int(row["count"] if row else 0)
+    finally:
+        connection.close()
+
+
 def export_reviewed_missed_issue(
     *, asset_path: str | Path, polygon: list[list[float]], class_id: int,
     class_index: int, output_root: str | Path, annotation_id: str,
@@ -411,19 +544,26 @@ def export_reviewed_missed_issue(
     sample_parent = resolved_root / f"class_{int(class_index):02d}_{safe_class}" / sample_id
     dataset_dir = sample_parent / f"{source.stem}_dataset"
 
-    # Search the entire project review pool by the existing manual annotation ID.
-    # This prevents a class edit or folder change from silently creating a second sample.
-    for manifest_path in resolved_root.glob("class_*/**/export_manifest.json"):
+    # One initial migration imports legacy manifests; repeat lookups are indexed in SQLite.
+    _bootstrap_review_export_index(resolved_root)
+    connection = _review_export_db(resolved_root)
+    try:
+        indexed = connection.execute(
+            "SELECT manifest_path FROM review_export_index WHERE annotation_id=?", (client_id,)
+        ).fetchone()
+        manifest_path = Path(indexed["manifest_path"]) if indexed else None
+    finally:
+        connection.close()
+    if manifest_path is not None and manifest_path.is_file():
         try:
             existing = json.loads(manifest_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
-            continue
-        if existing.get("review_annotation_id") != client_id:
-            continue
+            existing = {}
         old_labels = existing.get("labels_source_px") or []
         old_active = sorted(int(value) for value in existing.get("known_active_classes") or [])
         same_sample = (
-            existing.get("asset_sha256") == info.sha256
+            existing.get("review_annotation_id") == client_id
+            and existing.get("asset_sha256") == info.sha256
             and len(old_labels) == 1
             and int(old_labels[0].get("class_id", -1)) == int(class_id)
             and old_labels[0].get("points") == points
@@ -439,7 +579,7 @@ def export_reviewed_missed_issue(
                     "annotation_id": client_id, "sample_id": sample_id,
                     "dataset_dir": str(existing_dir), "dataset_yaml": str((existing_dir / "data.yaml").resolve()),
                     "image_path": tile["image_path"], "label_path": tile["label_path"],
-                    "sample_count": len(list(resolved_root.glob("class_*/**/data.yaml"))),
+                    "sample_count": _review_export_count(resolved_root),
                     "created": False, "tiles_written": int(existing.get("tiles_written", 1)),
                     "active_class_indices": [int(class_index)], "training_only": True,
                 }
@@ -458,41 +598,44 @@ def export_reviewed_missed_issue(
     exported = export_dataset(req, document)
     if int(exported.get("label_instances_written", 0)) != 1 or len(exported.get("image_paths") or []) != 1:
         raise AnnotationError("The existing annotation exporter did not create exactly one reviewed-miss sample. No duplicate sample was registered.")
+    _register_review_export(resolved_root, Path(exported["dataset_dir"]) / "export_manifest.json")
     return {
         "annotation_id": client_id, "sample_id": sample_id,
         "dataset_dir": exported["dataset_dir"], "dataset_yaml": exported["data_yaml"],
         "image_path": exported["image_paths"][0], "label_path": exported["label_paths"][0],
-        "sample_count": len(list(Path(output_root).expanduser().resolve().glob("class_*/**/data.yaml"))),
+        "sample_count": _review_export_count(resolved_root),
         "created": True, "tiles_written": exported["tiles_written"],
         "active_class_indices": [int(class_index)], "training_only": True,
     }
 
 
 def list_review_dataset_yamls(output_root: str | Path) -> list[Path]:
-    """Find non-empty reviewer-derived sources created by the canonical annotation exporter."""
+    """List reviewer-derived sources via the SQLite index after one legacy import."""
     root = Path(output_root).expanduser().resolve()
     if not root.is_dir():
         return []
-    try:
-        import yaml
-    except ImportError as exc:
-        raise AnnotationError("PyYAML is required to inspect reviewed-missed-issue datasets.") from exc
     found: list[Path] = []
-    for candidate in sorted(root.glob("class_*/**/data.yaml"), key=lambda item: str(item).casefold()):
-        try:
-            config = yaml.safe_load(candidate.read_text(encoding="utf-8")) or {}
-        except Exception:
-            continue
-        if not (isinstance(config, dict) and config.get("training_only") is True
-                and config.get("reviewed_missed_issues") is True):
+    stale: list[str] = []
+    for row in _review_export_rows(root):
+        candidate = Path(row["data_yaml_path"])
+        if not candidate.is_file():
+            stale.append(str(row["annotation_id"]))
             continue
         images_dir, labels_dir = candidate.parent / "images", candidate.parent / "labels"
         if not images_dir.is_dir() or not labels_dir.is_dir():
+            stale.append(str(row["annotation_id"]))
             continue
-        images = [item for item in images_dir.iterdir() if item.is_file()]
-        labels = [item for item in labels_dir.glob("*.txt") if item.is_file()]
-        if images and labels:
+        if any(item.is_file() for item in images_dir.iterdir()) and any(labels_dir.glob("*.txt")):
             found.append(candidate.resolve())
+        else:
+            stale.append(str(row["annotation_id"]))
+    if stale:
+        connection = _review_export_db(root)
+        try:
+            connection.executemany("DELETE FROM review_export_index WHERE annotation_id=?", [(item,) for item in stale])
+            connection.commit()
+        finally:
+            connection.close()
     return found
 
 

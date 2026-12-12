@@ -1,9 +1,9 @@
 @echo off
 setlocal EnableExtensions
-title Solar PV Thermography Detection App v2.1.10.44
+title Solar PV Thermography Detection App v2.1.10.46
 for %%I in ("%~dp0.") do set "APP_ROOT=%%~fI"
 cd /d "%APP_ROOT%"
-set "APP_VERSION=2.1.10.44"
+set "APP_VERSION=2.1.10.46"
 set "RUNTIME_DEPS_REV=3"
 set "INSTALL_DIR="
 
@@ -162,7 +162,7 @@ exit /b 1
 
 :preflightfail
 echo.
-echo ERROR: Deployment preflight failed. Review: %INSTALL_DIR%\logs\deployment_preflight_v2.1.10.44.json
+echo ERROR: Deployment preflight failed. Review: %INSTALL_DIR%\logs\deployment_preflight_v2.1.10.46.json
 pause
 exit /b 1
 

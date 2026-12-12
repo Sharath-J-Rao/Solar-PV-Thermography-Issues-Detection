@@ -128,8 +128,6 @@ SCHEMA: list[dict[str, Any]] = [
                   min=0.05, max=1, wired=True),
                 F("MaxDetections", "Max detections / tile", "int", 1000, "Upper bound per tile", min=1, max=10000, wired=True),
                 F("TileOverlap", "Inference tile overlap", "float", 0.2, "0-0.5 fraction", min=0, max=0.5, wired=False),
-                F("DeltaTHotStat", "Delta-T hot statistic", "select", "p99", "Hot-spot statistic used for Delta-T",
-                  options=["p95", "p99", "max"], wired=False),
             ]},
             {"title": "Detection options", "fields": [
                 F("UseCache", "Use tile cache", "bool", True, "Reuse decoded tiles between runs", wired=False),
@@ -145,35 +143,12 @@ SCHEMA: list[dict[str, Any]] = [
         ],
     },
     {
-        "id": "GENERAL", "title": "Units & Tiling Defaults", "accent": "#1abc9c", "page": "settings",
+        "id": "GENERAL", "title": "Tiling Defaults", "accent": "#1abc9c", "page": "settings",
         "groups": [
-            {"title": "Temperature unit & tile defaults", "fields": [
-                F("TempUnit", "Temperature unit", "select", "C", "Display unit for radiometric values",
-                  options=["C", "F"], wired=False),
+            {"title": "Tile defaults", "fields": [
                 F("TileProfile", "Default tile profile", "select", "1024x1024", "Default YOLO26-OBB orthomosaic profile aligned with the 1024x1024 model input; camera-native profiles remain selectable",
                   options=["1024x1024", "640x512", "1280x1024"], wired=True),
                 F("TileOverlapPct", "Default tile overlap (%)", "int", 20, "Used when opening a source", min=0, max=50, wired=True),
-            ]},
-        ],
-    },
-    {
-        "id": "ATMOSPHERE", "title": "Atmospheric & Emissivity Overrides", "accent": "#e67e22", "page": "settings",
-        "groups": [
-            {"title": "Radiometric override (replaces image metadata when enabled)", "fields": [
-                F("UseOverride", "Enable override", "bool", False,
-                  "Replaces image metadata for ALL images in a run", wired=False),
-                F("Emissivity", "Emissivity", "float", 0.85, "0.01-1.00 (glass-covered PV approx. 0.85-0.92)",
-                  min=0.01, max=1, wired=False),
-                F("ObjectDistance", "Object distance (m)", "float", 30.0, "Camera-to-target metres", min=0, max=5000, wired=False),
-                F("ReflectedApparentTemperature", "Reflected apparent temp (C)", "float", 20.0,
-                  "Background reflected temperature", min=-100, max=500, wired=False),
-                F("AtmosphericTemperature", "Atmospheric temp (C)", "float", 20.0, "Ambient air temperature",
-                  min=-100, max=100, wired=False),
-                F("RelativeHumidity", "Relative humidity (%)", "float", 50.0, "0-100", min=0, max=100, wired=False),
-                F("IRWindowTemperature", "IR window temp (C)", "float", 20.0, "Temperature of any IR window",
-                  min=-100, max=500, wired=False),
-                F("IRWindowTransmission", "IR window transmission", "float", 1.0, "0-1 (1 = no window)",
-                  min=0, max=1, wired=False),
             ]},
         ],
     },

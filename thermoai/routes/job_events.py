@@ -1,0 +1,88 @@
+"""Lightweight job status and server-sent event routes."""
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from typing import Any
+
+from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.responses import StreamingResponse
+
+
+def build_router(store: Any) -> APIRouter:
+    """Build status/event routes using the persistent SQLite store."""
+    router = APIRouter()
+
+    @router.get("/api/v1/jobs/{job_id}/status")
+    def get_persisted_job_status(job_id: str) -> dict[str, Any]:
+        item = store.get_job_status(job_id)
+        if item is None:
+            raise HTTPException(status_code=404, detail="Job not found.")
+        return item
+
+    @router.get("/api/v1/jobs/{job_id}/events")
+    def get_persisted_job_events(
+        job_id: str, limit: int = Query(default=1000, ge=1, le=5000),
+    ) -> list[dict[str, Any]]:
+        try:
+            return store.get_job_events(job_id, limit=limit)
+        except Exception as exc:
+            raise HTTPException(status_code=404, detail="Job not found.") from exc
+
+    @router.get("/api/v1/jobs/{job_id}/events/stream")
+    async def stream_persisted_job_events(
+        job_id: str, request: Request,
+        after_id: str | None = Query(default=None, max_length=128),
+    ) -> StreamingResponse:
+        initial = store.get_job_status(job_id)
+        if initial is None:
+            raise HTTPException(status_code=404, detail="Job not found.")
+        cursor = request.headers.get("last-event-id") or after_id
+        if not cursor:
+            try:
+                cursor = store.get_latest_job_event_id(job_id)
+            except Exception as exc:
+                raise HTTPException(status_code=404, detail="Job not found.") from exc
+
+        async def event_stream():
+            nonlocal cursor
+            current = initial
+            snapshot = {
+                "job_id": job_id, "status": current.get("status"),
+                "phase": current.get("phase"), "message": current.get("message"),
+                "progress": current.get("progress") or {}, "error": current.get("error"),
+                "kind": current.get("kind"),
+            }
+            yield "event: snapshot\ndata: " + json.dumps(snapshot, ensure_ascii=False, separators=(",", ":")) + "\n\n"
+            terminal = {"completed", "failed", "cancelled", "interrupted"}
+            if current.get("status") in terminal:
+                return
+            last_heartbeat = time.monotonic()
+            while not await request.is_disconnected():
+                try:
+                    events = store.get_job_events_after(job_id, cursor, limit=250)
+                    for event in events:
+                        cursor = str(event["id"])
+                        payload = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
+                        yield f"id: {cursor}\nevent: job\ndata: {payload}\n\n"
+                        if event.get("status") in terminal:
+                            return
+                    current = store.get_job_status(job_id)
+                    if current is None or current.get("status") in terminal:
+                        return
+                except Exception:
+                    return
+                now = time.monotonic()
+                if now - last_heartbeat >= 10.0:
+                    yield "event: heartbeat\ndata: {}\n\n"
+                    last_heartbeat = now
+                await asyncio.sleep(0.5)
+
+        return StreamingResponse(
+            event_stream(), media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache, no-transform", "Connection": "keep-alive",
+                     "X-Accel-Buffering": "no"},
+        )
+
+    return router

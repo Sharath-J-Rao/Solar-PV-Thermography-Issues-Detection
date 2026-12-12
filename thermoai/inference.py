@@ -109,6 +109,8 @@ class InferenceConfig:
     raw_batch_size: int = 8
     raw_workers: int = 4
     tile_batch_size: int = 8
+    tile_reader_workers: int = 4
+    tile_prefetch_batches: int = 4
     nodata_skip_fraction: float = 0.01
     raw_consensus_floor: float = 0.15
     multi_view_consensus_min_frames: int = 3
@@ -128,6 +130,10 @@ class InferenceConfig:
             raise ValueError("Raw image loading workers must be an integer in [1, 16]")
         if isinstance(self.tile_batch_size, bool) or not isinstance(self.tile_batch_size, int) or not 1 <= self.tile_batch_size <= 32:
             raise ValueError("Orthomosaic tile batch size must be an integer in [1, 32]")
+        if isinstance(self.tile_reader_workers, bool) or not isinstance(self.tile_reader_workers, int) or not 1 <= self.tile_reader_workers <= 4:
+            raise ValueError("Orthomosaic tile reader workers must be an integer in [1, 4]")
+        if isinstance(self.tile_prefetch_batches, bool) or not isinstance(self.tile_prefetch_batches, int) or not 1 <= self.tile_prefetch_batches <= 4:
+            raise ValueError("Orthomosaic tile prefetch batches must be an integer in [1, 4]")
         if (isinstance(self.nodata_skip_fraction, bool) or not np.isfinite(self.nodata_skip_fraction)
                 or not 0.0 <= float(self.nodata_skip_fraction) < 1.0):
             raise ValueError("NoData skip fraction must be finite and in [0, 1)")
@@ -242,7 +248,6 @@ def _open_asset_window_reader(asset: Path, info):
         except ImportError as exc:
             raise InferenceError("rasterio is required for GeoTIFF inference") from exc
         indexes, value_range, palette_values = get_raster_display_profile(asset)
-        palette = np.asarray(palette_values, dtype=np.uint8) if palette_values is not None else None
         with rasterio.open(asset) as ds:
             def read_window(x_off: int, y_off: int, width: int, height: int):
                 win = Window(x_off, y_off, width, height)
@@ -251,8 +256,8 @@ def _open_asset_window_reader(asset: Path, info):
                     indexed = ds.read(1, window=win, masked=True)
                     values = np.asarray(indexed.data)
                     valid = (~np.ma.getmaskarray(indexed)) & dataset_valid
-                    safe = np.clip(values.astype(np.int64), 0, len(palette) - 1)
-                    rgb_chw = np.moveaxis(palette[safe], -1, 0)
+                    rgb = raster_window_to_rgb(values, valid, value_range, palette_values, channel_first=False)
+                    rgb_chw = np.moveaxis(rgb, -1, 0)
                     return rgb_chw, np.repeat(valid[None, :, :], 3, axis=0)
                 data = ds.read(indexes=list(indexes), window=win, masked=True)
                 valid = ~np.ma.getmaskarray(data)
@@ -361,6 +366,46 @@ def _to_rgb_uint8(
     return result
 
 
+def raster_window_to_rgb(
+    arr: np.ndarray,
+    valid_mask: np.ndarray | None,
+    value_range: tuple[float, float] | None,
+    palette_values: tuple[tuple[int, int, int], ...] | None = None,
+    *,
+    channel_first: bool = True,
+) -> np.ndarray:
+    """Render one Rasterio window using the shared asset-wide display profile.
+
+    Palette-indexed rasters are expanded through their GDAL color table; all other
+    arrays use the same finite/masked percentile stretch as inference. The result
+    is always H×W×3 uint8 and is suitable for previews, annotations and XYZ tiles.
+    """
+    values = np.asarray(arr)
+    if palette_values is not None:
+        if values.ndim == 3 and channel_first:
+            indexes = values[0]
+        elif values.ndim == 3 and not channel_first:
+            indexes = values[:, :, 0]
+        elif values.ndim == 2:
+            indexes = values
+        else:
+            raise InferenceError(f"Unsupported palette raster shape: {values.shape}")
+        palette = np.asarray(palette_values, dtype=np.uint8)
+        if palette.ndim != 2 or palette.shape[1] != 3 or palette.shape[0] == 0:
+            raise InferenceError("Raster color table must contain RGB entries")
+        lookup = np.clip(indexes.astype(np.int64), 0, len(palette) - 1)
+        rgb = palette[lookup].copy()
+        if valid_mask is not None:
+            mask = np.asarray(valid_mask, dtype=bool)
+            if mask.ndim == 3:
+                mask = mask[0] if channel_first else mask[:, :, 0]
+            if mask.shape != indexes.shape:
+                raise InferenceError(f"Palette validity mask {mask.shape} does not match raster {indexes.shape}")
+            rgb[~mask] = 0
+        return rgb
+    return _to_rgb_uint8(values, valid_mask, value_range=value_range, channel_first=channel_first)
+
+
 def _pad_tile(tile_rgb: np.ndarray, win: TileWindow) -> np.ndarray:
     if win.pad_right == 0 and win.pad_bottom == 0:
         return tile_rgb
@@ -383,7 +428,22 @@ def _map_tile_detection_to_parent(det: OBBDetection, win: TileWindow) -> OBBDete
     if points.shape != (4, 2) or not np.isfinite(points).all():
         return None
     # The detector sees padded tiles, but only these coordinates are real source pixels.
-    # Strict bounds keep complete OBBs and discard partial edge predictions.
+    # Correct sub-pixel trigonometric jitter only where this tile touches the actual
+    # outer orthomosaic perimeter. Internal tile seams remain strictly non-clipping.
+    points = points.copy()
+    outer_epsilon = 0.5
+    if win.x_off == 0:
+        left_jitter = (points[:, 0] < 0.0) & (points[:, 0] >= -outer_epsilon)
+        points[left_jitter, 0] = 0.0
+    if win.y_off == 0:
+        top_jitter = (points[:, 1] < 0.0) & (points[:, 1] >= -outer_epsilon)
+        points[top_jitter, 1] = 0.0
+    if win.source_width is not None and win.x_off + win.width >= win.source_width:
+        right_jitter = (points[:, 0] > float(win.width)) & (points[:, 0] <= float(win.width) + outer_epsilon)
+        points[right_jitter, 0] = float(win.width)
+    if win.source_height is not None and win.y_off + win.height >= win.source_height:
+        bottom_jitter = (points[:, 1] > float(win.height)) & (points[:, 1] <= float(win.height) + outer_epsilon)
+        points[bottom_jitter, 1] = float(win.height)
     if (
         np.any(points[:, 0] < 0.0) or np.any(points[:, 1] < 0.0)
         or np.any(points[:, 0] > float(win.width))
@@ -540,10 +600,11 @@ class InferencePipeline:
             import queue
             import threading
 
-            # A single producer owns the raster/image handle and serializes reads.
-            # It prepares at most one batch ahead while the main thread runs the
-            # current batch on the inference provider. The bounded queue caps RAM.
-            batch_queue: queue.Queue = queue.Queue(maxsize=1)
+            # A bounded reader pool decompresses independent windows concurrently.
+            # Each task owns a Rasterio/Pillow reader context; no dataset handle is
+            # shared across threads. A four-batch queue overlaps decoding with GPU work.
+            from concurrent.futures import ThreadPoolExecutor
+            batch_queue: queue.Queue = queue.Queue(maxsize=min(4, max(1, int(self.config.tile_prefetch_batches))))
             producer_stop = threading.Event()
             producer_done = object()
 
@@ -556,47 +617,94 @@ class InferencePipeline:
                         continue
                 return False
 
+            reader_local = threading.local()
+            reader_contexts = []
+            reader_contexts_lock = threading.Lock()
+
+            def initialize_reader() -> None:
+                """Open one independent dataset handle for each persistent pool thread."""
+                context = _open_asset_window_reader(asset, info)
+                reader = context.__enter__()
+                reader_local.context = context
+                reader_local.reader = reader
+                with reader_contexts_lock:
+                    reader_contexts.append(context)
+
+            def _read_tile_chunk(chunk: list[TileWindow]):
+                """Read a lane using the calling pool thread's persistent reader handle."""
+                prepared: list[tuple[TileWindow, np.ndarray | None, str | None, bool]] = []
+                read_window, value_range = reader_local.reader
+                for win in chunk:
+                    if producer_stop.is_set():
+                        break
+                    try:
+                        raw_win, valid_mask = read_window(win.x_off, win.y_off, win.width, win.height)
+                        if valid_mask is not None and self.config.nodata_skip_fraction > 0.0:
+                            valid = np.asarray(valid_mask, dtype=bool)
+                            # A pixel is usable if at least one selected display band is valid.
+                            pixel_valid = np.any(valid, axis=0) if valid.ndim == 3 else valid
+                            valid_fraction = float(pixel_valid.mean()) if pixel_valid.size else 0.0
+                            if valid_fraction < self.config.nodata_skip_fraction:
+                                prepared.append((win, None, None, True))
+                                continue
+                        tile_rgb = _pad_tile(
+                            _to_rgb_uint8(raw_win, valid_mask, value_range=value_range,
+                                          channel_first=(info.kind == "raster")), win
+                        )
+                        prepared.append((win, tile_rgb, None, False))
+                    except Exception as read_exc:
+                        prepared.append((win, None, f"{win.tile_id}: tile read/preparation failed: {read_exc}", False))
+                        logging.warning("Could not prepare orthomosaic tile %s", win.tile_id, exc_info=True)
+                return prepared
+
             def produce_tile_batches() -> None:
                 nonlocal skipped_nodata_tile_count
                 try:
-                    with _open_asset_window_reader(asset, info) as reader:
-                        read_window, value_range = reader
-                        offset = 0
-                        while offset < len(windows) and not producer_stop.is_set():
-                            batch_size = max(1, min(self.config.tile_batch_size, self._adaptive_tile_batch_size))
-                            batch_windows = windows[offset:offset + batch_size]
-                            batch_images: list[np.ndarray] = []
-                            valid_windows: list[TileWindow] = []
-                            batch_errors: list[str] = []
-                            for win in batch_windows:
+                    offset = 0
+                    reader_count = min(int(self.config.tile_reader_workers), 4)
+                    with ThreadPoolExecutor(max_workers=reader_count, thread_name_prefix="solar-tile-reader",
+                                            initializer=initialize_reader) as readers:
+                        try:
+                            while offset < len(windows) and not producer_stop.is_set():
+                                batch_size = max(1, min(self.config.tile_batch_size, self._adaptive_tile_batch_size))
+                                batch_windows = windows[offset:offset + batch_size]
+                                # Keep each worker on a deterministic subset and retain order
+                                # when the chunk results are merged for inference.
+                                chunks = [batch_windows[index::reader_count] for index in range(reader_count)]
+                                chunks = [chunk for chunk in chunks if chunk]
+                                chunk_results = list(readers.map(_read_tile_chunk, chunks))
+                                by_tile: dict[str, tuple[TileWindow, np.ndarray | None, str | None, bool]] = {}
+                                for chunk_result in chunk_results:
+                                    for result in chunk_result:
+                                        by_tile[result[0].tile_id] = result
+                                batch_images: list[np.ndarray] = []
+                                valid_windows: list[TileWindow] = []
+                                batch_errors: list[str] = []
+                                for win in batch_windows:
+                                    result = by_tile.get(win.tile_id)
+                                    if result is None:
+                                        continue
+                                    _, tile_rgb, error_message, skipped = result
+                                    if skipped:
+                                        skipped_nodata_tile_count += 1
+                                    elif error_message:
+                                        batch_errors.append(error_message)
+                                    elif tile_rgb is not None:
+                                        batch_images.append(tile_rgb)
+                                        valid_windows.append(win)
                                 if producer_stop.is_set():
                                     break
+                                if not publish((offset, batch_windows, batch_images, valid_windows, batch_errors)):
+                                    break
+                                offset += len(batch_windows)
+                        finally:
+                            # Each thread owns its handle. Close every handle after the
+                            # executor has stopped, including cancellation/error exits.
+                            for context in reader_contexts:
                                 try:
-                                    raw_win, valid_mask = read_window(win.x_off, win.y_off, win.width, win.height)
-                                    if valid_mask is not None and self.config.nodata_skip_fraction > 0.0:
-                                        valid = np.asarray(valid_mask, dtype=bool)
-                                        # Rasterio masks can be per-band; a pixel is usable when
-                                        # at least one selected display band contains valid data.
-                                        pixel_valid = np.any(valid, axis=0) if valid.ndim == 3 else valid
-                                        valid_fraction = float(pixel_valid.mean()) if pixel_valid.size else 0.0
-                                        if valid_fraction < self.config.nodata_skip_fraction:
-                                            skipped_nodata_tile_count += 1
-                                            continue
-                                    tile_rgb = _pad_tile(
-                                        _to_rgb_uint8(raw_win, valid_mask, value_range=value_range, channel_first=(info.kind == "raster")), win
-                                    )
-                                    batch_images.append(tile_rgb)
-                                    valid_windows.append(win)
-                                except Exception as read_exc:
-                                    batch_errors.append(
-                                        f"{win.tile_id}: tile read/preparation failed: {read_exc}"
-                                    )
-                                    logging.warning("Could not prepare orthomosaic tile %s", win.tile_id, exc_info=True)
-                            if producer_stop.is_set():
-                                break
-                            if not publish((offset, batch_windows, batch_images, valid_windows, batch_errors)):
-                                break
-                            offset += len(batch_windows)
+                                    context.__exit__(None, None, None)
+                                except Exception:
+                                    logging.debug("Could not close a tile reader cleanly", exc_info=True)
                 except BaseException as producer_exc:
                     logging.exception("Orthomosaic tile producer failed for %s", asset)
                     publish(("producer_error", producer_exc))

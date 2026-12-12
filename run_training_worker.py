@@ -20,9 +20,11 @@ def main() -> int:
     os.environ["SOLARPV_HOME"] = str(app_home)
     app_home.mkdir(parents=True, exist_ok=True)
 
+    # Reuse the application-owned training execution closure without constructing
+    # FastAPI or registering HTTP routes in this isolated GPU child process.
     from thermoai.api import TrainRequest, create_app
 
-    app = create_app(database_path, recover_jobs=False)
+    app = create_app(database_path, recover_jobs=False, worker_mode=True)
     app.state.training_worker_context = context
     app.state.active_training_job_id = str(context["job_id"])
     executor = app.state.training_executor

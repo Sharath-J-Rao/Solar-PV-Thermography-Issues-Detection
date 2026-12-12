@@ -7,11 +7,13 @@ import os
 import base64
 import io
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 from .training import IMAGE_EXTENSIONS, EXCLUDED_DIRS
+
+NEGATIVE_COUNT_CACHE_TTL = timedelta(minutes=10)
 
 NEGATIVE_CATEGORIES = {
     "ground": "Ground",
@@ -161,15 +163,43 @@ class NegativeSampleStore:
             except OSError:
                 pass
 
-    def list_sources(self) -> list[dict[str, Any]]:
-        result = []
-        for item in self._read():
+    def list_sources(self, *, refresh_counts: bool = False) -> list[dict[str, Any]]:
+        """Return registered sources using manifest-cached counts for ordinary settings reads.
+
+        Counts are refreshed on explicit request, when missing, or after a short TTL;
+        this prevents a recursive walk of every background folder on every UI refresh.
+        """
+        result: list[dict[str, Any]] = []
+        sources = self._read()
+        changed = False
+        now = datetime.now(timezone.utc)
+        for item in sources:
             folder = Path(str(item.get("path", ""))).expanduser()
-            count = sum(1 for _ in _iter_images(folder)) if folder.is_dir() else 0
+            cached_at = None
+            try:
+                cached_at = datetime.fromisoformat(str(item.get("count_scanned_utc", "")).replace("Z", "+00:00"))
+                if cached_at.tzinfo is None:
+                    cached_at = cached_at.replace(tzinfo=timezone.utc)
+            except (TypeError, ValueError):
+                pass
+            cached_count = item.get("image_count")
+            fresh = (
+                not refresh_counts and isinstance(cached_count, int) and cached_count >= 0
+                and cached_at is not None and now - cached_at <= NEGATIVE_COUNT_CACHE_TTL
+            )
+            if fresh:
+                count = int(cached_count)
+            else:
+                count = sum(1 for _ in _iter_images(folder)) if folder.is_dir() else 0
+                item["image_count"] = count
+                item["count_scanned_utc"] = now.isoformat(timespec="seconds")
+                changed = True
             category = str(item.get("category", "other"))
             result.append({"id": str(item.get("id", "")), "path": str(folder),
                            "category": category, "category_label": NEGATIVE_CATEGORIES.get(category, "Other background"),
                            "image_count": count, "added_utc": item.get("added_utc", "")})
+        if changed:
+            self._write(sources)
         return result
 
     def add_folder(self, folder_value: str, category: str) -> dict[str, Any]:
@@ -190,13 +220,17 @@ class NegativeSampleStore:
             if str(item.get("path", "")).casefold() == normalized:
                 item["category"] = category
                 item["id"] = hashlib.sha256((normalized + "|" + category).encode("utf-8")).hexdigest()[:16]
+                item["image_count"] = image_count
+                item["count_scanned_utc"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
                 self._write(sources)
                 return {"id": item["id"], "path": str(folder), "category": category,
                         "category_label": NEGATIVE_CATEGORIES[category], "image_count": image_count,
                         "already_registered": True}
         source_id = hashlib.sha256((normalized + "|" + category).encode("utf-8")).hexdigest()[:16]
+        scanned_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
         sources.append({"id": source_id, "path": str(folder), "category": category,
-                        "added_utc": datetime.now(timezone.utc).isoformat(timespec="seconds")})
+                        "added_utc": scanned_at, "image_count": image_count,
+                        "count_scanned_utc": scanned_at})
         self._write(sources)
         return {"id": source_id, "path": str(folder), "category": category,
                 "category_label": NEGATIVE_CATEGORIES[category], "image_count": image_count,

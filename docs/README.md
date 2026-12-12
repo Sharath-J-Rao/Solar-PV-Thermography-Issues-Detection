@@ -2,7 +2,7 @@
 
 | Folder | What's inside |
 |---|---|
-| [`release-notes/`](release-notes/) | Per-version release notes (latest: [v2.1.10.44](release-notes/RELEASE_NOTES_v2.1.10.44.md)) |
+| [`release-notes/`](release-notes/) | Per-version release notes (latest: [v2.1.10.46](release-notes/RELEASE_NOTES_v2.1.10.46.md)) |
 | [`validation/`](validation/) | What was and wasn't verified for each version, plus `TEST_REPORT.md` |
 | [`audits/`](audits/) | Code and duplication audits |
 | [`implementation-logs/`](implementation-logs/) | Per-version implementation detail and the builder-pack register |

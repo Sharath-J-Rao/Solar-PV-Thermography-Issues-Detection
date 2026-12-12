@@ -421,6 +421,12 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
     # store/settings state, but must not construct an HTTP router tree or ASGI app.
     app = (_HeadlessWorkerHost() if worker_mode else
            FastAPI(title="Solar PV Thermography Detection App", version=__version__))
+    app.state.http_metrics_lock = threading.RLock()
+    app.state.http_requests_total = 0
+    app.state.http_duration_seconds_sum = 0.0
+    app.state.http_duration_seconds_count = 0
+    app.state.http_responses_by_status = {}
+
     # Desktop remains a loopback-only convenience service. Hosted mode is opt-in,
     # authenticated, host-allowlisted, and path-jailed to SOLARPV_DATA_ROOT.
     @app.middleware("http")
@@ -476,6 +482,12 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 candidate = Path(raw).expanduser()
                 if windows_path.is_absolute() and not candidate.is_absolute():
                     raise ValueError("Windows drive/UNC paths are not accepted by hosted mode.")
+                # Label Inspector treats `root` as a standalone filesystem root,
+                # unlike child paths such as `image` that are resolved beneath it.
+                # Reject relative roots in hosted mode so values like `../../etc`
+                # cannot be resolved against the server process working directory.
+                if key == "root" and not candidate.is_absolute():
+                    raise ValueError("Hosted label/dataset roots must be absolute paths inside SOLARPV_DATA_ROOT.")
                 if candidate.is_absolute():
                     resolved = candidate.resolve(strict=False)
                     try:
@@ -527,11 +539,31 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 return Response(content='{"detail":"Cross-origin requests are not permitted."}',
                                 status_code=403, media_type="application/json")
 
+        # Correlate API and worker-support logs without ever logging credentials,
+        # request bodies, query values, or user filesystem paths.
+        supplied_request_id = request.headers.get("X-Request-ID", "").strip()
+        request_id = (supplied_request_id if re.fullmatch(r"[A-Za-z0-9._-]{1,96}", supplied_request_id)
+                      else uuid.uuid4().hex)
+        request.state.request_id = request_id
+        started = time.perf_counter()
         response = await call_next(request)
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        response.headers.setdefault("X-Request-ID", request_id)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")
         response.headers.setdefault("Referrer-Policy", "no-referrer")
         response.headers.setdefault("Cache-Control", "no-store")
+        with app.state.http_metrics_lock:
+            app.state.http_requests_total += 1
+            app.state.http_duration_seconds_sum += elapsed_ms / 1000.0
+            app.state.http_duration_seconds_count += 1
+            status_key = str(int(response.status_code))
+            app.state.http_responses_by_status[status_key] = app.state.http_responses_by_status.get(status_key, 0) + 1
+        logging.info("http_request", extra={
+            "request_id": request_id, "http_method": request.method,
+            "http_route": request.url.path, "http_status": int(response.status_code),
+            "duration_ms": round(elapsed_ms, 2), "deploy_mode": deploy_mode,
+        })
         return response
 
     app.state.store = store
@@ -682,11 +714,24 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         return association
 
     if not worker_mode:
-        # Keep browser/UI and annotation router imports out of the inference child.
+        # Keep browser/UI and review routers out of the inference child.
         from .annotation import build_router as build_annotation_router
         from .labelinspector import build_router as build_label_router
+        from .routes.detection_review import build_router as build_detection_review_router
+        from .routes.job_events import build_router as build_job_events_router
+        from .routes.chunked_uploads import build_router as build_chunked_upload_router
+        from .routes.operations import build_router as build_operations_router
+        app.include_router(build_operations_router(
+            state=app.state, store=store, version=app.version, deploy_mode=deploy_mode,
+            schema_version=SCHEMA_VERSION, recovered_jobs=recovered_jobs,
+        ))
         app.include_router(build_annotation_router())
-        app.include_router(build_label_router())
+        app.include_router(build_label_router(allowed_root=hosted_data_root if deploy_mode == "hosted" else None))
+        app.include_router(build_detection_review_router(store))
+        app.include_router(build_job_events_router(store))
+        # Upload staging is app-owned in desktop mode and data-root jailed in hosted mode.
+        upload_root = (hosted_data_root or app_home) / "uploads"
+        app.include_router(build_chunked_upload_router(upload_root))
 
     @app.get("/api/v1/settings/schema")
     def settings_schema() -> dict[str, Any]:
@@ -826,24 +871,6 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             logging.exception("Could not generate support bundle")
             raise HTTPException(status_code=500, detail=f"Could not generate support bundle: {type(exc).__name__}") from exc
 
-    @app.get("/api/v1/healthz")
-    def healthz() -> dict[str, Any]:
-        return {"status": "ok", "version": app.version, "mode": deploy_mode}
-
-    @app.get("/api/v1/readyz")
-    def readyz() -> dict[str, Any]:
-        try:
-            with store.connect() as connection:
-                connection.execute("SELECT 1").fetchone()
-            return {"status": "ready", "database": "ok", "version": app.version}
-        except Exception as exc:
-            raise HTTPException(status_code=503, detail=f"Application is not ready: {exc}") from exc
-
-    @app.get("/api/v1/health")
-    def health() -> dict[str, Any]:
-        return {"status": "ok", "profile": "solar_pv_qc_full_taxonomy_v1", "class_count": 41,
-                "storage": "sqlite", "schema_version": SCHEMA_VERSION, "recovered_interrupted_jobs": recovered_jobs}
-
     @app.get("/api/v1/system/onnx-providers")
     def onnx_provider_status() -> dict[str, Any]:
         """Report ONNX Runtime providers detected in this installation."""
@@ -934,81 +961,6 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         if item is None:
             raise HTTPException(status_code=404, detail="Job not found.")
         return item
-
-    @app.get("/api/v1/jobs/{job_id}/status")
-    def get_persisted_job_status(job_id: str) -> dict[str, Any]:
-        """Lightweight job polling; avoids loading request/result payloads."""
-        item = store.get_job_status(job_id)
-        if item is None:
-            raise HTTPException(status_code=404, detail="Job not found.")
-        return item
-
-    @app.get("/api/v1/jobs/{job_id}/events")
-    def get_persisted_job_events(job_id: str, limit: int = Query(default=1000, ge=1, le=5000)) -> list[dict[str, Any]]:
-        """Return chronological persisted lifecycle/progress events for an existing job."""
-        try:
-            return store.get_job_events(job_id, limit=limit)
-        except StoreError as exc:
-            raise HTTPException(status_code=404, detail="Job not found.") from exc
-
-    @app.get("/api/v1/jobs/{job_id}/events/stream")
-    async def stream_persisted_job_events(job_id: str, request: Request,
-                                          after_id: str | None = Query(default=None, max_length=128)):
-        """Stream compact job snapshots/events over SSE; SQLite remains the source of truth."""
-        initial = store.get_job_status(job_id)
-        if initial is None:
-            raise HTTPException(status_code=404, detail="Job not found.")
-
-        cursor = request.headers.get("last-event-id") or after_id
-        if not cursor:
-            try:
-                cursor = store.get_latest_job_event_id(job_id)
-            except StoreError as exc:
-                raise HTTPException(status_code=404, detail="Job not found.") from exc
-
-        async def event_stream():
-            nonlocal cursor
-            current = initial
-            snapshot = {
-                "job_id": job_id, "status": current.get("status"),
-                "phase": current.get("phase"), "message": current.get("message"),
-                "progress": current.get("progress") or {}, "error": current.get("error"),
-                "kind": current.get("kind"),
-            }
-            yield "event: snapshot\ndata: " + json.dumps(snapshot, ensure_ascii=False, separators=(",", ":")) + "\n\n"
-            if current.get("status") in {"completed", "failed", "cancelled", "interrupted"}:
-                return
-            last_heartbeat = time.monotonic()
-            while not await request.is_disconnected():
-                try:
-                    events = store.get_job_events_after(job_id, cursor, limit=250)
-                    for event in events:
-                        cursor = str(event["id"])
-                        payload = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
-                        yield f"id: {cursor}\nevent: job\ndata: {payload}\n\n"
-                        if event.get("status") in {"completed", "failed", "cancelled", "interrupted"}:
-                            return
-                    current = store.get_job_status(job_id)
-                    if current is None or current.get("status") in {
-                        "completed", "failed", "cancelled", "interrupted"
-                    }:
-                        return
-                except StoreError:
-                    return
-                now = time.monotonic()
-                if now - last_heartbeat >= 10.0:
-                    yield "event: heartbeat\ndata: {}\n\n"
-                    last_heartbeat = now
-                await asyncio.sleep(0.5)
-
-        return StreamingResponse(
-            event_stream(), media_type="text/event-stream",
-            headers={
-                "Cache-Control": "no-cache, no-transform",
-                "Connection": "keep-alive",
-                "X-Accel-Buffering": "no",
-            },
-        )
 
     @app.post("/api/v1/jobs/{job_id}/cancel")
     def cancel_persisted_job(job_id: str) -> dict[str, Any]:
@@ -1153,63 +1105,6 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         if lineage is None:
             raise HTTPException(status_code=404, detail="Run not found.")
         return lineage
-
-    @app.get("/api/v1/runs/{run_id}/detections")
-    def list_run_detections(
-        run_id: str,
-        limit: int = Query(default=50000, ge=1, le=50000),
-        include_retired: bool = Query(default=False),
-        include_excluded: bool = Query(default=False),
-    ) -> list[dict[str, Any]]:
-        try:
-            return store.list_detections(run_id, limit=limit, include_retired=include_retired,
-                                         include_excluded=include_excluded)
-        except Exception as exc:
-            raise HTTPException(status_code=422, detail=f"Could not retrieve run detections: {exc}") from exc
-
-    @app.get("/api/v1/runs/{run_id}/detections/summary")
-    def get_run_detection_summary(
-        run_id: str, asset_path: str | None = Query(default=None, max_length=4096),
-    ) -> dict[str, Any]:
-        """Return compact detection totals/facets without transferring geometry rows."""
-        try:
-            if store.get_run(run_id) is None:
-                raise HTTPException(status_code=404, detail="Run not found.")
-            return store.get_detection_summary(run_id, asset_path=asset_path)
-        except HTTPException:
-            raise
-        except StoreError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        except Exception as exc:
-            raise HTTPException(status_code=422, detail=f"Could not retrieve detection summary: {exc}") from exc
-
-    @app.get("/api/v1/runs/{run_id}/detections/page")
-    def list_run_detections_page(
-        run_id: str,
-        limit: int = Query(default=500, ge=1, le=2000),
-        cursor: str | None = Query(default=None, max_length=4096),
-        include_retired: bool = Query(default=False),
-        include_excluded: bool = Query(default=False),
-        asset_path: str | None = Query(default=None, max_length=4096),
-        model_index: int | None = Query(default=None, ge=0, le=40),
-        review_status: str | None = Query(default=None, max_length=32),
-    ) -> dict[str, Any]:
-        """Fetch a bounded keyset page with optional asset/class/review filters."""
-        try:
-            lineage = store.get_run(run_id)
-            if lineage is None:
-                raise HTTPException(status_code=404, detail="Run not found.")
-            return store.list_detections_page(
-                run_id, limit=limit, cursor=cursor,
-                include_retired=include_retired, include_excluded=include_excluded,
-                asset_path=asset_path, model_index=model_index, review_status=review_status,
-            )
-        except HTTPException:
-            raise
-        except StoreError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        except Exception as exc:
-            raise HTTPException(status_code=422, detail=f"Could not retrieve run detection page: {exc}") from exc
 
     @app.post("/api/v1/detect/{job_id}/reviewed-missed-issues")
     def add_reviewed_missed_issue(job_id: str, request: ReviewedMissedIssueRequest) -> dict[str, Any]:
@@ -2558,7 +2453,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         import numpy as np
         from PIL import Image
         from .ingest import inspect_asset
-        from .inference import _to_rgb_uint8, get_raster_display_profile
+        from .inference import raster_window_to_rgb, get_raster_display_profile
 
         try:
             asset = Path(path).expanduser()
@@ -2576,13 +2471,9 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                     dataset_valid = ds.dataset_mask(out_shape=(out_h, out_w), resampling=Resampling.nearest) > 0
                     valid = ~np.ma.getmaskarray(data)
                     valid &= dataset_valid[None, :, :]
-                    if palette_values is not None:
-                        palette = np.asarray(palette_values, dtype=np.uint8)
-                        idx = np.clip(np.asarray(data.data[0]).astype(np.int64), 0, len(palette) - 1)
-                        rgb = palette[idx]
-                        rgb[~dataset_valid] = 0
-                    else:
-                        rgb = _to_rgb_uint8(np.asarray(data.data), valid, value_range=value_range, channel_first=True)
+                    rgb = raster_window_to_rgb(
+                        np.asarray(data.data), valid, value_range, palette_values, channel_first=True
+                    )
                 preview = Image.fromarray(rgb)
             else:
                 with Image.open(asset) as source:
@@ -2650,7 +2541,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             from rasterio.enums import Resampling
             from rasterio.windows import Window
             from PIL import Image
-            from .inference import _to_rgb_uint8, get_raster_display_profile
+            from .inference import raster_window_to_rgb, get_raster_display_profile
         except ImportError as exc:
             raise HTTPException(
                 status_code=503,
@@ -2697,13 +2588,9 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 ) > 0
                 valid = ~np.ma.getmaskarray(data)
                 valid &= dataset_valid[None, :, :]
-                if palette_values is not None:
-                    palette = np.asarray(palette_values, dtype=np.uint8)
-                    idx = np.clip(np.asarray(data.data[0]).astype(np.int64), 0, len(palette) - 1)
-                    rgb = palette[idx]
-                    rgb[~dataset_valid] = 0
-                else:
-                    rgb = _to_rgb_uint8(np.asarray(data.data), valid, value_range=value_range, channel_first=True)
+                rgb = raster_window_to_rgb(
+                    np.asarray(data.data), valid, value_range, palette_values, channel_first=True
+                )
                 alpha = dataset_valid.astype(np.uint8) * 255
                 rgba = np.dstack((rgb, alpha))
                 image = Image.fromarray(rgba, mode="RGBA")
