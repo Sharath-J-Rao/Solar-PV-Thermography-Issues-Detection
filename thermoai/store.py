@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from typing import Iterator, Any
 
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 11
 CURRENT_TAXONOMY_PROFILE = "solar_pv_qc_full_taxonomy_v1"
 DEFAULT_PROJECT_ID = "00000000-0000-4000-8000-000000000041"
 
@@ -212,6 +212,16 @@ add:idx_detections_run_created_keyset_pagination
 preserve:all_detection_and_review_event_history
 """
 
+_MIGRATION_V10 = """
+add:ai_training_recommendations_audit
+preserve:existing_jobs_runs_and_models
+"""
+
+_MIGRATION_V11 = """
+add:incremental_dataset_file_index_and_scan_history
+preserve:source_datasets_and_file_bytes
+"""
+
 
 class StoreError(RuntimeError):
     """Raised when a persisted object is missing or violates a store invariant."""
@@ -337,6 +347,24 @@ class SQLiteStore:
                 conn.execute("INSERT INTO schema_migrations(id,applied_at,checksum) VALUES(9,?,?)", (_now(), v9_checksum))
                 conn.commit()
 
+            v10_checksum = hashlib.sha256(_MIGRATION_V10.encode("utf-8")).hexdigest()
+            applied_v10 = conn.execute("SELECT checksum FROM schema_migrations WHERE id=10").fetchone()
+            if applied_v10 and applied_v10["checksum"] != v10_checksum:
+                raise StoreError("Schema migration v10 checksum mismatch; refusing to change an applied migration")
+            if not applied_v10:
+                self._apply_v10(conn)
+                conn.execute("INSERT INTO schema_migrations(id,applied_at,checksum) VALUES(10,?,?)", (_now(), v10_checksum))
+                conn.commit()
+
+            v11_checksum = hashlib.sha256(_MIGRATION_V11.encode("utf-8")).hexdigest()
+            applied_v11 = conn.execute("SELECT checksum FROM schema_migrations WHERE id=11").fetchone()
+            if applied_v11 and applied_v11["checksum"] != v11_checksum:
+                raise StoreError("Schema migration v11 checksum mismatch; refusing to change an applied migration")
+            if not applied_v11:
+                self._apply_v11(conn)
+                conn.execute("INSERT INTO schema_migrations(id,applied_at,checksum) VALUES(11,?,?)", (_now(), v11_checksum))
+                conn.commit()
+
     @staticmethod
     def _apply_v9(conn: sqlite3.Connection) -> None:
         """Add a composite index for stable keyset paging of a run's detections."""
@@ -350,6 +378,113 @@ class SQLiteStore:
         except Exception:
             conn.rollback()
             raise
+
+    @staticmethod
+    def _apply_v10(conn: sqlite3.Connection) -> None:
+        """Persist AI-assisted training recommendations and their approval/job link."""
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute("""CREATE TABLE IF NOT EXISTS ai_training_recommendations (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                dataset_fingerprint TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                model TEXT NOT NULL,
+                recommendation_json TEXT NOT NULL,
+                status TEXT NOT NULL CHECK(status IN ('proposed','started','rejected')),
+                job_id TEXT REFERENCES jobs(id) ON DELETE SET NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )""")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_ai_recommendations_project_created "
+                         "ON ai_training_recommendations(project_id,created_at,id)")
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
+    @staticmethod
+    def _apply_v11(conn: sqlite3.Connection) -> None:
+        """Persist bounded directory-index metadata and scan status, never file bytes."""
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute("""CREATE TABLE IF NOT EXISTS dataset_index_scans (
+                id TEXT PRIMARY KEY,
+                root_path TEXT NOT NULL,
+                status TEXT NOT NULL CHECK(status IN ('running','completed','partial','failed')),
+                started_at TEXT NOT NULL,
+                finished_at TEXT,
+                entry_count INTEGER NOT NULL DEFAULT 0,
+                file_count INTEGER NOT NULL DEFAULT 0,
+                changed_count INTEGER NOT NULL DEFAULT 0,
+                missing_count INTEGER NOT NULL DEFAULT 0,
+                error_count INTEGER NOT NULL DEFAULT 0,
+                errors_json TEXT NOT NULL DEFAULT '[]'
+            )""")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_dataset_index_scans_root_started "
+                         "ON dataset_index_scans(root_path,started_at DESC)")
+            conn.execute("""CREATE TABLE IF NOT EXISTS dataset_index_roots (
+                root_path TEXT PRIMARY KEY,
+                last_scan_id TEXT REFERENCES dataset_index_scans(id) ON DELETE SET NULL,
+                status TEXT NOT NULL CHECK(status IN ('running','completed','partial','failed')),
+                started_at TEXT NOT NULL,
+                completed_at TEXT
+            )""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS dataset_index_files (
+                root_path TEXT NOT NULL,
+                relative_path TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                mtime_ns INTEGER NOT NULL,
+                metadata_json TEXT NOT NULL DEFAULT '{}',
+                metadata_status TEXT NOT NULL DEFAULT 'not_applicable',
+                metadata_error TEXT,
+                scan_id TEXT,
+                first_seen TEXT NOT NULL,
+                last_seen TEXT NOT NULL,
+                present INTEGER NOT NULL DEFAULT 1 CHECK(present IN (0,1)),
+                PRIMARY KEY(root_path,relative_path)
+            )""")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_dataset_index_files_present "
+                         "ON dataset_index_files(root_path,present,relative_path)")
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
+    def create_ai_training_recommendation(
+        self, recommendation_id: str, project_id: str, dataset_fingerprint: str,
+        provider: str, model: str, recommendation: dict[str, Any],
+    ) -> dict[str, Any]:
+        now = _now()
+        with self.transaction() as conn:
+            if not conn.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
+                raise StoreError(f"Unknown project: {project_id}")
+            conn.execute(
+                "INSERT INTO ai_training_recommendations(id,project_id,dataset_fingerprint,provider,model,"
+                "recommendation_json,status,created_at,updated_at) VALUES(?,?,?,?,?,?,'proposed',?,?)",
+                (recommendation_id, project_id, dataset_fingerprint, provider, model, _json(recommendation), now, now),
+            )
+        return self.get_ai_training_recommendation(recommendation_id) or {}
+
+    def get_ai_training_recommendation(self, recommendation_id: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM ai_training_recommendations WHERE id=?", (recommendation_id,)).fetchone()
+        if row is None:
+            return None
+        item = dict(row)
+        item["recommendation"] = _load(item.pop("recommendation_json"), {})
+        return item
+
+    def update_ai_training_recommendation(
+        self, recommendation_id: str, *, status: str, job_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        if status not in {"proposed", "started", "rejected"}:
+            raise StoreError("Invalid AI training recommendation status.")
+        with self.transaction() as conn:
+            conn.execute("UPDATE ai_training_recommendations SET status=?,job_id=COALESCE(?,job_id),updated_at=? WHERE id=?",
+                         (status, job_id, _now(), recommendation_id))
+        return self.get_ai_training_recommendation(recommendation_id)
 
     @staticmethod
     def _apply_v3(conn: sqlite3.Connection) -> None:

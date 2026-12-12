@@ -71,7 +71,12 @@ def _bind_hosted_socket(port: int) -> socket.socket:
     """Bind the hosted listener exactly; unlike desktop mode, never silently hop ports."""
     server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
-        server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        # Do not enable SO_REUSEADDR for the public listener. On Windows it can
+        # allow a second socket to bind an occupied port, violating the hosted
+        # startup contract and making ingress ownership ambiguous.
+        exclusive_address = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+        if exclusive_address is not None:
+            server_socket.setsockopt(socket.SOL_SOCKET, exclusive_address, 1)
         server_socket.bind(("0.0.0.0", int(port)))
         server_socket.listen(2048)
         server_socket.setblocking(False)

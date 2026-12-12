@@ -9,8 +9,8 @@ from thermoai.api import DialogUnavailable, create_app, run_native_dialog
 def _fake_tk(tmp_path):
     pkg = tmp_path / "tkinter"
     pkg.mkdir()
-    (pkg / "__init__.py").write_text("class Tk:\n    def withdraw(self): pass\n    def attributes(self,*a): pass\n    def update(self): pass\n    def destroy(self): pass\n")
-    (pkg / "filedialog.py").write_text("def askopenfilename(**k): return '/data/Ünï file.tif'\ndef askdirectory(**k): return ''\n")
+    (pkg / "__init__.py").write_text("class Tk:\n    def withdraw(self): pass\n    def attributes(self,*a): pass\n    def update(self): pass\n    def destroy(self): pass\n", encoding="utf-8")
+    (pkg / "filedialog.py").write_text("def askopenfilename(**k): return '/data/Ünï file.tif'\ndef askdirectory(**k): return ''\n", encoding="utf-8")
 
 
 def test_dialog_runs_in_child_process_from_worker_thread(tmp_path, monkeypatch):

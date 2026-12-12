@@ -1,0 +1,25 @@
+"""Request schemas shared by training API routes and worker processes."""
+from __future__ import annotations
+
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+
+class TrainRequest(BaseModel):
+    """Training run. Select either one data.yaml or a parent folder of datasets."""
+
+    data_yaml: str | None = None
+    dataset_parent: str | None = None
+    prepared_dataset_dir: str | None = None
+    prepared_dataset_summary: dict[str, Any] | None = None
+    validation_fraction: float = Field(default=0.2, ge=0.05, le=0.5)
+    split_seed: int = Field(default=42, ge=0, le=2147483647)
+    split_strategy: str = Field(default="image", pattern="^(image|source_folder)$")
+    include_reviewed_missed_issues: bool = False
+    variant: str | None = None
+    epochs: int | None = Field(default=None, ge=1, le=2000)
+    batch: int | None = Field(default=None, ge=1, le=512)
+    imgsz_h: int = Field(default=512, ge=64)
+    imgsz_w: int = Field(default=640, ge=64)
+    params: dict[str, Any] | None = None

@@ -3,6 +3,7 @@ param(
     [Parameter(Mandatory = $true)][string]$VersionStateFile,
     [Parameter(Mandatory = $true)][string]$LegacyStateFile,
     [Parameter(Mandatory = $true)][string]$DefaultPath,
+    [Parameter(Mandatory = $false)][string]$AdjacentPath,
     [Parameter(Mandatory = $true)][string]$OutputFile
 )
 
@@ -36,12 +37,17 @@ foreach ($candidate in $candidates) {
     try {
         $raw = [System.IO.File]::ReadAllText($candidate.File, [System.Text.Encoding]::UTF8)
         $resolved = ConvertTo-AbsoluteWindowsPath $raw
-        if ($resolved) {
+        if ($resolved -and (Test-Path -LiteralPath $resolved -PathType Container)) {
+            $item = Get-Item -LiteralPath $resolved -Force -ErrorAction Stop
+            if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                Add-Content -LiteralPath $logPath -Encoding UTF8 -Value ("{0:u} Rejected linked saved folder in {1}: {2}" -f (Get-Date), $candidate.Name, $resolved)
+                continue
+            }
             $selectedPath = $resolved
             $selectedFrom = $candidate.Name
             break
         }
-        Add-Content -LiteralPath $logPath -Encoding UTF8 -Value ("{0:u} Rejected invalid non-absolute path in {1}: [{2}]" -f (Get-Date), $candidate.Name, $raw.Trim())
+        Add-Content -LiteralPath $logPath -Encoding UTF8 -Value ("{0:u} Rejected invalid or missing saved folder in {1}: [{2}]" -f (Get-Date), $candidate.Name, $raw.Trim())
     }
     catch {
         Add-Content -LiteralPath $logPath -Encoding UTF8 -Value ("{0:u} Could not read {1}: {2}" -f (Get-Date), $candidate.Name, $_.Exception.Message)
@@ -49,8 +55,24 @@ foreach ($candidate in $candidates) {
 }
 
 if (-not $selectedPath) {
-    $selectedPath = ConvertTo-AbsoluteWindowsPath $DefaultPath
-    if (-not $selectedPath) { throw 'The configured fallback application folder is not an absolute Windows path.' }
+    $preferred = ConvertTo-AbsoluteWindowsPath $DefaultPath
+    if ($preferred -and (Test-Path -LiteralPath $preferred -PathType Container)) {
+        $preferredItem = Get-Item -LiteralPath $preferred -Force -ErrorAction Stop
+        if (($preferredItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0) {
+            $selectedPath = $preferred
+            $selectedFrom = 'preferred application folder'
+        }
+    }
+    if (-not $selectedPath) {
+        $selectedPath = ConvertTo-AbsoluteWindowsPath $AdjacentPath
+        if (-not $selectedPath) { throw 'The preferred folder is unavailable and the ZIP-adjacent fallback is not an absolute Windows path.' }
+        if (Test-Path -LiteralPath $selectedPath) {
+            if (-not (Test-Path -LiteralPath $selectedPath -PathType Container)) { throw "ZIP-adjacent fallback exists but is not a folder: $selectedPath" }
+            $fallbackItem = Get-Item -LiteralPath $selectedPath -Force -ErrorAction Stop
+            if (($fallbackItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { throw "ZIP-adjacent fallback cannot be a link or junction: $selectedPath" }
+        }
+        $selectedFrom = 'ZIP-adjacent fallback'
+    }
 }
 
 # Write UTF-8 without a BOM so CMD SET /P reads the path exactly, including spaces and parentheses.

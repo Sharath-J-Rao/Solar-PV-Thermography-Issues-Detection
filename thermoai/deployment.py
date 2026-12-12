@@ -55,12 +55,13 @@ def run_preflight(app_root: str | Path, app_home: str | Path, *, create_director
                       "Launch_Solar_PV_Thermography_Detection_App.bat",
                       "Install_Training_Components.bat", "Install_Advanced_Localization_Components.bat",
                       "Install_Module_Vector_Components.bat", "Install_ONNX_DirectML_Components.bat",
-                      "Install_ONNX_CUDA_Components.bat"]
+                      "Install_ONNX_CUDA_Components.bat", "Ensure_Application_Directories.ps1",
+                      "install_torch.py"]
     missing = [item for item in required_files
                if not (root / item).is_file() or is_link_or_reparse_point(root / item)]
     add("application_tree", root_safe and not missing, "Required files present" if not missing else "Missing/unsafe: " + ", ".join(missing))
 
-    version_files = ["pyproject.toml", "thermoai/__init__.py", "thermoai/ui.py", "thermoai/dataset_builder.py",
+    version_files = ["pyproject.toml", "thermoai/__init__.py", "thermoai/dataset_builder.py",
                      "Launch_Solar_PV_Thermography_Detection_App.bat",
                      "Install_Training_Components.bat",
                      "Install_Advanced_Localization_Components.bat",
@@ -146,11 +147,16 @@ def run_preflight(app_root: str | Path, app_home: str | Path, *, create_director
             raise OSError("application data root is not a real directory")
         with tempfile.TemporaryDirectory(prefix="solarpv-sqlite-check-", dir=home) as folder:
             db_path = Path(folder) / "preflight.sqlite3"
-            with sqlite3.connect(db_path) as connection:
+            connection = sqlite3.connect(db_path)
+            try:
                 connection.execute("CREATE TABLE smoke_test (id INTEGER PRIMARY KEY, value TEXT NOT NULL)")
                 connection.execute("INSERT INTO smoke_test(value) VALUES('ok')")
                 integrity = connection.execute("PRAGMA integrity_check").fetchone()[0]
                 value = connection.execute("SELECT value FROM smoke_test WHERE id=1").fetchone()[0]
+            finally:
+                # sqlite3's context manager commits but leaves its file handle
+                # open. Close before TemporaryDirectory removes SQLite/WAL files.
+                connection.close()
             add("sqlite_runtime", integrity == "ok" and value == "ok", f"SQLite integrity={integrity}")
     except Exception as exc:
         add("sqlite_runtime", False, f"{type(exc).__name__}: {exc}")

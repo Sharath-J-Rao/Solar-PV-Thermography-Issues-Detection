@@ -6,11 +6,11 @@ from typing import Any
 
 
 def create_inference_runtime(database_path: str | Path) -> Any:
-    """Create the shared inference execution services without constructing FastAPI.
+    """Create a headless host for the current shared inference execution handlers.
 
-    The public API and worker deliberately share the same validated execution
-    closures and persistence operations. Worker mode uses a small state/decorator
-    host and skips router construction, middleware and ASGI application setup.
+    This avoids constructing FastAPI or registering routes, but the execution
+    closures are still initialized by the API composition module. The factory is
+    retained as the worker-facing seam until those closures are extracted.
     """
     from .api import create_app
 

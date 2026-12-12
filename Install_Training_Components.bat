@@ -1,10 +1,10 @@
 @echo off
 setlocal EnableExtensions
-title Install Solar PV Thermography Detection App Training Components v2.1.10.46
+title Install Solar PV Thermography Detection App Training Components v2.1.10.48
 for %%I in ("%~dp0.") do set "APP_ROOT=%%~fI"
 cd /d "%APP_ROOT%"
 set "STATE_DIR=%LOCALAPPDATA%\SolarPV_Thermography_AI"
-set "APP_VERSION=2.1.10.46"
+set "APP_VERSION=2.1.10.48"
 set "VERSION_STATE_DIR=%STATE_DIR%\versions\%APP_VERSION%"
 set "STATE_FILE=%VERSION_STATE_DIR%\installation_path.txt"
 set "LEGACY_STATE_FILE=%STATE_DIR%\installation_path.txt"
@@ -13,12 +13,14 @@ if not exist "%VERSION_STATE_DIR%" mkdir "%VERSION_STATE_DIR%" >nul 2>nul
 
 rem Use the same validated path resolver as the application launcher.
 set "RESOLVED_PATH_FILE=%TEMP%\solarpv_training_path_%RANDOM%_%RANDOM%.txt"
-powershell -NoProfile -ExecutionPolicy Bypass -File "%APP_ROOT%\Resolve_Application_Folder.ps1" -StateDir "%STATE_DIR%" -VersionStateFile "%STATE_FILE%" -LegacyStateFile "%LEGACY_STATE_FILE%" -DefaultPath "%USERPROFILE%\Documents\SolarPV_Thermography_AI" -OutputFile "%RESOLVED_PATH_FILE%"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%APP_ROOT%\Resolve_Application_Folder.ps1" -StateDir "%STATE_DIR%" -VersionStateFile "%STATE_FILE%" -LegacyStateFile "%LEGACY_STATE_FILE%" -DefaultPath "D:\Sharath(DONT DELETE)\Solar PV Thermography Detection\Files" -AdjacentPath "%APP_ROOT%\..\SolarPV_Thermography_AI" -OutputFile "%RESOLVED_PATH_FILE%"
 if errorlevel 1 goto :pathresolvefail
 if not exist "%RESOLVED_PATH_FILE%" goto :pathresolvefail
 set /p "INSTALL_DIR="<"%RESOLVED_PATH_FILE%"
 del /q "%RESOLVED_PATH_FILE%" >nul 2>nul
 if not defined INSTALL_DIR goto :pathresolvefail
+powershell -NoProfile -ExecutionPolicy Bypass -File "%APP_ROOT%\Check_Real_Directory.ps1" -Path "%INSTALL_DIR%"
+if errorlevel 1 goto :pathresolvefail
 
 rem Persist the exact same location used by the main launcher.
 >"%STATE_FILE%" echo(%INSTALL_DIR%
@@ -36,13 +38,15 @@ set "PYTHON=%INSTALL_DIR%\venv\Scripts\python.exe"
 if not exist "%INSTALL_DIR%\logs" mkdir "%INSTALL_DIR%\logs" >nul 2>nul
 echo Installing training components into:
 echo %INSTALL_DIR%\venv
-echo This installs PyTorch, ONNX and the pinned Ultralytics package into the same environment used by the app.
+echo This installs ONNX and pinned Ultralytics plus exactly one PyTorch build: CUDA for a supported NVIDIA driver, CPU otherwise.
 echo The install can take time because PyTorch is large; keep this window open.
+"%PYTHON%" "%APP_ROOT%\install_torch.py" --log "%INSTALL_DIR%\logs\training_dependencies_install.log"
+if errorlevel 1 goto :installfail
 "%PYTHON%" -m pip install -e "%APP_ROOT%[training]" --disable-pip-version-check --no-input --progress-bar on --log "%INSTALL_DIR%\logs\training_dependencies_install.log"
 if errorlevel 1 goto :installfail
 "%PYTHON%" -m pip check
 if errorlevel 1 goto :installfail
-"%PYTHON%" -c "import torch,ultralytics; print('PyTorch',torch.__version__); print('Ultralytics',ultralytics.__version__)"
+"%PYTHON%" -c "import torch,onnx,ultralytics; print('PyTorch',torch.__version__,'CUDA runtime',torch.version.cuda,'CUDA available',torch.cuda.is_available()); print('ONNX',onnx.__version__); print('Ultralytics',ultralytics.__version__); raise SystemExit(0 if ultralytics.__version__ == '8.4.231' else 1)"
 if errorlevel 1 goto :installfail
 
 echo.

@@ -3,7 +3,7 @@ name: Bug report
 about: Something isn't working
 labels: bug
 ---
-**Version** (e.g. 2.1.10.46):
+**Version** (e.g. 2.1.10.48):
 **OS / GPU:**
 **Inference mode** (raw / orthomosaic / Option 2):
 

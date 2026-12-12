@@ -441,8 +441,14 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
                     raise BackupError(f"Could not safely create rollback copy for {path.name}: {copy_error}") from copy_error
 
         # WAL must be checkpointed before replacing the main database file.
-        with store.connect() as connection:
-            connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        checkpoint_connection = store.connect()
+        try:
+            checkpoint_connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        finally:
+            # sqlite3's connection context manager commits/rolls back, but does
+            # not close the handle. Close it before replacing the database and
+            # WAL files; Windows refuses to unlink an open SQLite sidecar.
+            checkpoint_connection.close()
         for suffix in ("-wal", "-shm"):
             Path(str(store.path) + suffix).unlink(missing_ok=True)
 

@@ -105,7 +105,8 @@ def test_launcher_uses_validating_path_resolver_and_version_scoped_state() -> No
     assert "candidate -notmatch" in resolver
 
 def test_ui_store_uses_persistent_cache_before_localstorage() -> None:
-    ui_source = (Path(__file__).parents[1] / "thermoai" / "ui.py").read_text(encoding="utf-8")
+    # The UI is a packaged static asset; ui.py only loads it at runtime.
+    ui_source = (Path(__file__).parents[1] / "thermoai" / "web" / "index.html").read_text(encoding="utf-8")
     assert 'Object.prototype.hasOwnProperty.call(UI_STATE_CACHE, k)' in ui_source
     assert "navigator.sendBeacon('/api/v1/ui-state', body)" in ui_source
 

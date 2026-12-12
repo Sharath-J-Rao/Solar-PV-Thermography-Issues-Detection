@@ -1,21 +1,23 @@
 @echo off
 setlocal EnableExtensions
-title Install Solar PV Thermography Advanced Localization Components v2.1.10.46
+title Install Solar PV Thermography Advanced Localization Components v2.1.10.48
 for %%I in ("%~dp0.") do set "APP_ROOT=%%~fI"
 cd /d "%APP_ROOT%"
 set "STATE_DIR=%LOCALAPPDATA%\SolarPV_Thermography_AI"
-set "APP_VERSION=2.1.10.46"
+set "APP_VERSION=2.1.10.48"
 set "VERSION_STATE_DIR=%STATE_DIR%\versions\%APP_VERSION%"
 set "STATE_FILE=%VERSION_STATE_DIR%\installation_path.txt"
 set "LEGACY_STATE_FILE=%STATE_DIR%\installation_path.txt"
 if not exist "%VERSION_STATE_DIR%" mkdir "%VERSION_STATE_DIR%" >nul 2>nul
 set "RESOLVED_PATH_FILE=%TEMP%\solarpv_localization_path_%RANDOM%_%RANDOM%.txt"
-powershell -NoProfile -ExecutionPolicy Bypass -File "%APP_ROOT%\Resolve_Application_Folder.ps1" -StateDir "%STATE_DIR%" -VersionStateFile "%STATE_FILE%" -LegacyStateFile "%LEGACY_STATE_FILE%" -DefaultPath "%USERPROFILE%\Documents\SolarPV_Thermography_AI" -OutputFile "%RESOLVED_PATH_FILE%"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%APP_ROOT%\Resolve_Application_Folder.ps1" -StateDir "%STATE_DIR%" -VersionStateFile "%STATE_FILE%" -LegacyStateFile "%LEGACY_STATE_FILE%" -DefaultPath "D:\Sharath(DONT DELETE)\Solar PV Thermography Detection\Files" -AdjacentPath "%APP_ROOT%\..\SolarPV_Thermography_AI" -OutputFile "%RESOLVED_PATH_FILE%"
 if errorlevel 1 goto :pathfail
 if not exist "%RESOLVED_PATH_FILE%" goto :pathfail
 set /p "INSTALL_DIR="<"%RESOLVED_PATH_FILE%"
 del /q "%RESOLVED_PATH_FILE%" >nul 2>nul
 if not defined INSTALL_DIR goto :pathfail
+powershell -NoProfile -ExecutionPolicy Bypass -File "%APP_ROOT%\Check_Real_Directory.ps1" -Path "%INSTALL_DIR%"
+if errorlevel 1 goto :pathfail
 if not exist "%INSTALL_DIR%\venv\Scripts\python.exe" goto :venvfail
 set "PYTHON=%INSTALL_DIR%\venv\Scripts\python.exe"
 if not exist "%INSTALL_DIR%\logs" mkdir "%INSTALL_DIR%\logs" >nul 2>nul

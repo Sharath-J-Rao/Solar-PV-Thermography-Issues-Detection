@@ -1,33 +1,18 @@
-# SolarPV status — v2.1.10.46
+# SolarPV status — v2.1.10.48
 
-Current source/package increment: **2.1.10.46**.
+This package includes the requested Windows installer path repair and automatic dependency installation flow. It is a local training build, not a hosted-production certification.
 
-This patch consolidates bounded inference raster reading and raster rendering after the `.45` baseline. It also records the duplication audit and post-implementation regression-test changes. **Pytest was not run.**
+## Install flow
 
-## Confirmed source features
-- Recursive Make Dataset and Poly/Thin-film separation rules.
-- Persistent inference worker channel, duplicate-job protection and restart safeguards.
-- Server-side Detect & Review pagination, compact job summaries and SQLite detections.
-- Native XYZ orthomosaic viewer and cached raster handles.
-- Shared raster display profile, GDAL alpha masks and palette renderer.
-- Bounded parallel annotation and inference readers.
-- GSD tracking/warnings, stage telemetry and SSE job progress.
-- Pose-metadata gated Geo-NMS, distinct-frame consensus and reviewer-confirmed hard-negative export.
-- Evidence sidecar backup/restore/retention.
-- Optional COG conversion, chunked hosted TIFF upload, hosted path/auth checks and Docker/Compose baseline.
-- Severity-free field-reference guidance.
+- Run `Launch_Solar_PV_Thermography_Detection_App.bat`: it creates/reuses the private environment, installs the base runtime extras, runs the deployment preflight, and logs dependency installation.
+- Run `Install_Training_Components.bat` when ready to train: it chooses one PyTorch wheel (CUDA for a detected supported NVIDIA driver, CPU otherwise), then installs the pinned ONNX and Ultralytics requirements into the same private environment and verifies imports/versions.
+- Preferred permanent data/environment folder: `D:\Sharath(DONT DELETE)\Solar PV Thermography Detection\Files`. If unavailable, the installer uses a sibling `SolarPV_Thermography_AI` folder beside the extracted ZIP folder. Application files are not written inside the extracted source folder.
+- All five component installers use the same folder resolver. Missing/invalid saved paths are rejected. The app data and private-environment layout is retained.
 
-## Partial/open
-- Full independent worker service extraction.
-- Full API/store modularization.
-- Multi-service hosted topology, durable queue/shared object storage, OIDC/JWT tenant identity, S3/GCS and Postgres/PostGIS.
-- Windows, CUDA, and real-site production acceptance.
+## Validation carried forward
 
-## Deferred
-- TensorRT remains optional.
-- Multi-band RGB/reflectance model input remains deferred; current model is 3-channel uint8.
-- PIX4Dmapper/PIX4Dmatic/Metashape calibrated ray–DSM projection.
-- MCP Co-Pilot and AI-controlled training as separate future items.
-- Thin-film hotspot-to-PID inference-only remapping remains on hold.
+The source baseline in .47 passed 312 tests with 6 platform skips. Per the current request, no tests or dependency installation were run for .48. The .48 GPU/CPU choice and path flow therefore need confirmation by running the packaged installers on the target computer.
 
-See `LLM_HANDOFF_v2.1.10.46.md` for the next work sequence.
+## Existing release limitations
+
+Training worker extraction remains partial; real-site accuracy, CUDA throughput, and hosted production acceptance are outstanding. Model input is three-channel uint8. See `RELEASE_NOTES_v2.1.10.48.md` and `VALIDATION_v2.1.10.48.md`.

@@ -5,16 +5,28 @@ from types import SimpleNamespace
 
 import pytest
 
-from thermoai.api import _HeadlessWorkerHost
 from thermoai.inference import registration_worker_count
 from thermoai import inference_worker
 from thermoai.worker_runtime import create_inference_runtime
+from thermoai.worker_host import HeadlessWorkerHost
+
+
+def test_framework_free_worker_host_accepts_route_decorators_without_registering_routes():
+    host = HeadlessWorkerHost("test")
+
+    @host.get("/ignored")
+    def handler():
+        return "ok"
+
+    assert host.version == "test"
+    assert handler() == "ok"
+    assert host.include_router(object()) is None
 
 
 def test_headless_worker_runtime_does_not_construct_fastapi_or_routes(tmp_path):
     runtime = create_inference_runtime(tmp_path / "headless.sqlite")
 
-    assert isinstance(runtime, _HeadlessWorkerHost)
+    assert isinstance(runtime, HeadlessWorkerHost)
     assert not hasattr(runtime, "router")
     assert callable(runtime.state.execute_persisted_inference_job)
     assert runtime.state.store.path == (tmp_path / "headless.sqlite").resolve()

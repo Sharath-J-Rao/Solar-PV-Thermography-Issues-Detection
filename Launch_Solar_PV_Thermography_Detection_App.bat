@@ -1,10 +1,10 @@
 @echo off
 setlocal EnableExtensions
-title Solar PV Thermography Detection App v2.1.10.46
+title Solar PV Thermography Detection App v2.1.10.48
 for %%I in ("%~dp0.") do set "APP_ROOT=%%~fI"
 cd /d "%APP_ROOT%"
-set "APP_VERSION=2.1.10.46"
-set "RUNTIME_DEPS_REV=3"
+set "APP_VERSION=2.1.10.48"
+set "RUNTIME_DEPS_REV=4"
 set "INSTALL_DIR="
 
 rem Resolve only a valid absolute saved folder; reject stale values such as "ECHO is off".
@@ -20,7 +20,7 @@ set "SOLARPV_SHARED_STATE_DIR=%STATE_DIR%"
 if not exist "%VERSION_STATE_DIR%" mkdir "%VERSION_STATE_DIR%" >nul 2>nul
 
 set "RESOLVED_PATH_FILE=%TEMP%\solarpv_path_%RANDOM%_%RANDOM%.txt"
-powershell -NoProfile -ExecutionPolicy Bypass -File "%APP_ROOT%\Resolve_Application_Folder.ps1" -StateDir "%STATE_DIR%" -VersionStateFile "%STATE_FILE%" -LegacyStateFile "%LEGACY_STATE_FILE%" -DefaultPath "%USERPROFILE%\Documents\SolarPV_Thermography_AI" -OutputFile "%RESOLVED_PATH_FILE%"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%APP_ROOT%\Resolve_Application_Folder.ps1" -StateDir "%STATE_DIR%" -VersionStateFile "%STATE_FILE%" -LegacyStateFile "%LEGACY_STATE_FILE%" -DefaultPath "D:\Sharath(DONT DELETE)\Solar PV Thermography Detection\Files" -AdjacentPath "%APP_ROOT%\..\SolarPV_Thermography_AI" -OutputFile "%RESOLVED_PATH_FILE%"
 if errorlevel 1 goto :folderfail
 if not exist "%RESOLVED_PATH_FILE%" goto :folderfail
 set /p "INSTALL_DIR="<"%RESOLVED_PATH_FILE%"
@@ -42,16 +42,8 @@ echo [1/6] Using the validated permanent application folder:
 echo       %INSTALL_DIR%
 echo       No startup folder selection is required.
 
-rem Create persistent data locations without using a parenthesized block around user paths.
-call :ensure_dir "%INSTALL_DIR%\data"
-if errorlevel 1 goto :folderfail
-call :ensure_dir "%INSTALL_DIR%\runs"
-if errorlevel 1 goto :folderfail
-call :ensure_dir "%INSTALL_DIR%\models"
-if errorlevel 1 goto :folderfail
-call :ensure_dir "%INSTALL_DIR%\logs"
-if errorlevel 1 goto :folderfail
-call :ensure_dir "%INSTALL_DIR%\cache"
+rem PowerShell handles paths containing parentheses without CMD CALL label parsing.
+powershell -NoProfile -ExecutionPolicy Bypass -File "%APP_ROOT%\Ensure_Application_Directories.ps1" -Root "%INSTALL_DIR%"
 if errorlevel 1 goto :folderfail
 
 rem Reuse the persistent private environment when it already runs Python 3.10 or newer.
@@ -124,18 +116,12 @@ echo       Keep this window open while the app is running.
 if errorlevel 1 goto :fail
 exit /b 0
 
-:ensure_dir
-if not exist "%~1" mkdir "%~1" >nul 2>nul
-if not exist "%~1" exit /b 1
-powershell -NoProfile -ExecutionPolicy Bypass -File "%APP_ROOT%\Check_Real_Directory.ps1" -Path "%~1"
-if errorlevel 1 exit /b 1
-exit /b 0
-
 :folderfail
 echo.
 echo ERROR: Could not resolve or create the permanent application folder.
 echo Check the path resolver log under: %STATE_DIR%\path_resolution.log
-echo The default location is under your Documents folder: SolarPV_Thermography_AI
+echo Preferred location: D:\Sharath(DONT DELETE)\Solar PV Thermography Detection\Files
+echo If unavailable, the installer uses a sibling SolarPV_Thermography_AI folder beside the extracted ZIP folder.
 pause
 exit /b 1
 
@@ -162,7 +148,7 @@ exit /b 1
 
 :preflightfail
 echo.
-echo ERROR: Deployment preflight failed. Review: %INSTALL_DIR%\logs\deployment_preflight_v2.1.10.46.json
+echo ERROR: Deployment preflight failed. Review: %INSTALL_DIR%\logs\deployment_preflight_v2.1.10.48.json
 pause
 exit /b 1
 

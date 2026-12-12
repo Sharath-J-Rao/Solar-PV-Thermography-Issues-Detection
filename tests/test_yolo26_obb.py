@@ -65,7 +65,7 @@ def test_build_model_full_taxonomy_and_forward_backward() -> None:
     assert x_train.grad is not None
 
 
-def test_onnx_export_and_runtime_parity(tmp_path: Path) -> None:
+def test_onnx_export_emits_decodable_nms_free_runtime_output(tmp_path: Path) -> None:
     pytest.importorskip("ultralytics")
     pytest.importorskip("onnxruntime")
     adapter = YOLO26OBBAdapter(YOLO26OBBConfig(variant="yolo26n-obb", imgsz=(512, 640), device="cpu"))
@@ -80,20 +80,19 @@ def test_onnx_export_and_runtime_parity(tmp_path: Path) -> None:
     assert onnx_target.is_file()
     assert meta.onnx_sha256 is not None and len(meta.onnx_sha256) == 64
 
-    # Compare PyTorch eval output vs ONNX Runtime output
+    # YOLO26's eval forward is one-to-many raw output, while the supported
+    # nms_free ONNX export intentionally emits one-to-one (max_det, 7) rows.
+    # Those representations cannot be compared elementwise; validate the ONNX
+    # runtime contract and pass its tensor through the production decoder.
     rng = np.random.default_rng(42)
     inp_np = rng.uniform(0.0, 1.0, size=(1, 3, 512, 640)).astype(np.float32)
-    with torch.no_grad():
-        pt_out = adapter.model.model(torch.from_numpy(inp_np))
-    pt_tensor = (pt_out[0] if isinstance(pt_out, (tuple, list)) else pt_out).cpu().numpy()
 
     detector = ONNXDetector(onnx_target, prefer_cuda=False)
     detector.load()
     raw = detector.infer_raw(inp_np)
     assert len(raw.outputs) >= 1
     ort_tensor = raw.outputs[0]
-    assert ort_tensor.shape == pt_tensor.shape
-    np.testing.assert_allclose(ort_tensor, pt_tensor, rtol=1e-3, atol=1e-4)
+    assert ort_tensor.shape == (1, meta.max_det, 7)
 
     # Verify decoder runs cleanly on ONNX output
     detections = decode_yolo26_obb_onnx_output(ort_tensor, conf_thresh=0.99, iou_thresh=0.45)

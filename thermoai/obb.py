@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 import logging
 import math
+from numbers import Integral
 from typing import Any, Iterable
 import numpy as np
 from shapely.geometry import Polygon, box
@@ -15,6 +16,9 @@ except ImportError:  # pragma: no cover - optional on older Shapely builds
 
 class OBBError(ValueError):
     pass
+
+
+MODEL_CLASS_COUNT = 41
 
 
 def _validate_xywha(cx: float, cy: float, width: float, height: float, angle_rad: float) -> None:
@@ -193,6 +197,20 @@ class OBBDetection:
     # Set only when sub-threshold detections are supported by distinct raw frames.
     consensus_frame_count: int = 0
     consensus_promoted: bool = False
+
+    def __post_init__(self) -> None:
+        """Reject class IDs outside the canonical model taxonomy at the boundary.
+
+        This catches malformed detector outputs before tile merging, GeoJSON
+        export, or persistent review storage can assign meaning to an unknown
+        class. NumPy integer scalars are accepted and normalized to ``int``.
+        """
+        value = self.class_index
+        if isinstance(value, bool) or not isinstance(value, Integral):
+            raise OBBError("Detection class_index must be an integer in [0, 40]")
+        if not 0 <= int(value) < MODEL_CLASS_COUNT:
+            raise OBBError("Detection class_index must be an integer in [0, 40]")
+        object.__setattr__(self, "class_index", int(value))
 
 
 def pose_view_weight(

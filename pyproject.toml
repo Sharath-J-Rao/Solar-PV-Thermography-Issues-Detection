@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "drone-thermoai-engine"
-version = "2.1.10.46"
+version = "2.1.10.48"
 description = "Local-first solar PV thermography defect detection: 41-class YOLO26-OBB training, inference, review and georeferenced export"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -36,7 +36,7 @@ Issues = "https://github.com/Sharath-J-Rao/Solar-PV-Thermography-Issues-Detectio
 inference = ["onnxruntime>=1.17"]
 raster = ["rasterio>=1.3", "tifffile>=2024.2"]
 image = ["Pillow>=10", "opencv-python-headless>=4.9"]
-training = ["torch>=2.2", "onnx>=1.15", "ultralytics>=8.4.231,<8.5.0"]
+training = ["torch==2.9.1", "onnx>=1.15", "ultralytics==8.4.231"]
 localization = ["torch>=2.2", "pycolmap>=3.10,<4"]
 vector = ["fiona>=1.9,<2"]  # Optional Shapefile / GeoPackage reader; GeoJSON works without Fiona.
 # Install this extra on Windows instead of the standard onnxruntime extra.
@@ -45,6 +45,7 @@ directml = ["onnxruntime-directml>=1.17"]
 # Optional NVIDIA CUDA provider. Mutually exclusive with CPU and DirectML ONNX Runtime wheels.
 # TensorRT is intentionally not installed or enabled by this extra.
 cuda = ["onnxruntime-gpu>=1.17"]
+mcp = ["mcp>=1.28,<2"]  # Official MCP SDK v1 maintenance line supports the app's Python 3.10 minimum.
 test = ["pytest>=8", "httpx>=0.27", "jsonschema>=4.21"]
 quality = ["ruff>=0.11,<1", "mypy>=1.15,<2"]
 

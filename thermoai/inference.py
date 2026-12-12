@@ -252,7 +252,7 @@ def _open_asset_window_reader(asset: Path, info):
             def read_window(x_off: int, y_off: int, width: int, height: int):
                 win = Window(x_off, y_off, width, height)
                 dataset_valid = ds.dataset_mask(window=win) > 0
-                if palette is not None:
+                if palette_values is not None:
                     indexed = ds.read(1, window=win, masked=True)
                     values = np.asarray(indexed.data)
                     valid = (~np.ma.getmaskarray(indexed)) & dataset_valid

@@ -78,3 +78,23 @@ def test_obbdetection_rejects_the_old_broken_kwargs() -> None:
     """Documents the exact shape of the original bug so a future refactor can't silently reintroduce it."""
     with pytest.raises(TypeError):
         OBBDetection(class_id=0, class_name="x", confidence=0.9, cx=1.0, cy=1.0, w=1.0, h=1.0, angle_deg=0.0)
+
+
+@pytest.mark.parametrize("class_index", [-1, 41, 999, 1.5, True, "2"])
+def test_obbdetection_rejects_invalid_or_out_of_taxonomy_class_index(class_index) -> None:
+    with pytest.raises(ValueError, match="class_index"):
+        OBBDetection(
+            polygon=((0, 0), (10, 0), (10, 10), (0, 10)),
+            confidence=0.9,
+            class_index=class_index,
+        )
+
+
+def test_obbdetection_normalizes_numpy_integer_class_index() -> None:
+    detection = OBBDetection(
+        polygon=((0, 0), (10, 0), (10, 10), (0, 10)),
+        confidence=0.9,
+        class_index=np.int64(40),
+    )
+    assert detection.class_index == 40
+    assert type(detection.class_index) is int

@@ -1,0 +1,398 @@
+"""MCP Co-Pilot bridge for a running local SolarPV API.
+
+The MCP process is intentionally separate from the API app; it never calls
+create_app(). Mutating tools are confirmation-gated and logged before dispatch.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+from .filesystem import is_link_or_reparse_point, reject_linked_path_components
+
+
+_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+_MAX_LIST_ITEMS = 100
+_MAX_FIELD_CHARS = 500
+
+
+class MCPConfigurationError(ValueError):
+    """MCP API connection settings are missing or unsafe."""
+
+
+class MCPServiceError(RuntimeError):
+    """A SolarPV API request failed safely."""
+
+
+def _default_app_home() -> Path:
+    configured = os.environ.get("SOLARPV_HOME", "").strip()
+    if configured:
+        return Path(configured).expanduser().absolute()
+    local = os.environ.get("LOCALAPPDATA", "").strip()
+    if local:
+        return Path(local) / "SolarPV_Thermography_AI"
+    return Path.home() / ".local" / "share" / "SolarPV_Thermography_AI"
+
+
+def _validated_api_url(value: str, token: str | None) -> str:
+    raw = str(value or "").strip().rstrip("/")
+    parsed = urllib.parse.urlsplit(raw)
+    if (parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username
+            or parsed.password or parsed.query or parsed.fragment or parsed.path not in {"", "/"}):
+        raise MCPConfigurationError("SOLARPV_MCP_API_URL must be a plain HTTP(S) API origin without credentials or path.")
+    host = parsed.hostname.casefold()
+    loopback = host in {"localhost", "127.0.0.1", "::1"}
+    if parsed.scheme == "http" and not loopback:
+        raise MCPConfigurationError("Non-loopback MCP API connections must use HTTPS.")
+    if not loopback and (not token or len(token) < 32):
+        raise MCPConfigurationError("Remote MCP API connections require a bearer token of at least 32 characters.")
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
+def _safe_id(value: str, label: str) -> str:
+    value = str(value)
+    if not _ID_RE.fullmatch(value):
+        raise ValueError(f"{label} must contain 1..128 letters, numbers, underscores, or hyphens.")
+    return value
+
+
+def _bounded_text(value: str, label: str, maximum: int = 4096) -> str:
+    text = str(value or "").strip()
+    if not text or len(text) > maximum or any(ord(char) < 32 for char in text):
+        raise ValueError(f"{label} is empty, too long, or contains control characters.")
+    return text
+
+
+class JSONLAuditLog:
+    """Append-only sanitized MCP action log; never records tokens or payload paths."""
+
+    def __init__(self, app_home: str | Path | None = None):
+        self.home = Path(app_home or _default_app_home()).expanduser().absolute()
+        if is_link_or_reparse_point(self.home):
+            raise MCPConfigurationError("SolarPV application home cannot be a link or reparse point.")
+        self.home.mkdir(parents=True, exist_ok=True)
+        logs = self.home / "logs"
+        if is_link_or_reparse_point(logs):
+            raise MCPConfigurationError("SolarPV MCP audit directory cannot be a link or reparse point.")
+        logs.mkdir(parents=True, exist_ok=True)
+        reject_linked_path_components(self.home, logs, label="SolarPV MCP audit directory")
+        self.path = logs / "mcp_audit.jsonl"
+        if is_link_or_reparse_point(self.path):
+            raise MCPConfigurationError("SolarPV MCP audit file cannot be a link or reparse point.")
+
+    def write(self, tool: str, event: str, *, resource_id: str | None = None,
+              http_status: int | None = None, outcome: str = "ok") -> None:
+        if is_link_or_reparse_point(self.path):
+            raise MCPConfigurationError("SolarPV MCP audit file became a link or reparse point.")
+        record = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "tool": tool,
+            "event": event,
+            "resource_id": resource_id,
+            "http_status": http_status,
+            "outcome": outcome,
+        }
+        with self.path.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(record, ensure_ascii=True, separators=(",", ":")) + "\n")
+
+
+class SolarPVApiClient:
+    """Bounded client for a running SolarPV REST API."""
+
+    def __init__(self, api_url: str | None = None, token: str | None = None, *, timeout: float = 8.0,
+                 audit: JSONLAuditLog | None = None,
+                 opener: Callable[..., Any] | None = None):
+        self.token = str(token if token is not None else os.environ.get("SOLARPV_API_TOKEN", "")).strip() or None
+        self.base_url = _validated_api_url(
+            api_url if api_url is not None else os.environ.get("SOLARPV_MCP_API_URL", "http://127.0.0.1:8765"),
+            self.token,
+        )
+        if not 0.5 <= float(timeout) <= 60.0:
+            raise MCPConfigurationError("MCP API timeout must be within 0.5..60 seconds.")
+        self.timeout = float(timeout)
+        self.audit = audit or JSONLAuditLog()
+        self._opener = opener or urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def request(self, method: str, path: str, *, payload: dict[str, Any] | None = None,
+                tool: str, resource_id: str | None = None, sensitive: bool = False) -> Any:
+        if not path.startswith("/api/v1/") or ".." in path or "?" in path or "#" in path:
+            raise ValueError("Unsupported SolarPV API path.")
+        data = None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers = {"Accept": "application/json", "Cache-Control": "no-store"}
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        url = self.base_url + path
+        request = urllib.request.Request(url, data=data, headers=headers, method=method.upper())
+        if sensitive:
+            self.audit.write(tool, "started", resource_id=resource_id)
+        try:
+            with self._opener.open(request, timeout=self.timeout) as response:
+                status = int(response.status)
+                body = response.read(_MAX_RESPONSE_BYTES + 1)
+            if len(body) > _MAX_RESPONSE_BYTES:
+                raise MCPServiceError("SolarPV API response exceeds the MCP response size limit.")
+            if not body:
+                result: Any = {}
+            else:
+                try:
+                    result = json.loads(body.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise MCPServiceError("SolarPV API returned an invalid JSON response.") from exc
+            self.audit.write(tool, "completed", resource_id=resource_id, http_status=status)
+            return result
+        except urllib.error.HTTPError as exc:
+            if sensitive:
+                self.audit.write(tool, "failed", resource_id=resource_id, http_status=exc.code, outcome="http_error")
+            raise MCPServiceError(f"SolarPV API request failed with HTTP {exc.code}.") from None
+        except urllib.error.URLError:
+            if sensitive:
+                self.audit.write(tool, "failed", resource_id=resource_id, outcome="connection_error")
+            raise MCPServiceError("Could not connect to the SolarPV API. Start the app and check its MCP URL.") from None
+        except Exception:
+            if sensitive:
+                self.audit.write(tool, "failed", resource_id=resource_id, outcome="request_error")
+            raise
+
+
+def _select(value: Any, keys: tuple[str, ...]) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        return {}
+    result: dict[str, Any] = {}
+    for key in keys:
+        item = value.get(key)
+        if item is None:
+            continue
+        if isinstance(item, (bool, int, float)):
+            result[key] = item
+        elif isinstance(item, str):
+            result[key] = item[:_MAX_FIELD_CHARS]
+    return result
+
+
+class SolarPVMCPService:
+    """Allowlisted MCP operations for the current SolarPV API contract."""
+
+    def __init__(self, client: SolarPVApiClient):
+        self.client = client
+
+    def health(self) -> dict[str, Any]:
+        payload = self.client.request("GET", "/api/v1/healthz", tool="health")
+        return _select(payload, ("status", "version", "profile", "class_count", "storage"))
+
+    def list_projects(self) -> list[dict[str, Any]]:
+        payload = self.client.request("GET", "/api/v1/projects", tool="list_projects")
+        if not isinstance(payload, list):
+            raise MCPServiceError("SolarPV API returned an invalid project list.")
+        return [_select(item, ("id", "name", "profile", "created_at", "updated_at")) for item in payload[:_MAX_LIST_ITEMS]]
+
+    def list_datasets(self, project_id: str) -> list[dict[str, Any]]:
+        project_id = _safe_id(project_id, "project_id")
+        payload = self.client.request("GET", f"/api/v1/projects/{project_id}/datasets", tool="list_datasets", resource_id=project_id)
+        if not isinstance(payload, list):
+            raise MCPServiceError("SolarPV API returned an invalid dataset list.")
+        return [_select(item, ("id", "project_id", "name", "status", "module_type", "image_count", "label_count", "created_at", "updated_at"))
+                for item in payload[:_MAX_LIST_ITEMS]]
+
+    def list_jobs(self, project_id: str) -> list[dict[str, Any]]:
+        project_id = _safe_id(project_id, "project_id")
+        payload = self.client.request("GET", f"/api/v1/projects/{project_id}/jobs", tool="list_jobs", resource_id=project_id)
+        if not isinstance(payload, list):
+            raise MCPServiceError("SolarPV API returned an invalid job list.")
+        return [_job_summary(item) for item in payload[:_MAX_LIST_ITEMS]]
+
+    def get_job_status(self, job_id: str) -> dict[str, Any]:
+        job_id = _safe_id(job_id, "job_id")
+        payload = self.client.request("GET", f"/api/v1/jobs/{job_id}/status", tool="get_job_status", resource_id=job_id)
+        return _job_summary(payload)
+
+    def get_inference_summary(self, job_id: str) -> dict[str, Any]:
+        job_id = _safe_id(job_id, "job_id")
+        payload = self.client.request("GET", f"/api/v1/detect/{job_id}/summary", tool="get_inference_summary", resource_id=job_id)
+        result = _select(payload, ("id", "project_id", "run_id", "kind", "status", "phase", "message", "created_at", "updated_at"))
+        summary = payload.get("summary") if isinstance(payload, dict) else None
+        if isinstance(summary, dict):
+            result["summary"] = _select(summary, ("detection_count", "asset_count", "class_counts", "review_counts"))
+        return result
+
+    def start_training(self, *, confirmed: bool, data_yaml: str | None = None,
+                       dataset_parent: str | None = None, variant: str | None = None,
+                       epochs: int | None = None, batch: int | None = None,
+                       validation_fraction: float = 0.2, split_seed: int = 42,
+                       split_strategy: str = "image", include_reviewed_missed_issues: bool = False) -> dict[str, Any]:
+        if confirmed is not True:
+            raise PermissionError("Training requires an explicit confirmed=true approval from the MCP host user.")
+        if bool(data_yaml) == bool(dataset_parent):
+            raise ValueError("Provide exactly one of data_yaml or dataset_parent.")
+        request: dict[str, Any] = {
+            "data_yaml": _bounded_text(data_yaml, "data_yaml") if data_yaml else None,
+            "dataset_parent": _bounded_text(dataset_parent, "dataset_parent") if dataset_parent else None,
+            "variant": variant,
+            "epochs": epochs,
+            "batch": batch,
+            "validation_fraction": validation_fraction,
+            "split_seed": split_seed,
+            "split_strategy": split_strategy,
+            "include_reviewed_missed_issues": bool(include_reviewed_missed_issues),
+        }
+        # The API owns full Pydantic, path, dataset and worker-side validation.
+        payload = self.client.request("POST", "/api/v1/train", payload=request,
+                                      tool="start_training", sensitive=True)
+        return _select(payload, ("job_id", "run_id", "project_id", "status", "message"))
+
+    def start_inference(self, *, confirmed: bool, mode: str, module_type: str,
+                        asset_path: str | None = None, raw_folder_path: str | None = None,
+                        weights_path: str | None = None) -> dict[str, Any]:
+        if confirmed is not True:
+            raise PermissionError("Inference requires an explicit confirmed=true approval from the MCP host user.")
+        mode = _bounded_text(mode, "mode", 64)
+        module_type = _bounded_text(module_type, "module_type", 40)
+        request = {
+            "mode": mode,
+            "module_type": module_type,
+            "asset_path": _bounded_text(asset_path, "asset_path") if asset_path else None,
+            "raw_folder_path": _bounded_text(raw_folder_path, "raw_folder_path") if raw_folder_path else None,
+            "weights_path": _bounded_text(weights_path, "weights_path") if weights_path else None,
+        }
+        if not request["asset_path"] and not request["raw_folder_path"]:
+            raise ValueError("Inference needs asset_path or raw_folder_path.")
+        payload = self.client.request("POST", "/api/v1/detect", payload=request,
+                                      tool="start_inference", sensitive=True)
+        return _select(payload, ("job_id", "run_id", "project_id", "status", "message"))
+
+    def cancel_job(self, job_id: str, *, confirmed: bool) -> dict[str, Any]:
+        job_id = _safe_id(job_id, "job_id")
+        if confirmed is not True:
+            raise PermissionError("Cancelling a job requires an explicit confirmed=true approval from the MCP host user.")
+        payload = self.client.request("POST", f"/api/v1/jobs/{job_id}/cancel", payload={},
+                                      tool="cancel_job", resource_id=job_id, sensitive=True)
+        return _select(payload, ("job_id", "status", "message"))
+
+
+def _job_summary(value: Any) -> dict[str, Any]:
+    summary = _select(value, ("id", "job_id", "project_id", "run_id", "kind", "status", "phase",
+                              "message", "progress_percent", "created_at", "updated_at"))
+    progress = value.get("progress") if isinstance(value, dict) else None
+    if isinstance(progress, dict):
+        summary["progress"] = _select(progress, ("percent", "current", "total", "stage", "completed", "processed", "skipped"))
+    return summary
+
+
+def create_mcp_server(service: SolarPVMCPService | None = None):
+    """Create the official MCP SDK v1 server with explicit, allowlisted tools."""
+    try:
+        from mcp.server.fastmcp import Context, FastMCP
+        from pydantic import BaseModel, Field
+    except ImportError as exc:
+        raise RuntimeError("Install the optional SolarPV MCP extra: pip install '.[mcp]'.") from exc
+    service = service or SolarPVMCPService(SolarPVApiClient())
+    # FastMCP resolves postponed annotations against each tool's module globals.
+    globals()["Context"] = Context
+    server = FastMCP("SolarPV Co-Pilot")
+
+    class _UserApproval(BaseModel):
+        approve: bool = Field(description="Approve this SolarPV operation")
+
+    async def _approved(ctx: Context, message: str) -> bool:
+        # MCP elicitation is an explicit host-to-user request. A model cannot
+        # approve by setting a tool argument; unsupported clients fail closed.
+        result = await ctx.elicit(message=message, schema=_UserApproval)
+        return result.action == "accept" and bool(result.data and result.data.approve)
+
+    def _record_declined(tool: str, resource_id: str | None = None) -> None:
+        audit = getattr(getattr(service, "client", None), "audit", None)
+        if audit is not None:
+            audit.write(tool, "declined", resource_id=resource_id, outcome="user_declined")
+
+    @server.tool()
+    def solarpv_health() -> dict[str, Any]:
+        """Read the health/version contract of the configured SolarPV API."""
+        return service.health()
+
+    @server.tool()
+    def solarpv_list_projects() -> list[dict[str, Any]]:
+        """List up to 100 SolarPV projects using path-free summary fields."""
+        return service.list_projects()
+
+    @server.tool()
+    def solarpv_list_datasets(project_id: str) -> list[dict[str, Any]]:
+        """List up to 100 registered datasets for a project; local file paths are omitted."""
+        return service.list_datasets(project_id)
+
+    @server.tool()
+    def solarpv_list_jobs(project_id: str) -> list[dict[str, Any]]:
+        """List up to 100 persisted jobs for a project without request/result payloads."""
+        return service.list_jobs(project_id)
+
+    @server.tool()
+    def solarpv_get_job_status(job_id: str) -> dict[str, Any]:
+        """Read a compact job status/progress summary."""
+        return service.get_job_status(job_id)
+
+    @server.tool()
+    def solarpv_get_inference_summary(job_id: str) -> dict[str, Any]:
+        """Read a compact inference result summary without detections or imagery."""
+        return service.get_inference_summary(job_id)
+
+    @server.tool()
+    async def solarpv_start_training(ctx: Context, data_yaml: str | None = None, dataset_parent: str | None = None,
+                               variant: str | None = None, epochs: int | None = None,
+                               batch: int | None = None, validation_fraction: float = 0.2,
+                               split_seed: int = 42, split_strategy: str = "image",
+                               include_reviewed_missed_issues: bool = False) -> dict[str, Any]:
+        """Request user confirmation, then start training with these settings."""
+        if not await _approved(ctx, f"Start SolarPV training (variant={variant or 'default'}, epochs={epochs or 'default'})? Dataset paths are sent to the configured SolarPV API."):
+            _record_declined("start_training")
+            return {"status": "cancelled", "message": "User did not approve training."}
+        return service.start_training(confirmed=True, data_yaml=data_yaml, dataset_parent=dataset_parent,
+                                     variant=variant, epochs=epochs, batch=batch,
+                                     validation_fraction=validation_fraction, split_seed=split_seed,
+                                     split_strategy=split_strategy,
+                                     include_reviewed_missed_issues=include_reviewed_missed_issues)
+
+    @server.tool()
+    async def solarpv_start_inference(ctx: Context, mode: str, module_type: str, asset_path: str | None = None,
+                                raw_folder_path: str | None = None, weights_path: str | None = None) -> dict[str, Any]:
+        """Request user confirmation, then start inference on the supplied source."""
+        source_kind = "asset" if asset_path else "folder"
+        if not await _approved(ctx, f"Start SolarPV inference (mode={mode}, module={module_type}, source={source_kind})? Paths are sent to the configured SolarPV API."):
+            _record_declined("start_inference")
+            return {"status": "cancelled", "message": "User did not approve inference."}
+        return service.start_inference(confirmed=True, mode=mode, module_type=module_type,
+                                       asset_path=asset_path, raw_folder_path=raw_folder_path,
+                                       weights_path=weights_path)
+
+    @server.tool()
+    async def solarpv_cancel_job(ctx: Context, job_id: str) -> dict[str, Any]:
+        """Request user confirmation, then cancel a queued/running job."""
+        safe_job_id = _safe_id(job_id, "job_id")
+        if not await _approved(ctx, f"Cancel SolarPV job {safe_job_id}?"):
+            _record_declined("cancel_job", safe_job_id)
+            return {"status": "cancelled", "message": "User did not approve job cancellation."}
+        return service.cancel_job(safe_job_id, confirmed=True)
+
+    return server
+
+
+def main() -> int:
+    try:
+        server = create_mcp_server()
+    except (RuntimeError, MCPConfigurationError) as exc:
+        print(f"SolarPV MCP startup failed: {exc}", file=sys.stderr)
+        return 2
+    server.run(transport="stdio")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

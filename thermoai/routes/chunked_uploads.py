@@ -16,12 +16,15 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
+from ..filesystem import is_link_or_reparse_point
+
 
 _UPLOAD_ID = re.compile(r"^[0-9a-f]{32}$")
 _ALLOWED_SUFFIXES = {".tif", ".tiff", ".btf"}
 _DEFAULT_CHUNK_SIZE = 8 * 1024 * 1024
 _MAX_CHUNK_SIZE = 16 * 1024 * 1024
 _MAX_UPLOAD_BYTES = 100 * 1024 * 1024 * 1024
+_UPLOAD_TTL = timedelta(hours=24)
 _LOCKS: dict[str, threading.RLock] = {}
 _LOCKS_GUARD = threading.Lock()
 
@@ -48,6 +51,62 @@ def _safe_filename(value: str) -> str:
     return name
 
 
+def _cleanup_upload_storage(staging: Path, complete: Path, *, now: datetime | None = None) -> None:
+    """Remove expired upload sessions and abandoned assembly files safely.
+
+    Valid sessions expire 24 hours after their last recorded activity, matching
+    the API response. If a process died before writing a manifest, the session
+    directory timestamp is used so abandoned allocations do not live forever.
+    Linked/reparse entries and anything that cannot be inspected are left alone.
+    """
+    current = now or datetime.now(timezone.utc)
+    expiry = current - _UPLOAD_TTL
+    try:
+        staging_root = staging.resolve(strict=True)
+        complete_root = complete.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return
+
+    for candidate in staging_root.iterdir():
+        try:
+            if (not _UPLOAD_ID.fullmatch(candidate.name) or is_link_or_reparse_point(candidate)
+                    or not candidate.is_dir()):
+                continue
+            resolved = candidate.resolve(strict=True)
+            resolved.relative_to(staging_root)
+            manifest_path = resolved / "manifest.json"
+            activity: datetime
+            if (not is_link_or_reparse_point(manifest_path)
+                    and manifest_path.is_file()):
+                try:
+                    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                    stamp = manifest.get("last_activity_utc") or manifest["created_utc"]
+                    activity = datetime.fromisoformat(str(stamp))
+                    if activity.tzinfo is None:
+                        activity = activity.replace(tzinfo=timezone.utc)
+                except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
+                    activity = datetime.fromtimestamp(resolved.stat().st_mtime, timezone.utc)
+            else:
+                activity = datetime.fromtimestamp(resolved.stat().st_mtime, timezone.utc)
+            if activity < expiry:
+                shutil.rmtree(resolved)
+        except (OSError, ValueError, RuntimeError):
+            # Invalid/repointed records are not followed or deleted automatically.
+            continue
+
+    # A crash during final assembly can leave a large hidden partial beside the
+    # published files. Remove only old regular files directly in the complete
+    # directory; never follow a symlink or recurse.
+    for candidate in complete_root.iterdir():
+        try:
+            if (candidate.name.startswith(".") and candidate.name.endswith(".partial")
+                    and not is_link_or_reparse_point(candidate) and candidate.is_file()
+                    and datetime.fromtimestamp(candidate.stat().st_mtime, timezone.utc) < expiry):
+                candidate.unlink()
+        except (OSError, RuntimeError):
+            continue
+
+
 def build_router(upload_root: str | Path) -> APIRouter:
     """Create a bounded upload router; parent app middleware supplies hosted auth/host checks."""
     root = Path(upload_root).expanduser().absolute()
@@ -61,26 +120,13 @@ def build_router(upload_root: str | Path) -> APIRouter:
     complete.mkdir(exist_ok=True)
     router = APIRouter(prefix="/api/v1/uploads", tags=["uploads"])
 
-    # Remove only abandoned staging sessions. Completed files are stored separately.
-    expiry = datetime.now(timezone.utc) - timedelta(hours=48)
-    for candidate in staging.iterdir():
-        if candidate.is_symlink() or not candidate.is_dir():
-            continue
-        try:
-            resolved = candidate.resolve(strict=True)
-            resolved.relative_to(staging.resolve(strict=True))
-            manifest = json.loads((resolved / "manifest.json").read_text(encoding="utf-8"))
-            activity = datetime.fromisoformat(str(manifest.get("last_activity_utc") or manifest["created_utc"]))
-            if activity.tzinfo is None:
-                activity = activity.replace(tzinfo=timezone.utc)
-            if activity < expiry:
-                shutil.rmtree(resolved)
-        except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
-            # Invalid staging records are not followed or deleted automatically.
-            continue
+    _cleanup_upload_storage(staging, complete)
 
     @router.post("/chunked")
     def start_upload(req: StartUploadRequest) -> dict[str, Any]:
+        # Also run during a long-lived API process; cleanup must not depend on
+        # an application restart to reclaim abandoned multi-gigabyte sessions.
+        _cleanup_upload_storage(staging, complete)
         filename = _safe_filename(req.filename)
         upload_id = uuid.uuid4().hex
         session = staging / upload_id

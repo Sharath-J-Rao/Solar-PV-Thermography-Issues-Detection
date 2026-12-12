@@ -6,7 +6,7 @@
 
 [![CI](https://github.com/Sharath-J-Rao/Solar-PV-Thermography-Issues-Detection/actions/workflows/ci.yml/badge.svg)](https://github.com/Sharath-J-Rao/Solar-PV-Thermography-Issues-Detection/actions/workflows/ci.yml)
 [![Security](https://github.com/Sharath-J-Rao/Solar-PV-Thermography-Issues-Detection/actions/workflows/security.yml/badge.svg)](https://github.com/Sharath-J-Rao/Solar-PV-Thermography-Issues-Detection/actions/workflows/security.yml)
-![Release](https://img.shields.io/badge/release-v2.1.10.46-orange)
+![Release](https://img.shields.io/badge/release-v2.1.10.48-orange)
 ![Python](https://img.shields.io/badge/python-3.10%20%7C%203.12-blue)
 ![Model](https://img.shields.io/badge/model-YOLO26--OBB-7b2cbf)
 ![Classes](https://img.shields.io/badge/QC%20classes-41-success)
@@ -30,6 +30,7 @@ A **local-first** desktop-style application (FastAPI backend + browser UI, bound
 | 📦 **Export** | GeoJSON, review CSV/JSON, and an images ZIP with original + OBB-annotated copies (EXIF/GPS/ICC/XMP preserved) |
 | 📖 **Guide** | Advisory field-guidance panel (thermal patterns, recommended checks) tied to the module technology of the run; never changes class, confidence or labels |
 | 📡 **Observe** | Live job progress over Server-Sent Events (polling fallback), per-phase timing, bounded paginated review API for very large runs |
+| 🤖 **Co-pilot** | Optional AI training advisor that proposes constrained settings (you confirm before anything starts) and an optional MCP server (`mcp` extra) for assistant integration |
 | ☁️ **Deploy** | Desktop by default; opt-in hosted mode (`SOLARPV_DEPLOY_MODE=hosted`) with token auth, data-root sandbox, chunked uploads, CPU/CUDA Docker images and compose file. See [HOSTED_DEPLOYMENT.md](HOSTED_DEPLOYMENT.md) |
 | ⚡ **Accelerate** | ONNX inference with explicit Auto / CPU / CUDA / DirectML selection, CPU fallback and persisted provider reporting |
 | 🛡️ **Operate** | SQLite store, rotating logs, support bundles, symlink-safe backup / restore, deployment preflight, disk-space guards, managed artifact retention |
@@ -67,6 +68,8 @@ flowchart LR
 2. Run `Install_Training_Components.bat` (training + ONNX). Optional: `Install_Advanced_Localization_Components.bat`, `Install_Module_Vector_Components.bat` (Shapefile/GeoPackage module layers) `Install_ONNX_DirectML_Components.bat` (DirectML GPU inference) or `Install_ONNX_CUDA_Components.bat` (NVIDIA CUDA inference; TensorRT is intentionally not installed).
 3. Launch with `Launch_Solar_PV_Thermography_Detection_App.bat`.
 
+Training walk-through: [TRAINING_QUICKSTART.md](TRAINING_QUICKSTART.md). The launcher installs base dependencies itself, and the training installer picks one PyTorch build (CUDA if a supported NVIDIA driver is found, otherwise CPU) with PyTorch 2.9.1 and Ultralytics 8.4.231 pinned.
+
 ### Developer install
 
 ```bash
@@ -84,6 +87,7 @@ python -m pytest -q
 | `vector` | Fiona (Shapefile / GeoPackage module layers; GeoJSON needs nothing extra) |
 | `directml` | ONNX Runtime DirectML (use instead of `inference` on Windows) |
 | `cuda` | ONNX Runtime GPU (mutually exclusive with the CPU and DirectML wheels) |
+| `mcp` | Official MCP SDK (optional Co-Pilot server) |
 | `test` | pytest, httpx, jsonschema |
 | `quality` | ruff, mypy |
 
@@ -114,11 +118,12 @@ See [SECURITY.md](SECURITY.md) to report a vulnerability.
 
 ## ⚠️ Validation notice
 
-This project does **not** claim zero defects or production certification. Open gates: Windows/CUDA/DirectML runs, DJI/FLIR/Sentera radiometry, native localization, backup/restore acceptance on real databases, and flight-level accuracy. The last complete regression run (v2.1.10.40) recorded 215 passed. **v2.1.10.46 is untested**: no tests were run or modified for this release. Hosted CodeQL, Bandit and pip-audit results are not yet confirmed. See [`docs/validation/VALIDATION_v2.1.10.46.md`](docs/validation/VALIDATION_v2.1.10.46.md) and [`STATUS.md`](STATUS.md).
+This project does **not** claim zero defects or production certification. Open gates: Windows/CUDA/DirectML runs, DJI/FLIR/Sentera radiometry, native localization, backup/restore acceptance on real databases, and flight-level accuracy. The last complete regression run (v2.1.10.47, Windows / Python 3.10.11) recorded 312 passed and 6 skipped; **v2.1.10.48 changes only Windows setup and installer logic and was not re-tested**. Hosted CodeQL, Bandit and pip-audit results are not yet confirmed. See [`docs/validation/VALIDATION_v2.1.10.48.md`](docs/validation/VALIDATION_v2.1.10.48.md) and [`STATUS.md`](STATUS.md).
 
 ## 🛣️ Roadmap
 
-- AI Review Assistant, provider operations and MCP integration (final implementation stage; no AI code or credentials today)
+- AI Review Assistant and provider operations (final implementation stage)
+- Durable job queue and multi-service hosted deployment
 - PIX4Dmapper, PIX4Dmatic and Metashape calibration support
 - Independent test-set evaluation and metrics
 - Full extraction of the inference pipeline from API-owned construction
@@ -132,10 +137,10 @@ This project does **not** claim zero defects or production certification. Open g
 
 ## 📚 Documentation
 
-Start at the [docs index](docs/README.md). Latest: [release notes v2.1.10.46](docs/release-notes/RELEASE_NOTES_v2.1.10.46.md).
+Start at the [docs index](docs/README.md). Latest: [release notes v2.1.10.48](docs/release-notes/RELEASE_NOTES_v2.1.10.48.md).
 
 ## 🤝 Contributing
 
 Issues and pull requests are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
 
-<div align="center"><sub>Built by <a href="https://github.com/Sharath-J-Rao">Sharath J Rao</a> · v2.1.10.46</sub></div>
+<div align="center"><sub>Built by <a href="https://github.com/Sharath-J-Rao">Sharath J Rao</a> · v2.1.10.48</sub></div>

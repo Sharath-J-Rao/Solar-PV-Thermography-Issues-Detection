@@ -22,7 +22,4 @@ dist
 *.egg-info
 tests
 
-docs/
-*.md
-!README.md
-!HOSTED_DEPLOYMENT.md
+docs/history/

@@ -95,6 +95,46 @@ def test_chunked_geotiff_upload_rejects_invalid_raster_payload(tmp_path, monkeyp
     assert complete.status_code == 415
 
 
+def test_upload_cleanup_reclaims_expired_and_crash_abandoned_storage(tmp_path):
+    import json
+    import os
+    from datetime import datetime, timedelta, timezone
+
+    from thermoai.routes.chunked_uploads import _cleanup_upload_storage
+
+    staging = tmp_path / "staging"
+    complete = tmp_path / "complete"
+    staging.mkdir()
+    complete.mkdir()
+    now = datetime.now(timezone.utc)
+    expired = staging / ("a" * 32)
+    expired.mkdir()
+    (expired / "manifest.json").write_text(json.dumps({
+        "created_utc": (now - timedelta(hours=30)).isoformat(),
+        "last_activity_utc": (now - timedelta(hours=25)).isoformat(),
+    }))
+    crashed = staging / ("b" * 32)
+    crashed.mkdir()
+    (crashed / ".manifest.tmp").write_text("partial write")
+    old_timestamp = (now - timedelta(hours=25)).timestamp()
+    os.utime(crashed, (old_timestamp, old_timestamp))
+    recent = staging / ("c" * 32)
+    recent.mkdir()
+    (recent / "manifest.json").write_text(json.dumps({
+        "created_utc": now.isoformat(), "last_activity_utc": now.isoformat(),
+    }))
+    abandoned_assembly = complete / ("." + "d" * 32 + ".partial")
+    abandoned_assembly.write_bytes(b"incomplete")
+    os.utime(abandoned_assembly, (old_timestamp, old_timestamp))
+
+    _cleanup_upload_storage(staging, complete, now=now)
+
+    assert not expired.exists()
+    assert not crashed.exists()
+    assert recent.is_dir()
+    assert not abandoned_assembly.exists()
+
+
 def test_ui_html_is_loaded_from_packaged_static_asset():
     html = render_ui_html()
     assert "Solar PV Thermography Detection App" in html

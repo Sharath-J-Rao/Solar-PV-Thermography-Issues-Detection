@@ -20,18 +20,18 @@ from urllib.parse import urlsplit
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
-from pydantic import BaseModel, Field
 from . import __version__
 from .store import SQLiteStore, StoreError, SCHEMA_VERSION, process_identity_for_pid
 from .filesystem import (PathBoundaryError, is_link_or_reparse_point, is_real_directory,
                          is_regular_nonsymlink_file, reject_linked_path_components, resolve_within_root)
 from .backup import BackupError, MAX_ARCHIVE_BYTES, create_backup_file, restore_backup_file
 from .diagnostics import build_support_bundle, configure_app_logging
-from .settings import (FIELDS, PRESETS, SCHEMA, SettingsError, SettingsStore, apply_preset,
-                       training_overrides)
-from .ui_state import UIStateError, UIStateStore
+from .settings import FIELDS, SettingsError, SettingsStore, training_overrides
+from .ui_state import UIStateStore
 from .telemetry import PhaseTelemetry
 from .worker_control import PersistentWorkerChannel
+from .worker_host import HeadlessWorkerHost
+from .training_models import TrainRequest
 
 
 @contextmanager
@@ -40,241 +40,16 @@ def _borrow_raster(dataset):
     yield dataset
 
 
-class _HeadlessWorkerHost:
-    """Minimal state/decorator host used by inference workers without an ASGI app.
-
-    ``create_app`` contains the inference execution closures shared with the public API.
-    In worker mode those closures are initialized against this small host: route
-    decorators become identity decorators and no FastAPI router/application is created.
-    """
-
-    def __init__(self) -> None:
-        from types import SimpleNamespace
-
-        self.state = SimpleNamespace()
-        self.version = __version__
-
-    @staticmethod
-    def _identity_decorator(*args: Any, **kwargs: Any):
-        """Accept FastAPI-style decorator arguments and return the original callable."""
-        if len(args) == 1 and callable(args[0]) and not kwargs:
-            return args[0]
-
-        def decorate(function):
-            return function
-
-        return decorate
-
-    get = post = put = patch = delete = options = head = middleware = on_event = _identity_decorator
-
-    @staticmethod
-    def include_router(*args: Any, **kwargs: Any) -> None:
-        """Ignore API routers because a worker never serves HTTP requests."""
-        return None
-
-
-class CreateProjectRequest(BaseModel):
-    name: str = Field(min_length=1, max_length=160)
-    settings: dict[str, Any] = Field(default_factory=dict)
-
-
-class CreateRunRequest(BaseModel):
-    mode: str
-    config: dict[str, Any] = Field(default_factory=dict)
-    model_id: str | None = None
-
-
-class DetectionEditRequest(BaseModel):
-    """Reviewer class and four-corner OBB edit in original source-image pixels."""
-    asset_path: str = Field(min_length=1, max_length=4096)
-    class_index: int = Field(ge=0, le=40)
-    polygon: list[list[float]] = Field(min_length=4, max_length=4)
-
-
-class ReviewDecisionRequest(BaseModel):
-    status: str = Field(pattern="^(confirmed|rejected|needs_review|unclassified)$")
-    notes: str = Field(default="", max_length=1000)
-
-
-class TrainRequest(BaseModel):
-    """Training run. Select either one data.yaml or a parent folder containing dataset folders."""
-    data_yaml: str | None = None
-    dataset_parent: str | None = None
-    prepared_dataset_dir: str | None = None
-    prepared_dataset_summary: dict[str, Any] | None = None
-    validation_fraction: float = Field(default=0.2, ge=0.05, le=0.5)
-    split_seed: int = Field(default=42, ge=0, le=2147483647)
-    split_strategy: str = Field(default="image", pattern="^(image|source_folder)$")
-    include_reviewed_missed_issues: bool = False
-    variant: str | None = None
-    epochs: int | None = Field(default=None, ge=1, le=2000)
-    batch: int | None = Field(default=None, ge=1, le=512)
-    imgsz_h: int = Field(default=512, ge=64)
-    imgsz_w: int = Field(default=640, ge=64)
-    params: dict[str, Any] | None = None
-
-
-class PrepareDatasetRequest(BaseModel):
-    parent_dir: str = Field(min_length=1)
-    validation_fraction: float = Field(default=0.2, ge=0.05, le=0.5)
-    seed: int = Field(default=42, ge=0, le=2147483647)
-    split_strategy: str = Field(default="image", pattern="^(image|source_folder)$")
-    include_reviewed_missed_issues: bool = False
-
-
-class ReviewedMissedIssueRequest(BaseModel):
-    asset_path: str = Field(min_length=1, max_length=4096)
-    annotation_id: str = Field(min_length=1, max_length=80)
-    class_index: int = Field(ge=0, le=40)
-    polygon: list[list[float]] = Field(min_length=4, max_length=4)
-    notes: str = Field(default="", max_length=1000)
-
-
-class ExportExcludedHardNegativesRequest(BaseModel):
-    run_id: str = Field(min_length=1, max_length=128)
-    detection_ids: list[str] = Field(min_length=1, max_length=250)
-    module_type: str = Field(min_length=1, max_length=40)
-
-
-class NegativeSampleAddRequest(BaseModel):
-    path: str = Field(min_length=1, max_length=2048)
-    category: str = Field(default="other", min_length=1, max_length=64)
-
-
-class NegativeSamplePreviewRequest(BaseModel):
-    path: str = Field(min_length=1, max_length=2048)
-
-
-class NegativeSampleClipRequest(BaseModel):
-    source_path: str = Field(min_length=1, max_length=2048)
-    x: int = Field(ge=0)
-    y: int = Field(ge=0)
-    width: int = Field(ge=16, le=250000)
-    height: int = Field(ge=16, le=250000)
-    category: str = Field(default="other", min_length=1, max_length=64)
-    tile_orthomosaic: bool = False
-    tile_width: int = Field(default=1024, ge=64, le=8192)
-    tile_height: int = Field(default=1024, ge=64, le=8192)
-    overlap: float = Field(default=0.10, ge=0.0, lt=0.5)
-
-
-class MakeDatasetRequest(BaseModel):
-    tif_path: str = Field(min_length=1)
-    geojson_path: str = Field(min_length=1)
-    out_dir: str = Field(min_length=1)
-    tile_width: int = Field(default=1024, ge=64, le=8192)
-    tile_height: int = Field(default=1024, ge=64, le=8192)
-    overlap: float = Field(default=0.2, ge=0.0, le=0.8)
-    min_area_px: float = Field(default=4.0, gt=0.0)
-    geojson_crs: str | None = Field(default=None, max_length=128)
-    include_background_tiles: bool = False
-    map_selected_classes_to_hotspot: bool = False
-    module_type: str = Field(default="other", pattern="^(crystalline_silicon|thin_film|other)$")
-
-
-class MakeDatasetFolderRequest(BaseModel):
-    source_root: str = Field(min_length=1, max_length=4096)
-    out_dir: str = Field(min_length=1, max_length=4096)
-    tile_width: int = Field(default=1024, ge=64, le=8192)
-    tile_height: int = Field(default=1024, ge=64, le=8192)
-    overlap: float = Field(default=0.2, ge=0.0, le=0.8)
-    min_area_px: float = Field(default=4.0, gt=0.0)
-    geojson_crs: str | None = Field(default=None, max_length=128)
-    map_selected_classes_to_hotspot: bool = False
-    # Optional fallback for incoming folders that do not encode technology in
-    # their path. Explicit poly/thin_film path markers are detected automatically.
-    module_type: str | None = Field(default=None, max_length=40)
-
-
-class ModuleFootprintsInspectRequest(BaseModel):
-    path: str = Field(min_length=1, max_length=4096)
-
-
-class SettingsPatch(BaseModel):
-    values: dict[str, dict[str, Any]]
-
-
-class SettingsReset(BaseModel):
-    sections: list[str] | None = None
-
-
-class UIStatePatch(BaseModel):
-    values: dict[str, Any] = Field(default_factory=dict)
-
-
-class ModuleDimensionSet(BaseModel):
-    """Physical module width and height in metres; legacy millimetre keys are accepted."""
-    name: str = Field(min_length=1, max_length=80)
-    width_m: float | None = Field(default=None, ge=0.05, le=10.0)
-    height_m: float | None = Field(default=None, ge=0.05, le=10.0)
-    length_mm: float | None = Field(default=None, ge=50, le=10000)
-    height_mm: float | None = Field(default=None, ge=50, le=10000)
-
-    def normalized_dimensions(self) -> dict[str, Any]:
-        """Return canonical metre values, upgrading existing millimetre clients."""
-        width = self.width_m if self.width_m is not None else (
-            self.length_mm / 1000.0 if self.length_mm is not None else None
-        )
-        height = self.height_m if self.height_m is not None else (
-            self.height_mm / 1000.0 if self.height_mm is not None else None
-        )
-        if (width is None or height is None or not math.isfinite(width) or not math.isfinite(height)
-                or not 0.05 <= width <= 10.0 or not 0.05 <= height <= 10.0):
-            raise ValueError("Module width and height must be finite values between 0.05 m and 10 m")
-        return {"name": self.name.strip(), "width_m": float(width), "height_m": float(height)}
-
-
-class DetectRequest(BaseModel):
-    mode: str = Field(default="orthomosaic_only")
-    asset_path: str | None = Field(default=None, max_length=2048)
-    raw_folder_path: str | None = Field(default=None, max_length=2048)
-    calibration_path: str | None = Field(default=None, max_length=2048)
-    calibration_crs: str | None = Field(default=None, max_length=128)
-    weights_path: str | None = Field(default=None, max_length=2048)
-    use_module_dimensions: bool = False
-    multiple_module_dimensions: bool = False
-    module_dimensions: list[ModuleDimensionSet] = Field(default_factory=list, max_length=20)
-    module_footprints_path: str | None = Field(default=None, max_length=2048)
-    module_type: str | None = Field(default=None, max_length=40)
-    conf: float = Field(default=0.25, ge=0.01, le=1.0)
-    iou: float = Field(default=0.45, ge=0.05, le=1.0)
-
-
-class GeoJSONDetectionInput(BaseModel):
-    id: str = Field(min_length=1, max_length=128)
-    class_index: int = Field(ge=0, le=40)
-    confidence: float = Field(ge=0.0, le=1.0)
-    polygon: list[list[float]] = Field(min_length=3, max_length=16)
-    review_status: str = Field(default="needs_review", pattern="^(confirmed|rejected|needs_review|unclassified)$")
-    detection_source: str | None = Field(default=None, max_length=64)
-    source_image: str | None = Field(default=None, max_length=512)
-
-
-class GeoJSONAssetInput(BaseModel):
-    asset_id: str = Field(min_length=1, max_length=128)
-    detections: list[GeoJSONDetectionInput] = Field(default_factory=list, max_length=50000)
-
-
-class GeoJSONExportRequest(BaseModel):
-    assets: list[GeoJSONAssetInput] = Field(min_length=1, max_length=100)
-
-
-class ExportONNXRequest(BaseModel):
-    weights_path: str = Field(min_length=1, max_length=2048)
-    output_dir: str = Field(min_length=1, max_length=2048)
-    opset: int = Field(default=17, ge=12, le=20)
-    dynamic: bool = False
-
-
-class BrowseRequest(BaseModel):
-    kind: str = Field(default="file", pattern="^(file|dir)$")
-    title: str = Field(default="Select path")
-    initial_dir: str = Field(default="", max_length=1024)
-
-class ChangeFolderRequest(BaseModel):
-    path: str = Field(min_length=1, max_length=2048)
-
-
+from .schemas import (
+    AITrainingRecommendationRequest, AITrainingStartRequest,
+    BrowseRequest, ChangeFolderRequest, CreateProjectRequest, CreateRunRequest,
+    DetectRequest, DetectionEditRequest, ExportExcludedHardNegativesRequest,
+    ExportONNXRequest, GeoJSONAssetInput, GeoJSONDetectionInput, GeoJSONExportRequest,
+    MakeDatasetFolderRequest, MakeDatasetRequest, ModuleDimensionSet,
+    ModuleFootprintsInspectRequest, NegativeSampleAddRequest, NegativeSampleClipRequest,
+    NegativeSamplePreviewRequest, PrepareDatasetRequest, ReviewedMissedIssueRequest,
+    ReviewDecisionRequest, SettingsPatch, SettingsReset, TrainRequest, UIStatePatch,
+)
 # Tk must own the process main thread, but FastAPI runs sync handlers in a worker thread
 # ("main thread is not in main loop"). The dialog therefore runs in a short-lived child process.
 _DIALOG_SCRIPT = r"""
@@ -327,7 +102,7 @@ def run_native_dialog(kind: str, title: str, initial_dir: str = "", timeout: flo
 
 
 def create_app(database_path: str | Path, *, recover_jobs: bool = True,
-               worker_mode: bool = False) -> FastAPI | _HeadlessWorkerHost:
+               worker_mode: bool = False) -> FastAPI | HeadlessWorkerHost:
     database_input = Path(database_path).expanduser().absolute()
     app_home_input = Path(os.environ.get("SOLARPV_HOME") or database_input.parent).expanduser().absolute()
     if is_link_or_reparse_point(app_home_input):
@@ -417,9 +192,9 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
     # In-process daemon jobs cannot be resumed safely after a service restart.
     # Mark them interrupted durably; their completed results remain retrievable.
     recovered_jobs = store.recover_interrupted_jobs() if recover_jobs else 0
-    # Isolated inference children need the shared execution closures and persistent
-    # store/settings state, but must not construct an HTTP router tree or ASGI app.
-    app = (_HeadlessWorkerHost() if worker_mode else
+    # Temporary compatibility host while worker execution closures are being moved
+    # into framework-independent application services. It does not build ASGI routes.
+    app = (HeadlessWorkerHost(__version__) if worker_mode else
            FastAPI(title="Solar PV Thermography Detection App", version=__version__))
     app.state.http_metrics_lock = threading.RLock()
     app.state.http_requests_total = 0
@@ -721,6 +496,9 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         from .routes.job_events import build_router as build_job_events_router
         from .routes.chunked_uploads import build_router as build_chunked_upload_router
         from .routes.operations import build_router as build_operations_router
+        from .routes.settings import build_router as build_settings_router
+        from .routes.dataset_index import build_router as build_dataset_index_router
+        app.include_router(build_settings_router(settings=settings, ui_state=ui_state, backup_lock=app.state.backup_lock))
         app.include_router(build_operations_router(
             state=app.state, store=store, version=app.version, deploy_mode=deploy_mode,
             schema_version=SCHEMA_VERSION, recovered_jobs=recovered_jobs,
@@ -729,59 +507,13 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         app.include_router(build_label_router(allowed_root=hosted_data_root if deploy_mode == "hosted" else None))
         app.include_router(build_detection_review_router(store))
         app.include_router(build_job_events_router(store))
+        app.include_router(build_dataset_index_router(
+            store=store, allowed_root=hosted_data_root if deploy_mode == "hosted" else None,
+        ))
         # Upload staging is app-owned in desktop mode and data-root jailed in hosted mode.
         upload_root = (hosted_data_root or app_home) / "uploads"
         app.include_router(build_chunked_upload_router(upload_root))
 
-    @app.get("/api/v1/settings/schema")
-    def settings_schema() -> dict[str, Any]:
-        return {"sections": SCHEMA, "presets": PRESETS}
-
-    @app.get("/api/v1/settings")
-    def get_settings() -> dict[str, Any]:
-        return settings.get()
-
-    @app.put("/api/v1/settings")
-    def put_settings(request: SettingsPatch) -> dict[str, Any]:
-        try:
-            # Coordinate settings writes with backup snapshots and restore replacement.
-            with app.state.backup_lock:
-                return settings.update(request.values)
-        except SettingsError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-
-    @app.post("/api/v1/settings/reset")
-    def reset_settings(request: SettingsReset) -> dict[str, Any]:
-        try:
-            with app.state.backup_lock:
-                return settings.reset(request.sections)
-        except SettingsError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-
-    @app.post("/api/v1/settings/preset/{name}")
-    def load_preset(name: str) -> dict[str, Any]:
-        try:
-            with app.state.backup_lock:
-                return apply_preset(settings, name)
-        except SettingsError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-
-    @app.get("/api/v1/ui-state")
-    def get_ui_state() -> dict[str, dict[str, str]]:
-        try:
-            return {"values": ui_state.get()}
-        except UIStateError as exc:
-            raise HTTPException(status_code=500, detail=str(exc)) from exc
-
-    @app.put("/api/v1/ui-state")
-    @app.post("/api/v1/ui-state")
-    def put_ui_state(request: UIStatePatch) -> dict[str, Any]:
-        try:
-            with app.state.backup_lock:
-                saved = ui_state.update(request.values)
-            return {"saved": True, "count": len(saved)}
-        except UIStateError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @app.get("/", response_class=HTMLResponse)
     def index() -> str:
@@ -815,6 +547,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             active_runs = connection.execute(
                 "SELECT COUNT(*) FROM runs WHERE status IN ('queued','running')"
             ).fetchone()[0]
+        connection.close()
         if active_jobs or active_runs:
             raise HTTPException(status_code=409, detail="Stop or wait for all active jobs before restoring a backup.")
 
@@ -847,6 +580,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                     active_runs = connection.execute(
                         "SELECT COUNT(*) FROM runs WHERE status IN ('queued','running')"
                     ).fetchone()[0]
+                connection.close()
                 if active_jobs or active_runs:
                     raise HTTPException(status_code=409, detail="An application job started during upload; restore was not applied.")
                 return restore_backup_file(store, app_home, upload_path)
@@ -1266,6 +1000,69 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                     "image_count": sum(item["image_count"] for item in sources)}
         except ValueError as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/v1/train/ai/recommendations", status_code=201)
+    def request_ai_training_recommendation(request: AITrainingRecommendationRequest) -> dict[str, Any]:
+        """Generate and persist a bounded recommendation; this endpoint never starts training."""
+        from .ai_training import AITrainingError, create_training_recommendation
+
+        default_project = store.ensure_default_project()
+        if request.project_id != default_project["id"]:
+            raise HTTPException(status_code=422, detail="AI training guidance currently supports the default training project only.")
+        try:
+            data_yaml = Path(request.data_yaml).expanduser().resolve(strict=True)
+            summary, recommendation = create_training_recommendation(
+                data_yaml, request.current_config, allowed_root=hosted_data_root,
+            )
+            recommendation_id = uuid.uuid4().hex
+            record = store.create_ai_training_recommendation(
+                recommendation_id, default_project["id"], summary["dataset_fingerprint"],
+                "openai-compatible", os.environ.get("SOLARPV_AI_MODEL", ""),
+                {"data_yaml": str(data_yaml), "configuration": recommendation, "dataset_summary": summary},
+            )
+        except AITrainingError as exc:
+            status = 503 if "SOLARPV_AI_API_KEY" in str(exc) or "provider failed" in str(exc) else 422
+            raise HTTPException(status_code=status, detail=str(exc)) from exc
+        except StoreError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"recommendation_id": recommendation_id, "status": record["status"],
+                "dataset_summary": summary, "recommendation": recommendation,
+                "requires_confirmation": True}
+
+    @app.post("/api/v1/train/ai/start", status_code=202)
+    def start_ai_recommended_training(request: AITrainingStartRequest) -> dict[str, Any]:
+        """Start a saved AI recommendation only after an explicit confirmation."""
+        from .ai_training import AITrainingError, summarize_dataset, validate_recommendation
+
+        if request.confirmed is not True:
+            raise HTTPException(status_code=400, detail="Explicit confirmation is required before AI-recommended training starts.")
+        record = store.get_ai_training_recommendation(request.recommendation_id)
+        if record is None or record.get("status") != "proposed":
+            raise HTTPException(status_code=409, detail="Recommendation is missing, already used, or no longer available.")
+        if record.get("project_id") != store.ensure_default_project()["id"]:
+            raise HTTPException(status_code=403, detail="Recommendation belongs to a different training project.")
+        saved = record.get("recommendation") or {}
+        try:
+            data_yaml = Path(str(saved["data_yaml"])).resolve(strict=True)
+            summary = summarize_dataset(data_yaml, allowed_root=hosted_data_root)
+            if summary["dataset_fingerprint"] != record.get("dataset_fingerprint"):
+                raise HTTPException(status_code=409, detail="Dataset changed since the recommendation was created; request new guidance.")
+            config = validate_recommendation(saved["configuration"])
+        except (KeyError, TypeError, AITrainingError) as exc:
+            raise HTTPException(status_code=422, detail=f"Saved AI recommendation is invalid: {exc}") from exc
+        training_request = TrainRequest(data_yaml=str(data_yaml), **{
+            key: config[key] for key in ("epochs", "batch", "imgsz_h", "imgsz_w")
+        })
+        start_handler = getattr(app.state, "start_training_handler", None)
+        if not callable(start_handler):
+            raise HTTPException(status_code=503, detail="Training handler is unavailable.")
+        result = start_handler(training_request)
+        job_id = str(result.get("job_id") or "")
+        if not job_id:
+            raise HTTPException(status_code=500, detail="Training handler returned no job id; recommendation was not marked started.")
+        store.update_ai_training_recommendation(request.recommendation_id, status="started", job_id=job_id)
+        return {**result, "recommendation_id": request.recommendation_id,
+                "ai_recommendation_status": "started"}
 
     @app.post("/api/v1/train/prepare")
     def prepare_training_dataset(request: PrepareDatasetRequest) -> dict[str, Any]:
@@ -2317,6 +2114,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 app.state.active_training_job_id = None
             if app.state.training_run_lock.locked():
                 app.state.training_run_lock.release()
+
+    app.state.start_training_handler = start_training
 
     @app.post("/api/v1/dataset/make")
     def make_dataset(request: MakeDatasetRequest) -> dict[str, Any]:
