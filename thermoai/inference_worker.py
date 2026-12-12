@@ -13,6 +13,7 @@ def main() -> int:
     args = parser.parse_args()
     from .api import create_app
     app = create_app(args.database, recover_jobs=False)
+    cancel_path = Path(app.state.home_dir) / "cache" / "inference_workers" / f"{args.job_id}.cancel"
     try:
         app.state.execute_persisted_inference_job(args.job_id)
         return 0
@@ -31,6 +32,13 @@ def main() -> int:
         except Exception:
             traceback.print_exc()
         return 1
+    finally:
+        # A completed/cancelled worker must not leave a stale cancellation signal
+        # that could affect a later retry using the same persisted job id.
+        try:
+            cancel_path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 if __name__ == "__main__":

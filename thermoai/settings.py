@@ -133,8 +133,9 @@ SCHEMA: list[dict[str, Any]] = [
             {"title": "Detection options", "fields": [
                 F("UseCache", "Use tile cache", "bool", True, "Reuse decoded tiles between runs", wired=False),
                 F("SaveDetectionInput", "Save detection input tiles", "bool", False, "Keep the tiles fed to the model", wired=False),
-                F("Provider", "ONNX provider", "select", "CPUExecutionProvider", "Inference execution provider",
-                  options=["CPUExecutionProvider", "CUDAExecutionProvider", "DmlExecutionProvider"], wired=False),
+                F("Provider", "ONNX execution provider", "select", "CPUExecutionProvider",
+                  "Used for .onnx inference. CPU is the safe default; CUDA and DirectML are attempted only when selected and installed. Accelerator output parity must be qualified on the target device.",
+                  options=["CPUExecutionProvider", "CUDAExecutionProvider", "DmlExecutionProvider", "auto"], wired=True),
                 F("Device", "YOLO inference device", "select", "auto", "Auto selects CUDA when PyTorch reports an available NVIDIA GPU; choose CPU to force CPU inference.", options=_DEVICES, wired=True),
                 F("RawBatchSize", "Raw-image GPU batch size", "int", 8, "Number of complete raw images sent together through the single loaded YOLO model. Reduce if GPU memory is exhausted.", min=1, max=32, wired=True),
                 F("RawLoadWorkers", "Raw-image loading workers", "int", 4, "CPU threads that decode and prepare raw images in parallel before GPU batching. Does not create extra YOLO models.", min=1, max=16, wired=True),
@@ -180,6 +181,8 @@ SCHEMA: list[dict[str, Any]] = [
         "groups": [
             {"title": "Folder paths (persist across sessions)", "fields": [
                 F("TrainingInputFolder", "Training input", "path", "", "Source folder for dataset preparation", pathkind="dir", wired=True),
+                F("TestingDataFolder", "Testing data (independent held-out set)", "path", "",
+                  "Separate dataset folder reserved for independent evaluation; never merged into training or validation data.", pathkind="dir", wired=False),
                 F("DetectInputFolder", "Detect input", "path", "", "Source folder for detection runs", pathkind="dir", wired=True),
                 F("ExportDatasetFolder", "Export dataset", "path", "", "YOLO-OBB dataset export root (Annotate)", pathkind="dir", wired=True),
                 F("WeightsFolder", "Model weights", "path", "", "Default folder for .pt / .onnx weights", pathkind="dir", wired=True),

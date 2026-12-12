@@ -1,4 +1,4 @@
-"""Local browser GUI for Solar PV Thermography Detection App v2.1.10.20."""
+"""Local browser GUI for Solar PV Thermography Detection App v2.1.10.27."""
 from __future__ import annotations
 
 
@@ -34,6 +34,7 @@ button,input,select,textarea{font:inherit;color:inherit}
 .brand{display:flex;align-items:center;gap:10px;font-weight:700;white-space:nowrap}
 .brand svg{width:26px;height:26px}
 .brand small{font-weight:600;font-size:11px;color:var(--orange);border:1px solid color-mix(in srgb,var(--orange) 45%,transparent);border-radius:99px;padding:1px 8px}
+.excluded-row{opacity:.62}.excluded-row td:nth-child(5){text-decoration:line-through}
 .tabs{display:flex;align-items:stretch;gap:2px;min-width:0;overflow-x:auto;scrollbar-width:none}
 .tab{display:flex;align-items:center;gap:8px;padding:0 16px;background:transparent;border:0;border-bottom:3px solid transparent;color:var(--muted);cursor:pointer;font-weight:600;white-space:nowrap}
 .tab:hover{color:var(--text);background:color-mix(in srgb,var(--card) 45%,transparent)}
@@ -325,6 +326,7 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
   </nav>
   <div class="hdr-right">
     <span class="dot" id="healthDot"></span><span id="healthTxt" class="hide-s">Connecting…</span>
+    <button class="btn icon ghost" id="btnSettingsQuick" onclick="showTab('settings')" title="Open Global Settings" aria-label="Open Global Settings"><svg class="ic"><use href="#i-gear"/></svg></button>
     <button class="btn icon ghost" id="btnTheme" onclick="toggleTheme()" title="Switch dark / light theme" aria-label="Switch theme"><svg class="ic"><use href="#i-sun"/></svg></button>
     <button class="btn ghost" onclick="$('help').showModal()" title="Keyboard shortcuts (? or F1)"><svg class="ic"><use href="#i-kbd"/></svg><span class="hide-s">Shortcuts</span></button>
   </div>
@@ -596,7 +598,10 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
       <button class="btn success" onclick="quickStatus('confirmed')" title="Confirm (C)"><svg class="ic"><use href="#i-check"/></svg>Confirm</button>
       <button class="btn danger" onclick="quickStatus('rejected')" title="Reject (X)"><svg class="ic"><use href="#i-x"/></svg>Reject</button>
       <button class="btn warn" onclick="quickStatus('needs_review')" title="Needs review (N)"><svg class="ic"><use href="#i-help"/></svg>Needs review</button>
-      <button class="btn primary" onclick="submitReview(true)" title="Save decision and go to next (Enter)"><svg class="ic"><use href="#i-save"/></svg>Save &amp; next</button>
+      <button class="btn danger" id="btnExcludeDetection" onclick="excludeSelectedDetection()" title="Exclude this false detection from downstream exports"><svg class="ic"><use href="#i-eye"/></svg>Exclude</button>
+      <button class="btn" id="btnUndoReviewAction" onclick="undoSelectedDetectionAction()" title="Undo the latest saved review, exclusion, class or OBB action"><svg class="ic"><use href="#i-undo"/></svg>Undo action</button>
+      <button class="btn" id="btnSaveDetectionEdits" onclick="saveDetectionEdits()" title="Persist all class and OBB edits on the current image"><svg class="ic"><use href="#i-save"/></svg>Save edits</button>
+      <button class="btn primary" onclick="submitReview(true)" title="Save edits and review decision, then go to next (Enter)"><svg class="ic"><use href="#i-save"/></svg>Save &amp; next</button>
     </div>
     <i class="sep"></i>
     <div class="grp" aria-label="Edit boxes">
@@ -656,6 +661,13 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
           </div>
         </div>
         <div id="fallbackInfo" class="hint" hidden>Option 2 always runs raw images and the orthomosaic. Raw-image detections are the primary map vectors when registration is reliable; orthomosaic detections are added only as gap-fill when no matching image-derived issue exists. If registration fails, raw detections remain in image pixels and are not assigned false map coordinates.</div>
+        <div id="moduleAssociationPanel" class="cardx" style="margin-top:10px;padding:10px">
+          <label for="moduleFootprintsPath">Automatic PV module association (optional)</label>
+          <div class="in-row"><input id="moduleFootprintsPath" placeholder="Select module polygon GeoJSON / GPKG / Shapefile…" /><button class="btn icon" onclick="browseInto('moduleFootprintsPath','file','Select PV Module Footprints Vector')" title="Browse for module polygons" aria-label="Browse for PV module footprints"><svg class="ic"><use href="#i-folder"/></svg></button><button class="btn" type="button" onclick="inspectModuleFootprints()">Validate layer</button></div>
+          <div class="hint" id="moduleFootprintsStatus" aria-live="polite">Select a georeferenced vector layer with one polygon per physical PV module. Validation runs before inference and does not modify the source layer.</div>
+          <div class="hint">A unique module_id attribute or stable feature ID is recommended. The layer is transformed into the orthomosaic CRS and detections are associated by spatial overlap. Missing, unmatched or ambiguous associations remain explicit; detector OBB geometry is never altered. Raw-image detections inherit an association only when they have a reliable registered counterpart in the map layer.</div>
+          <div class="hint">GeoJSON is supported by the base installation. Shapefile and GeoPackage support requires the optional Fiona reader; close the app and run Install_Module_Vector_Components.bat once to enable those formats.</div>
+        </div>
         <div id="detAssetNav" hidden style="margin-top:10px"><label for="detAssetSelect">Result image / asset</label><select id="detAssetSelect" onchange="selectDetectionAsset(Number(this.value))"></select><div class="hint" id="detAssetInfo"></div></div>
         <label for="weightsPath">YOLO26-OBB model (.pt or validated .onnx) <span class="pill s-warn">Required</span></label>
         <div class="in-row"><input id="weightsPath" placeholder="Select a trained .pt checkpoint or validated .onnx export…" /><button class="btn icon" onclick="browseInto('weightsPath','file','Select YOLO26-OBB Model')" title="Browse for model weights" aria-label="Browse for model weights"><svg class="ic"><use href="#i-folder"/></svg></button></div>
@@ -663,11 +675,11 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
         <div class="module-dim-card" style="margin-top:12px">
           <label class="module-dim-toggle" for="useModuleDimensions"><input type="checkbox" id="useModuleDimensions" onchange="toggleModuleDimensions()"><span>Use module dimensions (optional for this release)</span></label>
           <div id="moduleDimensionsPanel" hidden>
-            <div class="hint">Enter the physical module length and height in millimetres. These values are saved with the inference run and its exports as geometry reference metadata.</div>
+            <div class="hint">Enter the physical module width and height in metres. Defaults are 2.3 m wide × 1.1 m high; values are saved with the inference run and its exports as reference metadata.</div>
             <label class="module-dim-toggle" for="multipleModuleDimensions" style="margin-top:10px"><input type="checkbox" id="multipleModuleDimensions" onchange="toggleMultipleModuleDimensions()"><span>Multiple module dimension sets</span></label>
             <div id="moduleDimensionRows" class="module-dimension-rows"></div>
             <button type="button" class="btn" id="addModuleDimensionButton" onclick="addModuleDimensionRow(); saveModuleDimensionPreferences()" hidden style="margin-top:8px">Add another module size</button>
-            <div class="hint">The detector's OBB polygons are kept in their measured image/orthomosaic coordinates. Dimensions are not used to stretch predictions to a presumed module footprint; that would distort defect geometry without an independently validated pixel-to-module scale.</div>
+            <div class="hint">These dimensions are reference metadata only. Actual module identities are assigned only from the separate georeferenced footprint layer above; dimensions never create pixel-scale geometry.</div>
           </div>
         </div>
         <label for="confThresh">Confidence threshold: <b id="confVal" class="mono">0.25</b></label>
@@ -676,7 +688,7 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
         <div class="hint">The preview shows the full image extent. Orthomosaic inference runs on overlapping 640×512 (or configured profile) windows. Review coordinates are restored to source pixels.</div>
       </div></details>
       <details class="pn" open><summary>Review decision <span class="sub" id="revPos"></span></summary><div class="pn-b">
-        <label style="margin-top:4px">Selected</label><input id="detId" readonly placeholder="Click a box or a row" />
+        <label style="margin-top:4px">Selected</label><input id="detId" readonly placeholder="Click a box or a row" /><div class="hint" id="detModuleInfo">Module association: —</div>
         <label>Status</label>
         <div class="seg st" id="segStatus" role="radiogroup" aria-label="Status">
           <button data-v="confirmed" role="radio" aria-checked="false" onclick="quickStatus('confirmed')">Confirmed</button>
@@ -704,12 +716,13 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
     <aside class="dock r" aria-label="Detections">
       <details class="pn grow-pn" open><summary>Detections</summary><div class="pn-b" style="display:flex;flex-direction:column;min-height:0">
         <div class="row" style="margin-bottom:6px">
+          <label class="chip" style="display:flex;align-items:center;gap:5px;white-space:nowrap"><input id="showExcluded" type="checkbox" onchange="D.showExcluded=this.checked;renderDetectTable();drawDetect()" style="width:auto">Show excluded</label>
           <select id="fStatus" onchange="renderDetectTable()" style="flex:1;min-width:90px" aria-label="Filter by status"><option value="">All statuses</option><option value="needs_review">needs_review</option><option value="confirmed">confirmed</option><option value="rejected">rejected</option><option value="unclassified">unclassified</option></select>
           <select id="fClass" onchange="renderDetectTable()" style="flex:1;min-width:90px" aria-label="Filter by class"><option value="">All classes</option></select>
           <select id="fSort" onchange="renderDetectTable()" style="flex:1;min-width:90px" aria-label="Sort"><option value="id">Sort: ID</option><option value="conf">Sort: confidence ↓</option></select>
         </div>
-        <div class="scroll" style="flex:1;min-height:120px"><table><thead><tr><th>ID</th><th>Class</th><th>Source</th><th>Conf</th><th>Status</th></tr></thead>
-        <tbody id="detectTable"><tr><td colspan="5" class="empty">No detections loaded.</td></tr></tbody></table></div>
+        <div class="scroll" style="flex:1;min-height:120px"><table><thead><tr><th>ID</th><th>Class</th><th>Module</th><th>Source</th><th>Conf</th><th>Status</th></tr></thead>
+        <tbody id="detectTable"><tr><td colspan="6" class="empty">No detections loaded.</td></tr></tbody></table></div>
       </div></details>
     </aside>
   </div>
@@ -896,7 +909,7 @@ async function restorePersistentUIState() {
     console.warn('Persistent UI-state restore unavailable; using browser fallback:', e.message);
   }
   // Reapply saved browse paths because the input elements were populated before the API restore.
-  for (const id of ['annotPath', 'assetPath', 'rawFolderPath', 'calibrationPath', 'calibrationCrs', 'weightsPath', 'datasetParent', 'mdRaster', 'mdGeojson', 'mdOut', 'inspRoot']) {
+  for (const id of ['annotPath', 'assetPath', 'rawFolderPath', 'calibrationPath', 'calibrationCrs', 'moduleFootprintsPath', 'weightsPath', 'datasetParent', 'mdRaster', 'mdGeojson', 'mdOut', 'inspRoot']) {
     const value = UI_STATE_CACHE['p.' + id];
     if (value && $(id)) $(id).value = value;
   }
@@ -979,13 +992,13 @@ function updatePipeline() {
   $('pipeDet').textContent = D.list.length ? D.list.length + ' detections · ' + n('needs_review') + ' need review' : 'No detections yet';
 }
 
-const BROWSE_START = {negativeCropSource: 'DetectInputFolder', negativeFolder: 'TrainingInputFolder', rawFolderPath: 'DetectInputFolder', calibrationPath: 'DetectInputFolder', datasetParent: 'TrainingInputFolder', mdRaster: 'DetectInputFolder', mdGeojson: 'DetectInputFolder', mdOut: 'ExportDatasetFolder', assetPath: 'DetectInputFolder', annotPath: 'DetectInputFolder', weightsPath: 'WeightsFolder', inspRoot: 'ExportDatasetFolder', onnxWeightsPath: 'WeightsFolder', onnxOutputFolder: 'WeightsFolder'};
+const BROWSE_START = {negativeCropSource: 'DetectInputFolder', negativeFolder: 'TrainingInputFolder', rawFolderPath: 'DetectInputFolder', calibrationPath: 'DetectInputFolder', moduleFootprintsPath: 'DetectInputFolder', datasetParent: 'TrainingInputFolder', mdRaster: 'DetectInputFolder', mdGeojson: 'DetectInputFolder', mdOut: 'ExportDatasetFolder', assetPath: 'DetectInputFolder', annotPath: 'DetectInputFolder', weightsPath: 'WeightsFolder', inspRoot: 'ExportDatasetFolder', onnxWeightsPath: 'WeightsFolder', onnxOutputFolder: 'WeightsFolder'};
 const browseStart = id => ((typeof SET !== 'undefined' && SET.PATHS) ? SET.PATHS[BROWSE_START[id]] : '') || '';
 async function browseInto(inputId, kind, title) {
   try { const res = await post('/api/v1/browse', {kind, title, initial_dir: browseStart(inputId)}); if (res.path) { $(inputId).value = res.path; store('p.' + inputId, res.path); updatePipeline(); $(inputId).dispatchEvent(new Event('change')); } }
   catch (e) { toast('File dialog unavailable: ' + e.message + ' — paste the path instead.', 'warn'); }
 }
-['annotPath', 'assetPath', 'rawFolderPath', 'calibrationPath', 'calibrationCrs', 'weightsPath', 'datasetParent', 'mdRaster', 'mdGeojson', 'mdOut', 'onnxWeightsPath', 'onnxOutputFolder'].forEach(id => { const v = store('p.' + id); if (v && $(id)) $(id).value = v; $(id).addEventListener('change', () => { store('p.' + id, $(id).value); if (id === 'weightsPath') loadDetClasses($(id).value.trim()); if (id === 'datasetParent') { preparedDataset = null; $('datasetScan').textContent = 'Dataset folder changed. Scan again before training.'; } updatePipeline(); }); });
+['annotPath', 'assetPath', 'rawFolderPath', 'calibrationPath', 'calibrationCrs', 'moduleFootprintsPath', 'weightsPath', 'datasetParent', 'mdRaster', 'mdGeojson', 'mdOut', 'onnxWeightsPath', 'onnxOutputFolder'].forEach(id => { const v = store('p.' + id); if (v && $(id)) $(id).value = v; $(id).addEventListener('change', () => { store('p.' + id, $(id).value); if (id === 'weightsPath') loadDetClasses($(id).value.trim()); if (id === 'moduleFootprintsPath' && $('moduleFootprintsStatus')) $('moduleFootprintsStatus').textContent = 'Path changed. Validate the selected module-footprint layer again.'; if (id === 'datasetParent') { preparedDataset = null; $('datasetScan').textContent = 'Dataset folder changed. Scan again before training.'; } updatePipeline(); }); });
 async function pollHealth() {
   try { await api('/api/v1/health'); $('healthDot').className = 'dot ok'; $('healthTxt').textContent = 'Engine online'; }
   catch (e) { $('healthDot').className = 'dot bad'; $('healthTxt').textContent = 'Engine offline'; }
@@ -1895,6 +1908,7 @@ function modeHint() {
   $('rawInputGroup').hidden = mode === 'orthomosaic_only';
   $('fallbackInfo').hidden = mode !== 'orthomosaic_with_raw_fallback';
   $('calibrationInputGroup').hidden = mode !== 'orthomosaic_with_raw_fallback';
+  $('moduleAssociationPanel').hidden = mode === 'standalone_thermal_batch';
 }
 let moduleDimensionRowSequence = 0;
 function addModuleDimensionRow(value = {}) {
@@ -1903,15 +1917,19 @@ function addModuleDimensionRow(value = {}) {
   const row = document.createElement('div');
   const extra = rows.children.length > 0;
   moduleDimensionRowSequence += 1;
+  const legacyWidth = Number(value.length_mm);
+  const legacyHeight = Number(value.height_mm);
+  const width = value.width_m != null ? value.width_m : (Number.isFinite(legacyWidth) && legacyWidth > 0 ? legacyWidth / 1000 : 2.3);
+  const height = value.height_m != null ? value.height_m : (Number.isFinite(legacyHeight) && legacyHeight > 0 ? legacyHeight / 1000 : 1.1);
   row.className = 'module-dimension-row';
   row.dataset.extra = extra ? '1' : '0';
   row.innerHTML = '<div><label>Set name</label><input data-module-name maxlength="80" placeholder="Module set ' + moduleDimensionRowSequence + '" onchange="saveModuleDimensionPreferences()"></div>' +
-    '<div><label>Length (mm)</label><input data-module-length type="number" min="50" max="10000" step="0.1" inputmode="decimal" placeholder="e.g. 2278" onchange="saveModuleDimensionPreferences()"></div>' +
-    '<div><label>Height (mm)</label><input data-module-height type="number" min="50" max="10000" step="0.1" inputmode="decimal" placeholder="e.g. 1134" onchange="saveModuleDimensionPreferences()"></div>' +
+    '<div><label>Width (m)</label><input data-module-width type="number" min="0.05" max="10" step="0.01" inputmode="decimal" placeholder="2.3" onchange="saveModuleDimensionPreferences()"></div>' +
+    '<div><label>Height (m)</label><input data-module-height type="number" min="0.05" max="10" step="0.01" inputmode="decimal" placeholder="1.1" onchange="saveModuleDimensionPreferences()"></div>' +
     (extra ? '<button type="button" class="btn danger" title="Remove this module dimension set" aria-label="Remove module dimension set" onclick="removeModuleDimensionRow(this)">Remove</button>' : '<span></span>');
   row.querySelector('[data-module-name]').value = value.name || ('Module set ' + moduleDimensionRowSequence);
-  row.querySelector('[data-module-length]').value = value.length_mm ?? '';
-  row.querySelector('[data-module-height]').value = value.height_mm ?? '';
+  row.querySelector('[data-module-width]').value = width;
+  row.querySelector('[data-module-height]').value = height;
   rows.appendChild(row);
   return row;
 }
@@ -1923,7 +1941,7 @@ function removeModuleDimensionRow(button) {
 function toggleModuleDimensions() {
   const enabled = $('useModuleDimensions').checked;
   $('moduleDimensionsPanel').hidden = !enabled;
-  if (enabled && !$('moduleDimensionRows').children.length) addModuleDimensionRow();
+  if (enabled && !$('moduleDimensionRows').children.length) addModuleDimensionRow({width_m: 2.3, height_m: 1.1});
   if (!enabled) {
     $('multipleModuleDimensions').checked = false;
     toggleMultipleModuleDimensions();
@@ -1946,13 +1964,13 @@ function collectModuleDimensionConfig() {
     .filter(row => !row.hidden && (multiple || row.dataset.extra !== '1'));
   const module_dimensions = rows.map((row, index) => ({
     name: row.querySelector('[data-module-name]').value.trim() || ('Module set ' + (index + 1)),
-    length_mm: Number(row.querySelector('[data-module-length]').value),
-    height_mm: Number(row.querySelector('[data-module-height]').value)
+    width_m: Number(row.querySelector('[data-module-width]').value),
+    height_m: Number(row.querySelector('[data-module-height]').value)
   }));
   if (!module_dimensions.length || module_dimensions.some(item =>
-    !Number.isFinite(item.length_mm) || !Number.isFinite(item.height_mm) ||
-    item.length_mm < 50 || item.length_mm > 10000 || item.height_mm < 50 || item.height_mm > 10000)) {
-    throw new Error('Enter a valid module length and height between 50 and 10,000 mm for every enabled dimension set.');
+    !Number.isFinite(item.width_m) || !Number.isFinite(item.height_m) ||
+    item.width_m < 0.05 || item.width_m > 10 || item.height_m < 0.05 || item.height_m > 10)) {
+    throw new Error('Enter a valid module width and height between 0.05 and 10 m for every enabled dimension set.');
   }
   const names = module_dimensions.map(item => item.name.toLowerCase());
   if (new Set(names).size !== names.length) throw new Error('Give each module dimension set a unique name.');
@@ -1963,8 +1981,8 @@ function saveModuleDimensionPreferences() {
   try {
     const rows = Array.from($('moduleDimensionRows').querySelectorAll('.module-dimension-row')).map(row => ({
       name: row.querySelector('[data-module-name]').value,
-      length_mm: row.querySelector('[data-module-length]').value,
-      height_mm: row.querySelector('[data-module-height]').value
+      width_m: row.querySelector('[data-module-width]').value,
+      height_m: row.querySelector('[data-module-height]').value
     }));
     store('detect.moduleDimensions', JSON.stringify({enabled: $('useModuleDimensions').checked,
       multiple: $('multipleModuleDimensions').checked, rows}));
@@ -1984,7 +2002,7 @@ function restoreModuleDimensionPreferences() {
   $('moduleDimensionRows').querySelectorAll('.module-dimension-row[data-extra="1"]').forEach(row => { row.hidden = value.multiple !== true; });
   if (value.enabled && !$('moduleDimensionRows').children.length) addModuleDimensionRow();
 }
-const D = {list: [], assets: [], assetIndex: -1, currentAssetPath: '', jobId: null, imageDetectionZip: null, sourceWidth: 0, sourceHeight: 0, scaleX: 1, scaleY: 1, sel: null, img: null, dirty: false, running: false, rej: true, names: true, enh: false, classes: [], manSeq: 1, moduleDimensions: []};
+const D = {list: [], assets: [], assetIndex: -1, currentAssetPath: '', jobId: null, imageDetectionZip: null, sourceWidth: 0, sourceHeight: 0, scaleX: 1, scaleY: 1, sel: null, img: null, dirty: false, running: false, rej: true, showExcluded: false, names: true, enh: false, classes: [], manSeq: 1, moduleDimensions: []};
 const dC = $('detectCanvas'), dX = dC.getContext('2d');
 const VD = new View($('detWrap'), dC, v => { $('zoomD').textContent = Math.round(v.s * 100) + '%'; drawDetect(); });
 async function loadDetClasses(weightsPath = '') {
@@ -2036,10 +2054,19 @@ function snapshotActiveDetectionAsset() {
     polygon: d.polygon.map(p => [p[0] / (D.scaleX || 1), p[1] / (D.scaleY || 1)])}));
   D.assets[D.assetIndex].detection_count = D.assets[D.assetIndex].detections.length;
 }
+function hasPendingDetectionEdits() {
+  return D.list.some(d => d.edited) || D.assets.some(asset =>
+    (asset.detections || []).some(d => d.edited));
+}
 async function selectDetectionAsset(index, force = false) {
   if (!D.assets.length || index < 0 || index >= D.assets.length) return;
-  if (!force && D.dirty && index !== D.assetIndex && !confirm('Switch result image? Unsaved review edits on the current image will be kept in this session. Continue?')) {
-    $('detAssetSelect').value = String(D.assetIndex); return;
+  if (!force && D.dirty && index !== D.assetIndex) {
+    const saved = await saveDetectionEdits({quiet: true});
+    if (!saved) {
+      $('detAssetSelect').value = String(D.assetIndex);
+      toast('Save or finish the pending edits on this image before switching to another result.', 'warn', 6500);
+      return;
+    }
   }
   if (D.assetIndex >= 0 && index !== D.assetIndex) snapshotActiveDetectionAsset();
   D.assetIndex = index;
@@ -2047,7 +2074,7 @@ async function selectDetectionAsset(index, force = false) {
   D.currentAssetPath = asset.asset_path;
   $('detAssetSelect').value = String(index);
   const processLabel = asset.processing_unit === 'full_image' ? 'full image · no tiling' : asset.tile_count + ' tiles';
-  const moduleDimensionSummary = (asset.module_dimensions || []).map(item => item.name + ' ' + item.length_mm + '×' + item.height_mm + ' mm').join('; ');
+  const moduleDimensionSummary = (asset.module_dimensions || []).map(item => item.name + ' ' + (item.width_m ?? Number(item.length_mm) / 1000) + '×' + (item.height_m ?? Number(item.height_mm) / 1000) + ' m').join('; ');
   $('detAssetInfo').textContent = (asset.label || asset.asset_name) + ' · ' + asset.width + '×' + asset.height + ' source px · ' + processLabel + ' · ' + asset.coordinate_space + (moduleDimensionSummary ? ' · module reference: ' + moduleDimensionSummary : '') + (asset.registration_status ? ' · registration: ' + asset.registration_status + (asset.registration_inliers ? ' (' + asset.registration_inliers + '/' + asset.registration_matches + ' inliers)' : '') : '') + (asset.detail_only ? ' · evidence preview only; the primary map layer carries these detections for export' : '') + (asset.registration_message ? ' · ' + asset.registration_message : '') + (asset.anomaly_copy_path ? ' · copied to anomaly folder' : '') + (asset.anomaly_copy_error ? ' · copy failed: ' + asset.anomaly_copy_error : '') + (asset.error ? ' · ' + asset.error : '');
   $('detectOut').textContent = asset.status + ' · ' + asset.detection_count + ' detections · ' + processLabel + ' · ' + asset.coordinate_space;
   D.sourceWidth = Number(asset.width) || 0; D.sourceHeight = Number(asset.height) || 0;
@@ -2063,7 +2090,7 @@ async function selectDetectionAsset(index, force = false) {
     D.img = img; dC.width = img.naturalWidth; dC.height = img.naturalHeight;
     D.scaleX = dC.width / D.sourceWidth; D.scaleY = dC.height / D.sourceHeight;
     D.list = (asset.detections || []).map(det => ({...det, polygon: det.polygon.map(p => [p[0] * D.scaleX, p[1] * D.scaleY])}));
-    D.sel = D.list.length ? D.list[0].id : null; D.dirty = false;
+    D.sel = D.list.find(item => !item.excluded)?.id || (D.list.length ? D.list[0].id : null); D.dirty = D.list.some(item => item.edited);
     const names = [...new Set(D.list.map(d => d.class_name))];
     $('fClass').innerHTML = '<option value="">All classes</option>' + names.map(n => { const d = D.list.find(x => x.class_name === n); return '<option value="' + esc(n) + '">' + esc(d ? d.class_display_name : n) + '</option>'; }).join('');
     $('detLegend').innerHTML = [...new Set(D.list.map(d => d.class_index))].sort().map(ci => { const d = D.list.find(x => x.class_index === ci); return '<span class="chip"><span class="sw" style="background:' + detCol(d) + '"></span>' + esc(d.class_display_name) + '</span>'; }).join('');
@@ -2087,6 +2114,25 @@ async function cancelDetection() {
     buttons.forEach(button => { button.disabled = false; button.textContent = 'Cancel detection safely'; });
   }
 }
+async function inspectModuleFootprints() {
+  const path = $('moduleFootprintsPath').value.trim();
+  const status = $('moduleFootprintsStatus');
+  if (!path) { toast('Select a module-footprint vector file first.', 'warn'); $('moduleFootprintsPath').focus(); return; }
+  if (status) status.textContent = 'Validating vector file, polygons, unique identifiers and source CRS…';
+  try {
+    const result = await post('/api/v1/system/module-footprints/inspect', {path});
+    const sources = result.identifier_sources || {};
+    const generated = Number(sources.generated_feature_order || 0);
+    const stable = Number(result.module_count || 0) - generated;
+    const warning = generated ? ' Warning: ' + generated + ' ID(s) are generated from feature order; add a stable module_id field before long-term use.' : '';
+    if (status) status.textContent = 'Valid: ' + Number(result.module_count || 0) + ' module polygon(s) · source CRS ' + (result.source_crs || 'unknown') + ' · stable property/feature IDs ' + stable + '.' + warning;
+    toast('Module-footprint layer validated: ' + Number(result.module_count || 0) + ' module(s).', generated ? 'warn' : 'ok', 6500);
+  } catch (error) {
+    if (status) status.textContent = 'Invalid module-footprint layer: ' + error.message;
+    toast('Module-footprint validation failed: ' + error.message, 'err', 7000);
+  }
+}
+
 async function runDetection() {
   if (D.running) return;
   const mode = $('inferMode').value;
@@ -2094,6 +2140,7 @@ async function runDetection() {
   const raw_folder_path = $('rawFolderPath').value.trim();
   const calibration_path = $('calibrationPath').value.trim();
   const calibration_crs = $('calibrationCrs').value.trim();
+  const module_footprints_path = mode === 'standalone_thermal_batch' ? '' : $('moduleFootprintsPath').value.trim();
   const needsOrtho = mode !== 'standalone_thermal_batch';
   const needsRaw = mode !== 'orthomosaic_only';
   if (needsOrtho && !asset_path) { toast('Select one orthomosaic GeoTIFF file.', 'warn'); $('assetPath').focus(); return; }
@@ -2102,6 +2149,7 @@ async function runDetection() {
   if (needsOrtho) store('p.assetPath', asset_path);
   if (needsRaw) store('p.rawFolderPath', raw_folder_path);
   if (mode === 'orthomosaic_with_raw_fallback') { store('p.calibrationPath', calibration_path); store('p.calibrationCrs', calibration_crs); }
+  if (module_footprints_path) store('p.moduleFootprintsPath', module_footprints_path);
   const weights_path = $('weightsPath').value.trim() || null, conf = Number($('confThresh').value) || 0.25;
   if (!weights_path) { toast('Select a YOLO26-OBB .pt checkpoint or validated .onnx model first.', 'warn'); $('weightsPath').focus(); return; }
   let moduleDimensionConfig;
@@ -2109,6 +2157,7 @@ async function runDetection() {
   catch (error) { toast(error.message, 'warn'); $('useModuleDimensions').focus(); return; }
   saveModuleDimensionPreferences();
   const t0 = Date.now(); D.running = true; D.jobId = null; D.imageDetectionZip = null;
+  D.showExcluded = false; if ($('showExcluded')) $('showExcluded').checked = false;
   $('btnImageDetectionZip').hidden = true; $('imageDetectionZipCount').textContent = '';
   $('btnDetect').disabled = true; $('btnCancelDetection').disabled = true; $('btnCancelDetection').textContent = 'Cancel detection safely';
   const timer = setInterval(() => { $('detElapsed').textContent = Math.floor((Date.now() - t0) / 1000) + ' s'; }, 1000);
@@ -2120,6 +2169,7 @@ async function runDetection() {
       raw_folder_path: needsRaw ? raw_folder_path : null,
       calibration_path: mode === 'orthomosaic_with_raw_fallback' && calibration_path ? calibration_path : null,
       calibration_crs: mode === 'orthomosaic_with_raw_fallback' && calibration_crs ? calibration_crs : null,
+      module_footprints_path: module_footprints_path || null,
       weights_path, ...moduleDimensionConfig, conf, iou: (SET.DETECTION && SET.DETECTION.NMS_IOU) || 0.45});
     D.jobId = started.job_id; $('btnCancelDetection').disabled = false;
     let job;
@@ -2184,7 +2234,21 @@ async function runDetection() {
     const imageZipSummary = D.imageDetectionZip
       ? ' · Downloadable image ZIP: ' + D.imageDetectionZip.file_name + ' (' + D.imageDetectionZip.image_count + ' original + ' + (D.imageDetectionZip.annotated_image_count || 0) + ' annotated image(s), EXIF/GPS preserved)'
       : (res.image_detection_zip_error ? ' · Image ZIP could not be prepared: ' + res.image_detection_zip_error : '');
-    $('detectOut').textContent = res.detection_count + ' detections across ' + (mode === 'orthomosaic_with_raw_fallback' ? res.asset_count + ' result layer(s)' : res.asset_count + ' image(s)') + ' · ' + processingSummary + registrationSummary + copySummary + copyWarnings + imageZipSummary + (res.error ? ' · ' + res.error : '');
+    const associationRows = Array.isArray(res.module_association) ? res.module_association : [];
+    const associationTotals = associationRows.reduce((total, item) => ({
+      matched: total.matched + Number(item.matched || 0),
+      unmatched: total.unmatched + Number(item.unmatched || 0),
+      ambiguous: total.ambiguous + Number(item.ambiguous || 0),
+      errors: total.errors + Number(item.errors || 0)
+    }), {matched: 0, unmatched: 0, ambiguous: 0, errors: 0});
+    const footprintCount = associationRows.reduce((count, item) => Math.max(count, Number(item.module_count || 0)), 0);
+    const associationWarning = associationRows.find(item => item.status === 'error' || item.status === 'skipped');
+    const moduleAssociationSummary = associationRows.length && $('moduleFootprintsPath').value.trim()
+      ? (associationWarning && !footprintCount
+          ? ' · Module association: ' + (associationWarning.reason || associationWarning.status)
+          : ' · PV module association: ' + footprintCount + ' footprint(s), ' + associationTotals.matched + ' matched, ' + associationTotals.unmatched + ' unmatched, ' + associationTotals.ambiguous + ' ambiguous' + (associationTotals.errors ? ', ' + associationTotals.errors + ' error(s)' : ''))
+      : '';
+    $('detectOut').textContent = res.detection_count + ' detections across ' + (mode === 'orthomosaic_with_raw_fallback' ? res.asset_count + ' result layer(s)' : res.asset_count + ' image(s)') + ' · ' + processingSummary + registrationSummary + moduleAssociationSummary + copySummary + copyWarnings + imageZipSummary + (res.error ? ' · ' + res.error : '');
     toast(res.detection_count + ' detection(s) found' + (D.imageDetectionZip ? '; original and annotated detected images are ready to download as ' + D.imageDetectionZip.file_name : '') + (res.anomaly_output_folder ? '; ' + (res.anomaly_image_count || 0) + ' anomalous image(s) copied' : ''), res.detection_count ? 'ok' : 'info');
     if (res.image_detection_zip_error) toast('Detected images were not packaged: ' + res.image_detection_zip_error, 'warn');
   } catch (e) {
@@ -2196,13 +2260,14 @@ async function runDetection() {
 const selDet = () => D.list.find(d => d.id === D.sel);
 const polyBox = p => bbox(p);
 function visibleDets() {
-  const st = $('fStatus').value, cl = $('fClass').value; let v = D.list.filter(d => (!st || d.review_status === st) && (!cl || d.class_name === cl));
+  const st = $('fStatus').value, cl = $('fClass').value; let v = D.list.filter(d => (D.showExcluded || !d.excluded) && (!st || d.review_status === st) && (!cl || d.class_name === cl));
   if ($('fSort').value === 'conf') v = [...v].sort((a, b) => b.confidence - a.confidence); return v;
 }
 function renderStats() {
-  const n = s => D.list.filter(d => d.review_status === s).length;
-  $('detStats').innerHTML = D.list.length ? '<span class="chip">Total <b>' + D.list.length + '</b></span><span class="chip warn">Needs review <b>' + n('needs_review') + '</b></span><span class="chip good">Confirmed <b>' + n('confirmed') + '</b></span><span class="chip bad">Rejected <b>' + n('rejected') + '</b></span>' : '<span style="color:var(--faint)">No detections loaded</span>';
-  $('bDet').textContent = D.list.length ? n('needs_review') + '/' + D.list.length : '';
+  const active = D.list.filter(d => !d.excluded), excluded = D.list.length - active.length;
+  const n = s => active.filter(d => d.review_status === s).length;
+  $('detStats').innerHTML = D.list.length ? '<span class="chip">Active <b>' + active.length + '</b></span><span class="chip warn">Needs review <b>' + n('needs_review') + '</b></span><span class="chip good">Confirmed <b>' + n('confirmed') + '</b></span><span class="chip bad">Rejected <b>' + n('rejected') + '</b></span>' + (excluded ? '<span class="chip">Excluded <b>' + excluded + '</b></span>' : '') : '<span style="color:var(--faint)">No detections loaded</span>';
+  $('bDet').textContent = active.length ? n('needs_review') + '/' + active.length : '';
   if (curTab() === 'detection') sb(D.list.length ? n('needs_review') + ' of ' + D.list.length + ' still need review' : '');
 }
 function renderDetectTable() {
@@ -2213,14 +2278,21 @@ function renderDetectTable() {
       : d.detection_source === 'orthomosaic' ? 'Orthomosaic' : 'Manual / other';
     const sourceClass = d.detection_source === 'raw_image' ? 's-ok'
       : d.detection_source === 'orthomosaic_gap_fill' ? 's-warn' : '';
-    return '<tr class="clickable ' + (d.id === D.sel ? 'selected' : '') + '" onclick="selectDetection(\'' + esc(d.id) + '\',true)"><td class="mono">' + esc(d.id.replace('det-', '')) + '</td><td><span class="lbl-chip"><span class="sw" style="background:' + detCol(d) + '"></span>' + esc(d.class_display_name) + '</span></td><td><span class="pill ' + sourceClass + '">' + source + '</span></td><td>' + (d.confidence * 100).toFixed(0) + '%</td><td><span class="pill s-' + esc(d.review_status) + '">' + esc(d.review_status.replace('_', ' ')) + '</span></td></tr>';
-  }).join('') : '<tr><td colspan="5" class="empty">' + (D.list.length ? 'No detections match the filters.' : 'No detections loaded.') + '</td></tr>';
+    const association = d.module_association || {};
+    const associationState = String(association.state || (d.module_id ? 'matched' : 'not_configured'));
+    const moduleLabel = d.module_id || (associationState === 'ambiguous' ? 'Ambiguous' :
+      associationState === 'error' ? 'Error' : associationState === 'unmatched' ? 'Unmatched' :
+      associationState === 'not_configured' ? 'Not configured' : '—');
+    const moduleClass = associationState === 'matched' ? 's-ok' :
+      associationState === 'ambiguous' || associationState === 'error' ? 's-warn' : '';
+    return '<tr class="clickable ' + (d.id === D.sel ? 'selected' : '') + (d.excluded ? ' excluded-row' : '') + '" onclick="selectDetection(\'' + esc(d.id) + '\',true)"><td class="mono">' + esc(d.id.replace('det-', '')) + '</td><td><span class="lbl-chip"><span class="sw" style="background:' + detCol(d) + '"></span>' + esc(d.class_display_name) + '</span></td><td><span class="pill ' + moduleClass + '" title="' + esc(association.reason || association.state || '') + '">' + esc(moduleLabel) + '</span></td><td><span class="pill ' + sourceClass + '">' + source + '</span></td><td>' + (d.confidence * 100).toFixed(0) + '%</td><td><span class="pill s-' + esc(d.review_status) + '">' + esc(d.excluded ? 'excluded · ' + d.review_status.replace('_', ' ') : d.review_status.replace('_', ' ')) + '</span></td></tr>';
+  }).join('') : '<tr><td colspan="6" class="empty">' + (D.list.length ? 'No detections match the filters.' : 'No detections loaded.') + '</td></tr>';
   const pos = v.findIndex(d => d.id === D.sel); $('revPos').textContent = pos >= 0 ? (pos + 1) + ' / ' + v.length : '';
   $('detHint').textContent = D.list.length ? (D.sel ? 'Reviewing ' + D.sel + ' · C confirm · X reject · Enter save & next' : 'Click a box or a row to review') : 'Choose an asset and run detection';
   drawDetect();
 }
 function setStatusUI(v) { $('status').value = v; document.querySelectorAll('#segStatus button').forEach(b => b.setAttribute('aria-checked', b.dataset.v === v)); }
-function fillForm() { const d = selDet(); $('detId').value = d ? d.id : ''; if (d) { setStatusUI(d.review_status); $('reviewNotes').value = d.notes || ''; } else { setStatusUI(''); $('reviewNotes').value = ''; } const missed = $('btnSaveMissedIssue'); if (missed) { const eligible = !!(d && d.manual && String(d.id).startsWith('man-') && D.jobId && D.currentAssetPath && !d.saved_to_training); missed.disabled = !eligible; missed.textContent = d && d.saved_to_training ? 'Already added to Reviewed Missed Issues' : 'Add existing drawn box to Reviewed Missed Issues'; } }
+function fillForm() { const d = selDet(); $('detId').value = d ? d.id : ''; if (d) { setStatusUI(d.review_status); $('reviewNotes').value = d.notes || ''; } else { setStatusUI(''); $('reviewNotes').value = ''; } const association = d && d.module_association ? d.module_association : {}; const associationState = association.state || (d && d.module_id ? 'matched' : 'not_configured'); const associationLabel = associationState === 'not_configured' ? 'not configured' : (d && d.module_id ? d.module_id : associationState); $('detModuleInfo').textContent = d ? ('Module: ' + associationLabel + (association.overlap_ratio != null ? ' · overlap ' + (Number(association.overlap_ratio) * 100).toFixed(1) + '%' : '') + (association.reason ? ' · ' + association.reason : '')) : 'Module association: —'; const excludeButton = $('btnExcludeDetection'); if (excludeButton) { excludeButton.disabled = !d || !!d.excluded || !!d.manual; excludeButton.textContent = d && d.excluded ? 'Excluded' : 'Exclude'; } const undoButton = $('btnUndoReviewAction'); if (undoButton) undoButton.disabled = !d; const missed = $('btnSaveMissedIssue'); if (missed) { const eligible = !!(d && d.manual && String(d.id).startsWith('man-') && D.jobId && D.currentAssetPath && !d.saved_to_training); missed.disabled = !eligible; missed.textContent = d && d.saved_to_training ? 'Already added to Reviewed Missed Issues' : 'Add existing drawn box to Reviewed Missed Issues'; } }
 function selectDetection(id, fromList) {
   D.sel = id; fillForm(); renderDetectTable(); const r = document.querySelector('#detectTable tr.selected'); if (r) r.scrollIntoView({block: 'nearest'});
   const d = selDet(); if (d) { const b = polyBox(d.polygon); if (!VD.visible(b)) VD.centerOn((b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2); }
@@ -2228,13 +2300,131 @@ function selectDetection(id, fromList) {
 function zoomToSel() { const d = selDet(); if (!d) { toast('Select a detection first.', 'warn'); return; } VD.zoomBox(polyBox(d.polygon), 8); }
 function stepDet(d) { const v = visibleDets(); if (!v.length) return; const i = v.findIndex(x => x.id === D.sel); selectDetection(v[Math.min(v.length - 1, Math.max(0, (i < 0 ? 0 : i + d)))].id); }
 function quickStatus(s) { if (!selDet()) { toast('Select a detection first.', 'warn'); return; } setStatusUI(s); }
+async function saveDetectionEdits(options = {}) {
+  const quiet = options.quiet === true;
+  if (!D.jobId || D.assetIndex < 0 || !D.currentAssetPath) {
+    if (!quiet) toast('Run inference and select a result image before saving detection edits.', 'warn');
+    return false;
+  }
+  const pending = D.list.filter(item => item.edited && !item.manual);
+  if (!pending.length) {
+    const unsavedManual = D.list.some(item => item.manual && !item.saved_to_training && item.edited);
+    if (unsavedManual && !quiet) toast('Drawn boxes are saved through “Add existing drawn box to Reviewed Missed Issues”.', 'info', 6000);
+    else if (!quiet) toast('There are no unsaved class or OBB edits on this image.', 'info');
+    return !unsavedManual;
+  }
+  const button = $('btnSaveDetectionEdits');
+  if (button) { button.disabled = true; button.textContent = 'Saving edits…'; }
+  try {
+    for (const detection of pending) {
+      const sourcePolygon = detection.polygon.map(point => [
+        Number(point[0]) / (D.scaleX || 1), Number(point[1]) / (D.scaleY || 1)
+      ]);
+      const saved = await post('/api/v1/detect/' + encodeURIComponent(D.jobId) + '/detections/' +
+        encodeURIComponent(detection.id) + '/edit', {
+          asset_path: D.currentAssetPath,
+          class_index: Number(detection.class_index),
+          polygon: sourcePolygon
+        });
+      Object.assign(detection, {
+        class_index: saved.class_index,
+        class_id: saved.class_id,
+        class_name: saved.class_name,
+        class_display_name: saved.class_display_name,
+        polygon: saved.polygon.map(point => [point[0] * D.scaleX, point[1] * D.scaleY]),
+        edited: false
+      });
+      if (Object.prototype.hasOwnProperty.call(saved, 'module_id')) detection.module_id = saved.module_id;
+      if (Object.prototype.hasOwnProperty.call(saved, 'module_association')) detection.module_association = saved.module_association;
+    }
+    snapshotActiveDetectionAsset();
+    D.dirty = hasPendingDetectionEdits();
+    renderDetectTable(); drawDetect();
+    if (options.refresh !== false) await refreshReviewedImageZip();
+    if (!quiet) {
+      $('reviewOut').innerHTML = '<span class="pill s-ok">Saved</span> ' + pending.length +
+        ' class / OBB edit(s) persisted to the inference run and review history.';
+      toast('Detection edits saved.', 'ok');
+    }
+    return true;
+  } catch (error) {
+    D.dirty = true;
+    if (!quiet) toast('Could not persist all detection edits: ' + error.message, 'err', 7000);
+    return false;
+  } finally {
+    if (button) { button.disabled = false; button.innerHTML = '<svg class="ic"><use href="#i-save"/></svg>Save edits'; }
+  }
+}
+
+async function refreshReviewedImageZip() {
+  if (!D.jobId || !D.imageDetectionZip) return true;
+  try {
+    const descriptor = await post('/api/v1/detect/' + encodeURIComponent(D.jobId) + '/refresh-image-zip', {});
+    D.imageDetectionZip = descriptor;
+    const button = $('btnImageDetectionZip');
+    if (button) { button.hidden = false; $('imageDetectionZipCount').textContent = descriptor.annotated_image_count + ' annotated'; }
+    return true;
+  } catch (error) {
+    const button = $('btnImageDetectionZip'); if (button) button.hidden = true;
+    toast('Review was saved, but the annotated JPEG ZIP could not be refreshed: ' + error.message + '. The previous ZIP is no longer offered as the current review export.', 'warn', 9000);
+    return false;
+  }
+}
+async function excludeSelectedDetection() {
+  const detection = selDet();
+  if (!detection || detection.excluded || detection.manual) return;
+  if (!confirm('Exclude this detection from downstream GeoJSON and annotated-image exports? The detection and its review history will be retained, and the action can be undone.')) return;
+  try {
+    const result = await post('/api/v1/detections/' + encodeURIComponent(detection.id) + '/exclude', {});
+    detection.excluded = !!result.excluded; detection.excluded_at = result.excluded_at;
+    D.showExcluded = true; $('showExcluded').checked = true;
+    snapshotActiveDetectionAsset();
+    renderDetectTable(); fillForm();
+    await refreshReviewedImageZip();
+    toast('Detection excluded from downstream exports. Original record retained.', 'ok');
+  } catch (error) { toast('Could not exclude detection: ' + error.message, 'err', 7000); }
+}
+async function undoSelectedDetectionAction() {
+  const detection = selDet(); if (!detection) { toast('Select a detection first.', 'warn'); return; }
+  try {
+    const result = await post('/api/v1/detections/' + encodeURIComponent(detection.id) + '/undo', {});
+    const restored = result.restored || {};
+    if (restored.review_status !== undefined) detection.review_status = restored.review_status;
+    if (restored.notes !== undefined) detection.notes = restored.notes;
+    if (restored.excluded !== undefined) { detection.excluded = !!restored.excluded; detection.excluded_at = restored.excluded_at || null; }
+    if (restored.class_index !== undefined) {
+      const klass = D.classes.find(item => Number(item.index) === Number(restored.class_index)) || {};
+      detection.class_index = Number(restored.class_index);
+      detection.class_id = restored.class_id;
+      detection.class_name = restored.class_name || klass.name || detection.class_name;
+      detection.class_display_name = restored.class_display_name || klass.display_name || detection.class_display_name;
+    }
+    if (Array.isArray(restored.polygon)) detection.polygon = restored.polygon.map(point => [point[0] * D.scaleX, point[1] * D.scaleY]);
+    if (Object.prototype.hasOwnProperty.call(result, 'module_id')) detection.module_id = result.module_id;
+    if (Object.prototype.hasOwnProperty.call(result, 'module_association')) detection.module_association = result.module_association;
+    snapshotActiveDetectionAsset(); renderDetectTable(); fillForm(); drawDetect();
+    await refreshReviewedImageZip();
+    toast('Undid the latest ' + String(result.undone_action || 'review') + ' action.', 'ok');
+  } catch (error) { toast('Could not undo the latest action: ' + error.message, 'err', 7000); }
+}
+
 async function submitReview(advance) {
   const d = selDet(); if (!d) { toast('Select a detection first.', 'warn'); return; }
+  if (d.manual && !d.saved_to_training) {
+    toast('Add this drawn box to Reviewed Missed Issues before saving its review decision.', 'warn', 6500);
+    return;
+  }
   const status = $('status').value, notes = $('reviewNotes').value;
   if (!status) { toast('Choose a status first.', 'warn'); return; }
   try {
+    if (D.list.some(item => item.edited && !item.manual)) {
+      const savedEdits = await saveDetectionEdits({quiet: true, refresh: false});
+      if (!savedEdits) throw new Error('Save the pending class / OBB edits before saving the review decision.');
+    }
     const res = await post('/api/v1/detections/' + encodeURIComponent(d.id) + '/review', {status, notes});
-    d.review_status = res.status; d.notes = res.notes; D.dirty = true;
+    d.review_status = res.status; d.notes = res.notes; D.dirty = D.list.some(item => item.edited);
+    snapshotActiveDetectionAsset();
+    await refreshReviewedImageZip();
     $('reviewOut').innerHTML = '<span class="pill s-ok">Saved</span> ' + esc(d.id) + ' → ' + esc(res.status);
     const v = visibleDets(), i = v.findIndex(x => x.id === d.id); renderDetectTable(); updatePipeline();
     if (advance) { const nx = $('fStatus').value ? v[i + 1] || v[i - 1] : v[i + 1]; if (nx && nx.id !== d.id) selectDetection(nx.id); else toast('End of list', 'info'); }
@@ -2337,14 +2527,15 @@ function exportReview(fmt) {
     id: d.id, asset_path: asset.asset_path, coordinate_space: asset.coordinate_space || 'image_pixels',
     class: d.class_display_name, class_display_name: d.class_display_name, class_name: d.class_name,
     class_id: d.class_id ?? null, confidence: d.confidence,
-    status: d.review_status, notes: d.notes || '', detection_source: d.detection_source || asset.source_type || 'unknown',
+    status: d.review_status, excluded: !!d.excluded, notes: d.notes || '', detection_source: d.detection_source || asset.source_type || 'unknown',
     source_image: d.source_image || (String(asset.source_type || '').startsWith('raw_image') ? asset.asset_name : null),
+    module_id: d.module_id || null, module_association: d.module_association || null,
     polygon: (d.polygon || []).map(p => [p[0], p[1]]), manual: !!d.manual, edited: !!d.edited,
     module_dimensions: D.moduleDimensions || []
   })));
   if (!rows.length) { toast('No detections to export.', 'warn'); return; }
   if (fmt === 'json') download('detections_review.json', JSON.stringify(rows, null, 1), 'application/json');
-  else { const q = v => '"' + String(v ?? '').replace(/"/g, '""') + '"'; download('detections_review.csv', ['id,asset_path,coordinate_space,class,class_display_name,class_name,class_id,confidence,status,notes,detection_source,source_image,polygon,manual,edited,module_dimensions'].concat(rows.map(r => [r.id, r.asset_path, r.coordinate_space, r.class, r.class_display_name, r.class_name, r.class_id, r.confidence, r.status, r.notes, r.detection_source, r.source_image, JSON.stringify(r.polygon), r.manual, r.edited, JSON.stringify(r.module_dimensions || [])].map(q).join(','))).join('\n'), 'text/csv'); }
+  else { const q = v => '"' + String(v ?? '').replace(/"/g, '""') + '"'; download('detections_review.csv', ['id,asset_path,coordinate_space,class,class_display_name,class_name,class_id,confidence,status,excluded,notes,detection_source,source_image,module_id,module_association,polygon,manual,edited,module_dimensions'].concat(rows.map(r => [r.id, r.asset_path, r.coordinate_space, r.class, r.class_display_name, r.class_name, r.class_id, r.confidence, r.status, r.excluded, r.notes, r.detection_source, r.source_image, r.module_id, JSON.stringify(r.module_association || {}), JSON.stringify(r.polygon), r.manual, r.edited, JSON.stringify(r.module_dimensions || [])].map(q).join(','))).join('\n'), 'text/csv'); }
   D.dirty = false;
 }
 function drawDetect() {
@@ -2395,9 +2586,21 @@ function renderSettingsUI() {
   $('trainParams').querySelectorAll('details').forEach(d => { if (openIds.size ? openIds.has(d.querySelector('summary').textContent) : ['Base model & run', 'Basic training parameters'].includes(d.querySelector('summary').textContent)) d.open = true; });
   $('settingsRoot').innerHTML = SCH.sections.filter(x => x.page === 'settings').map(sec => {
     const folderPanel = sec.id === 'PATHS' ? '<div class="pn" style="margin:12px 0"><div class="pn-b"><strong>Application data &amp; environment folder</strong><div class="h">Paste the permanent Files folder path here. This folder stores settings, datasets cache, models, runs, logs and the private Python environment. The saved path is used automatically on the next launch; there is no startup folder picker.</div><div class="in-row"><input id="appDataFolderValue" value="' + esc(CURRENT_APP_FOLDER) + '" placeholder="D:/SolarPV_Thermography_AI/Files"><button class="btn" type="button" onclick="changeApplicationFolder()">Save path</button></div><div class="h">A path change applies after restart. Existing data is not moved automatically; keep the old folder until you have copied anything you need.</div></div></div>' : '';
-    return '<div class="cardx"><h2 style="color:' + sec.accent + '">' + esc(sec.title) + '<span class="sp"><button class="btn ghost sm" onclick="resetSection(\'' + sec.id + '\')">Reset section</button></span></h2>' + folderPanel + renderGroups(sec, 9) + '</div>';
+    const providerPanel = sec.id === 'DETECTION' ? '<div class="pn" style="margin:12px 0"><div class="pn-b"><strong>ONNX Runtime provider availability</strong><div class="h">This checks which execution providers are installed in the active Python environment. It does not claim the selected accelerator has passed numerical parity or site-accuracy testing.</div><div class="in-row"><button class="btn sm" type="button" onclick="refreshONNXProviderStatus()">Check installed providers</button></div><div id="onnxProviderStatus" class="h" aria-live="polite">Provider status has not been checked.</div><div class="h">For DirectML on supported Windows devices, close the application and run Install_ONNX_DirectML_Components.bat, then restart.</div></div></div>' : '';
+    return '<div class="cardx"><h2 style="color:' + sec.accent + '">' + esc(sec.title) + '<span class="sp"><button class="btn ghost sm" onclick="resetSection(\'' + sec.id + '\')">Reset section</button></span></h2>' + folderPanel + providerPanel + renderGroups(sec, 9) + '</div>';
   }).join('');
   if (secExists('PATHS')) loadApplicationFolderPath();
+}
+async function refreshONNXProviderStatus() {
+  const target = $('onnxProviderStatus');
+  if (target) target.textContent = 'Checking installed ONNX Runtime providers…';
+  try {
+    const result = await api('/api/v1/system/onnx-providers');
+    const names = (result.available_providers || []).join(', ') || 'none detected';
+    const active = result.configured_provider || 'unknown';
+    const readiness = result.configured_provider_available ? 'configured provider available' : 'configured provider unavailable; CPU fallback may be used';
+    if (target) target.textContent = 'Runtime: ' + (result.runtime_version || (result.runtime_installed ? 'installed' : 'not installed')) + ' | Available: ' + names + ' | Selected: ' + active + ' (' + readiness + '). ' + (result.note || '');
+  } catch (error) { if (target) target.textContent = 'Provider check failed: ' + error.message; }
 }
 function secExists(id) { return !!(SCH && SCH.sections.some(section => section.id === id)); }
 async function loadApplicationFolderPath() {

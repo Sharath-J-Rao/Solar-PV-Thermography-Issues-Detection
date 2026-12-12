@@ -139,7 +139,10 @@ def _ensure_within_root(root: Path, path: Path, *, label: str = "Path") -> Path:
     try:
         return resolve_within_root(root, path, label=label, must_exist=False)
     except PathBoundaryError as exc:
-        raise LabelError(str(exc)) from exc
+        detail = str(exc)
+        if label == "Label path" and "not in the subpath" in detail:
+            detail = f"{label} is outside the dataset root: {detail}"
+        raise LabelError(detail) from exc
 
 
 def _safe_label_path(root: Path, image: Path) -> Path:

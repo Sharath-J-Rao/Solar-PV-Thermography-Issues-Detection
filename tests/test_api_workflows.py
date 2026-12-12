@@ -51,3 +51,19 @@ def test_training_endpoint_validates_class_names_without_nameerror(tmp_path: Pat
     detail = response.json()["detail"]
     assert "complete configured QC taxonomy" in detail
     assert "validate_class_names" not in detail
+
+
+def test_onnx_provider_setting_is_wired_and_status_endpoint_is_available(tmp_path: Path) -> None:
+    app = create_app(tmp_path / "onnx-provider.sqlite")
+    client = TestClient(app)
+    schema = client.get("/api/v1/settings/schema").json()
+    detection = next(section for section in schema["sections"] if section["id"] == "DETECTION")
+    provider = next(field for group in detection["groups"] for field in group["fields"] if field["key"] == "Provider")
+    assert provider["wired"] is True
+    assert "DmlExecutionProvider" in provider["options"]
+    update = client.put("/api/v1/settings", json={"values": {"DETECTION": {"Provider": "DmlExecutionProvider"}}})
+    assert update.status_code == 200
+    assert update.json()["DETECTION"]["Provider"] == "DmlExecutionProvider"
+    status = client.get("/api/v1/system/onnx-providers")
+    assert status.status_code == 200
+    assert status.json()["configured_provider"] == "DmlExecutionProvider"

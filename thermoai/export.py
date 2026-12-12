@@ -156,9 +156,25 @@ def build_inference_geojson(
                 }
                 if detection.get("detection_source"):
                     properties["detection_source"] = str(detection["detection_source"])
+                module_association = detection.get("module_association")
+                if isinstance(module_association, dict):
+                    association_state = str(module_association.get("state") or "unknown")
+                    if association_state not in {"matched", "unmatched", "ambiguous", "error", "stale"}:
+                        association_state = "unknown"
+                    properties["module_association_state"] = association_state
+                    properties["module_association"] = module_association
+                    if detection.get("module_id") or module_association.get("module_id"):
+                        properties["module_id"] = str(detection.get("module_id") or module_association.get("module_id"))
+                    if module_association.get("overlap_ratio") is not None:
+                        properties["module_overlap_ratio"] = float(module_association["overlap_ratio"])
+                    if module_association.get("module_type"):
+                        properties["module_type"] = str(module_association["module_type"])
+                elif detection.get("module_id"):
+                    properties["module_id"] = str(detection["module_id"])
+                    properties["module_association_state"] = "matched"
                 if metadata and metadata.get("module_dimensions_enabled"):
                     properties["module_dimensions_enabled"] = True
-                    properties["module_dimension_unit"] = str(metadata.get("module_dimension_unit") or "mm")
+                    properties["module_dimension_unit"] = str(metadata.get("module_dimension_unit") or "m")
                     properties["module_dimensions"] = list(metadata.get("module_dimensions") or [])
                 features.append({
                     "type": "Feature",
@@ -455,7 +471,10 @@ def _render_annotated_image(
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     source_suffix = source_path.suffix.lower()
-    output_format = "JPEG" if source_suffix in {".jpg", ".jpeg"} else "PNG"
+    # Every annotated image is a JPEG, including TIFF sources. Transferable camera
+    # metadata (EXIF/GPS/ICC/XMP) is embedded and verified; TIFF-only storage tags stay
+    # in the original TIFF and the sidecar inventory because JPEG has no TIFF IFD.
+    output_format = "JPEG"
     save_kwargs: dict[str, Any] = {}
     exif_bytes = source_metadata["exif_bytes"]
     if exif_bytes:
@@ -485,11 +504,31 @@ def _render_annotated_image(
     # Read the rendered result back and compare complete tag/value inventories,
     # not merely tag IDs or the GPS latitude/longitude pair.
     rendered_metadata = _read_embedded_image_metadata(output_path)
-    compared_fields = ("exif_tags", "exif_ifd_tags", "interop_tags", "gps_tags")
-    mismatches = [field for field in compared_fields if source_metadata[field] != rendered_metadata[field]]
+    # TIFF IFDs include physical storage offsets that cannot retain their numeric
+    # values when the pixels are encoded into JPEG. Keep those original values in
+    # the source inventory, while comparing every transferable camera/EXIF tag.
+    tiff_offset_tags = {273, 324, 330, 513, 514}
+    source_exif_tags = source_metadata["exif_tags"]
+    rendered_exif_tags = rendered_metadata["exif_tags"]
+    if str(source_metadata.get("format") or "").upper() in {"TIFF", "TIF"}:
+        source_exif_tags = [item for item in source_exif_tags if int(item.get("tag_id", -1)) not in tiff_offset_tags]
+        rendered_exif_tags = [item for item in rendered_exif_tags if int(item.get("tag_id", -1)) not in tiff_offset_tags]
+    compared_source = {
+        "exif_tags": source_exif_tags,
+        "exif_ifd_tags": source_metadata["exif_ifd_tags"],
+        "interop_tags": source_metadata["interop_tags"],
+        "gps_tags": source_metadata["gps_tags"],
+    }
+    compared_rendered = {
+        "exif_tags": rendered_exif_tags,
+        "exif_ifd_tags": rendered_metadata["exif_ifd_tags"],
+        "interop_tags": rendered_metadata["interop_tags"],
+        "gps_tags": rendered_metadata["gps_tags"],
+    }
+    mismatches = [field for field in compared_source if compared_source[field] != compared_rendered[field]]
     if mismatches:
         raise ExportError(
-            f"Annotated image did not retain every EXIF/GPS value from {source_path.name}: {', '.join(mismatches)}."
+            f"Annotated image did not retain transferable EXIF/GPS values from {source_path.name}: {', '.join(mismatches)}."
         )
     if source_metadata.get("gps_decimal") != rendered_metadata.get("gps_decimal"):
         raise ExportError(f"GPS coordinates changed in the annotated copy of {source_path.name}.")
@@ -544,6 +583,9 @@ def _render_annotated_image(
             "annotated": compact_metadata(rendered_metadata),
             "preservation_checks": {
                 "exif_main_and_nested_ifds_equal": not mismatches,
+                "tiff_storage_offsets_excluded_from_jpeg_comparison": (
+                    str(source_metadata.get("format") or "").upper() in {"TIFF", "TIF"}
+                ),
                 "gps_all_tags_equal": source_metadata["gps_tags"] == rendered_metadata["gps_tags"],
                 "gps_latitude_longitude_equal": source_metadata.get("gps_decimal") == rendered_metadata.get("gps_decimal"),
                 "icc_profile_equal": source_metadata["icc_profile"] == rendered_metadata["icc_profile"],
@@ -693,6 +735,9 @@ def _create_image_detection_zip_impl(
                     "polygon_px": points,
                     "source_id": detection.get("source_id"),
                     "detection_source": str(detection.get("detection_source") or "raw_image"),
+                    "module_id": (str(detection.get("module_id")) if detection.get("module_id") else None),
+                    "module_association": (detection.get("module_association")
+                                            if isinstance(detection.get("module_association"), dict) else None),
                     "coordinate_space": "image_pixels",
                 }
             except ExportError:
@@ -740,8 +785,8 @@ def _create_image_detection_zip_impl(
                 "sha256": _sha256_file(sidecar_resolved),
             })
 
-        # Create a visually annotated copy next to a full metadata inventory.
-        annotated_suffix = ".jpg" if original_resolved.suffix.lower() in {".jpg", ".jpeg"} else ".png"
+        # Create a visually annotated JPEG beside a full source/render metadata inventory.
+        annotated_suffix = ".jpg"
         # Keep the source suffix in the annotated name so e.g. tile.jpg and tile.tif
         # cannot collide after both are rendered to a common JPEG/PNG format.
         annotated_name = f"{original_resolved.name}.annotated{annotated_suffix}"
@@ -837,10 +882,11 @@ def _create_image_detection_zip_impl(
         "omitted_images": omitted_images,
         "omitted_metadata_sidecars": omitted_metadata_sidecars,
         "metadata_preservation_policy": (
-            "Every included original image is copied byte-for-byte. A separate annotated image is rendered with "
-            "the original full-frame OBB geometry, class, confidence, review status and detection ID. Complete EXIF "
-            "main/Exif/Interop/GPS IFD values are checked for equality after rendering; embedded XMP and ICC are "
-            "also preserved and checked when present. Full source and rendered metadata inventories are included."
+            "Every included original image is copied byte-for-byte. A separate annotated JPEG is rendered with "
+            "the original full-frame OBB geometry, class, confidence, review status and detection ID. Transferable "
+            "EXIF main/Exif/Interop/GPS IFD values are checked for equality after rendering; embedded XMP and ICC "
+            "are also preserved and checked when present. TIFF-only storage tags remain in the original TIFF and "
+            "are documented in the source metadata inventory because JPEG has no TIFF tag directory."
         ),
         "images": [{
             "image": item["relative_path"],
@@ -906,8 +952,9 @@ def _create_image_detection_zip_impl(
                 f"{root_name}/README.txt",
                 "Solar PV Thermography — image detection export\n\n"
                 "images/ contains byte-for-byte source image copies with original embedded metadata.\n"
-                "annotated_images/ contains separate rendered copies with OBB polygons and class/confidence/review labels.\n"
-                "Annotated copies retain verified EXIF main/Exif/Interop/GPS values, plus embedded XMP and ICC where present.\n"
+                "annotated_images/ contains separate JPEG renderings with OBB polygons and class/confidence/review labels.\n"
+                "Annotated JPEGs retain verified transferable EXIF main/Exif/Interop/GPS values, plus embedded XMP and ICC where present.\n"
+                "TIFF-only storage tags remain in the original TIFF and are recorded in the source metadata inventory.\n"
                 "annotations/ contains the pixel-space OBB sidecars. metadata/ contains complete metadata inventories and XMP copies.\n"
                 "detections.json and detections.csv contain the combined records. Polygon coordinates use the original stored image pixels,\n"
                 "origin at top-left; they are not geographic coordinates. The original image files are never modified.\n",

@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from typing import Iterator, Any
 
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 CURRENT_TAXONOMY_PROFILE = "solar_pv_qc_full_taxonomy_v1"
 DEFAULT_PROJECT_ID = "00000000-0000-4000-8000-000000000041"
 
@@ -199,6 +199,12 @@ add:idx_run_assets_run_active
 preserve:all_existing_run_asset_links_and_lineage
 """
 
+_MIGRATION_V8 = """
+add:detections.excluded_at_soft_exclusion_state
+add:idx_detections_run_excluded
+preserve:all_detection_and_review_event_history
+"""
+
 
 class StoreError(RuntimeError):
     """Raised when a persisted object is missing or violates a store invariant."""
@@ -304,6 +310,15 @@ class SQLiteStore:
             if not applied_v7:
                 self._apply_v7(conn)
                 conn.execute("INSERT INTO schema_migrations(id,applied_at,checksum) VALUES(7,?,?)", (_now(), v7_checksum))
+                conn.commit()
+
+            v8_checksum = hashlib.sha256(_MIGRATION_V8.encode("utf-8")).hexdigest()
+            applied_v8 = conn.execute("SELECT checksum FROM schema_migrations WHERE id=8").fetchone()
+            if applied_v8 and applied_v8["checksum"] != v8_checksum:
+                raise StoreError("Schema migration v8 checksum mismatch; refusing to change an applied migration")
+            if not applied_v8:
+                self._apply_v8(conn)
+                conn.execute("INSERT INTO schema_migrations(id,applied_at,checksum) VALUES(8,?,?)", (_now(), v8_checksum))
                 conn.commit()
 
     @staticmethod
@@ -570,6 +585,23 @@ class SQLiteStore:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_run_assets_run_active "
                 "ON run_assets(run_id,retired_at,asset_id)"
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
+    @staticmethod
+    def _apply_v8(conn: sqlite3.Connection) -> None:
+        """Add reversible soft exclusion without deleting review or detection records."""
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            columns = {str(row["name"]) for row in conn.execute("PRAGMA table_info(detections)")}
+            if "excluded_at" not in columns:
+                conn.execute("ALTER TABLE detections ADD COLUMN excluded_at TEXT")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_detections_run_excluded "
+                "ON detections(run_id,excluded_at,retired_at)"
             )
             conn.commit()
         except Exception:
@@ -993,8 +1025,9 @@ class SQLiteStore:
                 raise StoreError(f"Invalid job transition: {old_status} -> {new_status}")
             if old_status == "running" and new_status not in {"running", "completed", "failed", "cancelled", "interrupted"}:
                 raise StoreError(f"Invalid job transition: {old_status} -> {new_status}")
-            if old_status in terminal_statuses and "status" not in updates:
-                # Ignore late progress from a worker after the final state is durable.
+            if old_status in terminal_statuses and "status" not in updates and "result" not in updates:
+                # Ignore late progress after a terminal state; a reviewed export snapshot
+                # may still be refreshed while preserving the terminal lifecycle status.
                 return
 
             fields: dict[str, Any] = {"updated_at": now}
@@ -1144,15 +1177,31 @@ class SQLiteStore:
         if isinstance(result, dict) and row["run_id"]:
             with self.connect() as conn:
                 review_rows = conn.execute(
-                    "SELECT id,review_status,notes FROM detections WHERE run_id=?", (row["run_id"],)
+                    "SELECT d.id,d.model_index,d.class_id,d.geometry_json,d.review_status,d.notes,d.excluded_at, "
+                    "a.path AS asset_path FROM detections d LEFT JOIN assets a ON a.id=d.asset_id "
+                    "WHERE d.run_id=?", (row["run_id"],)
                 ).fetchall()
             review_by_id = {item["id"]: item for item in review_rows}
-            for asset in result.get("assets") or []:
-                for detection in asset.get("detections") or []:
-                    latest = review_by_id.get(str(detection.get("id")))
-                    if latest:
-                        detection["review_status"] = latest["review_status"]
-                        detection["notes"] = latest["notes"]
+            for collection_name in ("assets", "image_detection_assets"):
+                for asset in result.get(collection_name) or []:
+                    asset_path = str(asset.get("asset_path") or asset.get("path") or "")
+                    for detection in asset.get("detections") or []:
+                        latest = review_by_id.get(str(detection.get("id")))
+                        if latest:
+                            detection["review_status"] = latest["review_status"]
+                            detection["notes"] = latest["notes"]
+                            detection["excluded_at"] = latest["excluded_at"]
+                            detection["excluded"] = latest["excluded_at"] is not None
+                            detection["class_index"] = latest["model_index"]
+                            detection["class_id"] = latest["class_id"]
+                            if asset_path and latest["asset_path"]:
+                                try:
+                                    if Path(asset_path).expanduser().resolve() == Path(latest["asset_path"]).expanduser().resolve():
+                                        geometry = _load(latest["geometry_json"], {})
+                                        if isinstance(geometry, dict) and geometry.get("polygon"):
+                                            detection["polygon"] = geometry["polygon"]
+                                except (OSError, RuntimeError):
+                                    pass
         return {"job_id": row["id"], "run_id": row["run_id"], "project_id": row["project_id"],
                 "kind": row["kind"], "status": row["status"], "phase": row["phase"], "message": row["message"],
                 "progress": _load(row["progress_json"], {}), "request": _load(row["request_json"], {}),
@@ -1193,18 +1242,14 @@ class SQLiteStore:
                 # Only a process whose OS creation identity still matches the
                 # persisted worker may survive an API restart. This prevents a
                 # recycled PID from making an abandoned job appear active.
+                # A PID alone is not a process identity: Windows/Linux can recycle it.
+                # Only preserve a worker when the current OS creation identity matches
+                # the exact identity recorded at spawn time. Legacy PID-only records are
+                # conservatively interrupted instead of risking a false live-job claim.
                 keep_live_worker = False
-                if worker_type in {"training_process", "inference_process"} and self._pid_is_running(worker_pid):
-                    if isinstance(worker_identity, str) and worker_identity:
-                        current_identity = process_identity_for_pid(worker_pid)
-                        keep_live_worker = bool(current_identity and current_identity == worker_identity)
-                    else:
-                        # Backward compatibility for pre-identity jobs. Their PID
-                        # is the only available evidence, so retain the old check.
-                        keep_live_worker = True
-                        if isinstance(progress, dict):
-                            progress["recovery_identity"] = "legacy_pid_only"
-                            conn.execute("UPDATE jobs SET progress_json=? WHERE id=?", (_json(progress), row["id"]))
+                if worker_type in {"training_process", "inference_process"} and isinstance(worker_identity, str) and worker_identity:
+                    current_identity = process_identity_for_pid(worker_pid)
+                    keep_live_worker = bool(current_identity and current_identity == worker_identity)
                 if keep_live_worker:
                     continue
                 interrupted.append(row)
@@ -1686,6 +1731,376 @@ class SQLiteStore:
                 "dataset_id": dataset_id, "sample_image_path": sample_image,
                 "sample_label_path": sample_label, "status": "confirmed", "updated_at": now}
 
+    @staticmethod
+    def _validate_review_obb_polygon(
+        polygon: list[list[float]], width: int, height: int
+    ) -> list[list[float]]:
+        """Validate and normalize a four-corner OBB in original image-pixel coordinates."""
+        if not isinstance(polygon, list) or len(polygon) != 4:
+            raise StoreError("An edited OBB must contain exactly four corners")
+        if width < 1 or height < 1:
+            raise StoreError("The source image dimensions are unavailable for geometry validation")
+
+        points: list[list[float]] = []
+        for point in polygon:
+            if not isinstance(point, (list, tuple)) or len(point) != 2:
+                raise StoreError("Every OBB corner must contain an x and y coordinate")
+            try:
+                x_value, y_value = float(point[0]), float(point[1])
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise StoreError("OBB coordinates must be numeric") from exc
+            if not math.isfinite(x_value) or not math.isfinite(y_value):
+                raise StoreError("OBB coordinates must be finite")
+            if x_value < 0.0 or y_value < 0.0 or x_value > width or y_value > height:
+                raise StoreError("OBB corners must remain inside the original source-image bounds")
+            points.append([round(x_value, 6), round(y_value, 6)])
+
+        # A strict convexity check rejects crossed, duplicated and collapsed corners.
+        turns: list[float] = []
+        for index in range(4):
+            a = points[index]
+            b = points[(index + 1) % 4]
+            c = points[(index + 2) % 4]
+            cross = ((b[0] - a[0]) * (c[1] - b[1])
+                     - (b[1] - a[1]) * (c[0] - b[0]))
+            if abs(cross) <= 1e-6:
+                raise StoreError("OBB corners must form a non-degenerate convex quadrilateral")
+            turns.append(cross)
+        if not (all(value > 0 for value in turns) or all(value < 0 for value in turns)):
+            raise StoreError("OBB corners must be ordered around the box without crossing")
+
+        area_twice = abs(sum(
+            points[index][0] * points[(index + 1) % 4][1]
+            - points[(index + 1) % 4][0] * points[index][1]
+            for index in range(4)
+        ))
+        if area_twice <= 2.0:
+            raise StoreError("Edited OBB area must be greater than one source-image pixel")
+        return points
+
+    def edit_detection_geometry_and_class(
+        self,
+        *,
+        job_id: str,
+        detection_id: str,
+        asset_path: str | Path,
+        class_index: int,
+        class_id: int,
+        class_name: str,
+        class_display_name: str,
+        polygon: list[list[float]],
+    ) -> dict[str, Any]:
+        """Persist a reviewer class/OBB edit to both the detection row and job result.
+
+        The supplied asset must be an active input of this completed inference job. The
+        polygon is always expressed in original source-image pixels, never preview pixels.
+        An append-only review event captures the before/after values for auditability.
+        """
+        try:
+            raw_asset_path = Path(asset_path).expanduser()
+            if raw_asset_path.is_symlink():
+                raise StoreError("The selected source image cannot be a symbolic link")
+            target_path = raw_asset_path.resolve(strict=True)
+        except StoreError:
+            raise
+        except (OSError, RuntimeError) as exc:
+            raise StoreError(f"The selected source image is unavailable: {exc}") from exc
+        if not target_path.is_file():
+            raise StoreError("The selected source image is not a regular file")
+        if not 0 <= int(class_index) <= 40 or int(class_id) < 0:
+            raise StoreError("The selected class is outside the canonical 41-class taxonomy")
+
+        now = _now()
+        with self.transaction() as conn:
+            job = conn.execute(
+                "SELECT id,project_id,run_id,kind,status,result_json FROM jobs WHERE id=?", (job_id,)
+            ).fetchone()
+            if (job is None or job["kind"] != "inference" or job["status"] != "completed"
+                    or not job["run_id"]):
+                raise StoreError("Detection edits require a completed inference job")
+
+            row = conn.execute(
+                "SELECT d.*,a.path AS asset_path,a.id AS source_asset_id "
+                "FROM detections d JOIN assets a ON a.id=d.asset_id "
+                "WHERE d.id=? AND d.run_id=?",
+                (detection_id, job["run_id"]),
+            ).fetchone()
+            if row is None:
+                raise StoreError(f"Unknown detection for this inference job: {detection_id}")
+            if row["retired_at"] is not None:
+                raise StoreError("Retired detections are read-only and cannot be edited")
+            try:
+                stored_path = Path(row["asset_path"]).expanduser().resolve(strict=True)
+            except (OSError, RuntimeError) as exc:
+                raise StoreError("The detection's registered source image is no longer available") from exc
+            if stored_path != target_path:
+                raise StoreError("The selected detection does not belong to the selected source image")
+
+            active_link = conn.execute(
+                "SELECT 1 FROM run_assets WHERE run_id=? AND asset_id=? AND retired_at IS NULL LIMIT 1",
+                (job["run_id"], row["source_asset_id"]),
+            ).fetchone()
+            if active_link is None:
+                raise StoreError("The selected source image is not an active input of this inference run")
+
+            geometry = _load(row["geometry_json"], {})
+            if not isinstance(geometry, dict):
+                raise StoreError("The stored detection geometry is invalid")
+            try:
+                source_width = int(geometry.get("width") or 0)
+                source_height = int(geometry.get("height") or 0)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise StoreError("The stored source-image dimensions are invalid") from exc
+            normalized_polygon = self._validate_review_obb_polygon(polygon, source_width, source_height)
+            old_polygon = geometry.get("polygon") or []
+            old_value = {
+                "class_index": int(row["model_index"]),
+                "class_id": int(row["class_id"]),
+                "polygon": old_polygon,
+            }
+            new_value = {
+                "class_index": int(class_index),
+                "class_id": int(class_id),
+                "polygon": normalized_polygon,
+                "class_name": str(class_name),
+                "class_display_name": str(class_display_name),
+            }
+
+            # Keep CRS, affine transform, coordinate space and dimensions unchanged.
+            geometry["polygon"] = normalized_polygon
+            result = _load(job["result_json"], {})
+            assets = result.get("assets") if isinstance(result, dict) else None
+            if not isinstance(assets, list):
+                raise StoreError("The saved inference result is unavailable for synchronized editing")
+            target_asset = None
+            for candidate in assets:
+                if not isinstance(candidate, dict):
+                    continue
+                candidate_path = str(candidate.get("asset_path") or candidate.get("path") or "").strip()
+                if not candidate_path:
+                    continue
+                try:
+                    if Path(candidate_path).expanduser().resolve() == target_path:
+                        target_asset = candidate
+                        break
+                except (OSError, RuntimeError):
+                    continue
+            if target_asset is None:
+                raise StoreError("The source image is missing from the saved inference result")
+            detection_items = target_asset.get("detections")
+            if not isinstance(detection_items, list):
+                raise StoreError("The saved source-image detection list is invalid")
+            target_detection = next((item for item in detection_items
+                                     if isinstance(item, dict) and str(item.get("id")) == detection_id), None)
+            if target_detection is None:
+                raise StoreError("The detection is missing from the saved inference result")
+            old_value["class_name"] = target_detection.get("class_name")
+            old_value["class_display_name"] = target_detection.get("class_display_name")
+
+            # Update both durable representations in the same SQLite transaction.
+            conn.execute(
+                "UPDATE detections SET model_index=?,class_id=?,geometry_json=? WHERE id=? AND run_id=?",
+                (int(class_index), int(class_id), _json(geometry), detection_id, job["run_id"]),
+            )
+            target_detection.update({
+                "class_index": int(class_index),
+                "class_id": int(class_id),
+                "class_name": str(class_name),
+                "class_display_name": str(class_display_name),
+                "polygon": normalized_polygon,
+                "edited": True,
+            })
+            # Keep source-frame evidence in sync. A map-space edit changes the class
+            # everywhere, but only the matching source image receives that polygon.
+            for evidence_asset in result.get("image_detection_assets") or []:
+                if not isinstance(evidence_asset, dict):
+                    continue
+                evidence_path = str(evidence_asset.get("asset_path") or "")
+                same_source = False
+                try:
+                    same_source = bool(evidence_path) and Path(evidence_path).expanduser().resolve() == target_path
+                except (OSError, RuntimeError):
+                    pass
+                for evidence_detection in evidence_asset.get("detections") or []:
+                    if not isinstance(evidence_detection, dict) or str(evidence_detection.get("id")) != detection_id:
+                        continue
+                    evidence_detection.update({
+                        "class_index": int(class_index), "class_id": int(class_id),
+                        "class_name": str(class_name), "class_display_name": str(class_display_name),
+                        "edited": True,
+                    })
+                    if same_source:
+                        evidence_detection["polygon"] = normalized_polygon
+            conn.execute(
+                "UPDATE jobs SET result_json=?,updated_at=? WHERE id=?",
+                (_json(result), now, job_id),
+            )
+            conn.execute(
+                "INSERT INTO review_events(id,detection_id,action,old_value_json,new_value_json,created_at) "
+                "VALUES(?,?,?,?,?,?)",
+                (str(uuid.uuid4()), detection_id, "edit_class_and_obb",
+                 _json(old_value), _json(new_value), now),
+            )
+
+        return {"detection_id": detection_id, **new_value, "updated_at": now,
+                "coordinate_space": geometry.get("coordinate_space"),
+                "width": source_width, "height": source_height}
+
+    @staticmethod
+    def _sync_job_detection_payload(
+        conn: sqlite3.Connection, run_id: str, detection_id: str, updates: dict[str, Any],
+        *, source_asset_path: str | None = None, polygon: list[list[float]] | None = None,
+    ) -> None:
+        """Keep the durable inference result and source-image evidence in sync with SQLite."""
+        jobs = conn.execute(
+            "SELECT id,result_json FROM jobs WHERE run_id=? AND kind='inference'", (run_id,)
+        ).fetchall()
+        for job in jobs:
+            result = _load(job["result_json"], {})
+            if not isinstance(result, dict):
+                continue
+            changed = False
+            for collection_name in ("assets", "image_detection_assets"):
+                collection = result.get(collection_name)
+                if not isinstance(collection, list):
+                    continue
+                for asset in collection:
+                    if not isinstance(asset, dict):
+                        continue
+                    asset_path = str(asset.get("asset_path") or asset.get("path") or "")
+                    same_source = False
+                    if source_asset_path and asset_path:
+                        try:
+                            same_source = Path(asset_path).expanduser().resolve() == Path(source_asset_path).expanduser().resolve()
+                        except (OSError, RuntimeError):
+                            same_source = os.path.normcase(os.path.abspath(asset_path)) == os.path.normcase(os.path.abspath(source_asset_path))
+                    for item in asset.get("detections") or []:
+                        if not isinstance(item, dict) or str(item.get("id") or "") != detection_id:
+                            continue
+                        item.update(updates)
+                        if polygon is not None and same_source:
+                            item["polygon"] = polygon
+                        changed = True
+            if changed:
+                conn.execute("UPDATE jobs SET result_json=?,updated_at=? WHERE id=?",
+                             (_json(result), _now(), job["id"]))
+
+    def set_detection_excluded(self, detection_id: str, excluded: bool) -> dict[str, Any]:
+        """Soft-exclude a false detection from downstream exports; retain it for review/undo."""
+        now = _now()
+        with self.transaction() as conn:
+            row = conn.execute(
+                "SELECT d.*,a.path AS asset_path FROM detections d LEFT JOIN assets a ON a.id=d.asset_id WHERE d.id=?",
+                (detection_id,),
+            ).fetchone()
+            if row is None:
+                raise StoreError(f"Unknown detection: {detection_id}")
+            if row["retired_at"] is not None:
+                raise StoreError("Retired detections are read-only and cannot be excluded")
+            current = row["excluded_at"] is not None
+            requested = bool(excluded)
+            if current == requested:
+                return {"detection_id": detection_id, "excluded": current,
+                        "excluded_at": row["excluded_at"], "updated_at": now, "changed": False}
+            new_excluded_at = now if requested else None
+            old_value = {"excluded_at": row["excluded_at"]}
+            new_value = {"excluded_at": new_excluded_at, "excluded": requested}
+            conn.execute("UPDATE detections SET excluded_at=? WHERE id=?", (new_excluded_at, detection_id))
+            self._sync_job_detection_payload(
+                conn, str(row["run_id"]), detection_id,
+                {"excluded": requested, "excluded_at": new_excluded_at},
+                source_asset_path=row["asset_path"],
+            )
+            conn.execute(
+                "INSERT INTO review_events(id,detection_id,action,old_value_json,new_value_json,created_at) "
+                "VALUES(?,?,?,?,?,?)",
+                (str(uuid.uuid4()), detection_id, "exclude_detection", _json(old_value), _json(new_value), now),
+            )
+        return {"detection_id": detection_id, "excluded": requested,
+                "excluded_at": new_excluded_at, "updated_at": now, "changed": True}
+
+    def undo_last_detection_action(self, detection_id: str) -> dict[str, Any]:
+        """Undo the latest non-undone review, exclusion, class or geometry action."""
+        now = _now()
+        with self.transaction() as conn:
+            row = conn.execute(
+                "SELECT d.*,a.path AS asset_path FROM detections d LEFT JOIN assets a ON a.id=d.asset_id WHERE d.id=?",
+                (detection_id,),
+            ).fetchone()
+            if row is None:
+                raise StoreError(f"Unknown detection: {detection_id}")
+            if row["retired_at"] is not None:
+                raise StoreError("Retired detections are read-only; their history cannot be undone")
+            events = conn.execute(
+                "SELECT id,action,old_value_json,new_value_json,created_at FROM review_events "
+                "WHERE detection_id=? ORDER BY created_at DESC,id DESC", (detection_id,)
+            ).fetchall()
+            undone_ids = set()
+            for event in events:
+                if event["action"] == "undo":
+                    payload = _load(event["new_value_json"], {})
+                    original_id = payload.get("original_event_id") if isinstance(payload, dict) else None
+                    if original_id:
+                        undone_ids.add(str(original_id))
+            target = next((event for event in events
+                           if event["action"] != "undo" and event["id"] not in undone_ids), None)
+            if target is None:
+                raise StoreError("There is no review action left to undo for this detection")
+            old_value = _load(target["old_value_json"], {})
+            action = str(target["action"])
+            restored: dict[str, Any] = {"action": action}
+            polygon_to_sync = None
+            if action == "review_decision":
+                restored_status = str(old_value.get("review_status") or "needs_review")
+                restored_notes = str(old_value.get("notes") or "")
+                conn.execute("UPDATE detections SET review_status=?,notes=? WHERE id=?",
+                             (restored_status, restored_notes, detection_id))
+                restored.update({"review_status": restored_status, "notes": restored_notes})
+            elif action == "exclude_detection":
+                restored_excluded_at = old_value.get("excluded_at")
+                conn.execute("UPDATE detections SET excluded_at=? WHERE id=?",
+                             (restored_excluded_at, detection_id))
+                restored.update({"excluded": restored_excluded_at is not None,
+                                 "excluded_at": restored_excluded_at})
+            elif action == "edit_class_and_obb":
+                class_index = int(old_value.get("class_index", row["model_index"]))
+                class_id = int(old_value.get("class_id", row["class_id"]))
+                geometry = _load(row["geometry_json"], {})
+                if not isinstance(geometry, dict):
+                    raise StoreError("Stored OBB geometry is invalid; the edit cannot be undone safely")
+                previous_polygon = old_value.get("polygon")
+                previous_polygon = self._validate_review_obb_polygon(
+                    previous_polygon, int(geometry.get("width") or 0), int(geometry.get("height") or 0)
+                )
+                geometry["polygon"] = previous_polygon
+                conn.execute(
+                    "UPDATE detections SET model_index=?,class_id=?,geometry_json=? WHERE id=?",
+                    (class_index, class_id, _json(geometry), detection_id),
+                )
+                restored.update({"class_index": class_index, "class_id": class_id,
+                                 "class_name": old_value.get("class_name"),
+                                 "class_display_name": old_value.get("class_display_name"),
+                                 "polygon": previous_polygon})
+                polygon_to_sync = previous_polygon
+            else:
+                raise StoreError(f"The latest action type is not safely undoable: {action}")
+
+            sync_updates = dict(restored)
+            sync_updates.pop("action", None)
+            self._sync_job_detection_payload(
+                conn, str(row["run_id"]), detection_id, sync_updates,
+                source_asset_path=row["asset_path"], polygon=polygon_to_sync,
+            )
+            conn.execute(
+                "INSERT INTO review_events(id,detection_id,action,old_value_json,new_value_json,created_at) "
+                "VALUES(?,?,?,?,?,?)",
+                (str(uuid.uuid4()), detection_id, "undo",
+                 _json({"original_event_id": target["id"], "original_action": action}),
+                 _json({"original_event_id": target["id"], "restored": restored}), now),
+            )
+        return {"detection_id": detection_id, "undone_event_id": target["id"],
+                "undone_action": action, "restored": restored, "updated_at": now}
+
     def review_detection(self, detection_id: str, decision: dict[str, Any]) -> dict[str, Any]:
         """Persist the review status and notes, with an immutable audit event."""
         now = _now()
@@ -1699,16 +2114,116 @@ class SQLiteStore:
             new_value = {"review_status": decision["status"], "notes": decision.get("notes", "")}
             conn.execute("UPDATE detections SET review_status=?,notes=? WHERE id=?",
                          (decision["status"], decision.get("notes", ""), detection_id))
+            self._sync_job_detection_payload(
+                conn, str(row["run_id"]), detection_id,
+                {"review_status": decision["status"], "notes": decision.get("notes", "")},
+                source_asset_path=(conn.execute("SELECT path FROM assets WHERE id=?", (row["asset_id"],)).fetchone() or {"path": None})["path"],
+            )
             conn.execute("INSERT INTO review_events(id,detection_id,action,old_value_json,new_value_json,created_at) VALUES(?,?,?,?,?,?)",
                          (str(uuid.uuid4()), detection_id, "review_decision", _json(old_value), _json(new_value), now))
         return {"detection_id": detection_id, "status": decision["status"],
                 "notes": decision.get("notes", ""), "updated_at": now}
 
+    def get_detection_inference_context(self, detection_id: str) -> dict[str, Any] | None:
+        """Find the inference job and source asset that own a persisted detection."""
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT d.run_id,a.path AS asset_path FROM detections d "
+                "LEFT JOIN assets a ON a.id=d.asset_id WHERE d.id=?",
+                (str(detection_id),),
+            ).fetchone()
+            if row is None:
+                return None
+            job = conn.execute(
+                "SELECT id FROM jobs WHERE run_id=? AND kind='inference' "
+                "ORDER BY created_at DESC,id DESC LIMIT 1",
+                (row["run_id"],),
+            ).fetchone()
+        if job is None:
+            return None
+        return {"job_id": job["id"], "run_id": row["run_id"], "asset_path": row["asset_path"]}
+
+    def update_detection_module_association(
+        self, job_id: str, detection_id: str, association: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Persist a recalculated module association in SQLite and inference payloads."""
+        if not isinstance(association, dict):
+            raise StoreError("Module association must be a structured object")
+        encoded_association = _json(association)
+        module_id = association.get("module_id")
+        if module_id is not None:
+            module_id = str(module_id).strip()
+            if not module_id or len(module_id) > 200:
+                raise StoreError("Module association contains an invalid module ID")
+        with self.transaction() as conn:
+            job = conn.execute(
+                "SELECT id,run_id,result_json,kind,status FROM jobs WHERE id=?", (job_id,)
+            ).fetchone()
+            if job is None or job["kind"] != "inference" or job["status"] != "completed" or not job["run_id"]:
+                raise StoreError("Module association updates require a completed inference job")
+            row = conn.execute(
+                "SELECT measurement_json FROM detections WHERE id=? AND run_id=? AND retired_at IS NULL",
+                (detection_id, job["run_id"]),
+            ).fetchone()
+            if row is None:
+                raise StoreError(f"Unknown active detection for module association: {detection_id}")
+
+            measurement = _load(row["measurement_json"], {})
+            if not isinstance(measurement, dict):
+                measurement = {}
+            measurement["module_id"] = module_id
+            measurement["module_association"] = association
+            provenance = measurement.setdefault("provenance", {})
+            if not isinstance(provenance, dict):
+                provenance = {}
+                measurement["provenance"] = provenance
+            provenance["module_id"] = module_id
+            provenance["module_association"] = association
+            conn.execute(
+                "UPDATE detections SET measurement_json=? WHERE id=? AND run_id=?",
+                (_json(measurement), detection_id, job["run_id"]),
+            )
+
+            result = _load(job["result_json"], {})
+            if not isinstance(result, dict):
+                raise StoreError("The persisted inference result is unavailable for module association update")
+            changed = False
+            for collection_name in ("assets", "image_detection_assets"):
+                collection = result.get(collection_name)
+                if not isinstance(collection, list):
+                    continue
+                for asset in collection:
+                    if not isinstance(asset, dict):
+                        continue
+                    for item in asset.get("detections") or []:
+                        if not isinstance(item, dict):
+                            continue
+                        item_id = str(item.get("id") or "")
+                        canonical_id = str(item.get("canonical_review_detection_id") or "")
+                        if item_id == detection_id or canonical_id == detection_id:
+                            item["module_id"] = module_id
+                            item["module_association"] = association
+                            changed = True
+            if not changed:
+                raise StoreError("The detection is absent from the persisted inference result")
+            conn.execute(
+                "UPDATE jobs SET result_json=?,updated_at=? WHERE id=?",
+                (_json(result), _now(), job_id),
+            )
+        return {"detection_id": detection_id, "module_id": module_id,
+                "module_association": association, "updated_at": _now()}
+
     def list_detections(
-        self, run_id: str, *, limit: int = 50000, include_retired: bool = False
+        self, run_id: str, *, limit: int = 50000, include_retired: bool = False,
+        include_excluded: bool = False,
     ) -> list[dict[str, Any]]:
-        """List current detections; retired rows are opt-in for audit/lineage inspection."""
-        where = "d.run_id=?" if include_retired else "d.run_id=? AND d.retired_at IS NULL"
+        """List active detections; retired and excluded rows are opt-in for audit views."""
+        conditions = ["d.run_id=?"]
+        if not include_retired:
+            conditions.append("d.retired_at IS NULL")
+        if not include_excluded:
+            conditions.append("d.excluded_at IS NULL")
+        where = " AND ".join(conditions)
         with self.connect() as conn:
             rows = conn.execute(
                 f"SELECT d.*,a.path AS asset_path FROM detections d "
@@ -1716,11 +2231,22 @@ class SQLiteStore:
                 "ORDER BY d.created_at,d.id LIMIT ?",
                 (run_id, int(limit)),
             ).fetchall()
-        return [{"id": r["id"], "asset_path": r["asset_path"], "model_index": r["model_index"],
-                 "class_id": r["class_id"], "confidence": r["confidence"],
-                 "geometry": _load(r["geometry_json"], {}), "measurement": _load(r["measurement_json"], {}),
-                 "notes": r["notes"], "review_status": r["review_status"],
-                 "created_at": r["created_at"], "retired_at": r["retired_at"]} for r in rows]
+        output = []
+        for row in rows:
+            measurement = _load(row["measurement_json"], {})
+            measurement = measurement if isinstance(measurement, dict) else {}
+            provenance = measurement.get("provenance") if isinstance(measurement.get("provenance"), dict) else {}
+            output.append({
+                "id": row["id"], "asset_path": row["asset_path"], "model_index": row["model_index"],
+                "class_id": row["class_id"], "confidence": row["confidence"],
+                "geometry": _load(row["geometry_json"], {}), "measurement": measurement,
+                "module_id": measurement.get("module_id", provenance.get("module_id")),
+                "module_association": measurement.get("module_association", provenance.get("module_association")),
+                "notes": row["notes"], "review_status": row["review_status"],
+                "created_at": row["created_at"], "retired_at": row["retired_at"],
+                "excluded_at": row["excluded_at"], "excluded": row["excluded_at"] is not None,
+            })
+        return output
 
     def register_export(self, project_id: str, export_type: str, path: str | Path, *,
                         run_id: str | None = None, job_id: str | None = None,

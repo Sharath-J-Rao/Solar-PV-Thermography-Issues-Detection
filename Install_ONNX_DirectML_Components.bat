@@ -1,0 +1,50 @@
+@echo off
+setlocal EnableExtensions
+title Install Solar PV ONNX DirectML Runtime v2.1.10.27
+for %%I in ("%~dp0.") do set "APP_ROOT=%%~fI"
+cd /d "%APP_ROOT%"
+set "STATE_DIR=%LOCALAPPDATA%\SolarPV_Thermography_AI"
+set "APP_VERSION=2.1.10.27"
+set "VERSION_STATE_DIR=%STATE_DIR%\versions\%APP_VERSION%"
+set "STATE_FILE=%VERSION_STATE_DIR%\installation_path.txt"
+set "LEGACY_STATE_FILE=%STATE_DIR%\installation_path.txt"
+if not exist "%VERSION_STATE_DIR%" mkdir "%VERSION_STATE_DIR%" >nul 2>nul
+set "RESOLVED_PATH_FILE=%TEMP%\solarpv_directml_path_%RANDOM%_%RANDOM%.txt"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%APP_ROOT%\Resolve_Application_Folder.ps1" -StateDir "%STATE_DIR%" -VersionStateFile "%STATE_FILE%" -LegacyStateFile "%LEGACY_STATE_FILE%" -DefaultPath "%USERPROFILE%\Documents\SolarPV_Thermography_AI" -OutputFile "%RESOLVED_PATH_FILE%"
+if errorlevel 1 goto :pathfail
+if not exist "%RESOLVED_PATH_FILE%" goto :pathfail
+set /p "INSTALL_DIR="<"%RESOLVED_PATH_FILE%"
+del /q "%RESOLVED_PATH_FILE%" >nul 2>nul
+if not defined INSTALL_DIR goto :pathfail
+if not exist "%INSTALL_DIR%\venv\Scripts\python.exe" goto :venvfail
+set "PYTHON=%INSTALL_DIR%\venv\Scripts\python.exe"
+echo This option replaces the current ONNX Runtime package with the Windows DirectML build.
+echo It is optional; CPU inference remains available if DirectML is unsupported.
+choice /C YN /M "Install DirectML ONNX Runtime"
+if errorlevel 2 exit /b 0
+"%PYTHON%" -m pip uninstall -y onnxruntime onnxruntime-gpu onnxruntime-directml
+"%PYTHON%" -m pip install -e "%APP_ROOT%[directml]" --disable-pip-version-check --no-input --progress-bar on --log "%INSTALL_DIR%\logs\directml_install.log"
+if errorlevel 1 goto :installfail
+"%PYTHON%" -m pip check
+if errorlevel 1 goto :installfail
+"%PYTHON%" -c "import onnxruntime as ort; p=ort.get_available_providers(); print('Available ONNX providers:',p); raise SystemExit(0 if 'DmlExecutionProvider' in p and 'CPUExecutionProvider' in p else 1)"
+if errorlevel 1 goto :installfail
+echo.
+echo DirectML provider detected. Select DmlExecutionProvider under Global Settings.
+echo Validate output parity on your target hardware before production inference.
+echo Log: %INSTALL_DIR%\logs\directml_install.log
+pause
+exit /b 0
+:pathfail
+echo Could not resolve the permanent application folder.
+pause
+exit /b 1
+:venvfail
+echo Launch the application once to create its private Python environment.
+pause
+exit /b 1
+:installfail
+echo DirectML installation or provider verification failed. CPU inference remains available only if a compatible runtime was restored.
+echo Check: %INSTALL_DIR%\logs\directml_install.log
+pause
+exit /b 1

@@ -1,4 +1,9 @@
-# v2.1.10.20 status
+
+## Current release — v2.1.10.27
+
+Current release v2.1.10.27, continued from the recovered v2.1.10.26 source package. Includes persistent class/OBB edits, exclusion and undo, reviewed annotated JPEG ZIP regeneration, TIFF-source transferable metadata checks, Global Settings titlebar shortcut, independent Testing data folder selector, metre-based module dimensions (2.3 m width × 1.1 m height by default), and automatic module-to-detection association from supplied georeferenced module polygons. Independent test-set evaluation remains untouched per user instruction; GitHub publication is excluded; AI/MCP features remain last.
+
+# v2.1.10.27 status (inherited implementation register)
 
 ## Implemented in v2.1.10.19
 
@@ -12,7 +17,7 @@
 
 
 
-## Implemented in v2.1.10.20
+## Inherited security work from v2.1.10.20
 
 - Managed database/settings backup and restore paths are checked with lstat-based regular-file validation; symbolic links and non-regular managed files are rejected before copying or replacing state.
 - Support-bundle collection refuses linked log directories/files, verifies file identity after opening before reading the bounded log tail, and confines its output directory beneath the selected application home.
@@ -99,3 +104,12 @@ No tests were run, edited or added for v2.1.10.16.
 ## Test policy
 
 No tests were run, added, modified or removed for v2.1.10.18.
+
+
+# v2.1.10.27 — Module association
+
+- Optional module polygon layer validation and spatial association are integrated into Detect & Review inference.
+- Module IDs and association provenance persist in SQLite and inference-job records; reviewer OBB edits/undo refresh the association.
+- Association is copied to registered raw-image observations through their canonical map detections and appears in review exports and GeoJSON.
+- Real footprint layers are mandatory for identity assignment. Physical module dimensions remain reference metadata only.
+- No test suite was run or test file changed for this increment, per the standing user instruction.

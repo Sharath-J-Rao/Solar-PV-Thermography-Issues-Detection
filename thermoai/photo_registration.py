@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import csv
 import math
+import os
 import re
 import shlex
 from dataclasses import dataclass
@@ -309,14 +310,45 @@ def load_camera_pose_index(
     only guide the registration search; image features must still verify it.
     """
     empty = {"files_scanned": 0, "pose_records": 0, "matched_pose_records": 0,
-             "warnings": [], "formats": []}
+             "warnings": [], "formats": [], "target_crs": None, "skipped_symlinks": 0}
     if not source_path:
         return {}, empty
+    from pyproj import CRS
+    try:
+        destination_crs = CRS.from_user_input(target_crs)
+        if override_crs:
+            CRS.from_user_input(override_crs)
+    except Exception as exc:
+        raise ValueError(f"Invalid camera-position CRS: {exc}") from exc
     root = Path(source_path).expanduser()
     if root.is_symlink() or not root.exists():
         raise ValueError(f"Camera calibration/position input does not exist or is a symbolic link: {root}")
-    files = [root] if root.is_file() else [p for p in root.rglob("*") if p.is_file() and not p.is_symlink()]
+    root = root.resolve(strict=True)
     supported = {".csv", ".txt", ".pos", ".xml", ".xmp"}
+    skipped_symlinks = 0
+    if root.is_file():
+        files = [root] if not root.is_symlink() else []
+    else:
+        files = []
+        # Do not descend through linked directories or read linked files from a
+        # calibration folder; camera-pose tables are trusted only inside its root.
+        for current, directories, filenames in os.walk(root, topdown=True, followlinks=False):
+            current_path = Path(current)
+            kept_directories = []
+            for directory in directories:
+                candidate = current_path / directory
+                if candidate.is_symlink():
+                    skipped_symlinks += 1
+                else:
+                    kept_directories.append(directory)
+            directories[:] = kept_directories
+            for filename in filenames:
+                candidate = current_path / filename
+                if candidate.is_symlink():
+                    skipped_symlinks += 1
+                    continue
+                if candidate.suffix.casefold() in supported and candidate.is_file():
+                    files.append(candidate)
     files = [p for p in files if p.suffix.casefold() in supported]
     if len(files) > 5000:
         raise ValueError("The calibration input contains more than 5,000 candidate files; select the relevant export folder.")
@@ -324,8 +356,15 @@ def load_camera_pose_index(
     formats: set[str] = set()
     warnings: list[str] = []
     record_count = 0
+    if skipped_symlinks:
+        warnings.append(f"Skipped {skipped_symlinks} symbolic-link calibration entries.")
+    if not files:
+        warnings.append("No supported camera-position files were found in the selected calibration input.")
     for path in files:
         try:
+            if path.is_symlink() or not path.is_file():
+                warnings.append(f"Skipped non-regular calibration entry: {path.name}")
+                continue
             if path.stat().st_size > 100 * 1024 * 1024:
                 warnings.append(f"Skipped unusually large calibration file: {path.name}")
                 continue
@@ -345,17 +384,22 @@ def load_camera_pose_index(
                         formats.add("DJI Terra POS / generic camera POS table")
             for pose in poses:
                 try:
-                    from pyproj import CRS, Transformer
+                    from pyproj import Transformer
                     src = CRS.from_user_input(pose.crs)
-                    dst = CRS.from_user_input(target_crs)
-                    if src != dst:
-                        transformer = Transformer.from_crs(src, dst, always_xy=True)
-                        tx, ty = transformer.transform(pose.x, pose.y)
+                    if not math.isfinite(float(pose.x)) or not math.isfinite(float(pose.y)):
+                        raise ValueError("camera position contains non-finite coordinates")
+                    if pose.z is not None and not math.isfinite(float(pose.z)):
+                        raise ValueError("camera altitude contains a non-finite value")
+                    if src.is_geographic and not (-180.0 <= float(pose.x) <= 180.0 and -90.0 <= float(pose.y) <= 90.0):
+                        raise ValueError("geographic camera coordinates are outside longitude/latitude bounds")
+                    if src != destination_crs:
+                        transformer = Transformer.from_crs(src, destination_crs, always_xy=True)
+                        tx, ty = transformer.transform(pose.x, pose.y, errcheck=True)
                     else:
                         tx, ty = pose.x, pose.y
                     if math.isfinite(tx) and math.isfinite(ty):
                         projected = CameraPose(pose.image_name, float(tx), float(ty), pose.z,
-                                               dst.to_string(), pose.yaw, pose.pitch, pose.roll, pose.source_file)
+                                               destination_crs.to_string(), pose.yaw, pose.pitch, pose.roll, pose.source_file)
                         _put_pose(index, projected)
                         record_count += 1
                 except Exception as exc:
@@ -367,7 +411,8 @@ def load_camera_pose_index(
     empty.update({"files_scanned": len(files), "pose_records": record_count,
                   "indexed_pose_records": len({id(pose) for pose in index.values() if pose is not None}),
                   "ambiguous_image_keys": sum(1 for pose in index.values() if pose is None),
-                  "warnings": warnings[:20], "formats": sorted(formats)})
+                  "warnings": warnings[:50], "formats": sorted(formats),
+                  "target_crs": destination_crs.to_string(), "skipped_symlinks": skipped_symlinks})
     return index, empty
 
 
@@ -394,7 +439,11 @@ def embedded_photo_pose(path: str | Path, target_crs: str) -> CameraPose | None:
                 latitude = -latitude
             if str(lon_ref).upper() == "W":
                 longitude = -longitude
+            if not math.isfinite(latitude) or not math.isfinite(longitude) or not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
+                return None
             altitude = float(alt) if alt is not None else None
+            if altitude is not None and not math.isfinite(altitude):
+                return None
             from pyproj import CRS, Transformer
             transformer = Transformer.from_crs(CRS.from_epsg(4326), CRS.from_user_input(target_crs), always_xy=True)
             x, y = transformer.transform(longitude, latitude)
@@ -808,6 +857,7 @@ class OrthomosaicRegistrar:
         self.support_image_paths = tuple(Path(item) for item in (support_image_paths or ()))
         self.pose_index, self.pose_summary = load_camera_pose_index(
             calibration_path, target_crs=target_crs, override_crs=calibration_crs)
+        self.pose_summary["matched_pose_records"] = 0
         self._overview: tuple[np.ndarray, float, float] | None = None
         self._overview_features = None
 
@@ -969,6 +1019,8 @@ class OrthomosaicRegistrar:
                          if key in self.pose_index and self.pose_index[key] is not None), None)
             if pose is None:
                 pose = embedded_photo_pose(raw, self.target_crs)
+            elif pose is not None:
+                self.pose_summary["matched_pose_records"] = int(self.pose_summary.get("matched_pose_records", 0)) + 1
             pose_pixel = self._camera_pixel(pose) if pose else None
             last_error = "No reliable image feature transform was found."
             if pose_pixel is not None:

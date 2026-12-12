@@ -43,6 +43,13 @@ class CreateRunRequest(BaseModel):
     model_id: str | None = None
 
 
+class DetectionEditRequest(BaseModel):
+    """Reviewer class and four-corner OBB edit in original source-image pixels."""
+    asset_path: str = Field(min_length=1, max_length=4096)
+    class_index: int = Field(ge=0, le=40)
+    polygon: list[list[float]] = Field(min_length=4, max_length=4)
+
+
 class ReviewDecisionRequest(BaseModel):
     status: str = Field(pattern="^(confirmed|rejected|needs_review|unclassified)$")
     notes: str = Field(default="", max_length=1000)
@@ -117,6 +124,10 @@ class MakeDatasetRequest(BaseModel):
     map_selected_classes_to_hotspot: bool = False
 
 
+class ModuleFootprintsInspectRequest(BaseModel):
+    path: str = Field(min_length=1, max_length=4096)
+
+
 class SettingsPatch(BaseModel):
     values: dict[str, dict[str, Any]]
 
@@ -130,10 +141,25 @@ class UIStatePatch(BaseModel):
 
 
 class ModuleDimensionSet(BaseModel):
-    """Physical dimensions for one photovoltaic module family; canonical unit is millimetres."""
+    """Physical module width and height in metres; legacy millimetre keys are accepted."""
     name: str = Field(min_length=1, max_length=80)
-    length_mm: float = Field(ge=50, le=10000)
-    height_mm: float = Field(ge=50, le=10000)
+    width_m: float | None = Field(default=None, ge=0.05, le=10.0)
+    height_m: float | None = Field(default=None, ge=0.05, le=10.0)
+    length_mm: float | None = Field(default=None, ge=50, le=10000)
+    height_mm: float | None = Field(default=None, ge=50, le=10000)
+
+    def normalized_dimensions(self) -> dict[str, Any]:
+        """Return canonical metre values, upgrading existing millimetre clients."""
+        width = self.width_m if self.width_m is not None else (
+            self.length_mm / 1000.0 if self.length_mm is not None else None
+        )
+        height = self.height_m if self.height_m is not None else (
+            self.height_mm / 1000.0 if self.height_mm is not None else None
+        )
+        if (width is None or height is None or not math.isfinite(width) or not math.isfinite(height)
+                or not 0.05 <= width <= 10.0 or not 0.05 <= height <= 10.0):
+            raise ValueError("Module width and height must be finite values between 0.05 m and 10 m")
+        return {"name": self.name.strip(), "width_m": float(width), "height_m": float(height)}
 
 
 class DetectRequest(BaseModel):
@@ -146,6 +172,7 @@ class DetectRequest(BaseModel):
     use_module_dimensions: bool = False
     multiple_module_dimensions: bool = False
     module_dimensions: list[ModuleDimensionSet] = Field(default_factory=list, max_length=20)
+    module_footprints_path: str | None = Field(default=None, max_length=2048)
     conf: float = Field(default=0.25, ge=0.01, le=1.0)
     iou: float = Field(default=0.45, ge=0.05, le=1.0)
 
@@ -251,6 +278,39 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
             raise SettingsError("RunsDir must remain inside the selected installation folder") from exc
 
     store = SQLiteStore(database_path)
+    # Cache validated footprint catalogs across inference and later reviewer edits.
+    # File size/mtime fingerprints invalidate changed GeoJSON and Shapefile sidecars.
+    module_catalog_cache: dict[tuple[Any, ...], Any] = {}
+    module_catalog_cache_lock = threading.RLock()
+
+    def get_module_catalog(source_path: str | Path, target_crs: str):
+        from .module_association import load_module_catalog
+        candidate = Path(source_path).expanduser()
+        if candidate.is_symlink():
+            raise ValueError("Module-footprint source cannot be a symbolic link.")
+        resolved = candidate.resolve(strict=True)
+        fingerprint_paths = [resolved]
+        if resolved.suffix.lower() == ".shp":
+            fingerprint_paths.extend(resolved.with_suffix(ext) for ext in (".shx", ".dbf", ".prj", ".cpg")
+                                     if resolved.with_suffix(ext).exists())
+        fingerprints = []
+        for item in fingerprint_paths:
+            if item.is_symlink() or not item.is_file():
+                raise ValueError(f"Module-footprint source component is not a regular file: {item.name}")
+            stat = item.stat()
+            fingerprints.append((str(item), int(stat.st_size), int(stat.st_mtime_ns)))
+        key = (str(resolved), str(target_crs), tuple(fingerprints))
+        with module_catalog_cache_lock:
+            cached = module_catalog_cache.get(key)
+            if cached is not None:
+                return cached
+        catalog = load_module_catalog(resolved, target_crs)
+        with module_catalog_cache_lock:
+            module_catalog_cache[key] = catalog
+            while len(module_catalog_cache) > 2:
+                module_catalog_cache.pop(next(iter(module_catalog_cache)))
+        return catalog
+
     # In-process daemon jobs cannot be resumed safely after a service restart.
     # Mark them interrupted durably; their completed results remain retrievable.
     recovered_jobs = store.recover_interrupted_jobs() if recover_jobs else 0
@@ -396,6 +456,45 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                 temp_path.unlink(missing_ok=True)
             except OSError:
                 pass
+    def refresh_detection_module_association(job_id: str, detection_id: str) -> dict[str, Any] | None:
+        """Recalculate a detection's module link after a reviewer changes its OBB."""
+        job = store.get_job(job_id)
+        if not job or job.get("kind") != "inference" or job.get("status") != "completed":
+            return None
+        request_record = job.get("request") or {}
+        footprint_path = request_record.get("module_footprints_path")
+        if not footprint_path:
+            return None
+        result = job.get("result") or {}
+        target_asset = None
+        target_detection = None
+        for asset in result.get("assets") or []:
+            if not isinstance(asset, dict):
+                continue
+            detection = next((item for item in asset.get("detections") or []
+                              if isinstance(item, dict) and str(item.get("id") or "") == detection_id), None)
+            if detection is not None:
+                target_asset, target_detection = asset, detection
+                break
+        if target_asset is None or target_detection is None:
+            return None
+        if target_asset.get("coordinate_space") != "georeferenced":
+            # Raw-frame detections inherit the authoritative association from the
+            # corresponding registered map detection. Their pixel OBB is not a map OBB.
+            return target_detection.get("module_association")
+
+        try:
+            from .module_association import associate_detection
+            catalog = get_module_catalog(footprint_path, str(target_asset.get("crs") or ""))
+            association = associate_detection(target_detection, catalog, target_asset.get("transform"))
+        except Exception as exc:
+            association = {
+                "state": "error", "reason": f"module_association_recalculation_failed: {type(exc).__name__}: {exc}",
+                "module_id": None, "footprint_crs": str(target_asset.get("crs") or ""),
+            }
+        store.update_detection_module_association(job_id, detection_id, association)
+        return association
+
     app.include_router(build_annotation_router())
     app.include_router(build_label_router())
 
@@ -541,6 +640,27 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
         return {"status": "ok", "profile": "solar_pv_qc_full_taxonomy_v1", "class_count": 41,
                 "storage": "sqlite", "schema_version": SCHEMA_VERSION, "recovered_interrupted_jobs": recovered_jobs}
 
+    @app.get("/api/v1/system/onnx-providers")
+    def onnx_provider_status() -> dict[str, Any]:
+        """Report ONNX Runtime providers detected in this installation."""
+        configured = str(settings.get().get("DETECTION", {}).get("Provider", "CPUExecutionProvider"))
+        try:
+            import onnxruntime as ort
+            available = list(ort.get_available_providers())
+            return {
+                "runtime_installed": True, "runtime_version": getattr(ort, "__version__", None),
+                "available_providers": available, "configured_provider": configured,
+                "configured_provider_available": configured == "auto" or configured in available,
+                "directml_available": "DmlExecutionProvider" in available,
+                "cpu_available": "CPUExecutionProvider" in available,
+                "note": "Provider detection reports runtime availability only. Validate numerical parity on the target device before production use.",
+            }
+        except ImportError:
+            return {"runtime_installed": False, "runtime_version": None,
+                    "available_providers": [], "configured_provider": configured,
+                    "configured_provider_available": False, "directml_available": False,
+                    "cpu_available": False, "note": "Install the ONNX inference runtime before selecting an ONNX provider."}
+
     @app.get("/api/v1/projects")
     def list_projects() -> list[dict[str, Any]]:
         return store.list_projects()
@@ -649,6 +769,68 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
         except StoreError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    @app.post("/api/v1/detections/{detection_id}/exclude")
+    def exclude_detection(detection_id: str) -> dict[str, Any]:
+        """Exclude a false detection from normal review exports without deleting its history."""
+        try:
+            return store.set_detection_excluded(detection_id, True)
+        except StoreError as exc:
+            raise HTTPException(status_code=404 if str(exc).startswith("Unknown detection") else 422, detail=str(exc)) from exc
+
+    @app.post("/api/v1/detections/{detection_id}/undo")
+    def undo_detection_action(detection_id: str) -> dict[str, Any]:
+        """Restore the last review, exclusion, class or OBB action for one detection."""
+        try:
+            context = store.get_detection_inference_context(detection_id)
+            result = store.undo_last_detection_action(detection_id)
+            restored = result.get("restored") or {}
+            if restored.get("class_index") is not None:
+                from .config import load_class_map
+                entry = load_class_map().model_by_index.get(int(restored["class_index"]))
+                if entry:
+                    restored["class_name"] = entry["name"]
+                    restored["class_display_name"] = entry["display_name"]
+                    result["restored"] = restored
+            if context:
+                association = refresh_detection_module_association(context["job_id"], detection_id)
+                if association is not None:
+                    result["module_id"] = association.get("module_id")
+                    result["module_association"] = association
+            return result
+        except StoreError as exc:
+            message = str(exc)
+            raise HTTPException(status_code=404 if message.startswith("Unknown detection") else 422, detail=message) from exc
+
+    @app.post("/api/v1/detect/{job_id}/detections/{detection_id}/edit")
+    def edit_detection(job_id: str, detection_id: str, request: DetectionEditRequest) -> dict[str, Any]:
+        """Persist class reclassification and OBB geometry edits for one source image."""
+        from .config import load_class_map
+
+        class_map = load_class_map()
+        class_entry = class_map.model_by_index.get(int(request.class_index))
+        if class_entry is None:
+            raise HTTPException(status_code=422, detail="The selected class is not in the canonical 41-class taxonomy.")
+        try:
+            result = store.edit_detection_geometry_and_class(
+                job_id=job_id,
+                detection_id=detection_id,
+                asset_path=request.asset_path,
+                class_index=int(request.class_index),
+                class_id=int(class_entry["class_id"]),
+                class_name=str(class_entry["name"]),
+                class_display_name=str(class_entry["display_name"]),
+                polygon=request.polygon,
+            )
+            association = refresh_detection_module_association(job_id, detection_id)
+            if association is not None:
+                result["module_id"] = association.get("module_id")
+                result["module_association"] = association
+            return result
+        except StoreError as exc:
+            message = str(exc)
+            status_code = 404 if message.startswith("Unknown detection") else 422
+            raise HTTPException(status_code=status_code, detail=message) from exc
+
     @app.get("/api/v1/runs/{run_id}/lineage")
     def get_run_lineage(run_id: str) -> dict[str, Any]:
         lineage = store.get_run_lineage(run_id)
@@ -661,9 +843,11 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
         run_id: str,
         limit: int = Query(default=50000, ge=1, le=50000),
         include_retired: bool = Query(default=False),
+        include_excluded: bool = Query(default=False),
     ) -> list[dict[str, Any]]:
         try:
-            return store.list_detections(run_id, limit=limit, include_retired=include_retired)
+            return store.list_detections(run_id, limit=limit, include_retired=include_retired,
+                                         include_excluded=include_excluded)
         except Exception as exc:
             raise HTTPException(status_code=422, detail=f"Could not retrieve run detections: {exc}") from exc
 
@@ -942,12 +1126,16 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
             environment["SOLARPV_HOME"] = str(app_home)
             existing_pythonpath = environment.get("PYTHONPATH", "")
             environment["PYTHONPATH"] = str(package_root) + (os.pathsep + existing_pythonpath if existing_pythonpath else "")
-            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+            creationflags = (
+                getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                if os.name == "nt" else 0
+            )
             with worker_log.open("a", encoding="utf-8") as log_handle:
                 process = subprocess.Popen(
                     [sys.executable, str(worker_script), "--context", str(context_path)],
-                    cwd=str(package_root), env=environment, stdout=log_handle, stderr=subprocess.STDOUT,
-                    creationflags=creationflags,
+                    cwd=str(package_root), env=environment, stdin=subprocess.DEVNULL,
+                    stdout=log_handle, stderr=subprocess.STDOUT, creationflags=creationflags,
+                    start_new_session=(os.name != "nt"), close_fds=True,
                 )
                 store.attach_worker_process(
                     job_id, "training_process", process.pid, process_identity_for_pid(process.pid),
@@ -1747,6 +1935,15 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
         except DialogUnavailable as exc:
             raise HTTPException(status_code=500, detail=f"Browse dialog failed: {exc}") from exc
 
+    @app.post("/api/v1/system/module-footprints/inspect")
+    def inspect_module_footprints(request: ModuleFootprintsInspectRequest) -> dict[str, Any]:
+        """Validate an individual-PV-module polygon layer before starting inference."""
+        try:
+            from .module_association import inspect_module_footprint_file
+            return inspect_module_footprint_file(request.path)
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"Module-footprint layer is invalid: {exc}") from exc
+
     @app.get("/api/v1/system/folder-path")
     def get_application_folder_path() -> dict[str, Any]:
         return {"path": str(app_home), "restart_required": False}
@@ -2025,6 +2222,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                 raw_batch_size = int(detection_settings.get("RawBatchSize", 8))
                 raw_workers = int(detection_settings.get("RawLoadWorkers", 4))
                 tile_batch_size = int(detection_settings.get("TileBatchSize", 8))
+                onnx_provider = str(detection_settings.get("Provider", "CPUExecutionProvider"))
                 if max_det < 1:
                     raise ValueError("Maximum detections per tile must be at least 1")
                 if not 1 <= raw_batch_size <= 32:
@@ -2038,7 +2236,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                     str(Path(request.weights_path).expanduser().resolve()) if request.weights_path else "<default-model>",
                     (Path(request.weights_path).expanduser().stat().st_mtime_ns,
                      Path(request.weights_path).expanduser().stat().st_size) if request.weights_path else None,
-                    str(device), tile_height, tile_width, max_det,
+                    str(device), tile_height, tile_width, max_det, onnx_provider,
                 )
                 with app.state.inference_adapter_lock:
                     cache = app.state.inference_adapter_cache
@@ -2050,6 +2248,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                             adapter = ONNXRuntimeOBBAdapter(
                                 request.weights_path, class_map=cmap,
                                 prefer_cuda=str(device).lower() not in {"cpu", "mps"},
+                                execution_provider=onnx_provider,
                                 max_det=max_det,
                             )
                             provider_selection = adapter.load()
@@ -2177,8 +2376,82 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                             image_detection["canonical_review_detection_id"] = canonical_id
                         else:
                             image_detection["canonical_review_detection_id"] = image_detection.get("id")
+
+                # Associate detections only against real module polygons supplied by
+                # the operator. Physical dimensions are never used to fabricate a
+                # footprint or stretch a detector polygon. Raw-frame records inherit
+                # the matched module ID from their canonical map detection.
+                module_association_summaries = []
+                if request.module_footprints_path:
+                    from .module_association import associate_asset_detections
+                    catalog_cache = {}
+                    canonical_module_associations = {}
+                    for map_asset in assets:
+                        if map_asset.get("coordinate_space") != "georeferenced":
+                            continue
+                        target_crs = str(map_asset.get("crs") or "")
+                        if not target_crs:
+                            association_summary = {
+                                "status": "skipped", "reason": "georeferenced_asset_has_no_crs",
+                                "matched": 0, "unmatched": 0, "ambiguous": 0,
+                                "errors": len(map_asset.get("detections") or []),
+                            }
+                            for map_detection in map_asset.get("detections") or []:
+                                map_detection["module_association"] = {
+                                    "state": "error", "reason": "georeferenced_asset_has_no_crs",
+                                    "module_id": None,
+                                }
+                                map_detection["module_id"] = None
+                        else:
+                            try:
+                                if target_crs not in catalog_cache:
+                                    catalog_cache[target_crs] = get_module_catalog(request.module_footprints_path, target_crs)
+                                association_summary = associate_asset_detections(map_asset, catalog_cache[target_crs])
+                            except Exception as association_exc:
+                                # Association is optional and must never discard valid detector results.
+                                reason = f"module_footprint_association_failed: {type(association_exc).__name__}: {association_exc}"
+                                association_summary = {
+                                    "status": "error", "reason": reason,
+                                    "matched": 0, "unmatched": 0, "ambiguous": 0,
+                                    "errors": len(map_asset.get("detections") or []),
+                                    "footprint_source": Path(request.module_footprints_path).name,
+                                    "analysis_crs": target_crs,
+                                }
+                                for map_detection in map_asset.get("detections") or []:
+                                    map_detection["module_association"] = {
+                                        "state": "error", "reason": reason, "module_id": None,
+                                        "footprint_crs": target_crs,
+                                    }
+                                    map_detection["module_id"] = None
+                        association_summary["asset_id"] = map_asset.get("asset_id")
+                        map_asset["module_association"] = association_summary
+                        module_association_summaries.append(association_summary)
+                        for map_detection in map_asset.get("detections") or []:
+                            detection_id = str(map_detection.get("id") or "")
+                            if detection_id:
+                                canonical_module_associations[detection_id] = map_detection.get("module_association")
+                    for image_asset in image_detection_assets:
+                        for image_detection in image_asset.get("detections") or []:
+                            canonical_id = str(image_detection.get("canonical_review_detection_id") or "")
+                            association = canonical_module_associations.get(canonical_id)
+                            if association is not None:
+                                image_detection["module_association"] = dict(association)
+                                image_detection["module_id"] = association.get("module_id")
+                            else:
+                                # An unregistered/raw-only frame has no defensible map-space
+                                # polygon, so explicitly leave its module identity unmatched.
+                                image_detection["module_association"] = {
+                                    "state": "unmatched",
+                                    "reason": "raw_image_has_no_registered_map_detection",
+                                    "module_id": None,
+                                }
+                                image_detection["module_id"] = None
+                    if not module_association_summaries:
+                        module_association_summaries.append({
+                            "status": "skipped", "reason": "no_georeferenced_detection_assets"
+                        })
                 module_dimensions_enabled = bool(request.use_module_dimensions)
-                module_dimension_payload = ([item.model_dump() for item in request.module_dimensions]
+                module_dimension_payload = ([item.normalized_dimensions() for item in request.module_dimensions]
                                              if module_dimensions_enabled else [])
                 for asset_result in assets:
                     asset_result["module_dimensions_enabled"] = module_dimensions_enabled
@@ -2202,6 +2475,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                                     "module_dimensions_enabled": module_dimensions_enabled,
                                     "multiple_module_dimensions": bool(request.multiple_module_dimensions),
                                     "module_dimensions": module_dimension_payload,
+                                    "module_footprints_path": request.module_footprints_path,
+                                    "module_association": module_association_summaries,
                                     "asset_count": len(assets), "tile_count": total_tiles,
                                     "detection_count": total_detections,
                                     "coordinate_space": coordinate_spaces[0] if len(coordinate_spaces) == 1 else "mixed",
@@ -2217,6 +2492,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                                     "error": "; ".join(errors) if errors else None}
                 image_zip_descriptor = None
                 image_zip_error = None
+                image_zip_metadata = {}
                 if image_detection_assets and raw_source_root is not None:
                     try:
                         from .export import create_image_detection_zip
@@ -2241,12 +2517,15 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                         archive_path = export_dir / storage_name
                         image_zip_metadata = {
                             "job_id": job_id, "run_id": run_id, "project_id": project_id,
+                            "archive_root_name": safe_base,
                             "inference_mode": mode.value,
                             "source_orthomosaic": Path(request.asset_path).name if request.asset_path else None,
                             "source_images_folder": raw_source_root.name,
                             "module_dimensions_enabled": module_dimensions_enabled,
                             "module_dimensions": module_dimension_payload,
-                            "module_dimension_unit": "mm",
+                            "module_dimension_unit": "m",
+                            "module_footprints_source": Path(request.module_footprints_path).name if request.module_footprints_path else None,
+                            "module_association_enabled": bool(request.module_footprints_path),
                             "option2_policy": ("raw_image_pixel_detections_preserved; mapped detections also represented in primary map; orthomosaic is gap-fill only"
                                                if mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK else "standalone raw-image batch"),
                         }
@@ -2282,6 +2561,12 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                     except Exception as archive_exc:
                         image_zip_error = f"Image-detection ZIP could not be prepared: {type(archive_exc).__name__}: {archive_exc}"
                         logging.exception("Could not create image-detection ZIP for inference job %s", job_id)
+                if image_detection_assets and raw_source_root is not None:
+                    # Keep pixel-space evidence and the source root so review edits can
+                    # rebuild the annotated JPEG ZIP instead of leaving a stale first-run archive.
+                    completed_result["image_detection_assets"] = image_detection_assets
+                    completed_result["image_zip_source_root"] = str(raw_source_root)
+                    completed_result["image_zip_metadata"] = image_zip_metadata
                 if image_zip_descriptor is not None:
                     completed_result["image_detection_zip"] = image_zip_descriptor
                 if image_zip_error:
@@ -2443,8 +2728,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=f"Unknown inference mode: {request.mode}") from exc
 
-        # Module dimensions are optional in this release, but when enabled the
-        # complete dimension profile is validated before creating a persistent run.
+        # Module dimensions are optional in this release; enabled profiles use canonical metres
+        # and are normalized before creating a persistent inference run.
         dimension_sets = request.module_dimensions
         if request.use_module_dimensions:
             expected_minimum = 2 if request.multiple_module_dimensions else 1
@@ -2454,16 +2739,25 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                            if request.multiple_module_dimensions else
                            "Enter exactly one module length and height, or enable multiple dimension sets.")
                 raise HTTPException(status_code=422, detail=message)
-            for item in dimension_sets:
-                item.name = item.name.strip()
-            names = [item.name.casefold() for item in dimension_sets]
+            try:
+                module_dimension_payload = [item.normalized_dimensions() for item in dimension_sets]
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            names = [item["name"].casefold() for item in module_dimension_payload]
             if any(not name for name in names) or len(names) != len(set(names)):
                 raise HTTPException(status_code=422, detail="Module dimension set names must be non-empty and unique.")
-            for item in dimension_sets:
-                if not all(math.isfinite(value) for value in (item.length_mm, item.height_mm)):
-                    raise HTTPException(status_code=422, detail="Module dimensions must be finite positive millimetre values.")
         elif request.multiple_module_dimensions or dimension_sets:
             raise HTTPException(status_code=422, detail="Module dimensions were supplied while the module-dimensions toggle is disabled.")
+
+        if request.module_footprints_path:
+            if mode == InferenceMode.STANDALONE_THERMAL_BATCH:
+                raise HTTPException(status_code=422, detail="Module-footprint association requires a georeferenced orthomosaic workflow.")
+            try:
+                from .module_association import inspect_module_footprint_file, ModuleAssociationError
+                module_source_info = inspect_module_footprint_file(request.module_footprints_path)
+                request.module_footprints_path = module_source_info["source_path"]
+            except Exception as exc:
+                raise HTTPException(status_code=422, detail=f"Module-footprint layer is invalid: {exc}") from exc
 
         raw_paths: list[Path] = []
         if mode == InferenceMode.ORTHOMOSAIC_ONLY:
@@ -2559,12 +2853,16 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
         worker_env["PYTHONPATH"] = package_root + (os.pathsep + existing_pythonpath if existing_pythonpath else "")
         try:
             with worker_log_path.open("ab") as worker_log:
+                creationflags = (
+                    getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                    if os.name == "nt" else 0
+                )
                 process = subprocess.Popen(
                     [sys.executable, "-m", "thermoai.inference_worker",
                      "--database", str(database_path), "--job-id", job_id],
-                    cwd=package_root, env=worker_env,
-                    stdin=subprocess.DEVNULL, stdout=worker_log, stderr=subprocess.STDOUT,
-                    close_fds=(os.name != "nt"),
+                    cwd=package_root, env=worker_env, stdin=subprocess.DEVNULL,
+                    stdout=worker_log, stderr=subprocess.STDOUT, close_fds=True,
+                    creationflags=creationflags, start_new_session=(os.name != "nt"),
                 )
         except OSError as exc:
             store.update_job(job_id, status="failed", phase="worker_start_failed",
@@ -2602,6 +2900,110 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
         if persisted is None or persisted.get("kind") != "inference":
             raise HTTPException(status_code=404, detail="Inference job not found.")
         return persisted
+
+    @app.post("/api/v1/detect/{job_id}/refresh-image-zip")
+    def refresh_reviewed_image_detection_zip(job_id: str) -> dict[str, Any]:
+        """Rebuild the image archive using current persisted class, geometry, review and exclusion state."""
+        from .config import load_class_map
+        from .export import ExportError, create_image_detection_zip
+
+        job = store.get_job(job_id)
+        if job is None or job.get("kind") != "inference":
+            raise HTTPException(status_code=404, detail="Inference job not found.")
+        if job.get("status") != "completed" or not isinstance(job.get("result"), dict):
+            raise HTTPException(status_code=409, detail="The reviewed image ZIP is available after inference completes.")
+        result = job["result"]
+        image_assets = result.get("image_detection_assets")
+        source_root_value = result.get("image_zip_source_root")
+        metadata = dict(result.get("image_zip_metadata") or {})
+        if not isinstance(image_assets, list) or not image_assets or not source_root_value:
+            raise HTTPException(status_code=409, detail="This inference run has no persisted source-image evidence for ZIP regeneration.")
+        detections = {item["id"]: item for item in store.list_detections(
+            str(job.get("run_id") or ""), include_retired=False, include_excluded=True
+        )}
+        class_map = load_class_map()
+        regenerated_assets = []
+        excluded_count = 0
+        for asset in image_assets:
+            if not isinstance(asset, dict):
+                continue
+            cloned = dict(asset)
+            rows = []
+            for detection in asset.get("detections") or []:
+                if not isinstance(detection, dict):
+                    continue
+                canonical_id = str(detection.get("canonical_review_detection_id") or detection.get("id") or "")
+                persisted = detections.get(canonical_id)
+                if persisted and persisted.get("excluded"):
+                    excluded_count += 1
+                    continue
+                item = dict(detection)
+                if persisted:
+                    index = int(persisted["model_index"])
+                    class_info = class_map.model_by_index.get(index)
+                    item.update({
+                        "class_index": index, "class_id": int(persisted["class_id"]),
+                        "review_status": persisted["review_status"], "notes": persisted.get("notes") or "",
+                        "excluded": False,
+                        "module_id": persisted.get("module_id"),
+                        "module_association": persisted.get("module_association"),
+                    })
+                    if class_info:
+                        item["class_name"] = class_info["name"]
+                        item["class_display_name"] = class_info["display_name"]
+                rows.append(item)
+            cloned["detections"] = rows
+            if rows:
+                regenerated_assets.append(cloned)
+        if not regenerated_assets:
+            raise HTTPException(status_code=409, detail="All source-image detections are excluded; there is nothing left to annotate in the ZIP.")
+
+        export_dir = app_home / "projects" / str(job["project_id"]) / "exports"
+        export_dir.mkdir(parents=True, exist_ok=True)
+        previous = dict(result.get("image_detection_zip") or {})
+        previous_name = Path(str(previous.get("storage_name") or f"{job_id[:12]}_image_detections.zip")).stem
+        storage_name = f"{previous_name}_reviewed_{uuid.uuid4().hex[:8]}.zip"
+        archive_path = export_dir / storage_name
+        try:
+            archive_result = create_image_detection_zip(
+                regenerated_assets, source_root=source_root_value,
+                anomaly_output_folder=(result.get("anomaly_output_folder") or None),
+                output_path=archive_path, archive_root_name=str(metadata.get("archive_root_name") or previous_name),
+                metadata={**metadata, "reviewed_export": True,
+                          "excluded_detection_count": excluded_count,
+                          "reviewed_from_job": job_id},
+                class_map=class_map,
+            )
+            export_id = store.register_export(
+                str(job["project_id"]), "image_detection_zip", archive_path,
+                run_id=job.get("run_id"), job_id=job_id, sha256=archive_result["sha256"],
+                metadata={"file_name": archive_result["file_name"],
+                          "image_count": archive_result["image_count"],
+                          "annotated_image_count": archive_result["annotated_image_count"],
+                          "detection_count": archive_result["detection_count"],
+                          "excluded_detection_count": excluded_count, "reviewed": True},
+            )
+        except (ExportError, StoreError, OSError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=f"Could not regenerate the reviewed image ZIP: {exc}") from exc
+        descriptor = {
+            "export_id": export_id, "file_name": archive_result["file_name"],
+            "storage_name": storage_name,
+            "download_url": f"/api/v1/detect/{job_id}/export-image-zip",
+            "image_count": archive_result["image_count"],
+            "annotated_image_count": archive_result["annotated_image_count"],
+            "metadata_inventory_count": archive_result["metadata_inventory_count"],
+            "detection_count": archive_result["detection_count"],
+            "omitted_image_count": archive_result["omitted_image_count"],
+            "sha256": archive_result["sha256"],
+            "file_size_bytes": archive_result["file_size_bytes"],
+            "reviewed": True, "excluded_detection_count": excluded_count,
+        }
+        result["image_detection_assets"] = image_assets
+        result["image_detection_zip"] = descriptor
+        result.pop("image_detection_zip_error", None)
+        store.update_job(job_id, result=result, phase="completed",
+                         message="Inference completed; reviewed image ZIP refreshed.")
+        return descriptor
 
     @app.get("/api/v1/detect/{job_id}/export-image-zip")
     def download_image_detection_zip(job_id: str):
@@ -2665,7 +3067,11 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                 detection_payload["source_image"] = original.get("source_image")
                 detection_payload["review_status"] = original.get("review_status", "needs_review")
                 detection_payload["notes"] = original.get("notes", "")
-                submitted_detections.append(detection_payload)
+                detection_payload["excluded"] = bool(original.get("excluded", False))
+                detection_payload["module_id"] = original.get("module_id")
+                detection_payload["module_association"] = original.get("module_association")
+                if not detection_payload["excluded"]:
+                    submitted_detections.append(detection_payload)
             export_assets.append({
                 "asset_id": asset_id,
                 "asset_path": stored.get("asset_path"),
@@ -2684,7 +3090,10 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                 "module_dimensions_enabled": bool(request_record.get("use_module_dimensions", False)),
                 "multiple_module_dimensions": bool(request_record.get("multiple_module_dimensions", False)),
                 "module_dimensions": request_record.get("module_dimensions", []) or [],
-                "module_dimension_unit": "mm",
+                "module_dimension_unit": "m",
+                "module_association_enabled": bool(request_record.get("module_footprints_path")),
+                "module_footprints_source": (Path(request_record["module_footprints_path"]).name
+                                             if request_record.get("module_footprints_path") else None),
             }
             payload = build_inference_geojson(
                 export_assets, class_map=load_class_map(), metadata=module_dimension_metadata

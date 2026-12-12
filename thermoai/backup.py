@@ -185,8 +185,6 @@ def _validate_archive(archive_path: Path) -> dict[str, Any]:
             names = [info.filename for info in infos]
             if len(names) != len(set(names)):
                 raise BackupError("Backup contains duplicate archive entries.")
-            if not names or set(names) - ALLOWED_MEMBERS or "manifest.json" not in names or DB_NAME not in names:
-                raise BackupError("Backup contains missing or unsupported archive entries.")
             total_uncompressed = 0
             for info in infos:
                 name = info.filename
@@ -202,6 +200,8 @@ def _validate_archive(archive_path: Path) -> dict[str, Any]:
                 if info.file_size > member_limit:
                     raise BackupError(f"Backup member is too large: {name}")
                 total_uncompressed += info.file_size
+            if not names or set(names) - ALLOWED_MEMBERS or "manifest.json" not in names or DB_NAME not in names:
+                raise BackupError("Backup contains missing or unsupported archive entries.")
             if total_uncompressed > MAX_MEMBER_BYTES:
                 raise BackupError("Backup expands beyond the allowed total size.")
             try:

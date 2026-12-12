@@ -16,6 +16,8 @@ class ProviderSelection:
     provider: str
     available: tuple[str, ...]
     fallback_reason: str | None = None
+    requested_provider: str = "auto"
+    session_providers: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -25,12 +27,37 @@ class RawInference:
 
 
 class ONNXDetector:
-    def __init__(self, model_path: str | Path, *, prefer_cuda: bool = True, intra_op_threads: int | None = None):
+    VALID_PROVIDERS = {"auto", "CPUExecutionProvider", "CUDAExecutionProvider", "DmlExecutionProvider"}
+
+    def __init__(
+        self, model_path: str | Path, *, prefer_cuda: bool = True,
+        execution_provider: str | None = None, intra_op_threads: int | None = None,
+    ):
         self.model_path = Path(model_path)
-        self.prefer_cuda = prefer_cuda
+        self.prefer_cuda = bool(prefer_cuda)
+        self.execution_provider = str(execution_provider or ("auto" if prefer_cuda else "CPUExecutionProvider"))
+        if self.execution_provider not in self.VALID_PROVIDERS:
+            raise DetectorError(
+                f"Unsupported ONNX execution provider {self.execution_provider!r}; "
+                f"choose one of {', '.join(sorted(self.VALID_PROVIDERS))}."
+            )
         self.intra_op_threads = intra_op_threads
         self.session = None
         self.selection: ProviderSelection | None = None
+
+    @staticmethod
+    def _session_options(ort: Any, provider: str, threads: int | None) -> Any:
+        options = ort.SessionOptions()
+        if threads is not None:
+            if isinstance(threads, bool) or int(threads) < 1:
+                raise DetectorError("intra_op_threads must be a positive integer")
+            options.intra_op_num_threads = int(threads)
+        # DirectML requires sequential execution and disables ORT's memory pattern
+        # planner; these options are harmless for the CPU fallback.
+        options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        if provider == "DmlExecutionProvider":
+            options.enable_mem_pattern = False
+        return options
 
     def load(self) -> ProviderSelection:
         if not self.model_path.is_file():
@@ -42,28 +69,127 @@ class ONNXDetector:
         available = tuple(ort.get_available_providers())
         if "CPUExecutionProvider" not in available:
             raise DetectorError("ONNX Runtime CPUExecutionProvider is required")
-        provider = "CUDAExecutionProvider" if self.prefer_cuda and "CUDAExecutionProvider" in available else "CPUExecutionProvider"
-        fallback = None if provider == "CUDAExecutionProvider" or not self.prefer_cuda else "CUDAExecutionProvider unavailable; using CPU"
-        options = ort.SessionOptions()
-        if self.intra_op_threads is not None:
-            if self.intra_op_threads < 1:
-                raise DetectorError("intra_op_threads must be positive")
-            options.intra_op_num_threads = int(self.intra_op_threads)
-        options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-        try:
-            self.session = ort.InferenceSession(str(self.model_path), sess_options=options, providers=[provider, "CPUExecutionProvider"] if provider != "CPUExecutionProvider" else [provider])
-        except Exception as exc:
+
+        requested = self.execution_provider
+        if requested == "auto":
+            preference = ["CUDAExecutionProvider", "DmlExecutionProvider", "CPUExecutionProvider"]
+        else:
+            preference = [requested, "CPUExecutionProvider"]
+        candidates = list(dict.fromkeys(name for name in preference if name in available))
+        if "CPUExecutionProvider" not in candidates:
+            candidates.append("CPUExecutionProvider")
+        if requested != "auto" and requested not in available:
+            fallback_notes = [f"Requested provider {requested} is unavailable; using CPU."]
+        else:
+            fallback_notes = []
+
+        def create(provider: str):
+            options = self._session_options(ort, provider, self.intra_op_threads)
+            providers = [provider]
             if provider != "CPUExecutionProvider":
-                try:
-                    self.session = ort.InferenceSession(str(self.model_path), sess_options=options, providers=["CPUExecutionProvider"])
-                    provider = "CPUExecutionProvider"
-                    fallback = f"Accelerator session failed: {exc}"
-                except Exception as cpu_exc:
-                    raise DetectorError(f"Unable to load ONNX model on CPU or accelerator: {cpu_exc}") from cpu_exc
-            else:
-                raise DetectorError(f"Unable to load ONNX model: {exc}") from exc
-        self.selection = ProviderSelection(provider, available, fallback)
+                providers.append("CPUExecutionProvider")
+            return ort.InferenceSession(str(self.model_path), sess_options=options, providers=providers)
+
+        self.session = None
+        selected = "CPUExecutionProvider"
+        active: tuple[str, ...] = ()
+        for provider in candidates:
+            try:
+                candidate_session = create(provider)
+                candidate_active = tuple(candidate_session.get_providers()) if hasattr(candidate_session, "get_providers") else (provider,)
+                if provider not in candidate_active:
+                    raise RuntimeError(f"provider not active in created session: {candidate_active}")
+                self.session = candidate_session
+                selected = provider
+                active = candidate_active
+                if provider != candidates[0] and provider != "CPUExecutionProvider":
+                    fallback_notes.append(f"Preferred accelerator failed; selected {provider}.")
+                break
+            except Exception as provider_error:
+                fallback_notes.append(f"{provider} initialization failed: {provider_error}")
+                if provider == "CPUExecutionProvider":
+                    raise DetectorError(f"Unable to load ONNX model on CPU: {provider_error}") from provider_error
+        if self.session is None:
+            detail = "; ".join(fallback_notes) or "No usable ONNX Runtime provider was found."
+            raise DetectorError(f"Unable to load ONNX model: {detail}")
+        fallback = "; ".join(fallback_notes) if fallback_notes else None
+
+        self.selection = ProviderSelection(
+            provider=selected, available=available, fallback_reason=fallback,
+            requested_provider=requested, session_providers=active,
+        )
         return self.selection
+
+    def validate_provider_parity(
+        self, batch: np.ndarray, providers: tuple[str, ...] | list[str] | None = None,
+        *, rtol: float = 1e-3, atol: float = 1e-4,
+    ) -> dict[str, Any]:
+        """Compare raw ONNX outputs across installed providers on one identical batch.
+
+        This is a diagnostic gate, not a substitute for site-level detection parity.
+        Any provider that is unavailable or fails session creation is reported as
+        skipped; every compared output must match shape and satisfy the tolerances.
+        """
+        if not self.model_path.is_file():
+            raise DetectorError(f"Model file does not exist: {self.model_path}")
+        arr = np.asarray(batch)
+        if arr.ndim != 4 or arr.shape[1] != 3 or arr.dtype != np.float32 or not np.isfinite(arr).all():
+            raise DetectorError("Parity batch must be finite float32 with shape (N,3,H,W)")
+        if not np.isfinite([rtol, atol]).all() or rtol < 0 or atol < 0:
+            raise DetectorError("Parity tolerances must be finite and non-negative")
+        try:
+            import onnxruntime as ort
+        except ImportError as exc:
+            raise DetectorError("onnxruntime is not installed") from exc
+        available = tuple(ort.get_available_providers())
+        requested = tuple(providers or ("CPUExecutionProvider", "CUDAExecutionProvider", "DmlExecutionProvider"))
+        reference: list[np.ndarray] | None = None
+        reference_provider: str | None = None
+        reports: list[dict[str, Any]] = []
+        for provider in dict.fromkeys(requested):
+            if provider not in available:
+                reports.append({"provider": provider, "status": "skipped", "reason": "provider unavailable"})
+                continue
+            try:
+                session = ort.InferenceSession(
+                    str(self.model_path),
+                    sess_options=self._session_options(ort, provider, self.intra_op_threads),
+                    providers=[provider, "CPUExecutionProvider"] if provider != "CPUExecutionProvider" else [provider],
+                )
+                active = tuple(session.get_providers()) if hasattr(session, "get_providers") else (provider,)
+                if provider not in active:
+                    raise RuntimeError(f"provider not active; session providers={active}")
+                inputs = session.get_inputs()
+                outputs = [item.name for item in session.get_outputs()]
+                values = [np.asarray(v) for v in session.run(outputs, {inputs[0].name: arr})]
+                if reference is None:
+                    reference, reference_provider = values, provider
+                    reports.append({"provider": provider, "status": "reference", "session_providers": list(active)})
+                    continue
+                if len(values) != len(reference):
+                    raise RuntimeError("output tensor count differs from reference")
+                errors = []
+                for index, (actual, expected) in enumerate(zip(values, reference)):
+                    if actual.shape != expected.shape:
+                        raise RuntimeError(f"output {index} shape differs: {actual.shape} != {expected.shape}")
+                    if not np.isfinite(actual).all():
+                        raise RuntimeError(f"output {index} contains non-finite values")
+                    difference = np.abs(actual.astype(np.float64) - expected.astype(np.float64))
+                    max_abs = float(difference.max(initial=0.0))
+                    max_rel = float((difference / np.maximum(np.abs(expected.astype(np.float64)), atol or 1e-12)).max(initial=0.0))
+                    errors.append({"output_index": index, "max_absolute_error": max_abs, "max_relative_error": max_rel})
+                    np.testing.assert_allclose(actual, expected, rtol=rtol, atol=atol)
+                reports.append({"provider": provider, "status": "passed", "reference_provider": reference_provider,
+                                "session_providers": list(active), "outputs": errors})
+            except Exception as exc:
+                reports.append({"provider": provider, "status": "failed", "reason": f"{type(exc).__name__}: {exc}"})
+        compared = [r for r in reports if r["status"] in {"reference", "passed"}]
+        # One provider is only a reference run, not a parity comparison. Require
+        # at least two actual provider sessions before reporting a pass.
+        passed = len(compared) >= 2 and all(r["status"] != "failed" for r in reports)
+        return {"passed": passed, "comparison_count": max(0, len(compared) - 1),
+                "available_providers": list(available), "rtol": rtol, "atol": atol,
+                "reference_provider": reference_provider, "providers": reports}
 
     def input_contract(self) -> dict[str, Any]:
         if self.session is None:
@@ -103,13 +229,15 @@ class ONNXRuntimeOBBAdapter:
     """
 
     def __init__(self, model_path: str | Path, *, class_map: Any,
-                 prefer_cuda: bool = True, max_det: int = 1000,
-                 intra_op_threads: int | None = None):
+                 prefer_cuda: bool = True, execution_provider: str | None = None,
+                 max_det: int = 1000, intra_op_threads: int | None = None):
         self.model_path = Path(model_path).expanduser().resolve()
         self.class_map = class_map
         self.prefer_cuda = bool(prefer_cuda)
+        self.execution_provider = execution_provider
         self.max_det = int(max_det)
         self.detector = ONNXDetector(self.model_path, prefer_cuda=self.prefer_cuda,
+                                     execution_provider=execution_provider,
                                      intra_op_threads=intra_op_threads)
         self.predict_imgsz: tuple[int, int] | None = None
         self.provider_selection: ProviderSelection | None = None

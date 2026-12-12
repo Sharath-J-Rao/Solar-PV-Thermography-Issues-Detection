@@ -43,6 +43,9 @@ jobs:
         run: python -m compileall -q thermoai run_api.py run_training_worker.py
       - name: Run regression suite
         run: python -m pytest -q
+      - name: Run clean-install deployment preflight on Windows
+        if: runner.os == 'Windows'
+        run: python deployment_preflight.py --app-root "$env:GITHUB_WORKSPACE" --app-home "$env:RUNNER_TEMP\solarpv-deployment-preflight"
 
   yolo26-runtime:
     name: Pinned YOLO26-OBB runtime contract

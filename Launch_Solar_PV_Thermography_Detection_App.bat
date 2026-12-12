@@ -1,10 +1,10 @@
 @echo off
 setlocal EnableExtensions
-title Solar PV Thermography Detection App v2.1.10.20
+title Solar PV Thermography Detection App v2.1.10.27
 for %%I in ("%~dp0.") do set "APP_ROOT=%%~fI"
 cd /d "%APP_ROOT%"
-set "APP_VERSION=2.1.10.20"
-set "RUNTIME_DEPS_REV=2"
+set "APP_VERSION=2.1.10.27"
+set "RUNTIME_DEPS_REV=3"
 set "INSTALL_DIR="
 
 rem Resolve only a valid absolute saved folder; reject stale values such as "ECHO is off".
@@ -88,6 +88,8 @@ if not exist "%RUNTIME_MARKER%" goto :install_runtime
 "%PYTHON%" -c "import fastapi,uvicorn,yaml,numpy,shapely,pyproj,rasterio,PIL,cv2,onnxruntime" >nul 2>nul
 if errorlevel 1 goto :install_runtime
 echo       Runtime dependencies are already installed; installation skipped.
+"%PYTHON%" -m pip check
+if errorlevel 1 goto :installfail
 goto :dependencies_ready
 
 :install_runtime
@@ -102,8 +104,11 @@ if errorlevel 1 goto :installfail
 >"%RUNTIME_MARKER%" echo %RUNTIME_DEPS_REV%
 
 :dependencies_ready
+echo [5/6] Running clean-install deployment preflight...
+"%PYTHON%" "%APP_ROOT%\deployment_preflight.py" --app-root "%APP_ROOT%" --app-home "%INSTALL_DIR%"
+if errorlevel 1 goto :preflightfail
 >"%INSTALL_DIR%\installed_app_version.txt" echo %APP_VERSION%
-echo [5/6] Application runtime is ready.
+echo       Application runtime and deployment preflight are ready.
 echo [6/6] Starting Solar PV Thermography Detection App v%APP_VERSION%...
 echo       Saved data folder: %INSTALL_DIR%
 echo       Application log: %INSTALL_DIR%\logs\application.log
@@ -144,6 +149,12 @@ exit /b 1
 echo.
 echo ERROR: Application runtime dependency installation or verification failed.
 echo Review: %INSTALL_DIR%\logs\runtime_dependencies_install.log
+pause
+exit /b 1
+
+:preflightfail
+echo.
+echo ERROR: Deployment preflight failed. Review: %INSTALL_DIR%\logs\deployment_preflight_v2.1.10.27.json
 pause
 exit /b 1
 

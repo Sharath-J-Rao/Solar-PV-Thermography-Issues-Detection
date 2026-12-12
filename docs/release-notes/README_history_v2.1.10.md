@@ -1,6 +1,36 @@
-# Solar PV Thermography Detection App v2.1.10.20
+# Solar PV Thermography Detection App v2.1.10.27
 
-**Current release: v2.1.10.20** (Python >= 3.10, Windows-first launchers, loopback-only API)
+**Current release: v2.1.10.27** (Python >= 3.10, Windows-first launchers, loopback-only API)
+
+This release continues from the recovered and verified `SolarPV_v2.1.10.26.zip` source. It preserves the existing training, inference, review, export and 41-class taxonomy workflows. The default physical module profile is **2.3 m width × 1.1 m height**.
+
+## v2.1.10.27 — automatic PV-module association
+
+- Accept an individual-module polygon vector layer (GeoJSON by default; Shapefile and GeoPackage through the optional Fiona installer).
+- Validate the source file, polygon geometries, unique module identities and source CRS before inference. Reproject module polygons into each orthomosaic CRS and index them spatially.
+- Transform each georeferenced OBB from orthomosaic pixels into map coordinates and associate it by detection-area coverage and centroid containment. Near-tied overlaps remain ambiguous; no module identity is guessed.
+- In Option 2, raw-image detections inherit the module identity only from their canonical, successfully registered map detection. Unregistered raw detections remain in pixel space and unassociated.
+- Persist `module_id` and full association provenance in SQLite and the saved inference result. Recalculate associations after reviewer OBB edits and undo. Include module identity and overlap/status in Detect & Review, CSV/JSON, image ZIP records and GeoJSON properties.
+- Module dimensions remain **2.3 m × 1.1 m** by default and are reference metadata only; they never fabricate footprints or distort detector OBBs.
+- Module association is optional. If the vector layer becomes unavailable or cannot be transformed after preflight, valid detector results are retained and the association is recorded as an error instead of failing the inference job.
+
+## v2.1.10.26 — lifecycle, ONNX runtime, calibration, deployment and security hardening
+
+- **Inference/training lifecycle:** child workers use separate process groups/sessions; restart recovery preserves a worker only when its recorded OS process-creation identity still matches. PID-only legacy records are conservatively marked interrupted. Inference workers remove their cancellation marker after finalization.
+- **ONNX providers:** Global Settings provider selection is now connected to `.onnx` inference. CPU, CUDA, DirectML (`DmlExecutionProvider`) and `auto` selection are supported, with an explicit CPU fallback and a diagnostics endpoint. DirectML is an optional Windows runtime installed with `Install_ONNX_DirectML_Components.bat`.
+- **Provider parity:** `onnx_provider_parity.py` compares raw model outputs across installed providers on one deterministic input tensor and refuses to report success unless at least two providers actually ran. This is a numerical preflight, not proof of detection or site-level parity.
+- **Camera calibration/localization:** calibration paths are scanned without following symlinks; CRS definitions and geographic coordinate ranges are validated; coordinate transformations fail on invalid coordinates; image-feature geometric checks remain mandatory before georeferencing is accepted.
+- **Deployment preflight:** launchers now run a repeatable preflight for Python/package version consistency, dependency health, imports, writable data folders, SQLite, the canonical 41-class taxonomy and ONNX provider availability. The runtime dependency marker is advanced to revision 3.
+- **Security acceptance:** added regression coverage for linked backup/restore files, linked support-bundle logs/cache paths and unsafe ZIP paths; the security workflow now runs these regression tests plus CodeQL, Bandit and pip-audit profiles.
+
+## Validation boundary
+
+The full local regression suite passed (see `VALIDATION_v2.1.10.26.md`). This build environment does not have ONNX Runtime, Ultralytics, NVIDIA CUDA or DirectML installed, and it is not Windows. Therefore real accelerator parity, DirectML hardware, clean-machine Windows install/recovery, vendor-camera calibration and GitHub scanner execution are **not claimed as passed**. The Windows preflight and DirectML audit are configured in CI but require a GitHub workflow run.
+
+GitHub publication item 21 is excluded from this batch at the user's direction. AI Assistant, AI-controlled training/inference and MCP remain deferred until the end.
+
+See `IMPLEMENTATION_LOG_v2.1.10.27.md`, `AUDIT_v2.1.10.27.md` and `VALIDATION_v2.1.10.27.md` for this release, and the corresponding `.26` files for the preceding lifecycle/security increment.
+
 ## v2.1.10.12 — operational recovery and support diagnostics
 
 - Add OS process-start identity to training and inference workers so restart recovery can distinguish the original live worker from a recycled PID. Legacy jobs without an identity retain the previous PID-only recovery behaviour for backwards compatibility.
@@ -197,4 +227,4 @@ Run `Install_Advanced_Localization_Components.bat` to install the optional compo
 - The existing v2.1.10.2+ product workflow, 41-class taxonomy, inference priority rules and model/training architecture are unchanged.
 - No tests were run or modified in this increment. See `IMPLEMENTATION_LOG_v2.1.10.20.md`, `AUDIT_v2.1.10.20.md` and `VALIDATION_v2.1.10.20.md`.
 
-Current release: **v2.1.10.20**.
+Current release: **v2.1.10.27**.

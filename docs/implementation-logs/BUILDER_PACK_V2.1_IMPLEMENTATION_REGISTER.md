@@ -1,3 +1,11 @@
+## v2.1.10.27 consolidated status
+
+- Schema v8 adds reversible soft exclusion; class/OBB edits, review decisions, exclusion and undo remain synchronized with persisted inference results and audit events.
+- Reviewed annotated image ZIPs can be regenerated from persisted source-image evidence; TIFF sources produce JPEG annotations with transferable camera metadata checks.
+- Global Settings shortcut and independent Testing data folder selector are present.
+- Module dimensions use metres with defaults 2.3 m width × 1.1 m height; no pixel/module scale is inferred.
+- Independent test-set evaluation/metrics, vendor radiometry and clean-machine Windows/GPU/field qualification remain open. Automatic module-footprint association is implemented in v2.1.10.27. GitHub publication is excluded per user instruction. AI Assistant/provider/MCP work remains deliberately last.
+
 # Builder Pack v2.1 — implementation register
 
 The Builder Pack v2.1 audit remains the master checklist. The current application remains authoritative for the 41-class taxonomy and existing UX. The Builder Pack's four-class proposal is not adopted. Do not remove or replace working v2.1.10.2+ functionality.
@@ -5,14 +13,14 @@ The Builder Pack v2.1 audit remains the master checklist. The current applicatio
 | Work package / requirement | Current state | Notes / next work |
 |---|---|---|
 | WP-00 bootstrap and app shell | Implemented / partial | Local FastAPI/browser GUI exists; clean-machine validation remains. |
-| WP-01 config and persistence | Implemented / partial acceptance | Schema v6; 41-class detections, soft-retirement reconciliation, review history, projects, runs, jobs, datasets, explicit run-dataset lineage, model versions, exports and append-only job events are persisted. Backup/restore is implemented; migration and disaster-recovery acceptance on representative existing databases remains. |
+| WP-01 config and persistence | Implemented / partial acceptance | Schema v8; 41-class detections, soft-retirement reconciliation, review history, projects, runs, jobs, datasets, explicit run-dataset lineage, model versions, exports and append-only job events are persisted. Backup/restore is implemented; migration and disaster-recovery acceptance on representative existing databases remains. |
 | WP-02 ingestion | Implemented / partial acceptance | v2.1.10.16 validates file paths, metadata, bands, windows, finite sample masks and image pixel limits; tile reads no longer hash the entire source repeatedly. Proprietary sensor decoding and reference validation remain separate. |
 | WP-03 sensor adapters | Pending validation | DJI/FLIR/Sentera proprietary radiometric paths require representative samples, vendor reference outputs and licence review. |
 | WP-04 native tiles and geometry | Implemented / partial | Tiling, georeferencing and OBB geometry exist; real flight/control-point validation remains. |
 | WP-05 annotation and dataset | Implemented / partial | Existing Draw Box action connects to Reviewed Missed Issues through the canonical annotation exporter and dataset builder; Windows GUI field validation remains. |
 | WP-06 model and training | Partial | YOLO26-OBB controls/supervision retained; child-process worker and safe cancellation added. Real target GPU run and licensing gate remain. |
 | WP-07 inference | Partial | Three modes, raw-image-primary Option 2, ONNX Runtime adapter and v2.1.10.9 isolated inference worker/cancellation exist. Real model/site parity remains. |
-| WP-08 radiometry and review | Partial | Review status/notes persist; severity intentionally excluded. Proprietary radiometric validation remains. |
+| WP-08 radiometry and review | Partial | Review status/notes, class/OBB edits, soft exclusion and undo persist; severity intentionally excluded. Proprietary radiometric validation remains. |
 | WP-09 geospatial storage and API | Partial | CRS-aware records, registration and exports exist; full fallback localization and production acceptance remain. |
 | WP-10 security and Windows deployment | Implemented / partial acceptance | Loopback Host/Origin checks, baseline response headers and shared symlink-aware containment for Label Inspector, training run paths, prepared virtual datasets and cache cleanup are implemented. Clean-machine Windows install and broad production acceptance remain. |
 | WP-11 field validation and release | Pending | Requires actual flight datasets, control/reference coordinates and model-quality acceptance. |
@@ -45,7 +53,7 @@ The Builder Pack v2.1 audit remains the master checklist. The current applicatio
 ## Current v2.1.10.14 update
 - Detect & Review accepts optional module length/height profiles in millimetres. A separate multiple-set toggle allows 2–20 named profiles. The toggle remains optional in this transitional release; the final production workflow is intended to make it compulsory.
 - Module profiles are validated by the UI and API, persisted in the inference run/job request, returned with completed results, and included in GeoJSON and review CSV/JSON metadata.
-- Physical dimension metadata does not itself establish a pixel-to-module scale or identify which module family a detection belongs to. OBB geometry therefore remains sourced from the detector and validated georeferencing; automatic module-footprint fitting remains pending calibrated association.
+- Physical dimension metadata does not itself establish a pixel-to-module scale or identify which module family a detection belongs to. OBB geometry therefore remains sourced from the detector and validated georeferencing; automatic module-footprint association is implemented from supplied georeferenced module polygons; dimensions remain reference metadata and do not fabricate footprints or reshape OBBs.
 - Model N/S/M/L/X selections, all seven optimizer choices, 41-class supervision masks, both OBB heads, compatible augmentations, and optimizer-step classifier-state protection are unchanged.
 
 
@@ -118,3 +126,14 @@ No tests were run, edited, added or removed. The 18 existing test files are byte
 - CodeQL, high-confidence Bandit, pip-audit (separate inference/imaging, training and localization dependency profiles) and weekly Dependabot workflows are configured. Actual workflow reports remain pending execution.
 - AI Review Assistant/Gemini integration is deliberately reserved for the final implementation stage.
 - No tests were executed or changed.
+
+
+## v2.1.10.27 — automatic module association
+
+- A supplied one-polygon-per-module layer is validated for file type, CRS, polygon validity and unique identities. GeoJSON is supported by the base install; Fiona enables Shapefile and GeoPackage.
+- Module footprints are reprojected to the orthomosaic CRS, indexed spatially and compared with detection polygons transformed from source raster pixels.
+- Associations use overlap coverage and centroid containment. Near-equal candidates remain ambiguous; no nearest-module guess is used.
+- Registered raw-image detections inherit the authoritative module ID from their canonical map detection. Pixel-only images do not receive fabricated map coordinates or module IDs.
+- Module ID and full association metadata persist in SQLite/job JSON and flow to review CSV/JSON, annotated-image ZIP records and GeoJSON. Class/OBB edits and undo recalculate the relationship.
+- Module dimensions default to 2.3 m × 1.1 m and do not synthesize module footprints or alter detector geometry.
+- Testing Data and all test files/test execution were left untouched.
