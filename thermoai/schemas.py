@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import math
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -41,6 +41,16 @@ class AITrainingStartRequest(BaseModel):
     """Explicit human approval to start exactly one saved recommendation."""
     recommendation_id: str = Field(min_length=1, max_length=80)
     confirmed: bool = False
+
+
+class AIChatMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1, max_length=2000)
+
+
+class AITrainingChatRequest(BaseModel):
+    """Short, text-only chat for SolarPV workflow and training help."""
+    messages: list[AIChatMessage] = Field(min_length=1, max_length=12)
 
 
 class PrepareDatasetRequest(BaseModel):

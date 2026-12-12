@@ -6,7 +6,7 @@
 
 [![CI](https://github.com/Sharath-J-Rao/Solar-PV-Thermography-Issues-Detection/actions/workflows/ci.yml/badge.svg)](https://github.com/Sharath-J-Rao/Solar-PV-Thermography-Issues-Detection/actions/workflows/ci.yml)
 [![Security](https://github.com/Sharath-J-Rao/Solar-PV-Thermography-Issues-Detection/actions/workflows/security.yml/badge.svg)](https://github.com/Sharath-J-Rao/Solar-PV-Thermography-Issues-Detection/actions/workflows/security.yml)
-![Release](https://img.shields.io/badge/release-v2.1.10.48-orange)
+![Release](https://img.shields.io/badge/release-v2.1.10.52-orange)
 ![Python](https://img.shields.io/badge/python-3.10%20%7C%203.12-blue)
 ![Model](https://img.shields.io/badge/model-YOLO26--OBB-7b2cbf)
 ![Classes](https://img.shields.io/badge/QC%20classes-41-success)
@@ -30,7 +30,7 @@ A **local-first** desktop-style application (FastAPI backend + browser UI, bound
 | 📦 **Export** | GeoJSON, review CSV/JSON, and an images ZIP with original + OBB-annotated copies (EXIF/GPS/ICC/XMP preserved) |
 | 📖 **Guide** | Advisory field-guidance panel (thermal patterns, recommended checks) tied to the module technology of the run; never changes class, confidence or labels |
 | 📡 **Observe** | Live job progress over Server-Sent Events (polling fallback), per-phase timing, bounded paginated review API for very large runs |
-| 🤖 **Co-pilot** | Optional AI training advisor that proposes constrained settings (you confirm before anything starts) and an optional MCP server (`mcp` extra) for assistant integration |
+| 🤖 **Co-pilot** | In-app AI Co-Pilot tab: text chat with provider status, plus a training-recommendation flow that proposes constrained settings and starts nothing until you confirm separately. Optional MCP server (`mcp` extra) with a setup helper for external assistants. The chat has no tools and cannot start, stop or modify jobs |
 | ☁️ **Deploy** | Desktop by default; opt-in hosted mode (`SOLARPV_DEPLOY_MODE=hosted`) with token auth, data-root sandbox, chunked uploads, CPU/CUDA Docker images and compose file. See [HOSTED_DEPLOYMENT.md](HOSTED_DEPLOYMENT.md) |
 | ⚡ **Accelerate** | ONNX inference with explicit Auto / CPU / CUDA / DirectML selection, CPU fallback and persisted provider reporting |
 | 🛡️ **Operate** | SQLite store, rotating logs, support bundles, symlink-safe backup / restore, deployment preflight, disk-space guards, managed artifact retention |
@@ -69,6 +69,10 @@ flowchart LR
 3. Launch with `Launch_Solar_PV_Thermography_Detection_App.bat`.
 
 Training walk-through: [TRAINING_QUICKSTART.md](TRAINING_QUICKSTART.md). The launcher installs base dependencies itself, and the training installer picks one PyTorch build (CUDA if a supported NVIDIA driver is found, otherwise CPU) with PyTorch 2.9.1 and Ultralytics 8.4.231 pinned.
+
+### Connecting an AI (optional)
+
+Set `SOLARPV_AI_API_KEY`, `SOLARPV_AI_MODEL` and optionally `SOLARPV_AI_BASE_URL` (any OpenAI-compatible HTTPS endpoint, or `http://127.0.0.1` for a local model) before launching, then open the **AI Co-Pilot** tab. Only aggregate dataset metadata is sent for recommendations; typed chat is sent to the configured provider. For an external assistant (e.g. Claude Desktop) install `.[mcp]` and register `python -m thermoai.mcp_server` as a stdio MCP server; start, cancel and inference actions require your approval in the client.
 
 ### Developer install
 
@@ -118,7 +122,7 @@ See [SECURITY.md](SECURITY.md) to report a vulnerability.
 
 ## ⚠️ Validation notice
 
-This project does **not** claim zero defects or production certification. Open gates: Windows/CUDA/DirectML runs, DJI/FLIR/Sentera radiometry, native localization, backup/restore acceptance on real databases, and flight-level accuracy. The last complete regression run (v2.1.10.47, Windows / Python 3.10.11) recorded 312 passed and 6 skipped; **v2.1.10.48 changes only Windows setup and installer logic and was not re-tested**. Hosted CodeQL, Bandit and pip-audit results are not yet confirmed. See [`docs/validation/VALIDATION_v2.1.10.48.md`](docs/validation/VALIDATION_v2.1.10.48.md) and [`STATUS.md`](STATUS.md).
+This project does **not** claim zero defects or production certification. Open gates: Windows/CUDA/DirectML runs, DJI/FLIR/Sentera radiometry, native localization, backup/restore acceptance on real databases, and flight-level accuracy. The last complete regression run (v2.1.10.47, Windows / Python 3.10.11) recorded 312 passed and 6 skipped. **v2.1.10.49 to v2.1.10.52 are UI and workflow changes that were not tested** (no pytest or browser checks). Hosted CodeQL, Bandit and pip-audit results are not yet confirmed. See [`docs/validation/VALIDATION_v2.1.10.52.md`](docs/validation/VALIDATION_v2.1.10.52.md) and [`STATUS.md`](STATUS.md).
 
 ## 🛣️ Roadmap
 
@@ -137,10 +141,10 @@ This project does **not** claim zero defects or production certification. Open g
 
 ## 📚 Documentation
 
-Start at the [docs index](docs/README.md). Latest: [release notes v2.1.10.48](docs/release-notes/RELEASE_NOTES_v2.1.10.48.md).
+Start at the [docs index](docs/README.md). Latest: [release notes v2.1.10.52](docs/release-notes/RELEASE_NOTES_v2.1.10.52.md).
 
 ## 🤝 Contributing
 
 Issues and pull requests are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
 
-<div align="center"><sub>Built by <a href="https://github.com/Sharath-J-Rao">Sharath J Rao</a> · v2.1.10.48</sub></div>
+<div align="center"><sub>Built by <a href="https://github.com/Sharath-J-Rao">Sharath J Rao</a> · v2.1.10.52</sub></div>

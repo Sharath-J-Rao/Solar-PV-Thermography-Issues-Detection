@@ -26,12 +26,12 @@ button,input,select,textarea{font:inherit;color:inherit}
 
 /* ---------- title bar + notebook tabs (FLIR: notebook tabs, cyan active) ---------- */
 .titlebar{display:flex;align-items:stretch;background:var(--panel);border-bottom:1px solid var(--line);padding:0 12px;gap:18px;min-width:0}
-.brand{display:flex;align-items:center;gap:10px;font-weight:700;white-space:nowrap}
+.brand{display:flex;align-items:center;gap:10px;font-size:12px;font-weight:700;white-space:nowrap}
 .brand svg{width:26px;height:26px}
-.brand small{font-weight:600;font-size:11px;color:var(--orange);border:1px solid color-mix(in srgb,var(--orange) 45%,transparent);border-radius:99px;padding:1px 8px}
+.brand small{font-weight:600;font-size:9px;color:var(--orange);border:1px solid color-mix(in srgb,var(--orange) 45%,transparent);border-radius:99px;padding:1px 7px}
 .excluded-row{opacity:.62}.excluded-row td:nth-child(5){text-decoration:line-through}
 .tabs{display:flex;align-items:stretch;gap:2px;min-width:0;overflow-x:auto;scrollbar-width:none}
-.tab{display:flex;align-items:center;gap:8px;padding:0 16px;background:transparent;border:0;border-bottom:3px solid transparent;color:var(--muted);cursor:pointer;font-weight:600;white-space:nowrap}
+.tab{display:flex;align-items:center;gap:8px;padding:0 16px;background:transparent;border:0;border-bottom:3px solid transparent;color:var(--muted);cursor:pointer;font-weight:600;white-space:nowrap;flex:0 0 auto}
 .tab:hover{color:var(--text);background:color-mix(in srgb,var(--card) 45%,transparent)}
 .tab[aria-selected=true]{color:var(--accent);background:var(--card);border-bottom-color:var(--accent)}
 [data-theme=light] .tab[aria-selected=true]{background:var(--bg)}
@@ -66,6 +66,17 @@ button,input,select,textarea{font:inherit;color:inherit}
 
 /* ---------- toolbar / infobar / statusbar (FLIR QC viewer pattern) ---------- */
 .toolbar{display:flex;align-items:center;gap:6px 4px;flex-wrap:wrap;padding:6px 10px;background:var(--panel);border-bottom:1px solid var(--line)}
+#tab-detection>.toolbar{flex-direction:row;align-items:center;gap:5px 4px;padding:5px 8px}
+#tab-detection>.toolbar .btn{height:28px;font-size:12px;padding-left:9px;padding-right:9px}
+#tab-detection>.toolbar .btn.icon{width:28px;padding:0}
+#tab-detection>.toolbar .grp select{font-size:12px}
+.tool-menu{position:relative}
+.tool-menu>summary{list-style:none;cursor:pointer;display:inline-flex;align-items:center;gap:6px;height:28px;padding:0 10px;border:1px solid var(--line2);border-radius:6px;background:var(--btn);font-size:12px;font-weight:600;white-space:nowrap}
+.tool-menu>summary::-webkit-details-marker{display:none}
+.tool-menu>summary::after{content:"";width:6px;height:6px;border-right:1.5px solid currentColor;border-bottom:1.5px solid currentColor;transform:rotate(45deg);margin:0 0 3px 2px}
+.tool-menu[open]>summary::after{transform:rotate(225deg);margin-bottom:-3px}
+.tool-menu .menu-body{position:absolute;z-index:20;top:calc(100% + 5px);left:0;display:flex;gap:5px;padding:7px;background:var(--elev);border:1px solid var(--line2);border-radius:8px;box-shadow:var(--shadow);white-space:nowrap}
+.tool-menu.right .menu-body{left:auto;right:0}
 .grp{display:flex;align-items:center;gap:3px}
 .sep{width:1px;align-self:stretch;min-height:20px;background:var(--line2);margin:0 7px}
 .grow{flex:1}
@@ -82,6 +93,23 @@ button,input,select,textarea{font:inherit;color:inherit}
 .statusbar #sbL{color:#ffcc00}
 [data-theme=light] .statusbar #sbL{color:var(--orange)}
 .statusbar #sbR{color:var(--text)}
+
+/* ---------- AI Co-Pilot and MCP setup ---------- */
+.ai-layout{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(300px,.85fr);gap:16px;align-items:start}
+.ai-chat{display:flex;flex-direction:column;min-height:520px}
+.ai-chat-head{display:flex;align-items:center;gap:10px;padding-bottom:10px;border-bottom:1px solid var(--line)}
+.ai-chat-head h2{margin:0;font-size:16px}.ai-chat-head .sp{margin-left:auto}
+.ai-transcript{display:flex;flex-direction:column;gap:10px;min-height:300px;max-height:50vh;overflow:auto;padding:14px 4px;scrollbar-width:thin}
+.ai-msg{max-width:88%;padding:10px 12px;border:1px solid var(--line);border-radius:12px;background:var(--elev);white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.45}
+.ai-msg.user{align-self:flex-end;background:color-mix(in srgb,var(--accent) 17%,var(--card));border-color:color-mix(in srgb,var(--accent) 48%,var(--line))}
+.ai-msg.assistant{align-self:flex-start}.ai-msg.error{border-color:color-mix(in srgb,var(--red) 55%,var(--line))}
+.ai-compose{display:flex;align-items:end;gap:8px}.ai-compose textarea{min-height:54px;max-height:130px;resize:vertical}
+.ai-compose .btn{height:38px}.ai-disclosure{font-size:11px;color:var(--faint);margin-top:8px;line-height:1.4}
+.mcp-code{max-height:220px;overflow:auto;padding:12px;background:var(--deep);border:1px solid var(--line);border-radius:8px;white-space:pre-wrap;overflow-wrap:anywhere;font:11px/1.45 Consolas,monospace;color:var(--text)}
+.ai-status{display:inline-flex;align-items:center;border-radius:20px;padding:3px 9px;font-size:11px;font-weight:700;background:var(--deep);color:var(--muted)}
+.ai-status.ready{color:var(--green)}.ai-status.warn{color:var(--orange)}
+.ai-side .cardx+ .cardx{margin-top:14px}
+@media(max-width:900px){.ai-layout{grid-template-columns:1fr}.ai-chat{min-height:0}.ai-transcript{max-height:42vh}}
 
 /* ---------- workspace shell ---------- */
 #stage{min-height:0;position:relative}
@@ -256,6 +284,19 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
 
 /* ---------- responsive ---------- */
 @media (max-width:1180px){.layout{--lw:230px;--rw:290px}.pipeline{grid-template-columns:1fr}.split-page{grid-template-columns:1fr}}
+@media (min-width:901px) and (max-width:1450px){
+ .titlebar{gap:8px;padding:0 8px}
+ .brand{gap:5px;font-size:11px}
+ .brand svg{width:22px;height:22px}
+ .brand small{font-size:8px;padding:0 5px}
+ .tabs{flex:1 1 auto;justify-content:space-between;gap:0;overflow:visible}
+ .tab{gap:4px;padding:0 5px;font-size:10.5px}
+ .tab .ic{width:14px;height:14px}
+ .hdr-right{gap:4px;font-size:10px}
+ .hdr-right #healthTxt,.hdr-right .hide-s{display:none}
+ .hdr-right .btn.icon{width:26px;height:26px}
+ .hdr-right>.btn.ghost{height:26px;padding:0 7px}
+}
 @media (max-width:900px){
  body{overflow:auto;grid-template-rows:auto minmax(0,1fr) 26px}
  .titlebar{flex-wrap:wrap;padding:6px 10px;gap:6px}.hdr-right .hide-s{display:none}.tab{padding:8px 11px}
@@ -325,6 +366,7 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
     <button class="tab" role="tab" data-tab="annotate"><svg class="ic"><use href="#i-tag"/></svg>Annotate<span class="badge" id="bAnnot"></span></button>
     <button class="tab" role="tab" data-tab="dataset"><svg class="ic"><use href="#i-layers"/></svg>Make Dataset</button>
     <button class="tab" role="tab" data-tab="training"><svg class="ic"><use href="#i-cpu"/></svg>Train</button>
+    <button class="tab" role="tab" data-tab="ai" title="AI Co-Pilot and MCP connector"><svg class="ic"><use href="#i-cpu"/></svg>AI Co-Pilot</button>
     <button class="tab" role="tab" data-tab="detection"><svg class="ic"><use href="#i-scan"/></svg>Detect &amp; Review<span class="badge" id="bDet"></span></button>
     <button class="tab" role="tab" data-tab="inspector"><svg class="ic"><use href="#i-search"/></svg>Label Inspector</button>
     <button class="tab" role="tab" data-tab="settings"><svg class="ic"><use href="#i-gear"/></svg>Settings</button>
@@ -610,54 +652,17 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
   <div class="toolbar" role="toolbar" aria-label="Detection tools">
     <div class="grp"><button class="btn primary" id="btnDetect" onclick="runDetection()" title="Run the detector on the selected asset"><svg class="ic"><use href="#i-play"/></svg>Run detection</button><button class="btn danger" id="btnCancelDetection" onclick="cancelDetection()" disabled title="Request a safe stop between inference batches">Cancel detection safely</button></div>
     <i class="sep"></i>
-    <div class="grp" aria-label="Navigate detections">
-      <button class="btn icon" onclick="stepDet(-1)" title="Previous detection (K / ↑)" aria-label="Previous detection"><svg class="ic"><use href="#i-prev"/></svg></button>
-      <button class="btn icon" onclick="stepDet(1)" title="Next detection (J / ↓)" aria-label="Next detection"><svg class="ic"><use href="#i-next"/></svg></button>
-      <button class="btn icon" onclick="zoomToSel()" title="Zoom to selected detection (Z)" aria-label="Zoom to selection"><svg class="ic"><use href="#i-target"/></svg></button>
-    </div>
+    <div class="grp" aria-label="Navigate detections"><button class="btn icon" onclick="stepDet(-1)" title="Previous detection (K / ↑)" aria-label="Previous detection"><svg class="ic"><use href="#i-prev"/></svg></button><button class="btn icon" onclick="stepDet(1)" title="Next detection (J / ↓)" aria-label="Next detection"><svg class="ic"><use href="#i-next"/></svg></button><button class="btn icon" onclick="zoomToSel()" title="Zoom to selected detection (Z)" aria-label="Zoom to selection"><svg class="ic"><use href="#i-target"/></svg></button></div>
     <i class="sep"></i>
-    <div class="grp" aria-label="Review decision">
-      <button class="btn success" onclick="quickStatus('confirmed')" title="Confirm (C)"><svg class="ic"><use href="#i-check"/></svg>Confirm</button>
-      <button class="btn danger" onclick="quickStatus('rejected')" title="Reject (X)"><svg class="ic"><use href="#i-x"/></svg>Reject</button>
-      <button class="btn warn" onclick="quickStatus('needs_review')" title="Needs review (N)"><svg class="ic"><use href="#i-help"/></svg>Needs review</button>
-      <button class="btn danger" id="btnExcludeDetection" onclick="excludeSelectedDetection()" title="Exclude this false detection from downstream exports"><svg class="ic"><use href="#i-eye"/></svg>Exclude</button>
-      <button class="btn" id="btnUndoReviewAction" onclick="undoSelectedDetectionAction()" title="Undo the latest saved review, exclusion, class or OBB action"><svg class="ic"><use href="#i-undo"/></svg>Undo action</button>
-      <button class="btn" id="btnSaveDetectionEdits" onclick="saveDetectionEdits()" title="Persist all class and OBB edits on the current image"><svg class="ic"><use href="#i-save"/></svg>Save edits</button>
-      <button class="btn primary" onclick="submitReview(true)" title="Save edits and review decision, then go to next (Enter)"><svg class="ic"><use href="#i-save"/></svg>Save &amp; next</button>
-    </div>
+    <div class="grp" aria-label="Review decision"><button class="btn success" onclick="quickStatus('confirmed')" title="Confirm (C)"><svg class="ic"><use href="#i-check"/></svg>Confirm</button><button class="btn danger" onclick="quickStatus('rejected')" title="Reject (X)"><svg class="ic"><use href="#i-x"/></svg>Reject</button><button class="btn warn" onclick="quickStatus('needs_review')" title="Needs review (N)"><svg class="ic"><use href="#i-help"/></svg>Needs review</button><button class="btn danger" id="btnExcludeDetection" onclick="excludeSelectedDetection()" title="Exclude this false detection from downstream exports"><svg class="ic"><use href="#i-eye"/></svg>Exclude</button><button class="btn" id="btnUndoReviewAction" onclick="undoSelectedDetectionAction()" title="Undo latest saved action"><svg class="ic"><use href="#i-undo"/></svg>Undo action</button><button class="btn" id="btnSaveDetectionEdits" onclick="saveDetectionEdits()" title="Persist class and OBB edits"><svg class="ic"><use href="#i-save"/></svg>Save edits</button><button class="btn primary" onclick="submitReview(true)" title="Save and go to the next detection (Enter)"><svg class="ic"><use href="#i-save"/></svg>Save &amp; next</button></div>
     <i class="sep"></i>
-    <div class="grp" aria-label="Edit boxes">
-      <button class="btn icon" onclick="ED.undo()" title="Undo box edit (Ctrl+Z)" aria-label="Undo"><svg class="ic"><use href="#i-undo"/></svg></button>
-      <button class="btn icon" onclick="ED.copy()" title="Copy selected box (Ctrl+C)" aria-label="Copy box"><svg class="ic"><use href="#i-copy"/></svg></button>
-      <button class="btn icon" onclick="ED.paste()" title="Paste box at the cursor (Ctrl+V)" aria-label="Paste box"><svg class="ic"><use href="#i-paste"/></svg></button>
-      <button class="btn icon" onclick="ED.remove()" title="Delete selected box (Del)" aria-label="Delete box"><svg class="ic"><use href="#i-trash"/></svg></button>
-      <select id="detClass" style="width:150px" title="Class for new boxes / the selected box" aria-label="Box class" onchange="detSetClass()"></select>
-    </div>
+    <div class="grp" aria-label="Edit boxes"><button class="btn icon" onclick="ED.undo()" title="Undo box edit (Ctrl+Z)" aria-label="Undo"><svg class="ic"><use href="#i-undo"/></svg></button><button class="btn icon" onclick="ED.copy()" title="Copy selected box (Ctrl+C)" aria-label="Copy box"><svg class="ic"><use href="#i-copy"/></svg></button><button class="btn icon" onclick="ED.paste()" title="Paste box (Ctrl+V)" aria-label="Paste box"><svg class="ic"><use href="#i-paste"/></svg></button><button class="btn icon" onclick="ED.remove()" title="Delete selected box" aria-label="Delete box"><svg class="ic"><use href="#i-trash"/></svg></button><select id="detClass" style="width:150px" title="Class for new boxes / the selected box" aria-label="Box class" onchange="detSetClass()"></select></div>
     <i class="sep"></i>
-    <div class="grp" aria-label="View">
-      <button class="btn icon" onclick="VD.fit()" title="Fit to window (0)" aria-label="Fit"><svg class="ic"><use href="#i-fit"/></svg></button>
-      <button class="btn" style="padding:0 7px" onclick="VD.actual()" title="Actual pixels (1:1)">1:1</button>
-      <button class="btn icon" onclick="VD.zoomBy(0.8)" title="Zoom out (−)" aria-label="Zoom out"><svg class="ic"><use href="#i-zout"/></svg></button>
-      <button class="btn icon" onclick="VD.zoomBy(1.25)" title="Zoom in (+)" aria-label="Zoom in"><svg class="ic"><use href="#i-zin"/></svg></button>
-      <button class="btn icon" id="handD" aria-pressed="false" onclick="toggleHand('D')" title="Pan tool (H). Middle or right mouse drag also pans." aria-label="Pan tool"><svg class="ic"><use href="#i-move"/></svg></button>
-    </div>
+    <div class="grp" aria-label="View"><button class="btn icon" onclick="VD.fit()" title="Fit to window (0)" aria-label="Fit"><svg class="ic"><use href="#i-fit"/></svg></button><button class="btn" style="padding:0 7px" onclick="VD.actual()" title="Actual pixels (1:1)">1:1</button><button class="btn icon" onclick="VD.zoomBy(0.8)" title="Zoom out" aria-label="Zoom out"><svg class="ic"><use href="#i-zout"/></svg></button><button class="btn icon" onclick="VD.zoomBy(1.25)" title="Zoom in" aria-label="Zoom in"><svg class="ic"><use href="#i-zin"/></svg></button><button class="btn icon" id="handD" aria-pressed="false" onclick="toggleHand('D')" title="Pan tool (H)" aria-label="Pan tool"><svg class="ic"><use href="#i-move"/></svg></button></div>
     <i class="sep"></i>
-    <div class="grp" aria-label="Overlays">
-      <button class="btn icon" id="tgRejD" aria-pressed="true" onclick="toggleD('rej')" title="Show rejected boxes (R)" aria-label="Show rejected"><svg class="ic"><use href="#i-eye"/></svg></button>
-      <button class="btn icon" id="tgNamesD" aria-pressed="true" onclick="toggleD('names')" title="Show class names (L)" aria-label="Show class names"><svg class="ic"><use href="#i-tag"/></svg></button>
-      <button class="btn icon" id="tgEnhD" aria-pressed="false" onclick="toggleD('enh')" title="Enhance contrast — display only (C is Confirm here; use this button)" aria-label="Enhance contrast"><svg class="ic"><use href="#i-contrast"/></svg></button>
-    </div>
+    <div class="grp" aria-label="Overlays"><button class="btn icon" id="tgRejD" aria-pressed="true" onclick="toggleD('rej')" title="Show rejected boxes (R)" aria-label="Show rejected"><svg class="ic"><use href="#i-eye"/></svg></button><button class="btn icon" id="tgNamesD" aria-pressed="true" onclick="toggleD('names')" title="Show class names (L)" aria-label="Show class names"><svg class="ic"><use href="#i-tag"/></svg></button><button class="btn icon" id="tgEnhD" aria-pressed="false" onclick="toggleD('enh')" title="Enhance contrast (display only)" aria-label="Enhance contrast"><svg class="ic"><use href="#i-contrast"/></svg></button></div>
     <span class="grow"></span>
-    <div class="grp">
-      <button class="btn icon ghost" onclick="toggleDock('det','l')" title="Show / hide run settings" aria-label="Toggle settings panel"><svg class="ic"><use href="#i-pl"/></svg></button>
-      <button class="btn icon ghost" onclick="toggleDock('det','r')" title="Show / hide detections panel" aria-label="Toggle detections panel"><svg class="ic"><use href="#i-pr"/></svg></button>
-      <i class="sep"></i>
-      <button class="btn" onclick="exportReview('csv')" title="Export review as CSV"><svg class="ic"><use href="#i-download"/></svg>CSV</button>
-      <button class="btn" onclick="exportReview('json')" title="Export review as JSON"><svg class="ic"><use href="#i-download"/></svg>JSON</button>
-      <button class="btn" id="btnRefreshReviewedZip" onclick="refreshReviewedImageZip()" title="Regenerate the annotated Images ZIP from the latest saved review state" hidden><svg class="ic"><use href="#i-refresh"/></svg>Refresh Images ZIP</button>
-      <button class="btn" id="btnImageDetectionZip" onclick="downloadImageDetectionZip()" title="Download untouched originals plus OBB-annotated image copies, pixel-space annotations and metadata inventories" hidden><svg class="ic"><use href="#i-download"/></svg>Images ZIP <span id="imageDetectionZipCount"></span></button>
-      <button class="btn primary" onclick="exportGeoJSON()" title="Export georeferenced detections as WGS84 GeoJSON"><svg class="ic"><use href="#i-download"/></svg>GeoJSON</button>
-    </div>
+    <div class="grp"><button class="btn icon ghost" onclick="toggleDock('det','l')" title="Show / hide run settings" aria-label="Toggle settings panel"><svg class="ic"><use href="#i-pl"/></svg></button><button class="btn icon ghost" onclick="toggleDock('det','r')" title="Show / hide detections panel" aria-label="Toggle detections panel"><svg class="ic"><use href="#i-pr"/></svg></button><i class="sep"></i><button class="btn" onclick="exportReview('csv')" title="Export review as CSV"><svg class="ic"><use href="#i-download"/></svg>CSV</button><button class="btn" onclick="exportReview('json')" title="Export review as JSON"><svg class="ic"><use href="#i-download"/></svg>JSON</button><button class="btn" id="btnRefreshReviewedZip" onclick="refreshReviewedImageZip()" hidden>Refresh Images ZIP</button><button class="btn" id="btnImageDetectionZip" onclick="downloadImageDetectionZip()" hidden>Images ZIP <span id="imageDetectionZipCount"></span></button><button class="btn primary" onclick="exportGeoJSON()" title="Export georeferenced detections as WGS84 GeoJSON"><svg class="ic"><use href="#i-download"/></svg>GeoJSON</button></div>
   </div>
   <div class="infobar"><div class="chips" id="detStats"></div><span class="right" id="detectOut"></span></div>
   <div class="layout" id="lay-det">
@@ -819,6 +824,43 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
   </div>
 </section>
 
+<!-- ================= AI CO-PILOT ================= -->
+<section id="tab-ai" class="ws page" role="tabpanel">
+ <div class="page-in">
+  <h1>AI Co-Pilot</h1>
+  <p class="lead">Ask about SolarPV workflows and training. The chat is text-only and cannot run jobs or change files. Use the MCP connector below to let a compatible external MCP host call SolarPV tools.</p>
+  <div class="ai-layout">
+   <section class="cardx ai-chat" aria-label="SolarPV AI chat">
+    <div class="ai-chat-head"><h2>SolarPV Assistant</h2><span id="aiProviderBadge" class="ai-status warn">Checking provider…</span></div>
+    <p class="hint">To enable replies, set <code>SOLARPV_AI_API_KEY</code> and <code>SOLARPV_AI_MODEL</code> before launching SolarPV. Credentials stay in the process environment and are never saved in app settings.</p>
+    <div id="aiTranscript" class="ai-transcript" role="log" aria-live="polite" aria-label="Chat messages">
+     <div class="ai-msg assistant">Hi. I can help with dataset preparation, YOLO-OBB training settings, detection review, and SolarPV workflows. I can’t access your files or start jobs from chat.</div>
+    </div>
+    <div class="ai-compose"><textarea id="aiChatInput" rows="2" maxlength="2000" placeholder="Ask a SolarPV or model-training question…" aria-label="Message the AI assistant"></textarea><button class="btn primary" id="btnAiSend" onclick="sendAIChat()">Send</button></div>
+    <div class="ai-disclosure">Your chat text is sent to the AI provider configured for SolarPV. Do not include API keys, secrets, or private imagery/data. Chat replies are advisory and do not trigger actions.</div>
+   </section>
+   <aside class="ai-side">
+    <section class="cardx">
+     <div class="row"><h2 style="margin:0">Training recommendation</h2><span id="aiRecBadge" class="ai-status">No dataset</span></div>
+     <p class="hint">Scan a dataset in Train first. The advisor receives aggregate label/image counts, not imagery or raw labels. You review and approve before any training starts.</p>
+     <button class="btn" id="btnAiRecommend" onclick="requestAIRecommendation()" disabled>Recommend training settings</button>
+     <div id="aiRecommendationResult" class="hint" aria-live="polite" style="margin-top:10px">No recommendation requested.</div>
+     <button class="btn primary" id="btnAiStartRecommended" onclick="startAIRecommendedTraining()" hidden style="margin-top:10px">Review &amp; start training…</button>
+    </section>
+    <section class="cardx">
+     <div class="row"><h2 style="margin:0">MCP connector</h2><span id="mcpStatusBadge" class="ai-status warn">Checking SDK…</span></div>
+     <p class="hint">SolarPV’s MCP server runs as a separate stdio process managed by an MCP host. This page gives you its client configuration; it cannot see whether the external host is connected.</p>
+     <div class="row" style="margin:8px 0"><code id="mcpInstallCommand" class="mono" style="font-size:11px;overflow-wrap:anywhere">Load configuration to see the install command.</code><button class="btn sm" onclick="copyMcpInstallCommand()">Copy install command</button></div>
+     <label for="mcpClientConfig">MCP host configuration</label>
+     <textarea id="mcpClientConfig" class="mcp-code" rows="10" readonly aria-label="MCP client configuration">Loading local connector details…</textarea>
+     <button class="btn" id="btnCopyMcpConfig" onclick="copyMcpConfig()" style="margin-top:8px" disabled>Copy MCP configuration</button>
+     <div class="ai-disclosure">After installing the optional MCP SDK, paste this snippet into your MCP host’s configuration and restart that host. Tool calls that start or cancel jobs still require the host to show an approval prompt.</div>
+    </section>
+   </aside>
+  </div>
+ </div>
+</section>
+
 <!-- ================= SETTINGS ================= -->
 <section id="tab-settings" class="ws page" role="tabpanel">
  <div class="page-in">
@@ -862,7 +904,7 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
 <dialog id="help"><div class="dlg-h"><svg class="ic"><use href="#i-kbd"/></svg>Keyboard shortcuts<button class="btn icon ghost" onclick="$('help').close()" aria-label="Close"><svg class="ic"><use href="#i-x"/></svg></button></div>
 <div class="dlg-b keys">
 <h4>Everywhere</h4>
-<div><span>Switch workspace</span><span><kbd>Alt</kbd>+<kbd>1</kbd>…<kbd>7</kbd></span></div><div><span>This help</span><span><kbd>?</kbd> / <kbd>F1</kbd></span></div>
+<div><span>Switch workspace</span><span><kbd>Alt</kbd>+<kbd>1</kbd>…<kbd>8</kbd></span></div><div><span>This help</span><span><kbd>?</kbd> / <kbd>F1</kbd></span></div>
 <div><span>Zoom in / out / fit</span><span><kbd>+</kbd> <kbd>−</kbd> <kbd>0</kbd></span></div><div><span>Wheel / middle-drag</span><span>zoom at cursor / pan</span></div>
 <div><span>Pan tool</span><span><kbd>H</kbd></span></div><div><span>Right-drag</span><span>pan</span></div>
 <h4>Annotate</h4>
@@ -1049,7 +1091,7 @@ const HINTS = {
 function sb(l, r) { if (l !== undefined) $('sbL').textContent = l; if (r !== undefined) $('sbR').textContent = r; }
 
 /* ---------- tabs ---------- */
-const TABS = ['projects', 'annotate', 'dataset', 'training', 'detection', 'inspector', 'settings'];
+const TABS = ['projects', 'annotate', 'dataset', 'training', 'ai', 'detection', 'inspector', 'settings'];
 function showTab(name) {
   if (!TABS.includes(name)) name = 'projects';
   document.querySelectorAll('.ws').forEach(p => p.classList.toggle('active', p.id === 'tab-' + name));
@@ -1062,6 +1104,7 @@ function showTab(name) {
     if (name === 'inspector') { VI.refresh(); drawInsp(); }
     if (name === 'projects') updatePipeline();
     if (name === 'training') loadTrainingRuns();
+    if (name === 'ai') loadIntegrationStatus();
   });
 }
 const curTab = () => (TABS.find(t => $('tab-' + t).classList.contains('active')) || 'projects');
@@ -1084,7 +1127,7 @@ async function browseInto(inputId, kind, title) {
   try { const res = await post('/api/v1/browse', {kind, title, initial_dir: browseStart(inputId)}); if (res.path) { $(inputId).value = res.path; store('p.' + inputId, res.path); updatePipeline(); $(inputId).dispatchEvent(new Event('change')); } }
   catch (e) { toast('File dialog unavailable: ' + e.message + ' — paste the path instead.', 'warn'); }
 }
-['annotPath', 'assetPath', 'rawFolderPath', 'calibrationPath', 'calibrationCrs', 'moduleFootprintsPath', 'weightsPath', 'datasetParent', 'mdRaster', 'mdGeojson', 'mdSourceRoot', 'mdOut', 'onnxWeightsPath', 'onnxOutputFolder'].forEach(id => { const v = store('p.' + id); if (v && $(id)) $(id).value = v; $(id).addEventListener('change', () => { store('p.' + id, $(id).value); if (id === 'weightsPath') loadDetClasses($(id).value.trim()); if (id === 'moduleFootprintsPath' && $('moduleFootprintsStatus')) $('moduleFootprintsStatus').textContent = 'Path changed. Validate the selected module-footprint layer again.'; if (id === 'datasetParent') { preparedDataset = null; $('datasetScan').textContent = 'Dataset folder changed. Scan again before training.'; } updatePipeline(); }); });
+['annotPath', 'assetPath', 'rawFolderPath', 'calibrationPath', 'calibrationCrs', 'moduleFootprintsPath', 'weightsPath', 'datasetParent', 'mdRaster', 'mdGeojson', 'mdSourceRoot', 'mdOut', 'onnxWeightsPath', 'onnxOutputFolder'].forEach(id => { const v = store('p.' + id); if (v && $(id)) $(id).value = v; $(id).addEventListener('change', () => { store('p.' + id, $(id).value); if (id === 'weightsPath') loadDetClasses($(id).value.trim()); if (id === 'moduleFootprintsPath' && $('moduleFootprintsStatus')) $('moduleFootprintsStatus').textContent = 'Path changed. Validate the selected module-footprint layer again.'; if (id === 'datasetParent') { preparedDataset = null; $('datasetScan').textContent = 'Dataset folder changed. Scan again before training.'; updateAIRecommendationState(); } updatePipeline(); }); });
 const savedModuleType = store('p.moduleType');
 if (savedModuleType && $('moduleType') && [...$('moduleType').options].some(option => option.value === savedModuleType)) $('moduleType').value = savedModuleType;
 if ($('moduleType')) $('moduleType').addEventListener('change', () => { store('p.moduleType', $('moduleType').value); moduleTypeHint(); });
@@ -1670,7 +1713,7 @@ async function prepareTrainingDataset() {
   preparedDataset = null; $('datasetScan').textContent = 'Scanning dataset folders and preparing the selected virtual split…';
   try {
     const res = await withBusy($('btnScanDatasets'), 'Scanning…', () => post('/api/v1/train/prepare', {parent_dir, validation_fraction, seed, split_strategy, include_reviewed_missed_issues}));
-    preparedDataset = res;
+    preparedDataset = res; updateAIRecommendationState();
     // Keep the durable source folder in the visible field. The generated
     // virtual_merge cache is only a disposable preview and is never the training source.
     if (res.source_parent) $('datasetParent').value = res.source_parent;
@@ -3406,11 +3449,89 @@ async function inspSave() {
   } catch (e) { toast(e.message, 'err'); }
 }
 
+/* ---------- AI Co-Pilot ---------- */
+let aiIntegrationStatus = null;
+let aiChatHistory = [];
+let aiRecommendation = null;
+async function loadIntegrationStatus() {
+  try {
+    aiIntegrationStatus = await api('/api/v1/system/integrations');
+    const ai = aiIntegrationStatus.ai_chat || {};
+    $('aiProviderBadge').textContent = ai.configured ? 'Provider ready · ' + (ai.model || 'configured') : 'Provider not configured';
+    $('aiProviderBadge').className = 'ai-status ' + (ai.configured ? 'ready' : 'warn');
+    const mcp = aiIntegrationStatus.mcp || {};
+    $('mcpStatusBadge').textContent = mcp.available ? 'SDK installed' : 'SDK not installed';
+    $('mcpStatusBadge').className = 'ai-status ' + (mcp.available ? 'ready' : 'warn');
+    $('mcpInstallCommand').textContent = mcp.install_command || 'MCP setup is available in local desktop mode.';
+    const config = mcp.python ? {mcpServers:{solarpv:{command:mcp.python,args:['-m','thermoai.mcp_server'],env:{SOLARPV_MCP_API_URL:mcp.api_url,SOLARPV_HOME:mcp.app_home}}}} : {mcpServers:{solarpv:{command:'<path-to-SolarPV-python>',args:['-m','thermoai.mcp_server'],env:{SOLARPV_MCP_API_URL:'http://127.0.0.1:8765',SOLARPV_HOME:'<SolarPV data folder>'}}}};
+    $('mcpClientConfig').value = JSON.stringify(config, null, 2);
+    $('btnCopyMcpConfig').disabled = !mcp.python;
+  } catch (error) {
+    $('aiProviderBadge').textContent = 'Status unavailable'; $('aiProviderBadge').className = 'ai-status warn';
+    $('mcpStatusBadge').textContent = 'Status unavailable'; $('mcpStatusBadge').className = 'ai-status warn';
+    $('mcpClientConfig').value = 'Could not load local connector details: ' + error.message;
+  }
+  updateAIRecommendationState();
+}
+function updateAIRecommendationState() {
+  const ready = !!(preparedDataset && preparedDataset.data_yaml);
+  const badge = $('aiRecBadge');
+  if (badge) { badge.textContent = ready ? 'Dataset prepared' : 'No dataset'; badge.className = 'ai-status ' + (ready ? 'ready' : ''); }
+  const button = $('btnAiRecommend'); if (button) button.disabled = !ready;
+}
+function addAIChatMessage(role, content, error = false) {
+  const node = document.createElement('div'); node.className = 'ai-msg ' + role + (error ? ' error' : ''); node.textContent = content;
+  $('aiTranscript').appendChild(node); $('aiTranscript').scrollTop = $('aiTranscript').scrollHeight;
+}
+async function sendAIChat() {
+  const input = $('aiChatInput'), content = input.value.trim();
+  if (!content) return;
+  const button = $('btnAiSend'); button.disabled = true; input.value = '';
+  aiChatHistory.push({role:'user',content});
+  if (aiChatHistory.length > 10) aiChatHistory = aiChatHistory.slice(-10);
+  addAIChatMessage('user', content);
+  try {
+    const result = await post('/api/v1/train/ai/chat', {messages: aiChatHistory});
+    aiChatHistory.push({role:'assistant',content:result.reply}); addAIChatMessage('assistant', result.reply);
+  } catch (error) { addAIChatMessage('assistant', error.message, true); }
+  finally { button.disabled = false; input.focus(); }
+}
+async function requestAIRecommendation() {
+  if (!preparedDataset || !preparedDataset.data_yaml) { toast('Scan and prepare a dataset in Train first.', 'warn'); return; }
+  const button = $('btnAiRecommend'); button.disabled = true; $('aiRecommendationResult').textContent = 'Reviewing aggregate dataset quality and preparing a settings recommendation…';
+  try {
+    if (!aiIntegrationStatus) await loadIntegrationStatus();
+    const [height, width] = ($('tileProfile').value || '512x640').split('x').map(Number);
+    const training = SET.TRAINING || {};
+    const response = await post('/api/v1/train/ai/recommendations', {
+      project_id: aiIntegrationStatus.ai_chat.default_project_id,
+      data_yaml: preparedDataset.data_yaml,
+      current_config: {epochs:Number(training.Epochs)||100,batch:Number(training.Batch)||8,imgsz_h:height,imgsz_w:width}
+    });
+    aiRecommendation = response;
+    const rec = response.recommendation, summary = response.dataset_summary;
+    $('aiRecommendationResult').innerHTML = '<div class="banner"><b>Suggested settings</b><br>Epochs: '+esc(rec.epochs)+' · Batch: '+esc(rec.batch)+' · Image: '+esc(rec.imgsz_h)+' × '+esc(rec.imgsz_w)+'<br><br>'+esc(rec.rationale)+'<br><br>Dataset: '+esc(summary.train_image_count)+' train / '+esc(summary.validation_image_count)+' validation images · '+esc(summary.class_count)+' classes · '+esc(summary.missing_label_file_count)+' missing label files'+(rec.quality_warnings.length?'<br><br><b>Review:</b><br>'+rec.quality_warnings.map(esc).join('<br>'):'')+'</div>';
+    $('btnAiStartRecommended').hidden = false;
+  } catch (error) { $('aiRecommendationResult').innerHTML = '<div class="banner warn">'+esc(error.message)+'</div>'; $('btnAiStartRecommended').hidden = true; }
+  finally { updateAIRecommendationState(); }
+}
+async function startAIRecommendedTraining() {
+  if (!aiRecommendation || !confirm('Start training with the AI-suggested settings?\n\nEpochs: '+aiRecommendation.recommendation.epochs+'\nBatch: '+aiRecommendation.recommendation.batch+'\nImage size: '+aiRecommendation.recommendation.imgsz_h+' × '+aiRecommendation.recommendation.imgsz_w)) return;
+  try {
+    const result = await post('/api/v1/train/ai/start', {recommendation_id:aiRecommendation.recommendation_id,confirmed:true});
+    $('aiRecommendationResult').insertAdjacentHTML('beforeend','<div class="banner">Training job queued: '+esc(result.job_id||'accepted')+'</div>');
+    $('btnAiStartRecommended').hidden = true; toast('Confirmed AI-recommended training job', 'ok'); showTab('training');
+  } catch (error) { $('aiRecommendationResult').insertAdjacentHTML('beforeend','<div class="banner warn">'+esc(error.message)+'</div>'); }
+}
+async function copyMcpConfig() { try { await navigator.clipboard.writeText($('mcpClientConfig').value); toast('MCP host configuration copied', 'ok'); } catch (error) { $('mcpClientConfig').focus(); $('mcpClientConfig').select(); toast('Select and copy the configuration text.', 'info'); } }
+async function copyMcpInstallCommand() { const text=$('mcpInstallCommand').textContent; try { await navigator.clipboard.writeText(text); toast('MCP install command copied', 'ok'); } catch (error) { toast(text, 'info', 9000); } }
+$('aiChatInput').addEventListener('keydown', event => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); sendAIChat(); } });
+
 /* ---------- keyboard ---------- */
 document.addEventListener('keydown', e => {
   if ((e.key === '?' && !typing(e)) || e.key === 'F1') { e.preventDefault(); if (!$('help').open) $('help').showModal(); return; }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && curTab() === 'inspector') { e.preventDefault(); inspSave(); return; }
-  if (e.altKey && /^[1-7]$/.test(e.key)) { e.preventDefault(); showTab(TABS[+e.key - 1]); return; }
+  if (e.altKey && /^[1-8]$/.test(e.key)) { e.preventDefault(); showTab(TABS[+e.key - 1]); return; }
   if (typing(e) || e.altKey || document.querySelector('dialog[open]')) return;
   const tab = curTab(), k = e.key.toLowerCase(), V = tab === 'annotate' ? VA : tab === 'detection' ? VD : tab === 'inspector' ? VI : null;
   const E = tab === 'annotate' ? EA : tab === 'detection' ? ED : tab === 'inspector' ? EI : null;

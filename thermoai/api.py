@@ -2,6 +2,7 @@
 from __future__ import annotations
 from pathlib import Path
 from typing import Any
+import sys
 import os
 import re
 import json
@@ -41,7 +42,7 @@ def _borrow_raster(dataset):
 
 
 from .schemas import (
-    AITrainingRecommendationRequest, AITrainingStartRequest,
+    AITrainingChatRequest, AITrainingRecommendationRequest, AITrainingStartRequest,
     BrowseRequest, ChangeFolderRequest, CreateProjectRequest, CreateRunRequest,
     DetectRequest, DetectionEditRequest, ExportExcludedHardNegativesRequest,
     ExportONNXRequest, GeoJSONAssetInput, GeoJSONDetectionInput, GeoJSONExportRequest,
@@ -1000,6 +1001,52 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                     "image_count": sum(item["image_count"] for item in sources)}
         except ValueError as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.get("/api/v1/system/integrations")
+    def integration_status(request: Request) -> dict[str, Any]:
+        """Expose safe local setup information for the AI advisor and external MCP host."""
+        import importlib.util
+
+        ai_configured = bool(os.environ.get("SOLARPV_AI_API_KEY", "").strip()
+                             and os.environ.get("SOLARPV_AI_MODEL", "").strip())
+        default_project = store.ensure_default_project()
+        result: dict[str, Any] = {
+            "ai_chat": {"configured": ai_configured,
+                        "model": os.environ.get("SOLARPV_AI_MODEL", "").strip() if ai_configured else None,
+                        "default_project_id": default_project["id"]},
+            "mcp": {"available": False, "external_client_required": True},
+        }
+        if deploy_mode == "desktop":
+            try:
+                sdk_installed = importlib.util.find_spec("mcp") is not None
+            except (ImportError, ValueError):
+                sdk_installed = False
+            base_url = str(request.base_url).rstrip("/")
+            result["mcp"] = {
+                "available": sdk_installed,
+                "external_client_required": True,
+                "python": sys.executable,
+                "app_home": str(app_home),
+                "api_url": base_url,
+                "install_command": f'"{sys.executable}" -m pip install "{Path(__file__).resolve().parents[1]}[mcp]"',
+            }
+        else:
+            result["mcp"]["reason"] = "MCP setup details are available only in local desktop mode."
+        return result
+
+    @app.post("/api/v1/train/ai/chat")
+    def ai_training_chat(request: AITrainingChatRequest) -> dict[str, Any]:
+        """Bounded text-only chat; it cannot invoke app tools or mutate jobs."""
+        from .ai_training import AITrainingError, request_training_chat
+
+        messages = [{"role": item.role, "content": item.content.strip()} for item in request.messages]
+        if not messages or messages[-1]["role"] != "user":
+            raise HTTPException(status_code=422, detail="The last chat message must be from the user.")
+        try:
+            return {"reply": request_training_chat(messages)}
+        except AITrainingError as exc:
+            status = 503 if "Configure SOLARPV_AI" in str(exc) or "provider failed" in str(exc) else 422
+            raise HTTPException(status_code=status, detail=str(exc)) from exc
 
     @app.post("/api/v1/train/ai/recommendations", status_code=201)
     def request_ai_training_recommendation(request: AITrainingRecommendationRequest) -> dict[str, Any]:

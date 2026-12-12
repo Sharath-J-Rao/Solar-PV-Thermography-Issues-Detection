@@ -230,6 +230,49 @@ def request_recommendation(dataset_summary: dict[str, Any], current_config: dict
     return validate_recommendation(parsed)
 
 
+def request_training_chat(messages: list[dict[str, str]]) -> str:
+    """Return text-only SolarPV guidance; this path has no tools or job controls."""
+    api_key = os.environ.get("SOLARPV_AI_API_KEY", "").strip()
+    model = os.environ.get("SOLARPV_AI_MODEL", "").strip()
+    endpoint = os.environ.get("SOLARPV_AI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
+    if not api_key or not model:
+        raise AITrainingError("Configure SOLARPV_AI_API_KEY and SOLARPV_AI_MODEL before using AI chat.")
+    if not endpoint.startswith("https://") and not endpoint.startswith("http://127.0.0.1"):
+        raise AITrainingError("AI provider URL must use HTTPS (or loopback for local providers).")
+    if not messages or len(messages) > 12 or sum(len(item.get("content", "")) for item in messages) > 6000:
+        raise AITrainingError("AI chat is limited to 12 short messages per request.")
+    payload = {
+        "model": model,
+        "temperature": 0.2,
+        "max_tokens": 900,
+        "messages": [
+            {"role": "system", "content": (
+                "You are the SolarPV application's training and workflow help assistant. Give concise, practical "
+                "guidance about solar PV thermography, YOLO oriented-box training, dataset preparation, review, "
+                "and using this application. You are text-only and have no tools: never claim to inspect files, "
+                "change settings, start/cancel jobs, or connect MCP clients. Never ask for API keys or secrets. "
+                "If the user asks for an action, give the UI steps and explain that the user must perform it. "
+                "Mention uncertainty and recommend checking real-site data before relying on accuracy claims."
+            )},
+            *messages,
+        ],
+    }
+    request = urllib.request.Request(
+        f"{endpoint}/chat/completions", data=json.dumps(payload).encode("utf-8"),
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}, method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=45) as response:
+            response_value = json.loads(response.read(128 * 1024).decode("utf-8"))
+        content = response_value["choices"][0]["message"]["content"]
+    except (urllib.error.URLError, TimeoutError, OSError, UnicodeDecodeError, json.JSONDecodeError,
+            KeyError, IndexError, TypeError) as exc:
+        raise AITrainingError(f"AI chat provider failed: {type(exc).__name__}: {exc}") from exc
+    if not isinstance(content, str) or not content.strip() or len(content) > 8000:
+        raise AITrainingError("AI provider returned an empty or oversized chat response.")
+    return content.strip()
+
+
 def create_training_recommendation(
     data_yaml: str | Path,
     current_config: dict[str, Any],
