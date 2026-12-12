@@ -37,7 +37,7 @@ inference = ["onnxruntime>=1.17"]
 raster = ["rasterio>=1.3", "tifffile>=2024.2"]
 image = ["Pillow>=10", "opencv-python-headless>=4.9"]
 training = ["torch==2.9.1", "onnx>=1.15", "ultralytics==8.4.231"]
-localization = ["torch>=2.2", "pycolmap>=3.10,<4"]
+localization = ["torch>=2.2", "pycolmap>=3.10,<5"]
 vector = ["fiona>=1.9,<2"]  # Optional Shapefile / GeoPackage reader; GeoJSON works without Fiona.
 # Install this extra on Windows instead of the standard onnxruntime extra.
 # ONNX Runtime CPU/GPU/DirectML distributions share the same import namespace.
