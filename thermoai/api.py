@@ -21,7 +21,8 @@ from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field
 from . import __version__
 from .store import SQLiteStore, StoreError, SCHEMA_VERSION, process_identity_for_pid
-from .filesystem import PathBoundaryError, resolve_within_root
+from .filesystem import (PathBoundaryError, is_link_or_reparse_point, is_real_directory,
+                         is_regular_nonsymlink_file, reject_linked_path_components, resolve_within_root)
 from .backup import BackupError, MAX_ARCHIVE_BYTES, create_backup_file, restore_backup_file
 from .diagnostics import build_support_bundle, configure_app_logging
 from .ui import render_ui_html
@@ -264,9 +265,25 @@ def run_native_dialog(kind: str, title: str, initial_dir: str = "", timeout: flo
 
 
 def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastAPI:
-    database_path = Path(database_path).expanduser().resolve()
-    app_home = Path(os.environ.get("SOLARPV_HOME") or database_path.parent).expanduser().resolve()
-    app_home.mkdir(parents=True, exist_ok=True)
+    database_input = Path(database_path).expanduser().absolute()
+    app_home_input = Path(os.environ.get("SOLARPV_HOME") or database_input.parent).expanduser().absolute()
+    if is_link_or_reparse_point(app_home_input):
+        raise RuntimeError("The application data directory cannot be a symbolic link or Windows reparse point.")
+    app_home_input.mkdir(parents=True, exist_ok=True)
+    if not is_real_directory(app_home_input):
+        raise RuntimeError("The application data path must be a real directory.")
+    app_home = app_home_input.resolve(strict=True)
+    if is_link_or_reparse_point(database_input) or (database_input.exists() and not is_regular_nonsymlink_file(database_input)):
+        raise RuntimeError("The application database must be a regular file, not a symbolic link or Windows reparse point.")
+    try:
+        database_input.parent.absolute().relative_to(app_home_input)
+    except ValueError as boundary_error:
+        raise RuntimeError("The application database must remain inside the selected application data directory.") from boundary_error
+    try:
+        reject_linked_path_components(app_home, database_input.parent, label="Application database directory")
+    except PathBoundaryError as boundary_error:
+        raise RuntimeError(str(boundary_error)) from boundary_error
+    database_path = database_input.resolve(strict=False)
     configure_app_logging(app_home)
 
     def resolve_configured_runs_dir(value: str | Path | None) -> Path:
@@ -647,19 +664,29 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
         try:
             import onnxruntime as ort
             available = list(ort.get_available_providers())
+            auto_order = [name for name in ("CUDAExecutionProvider", "DmlExecutionProvider", "CPUExecutionProvider")
+                          if name in available]
+            auto_candidate = auto_order[0] if auto_order else None
+            configured_available = (configured == "auto" and bool(auto_order)) or configured in available
             return {
                 "runtime_installed": True, "runtime_version": getattr(ort, "__version__", None),
                 "available_providers": available, "configured_provider": configured,
-                "configured_provider_available": configured == "auto" or configured in available,
+                "configured_provider_available": configured_available,
+                "auto_provider_order": auto_order, "auto_first_candidate": auto_candidate,
                 "directml_available": "DmlExecutionProvider" in available,
+                "cuda_available": "CUDAExecutionProvider" in available,
                 "cpu_available": "CPUExecutionProvider" in available,
-                "note": "Provider detection reports runtime availability only. Validate numerical parity on the target device before production use.",
+                "note": ("Auto tries CUDA, then DirectML, then CPU. Explicit CUDA/DirectML requests fall back only to CPU. "
+                         "Availability does not prove that an accelerator initialized or achieved numerical parity; "
+                         "the selected provider and fallback reason are recorded on each ONNX inference job."),
             }
         except ImportError:
             return {"runtime_installed": False, "runtime_version": None,
                     "available_providers": [], "configured_provider": configured,
                     "configured_provider_available": False, "directml_available": False,
-                    "cpu_available": False, "note": "Install the ONNX inference runtime before selecting an ONNX provider."}
+                    "cpu_available": False, "cuda_available": False, "auto_provider_order": [],
+                    "auto_first_candidate": None,
+                    "note": "Install the ONNX inference runtime before selecting an ONNX provider."}
 
     @app.get("/api/v1/projects")
     def list_projects() -> list[dict[str, Any]]:
@@ -741,12 +768,47 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
             raise HTTPException(status_code=409, detail=f"This job is already {item.get('status')}.")
         progress = dict(item.get("progress") or {})
         worker_folder = "training_workers" if kind == "training" else "inference_workers"
-        worker_root = (app_home / "cache" / worker_folder).resolve()
-        cancel_path = Path(str(progress.get("cancel_file") or (worker_root / f"{job_id}.cancel"))).expanduser().resolve()
-        if cancel_path.parent != worker_root:
-            raise HTTPException(status_code=422, detail="The saved cancellation path is outside the worker directory.")
-        cancel_path.parent.mkdir(parents=True, exist_ok=True)
-        cancel_path.write_text(datetime.now(timezone.utc).isoformat(timespec="seconds"), encoding="utf-8")
+        worker_root = app_home / "cache" / worker_folder
+        try:
+            if is_link_or_reparse_point(app_home / "cache") or is_link_or_reparse_point(worker_root):
+                raise PathBoundaryError("Worker cancellation directory is a link or reparse point.")
+            (app_home / "cache").mkdir(parents=True, exist_ok=True)
+            worker_root.mkdir(parents=True, exist_ok=True)
+            reject_linked_path_components(app_home, worker_root, label="Worker cancellation directory")
+        except (OSError, PathBoundaryError) as exc:
+            raise HTTPException(status_code=409, detail=f"Worker cancellation directory is unsafe: {exc}") from exc
+        expected_cancel = worker_root / f"{job_id}.cancel"
+        saved_cancel_value = progress.get("cancel_file")
+        if saved_cancel_value:
+            saved_cancel = Path(str(saved_cancel_value)).expanduser().absolute()
+            if os.path.normcase(str(saved_cancel)) != os.path.normcase(str(expected_cancel.absolute())):
+                raise HTTPException(status_code=422, detail="The saved cancellation path is outside the worker directory.")
+        cancel_path = expected_cancel
+        if is_link_or_reparse_point(cancel_path):
+            raise HTTPException(status_code=409, detail="The worker cancellation file is a link or reparse point.")
+        try:
+            if cancel_path.exists():
+                if not is_regular_nonsymlink_file(cancel_path):
+                    raise OSError("Existing cancellation signal is not a regular, non-linked file.")
+            else:
+                # O_EXCL prevents opening a pre-existing link. O_NOFOLLOW is an
+                # additional safeguard on platforms that implement it.
+                flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+                         | getattr(os, "O_NOFOLLOW", 0))
+                descriptor = os.open(str(cancel_path), flags, 0o600)
+                try:
+                    opened = os.fstat(descriptor)
+                    current = cancel_path.lstat()
+                    if not os.path.samestat(current, opened) or is_link_or_reparse_point(cancel_path):
+                        raise OSError("Cancellation file identity changed while opening.")
+                    with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                        descriptor = -1
+                        stream.write(datetime.now(timezone.utc).isoformat(timespec="seconds"))
+                finally:
+                    if descriptor >= 0:
+                        os.close(descriptor)
+        except OSError as exc:
+            raise HTTPException(status_code=409, detail=f"Could not safely create the cancellation signal: {exc}") from exc
         progress.update({"cancel_file": str(cancel_path), "cancel_requested": True,
                          "cancel_requested_utc": datetime.now(timezone.utc).isoformat(timespec="seconds")})
         message = ("Cancellation requested; waiting for a safe training batch/epoch boundary."
@@ -1103,21 +1165,39 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
             app.state.active_training_job_id = job_id
             worker_dir = app_home / "cache" / "training_workers"
+            if (is_link_or_reparse_point(app_home / "cache")
+                    or is_link_or_reparse_point(worker_dir)):
+                raise OSError("Training worker directory cannot be a symbolic link or Windows reparse point.")
             worker_dir.mkdir(parents=True, exist_ok=True)
+            reject_linked_path_components(app_home, worker_dir, label="Training worker directory")
             context_path = worker_dir / f"{job_id}.json"
             cancel_file = worker_dir / f"{job_id}.cancel"
+            temporary_context = context_path.with_suffix(".json.tmp")
+            if any(is_link_or_reparse_point(item) for item in (context_path, temporary_context, cancel_file)):
+                raise OSError("Training worker context/cancellation path cannot be a link or reparse point.")
             context = {
                 "database_path": str(database_path), "app_home": str(app_home),
                 "project_id": project["id"], "run_id": run_id, "job_id": job_id,
                 "cancel_file": str(cancel_file.resolve()),
                 "request": request.model_dump(),
             }
-            temporary_context = context_path.with_suffix(".json.tmp")
-            temporary_context.write_text(json.dumps(context, ensure_ascii=False, indent=2), encoding="utf-8")
+            # Create the private worker context exclusively so a pre-existing path
+            # cannot redirect this write through a link or reparse point.
+            context_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+            context_fd = os.open(str(temporary_context), context_flags, 0o600)
+            with os.fdopen(context_fd, "w", encoding="utf-8") as context_stream:
+                context_stream.write(json.dumps(context, ensure_ascii=False, indent=2))
+                context_stream.flush()
+                os.fsync(context_stream.fileno())
             os.replace(temporary_context, context_path)
             logs_dir = app_home / "logs"
+            if is_link_or_reparse_point(logs_dir):
+                raise OSError("Training worker log directory cannot be a link or Windows reparse point.")
             logs_dir.mkdir(parents=True, exist_ok=True)
+            reject_linked_path_components(app_home, logs_dir, label="Training worker log directory")
             worker_log = logs_dir / f"training_worker_{job_id}.log"
+            if is_link_or_reparse_point(worker_log):
+                raise OSError("Training worker log file cannot be a link or Windows reparse point.")
             package_root = Path(__file__).resolve().parents[1]
             worker_script = package_root / "run_training_worker.py"
             if not worker_script.is_file():
@@ -1137,12 +1217,31 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                     stdout=log_handle, stderr=subprocess.STDOUT, creationflags=creationflags,
                     start_new_session=(os.name != "nt"), close_fds=True,
                 )
-                store.attach_worker_process(
-                    job_id, "training_process", process.pid, process_identity_for_pid(process.pid),
-                    metadata={"worker_log": str(worker_log.resolve()),
-                              "request_file": str(context_path.resolve()),
-                              "cancel_file": str(cancel_file.resolve())},
-                )
+                try:
+                    store.attach_worker_process(
+                        job_id, "training_process", process.pid, process_identity_for_pid(process.pid),
+                        metadata={"worker_log": str(worker_log.resolve()),
+                                  "request_file": str(context_path.resolve()),
+                                  "cancel_file": str(cancel_file.resolve())},
+                    )
+                except Exception as attach_error:
+                    # A worker whose PID/identity was not saved must not remain orphaned.
+                    try:
+                        process.terminate()
+                        process.wait(timeout=10)
+                    except Exception:
+                        try:
+                            process.kill()
+                            process.wait(timeout=5)
+                        except Exception:
+                            logging.exception("Could not stop unattached training worker %s", process.pid)
+                    try:
+                        store.update_job(job_id, status="failed", phase="worker_attach_failed",
+                                         message="Could not attach the training worker to its persistent job record.",
+                                         error={"type": type(attach_error).__name__, "message": str(attach_error)})
+                    except Exception:
+                        logging.exception("Could not persist training worker attachment failure for %s", job_id)
+                    raise RuntimeError("Could not attach the training worker to its persistent job record.") from attach_error
                 # Keep the established UI contract: it polls live metrics while this
                 # request waits for the child process to finish.
                 while process.poll() is None:
@@ -1169,6 +1268,16 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
         except HTTPException:
             raise
         except Exception as exc:
+            if process is not None and process.poll() is None:
+                try:
+                    process.terminate()
+                    process.wait(timeout=10)
+                except Exception:
+                    try:
+                        process.kill()
+                        process.wait(timeout=5)
+                    except Exception:
+                        logging.exception("Could not reap failed training worker %s", process.pid)
             if run_id:
                 try:
                     store.update_job(job_id, status="failed", phase="worker_failed",
@@ -1180,6 +1289,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
         finally:
             if context_path is not None:
                 context_path.unlink(missing_ok=True)
+            if "temporary_context" in locals():
+                Path(temporary_context).unlink(missing_ok=True)
             if "cancel_file" in locals():
                 Path(cancel_file).unlink(missing_ok=True)
             if getattr(app.state, "active_training_job_id", None) == job_id:
@@ -2238,6 +2349,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                      Path(request.weights_path).expanduser().stat().st_size) if request.weights_path else None,
                     str(device), tile_height, tile_width, max_det, onnx_provider,
                 )
+                provider_report = None
                 with app.state.inference_adapter_lock:
                     cache = app.state.inference_adapter_cache
                     adapter = cache.get("adapter") if cache.get("key") == adapter_key else None
@@ -2267,9 +2379,23 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                                                               "backend": backend_label}
                     else:
                         backend_label = cache.get("backend", f"PyTorch / Ultralytics ({device})")
+                    if str(Path(request.weights_path).suffix.lower() if request.weights_path else ".pt") == ".onnx":
+                        selection = getattr(adapter, "provider_selection", None)
+                        if selection is not None:
+                            provider_report = {
+                                "requested_provider": selection.requested_provider,
+                                "selected_provider": selection.provider,
+                                "available_providers": list(selection.available),
+                                "session_providers": list(selection.session_providers),
+                                "fallback_reason": selection.fallback_reason,
+                            }
 
+                existing_progress = dict((store.get_job(job_id) or {}).get("progress") or {})
+                if provider_report is not None:
+                    existing_progress["onnx_provider"] = provider_report
                 _job_update(
                     job_id,
+                    progress=existing_progress,
                     phase="model_ready",
                     message=(
                         f"Model ready via {backend_label}; orthomosaic tiles {tile_width}×{tile_height}; "
@@ -2845,8 +2971,22 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
         import subprocess
         import sys
         worker_log_dir = app_home / "logs" / "inference_workers"
-        worker_log_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            if is_link_or_reparse_point(app_home / "logs") or is_link_or_reparse_point(worker_log_dir):
+                raise OSError("Inference worker log directory cannot be a link or Windows reparse point.")
+            (app_home / "logs").mkdir(parents=True, exist_ok=True)
+            worker_log_dir.mkdir(parents=True, exist_ok=True)
+            reject_linked_path_components(app_home, worker_log_dir, label="Inference worker log directory")
+        except (OSError, PathBoundaryError) as exc:
+            store.update_job(job_id, status="failed", phase="worker_log_path_failed",
+                             message="Could not create a safe inference worker log directory.",
+                             error={"type": type(exc).__name__, "message": str(exc)})
+            raise HTTPException(status_code=500, detail=f"Could not create inference worker log directory: {exc}") from exc
         worker_log_path = worker_log_dir / f"{job_id}.log"
+        if is_link_or_reparse_point(worker_log_path):
+            store.update_job(job_id, status="failed", phase="worker_log_path_failed",
+                             message="Inference worker log path is unsafe.", error={"type": "unsafe_log_path"})
+            raise HTTPException(status_code=500, detail="Inference worker log path is a link or Windows reparse point.")
         worker_env = os.environ.copy()
         package_root = str(Path(__file__).resolve().parent.parent)
         existing_pythonpath = worker_env.get("PYTHONPATH", "")
@@ -2869,25 +3009,62 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                              message="Could not start the isolated inference worker.",
                              error={"type": type(exc).__name__, "message": str(exc)})
             raise HTTPException(status_code=500, detail=f"Could not start inference worker: {exc}") from exc
-        store.attach_worker_process(
-            job_id, "inference_process", process.pid, process_identity_for_pid(process.pid),
-            metadata={"worker_log": str(worker_log_path),
-                      "cancel_file": str(app_home / "cache" / "inference_workers" / f"{job_id}.cancel")},
-        )
+        try:
+            store.attach_worker_process(
+                job_id, "inference_process", process.pid, process_identity_for_pid(process.pid),
+                metadata={"worker_log": str(worker_log_path),
+                          "cancel_file": str(app_home / "cache" / "inference_workers" / f"{job_id}.cancel")},
+            )
+        except Exception as exc:
+            # A child must never be orphaned when its PID cannot be durably attached.
+            try:
+                process.terminate()
+                process.wait(timeout=10)
+            except Exception:
+                try:
+                    process.kill()
+                    process.wait(timeout=5)
+                except Exception:
+                    logging.exception("Could not stop unattached inference worker %s", process.pid)
+            try:
+                store.update_job(job_id, status="failed", phase="worker_attach_failed",
+                                 message="Could not attach the inference worker to its persistent job record.",
+                                 error={"type": type(exc).__name__, "message": str(exc)})
+            except Exception:
+                logging.exception("Could not persist inference worker attachment failure for %s", job_id)
+            raise HTTPException(status_code=500, detail="Could not attach the inference worker to its job record.") from exc
         with app.state.inference_processes_lock:
             app.state.inference_processes[job_id] = process
 
         def supervise_inference_worker() -> None:
-            exit_code = process.wait()
-            latest = store.get_job(job_id)
-            if latest and latest.get("status") in {"queued", "running"}:
-                detail = (f"Inference worker exited unexpectedly with code {exit_code}."
-                          if exit_code else "Inference worker exited without writing a terminal job state.")
-                store.update_job(job_id, status="failed", phase="worker_exit", message=detail,
-                                 error={"type": "worker_exit", "exit_code": exit_code,
-                                         "log_path": str(worker_log_path)})
-            with app.state.inference_processes_lock:
-                app.state.inference_processes.pop(job_id, None)
+            exit_code = None
+            try:
+                exit_code = process.wait()
+                latest = store.get_job(job_id)
+                if latest and latest.get("status") in {"queued", "running"}:
+                    if exit_code == 0 and latest.get("phase") == "cancelling":
+                        store.update_job(job_id, status="cancelled", phase="cancelled",
+                                         message="Inference worker stopped after a cancellation request.")
+                    else:
+                        detail = (f"Inference worker exited unexpectedly with code {exit_code}."
+                                  if exit_code is not None else "Inference worker exited without a recorded exit code.")
+                        store.update_job(job_id, status="failed", phase="worker_exit", message=detail,
+                                         error={"type": "worker_exit", "exit_code": exit_code,
+                                                 "log_path": str(worker_log_path)})
+            except Exception:
+                logging.exception("Could not supervise inference worker %s", job_id)
+                try:
+                    latest = store.get_job(job_id)
+                    if latest and latest.get("status") in {"queued", "running"}:
+                        store.update_job(job_id, status="failed", phase="worker_supervision_failed",
+                                         message="Inference worker supervision failed.",
+                                         error={"type": "worker_supervision_failed",
+                                                "log_path": str(worker_log_path)})
+                except Exception:
+                    logging.exception("Could not persist inference worker supervision failure for %s", job_id)
+            finally:
+                with app.state.inference_processes_lock:
+                    app.state.inference_processes.pop(job_id, None)
 
         threading.Thread(target=supervise_inference_worker, daemon=True,
                          name=f"inference-supervisor-{job_id[:8]}").start()

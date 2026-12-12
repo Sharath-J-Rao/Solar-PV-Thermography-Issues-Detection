@@ -6,7 +6,7 @@
 
 [![CI](https://github.com/Sharath-J-Rao/Solar-PV-Thermography-Issues-Detection/actions/workflows/ci.yml/badge.svg)](https://github.com/Sharath-J-Rao/Solar-PV-Thermography-Issues-Detection/actions/workflows/ci.yml)
 [![Security](https://github.com/Sharath-J-Rao/Solar-PV-Thermography-Issues-Detection/actions/workflows/security.yml/badge.svg)](https://github.com/Sharath-J-Rao/Solar-PV-Thermography-Issues-Detection/actions/workflows/security.yml)
-![Release](https://img.shields.io/badge/release-v2.1.10.27-orange)
+![Release](https://img.shields.io/badge/release-v2.1.10.28-orange)
 ![Python](https://img.shields.io/badge/python-3.10%20%7C%203.12-blue)
 ![Model](https://img.shields.io/badge/model-YOLO26--OBB-7b2cbf)
 ![Classes](https://img.shields.io/badge/QC%20classes-41-success)
@@ -28,7 +28,7 @@ A **local-first** desktop-style application (FastAPI backend + browser UI, bound
 | 🧩 **Associate** | Optional PV-module polygon layer (GeoJSON, plus Shapefile/GeoPackage via Fiona): detections are matched to module IDs, with ambiguous and unmatched cases kept explicit |
 | 🏋️ **Train** | Class-selective folder supervision, explicit negative samples, seven optimizers |
 | 📦 **Export** | GeoJSON, review CSV/JSON, and an images ZIP with original + OBB-annotated copies (EXIF/GPS/ICC/XMP preserved) |
-| ⚡ **Accelerate** | ONNX inference on CPU, CUDA or DirectML with CPU fallback and provider diagnostics |
+| ⚡ **Accelerate** | ONNX inference with explicit Auto / CPU / CUDA / DirectML selection, CPU fallback and persisted provider reporting |
 | 🛡️ **Operate** | SQLite store, rotating logs, support bundles, symlink-safe backup / restore, deployment preflight |
 
 ## 🧭 How it fits together
@@ -90,6 +90,7 @@ tests/         regression suite
 docs/          release notes · validation · audits · implementation logs
 .github/       CI, security scanning, Dependabot, issue / PR templates
 deployment_preflight.py   environment / install check (also run by the launcher)
+Check_Real_Directory.ps1  managed-folder reparse-point check (Windows)
 onnx_provider_parity.py  CLI to compare ONNX provider outputs
 STATUS.md      what is implemented and what is still open
 ```
@@ -104,11 +105,12 @@ See [SECURITY.md](SECURITY.md) to report a vulnerability.
 
 ## ⚠️ Validation notice
 
-This project does **not** claim zero defects or production certification. Open gates: Windows/CUDA/DirectML runs, DJI/FLIR/Sentera radiometry, native localization, backup/restore acceptance on real databases, and flight-level accuracy. The v2.1.10.27 notes record that no tests were executed for this increment and hosted CodeQL, Bandit and pip-audit results are not yet confirmed. See [`docs/validation/VALIDATION_v2.1.10.27.md`](docs/validation/VALIDATION_v2.1.10.27.md) and [`STATUS.md`](STATUS.md).
+This project does **not** claim zero defects or production certification. Open gates: Windows/CUDA/DirectML runs, DJI/FLIR/Sentera radiometry, native localization, backup/restore acceptance on real databases, and flight-level accuracy. The v2.1.10.28 notes record that no tests were executed for this increment and hosted CodeQL, Bandit and pip-audit results are not yet confirmed. See [`docs/validation/VALIDATION_v2.1.10.28.md`](docs/validation/VALIDATION_v2.1.10.28.md) and [`STATUS.md`](STATUS.md).
 
 ## 🛣️ Roadmap
 
 - AI Review Assistant, provider operations and MCP integration (final implementation stage; no AI code or credentials today)
+- PIX4Dmapper, PIX4Dmatic and Metashape calibration support
 - Independent test-set evaluation and metrics
 - Windows, CUDA and DirectML hardware acceptance
 - Compulsory module-dimension entry in the final version
@@ -117,10 +119,10 @@ This project does **not** claim zero defects or production certification. Open g
 
 ## 📚 Documentation
 
-Start at the [docs index](docs/README.md). Latest: [release notes v2.1.10.27](docs/release-notes/RELEASE_NOTES_v2.1.10.27.md).
+Start at the [docs index](docs/README.md). Latest: [release notes v2.1.10.28](docs/release-notes/RELEASE_NOTES_v2.1.10.28.md).
 
 ## 🤝 Contributing
 
 Issues and pull requests are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
 
-<div align="center"><sub>Built by <a href="https://github.com/Sharath-J-Rao">Sharath J Rao</a> · v2.1.10.27</sub></div>
+<div align="center"><sub>Built by <a href="https://github.com/Sharath-J-Rao">Sharath J Rao</a> · v2.1.10.28</sub></div>

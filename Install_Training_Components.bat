@@ -1,10 +1,10 @@
 @echo off
 setlocal EnableExtensions
-title Install Solar PV Thermography Detection App Training Components v2.1.10.27
+title Install Solar PV Thermography Detection App Training Components v2.1.10.28
 for %%I in ("%~dp0.") do set "APP_ROOT=%%~fI"
 cd /d "%APP_ROOT%"
 set "STATE_DIR=%LOCALAPPDATA%\SolarPV_Thermography_AI"
-set "APP_VERSION=2.1.10.27"
+set "APP_VERSION=2.1.10.28"
 set "VERSION_STATE_DIR=%STATE_DIR%\versions\%APP_VERSION%"
 set "STATE_FILE=%VERSION_STATE_DIR%\installation_path.txt"
 set "LEGACY_STATE_FILE=%STATE_DIR%\installation_path.txt"

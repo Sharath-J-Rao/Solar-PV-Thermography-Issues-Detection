@@ -20,7 +20,9 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__ as APP_VERSION
-from .filesystem import is_regular_nonsymlink_file
+from .filesystem import (copy_regular_file_verified, is_link_or_reparse_point, is_real_directory,
+                         is_regular_nonsymlink_file, open_regular_file_verified,
+                         reject_linked_path_components)
 from .store import SCHEMA_VERSION, SQLiteStore, StoreError
 
 BACKUP_FORMAT = "solarpv-thermography-app-backup"
@@ -57,10 +59,16 @@ def _atomic_json(path: Path, payload: dict[str, Any]) -> None:
 
 
 def _validate_config_file(path: Path, filename: str) -> None:
-    if path.stat().st_size > MAX_CONFIG_BYTES:
-        raise BackupError(f"Backup configuration file is too large: {filename}")
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
+        with open_regular_file_verified(path) as stream:
+            if os.fstat(stream.fileno()).st_size > MAX_CONFIG_BYTES:
+                raise BackupError(f"Backup configuration file is too large: {filename}")
+            raw = stream.read(MAX_CONFIG_BYTES + 1)
+        if len(raw) > MAX_CONFIG_BYTES:
+            raise BackupError(f"Backup configuration file is too large: {filename}")
+        value = json.loads(raw.decode("utf-8"))
+    except BackupError:
+        raise
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise BackupError(f"Backup configuration file is invalid: {filename}") from exc
     if not isinstance(value, dict):
@@ -114,25 +122,61 @@ def _prune_backups(backup_dir: Path) -> None:
 
 def create_backup_file(store: SQLiteStore, app_home: str | Path, destination: str | Path) -> Path:
     """Create a checksummed ZIP using SQLite's online backup API."""
-    home = Path(app_home).expanduser().resolve()
-    output = Path(destination).expanduser().resolve()
-    output.parent.mkdir(parents=True, exist_ok=True)
+    home_input = Path(app_home).expanduser().absolute()
+    if is_link_or_reparse_point(home_input) or not is_real_directory(home_input):
+        raise BackupError("Application home must be a real directory, not a symbolic link or Windows reparse point.")
+    home = home_input.resolve(strict=True)
+    output_input = Path(destination).expanduser().absolute()
+    if is_link_or_reparse_point(output_input):
+        raise BackupError("Backup destination cannot be a symbolic link or Windows reparse point.")
+    if is_link_or_reparse_point(output_input.parent):
+        raise BackupError("Backup destination directory cannot be a symbolic link or Windows reparse point.")
+    try:
+        output_input.parent.relative_to(home)
+    except ValueError:
+        output_inside_home = False
+    else:
+        output_inside_home = True
+    if output_inside_home:
+        try:
+            reject_linked_path_components(home, output_input.parent, label="Backup output directory")
+        except ValueError as exc:
+            raise BackupError(str(exc)) from exc
+    output_input.parent.mkdir(parents=True, exist_ok=True)
+    output = output_input.parent.resolve(strict=True) / output_input.name
 
+    database_path = Path(store.path).expanduser().absolute()
+    if is_link_or_reparse_point(database_path) or (database_path.exists() and not is_regular_nonsymlink_file(database_path)):
+        raise BackupError("Application database must be a regular file, not a symbolic link or Windows reparse point.")
     with tempfile.TemporaryDirectory(prefix="solarpv-backup-") as temp_dir:
         work = Path(temp_dir)
         database_copy = work / DB_NAME
+        database_before = database_path.lstat() if database_path.exists() else None
         store.backup_to(database_copy)
+        if database_before is not None:
+            try:
+                database_after = database_path.lstat()
+            except OSError as exc:
+                raise BackupError("Application database disappeared during backup creation.") from exc
+            if (is_link_or_reparse_point(database_path)
+                    or not os.path.samestat(database_before, database_after)):
+                raise BackupError("Application database identity changed while the backup was being created.")
         _check_database(database_copy)
         files = {DB_NAME: {"sha256": _sha256_file(database_copy), "size": database_copy.stat().st_size}}
         staged_files = {DB_NAME: database_copy}
         for name in CONFIG_NAMES:
             source = home / name
-            if source.is_symlink() or (source.exists() and not is_regular_nonsymlink_file(source)):
-                raise BackupError(f"Application configuration must be a regular, non-symlink file: {name}")
-            if is_regular_nonsymlink_file(source):
-                _validate_config_file(source, name)
+            if is_link_or_reparse_point(source):
+                raise BackupError(f"Application configuration cannot be a symbolic link or reparse point: {name}")
+            if source.exists():
+                if not is_regular_nonsymlink_file(source):
+                    raise BackupError(f"Application configuration must be a regular file: {name}")
                 staged = work / name
-                shutil.copy2(source, staged)
+                try:
+                    copy_regular_file_verified(source, staged, max_bytes=MAX_CONFIG_BYTES)
+                    _validate_config_file(staged, name)
+                except OSError as exc:
+                    raise BackupError(f"Could not safely copy application configuration {name}: {exc}") from exc
                 staged_files[name] = staged
                 files[name] = {"sha256": _sha256_file(staged), "size": staged.stat().st_size}
 
@@ -175,65 +219,66 @@ def create_backup_file(store: SQLiteStore, app_home: str | Path, destination: st
 
 
 def _validate_archive(archive_path: Path) -> dict[str, Any]:
-    if not archive_path.is_file():
-        raise BackupError("Backup file was not found.")
-    if archive_path.stat().st_size > MAX_ARCHIVE_BYTES:
-        raise BackupError("Backup archive exceeds the upload size limit.")
+    if is_link_or_reparse_point(archive_path) or not is_regular_nonsymlink_file(archive_path):
+        raise BackupError("Backup archive must be a regular, non-linked file.")
     try:
-        with zipfile.ZipFile(archive_path, "r") as archive:
-            infos = archive.infolist()
-            names = [info.filename for info in infos]
-            if len(names) != len(set(names)):
-                raise BackupError("Backup contains duplicate archive entries.")
-            total_uncompressed = 0
-            for info in infos:
-                name = info.filename
-                if name.startswith(("/", "\\")) or ".." in Path(name).parts or "\\" in name:
-                    raise BackupError("Backup contains an unsafe archive path.")
-                if info.is_dir() or (info.external_attr >> 16) & 0o170000 == 0o120000:
-                    raise BackupError("Backup cannot contain directories or symbolic links.")
-                if info.flag_bits & 0x1:
-                    raise BackupError("Encrypted backup entries are not supported.")
-                member_limit = 1024 * 1024 if name == "manifest.json" else (
-                    MAX_CONFIG_BYTES if name in CONFIG_NAMES else MAX_MEMBER_BYTES
-                )
-                if info.file_size > member_limit:
-                    raise BackupError(f"Backup member is too large: {name}")
-                total_uncompressed += info.file_size
-            if not names or set(names) - ALLOWED_MEMBERS or "manifest.json" not in names or DB_NAME not in names:
-                raise BackupError("Backup contains missing or unsupported archive entries.")
-            if total_uncompressed > MAX_MEMBER_BYTES:
-                raise BackupError("Backup expands beyond the allowed total size.")
-            try:
-                manifest = json.loads(archive.read("manifest.json").decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError, KeyError) as exc:
-                raise BackupError("Backup manifest is missing or invalid JSON.") from exc
-            if not isinstance(manifest, dict) or manifest.get("format") != BACKUP_FORMAT:
-                raise BackupError("File is not a Solar PV Thermography application backup.")
-            if manifest.get("backup_version") != BACKUP_VERSION:
-                raise BackupError("Backup format version is not supported by this application.")
-            manifest_schema = manifest.get("schema_version")
-            if isinstance(manifest_schema, bool) or not isinstance(manifest_schema, int) or not 1 <= manifest_schema <= SCHEMA_VERSION:
-                raise BackupError(
-                    f"Backup schema version {manifest_schema!r} is not supported; "
-                    f"this application can migrate schemas 1 through {SCHEMA_VERSION}."
-                )
-            manifest_files = manifest.get("files")
-            if not isinstance(manifest_files, dict) or set(manifest_files) != set(names) - {"manifest.json"}:
-                raise BackupError("Backup manifest file inventory does not match the ZIP contents.")
-            for name, metadata in manifest_files.items():
-                expected_digest = metadata.get("sha256") if isinstance(metadata, dict) else None
-                if not isinstance(expected_digest, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_digest):
-                    raise BackupError(f"Backup checksum metadata is missing or malformed for {name}.")
-                if metadata.get("size") != archive.getinfo(name).file_size:
-                    raise BackupError(f"Backup size metadata does not match {name}.")
-                digest = hashlib.sha256()
-                with archive.open(name, "r") as member:
-                    while chunk := member.read(1024 * 1024):
-                        digest.update(chunk)
-                if digest.hexdigest() != expected_digest:
-                    raise BackupError(f"Backup checksum verification failed for {name}.")
-            return manifest
+        with open_regular_file_verified(archive_path) as archive_stream:
+            if os.fstat(archive_stream.fileno()).st_size > MAX_ARCHIVE_BYTES:
+                raise BackupError("Backup archive exceeds the upload size limit.")
+            with zipfile.ZipFile(archive_stream, "r") as archive:
+                infos = archive.infolist()
+                names = [info.filename for info in infos]
+                if len(names) != len(set(names)):
+                    raise BackupError("Backup contains duplicate archive entries.")
+                total_uncompressed = 0
+                for info in infos:
+                    name = info.filename
+                    if name.startswith(("/", "\\")) or ".." in Path(name).parts or "\\" in name:
+                        raise BackupError("Backup contains an unsafe archive path.")
+                    if info.is_dir() or (info.external_attr >> 16) & 0o170000 == 0o120000:
+                        raise BackupError("Backup cannot contain directories or symbolic links.")
+                    if info.flag_bits & 0x1:
+                        raise BackupError("Encrypted backup entries are not supported.")
+                    member_limit = 1024 * 1024 if name == "manifest.json" else (
+                        MAX_CONFIG_BYTES if name in CONFIG_NAMES else MAX_MEMBER_BYTES
+                    )
+                    if info.file_size > member_limit:
+                        raise BackupError(f"Backup member is too large: {name}")
+                    total_uncompressed += info.file_size
+                if not names or set(names) - ALLOWED_MEMBERS or "manifest.json" not in names or DB_NAME not in names:
+                    raise BackupError("Backup contains missing or unsupported archive entries.")
+                if total_uncompressed > MAX_MEMBER_BYTES:
+                    raise BackupError("Backup expands beyond the allowed total size.")
+                try:
+                    manifest = json.loads(archive.read("manifest.json").decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError, KeyError) as exc:
+                    raise BackupError("Backup manifest is missing or invalid JSON.") from exc
+                if not isinstance(manifest, dict) or manifest.get("format") != BACKUP_FORMAT:
+                    raise BackupError("File is not a Solar PV Thermography application backup.")
+                if manifest.get("backup_version") != BACKUP_VERSION:
+                    raise BackupError("Backup format version is not supported by this application.")
+                manifest_schema = manifest.get("schema_version")
+                if isinstance(manifest_schema, bool) or not isinstance(manifest_schema, int) or not 1 <= manifest_schema <= SCHEMA_VERSION:
+                    raise BackupError(
+                        f"Backup schema version {manifest_schema!r} is not supported; "
+                        f"this application can migrate schemas 1 through {SCHEMA_VERSION}."
+                    )
+                manifest_files = manifest.get("files")
+                if not isinstance(manifest_files, dict) or set(manifest_files) != set(names) - {"manifest.json"}:
+                    raise BackupError("Backup manifest file inventory does not match the ZIP contents.")
+                for name, metadata in manifest_files.items():
+                    expected_digest = metadata.get("sha256") if isinstance(metadata, dict) else None
+                    if not isinstance(expected_digest, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_digest):
+                        raise BackupError(f"Backup checksum metadata is missing or malformed for {name}.")
+                    if metadata.get("size") != archive.getinfo(name).file_size:
+                        raise BackupError(f"Backup size metadata does not match {name}.")
+                    digest = hashlib.sha256()
+                    with archive.open(name, "r") as member:
+                        while chunk := member.read(1024 * 1024):
+                            digest.update(chunk)
+                    if digest.hexdigest() != expected_digest:
+                        raise BackupError(f"Backup checksum verification failed for {name}.")
+                return manifest
     except BackupError:
         raise
     except Exception as exc:
@@ -242,19 +287,36 @@ def _validate_archive(archive_path: Path) -> dict[str, Any]:
 
 def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archive_path: str | Path) -> dict[str, Any]:
     """Restore a validated backup, leaving a pre-restore safety archive and rollback copy."""
-    home = Path(app_home).expanduser().resolve()
-    archive_file = Path(archive_path).expanduser().resolve()
+    home_input = Path(app_home).expanduser().absolute()
+    if is_link_or_reparse_point(home_input) or not is_real_directory(home_input):
+        raise BackupError("Application home must be a real directory, not a symbolic link or Windows reparse point.")
+    home = home_input.resolve(strict=True)
+    archive_input = Path(archive_path).expanduser().absolute()
+    if is_link_or_reparse_point(archive_input) or not is_regular_nonsymlink_file(archive_input):
+        raise BackupError("Restore source must be a regular, non-linked backup file.")
+    archive_file = archive_input.resolve(strict=True)
     manifest = _validate_archive(archive_file)
-    home.mkdir(parents=True, exist_ok=True)
-    managed_paths = [store.path, *(home / name for name in CONFIG_NAMES)]
+    managed_paths = [Path(store.path), *(home / name for name in CONFIG_NAMES)]
     for managed_path in managed_paths:
-        if managed_path.is_symlink() or (managed_path.exists() and not is_regular_nonsymlink_file(managed_path)):
+        try:
+            managed_path.absolute().relative_to(home)
+        except ValueError:
+            pass
+        else:
+            try:
+                reject_linked_path_components(home, managed_path, label=f"Managed restore file {managed_path.name}")
+            except ValueError as boundary_error:
+                raise BackupError(str(boundary_error)) from boundary_error
+        if is_link_or_reparse_point(managed_path) or (managed_path.exists() and not is_regular_nonsymlink_file(managed_path)):
             raise BackupError(
                 f"Refusing to restore while a managed application file is not a regular, non-symlink file: "
                 f"{managed_path.name}"
             )
     backup_dir = home / "backups"
+    if is_link_or_reparse_point(backup_dir):
+        raise BackupError("Backup retention directory cannot be a symbolic link or Windows reparse point.")
     backup_dir.mkdir(parents=True, exist_ok=True)
+    reject_linked_path_components(home, backup_dir, label="Backup retention directory")
 
     # Snapshot current state before touching any active file. This safety ZIP is
     # retained separately so a user can recover even after a successful restore.
@@ -268,17 +330,25 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
     rollback_dir.mkdir()
     existed_before = {path: is_regular_nonsymlink_file(path) for path in managed_paths}
     try:
-        with zipfile.ZipFile(archive_file, "r") as archive:
-            for name in manifest["files"]:
-                target = stage_dir / name
-                with archive.open(name, "r") as source, target.open("wb") as destination:
-                    shutil.copyfileobj(source, destination, length=1024 * 1024)
-                if name == DB_NAME:
-                    staged_schema = _check_database(target, allow_older_schema=True)
-                    if staged_schema != int(manifest.get("schema_version", -1)):
-                        raise BackupError("Backup manifest schema version does not match the embedded SQLite database.")
-                else:
-                    _validate_config_file(target, name)
+        with open_regular_file_verified(archive_file) as archive_stream:
+            with zipfile.ZipFile(archive_stream, "r") as archive:
+                for name, member_metadata in manifest["files"].items():
+                    target = stage_dir / name
+                    digest = hashlib.sha256()
+                    size = 0
+                    with archive.open(name, "r") as source, target.open("xb") as destination:
+                        while chunk := source.read(1024 * 1024):
+                            destination.write(chunk)
+                            digest.update(chunk)
+                            size += len(chunk)
+                    if size != int(member_metadata.get("size", -1)) or digest.hexdigest() != member_metadata.get("sha256"):
+                        raise BackupError(f"Backup member changed after validation: {name}")
+                    if name == DB_NAME:
+                        staged_schema = _check_database(target, allow_older_schema=True)
+                        if staged_schema != int(manifest.get("schema_version", -1)):
+                            raise BackupError("Backup manifest schema version does not match the embedded SQLite database.")
+                    else:
+                        _validate_config_file(target, name)
 
         staged_db = stage_dir / DB_NAME
         if not staged_db.is_file():
@@ -287,7 +357,10 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
         # Keep byte-for-byte rollback copies for each managed file.
         for path in managed_paths:
             if is_regular_nonsymlink_file(path):
-                shutil.copy2(path, rollback_dir / path.name)
+                try:
+                    copy_regular_file_verified(path, rollback_dir / path.name)
+                except OSError as copy_error:
+                    raise BackupError(f"Could not safely create rollback copy for {path.name}: {copy_error}") from copy_error
 
         # WAL must be checkpointed before replacing the main database file.
         with store.connect() as connection:

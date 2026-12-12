@@ -1,9 +1,9 @@
 
-## Current release — v2.1.10.27
+## Current release — v2.1.10.28
 
-Current release v2.1.10.27, continued from the recovered v2.1.10.26 source package. Includes persistent class/OBB edits, exclusion and undo, reviewed annotated JPEG ZIP regeneration, TIFF-source transferable metadata checks, Global Settings titlebar shortcut, independent Testing data folder selector, metre-based module dimensions (2.3 m width × 1.1 m height by default), and automatic module-to-detection association from supplied georeferenced module polygons. Independent test-set evaluation remains untouched per user instruction; GitHub publication is excluded; AI/MCP features remain last.
+Continued from the recovered v2.1.10.27 source package. This increment contains source changes for inference lifecycle recovery (#12), ONNX provider selection/reporting (#14), Windows deployment preflight (#17), and shared backup/restore/support-bundle path security (#18). The duplicate byte-identical AI-named launcher was removed; the canonical `Launch_Solar_PV_Thermography_Detection_App.bat` remains. Photogrammetry calibration (#15) is deferred. The earlier `.27` review, export, settings and module-association features are retained. No test execution or test-file changes were performed, and Testing Data was not accessed. Independent test-set evaluation remains untouched; GitHub publication is excluded; AI/MCP features remain last.
 
-# v2.1.10.27 status (inherited implementation register)
+# v2.1.10.28 status (inherited implementation register)
 
 ## Implemented in v2.1.10.19
 

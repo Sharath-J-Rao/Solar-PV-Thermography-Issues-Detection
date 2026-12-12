@@ -1,4 +1,4 @@
-"""Local browser GUI for Solar PV Thermography Detection App v2.1.10.27."""
+"""Local browser GUI for Solar PV Thermography Detection App v2.1.10.28."""
 from __future__ import annotations
 
 
@@ -2598,8 +2598,9 @@ async function refreshONNXProviderStatus() {
     const result = await api('/api/v1/system/onnx-providers');
     const names = (result.available_providers || []).join(', ') || 'none detected';
     const active = result.configured_provider || 'unknown';
-    const readiness = result.configured_provider_available ? 'configured provider available' : 'configured provider unavailable; CPU fallback may be used';
-    if (target) target.textContent = 'Runtime: ' + (result.runtime_version || (result.runtime_installed ? 'installed' : 'not installed')) + ' | Available: ' + names + ' | Selected: ' + active + ' (' + readiness + '). ' + (result.note || '');
+    const readiness = result.configured_provider_available ? 'configured provider is installed' : 'configured provider is unavailable; CPU fallback will be used';
+    const auto = (result.auto_provider_order || []).join(' → ') || 'not available';
+    if (target) target.textContent = 'Runtime: ' + (result.runtime_version || (result.runtime_installed ? 'installed' : 'not installed')) + ' | Installed: ' + names + ' | Setting: ' + active + ' (' + readiness + ') | Auto order: ' + auto + '. ' + (result.note || '');
   } catch (error) { if (target) target.textContent = 'Provider check failed: ' + error.message; }
 }
 function secExists(id) { return !!(SCH && SCH.sections.some(section => section.id === id)); }

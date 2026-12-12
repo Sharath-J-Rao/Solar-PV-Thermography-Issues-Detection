@@ -1,10 +1,22 @@
-## v2.1.10.27 consolidated status
+## v2.1.10.28 consolidated status
 
 - Schema v8 adds reversible soft exclusion; class/OBB edits, review decisions, exclusion and undo remain synchronized with persisted inference results and audit events.
 - Reviewed annotated image ZIPs can be regenerated from persisted source-image evidence; TIFF sources produce JPEG annotations with transferable camera metadata checks.
 - Global Settings shortcut and independent Testing data folder selector are present.
 - Module dimensions use metres with defaults 2.3 m width × 1.1 m height; no pixel/module scale is inferred.
-- Independent test-set evaluation/metrics, vendor radiometry and clean-machine Windows/GPU/field qualification remain open. Automatic module-footprint association is implemented in v2.1.10.27. GitHub publication is excluded per user instruction. AI Assistant/provider/MCP work remains deliberately last.
+- In v2.1.10.28, source changes for inference lifecycle (#12), ONNX provider handling (#14), Windows preflight (#17) and production path security (#18) are included. External Windows/GPU/security acceptance is still outstanding. Automatic module-footprint association is retained from v2.1.10.27. Photogrammetry calibration (#15) is deferred. Items #10, #13, #16, #19 and #21 are excluded/not required; AI Assistant/provider/MCP work remains deliberately last.
+
+## v2.1.10.28 continuation — applicable partial items
+
+- **12 Inference recovery / Windows lifecycle:** worker startup/import issue fixed; worker attachment failures terminate the untracked child; unexpected worker exits and cancellation are reflected in persistent job state. Windows lifecycle acceptance remains external.
+- **14 ONNX providers:** Auto prefers CUDA → DirectML → CPU; explicit CUDA/DirectML requests fall back only to CPU. Requested/selected/active providers and fallback reasons are stored with inference progress. CUDA/DirectML hardware parity remains unverified.
+- **17 Windows deployment:** one canonical launcher is retained; launcher and preflight check the selected app root and managed subfolders for links/reparse points, verify required files and version markers, and reject missing/unsafe runtime components. Clean-machine install acceptance remains pending.
+- **18 Production security:** common path checks fail closed on inspection errors; backup/restore and support-bundle paths reject links/reparse points and verify opened file identity. Independent security acceptance and hosted scanners remain unverified.
+- **Deferred:** PIX4Dmapper/PIX4Dmatic/Metashape camera calibration remains for later. Items #10, #13, #16, #19 and #21 are excluded/not required; AI/MCP remains last.
+- **Restrictions:** Testing Data was not accessed; no test file was edited and no test was executed.
+
+---
+
 
 # Builder Pack v2.1 — implementation register
 

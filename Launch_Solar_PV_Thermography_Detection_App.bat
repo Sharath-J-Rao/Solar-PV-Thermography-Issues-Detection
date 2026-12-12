@@ -1,9 +1,9 @@
 @echo off
 setlocal EnableExtensions
-title Solar PV Thermography Detection App v2.1.10.27
+title Solar PV Thermography Detection App v2.1.10.28
 for %%I in ("%~dp0.") do set "APP_ROOT=%%~fI"
 cd /d "%APP_ROOT%"
-set "APP_VERSION=2.1.10.27"
+set "APP_VERSION=2.1.10.28"
 set "RUNTIME_DEPS_REV=3"
 set "INSTALL_DIR="
 
@@ -27,9 +27,15 @@ set /p "INSTALL_DIR="<"%RESOLVED_PATH_FILE%"
 del /q "%RESOLVED_PATH_FILE%" >nul 2>nul
 if not defined INSTALL_DIR goto :folderfail
 
+rem Reject an existing junction/reparse-point application folder before writing any app state into it.
+powershell -NoProfile -ExecutionPolicy Bypass -File "%APP_ROOT%\Check_Real_Directory.ps1" -Path "%INSTALL_DIR%"
+if errorlevel 1 goto :folderfail
+
 rem Persist the validated shared path so the training installer and later versions resolve identically.
 if not exist "%INSTALL_DIR%" mkdir "%INSTALL_DIR%" >nul 2>nul
 if not exist "%INSTALL_DIR%" goto :folderfail
+powershell -NoProfile -ExecutionPolicy Bypass -File "%APP_ROOT%\Check_Real_Directory.ps1" -Path "%INSTALL_DIR%"
+if errorlevel 1 goto :folderfail
 >"%STATE_FILE%" echo(%INSTALL_DIR%
 >"%LAST_STATE_FILE%" echo(%INSTALL_DIR%
 echo [1/6] Using the validated permanent application folder:
@@ -121,6 +127,8 @@ exit /b 0
 :ensure_dir
 if not exist "%~1" mkdir "%~1" >nul 2>nul
 if not exist "%~1" exit /b 1
+powershell -NoProfile -ExecutionPolicy Bypass -File "%APP_ROOT%\Check_Real_Directory.ps1" -Path "%~1"
+if errorlevel 1 exit /b 1
 exit /b 0
 
 :folderfail
@@ -154,7 +162,7 @@ exit /b 1
 
 :preflightfail
 echo.
-echo ERROR: Deployment preflight failed. Review: %INSTALL_DIR%\logs\deployment_preflight_v2.1.10.27.json
+echo ERROR: Deployment preflight failed. Review: %INSTALL_DIR%\logs\deployment_preflight_v2.1.10.28.json
 pause
 exit /b 1
 

@@ -134,7 +134,7 @@ SCHEMA: list[dict[str, Any]] = [
                 F("UseCache", "Use tile cache", "bool", True, "Reuse decoded tiles between runs", wired=False),
                 F("SaveDetectionInput", "Save detection input tiles", "bool", False, "Keep the tiles fed to the model", wired=False),
                 F("Provider", "ONNX execution provider", "select", "CPUExecutionProvider",
-                  "Used for .onnx inference. CPU is the safe default; CUDA and DirectML are attempted only when selected and installed. Accelerator output parity must be qualified on the target device.",
+                  "Used for .onnx inference. Auto tries CUDA, then DirectML, then CPU. An explicitly selected CUDA or DirectML provider falls back only to CPU if it is unavailable or cannot initialize. Actual selection and fallback are recorded on each inference job.",
                   options=["CPUExecutionProvider", "CUDAExecutionProvider", "DmlExecutionProvider", "auto"], wired=True),
                 F("Device", "YOLO inference device", "select", "auto", "Auto selects CUDA when PyTorch reports an available NVIDIA GPU; choose CPU to force CPU inference.", options=_DEVICES, wired=True),
                 F("RawBatchSize", "Raw-image GPU batch size", "int", 8, "Number of complete raw images sent together through the single loaded YOLO model. Reduce if GPU memory is exhausted.", min=1, max=32, wired=True),

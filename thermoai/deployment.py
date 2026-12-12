@@ -14,6 +14,8 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
+from .filesystem import (PathBoundaryError, is_link_or_reparse_point, is_real_directory,
+                         reject_linked_path_components)
 
 
 @dataclass(frozen=True)
@@ -30,36 +32,55 @@ def run_preflight(app_root: str | Path, app_home: str | Path, *, create_director
     Optional GPU/localization providers are reported, never treated as installed
     merely because a package setting exists. This check does not start inference.
     """
-    root = Path(app_root).expanduser().resolve()
-    home = Path(app_home).expanduser().resolve()
+    root_input = Path(app_root).expanduser().absolute()
+    home_input = Path(app_home).expanduser().absolute()
+    root_safe = is_real_directory(root_input)
+    home_safe = not is_link_or_reparse_point(home_input)
+    root = root_input.resolve(strict=False)
+    home = home_input.resolve(strict=False)
     checks: list[Check] = []
 
     def add(name: str, ok: bool, detail: str, required: bool = True) -> None:
         checks.append(Check(name, "passed" if ok else ("failed" if required else "warning"), detail, required))
 
     add("python_version", sys.version_info >= (3, 10), f"Python {sys.version.split()[0]} (requires >=3.10)")
+    add("application_root_safe", root_safe, "Application root is a real directory" if root_safe
+        else "Application root is missing, a symbolic link, or a Windows reparse point")
+    add("application_home_safe", home_safe, "Application data root is not a symbolic link or reparse point"
+        if home_safe else "Application data root cannot be a symbolic link or Windows reparse point")
     required_files = ["run_api.py", "run_training_worker.py", "deployment_preflight.py",
-                      "thermoai/api.py", "config/classes.json", "Install_ONNX_DirectML_Components.bat"]
-    missing = [item for item in required_files if not (root / item).is_file()]
-    add("application_tree", not missing, "Required files present" if not missing else "Missing: " + ", ".join(missing))
+                      "thermoai/api.py", "thermoai/inference_worker.py", "thermoai/backup.py",
+                      "thermoai/diagnostics.py", "config/classes.json", "Check_Real_Directory.ps1",
+                      "Launch_Solar_PV_Thermography_Detection_App.bat",
+                      "Install_Training_Components.bat", "Install_Advanced_Localization_Components.bat",
+                      "Install_Module_Vector_Components.bat", "Install_ONNX_DirectML_Components.bat"]
+    missing = [item for item in required_files
+               if not (root / item).is_file() or is_link_or_reparse_point(root / item)]
+    add("application_tree", root_safe and not missing, "Required files present" if not missing else "Missing/unsafe: " + ", ".join(missing))
 
-    version_files = ["pyproject.toml", "thermoai/ui.py", "thermoai/dataset_builder.py",
-                     "Launch_SolarPV_Thermography_AI.bat",
+    version_files = ["pyproject.toml", "thermoai/__init__.py", "thermoai/ui.py", "thermoai/dataset_builder.py",
                      "Launch_Solar_PV_Thermography_Detection_App.bat",
                      "Install_Training_Components.bat",
                      "Install_Advanced_Localization_Components.bat",
-                     "Install_ONNX_DirectML_Components.bat"]
+                     "Install_Module_Vector_Components.bat", "Install_ONNX_DirectML_Components.bat"]
     mismatched = []
     for relative in version_files:
         candidate = root / relative
         try:
-            if __version__ not in candidate.read_text(encoding="utf-8"):
+            if is_link_or_reparse_point(candidate) or not candidate.is_file():
+                mismatched.append(relative)
+            elif __version__ not in candidate.read_text(encoding="utf-8"):
                 mismatched.append(relative)
         except OSError:
             mismatched.append(relative)
     add("version_consistency", not mismatched,
         f"All {len(version_files)} active package/launcher files identify v{__version__}"
         if not mismatched else "Version marker missing/mismatched: " + ", ".join(mismatched))
+
+    duplicate_launcher = root / "Launch_SolarPV_Thermography_AI.bat"
+    add("single_canonical_launcher", not duplicate_launcher.exists() and not is_link_or_reparse_point(duplicate_launcher),
+        "Only Launch_Solar_PV_Thermography_Detection_App.bat is retained"
+        if not duplicate_launcher.exists() else "Remove the duplicate Launch_SolarPV_Thermography_AI.bat launcher")
 
     try:
         pip_check = subprocess.run([sys.executable, "-m", "pip", "check"],
@@ -87,22 +108,27 @@ def run_preflight(app_root: str | Path, app_home: str | Path, *, create_director
     for name in directory_names:
         path = home / name
         try:
-            if path.is_symlink():
-                raise OSError("directory is a symbolic link")
+            if not home_safe or is_link_or_reparse_point(path):
+                raise OSError("application data folder is a symbolic link or Windows reparse point")
             if create_directories:
                 path.mkdir(parents=True, exist_ok=True)
-            if not path.is_dir():
-                raise OSError("directory is missing")
+            if not is_real_directory(path):
+                raise OSError("directory is missing or is not a real directory")
+            reject_linked_path_components(home, path, label=f"Application {name} directory")
             probe = path / f".preflight-{os.getpid()}.tmp"
             with probe.open("x", encoding="utf-8") as stream:
                 stream.write("preflight")
             probe.unlink()
             add(f"writable_{name}", True, str(path))
-        except OSError as exc:
+        except (OSError, PathBoundaryError) as exc:
             add(f"writable_{name}", False, f"{path}: {exc}")
 
     try:
+        if not home_safe:
+            raise OSError("application data root is a link or reparse point")
         home.mkdir(parents=True, exist_ok=True)
+        if not is_real_directory(home):
+            raise OSError("application data root is not a real directory")
         with tempfile.TemporaryDirectory(prefix="solarpv-sqlite-check-", dir=home) as folder:
             db_path = Path(folder) / "preflight.sqlite3"
             with sqlite3.connect(db_path) as connection:
@@ -153,9 +179,17 @@ def main(argv: list[str] | None = None) -> int:
         f"[{item['status'].upper()}] {item['name']}: {item['detail']}" for item in report["checks"]
     ))
     try:
-        log_dir = Path(args.app_home).expanduser().resolve() / "logs"
+        raw_home = Path(args.app_home).expanduser().absolute()
+        if is_link_or_reparse_point(raw_home) or not is_real_directory(raw_home):
+            raise OSError("application data root is not a real directory")
+        log_dir = raw_home / "logs"
+        if is_link_or_reparse_point(log_dir):
+            raise OSError("application logs directory is a link or reparse point")
         log_dir.mkdir(parents=True, exist_ok=True)
+        reject_linked_path_components(raw_home, log_dir, label="Deployment preflight log directory")
         report_path = log_dir / f"deployment_preflight_v{__version__}.json"
+        if is_link_or_reparse_point(report_path):
+            raise OSError("deployment preflight report path is a link or reparse point")
         temporary = report_path.with_suffix(".json.tmp")
         temporary.write_text(output + "\n", encoding="utf-8")
         os.replace(temporary, report_path)

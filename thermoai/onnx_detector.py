@@ -74,14 +74,20 @@ class ONNXDetector:
         if requested == "auto":
             preference = ["CUDAExecutionProvider", "DmlExecutionProvider", "CPUExecutionProvider"]
         else:
+            # An explicit provider request may fall back to CPU, but it must not
+            # silently switch to a different accelerator with different runtime
+            # and numerical characteristics. Auto is the only multi-accelerator mode.
             preference = [requested, "CPUExecutionProvider"]
         candidates = list(dict.fromkeys(name for name in preference if name in available))
         if "CPUExecutionProvider" not in candidates:
             candidates.append("CPUExecutionProvider")
-        if requested != "auto" and requested not in available:
-            fallback_notes = [f"Requested provider {requested} is unavailable; using CPU."]
-        else:
-            fallback_notes = []
+        fallback_notes: list[str] = []
+        if requested == "auto" and not any(
+            name in available for name in ("CUDAExecutionProvider", "DmlExecutionProvider")
+        ):
+            fallback_notes.append("Auto found no CUDA or DirectML provider; CPU was selected.")
+        elif requested != "auto" and requested not in available:
+            fallback_notes.append(f"Requested provider {requested} is unavailable; using CPU.")
 
         def create(provider: str):
             options = self._session_options(ort, provider, self.intra_op_threads)
@@ -102,8 +108,11 @@ class ONNXDetector:
                 self.session = candidate_session
                 selected = provider
                 active = candidate_active
-                if provider != candidates[0] and provider != "CPUExecutionProvider":
-                    fallback_notes.append(f"Preferred accelerator failed; selected {provider}.")
+                if provider != candidates[0]:
+                    if provider == "CPUExecutionProvider":
+                        fallback_notes.append("Requested/preferred accelerator could not be initialized; CPU was selected.")
+                    else:
+                        fallback_notes.append(f"Preferred accelerator could not be initialized; selected {provider}.")
                 break
             except Exception as provider_error:
                 fallback_notes.append(f"{provider} initialization failed: {provider_error}")
@@ -119,6 +128,19 @@ class ONNXDetector:
             requested_provider=requested, session_providers=active,
         )
         return self.selection
+
+    def selection_report(self) -> dict[str, Any] | None:
+        """Return a JSON-safe summary of the requested and actually active providers."""
+        selection = self.selection
+        if selection is None:
+            return None
+        return {
+            "requested_provider": selection.requested_provider,
+            "selected_provider": selection.provider,
+            "available_providers": list(selection.available),
+            "session_providers": list(selection.session_providers),
+            "fallback_reason": selection.fallback_reason,
+        }
 
     def validate_provider_parity(
         self, batch: np.ndarray, providers: tuple[str, ...] | list[str] | None = None,

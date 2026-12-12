@@ -12,6 +12,107 @@ def normalized_path_key(path: str | Path) -> str:
     return os.path.normcase(os.path.abspath(os.path.expanduser(str(path)))).casefold()
 
 
+def is_link_or_reparse_point(path: str | Path) -> bool:
+    """Detect symbolic links and Windows junctions/other reparse points using lstat."""
+    try:
+        info = Path(path).lstat()
+    except FileNotFoundError:
+        return False
+    except (OSError, RuntimeError):
+        # Fail closed when the path cannot be inspected (for example, access denied).
+        return True
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(getattr(info, "st_file_attributes", 0) & reparse_flag)
+
+
+def is_real_directory(path: str | Path) -> bool:
+    """Return True only for an actual directory, not a symlink or junction."""
+    try:
+        info = Path(path).lstat()
+        return stat.S_ISDIR(info.st_mode) and not is_link_or_reparse_point(path)
+    except (OSError, RuntimeError):
+        return False
+
+
+def reject_linked_path_components(root: str | Path, candidate: str | Path, *,
+                                  label: str = "Path") -> Path:
+    """Reject existing symlink/reparse components between a real root and candidate.
+
+    The candidate must be lexically inside ``root``. Missing final components are
+    permitted so callers can create them after validating their existing parents.
+    """
+    root_path = Path(os.path.abspath(os.path.expanduser(str(root))))
+    candidate_path = Path(os.path.abspath(
+        os.path.expanduser(str(candidate)) if Path(candidate).is_absolute()
+        else str(root_path / Path(candidate))
+    ))
+    try:
+        relative = candidate_path.relative_to(root_path)
+    except ValueError as exc:
+        raise PathBoundaryError(f"{label} is outside the selected application directory.") from exc
+    if is_link_or_reparse_point(root_path) or not is_real_directory(root_path):
+        raise PathBoundaryError(f"{label} root must be a real directory, not a link or reparse point.")
+    current = root_path
+    for part in relative.parts:
+        current = current / part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise PathBoundaryError(f"{label} cannot be inspected safely: {exc}") from exc
+        if is_link_or_reparse_point(current):
+            raise PathBoundaryError(f"{label} contains a symbolic link or Windows reparse point: {current.name}")
+        if current != candidate_path and not stat.S_ISDIR(info.st_mode):
+            raise PathBoundaryError(f"{label} has a non-directory parent component: {current.name}")
+    return candidate_path
+
+
+def open_regular_file_verified(path: str | Path):
+    """Open a regular file without following links and verify opened file identity."""
+    file_path = Path(path)
+    try:
+        before = file_path.lstat()
+        if is_link_or_reparse_point(file_path) or not stat.S_ISREG(before.st_mode):
+            raise OSError(f"Not a regular, non-linked file: {file_path}")
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(str(file_path), flags)
+        try:
+            opened = os.fstat(descriptor)
+            opened_reparse = bool(getattr(opened, "st_file_attributes", 0) &
+                                  getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+            if (not stat.S_ISREG(opened.st_mode) or opened_reparse
+                    or not os.path.samestat(before, opened)):
+                raise OSError(f"File identity changed while opening: {file_path}")
+            return os.fdopen(descriptor, "rb")
+        except Exception:
+            os.close(descriptor)
+            raise
+    except (OSError, RuntimeError):
+        raise
+
+
+def copy_regular_file_verified(source: str | Path, destination: str | Path, *,
+                               max_bytes: int | None = None) -> int:
+    """Copy from a verified file descriptor into a new destination file."""
+    target = Path(destination)
+    if is_link_or_reparse_point(target):
+        raise OSError(f"Refusing to overwrite a linked destination: {target}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    copied = 0
+    with open_regular_file_verified(source) as reader, target.open("xb") as writer:
+        while chunk := reader.read(1024 * 1024):
+            copied += len(chunk)
+            if max_bytes is not None and copied > max_bytes:
+                raise OSError(f"File exceeds the allowed size of {max_bytes} bytes: {source}")
+            writer.write(chunk)
+        writer.flush()
+        os.fsync(writer.fileno())
+    return copied
+
+
 def sha256_file(path: str | Path, chunk_size: int = 1024 * 1024) -> str:
     """Hash a file incrementally so large thermal images never need loading into RAM."""
     if chunk_size < 1:
@@ -60,6 +161,7 @@ def resolve_within_root(
 def is_regular_nonsymlink_file(path: str | Path) -> bool:
     """Return True only for an existing regular file, without following symlinks."""
     try:
-        return stat.S_ISREG(Path(path).lstat().st_mode)
+        info = Path(path).lstat()
+        return stat.S_ISREG(info.st_mode) and not is_link_or_reparse_point(path)
     except (OSError, RuntimeError):
         return False
