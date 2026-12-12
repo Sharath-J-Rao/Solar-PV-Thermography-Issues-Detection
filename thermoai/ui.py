@@ -1,4 +1,4 @@
-"""Local browser GUI for Solar PV Thermography Detection App v2.1.10.30."""
+"""Local browser GUI for Solar PV Thermography Detection App v2.1.10.31."""
 from __future__ import annotations
 
 

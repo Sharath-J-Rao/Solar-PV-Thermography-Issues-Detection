@@ -50,6 +50,7 @@ class InferenceConfig:
     raw_batch_size: int = 8
     raw_workers: int = 4
     tile_batch_size: int = 8
+    nodata_skip_fraction: float = 0.01
 
     def __post_init__(self) -> None:
         if self.tile_width < 64 or self.tile_height < 64:
@@ -66,6 +67,9 @@ class InferenceConfig:
             raise ValueError("Raw image loading workers must be an integer in [1, 16]")
         if isinstance(self.tile_batch_size, bool) or not isinstance(self.tile_batch_size, int) or not 1 <= self.tile_batch_size <= 32:
             raise ValueError("Orthomosaic tile batch size must be an integer in [1, 32]")
+        if (isinstance(self.nodata_skip_fraction, bool) or not np.isfinite(self.nodata_skip_fraction)
+                or not 0.0 <= float(self.nodata_skip_fraction) < 1.0):
+            raise ValueError("NoData skip fraction must be finite and in [0, 1)")
 
 
 @dataclass(frozen=True)
@@ -77,6 +81,7 @@ class AssetInferenceResult:
     tile_count: int = 0
     processed_tile_count: int = 0
     failed_tile_count: int = 0
+    skipped_nodata_tile_count: int = 0
     error: str | None = None
     sha256: str | None = None
     width: int | None = None
@@ -414,6 +419,7 @@ class InferencePipeline:
         all_dets: list[OBBDetection] = []
         tile_errors: list[str] = []
         processed_tile_count = 0
+        skipped_nodata_tile_count = 0
         tile_offset = 0
         self._adaptive_tile_batch_size = self.config.tile_batch_size
         self._progress(
@@ -441,6 +447,7 @@ class InferencePipeline:
                 return False
 
             def produce_tile_batches() -> None:
+                nonlocal skipped_nodata_tile_count
                 try:
                     with _open_asset_window_reader(asset, info) as reader:
                         read_window, value_range = reader
@@ -456,6 +463,15 @@ class InferencePipeline:
                                     break
                                 try:
                                     raw_win, valid_mask = read_window(win.x_off, win.y_off, win.width, win.height)
+                                    if valid_mask is not None and self.config.nodata_skip_fraction > 0.0:
+                                        valid = np.asarray(valid_mask, dtype=bool)
+                                        # Rasterio masks can be per-band; a pixel is usable when
+                                        # at least one selected display band contains valid data.
+                                        pixel_valid = np.any(valid, axis=0) if valid.ndim == 3 else valid
+                                        valid_fraction = float(pixel_valid.mean()) if pixel_valid.size else 0.0
+                                        if valid_fraction < self.config.nodata_skip_fraction:
+                                            skipped_nodata_tile_count += 1
+                                            continue
                                     tile_rgb = _pad_tile(
                                         _to_rgb_uint8(raw_win, valid_mask, value_range=value_range), win
                                     )
@@ -537,6 +553,7 @@ class InferencePipeline:
                 error=f"Tile processing failed for {asset.name}: {exc}", sha256=digest,
                 processed_tile_count=processed_tile_count,
                 failed_tile_count=len(tile_errors) + max(0, len(windows) - tile_offset),
+                skipped_nodata_tile_count=skipped_nodata_tile_count,
                 width=info.width, height=info.height, crs=info.crs, transform=info.transform,
             )
 
@@ -548,12 +565,19 @@ class InferencePipeline:
         error = None
         if tile_errors:
             error = f"{len(tile_errors)} tile(s) could not be processed. First issue: {tile_errors[0]}"
-        status = ("partial_error" if tile_errors and merged else
-                  "inference_error" if tile_errors else "needs_review" if merged else "clean")
+        if skipped_nodata_tile_count == len(windows) and not merged and not tile_errors:
+            # An entirely NoData raster must never be reported as a successful clean scan.
+            status = "inference_error"
+            error = ("No valid image pixels were available: every orthomosaic tile was skipped "
+                     f"because valid coverage was below {self.config.nodata_skip_fraction:.1%}.")
+        else:
+            status = ("partial_error" if tile_errors and merged else
+                      "inference_error" if tile_errors else "needs_review" if merged else "clean")
         return AssetInferenceResult(
             asset_path=str(asset), coordinate_space=coordinate_space, status=status,
             detections=tuple(merged), tile_count=len(windows),
             processed_tile_count=processed_tile_count, failed_tile_count=len(tile_errors),
+            skipped_nodata_tile_count=skipped_nodata_tile_count,
             error=error, sha256=digest,
             width=info.width, height=info.height, crs=info.crs, transform=info.transform,
         )

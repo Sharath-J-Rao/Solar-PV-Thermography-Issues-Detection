@@ -6,7 +6,7 @@
 
 [![CI](https://github.com/Sharath-J-Rao/Solar-PV-Thermography-Issues-Detection/actions/workflows/ci.yml/badge.svg)](https://github.com/Sharath-J-Rao/Solar-PV-Thermography-Issues-Detection/actions/workflows/ci.yml)
 [![Security](https://github.com/Sharath-J-Rao/Solar-PV-Thermography-Issues-Detection/actions/workflows/security.yml/badge.svg)](https://github.com/Sharath-J-Rao/Solar-PV-Thermography-Issues-Detection/actions/workflows/security.yml)
-![Release](https://img.shields.io/badge/release-v2.1.10.30-orange)
+![Release](https://img.shields.io/badge/release-v2.1.10.31-orange)
 ![Python](https://img.shields.io/badge/python-3.10%20%7C%203.12-blue)
 ![Model](https://img.shields.io/badge/model-YOLO26--OBB-7b2cbf)
 ![Classes](https://img.shields.io/badge/QC%20classes-41-success)
@@ -49,7 +49,7 @@ flowchart LR
 ### Three inference modes
 
 1. **Raw thermal images** — each frame processed whole; anomalous frames copied to a sibling `images detected with anomaly` folder.
-2. **Orthomosaic GeoTIFF** — overlapping tiles, OBBs restored to map space, cross-tile duplicates merged.
+2. **Orthomosaic GeoTIFF** — overlapping tiles (near-empty tiles with <1% valid pixels are skipped by default and reported separately), OBBs restored to map space, cross-tile duplicates merged.
 3. **Option 2: raw-image primary** — raw detections are authoritative once registered to the orthomosaic; orthomosaic detections fill gaps (`orthomosaic_gap_fill`).
 
 > Any oriented box with a corner outside the source image is discarded whole — never clamped.
@@ -105,7 +105,7 @@ See [SECURITY.md](SECURITY.md) to report a vulnerability.
 
 ## ⚠️ Validation notice
 
-This project does **not** claim zero defects or production certification. Open gates: Windows/CUDA/DirectML runs, DJI/FLIR/Sentera radiometry, native localization, backup/restore acceptance on real databases, and flight-level accuracy. The v2.1.10.30 notes record that no tests were executed for this increment and hosted CodeQL, Bandit and pip-audit results are not yet confirmed. See [`docs/validation/VALIDATION_v2.1.10.30.md`](docs/validation/VALIDATION_v2.1.10.30.md) and [`STATUS.md`](STATUS.md).
+This project does **not** claim zero defects or production certification. Open gates: Windows/CUDA/DirectML runs, DJI/FLIR/Sentera radiometry, native localization, backup/restore acceptance on real databases, and flight-level accuracy. The v2.1.10.31 notes record that no tests were executed for this increment and hosted CodeQL, Bandit and pip-audit results are not yet confirmed. See [`docs/validation/VALIDATION_v2.1.10.31.md`](docs/validation/VALIDATION_v2.1.10.31.md) and [`STATUS.md`](STATUS.md).
 
 ## 🛣️ Roadmap
 
@@ -114,15 +114,16 @@ This project does **not** claim zero defects or production certification. Open g
 - Independent test-set evaluation and metrics
 - Windows, CUDA and DirectML hardware acceptance
 - Compulsory module-dimension entry in the final version
+- Trained multi-channel (RGB + reflectance) model support
 - Vendor radiometric adapters and reference-temperature validation
 - External platform connector
 
 ## 📚 Documentation
 
-Start at the [docs index](docs/README.md). Latest: [release notes v2.1.10.30](docs/release-notes/RELEASE_NOTES_v2.1.10.30.md).
+Start at the [docs index](docs/README.md). Latest: [release notes v2.1.10.31](docs/release-notes/RELEASE_NOTES_v2.1.10.31.md).
 
 ## 🤝 Contributing
 
 Issues and pull requests are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
 
-<div align="center"><sub>Built by <a href="https://github.com/Sharath-J-Rao">Sharath J Rao</a> · v2.1.10.30</sub></div>
+<div align="center"><sub>Built by <a href="https://github.com/Sharath-J-Rao">Sharath J Rao</a> · v2.1.10.31</sub></div>

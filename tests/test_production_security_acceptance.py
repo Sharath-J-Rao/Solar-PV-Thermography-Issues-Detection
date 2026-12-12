@@ -21,7 +21,7 @@ def test_backup_refuses_linked_managed_settings_file(tmp_path: Path):
         os.symlink(outside, tmp_path / "user_settings.json")
     except (OSError, NotImplementedError):
         pytest.skip("Symlink creation is unavailable")
-    with pytest.raises(BackupError, match="non-symlink"):
+    with pytest.raises(BackupError, match="symbolic link or reparse point"):
         create_backup_file(store, tmp_path, tmp_path / "backup.zip")
     assert outside.read_text(encoding="utf-8") == '{"keep":true}'
 
@@ -36,7 +36,7 @@ def test_restore_refuses_linked_managed_settings_file(tmp_path: Path):
         os.symlink(outside, tmp_path / "ui_state.json")
     except (OSError, NotImplementedError):
         pytest.skip("Symlink creation is unavailable")
-    with pytest.raises(BackupError, match="non-symlink"):
+    with pytest.raises(BackupError, match="contains a symbolic link or Windows reparse point"):
         restore_backup_file(store, tmp_path, archive)
     assert outside.read_text(encoding="utf-8") == '{"external":true}'
 
@@ -67,7 +67,7 @@ def test_support_bundle_omits_symlink_logs_and_rejects_linked_cache(tmp_path: Pa
         os.symlink(linked_cache, home / "cache", target_is_directory=True)
     except (OSError, NotImplementedError):
         pytest.skip("Directory symlink creation is unavailable")
-    with pytest.raises(RuntimeError, match="symbolic links"):
+    with pytest.raises(RuntimeError, match="links or Windows reparse points"):
         build_support_bundle(home, home / "missing.sqlite3", "test")
 
 

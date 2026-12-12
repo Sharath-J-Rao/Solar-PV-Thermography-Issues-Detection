@@ -92,7 +92,7 @@ def test_global_folder_paths_change_updates_launcher_pointer(tmp_path: Path, mon
 
 def test_launcher_uses_validating_path_resolver_and_version_scoped_state() -> None:
     root = Path(__file__).parents[1]
-    launcher = (root / "Launch_SolarPV_Thermography_AI.bat").read_text(encoding="utf-8")
+    launcher = (root / "Launch_Solar_PV_Thermography_Detection_App.bat").read_text(encoding="utf-8")
     resolver = (root / "Resolve_Application_Folder.ps1").read_text(encoding="utf-8")
     assert r'set "STATE_FILE=%VERSION_STATE_DIR%\installation_path.txt"' in launcher
     assert 'Resolve_Application_Folder.ps1' in launcher

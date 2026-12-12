@@ -241,14 +241,19 @@ class ONNXDetector:
         if self.session is None:
             raise DetectorError("Call load() before infer_raw()")
         arr = np.asarray(batch)
-        if arr.ndim != 4 or arr.shape[1] != 3:
-            raise DetectorError("batch must have shape (N, 3, H, W)")
+        if arr.ndim != 4:
+            raise DetectorError("batch must have shape (N, C, H, W)")
         if arr.dtype != np.float32:
             raise DetectorError("batch dtype must be float32")
-        if validate_finite and not np.isfinite(arr).all():
-            raise DetectorError("batch contains non-finite values")
         contract = self.input_contract()
         expected = contract["shape"]
+        expected_channels = expected[1]
+        if isinstance(expected_channels, int) and expected_channels > 0 and arr.shape[1] != expected_channels:
+            raise DetectorError(
+                f"Input channel mismatch: got {arr.shape[1]}, expected {expected_channels} from the ONNX contract."
+            )
+        if validate_finite and not np.isfinite(arr).all():
+            raise DetectorError("batch contains non-finite values")
         for actual, exp, dim in zip(arr.shape, expected, range(4)):
             if isinstance(exp, int) and exp > 0 and actual != exp:
                 raise DetectorError(f"Input shape mismatch at dimension {dim}: got {actual}, expected {exp}")
@@ -305,6 +310,8 @@ class ONNXRuntimeOBBAdapter:
             try:
                 internal = dict(self.detector.session.get_modelmeta().custom_metadata_map or {})
             except Exception:
+                import logging
+                logging.warning("Could not read embedded ONNX custom metadata; checking the sidecar instead.", exc_info=True)
                 internal = {}
         sidecar_path = Path(str(self.model_path) + ".metadata.json")
         sidecar: dict[str, Any] = {}
@@ -390,24 +397,36 @@ class ONNXRuntimeOBBAdapter:
         if isinstance(shape[3], int) and int(shape[3]) != width:
             raise DetectorError("ONNX metadata width differs from the model's fixed input tensor.")
         sidecar_max_det = sidecar.get("max_det")
+        declared_max_det = None
         if sidecar_max_det is not None:
             if isinstance(sidecar_max_det, bool):
                 raise DetectorError("ONNX metadata max_det must be a positive integer")
             try:
-                exported_max_det = int(sidecar_max_det)
+                declared_max_det = int(sidecar_max_det)
             except (TypeError, ValueError) as exc:
                 raise DetectorError("ONNX metadata max_det must be a positive integer") from exc
-            if exported_max_det < 1 or str(exported_max_det) != str(sidecar_max_det).strip():
+            if declared_max_det < 1 or str(declared_max_det) != str(sidecar_max_det).strip():
                 raise DetectorError("ONNX metadata max_det must be a positive integer")
-        else:
-            exported_max_det = None
-            output_items = self.detector.session.get_outputs() if self.detector.session is not None else []
-            if len(output_items) == 1:
-                output_shape = tuple(output_items[0].shape)
-                if len(output_shape) == 3 and output_shape[-1] == 7 and isinstance(output_shape[1], int):
-                    exported_max_det = int(output_shape[1])
-                elif len(output_shape) == 3 and output_shape[1] == 7 and isinstance(output_shape[2], int):
-                    exported_max_det = int(output_shape[2])
+
+        # Derive the fixed detection count from the graph output shape when possible.
+        # End-to-end OBB exports use 7 values per detection; raw OBB exports use
+        # 4 + class_count + angle values. A symbolic detection axis is not treated
+        # as fixed and therefore relies on the sidecar or the runtime cap.
+        output_items = self.detector.session.get_outputs() if self.detector.session is not None else []
+        shape_max_det = None
+        if len(output_items) == 1:
+            output_shape = tuple(output_items[0].shape)
+            if len(output_shape) == 3:
+                feature_counts = {7}
+                if output_shape[2] in feature_counts and isinstance(output_shape[1], int):
+                    shape_max_det = int(output_shape[1])
+                elif output_shape[1] in feature_counts and isinstance(output_shape[2], int):
+                    shape_max_det = int(output_shape[2])
+        if declared_max_det is not None and shape_max_det is not None and declared_max_det != shape_max_det:
+            raise DetectorError(
+                f"ONNX metadata max_det={declared_max_det} disagrees with the fixed output shape ({shape_max_det})."
+            )
+        exported_max_det = shape_max_det if shape_max_det is not None else declared_max_det
         self.exported_max_det = exported_max_det
         if exported_max_det is not None and (exported_max_det < 1 or self.max_det > exported_max_det):
             raise DetectorError(

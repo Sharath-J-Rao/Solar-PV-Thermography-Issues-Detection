@@ -1153,6 +1153,7 @@ class ExportService:
             "tile_count": int(result.tile_count),
             "processed_tile_count": int(result.processed_tile_count),
             "failed_tile_count": int(result.failed_tile_count),
+            "skipped_nodata_tile_count": int(result.skipped_nodata_tile_count),
             "error": result.error,
             "sha256": result.sha256,
             "detections": items,

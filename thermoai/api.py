@@ -2312,6 +2312,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
             "tile_count": int(result.tile_count),
             "processed_tile_count": int(result.processed_tile_count),
             "failed_tile_count": int(result.failed_tile_count),
+            "skipped_nodata_tile_count": int(result.skipped_nodata_tile_count),
             "processing_unit": result.processing_unit,
             "anomaly_copy_path": result.anomaly_copy_path,
             "anomaly_copy_error": result.anomaly_copy_error,

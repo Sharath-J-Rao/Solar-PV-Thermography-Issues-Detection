@@ -1,3 +1,11 @@
+## v2.1.10.31 — Production audit completion increment
+
+- Added conservative NoData orthomosaic tile skipping (default valid-pixel fraction below 1%) and separate skipped-tile reporting.
+- ONNX raw tensor input validates channel count against the loaded model input contract; deployed OBB adapter remains intentionally 3-channel RGB.
+- Fixed end-to-end fixed-output `max_det` validation using ONNX output shape metadata.
+- Updated the four stale regression test references/assertions and added a three-overlap deduplication regression case. Test modules edited; no test execution.
+- Still open: headless inference worker extraction; genuine multimodal input support; target Windows/OneDrive, CUDA/DirectML and real-site acceptance. Photogrammetry deferred; exclusions unchanged.
+
 ## v2.1.10.30 — Regression Analysis Report remediation
 
 - Fixed clipped Option 2 polygon persistence (3–16 vertices; non-zero area required).

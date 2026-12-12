@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 from affine import Affine
-from thermoai.obb import xywha_to_polygon, polygon_to_xywha, polygon_iou, OBBDetection, deduplicate_detections, OBBError
+from thermoai.obb import xywha_to_polygon, polygon_to_xywha, polygon_iou, OBBDetection, deduplicate_detections, deduplicate_tile_detections, OBBError
 from thermoai.tiling import make_tile_windows, extract_padded_tile, extract_padded_tile_with_mask, map_model_polygon_to_source, tile_affine
 from thermoai.geo import polygon_area_m2, build_feature, GeoError
 
@@ -105,3 +105,22 @@ def test_nms_free_onnx_decode_preserves_close_predictions():
     detections = decode_yolo26_obb_onnx_output(raw, class_map=class_map, conf_thresh=0.2)
     assert len(detections) == 2
     assert [item.class_index for item in detections] == [1, 1]
+
+
+def test_three_overlapping_tile_detections_merge_without_identity_keyerror():
+    # The three similar boxes model one hotspot observed in three overlapping tiles.
+    polygons = [
+        ((10.0, 10.0), (30.0, 10.0), (30.0, 20.0), (10.0, 20.0)),
+        ((10.4, 10.0), (30.4, 10.0), (30.4, 20.0), (10.4, 20.0)),
+        ((9.8, 10.2), (29.8, 10.2), (29.8, 20.2), (9.8, 20.2)),
+    ]
+    detections = [
+        OBBDetection(polygon, confidence, 2, source_id=f"tile-{index}",
+                     source_detection_id=f"detection-{index}")
+        for index, (polygon, confidence) in enumerate(zip(polygons, (0.92, 0.89, 0.87)), start=1)
+    ]
+    merged = deduplicate_tile_detections(
+        detections, iou_threshold=0.45, center_distance_ratio=0.45
+    )
+    assert len(merged) == 1
+    assert set(merged[0].source_detection_aliases) == {"detection-2", "detection-3"}
