@@ -231,20 +231,19 @@ def test_make_dataset_accepts_issue_coordinates_in_orthomosaic_crs(tmp_path: Pat
     assert result["orthomosaic_crs"] == "EPSG:32632"
 
 
-def test_default_tile_profile_is_640x512_and_yolo_canvas_is_1024() -> None:
+def test_default_tile_profile_matches_native_1024_model_canvas() -> None:
     from thermoai.inference import InferenceConfig
     from thermoai.settings import defaults
     from thermoai.yolo26_obb import YOLO26OBBConfig
     from thermoai.dataset_builder import build_dataset_from_geojson
 
-    assert defaults()["GENERAL"]["TileProfile"] == "640x512"
-    assert (InferenceConfig().tile_width, InferenceConfig().tile_height) == (640, 512)
-    # 640x512 is the tile shape; YOLO letterboxes/resizes each tile to its 1024x1024 model canvas.
+    assert defaults()["GENERAL"]["TileProfile"] == "1024x1024"
+    assert (InferenceConfig().tile_width, InferenceConfig().tile_height) == (1024, 1024)
     assert YOLO26OBBConfig().imgsz == (1024, 1024)
     import inspect
     params = inspect.signature(build_dataset_from_geojson).parameters
-    assert params["tile_width"].default == 640
-    assert params["tile_height"].default == 512
+    assert params["tile_width"].default == 1024
+    assert params["tile_height"].default == 1024
 
 
 def test_virtual_dataset_disk_preflight_rejects_before_creating_cache(tmp_path: Path, monkeypatch) -> None:

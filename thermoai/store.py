@@ -1728,6 +1728,10 @@ class SQLiteStore:
                         "source_id": detection.get("source_id"),
                         "source_detection_id": detection.get("source_detection_id"),
                         "source_detection_aliases": list(detection.get("source_detection_aliases") or []),
+                        "source_frame_id": detection.get("source_frame_id"),
+                        "source_frame_aliases": list(detection.get("source_frame_aliases") or []),
+                        "consensus_frame_count": int(detection.get("consensus_frame_count") or 0),
+                        "consensus_promoted": bool(detection.get("consensus_promoted", False)),
                         "source_type": asset.get("source_type"),
                         "coordinate_space": asset.get("coordinate_space"),
                         "registration_method": asset.get("registration_method"),
@@ -2495,6 +2499,10 @@ class SQLiteStore:
                 "source_image": measurement.get("source_image"),
                 "module_id": measurement.get("module_id", provenance.get("module_id")),
                 "module_association": measurement.get("module_association", provenance.get("module_association")),
+                "source_frame_id": measurement.get("source_frame_id"),
+                "source_frame_aliases": measurement.get("source_frame_aliases", []),
+                "consensus_frame_count": int(measurement.get("consensus_frame_count", 0) or 0),
+                "consensus_promoted": bool(measurement.get("consensus_promoted", False)),
                 "notes": row["notes"], "review_status": row["review_status"],
                 "created_at": row["created_at"], "retired_at": row["retired_at"],
                 "excluded_at": row["excluded_at"], "excluded": row["excluded_at"] is not None,
@@ -2550,6 +2558,21 @@ class SQLiteStore:
                 f"LEFT JOIN assets a ON a.id=d.asset_id WHERE {where} "
                 "ORDER BY d.created_at,d.id LIMIT ?",
                 (run_id, int(limit)),
+            ).fetchall()
+        return self._serialize_detection_rows(rows)
+
+    def list_detections_by_ids(self, run_id: str, detection_ids: list[str]) -> list[dict[str, Any]]:
+        """Fetch a bounded explicit selection of detections, including excluded rows."""
+        values = list(dict.fromkeys(str(value).strip() for value in detection_ids if str(value).strip()))
+        if not values or len(values) > 250 or len(values) != len(detection_ids):
+            raise StoreError("Detection selection must contain 1–250 unique non-empty IDs")
+        placeholders = ",".join("?" for _ in values)
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"SELECT d.*,a.id AS asset_id,a.path AS asset_path FROM detections d "
+                f"LEFT JOIN assets a ON a.id=d.asset_id WHERE d.run_id=? AND d.retired_at IS NULL "
+                f"AND d.id IN ({placeholders}) ORDER BY d.created_at,d.id",
+                [str(run_id), *values],
             ).fetchall()
         return self._serialize_detection_rows(rows)
 

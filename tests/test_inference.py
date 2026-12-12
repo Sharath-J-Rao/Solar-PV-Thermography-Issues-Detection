@@ -92,3 +92,23 @@ def test_rgb_normalization_ignores_invalid_pixels():
     assert rgb[1, 1, 0] > 0 and rgb[1, 1, 2] > 0
     assert np.any(rgb[0, 0] != 0)  # Valid pixels remain available to the model
     assert rgb.max() == 255
+
+
+def test_inference_cancelled_from_tile_producer_is_not_wrapped_as_tile_error(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    import pytest
+    import thermoai.inference as inference_module
+
+    ortho = tmp_path / "cancel-producer.tif"
+    _write_rgb_geotiff(ortho, width=64, height=64)
+
+    @contextmanager
+    def cancelled_reader(_asset, _info):
+        def read_window(*_args):
+            raise inference_module.InferenceCancelled("cancel requested")
+        yield read_window, None
+
+    monkeypatch.setattr(inference_module, "_open_asset_window_reader", cancelled_reader)
+    pipeline = InferencePipeline(lambda _tile: [], InferenceConfig(tile_width=64, tile_height=64))
+    with pytest.raises(inference_module.InferenceCancelled, match="cancel requested"):
+        pipeline.run_orthomosaic(ortho)

@@ -293,6 +293,7 @@ class ONNXRuntimeOBBAdapter:
         self._contract: dict[str, Any] | None = None
         self._dynamic_batch = False
         self._fixed_batch = 1
+        self._class_map_validated = False
 
     @staticmethod
     def _literal(value: Any, field: str) -> Any:
@@ -347,6 +348,12 @@ class ONNXRuntimeOBBAdapter:
         return {**internal, **sidecar, "_internal": internal, "_sidecar": sidecar}
 
     def load(self) -> ProviderSelection:
+        from .config import validate_class_names
+        validate_class_names(
+            [self.class_map.model_by_index[i]["name"] for i in sorted(self.class_map.model_by_index)],
+            source="ONNX adapter class map",
+        )
+        self._class_map_validated = True
         self.provider_selection = self.detector.load()
         contract = self.detector.input_contract()
         self._contract = contract
@@ -449,9 +456,10 @@ class ONNXRuntimeOBBAdapter:
             raise DetectorError(f"Expected an RGB image with 1 or 3 channels; got {array.shape}.")
         array = array[:, :, :3]
         if array.dtype != np.uint8:
-            if not np.isfinite(array).all():
-                raise DetectorError("ONNX input image contains non-finite values.")
-            array = np.clip(array, 0, 255).astype(np.uint8)
+            raise DetectorError(
+                f"ONNX image input must already be normalized to uint8 RGB; got {array.dtype}. "
+                "Normalize raster data through the shared display/tensor pipeline before inference."
+            )
         source_h, source_w = array.shape[:2]
         target_h, target_w = target_hw
         scale = min(target_h / source_h, target_w / source_w)
@@ -506,6 +514,7 @@ class ONNXRuntimeOBBAdapter:
                     detections = decode_yolo26_obb_onnx_output(
                         sample_output, class_map=self.class_map,
                         conf_thresh=float(conf), iou_thresh=float(iou),
+                        class_map_validated=self._class_map_validated,
                     )
                 except Exception as exc:
                     raise DetectorError(f"Could not decode YOLO26 OBB ONNX output: {exc}") from exc

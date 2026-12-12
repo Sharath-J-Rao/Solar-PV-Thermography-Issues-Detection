@@ -7,6 +7,7 @@ rasters, or model weights; those locations are reported in the backup manifest.
 from __future__ import annotations
 
 import hashlib
+import gzip
 import json
 import os
 import re
@@ -34,6 +35,10 @@ MAX_RETAINED_BACKUPS = 10
 DB_NAME = "database.sqlite3"
 CONFIG_NAMES = ("user_settings.json", "ui_state.json")
 ALLOWED_MEMBERS = {"manifest.json", DB_NAME, *CONFIG_NAMES}
+_EVIDENCE_MEMBER = re.compile(
+    r"^(?:projects/[A-Za-z0-9_-]{1,128}/evidence/inference|"
+    r"cache/inference_evidence/[A-Za-z0-9_-]{1,128})/[A-Za-z0-9_-]{1,128}\.json\.gz$"
+)
 
 
 class BackupError(ValueError):
@@ -120,7 +125,53 @@ def _prune_backups(backup_dir: Path) -> None:
             pass
 
 
-def create_backup_file(store: SQLiteStore, app_home: str | Path, destination: str | Path) -> Path:
+def _referenced_evidence_files(
+    store: SQLiteStore, home: Path, *, allow_missing: bool = False
+) -> tuple[dict[str, Path], list[str]]:
+    """Collect referenced sidecars; restore safety snapshots may record missing ones."""
+    from .inference_evidence import evidence_relative_path, legacy_evidence_relative_path
+
+    output: dict[str, Path] = {}
+    missing: list[str] = []
+    for project in store.list_projects():
+        project_id = str(project["id"])
+        for job in store.list_project_records(project_id, "jobs"):
+            result = job.get("result") if isinstance(job.get("result"), dict) else {}
+            reference = str(result.get("image_detection_evidence_ref") or "").replace("\\", "/")
+            if not reference:
+                continue
+            job_id = str(job.get("id") or "")
+            allowed = {evidence_relative_path(project_id, job_id), legacy_evidence_relative_path(project_id, job_id)}
+            if reference not in allowed or not _EVIDENCE_MEMBER.fullmatch(reference):
+                raise BackupError(f"Job {job_id} contains an invalid source-image evidence reference.")
+            source = home / reference
+            try:
+                reject_linked_path_components(home, source, label="Inference evidence")
+            except ValueError as exc:
+                raise BackupError(str(exc)) from exc
+            if not source.exists() and allow_missing:
+                missing.append(reference)
+                continue
+            if not is_regular_nonsymlink_file(source):
+                raise BackupError(f"Referenced inference evidence is missing or unsafe: {reference}")
+            output[reference] = source
+    return output, missing
+
+
+def _validate_evidence_file(path: Path, member_name: str) -> None:
+    """Ensure a restored evidence sidecar is a gzip JSON list of objects."""
+    try:
+        with gzip.open(path, "rt", encoding="utf-8") as stream:
+            payload = json.load(stream)
+    except (OSError, EOFError, gzip.BadGzipFile, UnicodeError, json.JSONDecodeError) as exc:
+        raise BackupError(f"Inference evidence sidecar is invalid: {member_name}") from exc
+    if not isinstance(payload, list) or any(not isinstance(item, dict) for item in payload):
+        raise BackupError(f"Inference evidence sidecar has an invalid structure: {member_name}")
+
+
+def create_backup_file(
+    store: SQLiteStore, app_home: str | Path, destination: str | Path, *, allow_missing_evidence: bool = False
+) -> Path:
     """Create a checksummed ZIP using SQLite's online backup API."""
     home_input = Path(app_home).expanduser().absolute()
     if is_link_or_reparse_point(home_input) or not is_real_directory(home_input):
@@ -180,6 +231,19 @@ def create_backup_file(store: SQLiteStore, app_home: str | Path, destination: st
                 staged_files[name] = staged
                 files[name] = {"sha256": _sha256_file(staged), "size": staged.stat().st_size}
 
+        evidence_files, missing_evidence = _referenced_evidence_files(
+            store, home, allow_missing=allow_missing_evidence
+        )
+        for relative, source in evidence_files.items():
+            staged = work / relative
+            staged.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                copy_regular_file_verified(source, staged, max_bytes=MAX_MEMBER_BYTES)
+            except OSError as exc:
+                raise BackupError(f"Could not safely copy inference evidence {relative}: {exc}") from exc
+            staged_files[relative] = staged
+            files[relative] = {"sha256": _sha256_file(staged), "size": staged.stat().st_size}
+
         manifest = {
             "format": BACKUP_FORMAT,
             "backup_version": BACKUP_VERSION,
@@ -188,10 +252,12 @@ def create_backup_file(store: SQLiteStore, app_home: str | Path, destination: st
             "created_utc": datetime.now(timezone.utc).isoformat(),
             "files": files,
             "external_references_included": False,
+            "inference_evidence_included": bool(evidence_files),
+            "missing_inference_evidence_references": missing_evidence,
             "external_references_note": (
-                "Source imagery, original thermal files, dataset folders, model weights, and exported outputs "
-                "remain at their registered filesystem paths and are not embedded in this archive. Back up "
-                "those external files separately."
+                "Referenced compressed inference evidence sidecars are included. Source imagery, original thermal "
+                "files, dataset folders, model weights, and exported outputs remain at their registered filesystem "
+                "paths and are not embedded in this archive. Back up those external files separately."
             ),
         }
         manifest_path = work / "manifest.json"
@@ -245,7 +311,8 @@ def _validate_archive(archive_path: Path) -> dict[str, Any]:
                     if info.file_size > member_limit:
                         raise BackupError(f"Backup member is too large: {name}")
                     total_uncompressed += info.file_size
-                if not names or set(names) - ALLOWED_MEMBERS or "manifest.json" not in names or DB_NAME not in names:
+                unsupported = [name for name in names if name not in ALLOWED_MEMBERS and not _EVIDENCE_MEMBER.fullmatch(name)]
+                if not names or unsupported or "manifest.json" not in names or DB_NAME not in names:
                     raise BackupError("Backup contains missing or unsupported archive entries.")
                 if total_uncompressed > MAX_MEMBER_BYTES:
                     raise BackupError("Backup expands beyond the allowed total size.")
@@ -296,7 +363,9 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
         raise BackupError("Restore source must be a regular, non-linked backup file.")
     archive_file = archive_input.resolve(strict=True)
     manifest = _validate_archive(archive_file)
-    managed_paths = [Path(store.path), *(home / name for name in CONFIG_NAMES)]
+    evidence_members = [name for name in manifest["files"] if _EVIDENCE_MEMBER.fullmatch(name)]
+    managed_relative_names = [DB_NAME, *CONFIG_NAMES, *evidence_members]
+    managed_paths = [Path(store.path), *(home / name for name in CONFIG_NAMES), *(home / name for name in evidence_members)]
     for managed_path in managed_paths:
         try:
             managed_path.absolute().relative_to(home)
@@ -322,7 +391,7 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
     # retained separately so a user can recover even after a successful restore.
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     safety_path = backup_dir / f"application-backup-pre-restore-{timestamp}.zip"
-    create_backup_file(store, home, safety_path)
+    create_backup_file(store, home, safety_path, allow_missing_evidence=True)
 
     stage_dir = home / f".restore-stage-{uuid.uuid4().hex}"
     rollback_dir = home / f".restore-rollback-{uuid.uuid4().hex}"
@@ -334,6 +403,7 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
             with zipfile.ZipFile(archive_stream, "r") as archive:
                 for name, member_metadata in manifest["files"].items():
                     target = stage_dir / name
+                    target.parent.mkdir(parents=True, exist_ok=True)
                     digest = hashlib.sha256()
                     size = 0
                     with archive.open(name, "r") as source, target.open("xb") as destination:
@@ -347,8 +417,10 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
                         staged_schema = _check_database(target, allow_older_schema=True)
                         if staged_schema != int(manifest.get("schema_version", -1)):
                             raise BackupError("Backup manifest schema version does not match the embedded SQLite database.")
-                    else:
+                    elif name in CONFIG_NAMES:
                         _validate_config_file(target, name)
+                    elif _EVIDENCE_MEMBER.fullmatch(name):
+                        _validate_evidence_file(target, name)
 
         staged_db = stage_dir / DB_NAME
         if not staged_db.is_file():
@@ -358,7 +430,13 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
         for path in managed_paths:
             if is_regular_nonsymlink_file(path):
                 try:
-                    copy_regular_file_verified(path, rollback_dir / path.name)
+                    try:
+                        relative = path.relative_to(home)
+                    except ValueError:
+                        relative = Path(path.name)
+                    rollback_copy = rollback_dir / relative
+                    rollback_copy.parent.mkdir(parents=True, exist_ok=True)
+                    copy_regular_file_verified(path, rollback_copy)
                 except OSError as copy_error:
                     raise BackupError(f"Could not safely create rollback copy for {path.name}: {copy_error}") from copy_error
 
@@ -376,6 +454,12 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
                 os.replace(staged, target)
             else:
                 target.unlink(missing_ok=True)
+        for name in evidence_members:
+            target = home / name
+            staged = stage_dir / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            reject_linked_path_components(home, target, label="Restored inference evidence")
+            os.replace(staged, target)
 
         # Re-open through the production store to validate schema/migrations.
         restored_store = SQLiteStore(store.path)
@@ -395,8 +479,13 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
             Path(str(store.path) + suffix).unlink(missing_ok=True)
         # Roll back each managed file if any apply/validation step failed.
         for path in managed_paths:
-            backup_copy = rollback_dir / path.name
+            try:
+                relative = path.relative_to(home)
+            except ValueError:
+                relative = Path(path.name)
+            backup_copy = rollback_dir / relative
             if is_regular_nonsymlink_file(backup_copy):
+                path.parent.mkdir(parents=True, exist_ok=True)
                 os.replace(backup_copy, path)
             elif not existed_before.get(path, False):
                 path.unlink(missing_ok=True)

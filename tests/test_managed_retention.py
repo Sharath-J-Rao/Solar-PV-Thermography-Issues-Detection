@@ -96,3 +96,27 @@ def test_retention_fails_closed_when_job_references_cannot_be_read(tmp_path):
     else:
         raise AssertionError("The retention scan must not continue when references are unavailable")
     assert old_cache.is_dir()
+
+
+def test_retention_preserves_referenced_evidence_and_removes_only_old_orphan(tmp_path):
+    home = tmp_path / "app"
+    store = SQLiteStore(home / "solar.sqlite")
+    project = store.ensure_default_project()
+    evidence_dir = home / "projects" / project["id"] / "evidence" / "inference"
+    evidence_dir.mkdir(parents=True)
+    referenced = evidence_dir / "job-kept.json.gz"
+    orphan = evidence_dir / "job-orphan.json.gz"
+    referenced.write_bytes(b"ref")
+    orphan.write_bytes(b"orphan")
+    _old(referenced, 120)
+    _old(orphan, 120)
+    store.create_job("job-kept", project["id"], None, "inference", {})
+    store.update_job("job-kept", status="completed", phase="completed", result={
+        "image_detection_evidence_ref": str(referenced.relative_to(home)).replace("\\", "/"),
+    })
+
+    report = cleanup_managed_artifacts(home, store, evidence_retention_days=90)
+    assert referenced.is_file()
+    assert not orphan.exists()
+    assert report["evidence_preserved"] == [referenced.relative_to(home).as_posix()]
+    assert report["evidence_removed"] == [orphan.relative_to(home).as_posix()]

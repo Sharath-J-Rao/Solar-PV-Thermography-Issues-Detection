@@ -187,6 +187,12 @@ class OBBDetection:
     source_detection_aliases: tuple[str, ...] = ()
     # Optional trusted per-view score in [0, 1]; None preserves confidence-only NMS.
     view_weight: float | None = None
+    # Stable hash of the original raw frame; aliases are merged only across unique frames.
+    source_frame_id: str | None = None
+    source_frame_aliases: tuple[str, ...] = ()
+    # Set only when sub-threshold detections are supported by distinct raw frames.
+    consensus_frame_count: int = 0
+    consensus_promoted: bool = False
 
 
 def pose_view_weight(
@@ -325,16 +331,36 @@ def deduplicate_tile_detections(
         )
         for kept_position in candidate_kept_positions:
             other = kept[kept_position]
-            if candidate.source_id and other.source_id and candidate.source_id == other.source_id:
-                continue
             if candidate.class_index != other.class_index:
                 continue
-            if _polygon_iou_cached(candidate_poly, kept_polygons[kept_position]) <= iou_threshold:
+            other_poly = kept_polygons[kept_position]
+            overlap_iou = _polygon_iou_cached(candidate_poly, other_poly)
+            same_source = bool(candidate.source_id and candidate.source_id == other.source_id)
+
+            # End-to-end / one-to-one detector heads can still emit duplicate
+            # query slots inside one tile. Apply a stricter, local safety pass
+            # rather than assuming the source tile already performed NMS.
+            if same_source:
+                # YOLO one-to-one heads may still emit duplicate query slots
+                # inside the same tile; retain a high-IoU local safety pass.
+                is_duplicate = overlap_iou >= 0.80
+            else:
+                # Use intersection-over-smaller-area before applying any IoU
+                # gate. This catches long string/table repeats even when a
+                # smaller prediction is mostly contained by a much larger one.
+                intersection = float(candidate_poly.intersection(other_poly).area)
+                smaller_area = min(float(candidate_poly.area), float(other_poly.area))
+                containment_ratio = intersection / smaller_area if smaller_area > 0 else 0.0
+                ox, oy, other_scale = kept_metadata[kept_position]
+                close_centres = math.hypot(cx - ox, cy - oy) <= center_distance_ratio * min(scale, other_scale)
+                is_duplicate = containment_ratio >= 0.70 or (
+                    overlap_iou > iou_threshold and close_centres
+                )
+
+            if not is_duplicate:
                 continue
-            ox, oy, other_scale = kept_metadata[kept_position]
-            if math.hypot(cx - ox, cy - oy) <= center_distance_ratio * min(scale, other_scale):
-                duplicate_position = kept_position
-                break
+            duplicate_position = kept_position
+            break
         if duplicate_position is None:
             kept_position_by_source_index[candidate_index] = len(kept)
             kept.append(candidate)
@@ -349,6 +375,22 @@ def deduplicate_tile_detections(
         if candidate.source_detection_id and candidate.source_detection_id != canonical.source_detection_id:
             aliases.add(candidate.source_detection_id)
         aliases.discard(canonical.source_detection_id)
+        frame_aliases = set(canonical.source_frame_aliases)
+        frame_aliases.update(candidate.source_frame_aliases)
+        if candidate.source_frame_id and candidate.source_frame_id != canonical.source_frame_id:
+            frame_aliases.add(candidate.source_frame_id)
+        frame_aliases.discard(canonical.source_frame_id)
         # The canonical geometry is unchanged, so its parallel cached geometry remains valid.
-        kept[duplicate_position] = replace(canonical, source_detection_aliases=tuple(sorted(aliases)))
+        kept[duplicate_position] = replace(
+            canonical, source_detection_aliases=tuple(sorted(aliases)),
+            source_frame_aliases=tuple(sorted(frame_aliases)),
+        )
     return kept
+
+
+def distinct_source_frame_count(detection: OBBDetection) -> int:
+    """Count unique raw survey frames represented by a deduplicated detection."""
+    frames = {str(value).strip() for value in detection.source_frame_aliases if str(value).strip()}
+    if detection.source_frame_id:
+        frames.add(str(detection.source_frame_id).strip())
+    return len(frames)

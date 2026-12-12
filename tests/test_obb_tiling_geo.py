@@ -126,3 +126,37 @@ def test_three_overlapping_tile_detections_merge_without_identity_keyerror():
     )
     assert len(merged) == 1
     assert set(merged[0].source_detection_aliases) == {"detection-2", "detection-3"}
+
+
+def test_elongated_cross_tile_obb_uses_containment_not_isotropic_centroid_gate():
+    # A 240x24 string repeat shifted 35 px along its major axis has high
+    # containment, but its centroid is farther apart than the old sqrt(area) gate.
+    first = ((0, 0), (240, 0), (240, 24), (0, 24))
+    second = ((35, 0), (275, 0), (275, 24), (35, 24))
+    merged = deduplicate_tile_detections([
+        OBBDetection(first, 0.92, 3, source_id="tile-a", source_detection_id="d-a"),
+        OBBDetection(second, 0.88, 3, source_id="tile-b", source_detection_id="d-b"),
+    ])
+    assert len(merged) == 1
+    assert "d-b" in merged[0].source_detection_aliases
+
+
+def test_same_tile_one_to_one_query_duplicates_get_high_iou_safety_pass():
+    first = ((0, 0), (10, 0), (10, 10), (0, 10))
+    second = ((0.5, 0), (10.5, 0), (10.5, 10), (0.5, 10))
+    merged = deduplicate_tile_detections([
+        OBBDetection(first, 0.91, 2, source_id="same-tile"),
+        OBBDetection(second, 0.89, 2, source_id="same-tile"),
+    ])
+    assert len(merged) == 1
+
+
+def test_long_string_containment_deduplicates_even_when_iou_is_below_threshold():
+    large = ((0, 0), (240, 0), (240, 24), (0, 24))
+    contained = ((20, 2), (120, 2), (120, 22), (20, 22))
+    merged = deduplicate_tile_detections([
+        OBBDetection(large, 0.93, 3, source_id="tile-a", source_detection_id="large-string"),
+        OBBDetection(contained, 0.88, 3, source_id="tile-b", source_detection_id="contained-repeat"),
+    ], iou_threshold=0.45)
+    assert len(merged) == 1
+    assert "contained-repeat" in merged[0].source_detection_aliases

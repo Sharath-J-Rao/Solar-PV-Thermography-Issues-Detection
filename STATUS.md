@@ -1,11 +1,11 @@
-# SolarPV status — v2.1.10.43
+# SolarPV status — v2.1.10.44
 
-Current source release: **2.1.10.43**.
+Current source/package increment: **2.1.10.44**.
 
-The `.43` batch adds a FastAPI-free persisted-job dispatch boundary, duplicate-job dispatch protection for the warm worker and optional pose-weighted Geo-NMS driven only by explicit off-nadir metadata.
+This patch consolidates the source changes recorded in the v2.1.10.39–.43 work and the subsequent code-audit remediation work. See `RELEASE_NOTES_v2.1.10.44.md` and `IMPLEMENTATION_LOG_v2.1.10.44.md`.
 
-Validation: **73 focused tests passed**, 26 warnings; Python compilation passed. The next complete pytest checkpoint is `.45`.
+**Testing:** No test suite was run or modified for `.44`, per user instruction. Only archive CRC/SHA checks are permitted in this release workflow unless the user changes that instruction.
 
-The inference pipeline is not yet fully extracted from API-owned construction. Native Windows process acceptance, CUDA hardware parity, large-site performance and real-site accuracy remain unverified. TensorRT remains optional/deferred.
+**Still open:** full inference-service extraction; Windows process acceptance; GeoTIFF parallel prefetch/export reader reuse; directory-walk/index caching; complete hosted container/object-storage stack; API/UI/store modularization; formal multi-band model tensors; large-footprint cross-tile detection; calibrated PIX4D/Metashape projection; MCP Co-Pilot; AI-controlled training.
 
-The user-supplied `reference/defects-and-remediations.pdf` remains included in release archives. Its field guidance is advisory; it does not alter detector taxonomy or model decisions.
+TensorRT remains optional/deferred. The detector remains 3-channel uint8. Severity scoring is not required and is not part of reviewer guidance. Thin-film hotspot-to-PID inference remapping remains on hold. Desktop launch is the default; hosted mode is opt-in and not production-certified.

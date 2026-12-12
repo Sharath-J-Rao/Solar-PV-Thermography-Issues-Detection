@@ -66,6 +66,20 @@ def _bind_loopback_socket(preferred_port: int = DEFAULT_PORT) -> tuple[socket.so
         raise
 
 
+
+def _bind_hosted_socket(port: int) -> socket.socket:
+    """Bind the hosted listener exactly; unlike desktop mode, never silently hop ports."""
+    server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server_socket.bind(("0.0.0.0", int(port)))
+        server_socket.listen(2048)
+        server_socket.setblocking(False)
+        return server_socket
+    except OSError as exc:
+        server_socket.close()
+        raise RuntimeError(f"Hosted port {port} is unavailable; refusing to start on a different port: {exc}") from exc
+
 def _open_browser_after_health(port: int, timeout_seconds: int = 120) -> None:
     """Wait for the selected server to become healthy, then request the browser."""
     url, health_url = _urls(port)
@@ -111,7 +125,32 @@ def _open_browser_after_health(port: int, timeout_seconds: int = 120) -> None:
 
 
 def main() -> None:
-    """Reuse a healthy instance or start a new server on a free loopback port."""
+    """Start the selected runtime; desktop defaults remain the original loopback flow."""
+    deploy_mode = os.environ.get("SOLARPV_DEPLOY_MODE", "desktop").strip().casefold()
+    if deploy_mode not in {"desktop", "hosted"}:
+        raise RuntimeError("SOLARPV_DEPLOY_MODE must be 'desktop' or 'hosted'.")
+
+    if deploy_mode == "hosted":
+        data_root = Path(os.environ.get("SOLARPV_HOME") or os.environ.get("DRONETHERMO_DATA",
+                          Path.home() / "DroneThermoAI" / "data")).expanduser()
+        data_root.mkdir(parents=True, exist_ok=True)
+        port = int(os.environ.get("PORT", str(DEFAULT_PORT)))
+        if not 1 <= port <= 65535:
+            raise RuntimeError("PORT must be between 1 and 65535 in hosted mode.")
+        print(f"[startup] Preparing SolarPV hosted API v{__version__} on 0.0.0.0:{port}...", flush=True)
+        print(f"[startup] Application data directory: {data_root}", flush=True)
+        # The API itself validates token, host allowlist and data-root configuration.
+        from thermoai.api import create_app
+        app = create_app(data_root / "app.sqlite3")
+        server_socket = _bind_hosted_socket(port)
+        try:
+            server = uvicorn.Server(uvicorn.Config(app, host="0.0.0.0", port=port, log_level="info"))
+            server.run(sockets=[server_socket])
+        finally:
+            server_socket.close()
+        return
+
+    # Desktop mode: preserve the existing Windows-friendly loopback startup behavior.
     data_root = Path(os.environ.get("DRONETHERMO_DATA", Path.home() / "DroneThermoAI" / "data"))
     data_root.mkdir(parents=True, exist_ok=True)
     print(f"[startup] Preparing Solar PV Thermography Detection App v{__version__}...", flush=True)

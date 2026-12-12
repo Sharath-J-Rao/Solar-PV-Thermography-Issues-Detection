@@ -62,3 +62,26 @@ def test_existing_instance_probe_requires_solarpv_health_contract(monkeypatch):
     bad = b'{"status":"ok","profile":"other","class_count":1,"storage":"sqlite"}'
     monkeypatch.setattr(run_api.urllib.request, "build_opener", lambda *_args: FakeOpener(bad))
     assert run_api._probe_existing_instance(8765) is None
+
+
+def test_hosted_socket_binds_all_interfaces_and_closes_cleanly():
+    sock = run_api._bind_hosted_socket(0)
+    try:
+        assert sock.getsockname()[0] == "0.0.0.0"
+        assert sock.getsockname()[1] > 0
+    finally:
+        sock.close()
+
+
+def test_hosted_socket_fails_instead_of_falling_back_to_another_port():
+    import pytest
+    occupied = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    occupied.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    occupied.bind(("0.0.0.0", 0))
+    occupied.listen(1)
+    port = occupied.getsockname()[1]
+    try:
+        with pytest.raises(RuntimeError, match="refusing to start on a different port"):
+            run_api._bind_hosted_socket(port)
+    finally:
+        occupied.close()

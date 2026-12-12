@@ -157,3 +157,26 @@ def test_label_cleanup_rejects_symlinked_backup_folder(tmp_path: Path) -> None:
         clean_out_of_bounds_pairs([(image, label)], root)
     assert label.read_text(encoding="utf-8").startswith("0 -0.1")
     assert not list(external.iterdir())
+
+
+def test_label_backup_registry_is_thread_safe(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from thermoai.labelinspector import _backed_up, _BACKUP_LOCK
+
+    root = _dataset(tmp_path)
+    label = root / "labels" / "a.txt"
+    original = label.read_text(encoding="utf-8")
+    with _BACKUP_LOCK:
+        _backed_up.clear()
+    app = create_app(tmp_path / "threadsafe.sqlite3")
+    with TestClient(app) as client:
+        payloads = [
+            {"root": str(root), "image": "images/a.png", "text": GOOD + f"\n1 0.6 0.6 {0.8 + i * 0.001:.3f} 0.6 0.9 0.9 0.6 0.9"}
+            for i in range(2)
+        ]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            responses = list(pool.map(lambda payload: client.put("/api/v1/labels/label", json=payload), payloads))
+    assert all(response.status_code == 200 for response in responses)
+    backups = list((root / "_label_backups").rglob("a.txt"))
+    assert len(backups) == 1
+    assert backups[0].read_text(encoding="utf-8") == original

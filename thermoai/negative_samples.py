@@ -225,48 +225,34 @@ class NegativeSampleStore:
         georeferenced = False
 
         if source.suffix.lower() in {".tif", ".tiff"}:
-            try:
-                import rasterio
-                from rasterio.windows import Window
-                with rasterio.open(source) as dataset:
-                    x, y, width, height = _validate_crop_bounds(x, y, width, height, dataset.width, dataset.height)
-                    georeferenced = bool(dataset.crs)
-                    do_tile = bool(tile_orthomosaic or georeferenced)
-                    offsets_x = _tile_offsets(width, tile_width, overlap) if do_tile else [0]
-                    offsets_y = _tile_offsets(height, tile_height, overlap) if do_tile else [0]
-                    import numpy as np
-                    profile_base = dataset.profile.copy()
-                    source_dtype = np.dtype(dataset.dtypes[0])
-                    predictor = 3 if source_dtype.kind == "f" else (2 if source_dtype.kind in {"i", "u"} and source_dtype.itemsize > 1 else 1)
-                    profile_base.update(driver="GTiff", compress="deflate", predictor=predictor)
-                    for row_index, offset_y in enumerate(offsets_y):
-                        for col_index, offset_x in enumerate(offsets_x):
-                            tile_w = min(tile_width, width - offset_x) if do_tile else width
-                            tile_h = min(tile_height, height - offset_y) if do_tile else height
-                            window = Window(x + offset_x, y + offset_y, tile_w, tile_h)
-                            array = dataset.read(window=window)
-                            profile = profile_base.copy()
-                            profile.update(width=tile_w, height=tile_h, transform=dataset.window_transform(window))
-                            out_path = output_dir / f"{clip_id}_{row_index:04d}_{col_index:04d}.tif"
-                            with rasterio.open(out_path, "w", **profile) as target:
-                                target.write(array)
-                                target.update_tags(negative_sample="true", source_image=source.name,
-                                                   crop_x=str(x + offset_x), crop_y=str(y + offset_y),
-                                                   crop_width=str(tile_w), crop_height=str(tile_h))
-                            saved.append({"path": str(out_path), "x": x + offset_x, "y": y + offset_y,
-                                          "width": tile_w, "height": tile_h})
-            except ImportError:
-                # Pillow can still handle a non-georeferenced TIFF; GeoTIFF tiling needs rasterio.
-                try:
-                    from PIL import Image
-                except ImportError as exc:
-                    raise ValueError("Rasterio or Pillow is required to crop TIFF images") from exc
-                with Image.open(source) as image:
-                    x, y, width, height = _validate_crop_bounds(x, y, width, height, image.width, image.height)
-                    region = image.crop((x, y, x + width, y + height))
-                    region.save(output_dir / f"{clip_id}_0000_0000.png", format="PNG")
-                    saved.append({"path": str(output_dir / f"{clip_id}_0000_0000.png"), "x": x, "y": y,
-                                  "width": width, "height": height})
+            # Raster negatives must use the same global display normalization as
+            # positive PNG tiles; raw uint16/float32 TIFFs create a training shortcut.
+            from PIL import Image
+            from .ingest import inspect_asset
+            from .inference import _open_asset_window_reader, _to_rgb_uint8
+            info = inspect_asset(source, calculate_hash=False)
+            georeferenced = bool(info.crs)
+            do_tile = bool(tile_orthomosaic or georeferenced)
+            offsets_x = _tile_offsets(width, tile_width, overlap) if do_tile else [0]
+            offsets_y = _tile_offsets(height, tile_height, overlap) if do_tile else [0]
+            with _open_asset_window_reader(source, info) as (read_window, value_range):
+                for row_index, offset_y in enumerate(offsets_y):
+                    for col_index, offset_x in enumerate(offsets_x):
+                        tile_w = min(tile_width, width - offset_x) if do_tile else width
+                        tile_h = min(tile_height, height - offset_y) if do_tile else height
+                        crop_x, crop_y = x + offset_x, y + offset_y
+                        array, valid = read_window(crop_x, crop_y, tile_w, tile_h)
+                        rgb = _to_rgb_uint8(
+                            array, valid, value_range=value_range, channel_first=True
+                        )
+                        out_path = output_dir / f"{clip_id}_{row_index:04d}_{col_index:04d}.png"
+                        Image.fromarray(rgb).save(out_path, format="PNG", optimize=True)
+                        saved.append({
+                            "path": str(out_path), "x": crop_x, "y": crop_y,
+                            "width": tile_w, "height": tile_h,
+                            "source_crs": info.crs, "source_transform": list(info.transform),
+                            "source_dtype": list(info.dtypes), "normalization": "shared_asset_percentile_rgb_uint8",
+                        })
         else:
             try:
                 from PIL import Image
@@ -303,6 +289,7 @@ class NegativeSampleStore:
             "tiled": len(saved) > 1 or bool(tile_orthomosaic or georeferenced),
             "tile_size": {"width": tile_width, "height": tile_height}, "overlap": float(overlap),
             "georeferenced_source": georeferenced, "saved_images": saved,
+            "source_normalization": "shared_asset_percentile_rgb_uint8" if source.suffix.lower() in {".tif", ".tiff"} else "decoded_rgb_png",
             "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
         manifest_path = self.path.parent / "clipped_samples.json"
@@ -346,3 +333,127 @@ class NegativeSampleStore:
                 seen.add(key)
                 output.append({"path": str(image_path), "category": category, "source": str(folder)})
         return output
+
+
+def export_excluded_detection_crops(
+    records: list[dict[str, Any]], output_dir: str | Path, *, run_id: str, module_type: str,
+    padding_fraction: float = 0.20,
+) -> dict[str, Any]:
+    """Export only reviewer-excluded detections as technology-separated hard negatives.
+
+    Pixel-space crops use the stored source image; georeferenced polygons are converted
+    through the stored affine transform before a bounded source-raster window is read.
+    Unsupported or unsafe records are skipped rather than assigned guessed coordinates.
+    """
+    import math
+    import re
+    from .module_types import normalize_module_type, module_type_folder_name
+
+    technology = normalize_module_type(module_type, allow_mixed=False)
+    folder_name = module_type_folder_name(technology)
+    if not math.isfinite(float(padding_fraction)) or not 0.0 <= float(padding_fraction) <= 1.0:
+        raise ValueError("Crop padding must be between 0 and 1")
+    output = Path(output_dir).expanduser()
+    if output.exists() and output.is_symlink():
+        raise ValueError("Hard-negative output cannot be a symbolic link")
+    output.mkdir(parents=True, exist_ok=False)
+    images_dir = output / "images"
+    images_dir.mkdir()
+    exported: list[dict[str, Any]] = []
+    skipped: list[dict[str, str]] = []
+
+    for record in records:
+        detection_id = str(record.get("id") or "")
+        if not record.get("excluded") or not record.get("excluded_at"):
+            skipped.append({"detection_id": detection_id, "reason": "Detection was not explicitly excluded by a reviewer."})
+            continue
+        asset_value = str(record.get("asset_path") or "")
+        try:
+            asset = Path(asset_value).expanduser()
+            if asset.is_symlink() or not asset.is_file():
+                raise ValueError("Source asset is missing or linked")
+            asset = asset.resolve(strict=True)
+            geometry = record.get("geometry") if isinstance(record.get("geometry"), dict) else {}
+            polygon = geometry.get("polygon") or []
+            points = [(float(point[0]), float(point[1])) for point in polygon]
+            if len(points) < 3 or not all(math.isfinite(value) for point in points for value in point):
+                raise ValueError("Detection polygon is invalid")
+            measurement = record.get("measurement") if isinstance(record.get("measurement"), dict) else {}
+            coordinate_space = str(geometry.get("coordinate_space") or measurement.get("coordinate_space") or "")
+            stem = re.sub(r"[^A-Za-z0-9_-]+", "_", detection_id)[:80] or uuid.uuid4().hex
+            xs, ys = [point[0] for point in points], [point[1] for point in points]
+            source_crs = None
+            source_transform = None
+            crop_window_px = None
+            if asset.suffix.lower() in {".tif", ".tiff"}:
+                from affine import Affine
+                from PIL import Image
+                from .ingest import inspect_asset
+                from .inference import _open_asset_window_reader, _to_rgb_uint8
+                info = inspect_asset(asset, calculate_hash=False)
+                source_crs, source_transform = info.crs, list(info.transform)
+                if coordinate_space == "georeferenced":
+                    transform_values = geometry.get("transform")
+                    if not isinstance(transform_values, (list, tuple)) or len(transform_values) < 6:
+                        raise ValueError("Georeferenced detection has no usable affine transform")
+                    affine = Affine(*[float(value) for value in transform_values[:6]])
+                    pixel_points = [(~affine) * (x, y) for x, y in points]
+                    px, py = [p[0] for p in pixel_points], [p[1] for p in pixel_points]
+                elif coordinate_space == "image_pixels":
+                    px, py = xs, ys
+                else:
+                    raise ValueError("Unsupported coordinate space; refusing to guess crop coordinates")
+                pad_x = max(8, int((max(px) - min(px)) * padding_fraction))
+                pad_y = max(8, int((max(py) - min(py)) * padding_fraction))
+                left = max(0, int(math.floor(min(px) - pad_x)))
+                top = max(0, int(math.floor(min(py) - pad_y)))
+                right = min(info.width, int(math.ceil(max(px) + pad_x)))
+                bottom = min(info.height, int(math.ceil(max(py) + pad_y)))
+                if right - left < 16 or bottom - top < 16:
+                    raise ValueError("Detection crop is smaller than 16 pixels")
+                crop_window_px = [left, top, right - left, bottom - top]
+                with _open_asset_window_reader(asset, info) as (read_window, value_range):
+                    data, valid = read_window(left, top, right - left, bottom - top)
+                rgb = _to_rgb_uint8(data, valid, value_range=value_range, channel_first=True)
+                crop_path = images_dir / f"{stem}.png"
+                Image.fromarray(rgb).save(crop_path, format="PNG", optimize=True)
+            else:
+                from PIL import Image
+                if coordinate_space != "image_pixels":
+                    raise ValueError("Non-raster crop requires image-pixel coordinates")
+                with Image.open(asset) as image:
+                    pad_x = max(8, int((max(xs) - min(xs)) * padding_fraction))
+                    pad_y = max(8, int((max(ys) - min(ys)) * padding_fraction))
+                    left = max(0, int(math.floor(min(xs) - pad_x)))
+                    top = max(0, int(math.floor(min(ys) - pad_y)))
+                    right = min(image.width, int(math.ceil(max(xs) + pad_x)))
+                    bottom = min(image.height, int(math.ceil(max(ys) + pad_y)))
+                    if right - left < 16 or bottom - top < 16:
+                        raise ValueError("Detection crop is smaller than 16 pixels")
+                    crop = image.crop((left, top, right, bottom))
+                    if crop.mode == "RGBA":
+                        crop = crop.convert("RGB")
+                    crop_path = images_dir / f"{stem}.png"
+                    crop.save(crop_path, format="PNG")
+            exported.append({
+                "detection_id": detection_id, "source_asset": str(asset),
+                "crop": crop_path.relative_to(output).as_posix(), "excluded_at": record.get("excluded_at"),
+                "review_status": record.get("review_status"), "notes": record.get("notes", ""),
+                "coordinate_space": coordinate_space, "crop_window_px": crop_window_px,
+                "source_crs": source_crs, "source_transform": source_transform,
+                "normalization": "shared_asset_percentile_rgb_uint8" if source_crs is not None or asset.suffix.lower() in {".tif", ".tiff"} else "decoded_rgb_png",
+            })
+        except Exception as exc:
+            skipped.append({"detection_id": detection_id, "reason": f"{type(exc).__name__}: {exc}"})
+
+    manifest = {
+        "schema_version": 1, "run_id": str(run_id), "module_type": technology,
+        "dataset_folder": folder_name, "purpose": "reviewer_verified_false_positive_hard_negatives",
+        "images": exported, "skipped": skipped,
+    }
+    (output / "hard_negative_manifest.json").write_text(
+        json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    return {"output_dir": str(output), "module_type": technology, "exported_count": len(exported),
+            "skipped_count": len(skipped), "exported": exported, "skipped": skipped,
+            "manifest_path": str(output / "hard_negative_manifest.json")}

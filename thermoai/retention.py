@@ -46,6 +46,7 @@ def cleanup_managed_artifacts(
     now: datetime | None = None,
     virtual_merge_retention_days: int = 14,
     reviewed_zip_retention_days: int = 30,
+    evidence_retention_days: int = 90,
 ) -> dict[str, Any]:
     """Delete only old, unreferenced generated artifacts under application-owned roots.
 
@@ -53,7 +54,7 @@ def cleanup_managed_artifacts(
     Original image-detection ZIPs, active/retryable job caches and current reviewed ZIPs
     are always retained.
     """
-    if virtual_merge_retention_days < 1 or reviewed_zip_retention_days < 1:
+    if min(virtual_merge_retention_days, reviewed_zip_retention_days, evidence_retention_days) < 1:
         raise ValueError("Artifact retention periods must be at least one day.")
     current = now or datetime.now(timezone.utc)
     if current.tzinfo is None:
@@ -68,6 +69,7 @@ def cleanup_managed_artifacts(
     active_dataset_refs: set[Path] = set()
     current_reviewed_names: set[tuple[str, str]] = set()
     active_review_projects: set[str] = set()
+    referenced_evidence: set[str] = set()
     for project_id, job in jobs:
         status = str(job.get("status") or "").casefold()
         request = job.get("request") if isinstance(job.get("request"), dict) else {}
@@ -91,6 +93,9 @@ def cleanup_managed_artifacts(
         task = progress.get("review_image_zip") or result.get("review_image_zip_task") or {}
         if isinstance(task, dict) and str(task.get("status") or "").casefold() in {"queued", "running"}:
             active_review_projects.add(project_id)
+        evidence_ref = str(result.get("image_detection_evidence_ref") or "").replace("\\", "/")
+        if evidence_ref:
+            referenced_evidence.add(evidence_ref)
         descriptor = result.get("image_detection_zip") or {}
         if isinstance(descriptor, dict):
             storage_name = str(descriptor.get("storage_name") or "")
@@ -99,7 +104,8 @@ def cleanup_managed_artifacts(
 
     result: dict[str, Any] = {
         "virtual_merge_removed": [], "virtual_merge_preserved": [], "reviewed_zip_removed": [],
-        "reviewed_zip_preserved": [], "errors": [], "aborted": False,
+        "reviewed_zip_preserved": [], "evidence_removed": [], "evidence_preserved": [],
+        "errors": [], "aborted": False,
     }
 
     cache_root = home / "cache" / "datasets"
@@ -130,6 +136,38 @@ def cleanup_managed_artifacts(
             except OSError as exc:
                 result["errors"].append(f"Dataset cache scan failed: {exc}")
 
+    # Evidence sidecars are durable project assets. Never remove a sidecar that
+    # is referenced by any saved job; prune only old, unreferenced generated files.
+    evidence_cutoff = current_ts - evidence_retention_days * 86400
+    evidence_roots = [home / "projects", home / "cache" / "inference_evidence"]
+    for evidence_root in evidence_roots:
+        if not evidence_root.exists():
+            continue
+        if is_link_or_reparse_point(evidence_root) or not is_real_directory(evidence_root):
+            result["errors"].append(f"Evidence root is not a real directory; cleanup skipped: {evidence_root}")
+            continue
+        try:
+            for project_dir in evidence_root.iterdir():
+                if is_link_or_reparse_point(project_dir) or not is_real_directory(project_dir):
+                    continue
+                evidence_dir = project_dir / "evidence" / "inference" if evidence_root.name == "projects" else project_dir
+                if not evidence_dir.exists() or is_link_or_reparse_point(evidence_dir) or not is_real_directory(evidence_dir):
+                    continue
+                for candidate in evidence_dir.glob("*.json.gz"):
+                    if is_link_or_reparse_point(candidate) or not is_regular_nonsymlink_file(candidate):
+                        continue
+                    try:
+                        relative = candidate.resolve(strict=True).relative_to(home).as_posix()
+                        if relative in referenced_evidence or candidate.stat().st_mtime > evidence_cutoff:
+                            result["evidence_preserved"].append(relative)
+                            continue
+                        candidate.unlink()
+                        result["evidence_removed"].append(relative)
+                    except OSError as exc:
+                        result["errors"].append(f"{candidate.name}: {exc}")
+        except OSError as exc:
+            result["errors"].append(f"Evidence scan failed for {evidence_root}: {exc}")
+
     cutoff = current_ts - reviewed_zip_retention_days * 86400
     for project_id, export in exports:
         if str(export.get("export_type") or "") != "image_detection_zip":
@@ -158,6 +196,8 @@ def cleanup_managed_artifacts(
         except OSError as exc:
             result["errors"].append(f"{managed.name}: {exc}")
 
-    result["removed_count"] = len(result["virtual_merge_removed"]) + len(result["reviewed_zip_removed"])
-    result["preserved_count"] = len(result["virtual_merge_preserved"]) + len(result["reviewed_zip_preserved"])
+    result["removed_count"] = (len(result["virtual_merge_removed"]) + len(result["reviewed_zip_removed"])
+                              + len(result["evidence_removed"]))
+    result["preserved_count"] = (len(result["virtual_merge_preserved"]) + len(result["reviewed_zip_preserved"])
+                                 + len(result["evidence_preserved"]))
     return result

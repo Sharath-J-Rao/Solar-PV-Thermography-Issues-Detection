@@ -77,3 +77,59 @@ def test_restore_rejects_non_backup_payload(tmp_path):
     response = client.post("/api/v1/backup/restore", content=b"not a zip file",
                            headers={"Content-Type": "application/zip"})
     assert response.status_code == 422
+
+
+def test_backup_and_restore_preserve_referenced_inference_evidence_sidecar(tmp_path):
+    from thermoai.inference_evidence import read_image_detection_evidence, write_image_detection_evidence
+
+    app, client = _app(tmp_path)
+    store = app.state.store
+    project = store.ensure_default_project()
+    run_id = store.create_run(project["id"], "images_only_batch", {})
+    job_id = "backup-evidence-job"
+    store.create_job(job_id, project["id"], run_id, "inference", {})
+    expected = [{"asset_path": "frame.tif", "detections": [{"id": "raw-1"}]}]
+    reference = write_image_detection_evidence(tmp_path, project["id"], job_id, expected)
+    store.update_job(job_id, status="completed", phase="completed", result={
+        "assets": [], "image_detection_evidence_ref": reference,
+        "source_image_evidence_compacted": True,
+    })
+
+    response = client.get("/api/v1/backup")
+    assert response.status_code == 200, response.text
+    sidecar_member = reference.replace("\\", "/")
+    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+        assert sidecar_member in archive.namelist()
+        manifest = json.loads(archive.read("manifest.json"))
+        assert manifest["inference_evidence_included"] is True
+
+    (tmp_path / sidecar_member).unlink()
+    restored = client.post("/api/v1/backup/restore", content=response.content,
+                           headers={"Content-Type": "application/zip"})
+    assert restored.status_code == 200, restored.text
+    assert read_image_detection_evidence(tmp_path, project["id"], job_id, reference) == expected
+
+
+def test_legacy_cache_evidence_reference_remains_readable_and_backup_includes_it(tmp_path):
+    import gzip
+    from thermoai.inference_evidence import legacy_evidence_relative_path, read_image_detection_evidence
+
+    app, client = _app(tmp_path)
+    store = app.state.store
+    project = store.ensure_default_project()
+    job_id = "legacy-evidence-job"
+    store.create_job(job_id, project["id"], None, "inference", {})
+    reference = legacy_evidence_relative_path(project["id"], job_id)
+    target = tmp_path / reference
+    target.parent.mkdir(parents=True)
+    with gzip.open(target, "wt", encoding="utf-8") as stream:
+        json.dump([{"asset_path": "old-frame.tif"}], stream)
+    store.update_job(job_id, status="completed", phase="completed", result={
+        "image_detection_evidence_ref": reference,
+    })
+
+    assert read_image_detection_evidence(tmp_path, project["id"], job_id, reference) == [{"asset_path": "old-frame.tif"}]
+    response = client.get("/api/v1/backup")
+    assert response.status_code == 200, response.text
+    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+        assert reference in archive.namelist()

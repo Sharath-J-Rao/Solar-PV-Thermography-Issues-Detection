@@ -128,9 +128,18 @@ def test_generated_model_yaml_persists_until_training_finishes(tmp_path: Path, m
     utils_module.__path__ = []
     checks_module = types.ModuleType("ultralytics.utils.checks")
     checks_module.check_yaml = lambda _name: str(base_yaml)
+    nn_module = types.ModuleType("ultralytics.nn")
+    nn_module.__path__ = []
+    tasks_module = types.ModuleType("ultralytics.nn.tasks")
+    tasks_module.OBBModel = type("OBBModel", (), {})
+    loss_module = types.ModuleType("ultralytics.utils.loss")
+    loss_module.E2ELoss = type("E2ELoss", (), {})
     monkeypatch.setitem(sys.modules, "ultralytics", ultralytics)
     monkeypatch.setitem(sys.modules, "ultralytics.utils", utils_module)
     monkeypatch.setitem(sys.modules, "ultralytics.utils.checks", checks_module)
+    monkeypatch.setitem(sys.modules, "ultralytics.nn", nn_module)
+    monkeypatch.setitem(sys.modules, "ultralytics.nn.tasks", tasks_module)
+    monkeypatch.setitem(sys.modules, "ultralytics.utils.loss", loss_module)
 
     adapter = YOLO26OBBAdapter(
         YOLO26OBBConfig(variant="yolo26s-obb", imgsz=(640, 512)),
@@ -218,3 +227,37 @@ def test_invalid_supervision_fails_before_model_build(tmp_path: Path, monkeypatc
     monkeypatch.setattr(adapter, "build_model", unexpected_build)
     with pytest.raises(YOLO26OBBError, match="supervision validation"):
         adapter.train(data_yaml)
+
+
+def test_ultralytics_compatibility_accepts_supported_patch_versions():
+    from thermoai.yolo26_obb import _validate_ultralytics_capabilities
+
+    marker = object()
+    assert _validate_ultralytics_capabilities(
+        "8.4.232", yolo_cls=marker, obb_model_cls=marker,
+        e2e_loss_cls=marker, check_yaml=marker,
+    ) == "8.4.232"
+
+
+def test_ultralytics_compatibility_rejects_versions_outside_supported_window():
+    import pytest
+    from thermoai.yolo26_obb import YOLO26OBBError, _validate_ultralytics_capabilities
+
+    marker = object()
+    with pytest.raises(YOLO26OBBError, match="Supported Ultralytics versions"):
+        _validate_ultralytics_capabilities(
+            "8.5.0", yolo_cls=marker, obb_model_cls=marker,
+            e2e_loss_cls=marker, check_yaml=marker,
+        )
+
+
+def test_ultralytics_compatibility_requires_obb_and_end_to_end_capabilities():
+    import pytest
+    from thermoai.yolo26_obb import YOLO26OBBError, _validate_ultralytics_capabilities
+
+    marker = object()
+    with pytest.raises(YOLO26OBBError, match="OBBModel"):
+        _validate_ultralytics_capabilities(
+            "8.4.231", yolo_cls=marker, obb_model_cls=None,
+            e2e_loss_cls=marker, check_yaml=marker,
+        )

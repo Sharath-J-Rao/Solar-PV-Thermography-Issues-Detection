@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-Only the latest release on `main` (currently **v2.1.10.43**) receives security fixes.
+Only the latest release on `main` (currently **v2.1.10.44**) receives security fixes.
 
 ## Reporting a vulnerability
 

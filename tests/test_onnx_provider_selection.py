@@ -151,3 +151,11 @@ def test_auto_selection_falls_back_from_cuda_to_directml_before_cpu(tmp_path, mo
     selection = ONNXDetector(model, execution_provider="auto").load()
     assert selection.provider == "DmlExecutionProvider"
     assert "CUDAExecutionProvider initialization failed" in selection.fallback_reason
+
+
+@pytest.mark.parametrize("dtype", [np.uint16, np.float32])
+def test_onnx_preprocessing_rejects_unormalized_non_uint8_images(dtype):
+    from thermoai.onnx_detector import ONNXRuntimeOBBAdapter, DetectorError
+    image = np.full((32, 32, 3), 8000, dtype=dtype)
+    with pytest.raises(DetectorError, match="normalized to uint8 RGB"):
+        ONNXRuntimeOBBAdapter._letterbox_rgb(image, (32, 32))

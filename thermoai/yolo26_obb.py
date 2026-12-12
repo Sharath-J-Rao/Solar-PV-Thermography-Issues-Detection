@@ -19,8 +19,55 @@ class YOLO26OBBError(RuntimeError):
     pass
 
 
-PINNED_ULTRALYTICS_VERSION = "8.4.231"
+MIN_ULTRALYTICS_VERSION = "8.4.231"
+MAX_ULTRALYTICS_VERSION = "8.5.0"
+# Backward-compatible name used by existing callers/tests; this is the minimum,
+# not an exact pin. Runtime metadata records the actual installed version.
+PINNED_ULTRALYTICS_VERSION = MIN_ULTRALYTICS_VERSION
 SUPPORTED_VARIANTS = tuple(f"yolo26{scale}-obb" for scale in ("n", "s", "m", "l", "x"))
+
+
+def _validate_ultralytics_capabilities(
+    version: str, *, yolo_cls: Any, obb_model_cls: Any, e2e_loss_cls: Any, check_yaml: Any
+) -> str:
+    """Validate a supported patch window and the OBB/E2E API surface we use."""
+    try:
+        from packaging.version import Version
+        parsed = Version(str(version))
+        minimum, maximum = Version(MIN_ULTRALYTICS_VERSION), Version(MAX_ULTRALYTICS_VERSION)
+    except Exception as exc:
+        raise YOLO26OBBError(f"Invalid Ultralytics version: {version!r}") from exc
+    if not minimum <= parsed < maximum:
+        raise YOLO26OBBError(
+            f"Supported Ultralytics versions are >={MIN_ULTRALYTICS_VERSION},<{MAX_ULTRALYTICS_VERSION}; "
+            f"found {version}."
+        )
+    missing = [name for name, capability in (("YOLO", yolo_cls), ("OBBModel", obb_model_cls),
+                                                ("E2ELoss", e2e_loss_cls), ("check_yaml", check_yaml))
+               if capability is None]
+    if missing:
+        raise YOLO26OBBError("Installed Ultralytics is missing required capabilities: " + ", ".join(missing))
+    return str(version)
+
+
+def _load_ultralytics_runtime():
+    """Import and validate only the Ultralytics API required by this adapter."""
+    try:
+        import ultralytics
+        from ultralytics import YOLO
+        from ultralytics.nn.tasks import OBBModel
+        from ultralytics.utils.loss import E2ELoss
+        from ultralytics.utils.checks import check_yaml
+    except ImportError as exc:
+        raise YOLO26OBBError(
+            "Ultralytics training components are unavailable or incompatible. Install the app's "
+            "optional training extra and restart SolarPV."
+        ) from exc
+    version = _validate_ultralytics_capabilities(
+        ultralytics.__version__, yolo_cls=YOLO, obb_model_cls=OBBModel,
+        e2e_loss_cls=E2ELoss, check_yaml=check_yaml,
+    )
+    return ultralytics, check_yaml, version
 
 
 
@@ -38,20 +85,7 @@ def resolve_yolo26_obb_yaml(variant: str = "yolo26m-obb") -> tuple[Path, str]:
     """Resolve the official upstream YOLO26 OBB YAML from the pinned Ultralytics package."""
     if variant not in SUPPORTED_VARIANTS:
         raise YOLO26OBBError(f"Unsupported YOLO26 OBB variant: {variant!r}")
-    try:
-        import ultralytics
-        from ultralytics.utils.checks import check_yaml
-    except ImportError as exc:
-        raise YOLO26OBBError(
-            "Ultralytics is not installed in this application environment. Close the app, run "
-            "Install_Training_Components.bat from the extracted application folder, wait for "
-            "the installer to report that PyTorch and Ultralytics are installed, then restart the app."
-        ) from exc
-
-    if ultralytics.__version__ != PINNED_ULTRALYTICS_VERSION:
-        raise YOLO26OBBError(
-            f"Expected pinned ultralytics=={PINNED_ULTRALYTICS_VERSION}, got {ultralytics.__version__}"
-        )
+    ultralytics, check_yaml, _version = _load_ultralytics_runtime()
     yaml_path = Path(check_yaml(_base_yaml_name(variant)))
     if not yaml_path.is_file():
         raise YOLO26OBBError(f"Resolved YAML does not exist: {yaml_path}")
@@ -99,6 +133,11 @@ class YOLO26OBBAdapter:
         self.class_names_expected = [self.class_map.model_by_index[i]["name"] for i in sorted(self.class_map.model_by_index)]
         validate_class_names(self.class_names_expected, source="model class map")
         self.yaml_path, self.yaml_sha256 = resolve_yolo26_obb_yaml(self.config.variant)
+        try:
+            import ultralytics
+            self.ultralytics_version = str(ultralytics.__version__)
+        except ImportError:
+            self.ultralytics_version = MIN_ULTRALYTICS_VERSION
         # Keep generated model YAMLs in persistent application storage, not the OS temp folder.
         # Ultralytics may reopen this path later when train() starts, after build_model() returns.
         self.model_yaml_dir = Path(model_yaml_dir).expanduser() if model_yaml_dir else self._default_model_yaml_dir()
@@ -431,7 +470,7 @@ class YOLO26OBBAdapter:
                 exported = target
         return ModelReleaseMetadata(
             variant=self.config.variant,
-            ultralytics_version=PINNED_ULTRALYTICS_VERSION,
+            ultralytics_version=self.ultralytics_version,
             yaml_path=str(self.yaml_path),
             yaml_sha256=self.yaml_sha256,
             class_map_hash=self.class_map.hash,
@@ -451,6 +490,7 @@ def decode_yolo26_obb_onnx_output(
     class_map: ClassMap | None = None,
     conf_thresh: float = 0.25,
     iou_thresh: float = 0.45,
+    class_map_validated: bool = False,
 ) -> list[OBBDetection]:
     """Decode either raw one-to-many (NMS) or end-to-end one-to-one YOLO26 OBB output.
 
@@ -459,8 +499,9 @@ def decode_yolo26_obb_onnx_output(
     or (1, 7, N): cx, cy, w, h, confidence, class index, angle.
     """
     cmap = class_map or load_class_map(DEFAULT_CLASSES_PATH)
-    validate_class_names([cmap.model_by_index[i]["name"] for i in sorted(cmap.model_by_index)],
-                         source="ONNX decoder class map")
+    if not class_map_validated:
+        validate_class_names([cmap.model_by_index[i]["name"] for i in sorted(cmap.model_by_index)],
+                             source="ONNX decoder class map")
     nc = len(cmap.model_by_index)
     arr = np.asarray(raw_output, dtype=np.float32)
     if arr.ndim != 3 or arr.shape[0] != 1:

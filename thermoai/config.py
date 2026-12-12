@@ -1,6 +1,7 @@
 """Load and validate the one canonical Solar PV thermal class taxonomy."""
 from __future__ import annotations
 from dataclasses import dataclass
+from functools import lru_cache
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -95,9 +96,8 @@ class ClassMap:
             raise ConfigError(f"Unknown Solar PV pattern class ID: {class_id}") from exc
 
 
-def load_class_map(path: str | Path = DEFAULT_CLASSES_PATH) -> ClassMap:
-    """Load the canonical 41-class map; indices are never inferred from old sidecars."""
-    path = Path(path)
+def _load_class_map_uncached(path: Path) -> ClassMap:
+    """Parse and validate the canonical taxonomy from disk."""
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, json.JSONDecodeError) as exc:
@@ -144,6 +144,23 @@ def load_class_map(path: str | Path = DEFAULT_CLASSES_PATH) -> ClassMap:
     if ordered_ids != sorted(ordered_ids):
         raise ConfigError("Canonical model indices must follow ascending stable class_id order")
     return ClassMap(schema_version, profile, by_id, by_index, names, stable_hash(data))
+
+
+@lru_cache(maxsize=4)
+def _load_class_map_cached(path_value: str, mtime_ns: int, size_bytes: int) -> ClassMap:
+    """Cache parsed taxonomies while invalidating automatically when the file changes."""
+    return _load_class_map_uncached(Path(path_value))
+
+
+def load_class_map(path: str | Path = DEFAULT_CLASSES_PATH) -> ClassMap:
+    """Load the canonical class map from a stat-aware, bounded cache."""
+    requested = Path(path).expanduser()
+    try:
+        resolved = requested.resolve(strict=True)
+        stat = resolved.stat()
+    except OSError as exc:
+        raise ConfigError(f"Cannot read canonical class taxonomy {requested}: {exc}") from exc
+    return _load_class_map_cached(str(resolved), stat.st_mtime_ns, stat.st_size)
 
 
 def load_json_config(path: str | Path) -> dict[str, Any]:

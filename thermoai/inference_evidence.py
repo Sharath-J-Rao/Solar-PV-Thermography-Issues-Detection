@@ -36,6 +36,14 @@ def _reject_linked_components(root: Path, target: Path) -> None:
 
 
 def evidence_relative_path(project_id: str, job_id: str) -> str:
+    """Return durable project-scoped evidence storage, outside disposable cache roots."""
+    project = _safe_token(project_id, "project ID")
+    job = _safe_token(job_id, "job ID")
+    return (Path("projects") / project / "evidence" / "inference" / f"{job}.json.gz").as_posix()
+
+
+def legacy_evidence_relative_path(project_id: str, job_id: str) -> str:
+    """Legacy cache location accepted for jobs created by earlier releases."""
     project = _safe_token(project_id, "project ID")
     job = _safe_token(job_id, "job ID")
     return (Path("cache") / "inference_evidence" / project / f"{job}.json.gz").as_posix()
@@ -79,11 +87,15 @@ def read_image_detection_evidence(
     app_home: str | Path, project_id: str, job_id: str, relative_path: str
 ) -> list[dict[str, Any]]:
     """Read evidence only from the exact project/job sidecar expected by the caller."""
-    expected = evidence_relative_path(project_id, job_id)
-    if str(relative_path or "").replace("\\", "/") != expected:
+    expected_paths = {
+        evidence_relative_path(project_id, job_id),
+        legacy_evidence_relative_path(project_id, job_id),
+    }
+    normalized_reference = str(relative_path or "").replace("\\", "/")
+    if normalized_reference not in expected_paths:
         raise InferenceEvidenceError("Inference evidence reference does not match the requested project and job.")
     home = Path(app_home).expanduser().resolve()
-    target = home / expected
+    target = home / normalized_reference
     _reject_linked_components(home, target)
     try:
         resolved = target.resolve(strict=True)

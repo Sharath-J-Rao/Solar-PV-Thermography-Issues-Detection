@@ -1,4 +1,4 @@
-"""Local browser GUI for Solar PV Thermography Detection App v2.1.10.43."""
+"""Local browser GUI for Solar PV Thermography Detection App v2.1.10.44."""
 from __future__ import annotations
 
 
@@ -494,7 +494,7 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
    <div class="cardx">
     <h2><span class="num pill s-ok">2</span>Tile settings</h2>
     <label for="mdTileProfile" style="margin-top:0">Tile profile</label>
-    <select id="mdTileProfile"><option value="640x512" selected>640 × 512 (default; H20T profile)</option><option value="1024x1024">1024 × 1024 (square profile)</option><option value="1280x1024">1280 × 1024 (H30T native)</option></select>
+    <select id="mdTileProfile"><option value="1024x1024" selected>1024 × 1024 (default; YOLO26-OBB)</option><option value="640x512">640 × 512 (H20T native profile)</option><option value="1280x1024">1280 × 1024 (H30T native)</option></select>
     <label for="mdOverlap">Tile overlap (%)</label><input id="mdOverlap" type="number" min="0" max="80" step="5" value="20" />
     <label class="check" style="margin-top:12px"><input id="mdMapHotspot" type="checkbox" /> Map selected source classes to Hotspot</label>
     <div class="hint">Optional label consolidation only; image pixels, geometry, GSD and tile dimensions are unchanged. Maps Suspected Soiling, Dirt, Vegetation, Single Cell Hotspot, Multicell Hotspot, Shadow, Suspected Hotspot, Cracked Modules, Shade Induced Hotspot and Junction Box Hot to the existing Hotspot class. Coldspot is not included.
@@ -856,7 +856,7 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
     <label for="annotPath">Orthomosaic / thermal image</label>
     <div class="in-row"><input id="annotPath" placeholder="Select a GeoTIFF or image…" /><button class="btn" onclick="browseInto('annotPath','file','Select orthomosaic or thermal image')"><svg class="ic"><use href="#i-folder"/></svg>Browse…</button></div>
     <div class="two-col">
-      <div><label for="tileProfileA">Tile profile</label><select id="tileProfileA" onchange="onProfile()"><option value="640x512" selected>640 × 512 (default; H20T profile)</option><option value="1024x1024">1024 × 1024 (square profile)</option><option value="1280x1024">1280 × 1024 (H30T native)</option><option value="custom">Custom…</option></select></div>
+      <div><label for="tileProfileA">Tile profile</label><select id="tileProfileA" onchange="onProfile()"><option value="1024x1024" selected>1024 × 1024 (default; YOLO26-OBB)</option><option value="640x512">640 × 512 (H20T native profile)</option><option value="1280x1024">1280 × 1024 (H30T native)</option><option value="custom">Custom…</option></select></div>
       <div><label for="overlapPct">Tile overlap (%)</label><input id="overlapPct" type="number" min="0" max="50" step="5" value="20" /></div>
     </div>
     <div id="customTile" style="display:none"><label>Custom W × H (px)</label><div class="two-col"><input id="ctW" type="number" min="64" max="4096" value="1024" aria-label="Tile width" /><input id="ctH" type="number" min="64" max="4096" value="1024" aria-label="Tile height" /></div></div>
@@ -2611,14 +2611,18 @@ async function refreshDefectGuidance(d) {
   const moduleType = D.moduleType || $('moduleType').value || 'other';
   panel.textContent = 'Loading advisory field guidance…';
   try {
-    const data = await api('/api/v1/defect-guidance?' + qs({module_type: moduleType, class_name: d.class_name || ''}));
+    const guidanceParams = {module_type: moduleType, class_name: d.class_name || ''};
+    const data = await api('/api/v1/defect-guidance?' + qs(guidanceParams));
     if (requestId !== defectGuidanceRequest) return;
     if (!data.available) { panel.textContent = 'No specific field guidance is defined for this technology/class combination. The detector classification is unchanged.'; return; }
-    const severity = data.reference_severity ? ' Reference severity in guide: ' + data.reference_severity + ' (advisory only).' : '';
-    const subcategories = data.cell_hot_subcategories && data.cell_hot_subcategories.length
-      ? ' Suggested thin-film field subcategories: ' + data.cell_hot_subcategories.join(', ') + '.' : '';
-    const sourcePages = data.source_pages ? ' Reference PDF pages ' + data.source_pages + '.' : '';
-    panel.textContent = 'PDF field reference (advisory): ' + data.thermal_pattern + ' Recommended check: ' + data.recommended_check + severity + subcategories + sourcePages + (data.temperature_delta_note ? ' ' + data.temperature_delta_note : '') + ' This is not an automated diagnosis or class remapping.';
+    const priority = data.reference_priority ? ' Crystalline-silicon inspection priority: ' + data.reference_priority + ' (advisory, not model confidence).' : '';
+    const impact = data.reference_impact_note ? ' Impact note: ' + data.reference_impact_note + ' ' : '';
+    const subcategories = data.cell_hot_subcategory_guidance && data.cell_hot_subcategory_guidance.length
+      ? ' Suggested field subcategories: ' + data.cell_hot_subcategory_guidance.map(item => item.category + ' / ' + item.name + ': ' + item.definition).join(' | ') + '. ' : '';
+    const sourcePages = data.source_pages ? ' Reference PDF pages ' + data.source_pages + '. ' : '';
+    const voltage = data.high_voltage_caution ? data.high_voltage_caution + ' ' : '';
+    const disclaimer = data.source_disclaimer ? data.source_disclaimer + ' ' : '';
+    panel.textContent = 'PDF field reference (advisory): ' + data.thermal_pattern + ' Recommended check: ' + data.recommended_check + priority + impact + voltage + subcategories + sourcePages + disclaimer + (data.diagnosis_warning || 'This is not an automated diagnosis or class remapping.');
   } catch (error) {
     if (requestId === defectGuidanceRequest) panel.textContent = 'Field guidance is unavailable: ' + error.message;
   }

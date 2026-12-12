@@ -40,3 +40,18 @@ def test_yolo26_square_input_and_nms_free_default():
     assert config.nms_free is True
     assert config.max_det == 1000
     assert config.rect is False
+
+
+def test_class_map_loader_reuses_cached_parse_and_invalidates_on_file_change(tmp_path):
+    source = ROOT / "config" / "classes.json"
+    target = tmp_path / "classes.json"
+    target.write_bytes(source.read_bytes())
+    first = load_class_map(target)
+    second = load_class_map(target)
+    assert first is second
+    data = json.loads(target.read_text(encoding="utf-8"))
+    data["profile"] = "cache-invalidation-test"
+    target.write_text(json.dumps(data), encoding="utf-8")
+    third = load_class_map(target)
+    assert third.profile == "cache-invalidation-test"
+    assert third is not first

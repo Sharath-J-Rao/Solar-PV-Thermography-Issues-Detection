@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from enum import Enum
 from pathlib import Path
 from typing import Any, Callable
@@ -22,6 +23,7 @@ from .obb import (
     _spatial_index,
     _valid_polygon,
     deduplicate_tile_detections,
+    distinct_source_frame_count,
 )
 from .tiling import TileWindow, make_tile_windows
 from .module_types import MODULE_TYPE_EXCLUDED_CLASS_NAMES, normalize_module_type
@@ -98,8 +100,8 @@ class InferenceMode(str, Enum):
 @dataclass(frozen=True)
 class InferenceConfig:
     mode: InferenceMode = InferenceMode.ORTHOMOSAIC_ONLY
-    tile_width: int = 640
-    tile_height: int = 512
+    tile_width: int = 1024
+    tile_height: int = 1024
     overlap_fraction: float = 0.2
     conf_thresh: float = 0.25
     iou_thresh: float = 0.45
@@ -108,6 +110,8 @@ class InferenceConfig:
     raw_workers: int = 4
     tile_batch_size: int = 8
     nodata_skip_fraction: float = 0.01
+    raw_consensus_floor: float = 0.15
+    multi_view_consensus_min_frames: int = 3
 
     def __post_init__(self) -> None:
         if self.tile_width < 64 or self.tile_height < 64:
@@ -127,6 +131,10 @@ class InferenceConfig:
         if (isinstance(self.nodata_skip_fraction, bool) or not np.isfinite(self.nodata_skip_fraction)
                 or not 0.0 <= float(self.nodata_skip_fraction) < 1.0):
             raise ValueError("NoData skip fraction must be finite and in [0, 1)")
+        if not np.isfinite(self.raw_consensus_floor) or not 0.0 <= self.raw_consensus_floor <= 1.0:
+            raise ValueError("Raw consensus floor must be finite and in [0, 1]")
+        if isinstance(self.multi_view_consensus_min_frames, bool) or not 2 <= int(self.multi_view_consensus_min_frames) <= 20:
+            raise ValueError("Multi-view consensus requires between 2 and 20 distinct frames")
 
 
 @dataclass(frozen=True)
@@ -165,80 +173,91 @@ DetectorFn = Callable[[np.ndarray], list[OBBDetection]]
 ProgressFn = Callable[[dict[str, Any]], None]
 
 
+@lru_cache(maxsize=32)
+def _cached_raster_display_profile(asset_value: str, mtime_ns: int, size_bytes: int):
+    """Cache stable display bands, palette and asset-wide stretch by file identity."""
+    try:
+        import rasterio
+        from rasterio.windows import Window
+    except ImportError as exc:
+        raise InferenceError("rasterio is required for GeoTIFF inference") from exc
+
+    asset = Path(asset_value)
+    with rasterio.open(asset) as ds:
+        colorinterp = tuple(str(value).split(".")[-1].casefold() for value in ds.colorinterp)
+        is_palette = ds.count == 1 and bool(colorinterp) and colorinterp[0] == "palette"
+        indexes = (1,) if ds.count < 3 or is_palette else (1, 2, 3)
+        palette_values = None
+        if is_palette:
+            try:
+                cmap = ds.colormap(1)
+                palette = np.zeros((max(cmap) + 1, 3), dtype=np.uint8)
+                for index, color in cmap.items():
+                    palette[int(index)] = np.asarray(color[:3], dtype=np.uint8)
+                palette_values = tuple(tuple(int(v) for v in row) for row in palette)
+            except Exception:
+                logging.warning("Could not read palette from %s; using grayscale rendering", asset, exc_info=True)
+                palette_values = None
+
+        value_range = None
+        if not is_palette and any(str(ds.dtypes[i - 1]).lower() not in {"uint8", "int8"} for i in indexes):
+            try:
+                sample_h, sample_w = min(256, ds.height), min(256, ds.width)
+                row_offsets = sorted({int(round((ds.height - sample_h) * step / 3)) for step in range(4)})
+                col_offsets = sorted({int(round((ds.width - sample_w) * step / 3)) for step in range(4)})
+                sampled_values: list[np.ndarray] = []
+                for y_offset in row_offsets:
+                    for x_offset in col_offsets:
+                        window = Window(x_offset, y_offset, sample_w, sample_h)
+                        sample = ds.read(indexes=list(indexes), window=window, masked=True)
+                        values = np.asarray(sample.data, dtype=np.float32)
+                        valid = ~np.ma.getmaskarray(sample) & np.isfinite(values)
+                        dataset_valid = ds.dataset_mask(window=window) > 0
+                        valid &= dataset_valid[None, :, :]
+                        if np.any(valid):
+                            sampled_values.append(values[valid])
+                if sampled_values:
+                    from .thermal_contrast import estimate_value_range
+                    measured = estimate_value_range(np.concatenate(sampled_values))
+                    value_range = (float(measured[0]), float(measured[1]))
+            except Exception:
+                logging.warning("Could not calculate a raster-wide display range for %s; using local scaling", asset, exc_info=True)
+        return indexes, value_range, palette_values
+
+
+def get_raster_display_profile(asset: str | Path):
+    """Return a cached asset-wide display profile shared by inference, annotation and XYZ tiles."""
+    path = Path(asset).expanduser().resolve(strict=True)
+    stat = path.stat()
+    return _cached_raster_display_profile(str(path), stat.st_mtime_ns, stat.st_size)
+
+
 @contextmanager
 def _open_asset_window_reader(asset: Path, info):
-    """Open an asset once and serve all tile windows from the same reader.
-
-    The previous implementation called read_asset_window() for every tile.
-    That function re-inspected and re-hashed the full file and reopened Rasterio
-    for every window, making large orthomosaics needlessly slow.
-    """
+    """Open an asset once and serve all tile windows with a consistent display profile."""
     if info.kind == "raster":
         try:
             import rasterio
             from rasterio.windows import Window
         except ImportError as exc:
             raise InferenceError("rasterio is required for GeoTIFF inference") from exc
+        indexes, value_range, palette_values = get_raster_display_profile(asset)
+        palette = np.asarray(palette_values, dtype=np.uint8) if palette_values is not None else None
         with rasterio.open(asset) as ds:
-            # Read only the first three display bands, or the one thermal band.
-            indexes = [1, 2, 3] if ds.count >= 3 else [1]
-            # Estimate one asset-wide display range from a bounded overview sample.
-            # This prevents per-tile auto-stretch from making identical temperatures
-            # appear with different contrast in adjacent windows.
-            value_range = None
-            if any(str(ds.dtypes[i - 1]).lower() not in {"uint8", "int8"} for i in indexes):
-                try:
-                    # Read a bounded grid of small source windows instead of asking
-                    # GDAL to resample the entire raster when internal overviews are
-                    # absent. The 4x4 spatial sample is sufficient for a stable
-                    # display stretch and caps startup I/O regardless of mosaic size.
-                    sample_h = min(256, ds.height)
-                    sample_w = min(256, ds.width)
-                    row_offsets = sorted({int(round((ds.height - sample_h) * step / 3)) for step in range(4)})
-                    col_offsets = sorted({int(round((ds.width - sample_w) * step / 3)) for step in range(4)})
-                    sampled_values: list[np.ndarray] = []
-                    for y_offset in row_offsets:
-                        for x_offset in col_offsets:
-                            sample = ds.read(
-                                indexes=indexes,
-                                window=Window(x_offset, y_offset, sample_w, sample_h),
-                                masked=True,
-                            )
-                            sample_values = np.asarray(sample.data, dtype=np.float32)
-                            sample_valid = ~np.ma.getmaskarray(sample) & np.isfinite(sample_values)
-                            values = sample_values[sample_valid]
-                            if values.size:
-                                sampled_values.append(values)
-                    if sampled_values:
-                        valid_values = np.concatenate(sampled_values)
-                        low, high = np.percentile(valid_values, (1.0, 99.0))
-                        if np.isfinite(low) and np.isfinite(high) and high > low:
-                            value_range = (float(low), float(high))
-                except Exception:
-                    logging.warning("Could not calculate a raster-wide display range for %s; using per-window scaling.", asset, exc_info=True)
-                    value_range = None
-            palette = None
-            if ds.count == 1 and "palette" in str(ds.colorinterp[0]).lower():
-                try:
-                    cmap = ds.colormap(1)
-                    max_index = max(cmap) if cmap else 0
-                    palette = np.zeros((max_index + 1, 3), dtype=np.uint8)
-                    for index, color in cmap.items():
-                        palette[int(index)] = np.asarray(color[:3], dtype=np.uint8)
-                except Exception:
-                    logging.warning("Could not read the raster color map for %s; using standard RGB conversion.", asset, exc_info=True)
-                    palette = None
-
             def read_window(x_off: int, y_off: int, width: int, height: int):
                 win = Window(x_off, y_off, width, height)
+                dataset_valid = ds.dataset_mask(window=win) > 0
                 if palette is not None:
                     indexed = ds.read(1, window=win, masked=True)
                     values = np.asarray(indexed.data)
-                    valid = ~np.ma.getmaskarray(indexed)
+                    valid = (~np.ma.getmaskarray(indexed)) & dataset_valid
                     safe = np.clip(values.astype(np.int64), 0, len(palette) - 1)
-                    return palette[safe], np.repeat(valid[:, :, None], 3, axis=2)
-                data = ds.read(indexes=indexes, window=win, masked=True)
-                return np.asarray(data.data), ~np.ma.getmaskarray(data)
+                    rgb_chw = np.moveaxis(palette[safe], -1, 0)
+                    return rgb_chw, np.repeat(valid[None, :, :], 3, axis=0)
+                data = ds.read(indexes=list(indexes), window=win, masked=True)
+                valid = ~np.ma.getmaskarray(data)
+                valid &= dataset_valid[None, :, :]
+                return np.asarray(data.data), valid
 
             yield read_window, value_range
         return
@@ -268,7 +287,13 @@ def _open_asset_window_reader(asset: Path, info):
         yield read_window, None
 
 
-def _to_rgb_uint8(arr: np.ndarray, valid_mask: np.ndarray | None = None, value_range: tuple[float, float] | None = None) -> np.ndarray:
+def _to_rgb_uint8(
+    arr: np.ndarray,
+    valid_mask: np.ndarray | None = None,
+    value_range: tuple[float, float] | None = None,
+    *,
+    channel_first: bool | None = None,
+) -> np.ndarray:
     """Convert a raster window to RGB uint8 using only valid samples for scaling.
 
     Validity is retained per band. A masked band does not erase otherwise valid
@@ -276,8 +301,11 @@ def _to_rgb_uint8(arr: np.ndarray, valid_mask: np.ndarray | None = None, value_r
     remain black. A single shared min/max preserves the source colour ratios.
     """
     a = np.asarray(arr)
-    channel_first = a.ndim == 3 and a.shape[0] in (1, 3, 4) and a.shape[2] not in (1, 3, 4)
-    if channel_first:
+    is_channel_first = (
+        bool(channel_first) if channel_first is not None
+        else a.ndim == 3 and a.shape[0] in (1, 3, 4) and a.shape[2] not in (1, 3, 4)
+    )
+    if is_channel_first:
         a = np.transpose(a, (1, 2, 0))
     if a.ndim == 2:
         a = np.repeat(a[:, :, None], 3, axis=2)
@@ -291,7 +319,10 @@ def _to_rgb_uint8(arr: np.ndarray, valid_mask: np.ndarray | None = None, value_r
     channel_valid = np.isfinite(a)
     if valid_mask is not None:
         mask = np.asarray(valid_mask, dtype=bool)
-        mask_channel_first = mask.ndim == 3 and mask.shape[0] in (1, 3, 4) and mask.shape[2] not in (1, 3, 4)
+        mask_channel_first = (
+            bool(channel_first) if channel_first is not None
+            else mask.ndim == 3 and mask.shape[0] in (1, 3, 4) and mask.shape[2] not in (1, 3, 4)
+        )
         if mask_channel_first:
             mask = np.transpose(mask, (1, 2, 0))
         if mask.ndim == 2:
@@ -370,6 +401,26 @@ def _map_tile_detection_to_parent(det: OBBDetection, win: TileWindow) -> OBBDete
     )
 
 
+def apply_multiview_consensus(
+    detections: list[OBBDetection], *, confidence_threshold: float, minimum_frames: int = 3,
+) -> tuple[list[OBBDetection], int]:
+    """Keep ordinary detections and promote only low-confidence, distinct-frame consensus.
+
+    Confidence is never inflated. The output carries a promotion flag and the number
+    of unique source frames so downstream reviewers can distinguish evidence from score.
+    """
+    kept: list[OBBDetection] = []
+    promoted = 0
+    for detection in detections:
+        frame_count = distinct_source_frame_count(detection)
+        if float(detection.confidence) >= float(confidence_threshold):
+            kept.append(replace(detection, consensus_frame_count=frame_count))
+        elif frame_count >= int(minimum_frames):
+            kept.append(replace(detection, consensus_frame_count=frame_count, consensus_promoted=True))
+            promoted += 1
+    return kept, promoted
+
+
 class InferencePipeline:
     """Deterministic three-mode inference pipeline."""
 
@@ -380,9 +431,11 @@ class InferencePipeline:
         progress_callback: ProgressFn | None = None,
         batch_detector_fn: Callable[[list[np.ndarray]], list[list[OBBDetection]]] | None = None,
         cancel_check: Callable[[], bool] | None = None,
+        raw_batch_detector_fn: Callable[[list[np.ndarray], float], list[list[OBBDetection]]] | None = None,
     ):
         self.detector_fn = detector_fn
         self.batch_detector_fn = batch_detector_fn
+        self.raw_batch_detector_fn = raw_batch_detector_fn
         self.config = config or InferenceConfig()
         self.progress_callback = progress_callback
         self.cancel_check = cancel_check
@@ -530,7 +583,7 @@ class InferencePipeline:
                                             skipped_nodata_tile_count += 1
                                             continue
                                     tile_rgb = _pad_tile(
-                                        _to_rgb_uint8(raw_win, valid_mask, value_range=value_range), win
+                                        _to_rgb_uint8(raw_win, valid_mask, value_range=value_range, channel_first=(info.kind == "raster")), win
                                     )
                                     batch_images.append(tile_rgb)
                                     valid_windows.append(win)
@@ -567,7 +620,13 @@ class InferencePipeline:
                     if item is producer_done:
                         break
                     if isinstance(item, tuple) and item and item[0] == "producer_error":
-                        raise InferenceError(f"Tile reader failed: {item[1]}") from item[1]
+                        producer_error = item[1]
+                        # Cooperative cancellation is a control-flow signal, not
+                        # a failed tile. Preserve BaseException subclasses so the
+                        # job/worker layer can mark the run cancelled accurately.
+                        if isinstance(producer_error, BaseException) and not isinstance(producer_error, Exception):
+                            raise producer_error
+                        raise InferenceError(f"Tile reader failed: {producer_error}") from producer_error
 
                     batch_start, batch_windows, batch_images, valid_windows, batch_errors = item
                     tile_errors.extend(batch_errors)
@@ -844,6 +903,24 @@ class InferencePipeline:
         self._check_cancelled()
         if not images:
             return []
+        raw_floor = (min(self.config.raw_consensus_floor, self.config.conf_thresh)
+                     if self.config.mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK
+                     else self.config.conf_thresh)
+        if self.raw_batch_detector_fn is not None and raw_floor < self.config.conf_thresh:
+            try:
+                batch_results = self.raw_batch_detector_fn(images, raw_floor)
+                if not isinstance(batch_results, list) or len(batch_results) != len(images):
+                    raise InferenceError("Raw-frame detector returned an unexpected number of results.")
+                return [(list(detections), None) for detections in batch_results]
+            except InferenceCancelled:
+                raise
+            except Exception as exc:
+                if self._is_memory_error(exc) and len(images) > 1:
+                    self._release_cuda_cache()
+                    midpoint = max(1, len(images) // 2)
+                    self._adaptive_raw_batch_size = min(self._adaptive_raw_batch_size, midpoint)
+                    return self._predict_raw_batch(images[:midpoint]) + self._predict_raw_batch(images[midpoint:])
+                logging.warning("Low-threshold raw-frame batch failed; falling back to configured detector threshold: %s", exc, exc_info=True)
         if self.batch_detector_fn is None or len(images) == 1:
             output: list[tuple[list[OBBDetection] | None, str | None]] = []
             consecutive_failures = 0
@@ -1039,9 +1116,12 @@ class InferencePipeline:
                                 source_type="raw_image",
                             )
                         else:
+                            raw_floor = (min(self.config.raw_consensus_floor, self.config.conf_thresh)
+                                         if self.config.mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK
+                                         else self.config.conf_thresh)
                             accepted = [
                                 det for det in detections
-                                if np.isfinite(float(det.confidence)) and float(det.confidence) >= self.config.conf_thresh
+                                if np.isfinite(float(det.confidence)) and float(det.confidence) >= raw_floor
                             ]
                             frame_key = hashlib.sha256(
                                 str(Path(asset).resolve()).casefold().encode("utf-8")
@@ -1051,6 +1131,7 @@ class InferencePipeline:
                                     det,
                                     source_id=f"raw:{Path(asset).name}",
                                     source_detection_id=f"{frame_key}-{det_index:05d}",
+                                    source_frame_id=frame_key,
                                 )
                                 for det_index, det in enumerate(accepted, start=1)
                             )
@@ -1110,6 +1191,8 @@ class InferencePipeline:
             temporary_manifest.replace(manifest_path)
 
         manifest = new_manifest(batch_id, manifest_items)
+        from .thermal_contrast import active_profile_name
+        manifest["thermal_contrast_profile"] = active_profile_name()
         manifest["processing_unit"] = "full_image"
         manifest["raw_batch_size"] = self._adaptive_raw_batch_size
         manifest["raw_workers"] = workers
@@ -1179,6 +1262,10 @@ class InferencePipeline:
                 source_detection_id=det.source_detection_id,
                 source_detection_aliases=det.source_detection_aliases,
                 view_weight=view_weight,
+                source_frame_id=det.source_frame_id,
+                source_frame_aliases=det.source_frame_aliases,
+                consensus_frame_count=det.consensus_frame_count,
+                consensus_promoted=det.consensus_promoted,
             )
         except Exception:
             logging.debug("Could not map a raw-frame detection into the orthomosaic; retaining it in image pixels.", exc_info=True)
@@ -1339,7 +1426,7 @@ class InferencePipeline:
                                 )
                                 if mapped is not None:
                                     mapped_here.append(mapped)
-                                else:
+                                elif float(detection.confidence) >= self.config.conf_thresh:
                                     unmapped_here.append(detection)
                             mapped_image_detections.extend(mapped_here)
                         else:
@@ -1361,6 +1448,8 @@ class InferencePipeline:
                             registration_error=registration.median_reprojection_error,
                             registration_message=registration.error,
                             mapped_detection_count=len(mapped_here),
+                            detections=(result.detections if any_mapped else tuple(unmapped_here)),
+                            status="needs_review" if (any_mapped or unmapped_here) else "clean",
                             detail_only=any_mapped,
                             display_name=(f"Raw image evidence (mapped to primary map) — {Path(result.asset_path).name}"
                                           if any_mapped else None),
@@ -1406,8 +1495,14 @@ class InferencePipeline:
             for result_index, result in enumerate(raw_results):
                 if result.detections:
                     message = registrar_error or "A georeferenced orthomosaic is not available for image registration."
+                    accepted_detections = tuple(
+                        item for item in result.detections
+                        if float(item.confidence) >= self.config.conf_thresh
+                    )
                     raw_results[result_index] = replace(
-                        result, registration_status="unavailable", registration_message=message, detail_only=False)
+                        result, detections=accepted_detections,
+                        status="needs_review" if accepted_detections else "clean",
+                        registration_status="unavailable", registration_message=message, detail_only=False)
                     registration_rows.append({"image": result.asset_path, "status": "unavailable",
                                               "message": message, "detection_count": len(result.detections),
                                               "mapped_detection_count": 0})
@@ -1423,6 +1518,11 @@ class InferencePipeline:
             raise InferenceError(
                 f"Cross-frame raw-image deduplication failed: {type(exc).__name__}: {exc}"
             ) from exc
+
+        primary_image, consensus_promoted_count = apply_multiview_consensus(
+            primary_image, confidence_threshold=self.config.conf_thresh,
+            minimum_frames=self.config.multi_view_consensus_min_frames,
+        )
 
         retained_ortho: list[OBBDetection] = []
         suppressed_ortho = 0
@@ -1466,13 +1566,27 @@ class InferencePipeline:
         # previews from the ordinary review layer. The image-coordinate archive
         # needs the original pixel polygons; map-layer polygons cannot be
         # transformed back reliably after registration and deduplication.
-        raw_image_results = list(raw_results)
+        accepted_source_ids: set[str] = set()
+        for detection in primary_image:
+            if detection.source_detection_id:
+                accepted_source_ids.add(detection.source_detection_id)
+            accepted_source_ids.update(detection.source_detection_aliases)
+        raw_image_results = [
+            replace(result, detections=tuple(
+                detection for detection in result.detections
+                if float(detection.confidence) >= self.config.conf_thresh
+                or (detection.source_detection_id and detection.source_detection_id in accepted_source_ids)
+            ))
+            for result in raw_results
+        ]
 
         # Mapped raw detections now exist only once on the primary map review
         # layer. Remove their duplicate preview from the ordinary editable
         # result list, but retain the source-frame records separately for export.
         raw_results = [result for result in raw_results if not result.detail_only]
         raw_results.extend(unmapped_raw_assets)
+        from .thermal_contrast import active_profile_name
+        manifest["thermal_contrast_profile"] = active_profile_name()
         manifest["option2_source_priority"] = "raw_image_primary_orthomosaic_gap_fill"
         manifest["raw_image_count"] = len(raw_image_paths)
         manifest["image_registration"] = {
@@ -1485,6 +1599,9 @@ class InferencePipeline:
             "unregistered_image_count": sum(1 for row in registration_rows if str(row.get("status", "")).startswith("unregistered") or row.get("status") == "unavailable"),
             "mapped_raw_detection_count_before_deduplication": len(mapped_image_detections),
             "mapped_raw_detection_count_in_primary_layer": mapped_count,
+            "multi_view_consensus_promoted_count": consensus_promoted_count,
+            "multi_view_consensus_min_frames": self.config.multi_view_consensus_min_frames,
+            "raw_consensus_confidence_floor": self.config.raw_consensus_floor,
             "orthomosaic_gap_fill_count": len(retained_ortho),
             "orthomosaic_duplicates_suppressed": suppressed_ortho,
             "unmapped_raw_detection_count": unmapped_raw_count,

@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 import re
 import shutil
+import threading
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
@@ -24,6 +25,7 @@ IMG_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
 BACKUP_DIR = "_label_backups"
 _SESSION_TS = datetime.now().strftime("%Y%m%d_%H%M%S")
 _backed_up: set[tuple[str, str]] = set()
+_BACKUP_LOCK = threading.RLock()
 
 
 class LabelError(ValueError):
@@ -266,14 +268,16 @@ def build_router() -> APIRouter:
             lab = _safe_label_path(r, p)
             backup = None
             key = (str(r), lab.relative_to(r).as_posix())
-            if lab.is_file() and key not in _backed_up:
-                backup_root = _ensure_within_root(r, r / BACKUP_DIR, label="Label backup path")
-                dest = backup_root / _SESSION_TS / lab.relative_to(r)
-                _ensure_within_root(r, dest.parent, label="Label backup destination")
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(lab, dest)
-                _backed_up.add(key)
-                backup = dest.relative_to(r).as_posix()
+            # Protect the check-copy-register sequence from concurrent reviewer requests.
+            with _BACKUP_LOCK:
+                if lab.is_file() and key not in _backed_up:
+                    backup_root = _ensure_within_root(r, r / BACKUP_DIR, label="Label backup path")
+                    dest = backup_root / _SESSION_TS / lab.relative_to(r)
+                    _ensure_within_root(r, dest.parent, label="Label backup destination")
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(lab, dest)
+                    _backed_up.add(key)
+                    backup = dest.relative_to(r).as_posix()
 
             if not boxes:
                 # An intentionally cleared annotation is not a background training example.

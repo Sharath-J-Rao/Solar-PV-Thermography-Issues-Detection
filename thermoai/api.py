@@ -14,7 +14,7 @@ import uuid
 import time
 import asyncio
 import math
-from contextlib import redirect_stdout, redirect_stderr
+from contextlib import redirect_stdout, redirect_stderr, contextmanager
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -32,6 +32,12 @@ from .settings import (FIELDS, PRESETS, SCHEMA, SettingsError, SettingsStore, ap
 from .ui_state import UIStateError, UIStateStore
 from .telemetry import PhaseTelemetry
 from .worker_control import PersistentWorkerChannel
+
+
+@contextmanager
+def _borrow_raster(dataset):
+    """Borrow a thread-local Rasterio handle without closing its cache entry."""
+    yield dataset
 
 
 class _HeadlessWorkerHost:
@@ -124,6 +130,12 @@ class ReviewedMissedIssueRequest(BaseModel):
     notes: str = Field(default="", max_length=1000)
 
 
+class ExportExcludedHardNegativesRequest(BaseModel):
+    run_id: str = Field(min_length=1, max_length=128)
+    detection_ids: list[str] = Field(min_length=1, max_length=250)
+    module_type: str = Field(min_length=1, max_length=40)
+
+
 class NegativeSampleAddRequest(BaseModel):
     path: str = Field(min_length=1, max_length=2048)
     category: str = Field(default="other", min_length=1, max_length=64)
@@ -150,8 +162,8 @@ class MakeDatasetRequest(BaseModel):
     tif_path: str = Field(min_length=1)
     geojson_path: str = Field(min_length=1)
     out_dir: str = Field(min_length=1)
-    tile_width: int = Field(default=640, ge=64, le=8192)
-    tile_height: int = Field(default=512, ge=64, le=8192)
+    tile_width: int = Field(default=1024, ge=64, le=8192)
+    tile_height: int = Field(default=1024, ge=64, le=8192)
     overlap: float = Field(default=0.2, ge=0.0, le=0.8)
     min_area_px: float = Field(default=4.0, gt=0.0)
     geojson_crs: str | None = Field(default=None, max_length=128)
@@ -163,8 +175,8 @@ class MakeDatasetRequest(BaseModel):
 class MakeDatasetFolderRequest(BaseModel):
     source_root: str = Field(min_length=1, max_length=4096)
     out_dir: str = Field(min_length=1, max_length=4096)
-    tile_width: int = Field(default=640, ge=64, le=8192)
-    tile_height: int = Field(default=512, ge=64, le=8192)
+    tile_width: int = Field(default=1024, ge=64, le=8192)
+    tile_height: int = Field(default=1024, ge=64, le=8192)
     overlap: float = Field(default=0.2, ge=0.0, le=0.8)
     min_area_px: float = Field(default=4.0, gt=0.0)
     geojson_crs: str | None = Field(default=None, max_length=128)
@@ -324,6 +336,29 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
     if not is_real_directory(app_home_input):
         raise RuntimeError("The application data path must be a real directory.")
     app_home = app_home_input.resolve(strict=True)
+    deploy_mode = str(os.environ.get("SOLARPV_DEPLOY_MODE", "desktop")).strip().casefold()
+    if deploy_mode not in {"desktop", "hosted"}:
+        raise RuntimeError("SOLARPV_DEPLOY_MODE must be 'desktop' or 'hosted'.")
+    hosted_data_root = None
+    hosted_token = ""
+    hosted_allowed_hosts: set[str] = set()
+    if deploy_mode == "hosted":
+        configured_root = os.environ.get("SOLARPV_DATA_ROOT", "").strip()
+        hosted_token = os.environ.get("SOLARPV_API_TOKEN", "").strip()
+        hosted_allowed_hosts = {item.strip().casefold() for item in
+                                os.environ.get("SOLARPV_ALLOWED_HOSTS", "").split(",") if item.strip()}
+        if not configured_root or len(hosted_token) < 32 or not hosted_allowed_hosts:
+            raise RuntimeError(
+                "Hosted mode requires SOLARPV_DATA_ROOT, a SOLARPV_API_TOKEN of at least 32 characters, "
+                "and comma-separated SOLARPV_ALLOWED_HOSTS."
+            )
+        hosted_data_input = Path(configured_root).expanduser().absolute()
+        if is_link_or_reparse_point(hosted_data_input):
+            raise RuntimeError("SOLARPV_DATA_ROOT cannot be a symbolic link or Windows reparse point.")
+        hosted_data_input.mkdir(parents=True, exist_ok=True)
+        if not is_real_directory(hosted_data_input):
+            raise RuntimeError("SOLARPV_DATA_ROOT must be a real directory.")
+        hosted_data_root = hosted_data_input.resolve(strict=True)
     if is_link_or_reparse_point(database_input) or (database_input.exists() and not is_regular_nonsymlink_file(database_input)):
         raise RuntimeError("The application database must be a regular file, not a symbolic link or Windows reparse point.")
     try:
@@ -386,8 +421,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
     # store/settings state, but must not construct an HTTP router tree or ASGI app.
     app = (_HeadlessWorkerHost() if worker_mode else
            FastAPI(title="Solar PV Thermography Detection App", version=__version__))
-    # The product is a desktop-local service, not a network API. Refuse host-header
-    # rebinding and cross-origin browser writes even if a user later changes the runner.
+    # Desktop remains a loopback-only convenience service. Hosted mode is opt-in,
+    # authenticated, host-allowlisted, and path-jailed to SOLARPV_DATA_ROOT.
     @app.middleware("http")
     async def local_api_security(request, call_next):
         host_header = request.headers.get("host", "")
@@ -396,10 +431,85 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             request_port = urlsplit(f"//{host_header}").port
         except ValueError:
             request_host, request_port = None, None
-        allowed_hosts = {"127.0.0.1", "localhost", "::1", "testserver"}
-        if request_host not in allowed_hosts:
-            return Response(content='{"detail":"This application accepts local requests only."}',
+
+        if deploy_mode == "desktop":
+            allowed_hosts = {"127.0.0.1", "localhost", "::1", "testserver"}
+            if request_host not in allowed_hosts:
+                return Response(content='{"detail":"This application accepts local requests only."}',
+                                status_code=400, media_type="application/json")
+        elif request_host not in hosted_allowed_hosts:
+            return Response(content='{"detail":"Host is not allowed by hosted deployment configuration."}',
                             status_code=400, media_type="application/json")
+
+        path = request.url.path
+        public_health = path in {"/api/v1/health", "/api/v1/healthz", "/api/v1/readyz"}
+        if deploy_mode == "hosted" and path.startswith("/api/v1/") and not public_health:
+            import hmac
+            authorization = request.headers.get("authorization", "")
+            scheme, _, supplied = authorization.partition(" ")
+            if scheme.casefold() != "bearer" or not hmac.compare_digest(supplied.strip(), hosted_token):
+                return Response(content='{"detail":"A valid bearer token is required."}',
+                                status_code=401, media_type="application/json",
+                                headers={"WWW-Authenticate": "Bearer"})
+
+        if deploy_mode == "hosted" and path.startswith("/api/v1/") and not public_health:
+            # Inspect only path-like request fields; replay the body so FastAPI can
+            # parse it normally. Relative paths are resolved by their route-specific
+            # roots, while every absolute client-supplied path must stay in DATA_ROOT.
+            from pathlib import PureWindowsPath
+            from urllib.parse import urlsplit as _urlsplit
+            path_keys = {"path", "root", "asset", "asset_path", "source", "source_path",
+                         "dataset", "dataset_path", "folder", "folder_path", "directory",
+                         "directory_path", "orthomosaic", "orthomosaic_path", "module_footprints_path",
+                         "image_path", "weights_path", "data_yaml", "data_yaml_path"}
+
+            def _validate_user_path(key: str, value: Any) -> None:
+                if not isinstance(value, str) or not value.strip():
+                    return
+                if key not in path_keys and not key.endswith(("_path", "_dir", "_folder")):
+                    return
+                raw = value.strip()
+                parsed_url = _urlsplit(raw)
+                if parsed_url.scheme and parsed_url.scheme.casefold() in {"http", "https", "s3", "gs"}:
+                    return
+                windows_path = PureWindowsPath(raw)
+                candidate = Path(raw).expanduser()
+                if windows_path.is_absolute() and not candidate.is_absolute():
+                    raise ValueError("Windows drive/UNC paths are not accepted by hosted mode.")
+                if candidate.is_absolute():
+                    resolved = candidate.resolve(strict=False)
+                    try:
+                        resolved.relative_to(hosted_data_root)
+                    except ValueError as exc:
+                        raise ValueError("Requested file path is outside SOLARPV_DATA_ROOT.") from exc
+
+            def _walk_paths(value: Any, key: str = "") -> None:
+                if isinstance(value, dict):
+                    for child_key, child_value in value.items():
+                        _walk_paths(child_value, str(child_key).casefold())
+                elif isinstance(value, list):
+                    for child_value in value:
+                        _walk_paths(child_value, key)
+                else:
+                    _validate_user_path(key, value)
+
+            try:
+                for key, value in request.query_params.multi_items():
+                    _validate_user_path(key.casefold(), value)
+                if request.method.upper() in {"POST", "PUT", "PATCH"}:
+                    body = await request.body()
+                    if body:
+                        try:
+                            payload = json.loads(body.decode("utf-8"))
+                        except (UnicodeDecodeError, json.JSONDecodeError):
+                            payload = None
+                        _walk_paths(payload)
+                        async def _receive_body():
+                            return {"type": "http.request", "body": body, "more_body": False}
+                        request._receive = _receive_body
+            except ValueError as exc:
+                return Response(content=json.dumps({"detail": str(exc)}), status_code=403,
+                                media_type="application/json")
 
         origin = request.headers.get("origin")
         if origin and request.method.upper() in {"POST", "PUT", "PATCH", "DELETE"}:
@@ -408,10 +518,12 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 origin_port = parsed_origin.port or (443 if parsed_origin.scheme == "https" else 80)
             except ValueError:
                 parsed_origin, origin_port = None, None
-            origin_host = parsed_origin.hostname if parsed_origin else None
+            origin_host = parsed_origin.hostname.casefold() if parsed_origin and parsed_origin.hostname else None
             expected_port = request_port or (443 if request.url.scheme == "https" else 80)
+            allowed_origin_host = request_host in ({"127.0.0.1", "localhost", "::1", "testserver"}
+                                                   if deploy_mode == "desktop" else hosted_allowed_hosts)
             if (parsed_origin is None or parsed_origin.scheme not in {"http", "https"}
-                    or origin_host != request_host or origin_port != expected_port):
+                    or not allowed_origin_host or origin_host != request_host or origin_port != expected_port):
                 return Response(content='{"detail":"Cross-origin requests are not permitted."}',
                                 status_code=403, media_type="application/json")
 
@@ -426,6 +538,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
     app.state.recovered_jobs = recovered_jobs
     app.state.home_dir = app_home
     app.state.database_path = database_path
+    app.state.deploy_mode = deploy_mode
+    app.state.data_root = hosted_data_root
     app.state.backup_lock = threading.RLock()
     app.state.inference_processes = {}
     app.state.inference_processes_lock = threading.RLock()
@@ -711,6 +825,19 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         except (OSError, RuntimeError, StoreError) as exc:
             logging.exception("Could not generate support bundle")
             raise HTTPException(status_code=500, detail=f"Could not generate support bundle: {type(exc).__name__}") from exc
+
+    @app.get("/api/v1/healthz")
+    def healthz() -> dict[str, Any]:
+        return {"status": "ok", "version": app.version, "mode": deploy_mode}
+
+    @app.get("/api/v1/readyz")
+    def readyz() -> dict[str, Any]:
+        try:
+            with store.connect() as connection:
+                connection.execute("SELECT 1").fetchone()
+            return {"status": "ready", "database": "ok", "version": app.version}
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"Application is not ready: {exc}") from exc
 
     @app.get("/api/v1/health")
     def health() -> dict[str, Any]:
@@ -1154,6 +1281,45 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
     def negative_sample_store():
         from .negative_samples import NegativeSampleStore
         return NegativeSampleStore(app_home / "negative_samples" / "negative_samples.json")
+
+    @app.post("/api/v1/train/negative-samples/export-excluded")
+    def export_excluded_hard_negatives(request: ExportExcludedHardNegativesRequest) -> dict[str, Any]:
+        """Create technology-separated crops from explicitly reviewer-excluded detections."""
+        try:
+            from .negative_samples import export_excluded_detection_crops
+            from .module_types import module_type_folder_name
+            selected_ids = list(dict.fromkeys(str(value).strip() for value in request.detection_ids if str(value).strip()))
+            if len(selected_ids) != len(request.detection_ids):
+                raise ValueError("Detection IDs must be non-empty and unique")
+            detections = store.list_detections_by_ids(request.run_id, selected_ids)
+            by_id = {str(item.get("id")): item for item in detections}
+            missing = [value for value in selected_ids if value not in by_id]
+            if missing:
+                raise HTTPException(status_code=404, detail=f"Unknown detection IDs in this run: {', '.join(missing[:10])}")
+            records = [by_id[value] for value in selected_ids]
+            not_excluded = [str(item.get("id")) for item in records if not item.get("excluded")]
+            if not_excluded:
+                raise HTTPException(status_code=409, detail="Only detections explicitly excluded by a reviewer can be exported as hard negatives")
+            technology_folder = module_type_folder_name(request.module_type)
+            output_root = reject_linked_path_components(
+                app_home, app_home / "negative_samples" / "hard_negatives" / technology_folder,
+                label="Hard-negative output folder",
+            )
+            output_root.mkdir(parents=True, exist_ok=True)
+            safe_run = re.sub(r"[^A-Za-z0-9_-]+", "_", request.run_id)[:64] or "run"
+            output_dir = reject_linked_path_components(
+                app_home, output_root / f"{safe_run}_{uuid.uuid4().hex[:8]}", label="Hard-negative batch folder"
+            )
+            result = export_excluded_detection_crops(
+                records, output_dir, run_id=request.run_id, module_type=request.module_type
+            )
+            result["training_data_path"] = f"Training Data/Datasets/{technology_folder}"
+            result["note"] = "Export is kept separate by PV technology and is not automatically added to another technology's training dataset."
+            return result
+        except HTTPException:
+            raise
+        except (StoreError, ValueError, OSError, RuntimeError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @app.get("/api/v1/train/negative-samples")
     def list_negative_sample_sources() -> dict[str, Any]:
@@ -2392,7 +2558,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         import numpy as np
         from PIL import Image
         from .ingest import inspect_asset
-        from .inference import _to_rgb_uint8
+        from .inference import _to_rgb_uint8, get_raster_display_profile
 
         try:
             asset = Path(path).expanduser()
@@ -2403,27 +2569,20 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             if info.kind == "raster":
                 import rasterio
                 from rasterio.enums import Resampling
+                indexes, value_range, palette_values = get_raster_display_profile(asset)
                 with rasterio.open(asset) as ds:
-                    indexes = [1, 2, 3] if ds.count >= 3 else [1]
-                    data = ds.read(indexes=indexes, out_shape=(len(indexes), out_h, out_w),
+                    data = ds.read(indexes=list(indexes), out_shape=(len(indexes), out_h, out_w),
                                    resampling=Resampling.bilinear, masked=True)
-                    palette = None
-                    if ds.count == 1 and "palette" in str(ds.colorinterp[0]).lower():
-                        try:
-                            cmap = ds.colormap(1)
-                            lut = np.zeros((max(cmap) + 1, 3), dtype=np.uint8)
-                            for index, color in cmap.items():
-                                lut[int(index)] = np.asarray(color[:3], dtype=np.uint8)
-                            palette = lut
-                        except Exception:
-                            palette = None
-                    if palette is not None:
+                    dataset_valid = ds.dataset_mask(out_shape=(out_h, out_w), resampling=Resampling.nearest) > 0
+                    valid = ~np.ma.getmaskarray(data)
+                    valid &= dataset_valid[None, :, :]
+                    if palette_values is not None:
+                        palette = np.asarray(palette_values, dtype=np.uint8)
                         idx = np.clip(np.asarray(data.data[0]).astype(np.int64), 0, len(palette) - 1)
                         rgb = palette[idx]
-                        mask = ~np.ma.getmaskarray(data)[0]
-                        rgb[~mask] = 0
+                        rgb[~dataset_valid] = 0
                     else:
-                        rgb = _to_rgb_uint8(np.asarray(data.data), ~np.ma.getmaskarray(data))
+                        rgb = _to_rgb_uint8(np.asarray(data.data), valid, value_range=value_range, channel_first=True)
                 preview = Image.fromarray(rgb)
             else:
                 with Image.open(asset) as source:
@@ -2491,7 +2650,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             from rasterio.enums import Resampling
             from rasterio.windows import Window
             from PIL import Image
-            from .inference import _to_rgb_uint8
+            from .inference import _to_rgb_uint8, get_raster_display_profile
         except ImportError as exc:
             raise HTTPException(
                 status_code=503,
@@ -2510,7 +2669,15 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         if is_link_or_reparse_point(source) or not source.is_file():
             raise HTTPException(status_code=404, detail="The linked raster is no longer available as a regular file.")
         try:
-            with rasterio.open(source) as dataset:
+            from .raster_cache import get_thread_raster
+            indexes, value_range, palette_values = get_raster_display_profile(source)
+            dataset = get_thread_raster(source)
+            if dataset.closed:
+                raise RuntimeError("Cached raster handle was closed unexpectedly.")
+            if not dataset.count or dataset.width < 1 or dataset.height < 1:
+                raise ValueError("The linked raster has no readable image bands.")
+            # The thread-local cache owns this handle; do not close it after each tile.
+            with _borrow_raster(dataset) as dataset:
                 max_zoom = max(0, int(math.ceil(math.log2(max(dataset.width, dataset.height) / 256.0))))
                 if z > max_zoom:
                     raise HTTPException(status_code=404, detail="Tile zoom exceeds this raster's native pyramid.")
@@ -2518,17 +2685,26 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 col_off, row_off = x * tile_span, y * tile_span
                 if col_off >= dataset.width or row_off >= dataset.height:
                     raise HTTPException(status_code=404, detail="Tile does not intersect the source raster.")
-                indexes = [1, 2, 3] if dataset.count >= 3 else [1]
+                window = Window(col_off, row_off, tile_span, tile_span)
                 data = dataset.read(
-                    indexes=indexes,
-                    window=Window(col_off, row_off, tile_span, tile_span),
+                    indexes=list(indexes), window=window,
                     out_shape=(len(indexes), 256, 256),
                     boundless=True, masked=True, resampling=Resampling.bilinear,
                 )
-                masks = np.ma.getmaskarray(data)
-                valid = ~masks
-                rgb = _to_rgb_uint8(np.asarray(data.data), valid)
-                alpha = np.any(valid, axis=0).astype(np.uint8) * 255
+                dataset_valid = dataset.dataset_mask(
+                    window=window, out_shape=(256, 256), boundless=True,
+                    resampling=Resampling.nearest,
+                ) > 0
+                valid = ~np.ma.getmaskarray(data)
+                valid &= dataset_valid[None, :, :]
+                if palette_values is not None:
+                    palette = np.asarray(palette_values, dtype=np.uint8)
+                    idx = np.clip(np.asarray(data.data[0]).astype(np.int64), 0, len(palette) - 1)
+                    rgb = palette[idx]
+                    rgb[~dataset_valid] = 0
+                else:
+                    rgb = _to_rgb_uint8(np.asarray(data.data), valid, value_range=value_range, channel_first=True)
+                alpha = dataset_valid.astype(np.uint8) * 255
                 rgba = np.dstack((rgb, alpha))
                 image = Image.fromarray(rgba, mode="RGBA")
                 output = BytesIO()
@@ -2615,6 +2791,10 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 "id": detection_id,
                 "source_detection_id": source_detection_id,
                 "source_detection_aliases": list(getattr(detection, "source_detection_aliases", ()) or ()),
+                "source_frame_id": getattr(detection, "source_frame_id", None),
+                "source_frame_aliases": list(getattr(detection, "source_frame_aliases", ()) or ()),
+                "consensus_frame_count": int(getattr(detection, "consensus_frame_count", 0)),
+                "consensus_promoted": bool(getattr(detection, "consensus_promoted", False)),
                 "class_index": index,
                 "class_name": entry["name"],
                 "class_display_name": entry["display_name"],
@@ -2648,6 +2828,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             "registration_error": result.registration_error,
             "registration_message": result.registration_message,
             "mapped_detection_count": int(result.mapped_detection_count),
+            "thermal_contrast_profile": __import__("thermoai.thermal_contrast", fromlist=["active_profile_name"]).active_profile_name(),
             "coordinate_space": result.coordinate_space,
             "status": result.status,
             "tile_count": int(result.tile_count),
@@ -2710,7 +2891,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 _job_update(job_id, phase="loading_model", message="Loading selected model on configured device…")
                 general = settings.get().get("GENERAL", {})
                 detection_settings = settings.get().get("DETECTION", {})
-                profile = str(general.get("TileProfile", "640x512"))
+                profile = str(general.get("TileProfile", "1024x1024"))
                 try:
                     tile_width, tile_height = (int(value) for value in profile.split("x", 1))
                 except (TypeError, ValueError):
@@ -2824,6 +3005,12 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                         for detections in adapter.predict_batch(images, conf=request.conf, iou=request.iou)
                     ]
 
+                def predict_raw_batch_for_module(images, confidence):
+                    return [
+                        filter_detections_for_module_type(detections, cmap, module_type)
+                        for detections in adapter.predict_batch(images, conf=confidence, iou=request.iou)
+                    ]
+
                 pipeline = InferencePipeline(
                     predict_for_module,
                     InferenceConfig(mode=mode, tile_width=tile_width, tile_height=tile_height,
@@ -2833,6 +3020,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                     progress_callback=report_progress,
                     batch_detector_fn=predict_batch_for_module,
                     cancel_check=cancellation_requested,
+                    raw_batch_detector_fn=predict_raw_batch_for_module,
                 )
                 results = []
                 image_source_results = []

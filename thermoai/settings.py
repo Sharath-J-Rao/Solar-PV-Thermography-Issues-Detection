@@ -107,7 +107,7 @@ SCHEMA: list[dict[str, Any]] = [
             {"title": "Training behaviour & reproducibility", "fields": [
                 F("SavePlots", "Save plots", "bool", True, "Save training metric plots to the runs dir", arg="plots"),
                 F("Rect", "Rectangular", "bool", False,
-                  "Disabled by default for the 640x512 rectangular tile profile; enable only when the dataset is consistently rectangular", arg="rect"),
+                  "Disabled by default for square 1024x1024 tiles; enable only when the dataset is consistently rectangular", arg="rect"),
                 F("Deterministic", "Deterministic", "bool", True, "Force deterministic CUDA ops", arg="deterministic"),
                 F("Seed", "Random seed", "int", 42, "RNG seed (0 = random each run)", min=0, max=2**31 - 1),
                 F("SavePeriod", "Save period", "int", -1, "Checkpoint every N epochs (-1 = off)", min=-1, max=1000, arg="save_period"),
@@ -150,7 +150,7 @@ SCHEMA: list[dict[str, Any]] = [
             {"title": "Temperature unit & tile defaults", "fields": [
                 F("TempUnit", "Temperature unit", "select", "C", "Display unit for radiometric values",
                   options=["C", "F"], wired=False),
-                F("TileProfile", "Default tile profile", "select", "640x512", "Default YOLO26-OBB orthomosaic profile; camera-native thermal profiles remain selectable",
+                F("TileProfile", "Default tile profile", "select", "1024x1024", "Default YOLO26-OBB orthomosaic profile aligned with the 1024x1024 model input; camera-native profiles remain selectable",
                   options=["1024x1024", "640x512", "1280x1024"], wired=True),
                 F("TileOverlapPct", "Default tile overlap (%)", "int", 20, "Used when opening a source", min=0, max=50, wired=True),
             ]},

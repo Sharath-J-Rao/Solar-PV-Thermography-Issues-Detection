@@ -30,7 +30,7 @@ def load_annotation_classes() -> dict[str, Any]:
     in thermoai.config and expose its canonical document here for compatibility.
     """
     return canonical_class_taxonomy()
-from .ingest import inspect_asset, read_asset_window
+from .ingest import inspect_asset
 from .tiling import TileWindow, make_tile_windows
 
 _TILE_ID = re.compile(r"^r(\d{4,})_c(\d{4,})$")
@@ -44,7 +44,8 @@ class AnnotationError(ValueError):
 
 @lru_cache(maxsize=8)
 def _inspect_cached(path: str, mtime_ns: int, size: int):
-    return inspect_asset(path)
+    # Annotation previews need raster metadata, not a synchronous full-file digest.
+    return inspect_asset(path, calculate_hash=False)
 
 
 def _inspect(path: str):
@@ -80,10 +81,17 @@ def _window(info, tile_id: str, tw: int, th: int, overlap: float) -> TileWindow:
 
 def render_tile_png(path: str, win: TileWindow, *, kind: str | None = None) -> bytes:
     from PIL import Image
-    from .inference import _pad_tile, _to_rgb_uint8
+    from .inference import _open_asset_window_reader, _pad_tile, _to_rgb_uint8
 
-    arr, valid = read_asset_window(path, win.x_off, win.y_off, win.width, win.height, kind=kind)
-    rgb = _pad_tile(_to_rgb_uint8(arr, valid), win)
+    info = _inspect(path)
+    if kind and info.kind != kind:
+        raise AnnotationError(f"Requested asset kind {kind!r} does not match detected kind {info.kind!r}")
+    with _open_asset_window_reader(Path(path), info) as reader:
+        read_window, value_range = reader
+        arr, valid = read_window(win.x_off, win.y_off, win.width, win.height)
+    rgb = _pad_tile(
+        _to_rgb_uint8(arr, valid, value_range=value_range, channel_first=(info.kind == "raster")), win
+    )
     buf = BytesIO()
     Image.fromarray(rgb).save(buf, format="PNG")
     return buf.getvalue()
@@ -100,14 +108,23 @@ def render_overview_png(path: str, width: int, height: int, max_side: int) -> by
         import numpy as np
         import rasterio
         from rasterio.enums import Resampling
-        from .inference import _to_rgb_uint8
+        from .inference import _to_rgb_uint8, get_raster_display_profile
 
+        indexes, value_range, palette_values = get_raster_display_profile(source_path)
         with rasterio.open(source_path) as ds:
-            indexes = [1, 2, 3] if ds.count >= 3 else [1]
-            data = ds.read(indexes=indexes, out_shape=(len(indexes), oh, ow),
+            data = ds.read(indexes=list(indexes), out_shape=(len(indexes), oh, ow),
                            resampling=Resampling.nearest, masked=True)
+            dataset_valid = ds.dataset_mask(out_shape=(oh, ow), resampling=Resampling.nearest) > 0
         valid = ~np.ma.getmaskarray(data)
-        preview = Image.fromarray(_to_rgb_uint8(np.asarray(data.data), valid))
+        valid &= dataset_valid[None, :, :]
+        if palette_values is not None:
+            palette = np.asarray(palette_values, dtype=np.uint8)
+            indexes_preview = np.clip(np.asarray(data.data[0]).astype(np.int64), 0, len(palette) - 1)
+            rgb = palette[indexes_preview]
+            rgb[~dataset_valid] = 0
+        else:
+            rgb = _to_rgb_uint8(np.asarray(data.data), valid, value_range=value_range, channel_first=True)
+        preview = Image.fromarray(rgb)
     else:
         with Image.open(source_path) as source:
             source.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
@@ -128,8 +145,8 @@ class LabelIn(BaseModel):
 class ExportRequest(BaseModel):
     asset_path: str = Field(min_length=1)
     out_dir: str = Field(min_length=1)
-    tile_width: int = Field(default=640, ge=64, le=4096)
-    tile_height: int = Field(default=512, ge=64, le=4096)
+    tile_width: int = Field(default=1024, ge=64, le=4096)
+    tile_height: int = Field(default=1024, ge=64, le=4096)
     overlap: float = Field(default=0.2, ge=0.0, le=0.5)
     labels: list[LabelIn] = Field(default_factory=list, max_length=200000)
     reviewed_tile_ids: list[str] = Field(default_factory=list, max_length=500000)
@@ -495,8 +512,8 @@ def build_router() -> APIRouter:
             raise fail(exc) from exc
 
     @router.get("/asset")
-    def asset(path: str = Query(..., min_length=1), tile_width: int = Query(640, ge=64, le=4096),
-              tile_height: int = Query(512, ge=64, le=4096), overlap: float = Query(0.2, ge=0.0, le=0.5)) -> dict[str, Any]:
+    def asset(path: str = Query(..., min_length=1), tile_width: int = Query(1024, ge=64, le=4096),
+              tile_height: int = Query(1024, ge=64, le=4096), overlap: float = Query(0.2, ge=0.0, le=0.5)) -> dict[str, Any]:
         try:
             info = _inspect(path)
             windows, xs, ys = _grid(info.width, info.height, tile_width, tile_height, overlap)
@@ -510,8 +527,8 @@ def build_router() -> APIRouter:
                 "rows": len(ys), "cols": len(xs), "tile_count": len(windows), "x_starts": xs, "y_starts": ys}
 
     @router.get("/tile")
-    def tile(path: str = Query(..., min_length=1), tile_id: str = Query(...), tile_width: int = Query(640, ge=64, le=4096),
-             tile_height: int = Query(512, ge=64, le=4096), overlap: float = Query(0.2, ge=0.0, le=0.5)) -> Response:
+    def tile(path: str = Query(..., min_length=1), tile_id: str = Query(...), tile_width: int = Query(1024, ge=64, le=4096),
+             tile_height: int = Query(1024, ge=64, le=4096), overlap: float = Query(0.2, ge=0.0, le=0.5)) -> Response:
         try:
             info = _inspect(path)
             png = render_tile_png(info.path, _window(info, tile_id, tile_width, tile_height, overlap), kind=info.kind)
