@@ -29,7 +29,7 @@ from .filesystem import (PathBoundaryError, is_link_or_reparse_point, is_real_di
 from .backup import BackupError, MAX_ARCHIVE_BYTES, create_backup_file, restore_backup_file
 from .diagnostics import build_support_bundle, configure_app_logging
 from .secret_store import SecretStore
-from .settings import FIELDS, SettingsError, SettingsStore, training_overrides
+from .settings import FIELDS, SettingsError, SettingsStore, training_overrides, resolve_training_workers
 from .ui_state import UIStateStore
 from .telemetry import PhaseTelemetry
 from .worker_control import PersistentWorkerChannel
@@ -2542,6 +2542,10 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             dataset_class_map = class_map_from_names(dataset_class_names)
 
             over = training_overrides(saved)
+            # Preserve the resolved device even when Resume replaces the ordinary
+            # Ultralytics overrides with its checkpoint-resume argument.
+            training_device = over.get("device", "cpu")
+            effective_workers = resolve_training_workers(saved, training_device)
             variant = request.variant or saved["Variant"]
             from .yolo26_obb import SUPPORTED_VARIANTS
             if variant not in SUPPORTED_VARIANTS:
@@ -2618,13 +2622,38 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             file_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
             root_logger.addHandler(file_handler)
             started_utc = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            hardware_metadata: dict[str, Any] = {}
+            try:
+                import torch
+                hardware_metadata["torch_version"] = str(torch.__version__)
+                hardware_metadata["cuda_runtime_version"] = str(torch.version.cuda or "")
+                hardware_metadata["cuda_available"] = bool(torch.cuda.is_available())
+                if torch.cuda.is_available() and training_device != "cpu":
+                    device_index = int(training_device) if isinstance(training_device, (int, str)) and str(training_device).isdigit() else torch.cuda.current_device()
+                    properties = torch.cuda.get_device_properties(device_index)
+                    hardware_metadata.update({
+                        "gpu_name": str(properties.name),
+                        "gpu_total_memory_bytes": int(properties.total_memory),
+                        "gpu_compute_capability": f"{properties.major}.{properties.minor}",
+                    })
+            except Exception as hardware_exc:
+                hardware_metadata["hardware_probe_error"] = str(hardware_exc)[:400]
+
             initial_metadata = {
+                **hardware_metadata,
                 "run_name": run_name, "variant": variant, "started_utc": started_utc,
                 "data_yaml": str(data_yaml.resolve()), "dataset_parent": str(dataset_parent_value or ""),
                 "dataset": dataset_summary,
                 "training_gsd": dataset_summary.get("training_gsd"),
                 "epochs_requested": epochs, "batch": batch,
                 "optimizer_requested": str(over.get("optimizer", saved.get("Optimizer", "auto"))),
+                "training_device": str(training_device),
+                "amp_enabled": bool(saved.get("AMP", False)),
+                "workers_effective": int(effective_workers),
+                "workers_auto": bool(saved.get("AutoWorkers", True)),
+                "workers_manual_setting": int(saved.get("Workers", 0) or 0),
+                "deterministic": bool(saved.get("Deterministic", True)),
+                "cache_setting": str(saved.get("Cache", "False")),
                 "split_strategy": split_strategy_used,
                 "image_size_hw": [request.imgsz_h, request.imgsz_w],
                 "class_map_hash": dataset_class_map.hash,
@@ -2682,7 +2711,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                         exist_ok=True,
                         **over,
                         amp=bool(saved.get("AMP", False)),
-                        workers=int(saved.get("Workers", 0)),
+                        workers=effective_workers,
                         cancel_file=(app.state.training_worker_context or {}).get("cancel_file"),
                         pause_file=(app.state.training_worker_context or {}).get("pause_file"),
                         on_pause_state=publish_training_pause_state,

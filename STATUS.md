@@ -1,11 +1,10 @@
-# SolarPV status — v2.1.10.60
+# SolarPV status — v2.1.10.61
 
-This release carries forward permanent package/MCP installation and Metrics-tab reconnection, and adds three implementation slices:
+The v2.1.10.61 increment prioritizes training throughput before further roadmap work:
 
-- Cooperative training pause/resume at batch boundaries, with cancellation-aware waits and approval-gated API, Co-Pilot, and MCP actions.
-- Per-batch live training telemetry for epoch/batch position, progress, loss fields, and learning rate; the Metrics tab displays it alongside the epoch CSV history.
-- Bounded SQLite-backed Co-Pilot conversation history with a browser-local conversation ID, a 100-message cap, and 90-day expiry.
+- Removed per-batch CUDA-to-CPU loss synchronization from the live-metrics callback by throttling snapshots to 1.5 seconds and epoch end.
+- Removed per-update `fsync` for transient live dashboard JSON while retaining atomic replacement.
+- Enabled conservative CUDA DataLoader worker auto-tuning by default (2–8 workers, Windows cap 4), with an explicit manual override.
+- Added GPU/runtime/training configuration fields to `run_metadata.json` so a target-machine benchmark can establish whether the RTX 4090 is input-bound or compute-bound.
 
-Package installation continues to target `<application-folder>\venv`; pip cache/download files are stored in `<application-folder>\cache\pip`. `Install_MCP_Components.bat` targets that same persistent environment.
-
-Validation details and limitations are recorded in `VALIDATION_v2.1.10.60.md`. Windows installers, external MCP client handshake, GPU training, and large-site acceptance remain unverified in this Linux build environment.
+See `TRAINING_PERFORMANCE_DIAGNOSTICS.md`, `RELEASE_NOTES_v2.1.10.61.md`, `IMPLEMENTATION_GAPS_v2.1.10.61.md`, and `VALIDATION_v2.1.10.61.md`. The RTX 4090 benchmark remains unverified because this build environment has CPU-only PyTorch and no Ultralytics installation.

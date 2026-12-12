@@ -1,4 +1,4 @@
-# Solar PV Thermography Detection App v2.1.10.60
+# Solar PV Thermography Detection App v2.1.10.61
 
 **Stabilized source release.** The Windows setup flow installs base application requirements automatically.
 
@@ -18,8 +18,8 @@ MCP tools run through a separate stdio process managed by an external MCP host. 
 
 ## Training Metrics
 
-The Metrics tab reconnects to active jobs independently of the page-level monitor. Current batch progress, loss values, and learning rate are read from the trainer's atomic live snapshot; epoch history continues to be read from `results.csv`.
+The Metrics tab reconnects to active jobs independently of the page-level monitor. Current batch progress, loss values, and learning rate are read from a throttled atomic live snapshot (at most every 1.5 seconds plus epoch end); epoch history continues to be read from `results.csv`.
 
 ## Release status
 
-This release adds cooperative pause/resume, per-batch metrics telemetry, and bounded persistent Co-Pilot conversation history on top of v2.1.10.59. External MCP handshake, Windows install execution, GPU validation, and production acceptance remain open. See [STATUS.md](STATUS.md), [RELEASE_NOTES_v2.1.10.60.md](RELEASE_NOTES_v2.1.10.60.md), [ROADMAP_IMPLEMENTATION_STATUS_v2.1.10.60.md](ROADMAP_IMPLEMENTATION_STATUS_v2.1.10.60.md), and [VALIDATION_v2.1.10.60.md](VALIDATION_v2.1.10.60.md).
+This release removes per-batch host synchronization from live metrics and enables conservative CUDA DataLoader worker auto-tuning. RTX 4090 hardware validation, external MCP handshake, Windows installer execution, and production acceptance remain open. See [STATUS.md](STATUS.md), [TRAINING_PERFORMANCE_DIAGNOSTICS.md](TRAINING_PERFORMANCE_DIAGNOSTICS.md), [RELEASE_NOTES_v2.1.10.61.md](RELEASE_NOTES_v2.1.10.61.md), [IMPLEMENTATION_GAPS_v2.1.10.61.md](IMPLEMENTATION_GAPS_v2.1.10.61.md), [ROADMAP_IMPLEMENTATION_STATUS_v2.1.10.61.md](ROADMAP_IMPLEMENTATION_STATUS_v2.1.10.61.md), and [VALIDATION_v2.1.10.61.md](VALIDATION_v2.1.10.61.md).

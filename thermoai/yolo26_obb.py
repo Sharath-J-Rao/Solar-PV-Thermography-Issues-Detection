@@ -432,9 +432,18 @@ class YOLO26OBBAdapter:
                     on_state_change=on_pause_state,
                 )
 
-            def publish_live_batch_metrics(trainer: Any) -> None:
-                # The epoch CSV is written after validation; publish a small atomic
-                # snapshot after each batch so the Metrics tab can show current losses.
+            telemetry_state = {"last_publish_monotonic": 0.0}
+
+            def publish_live_batch_metrics(trainer: Any, *, force: bool = False) -> None:
+                # Reading a CUDA loss tensor onto CPU synchronizes the device. The
+                # previous per-batch callback therefore forced a host/device barrier
+                # on every iteration. Publish at most once per 1.5 seconds and once
+                # at epoch end; the JSON replacement itself is atomic but non-durable.
+                import time
+                now = time.monotonic()
+                if not force and now - telemetry_state["last_publish_monotonic"] < 1.5:
+                    return
+                telemetry_state["last_publish_monotonic"] = now
                 try:
                     from .training_live_metrics import write_live_batch_metrics
                     write_live_batch_metrics(trainer)
@@ -442,10 +451,14 @@ class YOLO26OBBAdapter:
                     import logging
                     logging.getLogger(__name__).debug("Could not publish live batch metrics", exc_info=True)
 
+            def publish_epoch_metrics(trainer: Any) -> None:
+                publish_live_batch_metrics(trainer, force=True)
+
             self.model.add_callback("on_pretrain_routine_end", request_safe_stop)
             self.model.add_callback("on_train_batch_start", wait_at_safe_boundary)
             self.model.add_callback("on_train_batch_end", publish_live_batch_metrics)
             self.model.add_callback("on_train_batch_end", request_safe_stop)
+            self.model.add_callback("on_train_epoch_end", publish_epoch_metrics)
             self.model.add_callback("on_train_epoch_end", request_safe_stop)
         return self.model.train(trainer=get_folder_supervision_trainer(), **kwargs)
 

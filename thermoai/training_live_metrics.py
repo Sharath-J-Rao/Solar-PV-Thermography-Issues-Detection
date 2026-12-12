@@ -88,8 +88,9 @@ def write_live_batch_metrics(trainer: Any, run_dir: str | Path | None = None) ->
         with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
             descriptor = -1
             stream.write(encoded)
-            stream.flush()
-            os.fsync(stream.fileno())
+            # This is an ephemeral dashboard snapshot, not durable training state.
+            # Closing the file flushes userspace buffers; an fsync on every batch
+            # would synchronously stall the training process and GPU input pipeline.
         if is_link_or_reparse_point(temporary):
             raise OSError("Live training metrics temp file became a link or reparse point.")
         os.replace(temporary, target)

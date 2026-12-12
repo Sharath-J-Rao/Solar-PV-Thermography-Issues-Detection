@@ -57,7 +57,9 @@ SCHEMA: list[dict[str, Any]] = [
                 F("Momentum", "Momentum", "float", 0.937, "SGD momentum", min=0, max=1, arg="momentum"),
                 F("Weight_Decay", "Weight decay", "float", 0.0005, "L2 regularisation", min=0, max=1, arg="weight_decay"),
                 F("LR_Final", "LR final (lrf)", "float", 0.01, "Final LR as a fraction of lr0", min=0, max=1, arg="lrf"),
-                F("Workers", "Workers", "int", 0, "Data loading threads (0 is safest on Windows)", min=0, max=64, arg="workers"),
+                F("Workers", "Workers", "int", 0, "Manual DataLoader worker count. Used when AutoWorkers is off.", min=0, max=64, arg="workers"),
+                F("AutoWorkers", "Auto-tune data workers", "bool", True,
+                  "On CUDA, choose a conservative worker count from CPU cores (capped at 4 on Windows) to keep the GPU fed. Turn off to use Workers exactly."),
                 F("NBS", "NBS (nominal batch)", "int", 64, "Nominal batch size for loss normalisation", min=1, max=4096, arg="nbs"),
                 F("Cos_LR", "Cosine LR", "bool", False, "Use a cosine LR scheduler", arg="cos_lr"),
             ]},
@@ -385,6 +387,38 @@ def resolve_device(value: str) -> str | int | None:
     if value.isdigit():
         return int(value)
     return value  # "cpu" or "0,1"
+
+
+def resolve_training_workers(
+    train: dict[str, Any],
+    device: str | int | None,
+    *,
+    cpu_count: int | None = None,
+    platform_name: str | None = None,
+) -> int:
+    """Choose a conservative DataLoader worker count without changing CPU-only runs.
+
+    ``Workers`` remains an explicit override when ``AutoWorkers`` is disabled. For
+    CUDA runs, auto mode uses half the logical CPU count (bounded to 2..8), with
+    a stricter four-worker cap on Windows to avoid excessive spawned-process RAM
+    use. CPU training keeps the configured value because worker processes can
+    make CPU-only training slower on memory-constrained systems.
+    """
+    requested = max(0, int(train.get("Workers", 0) or 0))
+    if not bool(train.get("AutoWorkers", True)):
+        return requested
+    is_cuda = (
+        (isinstance(device, int) and device >= 0)
+        or (isinstance(device, str) and device.strip().casefold() in {"cuda", "0", "1", "0,1"})
+    )
+    if not is_cuda:
+        return requested
+    cores = max(1, int(cpu_count if cpu_count is not None else (os.cpu_count() or 4)))
+    workers = max(2, min(8, cores // 2))
+    platform_value = platform_name if platform_name is not None else os.name
+    if str(platform_value).casefold() in {"nt", "windows", "win32"}:
+        workers = min(workers, 4)
+    return workers
 
 
 def training_overrides(train: dict[str, Any]) -> dict[str, Any]:
