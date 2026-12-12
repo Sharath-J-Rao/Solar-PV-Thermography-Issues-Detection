@@ -1,0 +1,41 @@
+"""Regression tests for paginated review and native-resolution raster viewing."""
+
+from __future__ import annotations
+
+from thermoai.ui import render_ui_html
+
+
+def test_detect_review_ui_uses_server_pages_and_streams_exports() -> None:
+    html = render_ui_html()
+
+    assert "/api/v1/runs/" in html
+    assert "/detections/page?" in html
+    assert "fetchAllRunDetectionsForAsset" in html
+    assert "async function exportReview(fmt)" in html
+    assert "async function exportGeoJSON()" in html
+    assert "D.assets.filter(item => !item.detail_only)" in html
+    assert "asset.detections || []" not in html
+
+
+def test_native_tile_viewer_includes_pan_zoom_and_editable_obb_overlay() -> None:
+    html = render_ui_html()
+
+    assert 'id="nativeTileDialog"' in html
+    assert html.index('id="nativeTileDialog"') < html.index('<script>')
+    assert 'id="nativeTileCanvas"' in html
+    assert "openNativeTileViewer()" in html
+    assert "loadNextNativeOverlayPage()" in html
+    assert "/tiles/info?" in html
+    assert "ntScreenToSource" in html
+    assert "Drag an OBB: move it" in html
+    assert "Detection OBB moved and saved in source-pixel coordinates." in html
+
+
+def test_selected_detection_displays_technology_specific_pdf_guidance():
+    html = render_ui_html()
+    assert 'id="defectGuidance"' in html
+    assert "refreshDefectGuidance(d)" in html
+    assert "/api/v1/defect-guidance?" in html
+    assert "This is not an automated diagnosis or class remapping." in html
+    assert "D.moduleType || $('moduleType').value" in html
+    assert "Reference PDF pages" in html

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "drone-thermoai-engine"
-version = "2.1.10.31"
+version = "2.1.10.43"
 description = "Local-first solar PV thermography defect detection: 41-class YOLO26-OBB training, inference, review and georeferenced export"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -42,6 +42,9 @@ vector = ["fiona>=1.9,<2"]  # Optional Shapefile / GeoPackage reader; GeoJSON wo
 # Install this extra on Windows instead of the standard onnxruntime extra.
 # ONNX Runtime CPU/GPU/DirectML distributions share the same import namespace.
 directml = ["onnxruntime-directml>=1.17"]
+# Optional NVIDIA CUDA provider. Mutually exclusive with CPU and DirectML ONNX Runtime wheels.
+# TensorRT is intentionally not installed or enabled by this extra.
+cuda = ["onnxruntime-gpu>=1.17"]
 test = ["pytest>=8", "httpx>=0.27", "jsonschema>=4.21"]
 
 [tool.setuptools.packages.find]

@@ -11,6 +11,7 @@ import math
 import os
 import re
 import shlex
+import threading
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -31,6 +32,8 @@ class CameraPose:
     pitch: float | None = None
     roll: float | None = None
     source_file: str | None = None
+    # Explicit off-nadir angle only; yaw/pitch conventions are not inferred.
+    off_nadir_angle_deg: float | None = None
 
 
 @dataclass(frozen=True)
@@ -206,9 +209,11 @@ def _table_rows(path: Path, default_crs: str, override_crs: str | None) -> list[
             yaw = _number(_first(record, ("yaw", "heading", "flight yaw", "yaw angle")))
             pitch = _number(_first(record, ("pitch", "gimbal pitch", "pitch angle")))
             roll = _number(_first(record, ("roll", "gimbal roll", "roll angle")))
+            off_nadir = _number(_first(record, ("off nadir angle", "off-nadir angle", "off_nadir_angle_deg")))
             # PIX4D/photogrammetry omega-phi-kappa is retained as metadata only;
-            # we do not silently reinterpret those angles as yaw/pitch/roll.
-            pose = CameraPose(str(image_name), float(xx), float(yy), zz, str(crs), yaw, pitch, roll, str(path))
+            # we do not silently reinterpret those angles as yaw/pitch/roll/off-nadir.
+            pose = CameraPose(str(image_name), float(xx), float(yy), zz, str(crs), yaw, pitch, roll,
+                              str(path), off_nadir)
             rows.append(pose)
         return rows
 
@@ -276,7 +281,8 @@ def _xml_poses(path: Path, default_crs: str, override_crs: str | None) -> list[C
             return [CameraPose(image_name, lon, lat, alt, "EPSG:4326",
                                _number(flat.get("gimbalyawdegree") or flat.get("flightyawdegree")),
                                _number(flat.get("gimbalpitchdegree") or flat.get("flightpitchdegree")),
-                               _number(flat.get("gimbalrolldegree") or flat.get("flightrolldegree")), str(path))]
+                               _number(flat.get("gimbalrolldegree") or flat.get("flightrolldegree")), str(path),
+                               _number(flat.get("offnadirangle") or flat.get("offnadirangledegree")))]
         return []
 
     poses: list[CameraPose] = []
@@ -408,7 +414,8 @@ def load_camera_pose_index(
                         tx, ty = pose.x, pose.y
                     if math.isfinite(tx) and math.isfinite(ty):
                         projected = CameraPose(pose.image_name, float(tx), float(ty), pose.z,
-                                               destination_crs.to_string(), pose.yaw, pose.pitch, pose.roll, pose.source_file)
+                                               destination_crs.to_string(), pose.yaw, pose.pitch, pose.roll,
+                                               pose.source_file, pose.off_nadir_angle_deg)
                         _put_pose(index, projected)
                         record_count += 1
                 except Exception as exc:
@@ -900,10 +907,16 @@ class OrthomosaicRegistrar:
         self.pose_summary["matched_pose_records"] = 0
         self._overview: tuple[np.ndarray, float, float] | None = None
         self._overview_features = None
+        # Rasterio dataset handles are not assumed thread-safe. Serialize only the
+        # dataset read while image decode/feature matching proceeds concurrently.
+        self._raster_lock = threading.RLock()
+        self._overview_lock = threading.Lock()
+        self._pose_summary_lock = threading.Lock()
 
     def close(self) -> None:
         try:
-            self.ds.close()
+            with self._raster_lock:
+                self.ds.close()
         except Exception:
             logging.warning("Could not close the orthomosaic registration raster cleanly.", exc_info=True)
         clear_lightglue_cache()
@@ -925,8 +938,9 @@ class OrthomosaicRegistrar:
         scale = min(1.0, max_dim / max(read_w, read_h))
         out_w, out_h = max(1, int(round(read_w * scale))), max(1, int(round(read_h * scale)))
         indexes = [1, 2, 3] if self.ds.count >= 3 else [1]
-        data = self.ds.read(indexes=indexes, window=Window(x0, y0, read_w, read_h),
-                            out_shape=(len(indexes), out_h, out_w), resampling=Resampling.bilinear, masked=True)
+        with self._raster_lock:
+            data = self.ds.read(indexes=indexes, window=Window(x0, y0, read_w, read_h),
+                                out_shape=(len(indexes), out_h, out_w), resampling=Resampling.bilinear, masked=True)
         array = np.asarray(data.data)
         valid = ~np.ma.getmaskarray(data) & np.isfinite(array)
         if array.dtype == np.uint8:
@@ -948,11 +962,14 @@ class OrthomosaicRegistrar:
         return rgb, (x1 - x0) / out_w, (y1 - y0) / out_h
 
     def _overview_image(self) -> tuple[np.ndarray, float, float]:
-        if self._overview is None:
-            self._overview = self._read_raster(0, 0, self.width, self.height, self.max_overview_dimension)
-        if self._overview_features is None:
-            self._overview_features = _extract_sift_features(self._overview[0])
-        return self._overview
+        # Exactly one overview and feature set is built even when several frames
+        # reach the global-thumbnail fallback at the same time.
+        with self._overview_lock:
+            if self._overview is None:
+                self._overview = self._read_raster(0, 0, self.width, self.height, self.max_overview_dimension)
+            if self._overview_features is None:
+                self._overview_features = _extract_sift_features(self._overview[0])
+            return self._overview
 
     @staticmethod
     def _read_raw(path: Path, max_dim: int = 1600) -> tuple[np.ndarray, int, int, float, float]:
@@ -1050,18 +1067,25 @@ class OrthomosaicRegistrar:
             reconstruction_image_count=int(metrics.get("reconstruction_image_count") or 0),
         )
 
+    def camera_pose_for(self, raw_path: str | Path) -> CameraPose | None:
+        """Return an unambiguous source-frame pose without guessing angle conventions."""
+        raw = Path(raw_path)
+        pose = next((self.pose_index[key] for name in (str(raw), raw.name)
+                     for key in _image_keys(name)
+                     if key in self.pose_index and self.pose_index[key] is not None), None)
+        if pose is None:
+            return embedded_photo_pose(raw, self.target_crs)
+        return pose
+
     def register(self, raw_path: str | Path) -> ImageRegistration:
         """Try POS-guided local matching first, then fast global-thumbnail matching."""
         raw = Path(raw_path)
         try:
             raw_rgb, raw_width, raw_height, raw_sx, raw_sy = self._read_raw(raw)
-            pose = next((self.pose_index[key] for name in (str(raw), raw.name)
-                         for key in _image_keys(name)
-                         if key in self.pose_index and self.pose_index[key] is not None), None)
-            if pose is None:
-                pose = embedded_photo_pose(raw, self.target_crs)
-            elif pose is not None:
-                self.pose_summary["matched_pose_records"] = int(self.pose_summary.get("matched_pose_records", 0)) + 1
+            pose = self.camera_pose_for(raw)
+            if pose is not None and pose.source_file:
+                with self._pose_summary_lock:
+                    self.pose_summary["matched_pose_records"] = int(self.pose_summary.get("matched_pose_records", 0)) + 1
             pose_pixel = self._camera_pixel(pose) if pose else None
             last_error = "No reliable image feature transform was found."
             if pose_pixel is not None:

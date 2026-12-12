@@ -51,7 +51,7 @@ def polygon_area_m2(points: Iterable[Iterable[float]], source_crs: str) -> float
     except Exception as exc:
         raise GeoError(f"Invalid area CRS {source_crs!r}: {exc}") from exc
     if crs.is_geographic or not crs.is_projected:
-        raise GeoError("Area requires a projected CRS, not a geographic or geocentric CRS")
+        raise GeoError("Area requires a projected CRS; geographic CRS and geocentric CRS are not supported")
     axes = crs.axis_info
     if len(axes) < 2:
         raise GeoError("Projected CRS does not define two horizontal axes")

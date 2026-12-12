@@ -6,17 +6,19 @@ import os
 import re
 import json
 import shutil
+import subprocess
 import logging
 import tempfile
 import threading
 import uuid
 import time
+import asyncio
 import math
 from contextlib import redirect_stdout, redirect_stderr
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, HTMLResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field
 from . import __version__
@@ -25,12 +27,44 @@ from .filesystem import (PathBoundaryError, is_link_or_reparse_point, is_real_di
                          is_regular_nonsymlink_file, reject_linked_path_components, resolve_within_root)
 from .backup import BackupError, MAX_ARCHIVE_BYTES, create_backup_file, restore_backup_file
 from .diagnostics import build_support_bundle, configure_app_logging
-from .ui import render_ui_html
-from .annotation import build_router as build_annotation_router
-from .labelinspector import build_router as build_label_router
 from .settings import (FIELDS, PRESETS, SCHEMA, SettingsError, SettingsStore, apply_preset,
                        training_overrides)
 from .ui_state import UIStateError, UIStateStore
+from .telemetry import PhaseTelemetry
+from .worker_control import PersistentWorkerChannel
+
+
+class _HeadlessWorkerHost:
+    """Minimal state/decorator host used by inference workers without an ASGI app.
+
+    ``create_app`` contains the inference execution closures shared with the public API.
+    In worker mode those closures are initialized against this small host: route
+    decorators become identity decorators and no FastAPI router/application is created.
+    """
+
+    def __init__(self) -> None:
+        from types import SimpleNamespace
+
+        self.state = SimpleNamespace()
+        self.version = __version__
+
+    @staticmethod
+    def _identity_decorator(*args: Any, **kwargs: Any):
+        """Accept FastAPI-style decorator arguments and return the original callable."""
+        if len(args) == 1 and callable(args[0]) and not kwargs:
+            return args[0]
+
+        def decorate(function):
+            return function
+
+        return decorate
+
+    get = post = put = patch = delete = options = head = middleware = on_event = _identity_decorator
+
+    @staticmethod
+    def include_router(*args: Any, **kwargs: Any) -> None:
+        """Ignore API routers because a worker never serves HTTP requests."""
+        return None
 
 
 class CreateProjectRequest(BaseModel):
@@ -123,6 +157,21 @@ class MakeDatasetRequest(BaseModel):
     geojson_crs: str | None = Field(default=None, max_length=128)
     include_background_tiles: bool = False
     map_selected_classes_to_hotspot: bool = False
+    module_type: str = Field(default="other", pattern="^(crystalline_silicon|thin_film|other)$")
+
+
+class MakeDatasetFolderRequest(BaseModel):
+    source_root: str = Field(min_length=1, max_length=4096)
+    out_dir: str = Field(min_length=1, max_length=4096)
+    tile_width: int = Field(default=640, ge=64, le=8192)
+    tile_height: int = Field(default=512, ge=64, le=8192)
+    overlap: float = Field(default=0.2, ge=0.0, le=0.8)
+    min_area_px: float = Field(default=4.0, gt=0.0)
+    geojson_crs: str | None = Field(default=None, max_length=128)
+    map_selected_classes_to_hotspot: bool = False
+    # Optional fallback for incoming folders that do not encode technology in
+    # their path. Explicit poly/thin_film path markers are detected automatically.
+    module_type: str | None = Field(default=None, max_length=40)
 
 
 class ModuleFootprintsInspectRequest(BaseModel):
@@ -174,6 +223,7 @@ class DetectRequest(BaseModel):
     multiple_module_dimensions: bool = False
     module_dimensions: list[ModuleDimensionSet] = Field(default_factory=list, max_length=20)
     module_footprints_path: str | None = Field(default=None, max_length=2048)
+    module_type: str | None = Field(default=None, max_length=40)
     conf: float = Field(default=0.25, ge=0.01, le=1.0)
     iou: float = Field(default=0.45, ge=0.05, le=1.0)
 
@@ -264,7 +314,8 @@ def run_native_dialog(kind: str, title: str, initial_dir: str = "", timeout: flo
     raise DialogUnavailable("dialog returned no result")
 
 
-def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastAPI:
+def create_app(database_path: str | Path, *, recover_jobs: bool = True,
+               worker_mode: bool = False) -> FastAPI | _HeadlessWorkerHost:
     database_input = Path(database_path).expanduser().absolute()
     app_home_input = Path(os.environ.get("SOLARPV_HOME") or database_input.parent).expanduser().absolute()
     if is_link_or_reparse_point(app_home_input):
@@ -331,7 +382,10 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
     # In-process daemon jobs cannot be resumed safely after a service restart.
     # Mark them interrupted durably; their completed results remain retrievable.
     recovered_jobs = store.recover_interrupted_jobs() if recover_jobs else 0
-    app = FastAPI(title="Solar PV Thermography Detection App", version=__version__)
+    # Isolated inference children need the shared execution closures and persistent
+    # store/settings state, but must not construct an HTTP router tree or ASGI app.
+    app = (_HeadlessWorkerHost() if worker_mode else
+           FastAPI(title="Solar PV Thermography Detection App", version=__version__))
     # The product is a desktop-local service, not a network API. Refuse host-header
     # rebinding and cross-origin browser writes even if a user later changes the runner.
     @app.middleware("http")
@@ -375,6 +429,10 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
     app.state.backup_lock = threading.RLock()
     app.state.inference_processes = {}
     app.state.inference_processes_lock = threading.RLock()
+    # One serial worker is shared by inference jobs. It owns the detector-adapter
+    # cache, avoiding repeated model/session initialization between back-to-back jobs.
+    app.state.inference_worker_process = None
+    app.state.inference_worker_lock = threading.RLock()
     app.state.review_zip_tasks = {}
     app.state.review_zip_tasks_lock = threading.RLock()
     settings = SettingsStore(app_home / "user_settings.json")
@@ -509,8 +567,12 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
         store.update_detection_module_association(job_id, detection_id, association)
         return association
 
-    app.include_router(build_annotation_router())
-    app.include_router(build_label_router())
+    if not worker_mode:
+        # Keep browser/UI and annotation router imports out of the inference child.
+        from .annotation import build_router as build_annotation_router
+        from .labelinspector import build_router as build_label_router
+        app.include_router(build_annotation_router())
+        app.include_router(build_label_router())
 
     @app.get("/api/v1/settings/schema")
     def settings_schema() -> dict[str, Any]:
@@ -564,6 +626,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
 
     @app.get("/", response_class=HTMLResponse)
     def index() -> str:
+        from .ui import render_ui_html
         return render_ui_html()
 
     @app.get("/api/v1/backup")
@@ -761,6 +824,65 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
         except StoreError as exc:
             raise HTTPException(status_code=404, detail="Job not found.") from exc
 
+    @app.get("/api/v1/jobs/{job_id}/events/stream")
+    async def stream_persisted_job_events(job_id: str, request: Request,
+                                          after_id: str | None = Query(default=None, max_length=128)):
+        """Stream compact job snapshots/events over SSE; SQLite remains the source of truth."""
+        initial = store.get_job_status(job_id)
+        if initial is None:
+            raise HTTPException(status_code=404, detail="Job not found.")
+
+        cursor = request.headers.get("last-event-id") or after_id
+        if not cursor:
+            try:
+                cursor = store.get_latest_job_event_id(job_id)
+            except StoreError as exc:
+                raise HTTPException(status_code=404, detail="Job not found.") from exc
+
+        async def event_stream():
+            nonlocal cursor
+            current = initial
+            snapshot = {
+                "job_id": job_id, "status": current.get("status"),
+                "phase": current.get("phase"), "message": current.get("message"),
+                "progress": current.get("progress") or {}, "error": current.get("error"),
+                "kind": current.get("kind"),
+            }
+            yield "event: snapshot\ndata: " + json.dumps(snapshot, ensure_ascii=False, separators=(",", ":")) + "\n\n"
+            if current.get("status") in {"completed", "failed", "cancelled", "interrupted"}:
+                return
+            last_heartbeat = time.monotonic()
+            while not await request.is_disconnected():
+                try:
+                    events = store.get_job_events_after(job_id, cursor, limit=250)
+                    for event in events:
+                        cursor = str(event["id"])
+                        payload = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
+                        yield f"id: {cursor}\nevent: job\ndata: {payload}\n\n"
+                        if event.get("status") in {"completed", "failed", "cancelled", "interrupted"}:
+                            return
+                    current = store.get_job_status(job_id)
+                    if current is None or current.get("status") in {
+                        "completed", "failed", "cancelled", "interrupted"
+                    }:
+                        return
+                except StoreError:
+                    return
+                now = time.monotonic()
+                if now - last_heartbeat >= 10.0:
+                    yield "event: heartbeat\ndata: {}\n\n"
+                    last_heartbeat = now
+                await asyncio.sleep(0.5)
+
+        return StreamingResponse(
+            event_stream(), media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache, no-transform",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
     @app.post("/api/v1/jobs/{job_id}/cancel")
     def cancel_persisted_job(job_id: str) -> dict[str, Any]:
         item = store.get_job_status(job_id)
@@ -917,6 +1039,50 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                                          include_excluded=include_excluded)
         except Exception as exc:
             raise HTTPException(status_code=422, detail=f"Could not retrieve run detections: {exc}") from exc
+
+    @app.get("/api/v1/runs/{run_id}/detections/summary")
+    def get_run_detection_summary(
+        run_id: str, asset_path: str | None = Query(default=None, max_length=4096),
+    ) -> dict[str, Any]:
+        """Return compact detection totals/facets without transferring geometry rows."""
+        try:
+            if store.get_run(run_id) is None:
+                raise HTTPException(status_code=404, detail="Run not found.")
+            return store.get_detection_summary(run_id, asset_path=asset_path)
+        except HTTPException:
+            raise
+        except StoreError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"Could not retrieve detection summary: {exc}") from exc
+
+    @app.get("/api/v1/runs/{run_id}/detections/page")
+    def list_run_detections_page(
+        run_id: str,
+        limit: int = Query(default=500, ge=1, le=2000),
+        cursor: str | None = Query(default=None, max_length=4096),
+        include_retired: bool = Query(default=False),
+        include_excluded: bool = Query(default=False),
+        asset_path: str | None = Query(default=None, max_length=4096),
+        model_index: int | None = Query(default=None, ge=0, le=40),
+        review_status: str | None = Query(default=None, max_length=32),
+    ) -> dict[str, Any]:
+        """Fetch a bounded keyset page with optional asset/class/review filters."""
+        try:
+            lineage = store.get_run(run_id)
+            if lineage is None:
+                raise HTTPException(status_code=404, detail="Run not found.")
+            return store.list_detections_page(
+                run_id, limit=limit, cursor=cursor,
+                include_retired=include_retired, include_excluded=include_excluded,
+                asset_path=asset_path, model_index=model_index, review_status=review_status,
+            )
+        except HTTPException:
+            raise
+        except StoreError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"Could not retrieve run detection page: {exc}") from exc
 
     @app.post("/api/v1/detect/{job_id}/reviewed-missed-issues")
     def add_reviewed_missed_issue(job_id: str, request: ReviewedMissedIssueRequest) -> dict[str, Any]:
@@ -1343,9 +1509,30 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
 
     @app.post("/api/v1/train", status_code=202)
     def start_training(request: TrainRequest) -> dict[str, Any]:
-        # The HTTP API owns the job and launches the child. The child re-enters
-        # this exact handler with a persisted context, so there is only one trainer.
+        # Validate a directly selected dataset YAML before creating a persistent job
+        # or spawning a worker. Without this preflight, malformed class taxonomies
+        # were accepted with HTTP 202 and only failed asynchronously in the child,
+        # leaving the UI to report a queued/running job for an invalid request.
+        # The worker repeats the full validation below; this is an early API guard,
+        # not a replacement for the worker-side trust boundary.
         if getattr(app.state, "training_worker_context", None) is None:
+            request = normalize_legacy_virtual_dataset_request(request)
+            if not request.dataset_parent and request.data_yaml:
+                from .training import TrainingDataError, _safe_yaml_load, _class_names
+                from .config import ConfigError, validate_class_names
+
+                dataset_yaml = Path(request.data_yaml).expanduser().resolve()
+                if not dataset_yaml.is_file():
+                    raise HTTPException(
+                        status_code=422,
+                        detail=f"Standalone dataset YAML does not exist: {dataset_yaml}",
+                    )
+                try:
+                    dataset_config = _safe_yaml_load(dataset_yaml)
+                    dataset_class_names = _class_names(dataset_config, dataset_yaml)
+                    validate_class_names(dataset_class_names, source=f"dataset YAML {dataset_yaml}")
+                except (TrainingDataError, ConfigError) as exc:
+                    raise HTTPException(status_code=422, detail=str(exc)) from exc
             return launch_training_worker(request)
 
         # Recovered jobs may contain a request serialized by an earlier release.
@@ -1759,6 +1946,13 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
             # The model output width and class semantics must exactly match the dataset YAML.
             # Never silently train a 4-class model against the full 41-class QC taxonomy.
             dataset_config = _safe_yaml_load(data_yaml)
+            if not dataset_summary.get("training_gsd"):
+                from .gsd import load_dataset_gsd, summarize_training_gsd
+                standalone_gsd = load_dataset_gsd(data_yaml, dataset_config)
+                if standalone_gsd:
+                    dataset_summary["training_gsd"] = summarize_training_gsd([
+                        {"dataset_dir": data_yaml.parent, "yaml_path": data_yaml, "gsd": standalone_gsd}
+                    ])
             dataset_class_names = _class_names(dataset_config, data_yaml)
             validate_class_names(dataset_class_names, source=f"dataset YAML {data_yaml}")
             dataset_class_map = class_map_from_names(dataset_class_names)
@@ -1844,6 +2038,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                 "run_name": run_name, "variant": variant, "started_utc": started_utc,
                 "data_yaml": str(data_yaml.resolve()), "dataset_parent": str(dataset_parent_value or ""),
                 "dataset": dataset_summary,
+                "training_gsd": dataset_summary.get("training_gsd"),
                 "epochs_requested": epochs, "batch": batch,
                 "optimizer_requested": str(over.get("optimizer", saved.get("Optimizer", "auto"))),
                 "split_strategy": split_strategy_used,
@@ -1997,6 +2192,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                               "optimizer_requested": str(over.get("optimizer", saved.get("Optimizer", "auto"))),
                               "optimizer_resolved": actual_optimizer, "split_strategy": split_strategy_used,
                               "num_classes": len(dataset_class_map.model_by_index),
+                              "training_gsd": dataset_summary.get("training_gsd"),
                               "run_metadata_path": str((run_dir / "run_metadata.json").resolve())},
                 )
                 store.link_run_model(training_run_id, model_id, output_path=run_dir)
@@ -2066,10 +2262,12 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
         from .dataset_builder import DatasetBuildError, build_dataset_from_geojson
 
         try:
+            from .module_types import module_type_folder_name
+            technology_output = Path(request.out_dir).expanduser() / module_type_folder_name(request.module_type)
             return build_dataset_from_geojson(
                 request.tif_path,
                 request.geojson_path,
-                request.out_dir,
+                technology_output,
                 tile_width=request.tile_width,
                 tile_height=request.tile_height,
                 overlap=request.overlap,
@@ -2077,6 +2275,24 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                 geojson_crs=request.geojson_crs,
                 include_background_tiles=request.include_background_tiles,
                 map_selected_classes_to_hotspot=request.map_selected_classes_to_hotspot,
+                module_type=request.module_type,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/v1/dataset/make-folder")
+    def make_dataset_from_folder(request: MakeDatasetFolderRequest) -> dict[str, Any]:
+        """Build one independently validated training dataset per paired subfolder."""
+        from .dataset_builder import DatasetBuildError, build_datasets_from_folder
+
+        try:
+            return build_datasets_from_folder(
+                request.source_root, request.out_dir,
+                tile_width=request.tile_width, tile_height=request.tile_height,
+                overlap=request.overlap, min_area_px=request.min_area_px,
+                geojson_crs=request.geojson_crs,
+                map_selected_classes_to_hotspot=request.map_selected_classes_to_hotspot,
+                module_type=request.module_type,
             )
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -2145,6 +2361,30 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                              "color": c.get("color", "#f97316")}
                             for i, c in sorted(cmap.model_by_index.items())]}
 
+    @app.get("/api/v1/defect-guidance")
+    def defect_guidance_endpoint(
+        module_type: str = Query(..., min_length=1, max_length=40),
+        class_name: str = Query(..., min_length=1, max_length=80),
+    ) -> dict[str, Any]:
+        """Return PDF-derived advisory guidance; never changes detector output or labels."""
+        from .config import load_class_map
+        from .defect_reference import get_defect_guidance
+        from .module_types import normalize_module_type
+        try:
+            normalized_type = normalize_module_type(module_type)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        canonical_name = str(class_name).strip().casefold()
+        class_map = load_class_map()
+        if canonical_name not in class_map.model_index_by_name:
+            raise HTTPException(status_code=422, detail=f"Unknown canonical detector class: {class_name}")
+        guidance = get_defect_guidance(normalized_type, canonical_name)
+        return guidance or {
+            "available": False, "module_type": normalized_type,
+            "class_name": canonical_name,
+            "message": "No technology-specific field guidance is defined for this class.",
+        }
+
     @app.get("/api/v1/image")
     def preview_image(path: str = Query(..., min_length=1), max_edge: int = Query(default=4096, ge=256, le=8192)) -> Response:
         """Return a full-extent thumbnail and source dimensions in response headers."""
@@ -2203,6 +2443,107 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
             return Response(content=buf.getvalue(), media_type="image/jpeg", headers=headers)
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.get("/api/v1/runs/{run_id}/tiles/info")
+    def get_native_tile_info(run_id: str, asset_path: str = Query(..., min_length=1, max_length=4096)) -> dict[str, Any]:
+        """Return a native-pixel XYZ tile pyramid descriptor for a run-linked raster."""
+        import math
+        try:
+            import rasterio
+        except ImportError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="Native-resolution raster viewing requires the optional raster dependencies. Install the app's raster extra first.",
+            ) from exc
+
+        asset_record = store.get_run_asset_by_path(run_id, asset_path)
+        if asset_record is None:
+            raise HTTPException(status_code=404, detail="The requested raster is not linked to this inference run.")
+        source = Path(asset_record["asset_path"]).expanduser()
+        if is_link_or_reparse_point(source) or not source.is_file():
+            raise HTTPException(status_code=404, detail="The linked raster is no longer available as a regular file.")
+        try:
+            with rasterio.open(source) as dataset:
+                if not dataset.count or dataset.width < 1 or dataset.height < 1:
+                    raise ValueError("The raster has no readable image bands.")
+                max_zoom = max(0, int(math.ceil(math.log2(max(dataset.width, dataset.height) / 256.0))))
+                return {
+                    "run_id": run_id, "asset_id": asset_record["asset_id"],
+                    "asset_path": asset_record["asset_path"], "width": int(dataset.width),
+                    "height": int(dataset.height), "band_count": int(dataset.count),
+                    "crs": str(dataset.crs) if dataset.crs else None,
+                    "transform": list(dataset.transform)[:6], "max_zoom": max_zoom,
+                    "tile_size": 256, "scheme": "native-pixel-xyz",
+                    "description": "XYZ tiles are cut from native raster pixels; no reprojection or resampling of source geometry is performed.",
+                }
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"Could not inspect raster for tiled viewing: {exc}") from exc
+
+    @app.get("/api/v1/runs/{run_id}/tiles/{asset_id}/{z}/{x}/{y}.png")
+    def get_native_raster_tile(run_id: str, asset_id: str, z: int, x: int, y: int) -> Response:
+        """Render one bounded 256px tile from the run-linked raster at native-pixel XYZ coordinates."""
+        from io import BytesIO
+        try:
+            import numpy as np
+            import rasterio
+            from rasterio.enums import Resampling
+            from rasterio.windows import Window
+            from PIL import Image
+            from .inference import _to_rgb_uint8
+        except ImportError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="Native-resolution raster tiles require the optional raster and image dependencies. Install the app's raster and image extras first.",
+            ) from exc
+
+        if not 0 <= z <= 24:
+            raise HTTPException(status_code=404, detail="Tile zoom is outside the supported range.")
+        tile_count = 1 << z
+        if x < 0 or y < 0 or x >= tile_count or y >= tile_count:
+            raise HTTPException(status_code=404, detail="Tile coordinates are outside the XYZ matrix.")
+        asset_record = store.get_run_asset(run_id, asset_id)
+        if asset_record is None:
+            raise HTTPException(status_code=404, detail="The requested raster is not linked to this inference run.")
+        source = Path(asset_record["asset_path"]).expanduser()
+        if is_link_or_reparse_point(source) or not source.is_file():
+            raise HTTPException(status_code=404, detail="The linked raster is no longer available as a regular file.")
+        try:
+            with rasterio.open(source) as dataset:
+                max_zoom = max(0, int(math.ceil(math.log2(max(dataset.width, dataset.height) / 256.0))))
+                if z > max_zoom:
+                    raise HTTPException(status_code=404, detail="Tile zoom exceeds this raster's native pyramid.")
+                tile_span = 256 * (1 << (max_zoom - z))
+                col_off, row_off = x * tile_span, y * tile_span
+                if col_off >= dataset.width or row_off >= dataset.height:
+                    raise HTTPException(status_code=404, detail="Tile does not intersect the source raster.")
+                indexes = [1, 2, 3] if dataset.count >= 3 else [1]
+                data = dataset.read(
+                    indexes=indexes,
+                    window=Window(col_off, row_off, tile_span, tile_span),
+                    out_shape=(len(indexes), 256, 256),
+                    boundless=True, masked=True, resampling=Resampling.bilinear,
+                )
+                masks = np.ma.getmaskarray(data)
+                valid = ~masks
+                rgb = _to_rgb_uint8(np.asarray(data.data), valid)
+                alpha = np.any(valid, axis=0).astype(np.uint8) * 255
+                rgba = np.dstack((rgb, alpha))
+                image = Image.fromarray(rgba, mode="RGBA")
+                output = BytesIO()
+                image.save(output, format="PNG", optimize=True)
+                headers = {
+                    "X-Source-Width": str(dataset.width), "X-Source-Height": str(dataset.height),
+                    "X-Tile-Source-X": str(col_off), "X-Tile-Source-Y": str(row_off),
+                    "X-Tile-Source-Span": str(tile_span),
+                    "Cache-Control": "private, max-age=3600",
+                }
+                return Response(content=output.getvalue(), media_type="image/png", headers=headers)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"Could not render raster tile: {exc}") from exc
 
     def _raw_image_paths(folder_value: str | None) -> list[Path]:
         if not folder_value:
@@ -2335,7 +2676,12 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                 worker_progress = dict(existing_job.get("progress") or {})
                 worker_progress.update({"worker_type": "inference_process", "worker_pid": os.getpid(),
                                         "worker_identity": process_identity_for_pid(os.getpid()),
-                                        "worker_started_utc": datetime.now(timezone.utc).isoformat(timespec="seconds")})
+                                        "worker_started_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                                        "module_type": request.module_type})
+                if request.module_type == "mixed":
+                    worker_progress["module_type_warning"] = (
+                        "Mixed site selected: detections may vary by module technology; review all findings."
+                    )
                 _job_update(job_id, status="running", phase="validating_input", message="Inference child process started; validating inputs…", progress=worker_progress)
                 from .config import load_class_map
                 from .inference import InferenceConfig, InferenceMode, InferencePipeline
@@ -2435,6 +2781,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                             }
 
                 worker_progress: dict[str, Any] = {}
+                phase_telemetry = PhaseTelemetry()
                 if provider_report is not None:
                     worker_progress["onnx_provider"] = provider_report
                 _job_update(
@@ -2444,7 +2791,9 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                     message=(
                         f"Model ready via {backend_label}; orthomosaic tiles {tile_width}×{tile_height}; "
                         f"model input {adapter.predict_imgsz[1]}×{adapter.predict_imgsz[0]}; "
-                        f"orthomosaic tile batches {tile_batch_size}; raw-image batches {raw_batch_size} with {raw_workers} CPU loading workers."
+                        f"orthomosaic tile batches {tile_batch_size}; raw-image batches {raw_batch_size} with {raw_workers} CPU loading workers; "
+                        f"module technology {module_type}."
+                        + (f" {module_warning}" if module_warning else "")
                     ),
                 )
 
@@ -2455,22 +2804,34 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
 
                 def report_progress(event: dict[str, Any]) -> None:
                     worker_progress.update(event)
+                    worker_progress["stage_telemetry"] = phase_telemetry.observe(event.get("phase"))
                     worker_progress.update({"worker_type": "inference_process", "worker_pid": os.getpid(),
                                             "worker_identity": process_identity_for_pid(os.getpid()),
                                             "cancel_file": str(cancel_path)})
                     _job_update(job_id, phase=event.get("phase", "processing"),
                                 message=event.get("message", "Processing…"), progress=dict(worker_progress))
 
+                from .inference import filter_detections_for_module_type
+
+                def predict_for_module(tile):
+                    return filter_detections_for_module_type(
+                        adapter.predict(tile, conf=request.conf, iou=request.iou), cmap, module_type
+                    )
+
+                def predict_batch_for_module(images):
+                    return [
+                        filter_detections_for_module_type(detections, cmap, module_type)
+                        for detections in adapter.predict_batch(images, conf=request.conf, iou=request.iou)
+                    ]
+
                 pipeline = InferencePipeline(
-                    lambda tile: adapter.predict(tile, conf=request.conf, iou=request.iou),
+                    predict_for_module,
                     InferenceConfig(mode=mode, tile_width=tile_width, tile_height=tile_height,
                                     overlap_fraction=overlap, conf_thresh=request.conf,
                                     iou_thresh=request.iou, raw_batch_size=raw_batch_size,
                                     raw_workers=raw_workers, tile_batch_size=tile_batch_size),
                     progress_callback=report_progress,
-                    batch_detector_fn=lambda images: adapter.predict_batch(
-                        images, conf=request.conf, iou=request.iou
-                    ),
+                    batch_detector_fn=predict_batch_for_module,
                     cancel_check=cancellation_requested,
                 )
                 results = []
@@ -2510,6 +2871,10 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                     image_source_results = list(results)
                 else:
                     raise ValueError(f"Unsupported inference mode: {mode}")
+
+                stage_telemetry = phase_telemetry.finish()
+                worker_progress["stage_telemetry"] = stage_telemetry
+                _job_update(job_id, progress=dict(worker_progress))
 
                 class_entries = [cmap.model_by_index[i] for i in sorted(cmap.model_by_index)]
                 assets = [_asset_result_payload(i, result, class_entries, job_id) for i, result in enumerate(results, start=1)]
@@ -2657,6 +3022,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                                     "orthomosaic_gap_fill_count": int(fallback.get("orthomosaic_gap_fill_count", 0)) if mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK and 'fallback' in locals() else 0,
                                     "orthomosaic_duplicates_suppressed": int(fallback.get("orthomosaic_duplicates_suppressed", 0)) if mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK and 'fallback' in locals() else 0,
                                     "unmapped_raw_detection_count": int(fallback.get("unmapped_raw_detection_count", 0)) if mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK and 'fallback' in locals() else 0,
+                                    "stage_telemetry": stage_telemetry,
                                     "error": "; ".join(errors) if errors else None}
                 image_zip_descriptor = None
                 image_zip_error = None
@@ -2747,6 +3113,14 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                 # a completed but unrecorded inference run.
                 persisted_count = store.persist_inference_result(job_id, completed_result)
                 completed_result["persisted_detection_count"] = persisted_count
+
+                # Compact only after successful SQLite persistence. Map-space geometry
+                # remains queryable from indexed detection rows; raw-frame polygons move
+                # to an atomic sidecar with an inline fallback on write failure.
+                from .inference_evidence import compact_inference_result
+                completed_result = compact_inference_result(
+                    completed_result, app_home, str(project_id), job_id
+                )
                 _job_update(job_id, status="completed", phase="completed", message="Inference completed.", result=completed_result)
                 cancel_path.unlink(missing_ok=True)
             except InferenceCancelled as exc:
@@ -2899,6 +3273,17 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=f"Unknown inference mode: {request.mode}") from exc
 
+        from .module_types import module_type_warning, normalize_module_type
+        try:
+            module_type = normalize_module_type(request.module_type)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail="Select the PV module technology before inference: poly / crystalline silicon, thin-film, mixed, or other / unknown.",
+            ) from exc
+        request.module_type = module_type
+        module_warning = module_type_warning(module_type)
+
         # Module dimensions are optional in this release; enabled profiles use canonical metres
         # and are normalized before creating a persistent inference run.
         dimension_sets = request.module_dimensions
@@ -2987,11 +3372,24 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                 model_metadata["note"] = "ONNX metadata and 41-class model contract are validated when the inference worker loads the session."
             model_id = store.register_model_version(
                 project["id"], weights.stem, weights,
-                framework=("onnxruntime-yolo26-obb" if model_format == ".onnx" else "ultralytics-yolo26-obb-pt"),
+                framework=("onnxruntime-yolo26-obb" if model_format == ".onnx" else "ultralytics-yolo26-obb"),
                 variant=None, taxonomy_profile=inference_class_map.profile,
                 class_map_sha256=inference_class_map.hash, metadata=model_metadata,
             )
+            from .gsd import compare_gsd, estimate_raster_gsd
+            stored_model = store.get_model_version(model_id) or {}
+            stored_metadata = stored_model.get("metadata") if isinstance(stored_model.get("metadata"), dict) else {}
+            training_gsd = stored_metadata.get("training_gsd")
+            input_gsd = (estimate_raster_gsd(request.asset_path)
+                         if request.asset_path and mode != InferenceMode.STANDALONE_THERMAL_BATCH else None)
+            try:
+                gsd_threshold = float(os.environ.get("SOLARPV_GSD_SCALE_WARNING_FACTOR", "2.0"))
+            except (TypeError, ValueError):
+                gsd_threshold = 2.0
+            gsd_comparison = compare_gsd(input_gsd, training_gsd, threshold_factor=gsd_threshold)
             run_config = {**request.model_dump(), "model_format": model_format.lstrip("."),
+                          "module_type_warning": module_warning,
+                          "gsd_comparison": gsd_comparison,
                           "taxonomy_profile": inference_class_map.profile,
                           "class_map_sha256": inference_class_map.hash,
                           "class_count": len(inference_class_map.model_by_index),
@@ -3017,7 +3415,11 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                              message="Could not create a safe inference worker log directory.",
                              error={"type": type(exc).__name__, "message": str(exc)})
             raise HTTPException(status_code=500, detail=f"Could not create inference worker log directory: {exc}") from exc
-        worker_log_path = worker_log_dir / f"{job_id}.log"
+
+        # The worker is persistent for the lifetime of this API process. Reusing the
+        # child also reuses app.state.inference_adapter_cache, so ONNX/PyTorch model
+        # initialization is paid only for the first job after worker startup.
+        worker_log_path = worker_log_dir / "persistent_worker.log"
         if is_link_or_reparse_point(worker_log_path):
             store.update_job(job_id, status="failed", phase="worker_log_path_failed",
                              message="Inference worker log path is unsafe.", error={"type": "unsafe_log_path"})
@@ -3026,41 +3428,57 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
         package_root = str(Path(__file__).resolve().parent.parent)
         existing_pythonpath = worker_env.get("PYTHONPATH", "")
         worker_env["PYTHONPATH"] = package_root + (os.pathsep + existing_pythonpath if existing_pythonpath else "")
-        try:
+        creationflags = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            if os.name == "nt" else 0
+        )
+
+        def start_persistent_inference_worker():
+            """Start a headless serial worker whose stdin accepts persisted job ids."""
             with worker_log_path.open("ab") as worker_log:
-                creationflags = (
-                    getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-                    if os.name == "nt" else 0
-                )
-                process = subprocess.Popen(
+                child = subprocess.Popen(
                     [sys.executable, "-m", "thermoai.inference_worker",
-                     "--database", str(database_path), "--job-id", job_id],
-                    cwd=package_root, env=worker_env, stdin=subprocess.DEVNULL,
+                     "--database", str(database_path), "--serve"],
+                    cwd=package_root, env=worker_env, stdin=subprocess.PIPE,
                     stdout=worker_log, stderr=subprocess.STDOUT, close_fds=True,
                     creationflags=creationflags, start_new_session=(os.name != "nt"),
+                    text=True, encoding="utf-8", bufsize=1,
                 )
-        except OSError as exc:
+            return child
+
+        channel = getattr(app.state, "inference_worker_channel", None)
+        if channel is None:
+            channel = PersistentWorkerChannel(start_persistent_inference_worker,
+                                              lock=app.state.inference_worker_lock)
+            app.state.inference_worker_channel = channel
+
+        try:
+            process = channel.dispatch(job_id)
+            app.state.inference_worker_process = process
+        except (OSError, BrokenPipeError) as exc:
+            # A broken warm process is discarded. The active job is not silently
+            # retried: the supervisor will persist a clear start/dispatch failure.
+            failed_worker = channel.process
+            if failed_worker is not None:
+                channel.discard(failed_worker)
+            app.state.inference_worker_process = None
             store.update_job(job_id, status="failed", phase="worker_start_failed",
-                             message="Could not start the isolated inference worker.",
+                             message="Could not dispatch the job to the persistent inference worker.",
                              error={"type": type(exc).__name__, "message": str(exc)})
-            raise HTTPException(status_code=500, detail=f"Could not start inference worker: {exc}") from exc
+            raise HTTPException(status_code=500, detail=f"Could not start/dispatch inference worker: {exc}") from exc
+
         try:
             store.attach_worker_process(
                 job_id, "inference_process", process.pid, process_identity_for_pid(process.pid),
-                metadata={"worker_log": str(worker_log_path),
+                metadata={"worker_log": str(worker_log_path), "worker_mode": "persistent_headless",
                           "cancel_file": str(app_home / "cache" / "inference_workers" / f"{job_id}.cancel")},
             )
         except Exception as exc:
-            # A child must never be orphaned when its PID cannot be durably attached.
-            try:
-                process.terminate()
-                process.wait(timeout=10)
-            except Exception:
-                try:
-                    process.kill()
-                    process.wait(timeout=5)
-                except Exception:
-                    logging.exception("Could not stop unattached inference worker %s", process.pid)
+            # Do not leave a command running when its persistent process cannot be
+            # durably identified in SQLite; terminate and let the next request start
+            # a fresh worker after this job is marked failed.
+            channel.discard(process)
+            app.state.inference_worker_process = None
             try:
                 store.update_job(job_id, status="failed", phase="worker_attach_failed",
                                  message="Could not attach the inference worker to its persistent job record.",
@@ -3072,22 +3490,26 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
             app.state.inference_processes[job_id] = process
 
         def supervise_inference_worker() -> None:
-            exit_code = None
             try:
-                exit_code = process.wait()
-                latest = store.get_job_status(job_id)
-                if latest and latest.get("status") in {"queued", "running"}:
-                    if exit_code == 0 and latest.get("phase") == "cancelling":
-                        store.update_job(job_id, status="cancelled", phase="cancelled",
-                                         message="Inference worker stopped after a cancellation request.")
-                    else:
-                        detail = (f"Inference worker exited unexpectedly with code {exit_code}."
-                                  if exit_code is not None else "Inference worker exited without a recorded exit code.")
-                        store.update_job(job_id, status="failed", phase="worker_exit", message=detail,
-                                         error={"type": "worker_exit", "exit_code": exit_code,
-                                                 "log_path": str(worker_log_path)})
+                while True:
+                    latest = store.get_job_status(job_id)
+                    if latest is None or latest.get("status") not in {"queued", "running"}:
+                        break
+                    exit_code = process.poll()
+                    if exit_code is not None:
+                        cancelling = latest.get("phase") == "cancelling"
+                        store.update_job(
+                            job_id, status="cancelled" if cancelling else "failed",
+                            phase="cancelled" if cancelling else "worker_exit",
+                            message=("Inference worker exited after a cancellation request." if cancelling else
+                                     f"Persistent inference worker exited unexpectedly with code {exit_code}."),
+                            error=None if cancelling else {"type": "worker_exit", "exit_code": exit_code,
+                                                             "log_path": str(worker_log_path)},
+                        )
+                        break
+                    time.sleep(0.25)
             except Exception:
-                logging.exception("Could not supervise inference worker %s", job_id)
+                logging.exception("Could not supervise persistent inference worker job %s", job_id)
                 try:
                     latest = store.get_job_status(job_id)
                     if latest and latest.get("status") in {"queued", "running"}:
@@ -3106,17 +3528,42 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                     logging.warning("Could not remove inference cancellation marker for %s", job_id, exc_info=True)
                 with app.state.inference_processes_lock:
                     app.state.inference_processes.pop(job_id, None)
+                # A dead process must not remain cached; a live one stays warm for
+                # the next job and is closed by the app shutdown hook.
+                if process.poll() is not None:
+                    channel.clear_if_exited(process)
+                    if app.state.inference_worker_process is process:
+                        app.state.inference_worker_process = None
 
         threading.Thread(target=supervise_inference_worker, daemon=True,
                          name=f"inference-supervisor-{job_id[:8]}").start()
         return {"job_id": job_id, "run_id": run_id, "project_id": project["id"], "model_id": model_id,
-                "worker_pid": process.pid, "status": "queued"}
+                "worker_pid": process.pid, "status": "queued", "worker_mode": "persistent_headless",
+                "gsd_comparison": gsd_comparison}
+
+    @app.get("/api/v1/detect/{job_id}/summary")
+    def get_detection_job_summary(job_id: str) -> dict[str, Any]:
+        """Return a compact review bootstrap payload without detection polygons."""
+        persisted = store.get_job_summary(job_id)
+        if persisted is None or persisted.get("kind") != "inference":
+            raise HTTPException(status_code=404, detail="Inference job not found.")
+        return persisted
 
     @app.get("/api/v1/detect/{job_id}")
     def get_detection_job(job_id: str) -> dict[str, Any]:
         persisted = store.get_job(job_id)
         if persisted is None or persisted.get("kind") != "inference":
             raise HTTPException(status_code=404, detail="Inference job not found.")
+        result = persisted.get("result")
+        if isinstance(result, dict) and result.get("image_detection_evidence_ref") and not result.get("image_detection_assets"):
+            try:
+                from .inference_evidence import read_image_detection_evidence
+                result["image_detection_assets"] = read_image_detection_evidence(
+                    app_home, str(persisted.get("project_id") or ""), job_id,
+                    str(result["image_detection_evidence_ref"]),
+                )
+            except Exception as evidence_exc:
+                raise HTTPException(status_code=409, detail=f"Source-image evidence could not be restored: {evidence_exc}") from evidence_exc
         return persisted
 
     @app.get("/api/v1/detect/{job_id}/status")
@@ -3131,7 +3578,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                                  descriptor: dict[str, Any] | None = None,
                                  error: str | None = None) -> dict[str, Any]:
         """Persist reviewed-ZIP lifecycle without changing the inference job's terminal status."""
-        current = store.get_job(job_id)
+        current = store.get_job_summary(job_id)
         if current is None or current.get("kind") != "inference":
             raise StoreError("Inference job disappeared while refreshing its reviewed image ZIP.")
         result = dict(current.get("result") or {})
@@ -3154,7 +3601,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
         from .config import load_class_map
         from .export import ExportError, create_image_detection_zip
 
-        job = store.get_job(job_id)
+        job = store.get_job_summary(job_id)
         if job is None or job.get("kind") != "inference":
             raise StoreError("Inference job not found.")
         if job.get("status") != "completed" or not isinstance(job.get("result"), dict):
@@ -3163,6 +3610,16 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
         image_assets = result.get("image_detection_assets")
         source_root_value = result.get("image_zip_source_root")
         metadata = dict(result.get("image_zip_metadata") or {})
+        if not isinstance(image_assets, list) or not image_assets:
+            evidence_ref = result.get("image_detection_evidence_ref")
+            if evidence_ref:
+                try:
+                    from .inference_evidence import read_image_detection_evidence
+                    image_assets = read_image_detection_evidence(
+                        app_home, str(job.get("project_id") or ""), job_id, str(evidence_ref)
+                    )
+                except Exception as evidence_exc:
+                    raise StoreError(f"Persisted source-image evidence is unavailable: {evidence_exc}") from evidence_exc
         if not isinstance(image_assets, list) or not image_assets or not source_root_value:
             raise StoreError("This inference run has no persisted source-image evidence for ZIP regeneration.")
         detections = {item["id"]: item for item in store.list_detections(
@@ -3242,7 +3699,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
             "file_size_bytes": archive_result["file_size_bytes"],
             "reviewed": True, "excluded_detection_count": excluded_count,
         }
-        latest = store.get_job(job_id)
+        latest = store.get_job_summary(job_id)
         if latest is None:
             raise StoreError("Inference job disappeared before reviewed ZIP completion could be recorded.")
         latest_result = dict(latest.get("result") or {})
@@ -3275,15 +3732,18 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
     @app.post("/api/v1/detect/{job_id}/refresh-image-zip", status_code=202)
     def refresh_reviewed_image_detection_zip(job_id: str) -> dict[str, Any]:
         """Queue an updated reviewed-image ZIP and return immediately."""
-        job = store.get_job(job_id)
+        job = store.get_job_summary(job_id)
         if job is None or job.get("kind") != "inference":
             raise HTTPException(status_code=404, detail="Inference job not found.")
         if job.get("status") != "completed" or not isinstance(job.get("result"), dict):
             raise HTTPException(status_code=409, detail="The reviewed image ZIP is available after inference completes.")
         image_assets = job["result"].get("image_detection_assets")
+        evidence_ref = job["result"].get("image_detection_evidence_ref")
         source_root_value = job["result"].get("image_zip_source_root")
-        if not isinstance(image_assets, list) or not image_assets or not source_root_value:
+        if (not isinstance(image_assets, list) or not image_assets) and not evidence_ref:
             raise HTTPException(status_code=409, detail="This inference run has no persisted source-image evidence for ZIP regeneration.")
+        if not source_root_value:
+            raise HTTPException(status_code=409, detail="This inference run has no source folder for ZIP regeneration.")
         with app.state.review_zip_tasks_lock:
             active = app.state.review_zip_tasks.get(job_id)
             if active:
@@ -3420,6 +3880,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                 "multiple_module_dimensions": bool(request_record.get("multiple_module_dimensions", False)),
                 "module_dimensions": request_record.get("module_dimensions", []) or [],
                 "module_dimension_unit": "m",
+                "module_type": request_record.get("module_type", "other"),
+                "module_type_warning": request_record.get("module_type_warning"),
                 "module_association_enabled": bool(request_record.get("module_footprints_path")),
                 "module_footprints_source": (Path(request_record["module_footprints_path"]).name
                                              if request_record.get("module_footprints_path") else None),
@@ -3452,18 +3914,18 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
         return payload
 
 
-    def execute_persisted_inference_job(job_id: str) -> None:
-        """Reload an inference request from SQLite and execute it in this worker process."""
-        item = store.get_job(job_id)
-        if item is None or item.get("kind") != "inference":
-            raise RuntimeError(f"Inference job {job_id} was not found in the database.")
-        request = DetectRequest.model_validate(item.get("request") or {})
-        from .inference import InferenceMode
-        mode = InferenceMode(request.mode)
-        raw_paths = _raw_image_paths(request.raw_folder_path) if request.raw_folder_path else []
-        _run_detection_job(job_id, request, mode, raw_paths)
+    from .inference import InferenceMode
+    from .inference_service import InferenceExecutionService
 
-    app.state.execute_persisted_inference_job = execute_persisted_inference_job
+    inference_execution_service = InferenceExecutionService(
+        store=store,
+        request_model=DetectRequest,
+        mode_type=InferenceMode,
+        raw_image_paths=_raw_image_paths,
+        run_detection_job=_run_detection_job,
+    )
+    app.state.inference_service = inference_execution_service
+    app.state.execute_persisted_inference_job = inference_execution_service.execute
     app.state.training_executor = start_training
 
     # Jobs retained across an API restart no longer have their original
@@ -3514,8 +3976,34 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
         )
         app.state.worker_reaper_thread.start()
 
+    # A startup-only sweep avoids racing active exporters/trainers while keeping
+    # abandoned generated artifacts from accumulating after process crashes.
+    if not worker_mode and recover_jobs:
+        try:
+            from .retention import cleanup_managed_artifacts
+
+            virtual_days = int(os.environ.get("SOLARPV_VIRTUAL_MERGE_RETENTION_DAYS", "14"))
+            reviewed_days = int(os.environ.get("SOLARPV_REVIEWED_ZIP_RETENTION_DAYS", "30"))
+            app.state.managed_retention_report = cleanup_managed_artifacts(
+                app_home, store, virtual_merge_retention_days=virtual_days,
+                reviewed_zip_retention_days=reviewed_days,
+            )
+            logging.info("Managed artifact retention completed: %s", app.state.managed_retention_report)
+        except Exception:
+            # Retention is maintenance only: malformed configuration or a database
+            # read failure must never prevent the local inspection app from starting.
+            app.state.managed_retention_report = {"aborted": True, "removed_count": 0}
+            logging.exception("Managed artifact retention failed; existing artifacts were preserved")
+
     @app.on_event("shutdown")
     def stop_background_supervisors() -> None:
         app.state.worker_reaper_stop.set()
+        # Closing stdin sends EOF to the persistent child. If a job is active,
+        # it finishes normally before the child reads EOF and exits; do not hard-kill
+        # a long production inference merely because the API is shutting down.
+        channel = getattr(app.state, "inference_worker_channel", None)
+        if channel is not None:
+            channel.stop(grace_seconds=2.0)
+        app.state.inference_worker_process = None
 
     return app

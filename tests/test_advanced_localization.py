@@ -144,3 +144,39 @@ def test_registration_rejects_crs_mismatch(tmp_path: Path):
         assert "does not match" in str(exc)
     else:
         raise AssertionError("A mismatched CRS must not be accepted as a geographic anchor")
+
+
+def test_registrar_overview_is_initialized_once_under_concurrent_access(monkeypatch):
+    import threading
+    import time
+    from thermoai.photo_registration import OrthomosaicRegistrar
+    import thermoai.photo_registration as registration
+
+    registrar = object.__new__(OrthomosaicRegistrar)
+    registrar._overview = None
+    registrar._overview_features = None
+    registrar._overview_lock = threading.Lock()
+    registrar.width = 100
+    registrar.height = 80
+    registrar.max_overview_dimension = 4096
+    reads = []
+    feature_calls = []
+
+    def read_raster(*_args):
+        reads.append(1)
+        time.sleep(0.01)
+        return (np.zeros((8, 10, 3), dtype=np.uint8), 10.0, 10.0)
+
+    monkeypatch.setattr(registrar, "_read_raster", read_raster)
+    monkeypatch.setattr(registration, "_extract_sift_features", lambda _image: feature_calls.append(1) or object())
+
+    results = []
+    threads = [threading.Thread(target=lambda: results.append(registrar._overview_image())) for _ in range(6)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=2)
+
+    assert len(results) == 6
+    assert len(reads) == 1
+    assert len(feature_calls) == 1

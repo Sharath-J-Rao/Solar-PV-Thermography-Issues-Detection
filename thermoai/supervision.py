@@ -67,6 +67,17 @@ def validate_manifest_payload(
     group_class_names = manifest.get("group_class_names")
     if group_class_names is not None and not isinstance(group_class_names, dict):
         raise SupervisionManifestError("Supervision manifest 'group_class_names' must be an object when present")
+    group_module_types = manifest.get("group_module_types")
+    if group_module_types is not None:
+        if not isinstance(group_module_types, dict):
+            raise SupervisionManifestError("Supervision manifest 'group_module_types' must be an object when present")
+        if set(group_module_types) != set(group_masks):
+            raise SupervisionManifestError("Supervision manifest module-type groups must exactly match group_masks")
+        for group_id, module_type in group_module_types.items():
+            if module_type not in {"crystalline_silicon", "thin_film", "other", "all"}:
+                raise SupervisionManifestError(
+                    f"Supervision group {group_id!r} has unsupported module type {module_type!r}"
+                )
     for group_id, raw_mask in group_masks.items():
         if not isinstance(group_id, str) or not group_id.strip():
             raise SupervisionManifestError("Supervision manifest contains an empty group identifier")

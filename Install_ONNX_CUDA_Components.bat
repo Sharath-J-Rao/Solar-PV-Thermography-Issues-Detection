@@ -1,0 +1,59 @@
+@echo off
+setlocal EnableExtensions
+title Install Solar PV ONNX CUDA Runtime v2.1.10.43
+for %%I in ("%~dp0.") do set "APP_ROOT=%%~fI"
+cd /d "%APP_ROOT%"
+set "STATE_DIR=%LOCALAPPDATA%\SolarPV_Thermography_AI"
+set "APP_VERSION=2.1.10.43"
+set "VERSION_STATE_DIR=%STATE_DIR%\versions\%APP_VERSION%"
+set "STATE_FILE=%VERSION_STATE_DIR%\installation_path.txt"
+set "LEGACY_STATE_FILE=%STATE_DIR%\installation_path.txt"
+if not exist "%VERSION_STATE_DIR%" mkdir "%VERSION_STATE_DIR%" >nul 2>nul
+set "RESOLVED_PATH_FILE=%TEMP%\solarpv_cuda_path_%RANDOM%_%RANDOM%.txt"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%APP_ROOT%\Resolve_Application_Folder.ps1" -StateDir "%STATE_DIR%" -VersionStateFile "%STATE_FILE%" -LegacyStateFile "%LEGACY_STATE_FILE%" -DefaultPath "%USERPROFILE%\Documents\SolarPV_Thermography_AI" -OutputFile "%RESOLVED_PATH_FILE%"
+if errorlevel 1 goto :pathfail
+if not exist "%RESOLVED_PATH_FILE%" goto :pathfail
+set /p "INSTALL_DIR="<"%RESOLVED_PATH_FILE%"
+del /q "%RESOLVED_PATH_FILE%" >nul 2>nul
+if not defined INSTALL_DIR goto :pathfail
+if not exist "%INSTALL_DIR%\venv\Scripts\python.exe" goto :venvfail
+if not exist "%INSTALL_DIR%\logs" mkdir "%INSTALL_DIR%\logs" >nul 2>nul
+set "PYTHON=%INSTALL_DIR%\venv\Scripts\python.exe"
+echo This optional profile replaces CPU/DirectML ONNX Runtime with the NVIDIA CUDA build.
+echo TensorRT is NOT installed by this script and remains a separate optional future integration.
+echo Confirm a compatible NVIDIA driver and CUDA/cuDNN runtime environment is present.
+choice /C YN /M "Install NVIDIA CUDA ONNX Runtime"
+if errorlevel 2 exit /b 0
+"%PYTHON%" -m pip uninstall -y onnxruntime onnxruntime-gpu onnxruntime-directml
+if errorlevel 1 goto :installfail
+"%PYTHON%" -m pip install -e "%APP_ROOT%[cuda]" --disable-pip-version-check --no-input --progress-bar on --log "%INSTALL_DIR%\logs\cuda_install.log"
+if errorlevel 1 goto :installfail
+"%PYTHON%" -m pip check
+if errorlevel 1 goto :installfail
+"%PYTHON%" -c "import onnxruntime as ort; p=ort.get_available_providers(); print('Available ONNX providers:',p); raise SystemExit(0 if 'CUDAExecutionProvider' in p and 'CPUExecutionProvider' in p else 1)"
+if errorlevel 1 goto :providerfail
+echo.
+echo CUDAExecutionProvider detected. Select CUDAExecutionProvider under Global Settings.
+echo Validate CPU/CUDA numerical parity on representative images and the target GPU before production use.
+echo TensorRT remains optional and has not been installed.
+echo Log: %INSTALL_DIR%\logs\cuda_install.log
+pause
+exit /b 0
+:pathfail
+echo Could not resolve the permanent application folder.
+pause
+exit /b 1
+:venvfail
+echo Launch the application once to create its private Python environment.
+pause
+exit /b 1
+:providerfail
+echo The CUDA provider was not detected. CPU inference may remain available if ONNX Runtime installed correctly.
+echo Review the NVIDIA driver/CUDA/cuDNN requirements and: %INSTALL_DIR%\logs\cuda_install.log
+pause
+exit /b 1
+:installfail
+echo CUDA ONNX Runtime installation or dependency verification failed.
+echo Review: %INSTALL_DIR%\logs\cuda_install.log
+pause
+exit /b 1

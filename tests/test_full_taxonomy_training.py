@@ -68,6 +68,53 @@ def test_virtual_merge_uses_all_classes_and_stratifies_each_source(tmp_path: Pat
     assert all(Path(path).is_file() for path in Path(result["train_list"]).read_text().splitlines())
 
 
+def test_poly_and_thin_film_sources_receive_distinct_supervision_masks(tmp_path: Path) -> None:
+    taxonomy = load_annotation_classes()
+    names = [item["name"] for item in sorted(taxonomy["classes"], key=lambda item: item["class_id"])]
+    parent = tmp_path / "Training Data" / "Datasets"
+    _write_dataset(parent / "poly" / "poly_site", names, "poly")
+    _write_dataset(parent / "thin_film" / "thin_site", names, "thin")
+
+    result = prepare_virtual_dataset(parent, tmp_path / "cache", validation_fraction=0.25, seed=19)
+    manifest = json.loads(Path(result["supervision_manifest"]).read_text(encoding="utf-8"))
+    groups_by_type = {
+        module_type: {group_id for group_id, value in manifest["group_module_types"].items() if value == module_type}
+        for module_type in ("crystalline_silicon", "thin_film")
+    }
+
+    assert groups_by_type["crystalline_silicon"]
+    assert groups_by_type["thin_film"]
+    assert groups_by_type["crystalline_silicon"].isdisjoint(groups_by_type["thin_film"])
+    assert all(
+        Path(source["dataset"]).parent.name in {"poly", "thin_film"}
+        for source in manifest["source_folders"]
+    )
+
+
+
+def test_virtual_training_manifest_aggregates_verified_source_gsd(tmp_path: Path) -> None:
+    taxonomy = load_annotation_classes()
+    names = [item["name"] for item in sorted(taxonomy["classes"], key=lambda item: item["class_id"])]
+    parent = tmp_path / "datasets"
+    for folder, tag, gsd in (("site_a", "a", 0.04), ("site_b", "b", 0.08)):
+        dataset = parent / folder
+        _write_dataset(dataset, names, tag)
+        data_yaml = dataset / "data.yaml"
+        config = yaml.safe_load(data_yaml.read_text(encoding="utf-8"))
+        config["solar_pv_gsd"] = {
+            "x_m_per_px": gsd, "y_m_per_px": gsd,
+            "mean_m_per_px": gsd, "method": "test_metadata",
+        }
+        data_yaml.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+
+    result = prepare_virtual_dataset(parent, tmp_path / "cache", validation_fraction=0.25, seed=31)
+    manifest = json.loads((Path(result["dataset_dir"]) / "dataset_manifest.json").read_text(encoding="utf-8"))
+
+    assert result["training_gsd"]["source_count"] == 2
+    assert result["training_gsd"]["median_m_per_px"] == pytest.approx(0.06)
+    assert manifest["training_gsd"]["median_m_per_px"] == pytest.approx(0.06)
+
+
 def test_virtual_merge_rejects_full_taxonomy_in_different_order(tmp_path: Path) -> None:
     taxonomy = load_annotation_classes()
     names = [item["name"] for item in sorted(taxonomy["classes"], key=lambda item: item["class_id"])]
@@ -198,3 +245,25 @@ def test_default_tile_profile_is_640x512_and_yolo_canvas_is_1024() -> None:
     params = inspect.signature(build_dataset_from_geojson).parameters
     assert params["tile_width"].default == 640
     assert params["tile_height"].default == 512
+
+
+def test_virtual_dataset_disk_preflight_rejects_before_creating_cache(tmp_path: Path, monkeypatch) -> None:
+    from thermoai.storage_guard import InsufficientDiskSpace
+
+    taxonomy = load_annotation_classes()
+    names = [item["name"] for item in sorted(taxonomy["classes"], key=lambda item: item["class_id"])]
+    parent = tmp_path / "datasets"
+    _write_dataset(parent / "site_a", names, "a", count=4)
+    negative = tmp_path / "negative.png"
+    negative.write_bytes(b"curated negative background image")
+    output = tmp_path / "cache"
+
+    def reject_low_space(*_args, **_kwargs):
+        raise InsufficientDiskSpace("Insufficient disk space for training dataset preparation")
+
+    monkeypatch.setattr("thermoai.storage_guard.require_disk_space", reject_low_space)
+    with pytest.raises(TrainingDataError, match="Insufficient disk space"):
+        prepare_virtual_dataset(
+            parent, output, negative_samples=[{"path": str(negative), "category": "tracker_shadow"}],
+        )
+    assert not output.exists()

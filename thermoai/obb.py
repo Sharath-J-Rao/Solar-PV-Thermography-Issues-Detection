@@ -185,6 +185,40 @@ class OBBDetection:
     source_detection_id: str | None = None
     # Additional raw-frame observations represented by one deduplicated map box.
     source_detection_aliases: tuple[str, ...] = ()
+    # Optional trusted per-view score in [0, 1]; None preserves confidence-only NMS.
+    view_weight: float | None = None
+
+
+def pose_view_weight(
+    off_nadir_angle_deg: float | None,
+    raw_polygon: Iterable[Iterable[float]],
+    image_width: int | None,
+    image_height: int | None,
+) -> float | None:
+    """Compute a conservative view score from an explicit off-nadir angle.
+
+    No yaw/pitch inference is attempted. The outer 10% image margin receives a
+    0.5 centre penalty, following the production roadmap's nadir/centre preference.
+    Missing or invalid camera metadata returns None so legacy NMS is unchanged.
+    """
+    if off_nadir_angle_deg is None or image_width is None or image_height is None:
+        return None
+    try:
+        angle = float(off_nadir_angle_deg)
+        width, height = int(image_width), int(image_height)
+        points = np.asarray(list(raw_polygon), dtype=float)
+        if (not math.isfinite(angle) or not 0.0 <= angle <= 90.0 or width <= 0 or height <= 0
+                or points.ndim != 2 or points.shape[1] != 2 or len(points) < 3
+                or not np.isfinite(points).all()):
+            return None
+        cx, cy = points.mean(axis=0)
+        edge_margin = 0.10
+        at_edge = (cx < width * edge_margin or cx > width * (1.0 - edge_margin)
+                   or cy < height * edge_margin or cy > height * (1.0 - edge_margin))
+        center_weight = 0.5 if at_edge else 1.0
+        return float(max(0.0, min(1.0, math.cos(math.radians(angle)) ** 2 * center_weight)))
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def deduplicate_detections(
@@ -261,7 +295,14 @@ def deduplicate_tile_detections(
         metadata.append((float(centroid.x), float(centroid.y), math.sqrt(float(poly.area))))
 
     tree, identity_map, wkb_map, tree_indices = _spatial_index(polygons)
-    order = sorted(range(len(valid_items)), key=lambda index: (-valid_items[index].confidence, index))
+    def priority(index: int) -> tuple[float, int]:
+        detection = valid_items[index]
+        weight = detection.view_weight
+        if weight is None or not math.isfinite(float(weight)) or not 0.0 <= float(weight) <= 1.0:
+            weight = 1.0
+        return (-float(detection.confidence) * float(weight), index)
+
+    order = sorted(range(len(valid_items)), key=priority)
     kept: list[OBBDetection] = []
     kept_polygons: list[Polygon] = []
     kept_metadata: list[tuple[float, float, float]] = []

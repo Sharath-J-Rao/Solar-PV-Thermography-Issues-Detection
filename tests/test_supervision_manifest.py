@@ -13,6 +13,7 @@ from thermoai.supervision import (
     validate_manifest_payload,
     validate_training_artifacts,
 )
+from thermoai.training import folder_supervision_group_id
 
 
 @pytest.fixture()
@@ -39,6 +40,15 @@ def test_valid_manifest_has_consistent_class_masks(canonical_names: list[str]) -
     result = validate_manifest_payload(_payload(canonical_names), expected_names=canonical_names)
     assert result["class_count"] == 41
     assert result["group_masks"]["mask_a"] == [0, 3, 7]
+
+
+def test_same_mask_has_distinct_augmentation_groups_for_poly_and_thin_film() -> None:
+    mask = [0, 3, 7]
+    poly_group = folder_supervision_group_id("crystalline_silicon", mask)
+    thin_film_group = folder_supervision_group_id("thin_film", mask)
+    assert poly_group != thin_film_group
+    assert poly_group.startswith("crystalline_silicon_mask_")
+    assert thin_film_group.startswith("thin_film_mask_")
 
 
 @pytest.mark.parametrize("mutate, message", [

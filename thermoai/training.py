@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from .filesystem import normalized_path_key as _path_key
+from .module_types import MODULE_TYPE_EXCLUDED_CLASS_NAMES, module_type_folder_name, normalize_module_type
 
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
@@ -341,9 +342,58 @@ def _known_absent_indices(config: dict[str, Any], names: list[str], yaml_path: P
     return sorted(resolved)
 
 
+def _source_module_type(config: dict[str, Any], yaml_path: Path) -> str:
+    """Read or safely infer module type from explicit metadata / technology folder ancestry."""
+    explicit = config.get("module_type")
+    inferred: set[str] = set()
+    for parent in list(yaml_path.resolve().parents)[:8]:
+        try:
+            candidate = normalize_module_type(parent.name, allow_mixed=True)
+        except ValueError:
+            continue
+        if candidate in {"crystalline_silicon", "thin_film", "mixed"}:
+            inferred.add(candidate)
+    if len(inferred) > 1:
+        raise TrainingDataError(
+            f"Dataset {yaml_path.parent} is nested under conflicting module-technology folders. "
+            "Keep poly and thin-film datasets in separate subfolders."
+        )
+    folder_type = next(iter(inferred)) if inferred else None
+    if folder_type == "mixed":
+        raise TrainingDataError(
+            f"Dataset {yaml_path.parent} is marked as mixed technology. Split its labels into separate poly "
+            "and thin_film dataset folders before training; mixed is an inference-only selection."
+        )
+    if explicit not in (None, ""):
+        try:
+            module_type = normalize_module_type(str(explicit), allow_mixed=False)
+        except ValueError as exc:
+            raise TrainingDataError(f"Invalid module_type in {yaml_path}: {exc}") from exc
+        if folder_type and module_type != folder_type:
+            raise TrainingDataError(
+                f"Dataset metadata in {yaml_path} declares {module_type}, but its parent folder identifies "
+                f"{folder_type}. Move the dataset into the matching technology folder or correct its metadata."
+            )
+        return module_type
+    if folder_type:
+        return folder_type
+    return "other"
+
+
+def folder_supervision_group_id(module_type: str, active_classes: list[int] | tuple[int, ...]) -> str:
+    """Generate a stable augmentation group key that cannot cross module technologies."""
+    normalized_type = normalize_module_type(module_type, allow_mixed=False)
+    material = f"{normalized_type}|" + ",".join(str(int(item)) for item in active_classes)
+    digest = hashlib.sha256(material.encode("ascii")).hexdigest()[:12]
+    return f"{normalized_type}_mask_{digest}"
+
+
 def _load_source(yaml_path: Path) -> dict[str, Any]:
     config = _safe_yaml_load(yaml_path)
+    from .gsd import load_dataset_gsd
+    source_gsd = load_dataset_gsd(yaml_path, config)
     names = _class_names(config, yaml_path)
+    module_type = _source_module_type(config, yaml_path)
     root = _dataset_root(config, yaml_path)
     paths = _expand_image_entry(config.get("train"), root) + _expand_image_entry(config.get("val"), root)
     if not paths and (root / "images").is_dir():
@@ -410,11 +460,21 @@ def _load_source(yaml_path: Path) -> dict[str, Any]:
             if fields and not fields[0].startswith("#"):
                 classes_present.add(int(fields[0]))
     known_absent = set(_known_absent_indices(config, names, yaml_path))
+    index_by_name = {name: index for index, name in enumerate(names)}
+    technology_absent_names = MODULE_TYPE_EXCLUDED_CLASS_NAMES[module_type]
+    missing_technology_names = technology_absent_names.difference(index_by_name)
+    if missing_technology_names:
+        raise TrainingDataError(
+            f"The canonical training taxonomy is missing technology-inapplicable classes for {module_type}: "
+            + ", ".join(sorted(missing_technology_names))
+        )
+    known_absent.update(index_by_name[name] for name in technology_absent_names)
     overlap = classes_present & known_absent
     if overlap:
         conflict_names = [names[index] for index in sorted(overlap)]
         raise TrainingDataError(
-            f"Dataset folder {yaml_path.parent} marks classes both present and confirmed absent: {conflict_names}"
+            f"Dataset folder {yaml_path.parent} ({module_type}) marks classes both present and confirmed absent: {conflict_names}. "
+            "Check the selected module technology and source labels; do not combine technologies in one dataset folder."
         )
     folder_known_classes = sorted(classes_present | known_absent)
     if not folder_known_classes:
@@ -423,8 +483,10 @@ def _load_source(yaml_path: Path) -> dict[str, Any]:
     return {
         "yaml_path": yaml_path,
         "dataset_dir": yaml_path.parent,
+        "gsd": source_gsd,
         "names": names,
         "images": images,
+        "module_type": module_type,
         "training_only": bool(config.get("training_only", False)),
         "reviewed_missed_issues": bool(config.get("reviewed_missed_issues", False)),
         "classes_present": sorted(classes_present),
@@ -636,6 +698,7 @@ def prepare_virtual_dataset(
     image_groups: dict[str, str] = {}
     group_masks: dict[str, list[int]] = {}
     group_labels: dict[str, list[str]] = {}
+    group_module_types: dict[str, str] = {}
     source_group_records: list[dict[str, Any]] = []
 
     # Resolve duplicate source-image paths once, before choosing a split strategy.
@@ -656,10 +719,11 @@ def prepare_virtual_dataset(
     for source_index, source in enumerate(sources):
         active_classes = list(source["folder_known_classes"])
         # Equal masks share an augmentation group; dissimilar masks never share Mosaic/MixUp sources.
-        group_hash = hashlib.sha256(",".join(str(item) for item in active_classes).encode("ascii")).hexdigest()[:12]
-        group_id = f"mask_{group_hash}"
+        module_type = str(source.get("module_type") or "other")
+        group_id = folder_supervision_group_id(module_type, active_classes)
         group_masks[group_id] = active_classes
         group_labels[group_id] = [source["names"][index] for index in active_classes]
+        group_module_types[group_id] = module_type
         for image in source["images"]:
             key = _path_key(image)
             existing = image_groups.get(key)
@@ -705,6 +769,8 @@ def prepare_virtual_dataset(
         source_summaries.append({
             "dataset": str(source["dataset_dir"]),
             "yaml": str(source["yaml_path"]),
+            "module_type": module_type,
+            "gsd": source.get("gsd"),
             "images": len(images),
             "training_only": bool(source.get("training_only", False)),
             "reviewed_missed_issues": bool(source.get("reviewed_missed_issues", False)),
@@ -732,6 +798,7 @@ def prepare_virtual_dataset(
             "dataset": str(source["dataset_dir"]),
             "yaml": str(source["yaml_path"]),
             "supervision_group": group_id,
+            "module_type": module_type,
             "active_class_indices": active_classes,
             "active_classes": [source["names"][index] for index in active_classes],
             "split": split_label,
@@ -740,6 +807,9 @@ def prepare_virtual_dataset(
 
     if not train_images or not val_images:
         raise TrainingDataError("The combined dataset did not produce both training and validation images")
+
+    from .gsd import summarize_training_gsd
+    training_gsd = summarize_training_gsd(sources)
 
     # Deduplicate curated background images by source path and content hash.
     negative_records: list[dict[str, Any]] = []
@@ -788,6 +858,26 @@ def prepare_virtual_dataset(
                                  "source": str(sample.get("source", source_image.parent)), "sha256": digest})
 
     out_base = Path(output_root).expanduser().resolve()
+    # Curated negatives are copied into the temporary virtual dataset. Estimate
+    # those copies before creating output folders so low-disk failures are early
+    # and leave no half-built cache behind. Positive sources remain in place.
+    staged_bytes = sum(int(record["source_path"].stat().st_size) for record in negative_records)
+    metadata_overhead = 2 * 1024 * 1024 + 4096 * len(negative_records)
+    required_stage_bytes = staged_bytes + metadata_overhead
+    try:
+        from .storage_guard import require_disk_space
+
+        raw_reserve = os.environ.get("SOLARPV_TRAINING_DISK_RESERVE_BYTES", str(256 * 1024 * 1024))
+        try:
+            reserve_bytes = max(0, int(raw_reserve))
+        except (TypeError, ValueError):
+            reserve_bytes = 256 * 1024 * 1024
+        disk_report = require_disk_space(
+            out_base, required_bytes=required_stage_bytes, reserve_bytes=reserve_bytes,
+            purpose="training dataset preparation",
+        )
+    except OSError as exc:
+        raise TrainingDataError(str(exc)) from exc
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
     safe_parent = re.sub(r"[^A-Za-z0-9._-]+", "_", parent.name) or "datasets"
     merged_dir = out_base / f"virtual_merge_{safe_parent}_{stamp}"
@@ -853,6 +943,7 @@ def prepare_virtual_dataset(
     if negative_records:
         group_masks["all_classes_negative"] = list(range(len(canonical_names)))
         group_labels["all_classes_negative"] = list(canonical_names)
+        group_module_types["all_classes_negative"] = "all"
 
     train_file = merged_dir / "train.txt"
     val_file = merged_dir / "val.txt"
@@ -871,6 +962,7 @@ def prepare_virtual_dataset(
         "classes": canonical_names,
         "group_masks": group_masks,
         "group_class_names": group_labels,
+        "group_module_types": group_module_types,
         "image_groups": image_groups,
         "source_folders": source_group_records,
         "negative_group": "all_classes_negative" if negative_records else None,
@@ -878,7 +970,9 @@ def prepare_virtual_dataset(
         "source_folder_split": source_split_details if split_strategy == "source_folder" else None,
         "policy": (
             "Known classes are derived automatically as the union of class indices annotated anywhere in each source "
-            "dataset folder plus data.yaml known_absent_classes. All images and tiles from a folder share that mask. "
+            "dataset folder plus data.yaml known_absent_classes and module-technology exclusions. All images and tiles "
+            "from a folder share that mask. Module technology is included in the augmentation group identity, so "
+            "poly and thin-film sources never share Mosaic/MixUp/CutMix partners even when their masks match. "
             "Registered Negative Samples activate every class. Unlisted classes remain unknown."
         ),
     }
@@ -897,7 +991,13 @@ def prepare_virtual_dataset(
         "source_parent": str(parent),
         "virtual_merge": True,
         "positive_source_images_copied": False,
+        "training_gsd": training_gsd,
         "negative_samples_staged_to_cache": len(negative_records),
+        "disk_space_preflight": {
+            "path": disk_report.path, "free_bytes": disk_report.free_bytes,
+            "estimated_required_bytes": disk_report.required_bytes,
+            "safety_reserve_bytes": disk_report.reserve_bytes,
+        },
         "validation_fraction": float(validation_fraction),
         "seed": int(seed),
         "split_strategy": split_strategy,
@@ -987,6 +1087,7 @@ def prepare_virtual_dataset(
             for (folder, category), count in sorted(negative_source_counts.items())
         ],
         "sources": source_summaries,
+        "training_gsd": training_gsd,
         "seed": int(seed),
         "validation_fraction": float(validation_fraction),
         "split_strategy": split_strategy,

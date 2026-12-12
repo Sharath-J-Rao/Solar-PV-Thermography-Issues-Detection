@@ -82,6 +82,8 @@ def test_area_is_never_computed_in_geographic_crs():
     pts = [[500000,1500000],[500010,1500000],[500010,1500010],[500000,1500010]]
     with pytest.raises(GeoError, match='geographic CRS'):
         polygon_area_m2(pts,'EPSG:4326')
+    with pytest.raises(GeoError, match='projected CRS'):
+        polygon_area_m2(pts,'EPSG:4978')  # geocentric Cartesian CRS is not an area CRS
     assert polygon_area_m2(pts,'EPSG:32643') == pytest.approx(100.0)
 
 

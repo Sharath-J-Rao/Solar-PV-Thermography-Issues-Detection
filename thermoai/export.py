@@ -25,6 +25,7 @@ from shapely.geometry.polygon import orient
 from .config import ClassMap, load_class_map
 from .geo import polygon_area_m2, polygon_to_wgs84
 from .inference import AssetInferenceResult
+from .storage_guard import InsufficientDiskSpace, require_disk_space
 
 DEFAULT_CLASSES_PATH = Path(__file__).resolve().parents[1] / "config" / "classes.json"
 
@@ -1023,6 +1024,32 @@ def create_image_detection_zip(
     """Public API used by the inference worker to build its downloadable image ZIP."""
     archive_path = Path(output_path).expanduser()
     archive_path.parent.mkdir(parents=True, exist_ok=True)
+    # Estimate the temporary rendered copies plus the final ZIP before starting work.
+    # Originals are stored byte-for-byte and a second annotated JPEG is generated.
+    source_bytes = 0
+    for asset in image_assets:
+        if not isinstance(asset, dict) or not asset.get("detections"):
+            continue
+        source_value = str(asset.get("asset_path") or asset.get("path") or "").strip()
+        if not source_value:
+            continue
+        source_candidate = Path(source_value).expanduser()
+        try:
+            if source_candidate.is_file() and not source_candidate.is_symlink():
+                source_bytes += int(source_candidate.stat().st_size)
+        except OSError:
+            # The detailed source validation below reports unavailable evidence.
+            continue
+    estimated_bytes = max(16 * 1024 * 1024, int(source_bytes * 2.25) + 16 * 1024 * 1024)
+    try:
+        reserve_mb = max(0, int(os.environ.get("SOLARPV_EXPORT_DISK_RESERVE_MB", "128")))
+    except ValueError:
+        reserve_mb = 128
+    try:
+        require_disk_space(archive_path.parent, required_bytes=estimated_bytes,
+                           reserve_bytes=reserve_mb * 1024 * 1024, purpose="image-detection ZIP export")
+    except (InsufficientDiskSpace, OSError) as exc:
+        raise ExportError(str(exc)) from exc
     try:
         with tempfile.TemporaryDirectory(prefix=".solarpv_annotated_images_", dir=archive_path.parent) as render_dir:
             return _create_image_detection_zip_impl(

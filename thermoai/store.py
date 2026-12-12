@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from pathlib import Path
 import hashlib
+import base64
 import math
 import json
 import sqlite3
@@ -16,7 +17,7 @@ from datetime import datetime, timezone
 from typing import Iterator, Any
 
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 CURRENT_TAXONOMY_PROFILE = "solar_pv_qc_full_taxonomy_v1"
 DEFAULT_PROJECT_ID = "00000000-0000-4000-8000-000000000041"
 
@@ -206,6 +207,11 @@ add:idx_detections_run_excluded
 preserve:all_detection_and_review_event_history
 """
 
+_MIGRATION_V9 = """
+add:idx_detections_run_created_keyset_pagination
+preserve:all_detection_and_review_event_history
+"""
+
 
 class StoreError(RuntimeError):
     """Raised when a persisted object is missing or violates a store invariant."""
@@ -321,6 +327,29 @@ class SQLiteStore:
                 self._apply_v8(conn)
                 conn.execute("INSERT INTO schema_migrations(id,applied_at,checksum) VALUES(8,?,?)", (_now(), v8_checksum))
                 conn.commit()
+
+            v9_checksum = hashlib.sha256(_MIGRATION_V9.encode("utf-8")).hexdigest()
+            applied_v9 = conn.execute("SELECT checksum FROM schema_migrations WHERE id=9").fetchone()
+            if applied_v9 and applied_v9["checksum"] != v9_checksum:
+                raise StoreError("Schema migration v9 checksum mismatch; refusing to change an applied migration")
+            if not applied_v9:
+                self._apply_v9(conn)
+                conn.execute("INSERT INTO schema_migrations(id,applied_at,checksum) VALUES(9,?,?)", (_now(), v9_checksum))
+                conn.commit()
+
+    @staticmethod
+    def _apply_v9(conn: sqlite3.Connection) -> None:
+        """Add a composite index for stable keyset paging of a run's detections."""
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_detections_run_created "
+                "ON detections(run_id,created_at,id)"
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
 
     @staticmethod
     def _apply_v3(conn: sqlite3.Connection) -> None:
@@ -1076,6 +1105,61 @@ class SQLiteStore:
                 str(updates.get("message", current["message"])), event_payload, created_at=now,
             )
 
+    def get_latest_job_event_id(self, job_id: str) -> str | None:
+        """Return the newest event cursor for a known job."""
+        with self.connect() as conn:
+            if conn.execute("SELECT 1 FROM jobs WHERE id=?", (job_id,)).fetchone() is None:
+                raise StoreError(f"Unknown job: {job_id}")
+            row = conn.execute(
+                "SELECT id FROM job_events WHERE job_id=? ORDER BY created_at DESC,id DESC LIMIT 1",
+                (job_id,),
+            ).fetchone()
+        return str(row["id"]) if row else None
+
+    def get_job_events_after(self, job_id: str, after_event_id: str | None, *,
+                             limit: int = 250) -> list[dict[str, Any]]:
+        """Return compact events after a same-job cursor in stable chronological order.
+
+        If event retention has pruned the cursor, return the newest bounded window so
+        reconnecting clients can recover without losing the latest progress state.
+        """
+        bounded_limit = max(1, min(int(limit), 1000))
+        with self.connect() as conn:
+            if conn.execute("SELECT 1 FROM jobs WHERE id=?", (job_id,)).fetchone() is None:
+                raise StoreError(f"Unknown job: {job_id}")
+            if after_event_id:
+                cursor = conn.execute(
+                    "SELECT created_at,id FROM job_events WHERE job_id=? AND id=?",
+                    (job_id, str(after_event_id)),
+                ).fetchone()
+                if cursor is None:
+                    rows = conn.execute(
+                        "SELECT id,event_type,status,phase,message,payload_json,created_at "
+                        "FROM (SELECT id,event_type,status,phase,message,payload_json,created_at "
+                        "FROM job_events WHERE job_id=? ORDER BY created_at DESC,id DESC LIMIT ?) "
+                        "ORDER BY created_at,id",
+                        (job_id, bounded_limit),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT id,event_type,status,phase,message,payload_json,created_at "
+                        "FROM job_events WHERE job_id=? AND "
+                        "(created_at>? OR (created_at=? AND id>?)) "
+                        "ORDER BY created_at,id LIMIT ?",
+                        (job_id, cursor["created_at"], cursor["created_at"], cursor["id"], bounded_limit),
+                    ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id,event_type,status,phase,message,payload_json,created_at "
+                    "FROM job_events WHERE job_id=? ORDER BY created_at,id LIMIT ?",
+                    (job_id, bounded_limit),
+                ).fetchall()
+        return [{
+            "id": row["id"], "event_type": row["event_type"], "status": row["status"],
+            "phase": row["phase"], "message": row["message"],
+            "payload": _load(row["payload_json"], {}), "created_at": row["created_at"],
+        } for row in rows]
+
     def get_job_events(self, job_id: str, *, limit: int = 1000) -> list[dict[str, Any]]:
         """Return the bounded chronological lifecycle/progress history for one job."""
         bounded_limit = max(1, min(int(limit), 5000))
@@ -1198,26 +1282,107 @@ class SQLiteStore:
             "ended_at": row["ended_at"],
         }
 
+    def get_job_summary(self, job_id: str) -> dict[str, Any] | None:
+        """Return a browser-safe job summary without hydrating detection geometry arrays."""
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT id,run_id,project_id,kind,status,phase,message,progress_json,request_json,result_json,"
+                "error_json,created_at,updated_at,started_at,ended_at FROM jobs WHERE id=?",
+                (job_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        result = _load(row["result_json"])
+        if isinstance(result, dict):
+            result = dict(result)
+            for collection_name in ("assets", "image_detection_assets"):
+                collection = result.get(collection_name)
+                if isinstance(collection, list):
+                    # Keep asset-level metadata/counts, but do not send polygon arrays
+                    # or per-detection provenance in the summary response.
+                    result[collection_name] = [
+                        {key: value for key, value in asset.items() if key != "detections"}
+                        for asset in collection if isinstance(asset, dict)
+                    ]
+            if "image_detection_assets" in result:
+                result["image_detection_asset_count"] = len(result.pop("image_detection_assets") or [])
+            # This is a server-side source path used only for reviewed ZIP rebuilding.
+            result.pop("image_zip_source_root", None)
+        return {
+            "job_id": row["id"], "run_id": row["run_id"], "project_id": row["project_id"],
+            "kind": row["kind"], "status": row["status"], "phase": row["phase"],
+            "message": row["message"], "progress": _load(row["progress_json"], {}),
+            "request": _load(row["request_json"], {}), "result": result,
+            "error": _load(row["error_json"]), "created_at": row["created_at"],
+            "updated_at": row["updated_at"], "started_at": row["started_at"],
+            "ended_at": row["ended_at"],
+        }
+
     def get_job(self, job_id: str) -> dict[str, Any] | None:
         with self.connect() as conn:
             row = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
         if row is None:
             return None
         result = _load(row["result_json"])
-        # The detection rows are authoritative for reviewer edits. Rehydrate the
-        # file-like result document so a restart never restores stale review badges.
+        # Detection rows are authoritative. Rehydrate compacted asset detections only
+        # for legacy/internal consumers that explicitly load the full job document.
         if isinstance(result, dict) and row["run_id"]:
             with self.connect() as conn:
                 review_rows = conn.execute(
-                    "SELECT d.id,d.model_index,d.class_id,d.geometry_json,d.review_status,d.notes,d.excluded_at, "
-                    "a.path AS asset_path FROM detections d LEFT JOIN assets a ON a.id=d.asset_id "
-                    "WHERE d.run_id=?", (row["run_id"],)
+                    "SELECT d.*,a.path AS asset_path FROM detections d "
+                    "LEFT JOIN assets a ON a.id=d.asset_id WHERE d.run_id=? AND d.retired_at IS NULL "
+                    "ORDER BY d.created_at,d.id", (row["run_id"],)
                 ).fetchall()
             review_by_id = {item["id"]: item for item in review_rows}
-            for collection_name in ("assets", "image_detection_assets"):
-                for asset in result.get(collection_name) or []:
-                    asset_path = str(asset.get("asset_path") or asset.get("path") or "")
-                    for detection in asset.get("detections") or []:
+
+            def _path_key(value: Any) -> str:
+                try:
+                    return os.path.normcase(os.path.abspath(os.path.expanduser(str(value or ""))))
+                except (OSError, RuntimeError, TypeError, ValueError):
+                    return str(value or "")
+
+            def _restore_asset_detections(asset: dict[str, Any], *, allow_rehydrate: bool) -> None:
+                existing = asset.get("detections")
+                if not isinstance(existing, list):
+                    existing = []
+                if not existing and allow_rehydrate:
+                    asset_key = _path_key(asset.get("asset_path") or asset.get("path"))
+                    reconstructed = []
+                    try:
+                        from .config import load_class_map
+                        class_map = load_class_map()
+                    except Exception:
+                        class_map = None
+                    for record in review_rows:
+                        if not record["asset_path"] or _path_key(record["asset_path"]) != asset_key:
+                            continue
+                        measurement = _load(record["measurement_json"], {})
+                        measurement = measurement if isinstance(measurement, dict) else {}
+                        provenance = measurement.get("provenance") if isinstance(measurement.get("provenance"), dict) else {}
+                        geometry = _load(record["geometry_json"], {})
+                        geometry = geometry if isinstance(geometry, dict) else {}
+                        class_info = class_map.model_by_index.get(int(record["model_index"])) if class_map else None
+                        detection = dict(provenance)
+                        detection.update({
+                            "id": record["id"], "class_index": int(record["model_index"]),
+                            "class_id": int(record["class_id"]), "confidence": float(record["confidence"]),
+                            "polygon": geometry.get("polygon") or [],
+                            "review_status": record["review_status"], "notes": record["notes"] or "",
+                            "excluded_at": record["excluded_at"], "excluded": record["excluded_at"] is not None,
+                            "detection_source": measurement.get("detection_source"),
+                            "source_image": measurement.get("source_image"),
+                            "module_id": measurement.get("module_id", provenance.get("module_id")),
+                            "module_association": measurement.get("module_association", provenance.get("module_association")),
+                        })
+                        if class_info:
+                            detection["class_name"] = class_info["name"]
+                            detection["class_display_name"] = class_info["display_name"]
+                        reconstructed.append(detection)
+                    existing = reconstructed
+                else:
+                    for detection in existing:
+                        if not isinstance(detection, dict):
+                            continue
                         latest = review_by_id.get(str(detection.get("id")))
                         if latest:
                             detection["review_status"] = latest["review_status"]
@@ -1226,14 +1391,20 @@ class SQLiteStore:
                             detection["excluded"] = latest["excluded_at"] is not None
                             detection["class_index"] = latest["model_index"]
                             detection["class_id"] = latest["class_id"]
-                            if asset_path and latest["asset_path"]:
-                                try:
-                                    if Path(asset_path).expanduser().resolve() == Path(latest["asset_path"]).expanduser().resolve():
-                                        geometry = _load(latest["geometry_json"], {})
-                                        if isinstance(geometry, dict) and geometry.get("polygon"):
-                                            detection["polygon"] = geometry["polygon"]
-                                except (OSError, RuntimeError):
-                                    logging.debug("Could not resolve persisted evidence path while rehydrating job %s.", row["id"], exc_info=True)
+                            geometry = _load(latest["geometry_json"], {})
+                            if isinstance(geometry, dict) and geometry.get("polygon"):
+                                detection["polygon"] = geometry["polygon"]
+                asset["detections"] = existing
+                asset["detection_count"] = int(asset.get("detection_count") or len(existing))
+
+            for asset in result.get("assets") or []:
+                if isinstance(asset, dict):
+                    _restore_asset_detections(asset, allow_rehydrate=True)
+            # Source-frame evidence keeps its own pixel-space polygons, which are
+            # not interchangeable with the persisted map-space review geometry.
+            for asset in result.get("image_detection_assets") or []:
+                if isinstance(asset, dict):
+                    _restore_asset_detections(asset, allow_rehydrate=False)
         return {"job_id": row["id"], "run_id": row["run_id"], "project_id": row["project_id"],
                 "kind": row["kind"], "status": row["status"], "phase": row["phase"], "message": row["message"],
                 "progress": _load(row["progress_json"], {}), "request": _load(row["request_json"], {}),
@@ -1968,28 +2139,34 @@ class SQLiteStore:
             if target_asset is None:
                 raise StoreError("The source image is missing from the saved inference result")
             detection_items = target_asset.get("detections")
-            if not isinstance(detection_items, list):
+            if detection_items is not None and not isinstance(detection_items, list):
                 raise StoreError("The saved source-image detection list is invalid")
-            target_detection = next((item for item in detection_items
+            target_detection = next((item for item in (detection_items or [])
                                      if isinstance(item, dict) and str(item.get("id")) == detection_id), None)
-            if target_detection is None:
-                raise StoreError("The detection is missing from the saved inference result")
-            old_value["class_name"] = target_detection.get("class_name")
-            old_value["class_display_name"] = target_detection.get("class_display_name")
+            # Compacted jobs deliberately omit per-detection arrays. SQLite is the
+            # authoritative review store, so an absent embedded item is expected.
+            try:
+                from .config import load_class_map
+                class_info = load_class_map().model_by_index.get(int(row["model_index"]))
+            except Exception:
+                class_info = None
+            old_value["class_name"] = target_detection.get("class_name") if target_detection else (class_info or {}).get("name")
+            old_value["class_display_name"] = target_detection.get("class_display_name") if target_detection else (class_info or {}).get("display_name")
 
-            # Update both durable representations in the same SQLite transaction.
+            # SQLite is canonical; update an embedded legacy copy only when present.
             conn.execute(
                 "UPDATE detections SET model_index=?,class_id=?,geometry_json=? WHERE id=? AND run_id=?",
                 (int(class_index), int(class_id), _json(geometry), detection_id, job["run_id"]),
             )
-            target_detection.update({
-                "class_index": int(class_index),
-                "class_id": int(class_id),
-                "class_name": str(class_name),
-                "class_display_name": str(class_display_name),
-                "polygon": normalized_polygon,
-                "edited": True,
-            })
+            if target_detection is not None:
+                target_detection.update({
+                    "class_index": int(class_index),
+                    "class_id": int(class_id),
+                    "class_name": str(class_name),
+                    "class_display_name": str(class_display_name),
+                    "polygon": normalized_polygon,
+                    "edited": True,
+                })
             # Keep source-frame evidence in sync. A map-space edit changes the class
             # everywhere, but only the matching source image receives that polygon.
             for evidence_asset in result.get("image_detection_assets") or []:
@@ -2284,7 +2461,7 @@ class SQLiteStore:
                             item["module_id"] = module_id
                             item["module_association"] = association
                             changed = True
-            if not changed:
+            if not changed and result.get("detections_compacted") is not True:
                 raise StoreError("The detection is absent from the persisted inference result")
             conn.execute(
                 "UPDATE jobs SET result_json=?,updated_at=? WHERE id=?",
@@ -2292,6 +2469,69 @@ class SQLiteStore:
             )
         return {"detection_id": detection_id, "module_id": module_id,
                 "module_association": association, "updated_at": _now()}
+
+    @staticmethod
+    def _serialize_detection_rows(rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
+        """Decode indexed rows with canonical class names for paginated clients."""
+        try:
+            from .config import load_class_map
+            class_map = load_class_map()
+        except Exception:
+            class_map = None
+        output = []
+        for row in rows:
+            measurement = _load(row["measurement_json"], {})
+            measurement = measurement if isinstance(measurement, dict) else {}
+            provenance = measurement.get("provenance") if isinstance(measurement.get("provenance"), dict) else {}
+            model_index = int(row["model_index"])
+            class_info = class_map.model_by_index.get(model_index) if class_map else None
+            output.append({
+                "id": row["id"], "asset_id": row["asset_id"], "asset_path": row["asset_path"],
+                "model_index": model_index, "class_index": model_index, "class_id": row["class_id"],
+                "class_name": class_info["name"] if class_info else f"class_{model_index}",
+                "class_display_name": class_info["display_name"] if class_info else f"Class {model_index}",
+                "confidence": row["confidence"], "geometry": _load(row["geometry_json"], {}),
+                "measurement": measurement, "detection_source": measurement.get("detection_source"),
+                "source_image": measurement.get("source_image"),
+                "module_id": measurement.get("module_id", provenance.get("module_id")),
+                "module_association": measurement.get("module_association", provenance.get("module_association")),
+                "notes": row["notes"], "review_status": row["review_status"],
+                "created_at": row["created_at"], "retired_at": row["retired_at"],
+                "excluded_at": row["excluded_at"], "excluded": row["excluded_at"] is not None,
+            })
+        return output
+
+    def get_run_asset_by_path(self, run_id: str, asset_path: str | Path) -> dict[str, Any] | None:
+        """Resolve an asset only when it is linked to the requested run."""
+        try:
+            normalized = str(Path(asset_path).expanduser().resolve(strict=False))
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            raise StoreError("Asset path is invalid.") from exc
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT a.id,a.path,a.kind,a.metadata_json FROM run_assets ra "
+                "JOIN assets a ON a.id=ra.asset_id WHERE ra.run_id=? AND a.path=? "
+                "AND ra.retired_at IS NULL ORDER BY CASE WHEN ra.role='inference_input' THEN 0 ELSE 1 END LIMIT 1",
+                (str(run_id), normalized),
+            ).fetchone()
+        if row is None:
+            return None
+        return {"asset_id": row["id"], "asset_path": row["path"], "kind": row["kind"],
+                "metadata": _load(row["metadata_json"], {})}
+
+    def get_run_asset(self, run_id: str, asset_id: str) -> dict[str, Any] | None:
+        """Resolve an asset ID only through its active link to the requested run."""
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT a.id,a.path,a.kind,a.metadata_json FROM run_assets ra "
+                "JOIN assets a ON a.id=ra.asset_id WHERE ra.run_id=? AND ra.asset_id=? "
+                "AND ra.retired_at IS NULL LIMIT 1",
+                (str(run_id), str(asset_id)),
+            ).fetchone()
+        if row is None:
+            return None
+        return {"asset_id": row["id"], "asset_path": row["path"], "kind": row["kind"],
+                "metadata": _load(row["metadata_json"], {})}
 
     def list_detections(
         self, run_id: str, *, limit: int = 50000, include_retired: bool = False,
@@ -2306,27 +2546,160 @@ class SQLiteStore:
         where = " AND ".join(conditions)
         with self.connect() as conn:
             rows = conn.execute(
-                f"SELECT d.*,a.path AS asset_path FROM detections d "
+                f"SELECT d.*,a.id AS asset_id,a.path AS asset_path FROM detections d "
                 f"LEFT JOIN assets a ON a.id=d.asset_id WHERE {where} "
                 "ORDER BY d.created_at,d.id LIMIT ?",
                 (run_id, int(limit)),
             ).fetchall()
-        output = []
-        for row in rows:
-            measurement = _load(row["measurement_json"], {})
-            measurement = measurement if isinstance(measurement, dict) else {}
-            provenance = measurement.get("provenance") if isinstance(measurement.get("provenance"), dict) else {}
-            output.append({
-                "id": row["id"], "asset_path": row["asset_path"], "model_index": row["model_index"],
-                "class_id": row["class_id"], "confidence": row["confidence"],
-                "geometry": _load(row["geometry_json"], {}), "measurement": measurement,
-                "module_id": measurement.get("module_id", provenance.get("module_id")),
-                "module_association": measurement.get("module_association", provenance.get("module_association")),
-                "notes": row["notes"], "review_status": row["review_status"],
-                "created_at": row["created_at"], "retired_at": row["retired_at"],
-                "excluded_at": row["excluded_at"], "excluded": row["excluded_at"] is not None,
-            })
-        return output
+        return self._serialize_detection_rows(rows)
+
+    @staticmethod
+    def _decode_detection_cursor(cursor: str) -> tuple[str, str]:
+        """Decode an opaque cursor without accepting SQL fragments or oversized values."""
+        try:
+            encoded = str(cursor).encode("ascii")
+            if not encoded or len(encoded) > 4096:
+                raise ValueError("cursor length is invalid")
+            raw = base64.b64decode(encoded + b"=" * (-len(encoded) % 4), altchars=b"-_", validate=True)
+            payload = json.loads(raw.decode("utf-8"))
+            created_at = payload.get("created_at") if isinstance(payload, dict) else None
+            detection_id = payload.get("id") if isinstance(payload, dict) else None
+            if (not isinstance(created_at, str) or not 1 <= len(created_at) <= 64
+                    or not isinstance(detection_id, str) or not 1 <= len(detection_id) <= 200):
+                raise ValueError("cursor fields are invalid")
+            return created_at, detection_id
+        except (ValueError, TypeError, UnicodeError, json.JSONDecodeError) as exc:
+            raise StoreError("Invalid detection pagination cursor.") from exc
+
+    @staticmethod
+    def _encode_detection_cursor(created_at: str, detection_id: str) -> str:
+        payload = json.dumps({"created_at": created_at, "id": detection_id}, separators=(",", ":")).encode("utf-8")
+        return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+
+    def get_detection_summary(self, run_id: str, *, asset_path: str | None = None) -> dict[str, Any]:
+        """Return compact database-side detection counts for review filters and asset navigation."""
+        conditions = ["d.run_id=?", "d.retired_at IS NULL"]
+        params: list[Any] = [str(run_id)]
+        if asset_path:
+            try:
+                normalized_asset_path = str(Path(asset_path).expanduser().resolve())
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise StoreError("Detection asset path is invalid.") from exc
+            conditions.append("a.path=?")
+            params.append(normalized_asset_path)
+        where = " AND ".join(conditions)
+        with self.connect() as conn:
+            totals = conn.execute(
+                "SELECT COUNT(*) AS total_count, "
+                "SUM(CASE WHEN d.excluded_at IS NULL THEN 1 ELSE 0 END) AS active_count, "
+                "SUM(CASE WHEN d.excluded_at IS NOT NULL THEN 1 ELSE 0 END) AS excluded_count "
+                "FROM detections d LEFT JOIN assets a ON a.id=d.asset_id WHERE " + where, params
+            ).fetchone()
+            status_rows = conn.execute(
+                "SELECT d.review_status,COUNT(*) AS count FROM detections d "
+                "LEFT JOIN assets a ON a.id=d.asset_id WHERE " + where +
+                " AND d.excluded_at IS NULL GROUP BY d.review_status ORDER BY d.review_status", params
+            ).fetchall()
+            class_rows = conn.execute(
+                "SELECT d.model_index,d.class_id,COUNT(*) AS count FROM detections d "
+                "LEFT JOIN assets a ON a.id=d.asset_id WHERE " + where +
+                " AND d.excluded_at IS NULL GROUP BY d.model_index,d.class_id ORDER BY d.model_index", params
+            ).fetchall()
+            asset_rows = conn.execute(
+                "SELECT a.id AS asset_id,a.path AS asset_path,COUNT(*) AS count "
+                "FROM detections d LEFT JOIN assets a ON a.id=d.asset_id WHERE " + where +
+                " AND d.excluded_at IS NULL GROUP BY a.id,a.path ORDER BY a.path", params
+            ).fetchall()
+        return {
+            "run_id": str(run_id),
+            "asset_path": str(Path(asset_path).expanduser().resolve()) if asset_path else None,
+            "total_count": int(totals["total_count"] or 0),
+            "active_count": int(totals["active_count"] or 0),
+            "excluded_count": int(totals["excluded_count"] or 0),
+            "status_counts": {str(row["review_status"]): int(row["count"]) for row in status_rows},
+            "class_counts": [
+                {"model_index": int(row["model_index"]), "class_id": int(row["class_id"]), "count": int(row["count"])}
+                for row in class_rows
+            ],
+            "asset_counts": [
+                {"asset_id": row["asset_id"], "asset_path": row["asset_path"], "count": int(row["count"])}
+                for row in asset_rows
+            ],
+        }
+
+    def list_detections_page(
+        self, run_id: str, *, limit: int = 500, cursor: str | None = None,
+        include_retired: bool = False, include_excluded: bool = False,
+        asset_path: str | None = None, model_index: int | None = None,
+        review_status: str | None = None,
+    ) -> dict[str, Any]:
+        """Return a stable, bounded keyset page without loading the entire run into memory."""
+        try:
+            page_limit = int(limit)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise StoreError("Detection page limit must be an integer between 1 and 2000.") from exc
+        if not 1 <= page_limit <= 2000:
+            raise StoreError("Detection page limit must be between 1 and 2000.")
+
+        base_conditions = ["d.run_id=?"]
+        base_params: list[Any] = [str(run_id)]
+        if not include_retired:
+            base_conditions.append("d.retired_at IS NULL")
+        if not include_excluded:
+            base_conditions.append("d.excluded_at IS NULL")
+        if asset_path:
+            try:
+                normalized_asset_path = str(Path(asset_path).expanduser().resolve())
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise StoreError("Detection asset path is invalid.") from exc
+            base_conditions.append("a.path=?")
+            base_params.append(normalized_asset_path)
+        if model_index is not None:
+            try:
+                class_index = int(model_index)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise StoreError("Detection model index must be between 0 and 40.") from exc
+            if not 0 <= class_index <= 40:
+                raise StoreError("Detection model index must be between 0 and 40.")
+            base_conditions.append("d.model_index=?")
+            base_params.append(class_index)
+        if review_status:
+            valid_review_statuses = {"pending", "approved", "rejected", "needs_review", "confirmed", "unclassified"}
+            if str(review_status) not in valid_review_statuses:
+                raise StoreError("Unsupported detection review status filter.")
+            base_conditions.append("d.review_status=?")
+            base_params.append(str(review_status))
+        base_where = " AND ".join(base_conditions)
+        with self.connect() as conn:
+            total_row = conn.execute(
+                "SELECT COUNT(*) AS total FROM detections d LEFT JOIN assets a ON a.id=d.asset_id WHERE "
+                + base_where, base_params
+            ).fetchone()
+            conditions = list(base_conditions)
+            params = list(base_params)
+            if cursor:
+                last_created, last_id = self._decode_detection_cursor(cursor)
+                conditions.append("(d.created_at>? OR (d.created_at=? AND d.id>?))")
+                params.extend((last_created, last_created, last_id))
+            rows = conn.execute(
+                "SELECT d.*,a.id AS asset_id,a.path AS asset_path FROM detections d "
+                "LEFT JOIN assets a ON a.id=d.asset_id WHERE " + " AND ".join(conditions) +
+                " ORDER BY d.created_at,d.id LIMIT ?",
+                (*params, page_limit + 1),
+            ).fetchall()
+
+        has_more = len(rows) > page_limit
+        visible_rows = rows[:page_limit]
+        items = self._serialize_detection_rows(visible_rows)
+        next_cursor = None
+        if has_more and visible_rows:
+            last = visible_rows[-1]
+            next_cursor = self._encode_detection_cursor(str(last["created_at"]), str(last["id"]))
+        return {
+            "items": items, "total_count": int(total_row["total"] or 0),
+            "limit": page_limit, "next_cursor": next_cursor, "has_more": has_more,
+            "include_retired": bool(include_retired), "include_excluded": bool(include_excluded),
+        }
 
     def register_export(self, project_id: str, export_type: str, path: str | Path, *,
                         run_id: str | None = None, job_id: str | None = None,
@@ -2366,6 +2739,27 @@ class SQLiteStore:
                  _json(export_metadata), _now()),
             )
         return export_id
+
+    def delete_export_record(self, export_id: str, *, expected_path: str | Path | None = None) -> bool:
+        """Delete one export catalogue row after its managed artifact has been removed.
+
+        ``expected_path`` prevents a stale retention scan from deleting a row whose
+        path was changed between listing and deletion.
+        """
+        identifier = str(export_id or "").strip()
+        if not identifier:
+            return False
+        with self.transaction() as conn:
+            row = conn.execute("SELECT path FROM exports WHERE id=?", (identifier,)).fetchone()
+            if row is None:
+                return False
+            if expected_path is not None:
+                expected = os.path.normcase(str(Path(expected_path).expanduser().resolve(strict=False)))
+                recorded = os.path.normcase(str(Path(row["path"]).expanduser().resolve(strict=False)))
+                if expected != recorded:
+                    raise StoreError("Export path changed during managed retention; record was preserved")
+            conn.execute("DELETE FROM exports WHERE id=?", (identifier,))
+        return True
 
     def backup_to(self, destination: str | Path) -> None:
         dest = Path(destination)

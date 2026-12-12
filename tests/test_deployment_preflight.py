@@ -13,6 +13,8 @@ def test_deployment_preflight_reports_required_environment_and_optional_accelera
     assert statuses["sqlite_runtime"] == "passed"
     assert statuses["class_taxonomy"] == "passed"
     assert "onnx_directml_provider" in statuses
+    assert statuses["available_disk_space"] in {"passed", "warning"}
+    assert statuses["version_consistency"] == "passed"
     # The report's overall status reflects required packages installed in this
     # execution environment; ONNX Runtime is an explicit launcher dependency.
     assert report["status"] in {"passed", "failed"}

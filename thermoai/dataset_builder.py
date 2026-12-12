@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
+import os
 import re
 import shutil
 from uuid import uuid4
@@ -21,6 +23,7 @@ from .georeference import write_png_georeference
 from .ingest import IngestError, inspect_asset
 from .inference import _open_asset_window_reader, _pad_tile, _to_rgb_uint8
 from .tiling import make_tile_windows
+from .module_types import MODULE_TYPE_EXCLUDED_CLASS_NAMES, module_type_folder_name, normalize_module_type
 
 
 class DatasetBuildError(ValueError):
@@ -85,6 +88,7 @@ def _build_dataset_from_geojson_impl(
     geojson_crs: str | None = None,
     include_background_tiles: bool = False,
     map_selected_classes_to_hotspot: bool = False,
+    module_type: str = "other",
 ) -> dict[str, Any]:
     """Convert classified issue polygons to per-tile YOLO-OBB labels.
 
@@ -96,6 +100,14 @@ def _build_dataset_from_geojson_impl(
     from PIL import Image
     from .config import canonical_class_taxonomy
 
+    try:
+        module_type = normalize_module_type(module_type, allow_mixed=False)
+    except ValueError as exc:
+        raise DatasetBuildError(str(exc)) from exc
+    # Technology-inapplicable classes are positively known absent for this
+    # dataset. Other unlabelled classes remain unknown and are masked by the
+    # folder-supervision trainer rather than being treated as negatives.
+    excluded_class_names = MODULE_TYPE_EXCLUDED_CLASS_NAMES[module_type]
     tif_path, geojson_path, out_dir = Path(tif_path), Path(geojson_path), Path(out_dir)
     if not tif_path.is_file():
         raise DatasetBuildError(f"Orthomosaic GeoTIFF not found: {tif_path}")
@@ -147,6 +159,12 @@ def _build_dataset_from_geojson_impl(
     hotspot_index = name_to_index.get("hotspot")
     if map_selected_classes_to_hotspot and hotspot_index is None:
         raise DatasetBuildError("The configured taxonomy does not contain the Hotspot class")
+    if map_selected_classes_to_hotspot and "hotspot" in excluded_class_names:
+        raise DatasetBuildError(
+            f"Hotspot remapping is not valid for {module_type} modules because Hotspot is a "
+            "technology-inapplicable class. Turn off 'Map selected source classes to Hotspot' "
+            "or select the correct module technology."
+        )
     feature_polygons: list[tuple[int, int, str, str, Any]] = []
     classes_used: set[str] = set()
     source_classes_used: set[str] = set()
@@ -181,6 +199,12 @@ def _build_dataset_from_geojson_impl(
             raise DatasetBuildError(
                 f"Feature {feature_number} uses unknown class_name '{class_name}'. "
                 "Use one of the configured classes in config/classes.json."
+            )
+        if class_name in excluded_class_names:
+            raise DatasetBuildError(
+                f"Feature {feature_number} uses '{class_name}', which is not applicable to "
+                f"the selected {module_type} module technology. Correct the source GeoJSON or "
+                "select the matching technology; do not combine technologies in one dataset folder."
             )
 
         geom_json = feature.get("geometry") or {}
@@ -260,6 +284,36 @@ def _build_dataset_from_geojson_impl(
         )
     windows = make_tile_windows(width, height, overlap_fraction=overlap,
                                 tile_width=tile_width, tile_height=tile_height)
+    # Estimate output using candidate tiles that contain complete source polygons.
+    # PNG is RGB uint8, so three bytes per output pixel is a conservative uncompressed
+    # upper bound before metadata/sidecar overhead and a separate free-space reserve.
+    candidate_tile_count = 0
+    for window in windows:
+        tile_extent = box(window.x_off, window.y_off,
+                          window.x_off + window.width, window.y_off + window.height)
+        indices = spatial_index.query(tile_extent, predicate="intersects")
+        if not len(indices):
+            continue
+        if any(not tile_extent.covers(feature_polygons[int(index)][4]) for index in indices):
+            continue
+        candidate_tile_count += 1
+    estimated_tile_bytes = (tile_width * tile_height * 3 + 65536) * candidate_tile_count
+    estimated_metadata_bytes = 10 * 1024 * 1024
+    estimated_output_bytes = estimated_tile_bytes + estimated_metadata_bytes
+    try:
+        from .storage_guard import require_disk_space
+
+        raw_reserve = os.environ.get("SOLARPV_MAKE_DATASET_DISK_RESERVE_BYTES", str(512 * 1024 * 1024))
+        try:
+            reserve_bytes = max(0, int(raw_reserve))
+        except (TypeError, ValueError):
+            reserve_bytes = 512 * 1024 * 1024
+        disk_report = require_disk_space(
+            out_dir, required_bytes=estimated_output_bytes, reserve_bytes=reserve_bytes,
+            purpose="Make Dataset raster tile generation",
+        )
+    except OSError as exc:
+        raise DatasetBuildError(str(exc)) from exc
     stem = re.sub(r"[^A-Za-z0-9._-]+", "_", tif_path.stem) or "orthomosaic"
     dataset_dir = out_dir / f"{stem}_dataset"
     if dataset_dir.exists():
@@ -384,9 +438,11 @@ def _build_dataset_from_geojson_impl(
     yaml_names = "\n".join(f"  {item['model_index']}: {json.dumps(item['name'], ensure_ascii=False)}" for item in mapping)
     data_yaml_path = dataset_dir / "data.yaml"
     data_yaml_path.write_text(
-        "# Generated by Solar PV Thermography Detection App v2.1.10.31. All 41 configured QC classes are retained.\n"
+        "# Generated by Solar PV Thermography Detection App v2.1.10.43. All 41 configured QC classes are retained.\n"
         "# Training/validation are prepared by the Train workspace; do not use this single-folder YAML directly for final metrics.\n"
         f"path: {json.dumps(dataset_dir.resolve().as_posix(), ensure_ascii=False)}\n"
+        f"module_type: {json.dumps(module_type)}\n"
+        f"known_absent_classes: {json.dumps(sorted(excluded_class_names))}\n"
         f"train: images\nval: images\nnc: {len(mapping)}\nnames:\n{yaml_names}\n",
         encoding="utf-8",
     )
@@ -397,34 +453,13 @@ def _build_dataset_from_geojson_impl(
     except Exception:
         raster_wkt = None
     # Record the source orthomosaic GSD without resampling or normalizing any pixels.
-    gsd = {"x_m_per_px": None, "y_m_per_px": None, "mean_m_per_px": None, "method": None}
-    try:
-        from pyproj import Geod
-        col_vector = (float(source_transform.a), float(source_transform.d))
-        row_vector = (float(source_transform.b), float(source_transform.e))
-        if raster_crs.is_projected:
-            unit_factor = float(raster_crs.axis_info[0].unit_conversion_factor or 1.0)
-            gsd_x = math.hypot(*col_vector) * unit_factor
-            gsd_y = math.hypot(*row_vector) * unit_factor
-            gsd_method = "projected_affine_vectors_converted_to_metres"
-        elif raster_crs.is_geographic:
-            geod = raster_crs.get_geod() or Geod(ellps="WGS84")
-            centre = source_transform * (width / 2.0, height / 2.0)
-            next_col = (centre[0] + col_vector[0], centre[1] + col_vector[1])
-            next_row = (centre[0] + row_vector[0], centre[1] + row_vector[1])
-            gsd_x = abs(geod.inv(centre[0], centre[1], next_col[0], next_col[1])[2])
-            gsd_y = abs(geod.inv(centre[0], centre[1], next_row[0], next_row[1])[2])
-            gsd_method = "geodesic_affine_vectors_at_raster_centre"
-        else:
-            gsd_x = gsd_y = None
-            gsd_method = "unsupported_crs_units"
-        if gsd_x is not None and gsd_y is not None and all(math.isfinite(v) and v > 0 for v in (gsd_x, gsd_y)):
-            gsd = {"x_m_per_px": gsd_x, "y_m_per_px": gsd_y,
-                   "mean_m_per_px": (gsd_x + gsd_y) / 2.0, "method": gsd_method}
-        else:
-            gsd["method"] = gsd_method
-    except Exception as exc:
-        gsd["method"] = f"unavailable: {type(exc).__name__}: {exc}"
+    from .gsd import estimate_gsd_from_transform
+
+    gsd = estimate_gsd_from_transform(source_transform, raster_crs, width, height)
+    # Store the source GSD in data.yaml so training can carry it into model metadata.
+    # JSON object syntax is valid YAML and keeps the existing names/path representation intact.
+    with data_yaml_path.open("a", encoding="utf-8") as yaml_stream:
+        yaml_stream.write("solar_pv_gsd: " + json.dumps(gsd, allow_nan=False) + "\n")
 
     manifest = {
         "schema_version": "2.1.0",
@@ -440,9 +475,19 @@ def _build_dataset_from_geojson_impl(
         "issue_geojson_crs": input_crs.to_string(),
         "geometry_processing_crs": raster_crs.to_string(),
         "tile_width": tile_width, "tile_height": tile_height, "overlap": overlap,
+        "disk_space_preflight": {
+            "path": disk_report.path, "free_bytes": disk_report.free_bytes,
+            "estimated_required_bytes": disk_report.required_bytes,
+            "safety_reserve_bytes": disk_report.reserve_bytes,
+            "candidate_tile_count": candidate_tile_count,
+            "estimated_rgb_png_bytes": estimated_tile_bytes,
+            "metadata_overhead_bytes": estimated_metadata_bytes,
+        },
         "min_area_px": min_area_px, "include_background_tiles": False,
         "taxonomy_name": taxonomy["name"], "taxonomy_schema_version": taxonomy["schema_version"],
         "taxonomy_hash": taxonomy["hash"], "num_classes": len(mapping),
+        "module_type": module_type,
+        "known_absent_classes": sorted(excluded_class_names),
         "classes_used": [{"class_name": item["name"], "class_display_name": item["display_name"],
                           "class_id": int(item["class_id"])}
                          for item in taxonomy_classes if item["name"] in classes_used],
@@ -491,7 +536,11 @@ def _build_dataset_from_geojson_impl(
         "classes_used": [item["name"] for item in taxonomy_classes if item["name"] in classes_used],
         "source_classes_used": [item["name"] for item in taxonomy_classes if item["name"] in source_classes_used],
         "hotspot_remap_enabled": bool(map_selected_classes_to_hotspot),
+        "module_type": module_type,
+        "known_absent_classes": sorted(excluded_class_names),
         "orthomosaic_gsd": gsd,
+        "manifest_path": str((dataset_dir / "export_manifest.json").resolve()),
+        "disk_space_preflight": manifest["disk_space_preflight"],
         "taxonomy_hash": taxonomy["hash"], "num_classes": len(mapping),
         "orthomosaic_crs": raster_crs.to_string(), "issue_geojson_crs": input_crs.to_string(),
         "skipped_invalid_features": skipped_invalid,
@@ -537,6 +586,15 @@ def _validate_staged_dataset(dataset_dir: Path, result: dict[str, Any]) -> dict[
         raise DatasetBuildError("Generated data.yaml does not match the canonical 41-class taxonomy and order.")
     if str(config.get("train")) != "images" or str(config.get("val")) != "images":
         raise DatasetBuildError("Generated data.yaml must point train and val to the staged images folder.")
+    try:
+        module_type = normalize_module_type(config.get("module_type"), allow_mixed=False)
+    except ValueError as exc:
+        raise DatasetBuildError(f"Generated data.yaml has invalid module_type metadata: {exc}") from exc
+    if manifest.get("module_type") != module_type:
+        raise DatasetBuildError("Generated data.yaml and export_manifest.json module technology do not match.")
+    expected_absent = sorted(MODULE_TYPE_EXCLUDED_CLASS_NAMES[module_type])
+    if sorted(config.get("known_absent_classes") or []) != expected_absent:
+        raise DatasetBuildError("Generated data.yaml has an invalid module-specific known_absent_classes mask.")
     yaml_root = Path(str(config.get("path") or "")).expanduser()
     if not yaml_root.is_absolute() or yaml_root.resolve() != root:
         raise DatasetBuildError("Generated data.yaml root does not resolve to the staged dataset directory.")
@@ -648,6 +706,8 @@ def build_dataset_from_geojson(
     geojson_crs: str | None = None,
     include_background_tiles: bool = False,
     map_selected_classes_to_hotspot: bool = False,
+    dataset_name: str | None = None,
+    module_type: str = "other",
 ) -> dict[str, Any]:
     """Build a dataset transactionally; no partial final folder is left after failure."""
     import yaml
@@ -655,7 +715,10 @@ def build_dataset_from_geojson(
     tif = Path(tif_path).expanduser().resolve()
     output_parent = Path(out_dir).expanduser().resolve()
     stem = re.sub(r"[^A-Za-z0-9._-]+", "_", tif.stem) or "orthomosaic"
-    final_dir = output_parent / f"{stem}_dataset"
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", str(dataset_name or f"{stem}_dataset")).strip("._-")
+    if not safe_name or safe_name in {".", ".."}:
+        raise DatasetBuildError("Dataset output name is empty or unsafe")
+    final_dir = output_parent / safe_name
     output_parent.mkdir(parents=True, exist_ok=True)
     if final_dir.exists():
         raise FileExistsError(
@@ -673,6 +736,7 @@ def build_dataset_from_geojson(
             min_area_px=min_area_px, geojson_crs=geojson_crs,
             include_background_tiles=include_background_tiles,
             map_selected_classes_to_hotspot=map_selected_classes_to_hotspot,
+            module_type=module_type,
         )
         staged_dir = Path(result["dataset_dir"]).resolve()
         if not staged_dir.is_dir():
@@ -703,6 +767,7 @@ def build_dataset_from_geojson(
 
         result["dataset_dir"] = str(final_dir)
         result["data_yaml"] = str(yaml_path.resolve())
+        result["manifest_path"] = str((final_dir / "export_manifest.json").resolve())
         return result
     except Exception:
         if promoted:
@@ -710,3 +775,299 @@ def build_dataset_from_geojson(
         raise
     finally:
         shutil.rmtree(staging_parent, ignore_errors=True)
+
+
+# GeoTIFF and JSON files are paired only within the same source folder. JSON metadata
+# files are ignored unless they contain a GeoJSON-like FeatureCollection.
+_RASTER_SUFFIXES = {".tif", ".tiff"}
+_JSON_SUFFIXES = {".json", ".geojson"}
+
+
+def _normalised_pair_stem(path: Path) -> str:
+    """Normalise common export suffixes so orthomosaic/issue files can be paired."""
+    stem = path.stem.casefold()
+    stem = re.sub(r"(?:[_ .-](?:issues?|annotations?|labels?|geojson|features?))+$", "", stem)
+    return re.sub(r"[^a-z0-9]+", "", stem)
+
+
+def _is_issue_geojson(path: Path) -> bool:
+    """Return True only for JSON files containing a GeoJSON FeatureCollection."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return False
+    if not isinstance(data, dict) or not isinstance(data.get("features"), list):
+        return False
+    geo_type = str(data.get("type") or "FeatureCollection").casefold()
+    return geo_type == "featurecollection"
+
+
+def discover_orthomosaic_geojson_pairs(source_root: str | Path, *,
+                                       exclude_root: str | Path | None = None) -> dict[str, Any]:
+    """Find TIFF + issue-GeoJSON pairs in the selected folder and its subfolders.
+
+    Files are paired within their containing folder only. A unique TIFF + unique
+    FeatureCollection JSON is paired automatically; otherwise matching normalised
+    stems are used. Ambiguous folders are reported instead of guessing.
+    """
+    raw_root = Path(source_root).expanduser()
+    if raw_root.is_symlink():
+        raise DatasetBuildError("Selected source root must not be a symbolic link")
+    root = raw_root.resolve(strict=True)
+    if not root.is_dir():
+        raise DatasetBuildError(f"Selected source root is not a regular directory: {root}")
+    excluded = None
+    if exclude_root:
+        try:
+            excluded = Path(exclude_root).expanduser().resolve()
+        except OSError:
+            excluded = None
+        if excluded == root or (excluded is not None and root in excluded.parents):
+            raise DatasetBuildError("Dataset output folder must be outside the selected source folder")
+
+    pairs: list[dict[str, str]] = []
+    skipped: list[dict[str, str]] = []
+    for current, directories, filenames in os.walk(root, topdown=True, followlinks=False):
+        folder = Path(current)
+        safe_directories: list[str] = []
+        for dirname in directories:
+            child = folder / dirname
+            try:
+                resolved_child = child.resolve(strict=True)
+            except OSError:
+                continue
+            if child.is_symlink() or resolved_child.is_symlink():
+                continue
+            if excluded is not None and (resolved_child == excluded or excluded in resolved_child.parents):
+                continue
+            if dirname.startswith(".") or dirname.casefold() in {".git", "__pycache__", "node_modules"}:
+                continue
+            safe_directories.append(dirname)
+        directories[:] = safe_directories
+
+        tif_files = sorted((folder / name for name in filenames
+                            if Path(name).suffix.casefold() in _RASTER_SUFFIXES
+                            and not (folder / name).is_symlink()), key=lambda p: p.name.casefold())
+        json_files = sorted((folder / name for name in filenames
+                             if Path(name).suffix.casefold() in _JSON_SUFFIXES
+                             and not (folder / name).is_symlink()), key=lambda p: p.name.casefold())
+        geojson_files = [path for path in json_files if _is_issue_geojson(path)]
+        if not tif_files and not geojson_files:
+            continue
+        folder_pairs: list[tuple[Path, Path]] = []
+        used_json: set[Path] = set()
+        if len(tif_files) == 1 and len(geojson_files) == 1:
+            folder_pairs = [(tif_files[0], geojson_files[0])]
+        elif tif_files and geojson_files:
+            for tif in tif_files:
+                matches = [item for item in geojson_files
+                           if _normalised_pair_stem(item) == _normalised_pair_stem(tif)
+                           and item not in used_json]
+                if len(matches) == 1:
+                    folder_pairs.append((tif, matches[0]))
+                    used_json.add(matches[0])
+            if not folder_pairs or len(folder_pairs) != len(tif_files):
+                relative = folder.relative_to(root).as_posix() or "."
+                skipped.append({
+                    "folder": str(folder),
+                    "relative_folder": relative,
+                    "reason": (f"Ambiguous pairing: found {len(tif_files)} GeoTIFF(s) and "
+                               f"{len(geojson_files)} GeoJSON FeatureCollection(s). "
+                               "Use matching file names or put each pair in its own folder."),
+                })
+                continue
+        else:
+            relative = folder.relative_to(root).as_posix() or "."
+            skipped.append({
+                "folder": str(folder),
+                "relative_folder": relative,
+                "reason": (f"Incomplete pair: found {len(tif_files)} GeoTIFF(s) and "
+                           f"{len(geojson_files)} valid issue GeoJSON file(s)."),
+            })
+            continue
+
+        relative = folder.relative_to(root).as_posix() or "."
+        for tif, geojson in folder_pairs:
+            pairs.append({
+                "source_folder": str(folder),
+                "relative_folder": relative,
+                "tif_path": str(tif.resolve()),
+                "geojson_path": str(geojson.resolve()),
+            })
+
+    pairs.sort(key=lambda item: (item["relative_folder"].casefold(), item["tif_path"].casefold()))
+    return {"source_root": str(root), "pairs": pairs, "skipped_folders": skipped}
+
+
+def _module_type_for_source_pair(
+    source_root: Path,
+    pair: dict[str, str],
+    fallback_module_type: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Resolve a pair's technology from a named ancestor folder; never infer from pixels."""
+    try:
+        root_type = normalize_module_type(source_root.name, allow_mixed=True)
+    except ValueError:
+        root_type = None
+    relative = Path(str(pair.get("relative_folder") or "."))
+    candidates: list[str] = []
+    # Include the selected root itself as an ancestor marker, but still inspect
+    # descendants so selecting `poly` cannot hide a conflicting `thin_film`
+    # folder nested below it.
+    if root_type in {"crystalline_silicon", "thin_film", "mixed", "other"}:
+        candidates.append(root_type)
+    for part in relative.parts:
+        try:
+            candidate = normalize_module_type(part, allow_mixed=True)
+        except ValueError:
+            continue
+        if candidate in {"crystalline_silicon", "thin_film", "mixed", "other"}:
+            candidates.append(candidate)
+    unique = set(candidates)
+    if len(unique) > 1:
+        return None, "Conflicting module-technology folders were found in this source path. Keep each source under only one poly or thin_film folder."
+    if not unique:
+        if fallback_module_type:
+            return fallback_module_type, None
+        return None, (
+            "Module technology is not identified by the source folder. Place this site under a 'poly' "
+            "or 'thin_film' folder, or select a default module technology in Make Dataset."
+        )
+    module_type = next(iter(unique))
+    if module_type == "mixed":
+        return None, "Mixed sites are supported for inference, but must be split into separate poly and thin_film source folders before creating training datasets."
+    return module_type, None
+
+
+def build_datasets_from_folder(source_root: str | Path, out_dir: str | Path, *,
+                               tile_width: int = 640, tile_height: int = 512,
+                               overlap: float = 0.2, min_area_px: float = 4.0,
+                               geojson_crs: str | None = None,
+                               map_selected_classes_to_hotspot: bool = False,
+                               module_type: str | None = None) -> dict[str, Any]:
+    """Create independent technology-separated datasets from recursively discovered source pairs.
+
+    Expected source layout is ``source_root/poly/site/...`` and/or
+    ``source_root/thin_film/site/...``. Selecting the technology folder itself
+    is also supported. ``module_type`` is a fallback for source folders whose
+    ancestry does not identify a technology; explicit poly/thin-film ancestry
+    always takes precedence. A mixed source path is never assigned to training.
+    """
+    fallback_module_type = None
+    if module_type not in (None, ""):
+        try:
+            fallback_module_type = normalize_module_type(module_type, allow_mixed=False)
+        except ValueError as exc:
+            raise DatasetBuildError(str(exc)) from exc
+    raw_root = Path(source_root).expanduser()
+    raw_output = Path(out_dir).expanduser()
+    if raw_root.is_symlink():
+        raise DatasetBuildError("Selected source root must not be a symbolic link")
+    if raw_output.is_symlink():
+        raise DatasetBuildError("Dataset output folder must not be a symbolic link")
+    root = raw_root.resolve(strict=True)
+    output_root = raw_output.resolve()
+    if not root.is_dir():
+        raise DatasetBuildError(f"Selected source root is not a directory: {root}")
+    if output_root == root or root in output_root.parents:
+        raise DatasetBuildError("Dataset output folder must be outside the selected source folder")
+
+    discovery = discover_orthomosaic_geojson_pairs(root, exclude_root=output_root)
+    if not discovery["pairs"]:
+        raise DatasetBuildError(
+            "No unambiguous orthomosaic / issue-GeoJSON pairs were found. Each site folder must contain "
+            "a .tif/.tiff file and a .json/.geojson FeatureCollection. "
+            f"Folders skipped: {len(discovery['skipped_folders'])}."
+        )
+
+    classified_pairs: list[tuple[dict[str, str], str]] = []
+    skipped = list(discovery["skipped_folders"])
+    for pair in discovery["pairs"]:
+        pair_module_type, reason = _module_type_for_source_pair(root, pair, fallback_module_type)
+        if pair_module_type is None:
+            skipped.append({
+                "folder": pair["source_folder"],
+                "relative_folder": pair["relative_folder"],
+                "reason": reason or "Module technology is not identified.",
+            })
+            continue
+        classified_pairs.append((pair, pair_module_type))
+    if not classified_pairs:
+        raise DatasetBuildError(
+            "No source pairs could be safely assigned to a module technology. Put each site under "
+            "<source_root>/poly/<site>/ or <source_root>/thin_film/<site>/, or choose a default "
+            "technology for unclassified source folders. Mixed sites must be split before training."
+        )
+
+    output_root.mkdir(parents=True, exist_ok=True)
+    results: list[dict[str, Any]] = []
+    for pair, module_type in classified_pairs:
+        relative = Path(pair["relative_folder"])
+        parts = list(relative.parts) if str(relative) != "." else []
+        # Remove the technology marker from the dataset leaf name; the marker is
+        # represented by its own output bucket and dataset YAML metadata.
+        leaf_parts: list[str] = []
+        for part in parts:
+            try:
+                kind = normalize_module_type(part, allow_mixed=True)
+            except ValueError:
+                kind = None
+            if kind in {"crystalline_silicon", "thin_film"}:
+                continue
+            leaf_parts.append(part)
+        relative_token = "__".join(re.sub(r"[^A-Za-z0-9._-]+", "_", part) for part in leaf_parts)
+        tif = Path(pair["tif_path"])
+        file_token = re.sub(r"[^A-Za-z0-9._-]+", "_", tif.stem) or "orthomosaic"
+        dataset_name = f"{relative_token}__{file_token}_dataset" if relative_token else f"{file_token}_dataset"
+        if len(dataset_name) > 140:
+            import hashlib
+            digest = hashlib.sha1(dataset_name.encode("utf-8")).hexdigest()[:12]
+            dataset_name = f"{dataset_name[:115]}_{digest}_dataset"
+        # Each site's generated dataset is placed in exactly one technology
+        # bucket, so the trainer can attach distinct supervision masks.
+        bucket = output_root / module_type_folder_name(module_type)
+        try:
+            result = build_dataset_from_geojson(
+                tif, pair["geojson_path"], bucket,
+                tile_width=tile_width, tile_height=tile_height,
+                overlap=overlap, min_area_px=min_area_px,
+                geojson_crs=geojson_crs,
+                map_selected_classes_to_hotspot=map_selected_classes_to_hotspot,
+                dataset_name=dataset_name,
+                module_type=module_type,
+            )
+            results.append({
+                "status": "completed", "module_type": module_type,
+                "technology_folder": bucket.name,
+                "source_folder": pair["source_folder"],
+                "tif_path": pair["tif_path"], "geojson_path": pair["geojson_path"],
+                "dataset_dir": result["dataset_dir"], "data_yaml": result["data_yaml"],
+                "tiles_written": int(result.get("tiles_written", 0)),
+                "label_instances_written": int(result.get("label_instances_written", 0)),
+                "classes_used": result.get("classes_used", []),
+                "result": result,
+            })
+        except Exception as exc:
+            logging.exception("Batch Make Dataset failed for source folder %s", pair["source_folder"])
+            results.append({
+                "status": "failed", "module_type": module_type,
+                "technology_folder": bucket.name,
+                "source_folder": pair["source_folder"],
+                "tif_path": pair["tif_path"], "geojson_path": pair["geojson_path"],
+                "error": f"{type(exc).__name__}: {exc}",
+            })
+
+    completed = [item for item in results if item["status"] == "completed"]
+    failed = [item for item in results if item["status"] == "failed"]
+    return {
+        "status": "completed" if completed and not failed and not skipped else "partial" if completed else "failed",
+        "source_root": str(root), "out_dir": str(output_root),
+        "discovered_count": len(discovery["pairs"]),
+        "classified_count": len(classified_pairs),
+        "built_count": len(completed), "failed_count": len(failed),
+        "skipped_folders": skipped, "datasets": results,
+        "technology_folders": sorted({item["technology_folder"] for item in completed}),
+        "module_types": sorted({item["module_type"] for item in completed}),
+        "tiles_written": sum(item.get("tiles_written", 0) for item in completed),
+        "label_instances_written": sum(item.get("label_instances_written", 0) for item in completed),
+    }

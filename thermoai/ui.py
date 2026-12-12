@@ -1,4 +1,4 @@
-"""Local browser GUI for Solar PV Thermography Detection App v2.1.10.31."""
+"""Local browser GUI for Solar PV Thermography Detection App v2.1.10.43."""
 from __future__ import annotations
 
 
@@ -111,7 +111,7 @@ button,input,select,textarea{font:inherit;color:inherit}
 .viewer.hand canvas{cursor:grab}.viewer.panning canvas,.viewer.panning{cursor:grabbing}
 canvas.enh{filter:contrast(1.35) brightness(1.06) saturate(1.15)}
 .hud{position:absolute;z-index:3;display:flex;gap:6px;align-items:center;pointer-events:none;font-size:12px}
-.hud.tl{left:10px;top:10px;flex-wrap:wrap;max-width:calc(100% - 20px)}.hud.br{right:10px;bottom:10px}.hud.bl{left:10px;bottom:10px}
+.hud.tl{left:10px;top:10px;flex-wrap:wrap;max-width:calc(100% - 20px)}.hud.tr{right:10px;top:10px;pointer-events:auto}.hud.br{right:10px;bottom:10px}.hud.bl{left:10px;bottom:10px}
 .hud .chip{background:#0d0d1acc;border-color:#ffffff30;color:#eee;backdrop-filter:blur(3px)}
 .hud .chip.prompt{border-color:var(--accent);color:#7ff3f8}
 .overlay{position:absolute;inset:0;z-index:4;display:grid;place-items:center;padding:20px;text-align:center}
@@ -269,6 +269,16 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
  .viewer-col{order:-1;height:62vh;flex:none}
  .dock{border:0!important;overflow:visible}.layout.hide-l>.dock.l,.layout.hide-r>.dock.r{display:none}
 }
+
+.native-tile-dialog{width:min(96vw,1800px);height:min(94vh,1100px);max-width:none;max-height:none;padding:0;border:1px solid var(--line);border-radius:12px;background:var(--panel);color:var(--text);box-shadow:var(--shadow)}
+.native-tile-dialog::backdrop{background:#050914dd;backdrop-filter:blur(3px)}
+.native-tile-shell{height:100%;display:grid;grid-template-rows:auto minmax(0,1fr)}
+.native-tile-header{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 14px;border-bottom:1px solid var(--line);background:var(--panel)}
+.native-tile-stage{position:relative;min-height:0;background:#080b12;overflow:hidden}
+#nativeTileCanvas{display:block;width:100%;height:100%;touch-action:none;cursor:grab}
+#nativeTileCanvas.dragging{cursor:grabbing}
+.native-tile-help{position:absolute;left:12px;bottom:10px;max-width:calc(100% - 24px);padding:5px 9px;border-radius:6px;background:#101827dd;color:#fff;font-size:12px;pointer-events:none}
+@media(max-width:700px){.native-tile-header{align-items:flex-start;flex-direction:column}.native-tile-dialog{width:100vw;height:100vh;border-radius:0}}
 </style>
 </head>
 <body>
@@ -455,14 +465,31 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
   <div class="split-page">
    <div class="cardx">
     <h2><span class="num pill s-ok">1</span>Input data</h2>
-    <label for="mdRaster" style="margin-top:0">Orthomosaic GeoTIFF</label>
-    <div class="in-row"><input id="mdRaster" placeholder="Select georeferenced .tif / .tiff…" /><button class="btn" onclick="browseInto('mdRaster','file','Select Orthomosaic GeoTIFF')"><svg class="ic"><use href="#i-folder"/></svg>Browse…</button></div>
-    <label for="mdGeojson">Issues GeoJSON</label>
-    <div class="in-row"><input id="mdGeojson" placeholder="Select issue polygons .geojson…" /><button class="btn" onclick="browseInto('mdGeojson','file','Select Issues GeoJSON')"><svg class="ic"><use href="#i-folder"/></svg>Browse…</button></div>
+    <label for="mdInputMode" style="margin-top:0">Dataset creation mode</label>
+    <select id="mdInputMode" onchange="datasetInputMode()"><option value="single" selected>One orthomosaic + one issue GeoJSON</option><option value="folder">Selected folder containing multiple subfolders</option></select>
+    <label for="mdModuleType">PV module technology</label>
+    <select id="mdModuleType" required>
+     <option value="">Auto-detect from poly / thin_film folder names</option>
+     <option value="crystalline_silicon">Poly / crystalline silicon</option>
+     <option value="thin_film">Thin-film</option>
+     <option value="other">Other / unknown</option>
+    </select>
+    <div class="hint">For a mixed-technology source tree, keep each site under its own <code>poly</code> or <code>thin_film</code> subfolder. When folder names do not identify the technology, choose a default here. Output datasets are always separated under <code>Datasets\\poly</code>, <code>Datasets\\thin_film</code> or <code>Datasets\\other</code>; mixed datasets are never created.</div>
+    <div id="mdSingleInputs">
+     <label for="mdRaster">Orthomosaic GeoTIFF</label>
+     <div class="in-row"><input id="mdRaster" placeholder="Select georeferenced .tif / .tiff…" /><button class="btn" onclick="browseInto('mdRaster','file','Select Orthomosaic GeoTIFF')"><svg class="ic"><use href="#i-folder"/></svg>Browse…</button></div>
+     <label for="mdGeojson">Issues GeoJSON</label>
+     <div class="in-row"><input id="mdGeojson" placeholder="Select issue polygons .json / .geojson…" /><button class="btn" onclick="browseInto('mdGeojson','file','Select Issues GeoJSON')"><svg class="ic"><use href="#i-folder"/></svg>Browse…</button></div>
+    </div>
+    <div id="mdFolderInputs" hidden>
+     <label for="mdSourceRoot">Parent folder containing orthomosaic / JSON subfolders</label>
+     <div class="in-row"><input id="mdSourceRoot" placeholder="Select the parent folder containing the site folders…" /><button class="btn" onclick="browseInto('mdSourceRoot','dir','Select Source Parent Folder')"><svg class="ic"><use href="#i-folder"/></svg>Browse…</button></div>
+     <div class="hint">The app searches this folder recursively. Each source folder must contain a GeoTIFF and an issue JSON/GeoJSON FeatureCollection. A unique pair is matched automatically; ambiguous folders are reported and never guessed.</div>
+    </div>
     <label for="mdGeojsonCrs">Issue GeoJSON source CRS (optional)</label><input id="mdGeojsonCrs" placeholder="Auto-detect / EPSG:4326 by default" />
     <div class="hint">Issue geometry is transformed into the orthomosaic's native CRS before pixel conversion. The output PNG tiles receive matching .pgw and .prj sidecars.</div>
     <label for="mdOut">Output parent folder</label>
-    <div class="in-row"><input id="mdOut" placeholder="Choose where the dataset folder will be created…" /><button class="btn" onclick="browseInto('mdOut','dir','Select Dataset Output Folder')"><svg class="ic"><use href="#i-folder"/></svg>Browse…</button></div>
+    <div class="in-row"><input id="mdOut" placeholder="Choose where the dataset folder(s) will be created…" /><button class="btn" onclick="browseInto('mdOut','dir','Select Dataset Output Folder')"><svg class="ic"><use href="#i-folder"/></svg>Browse…</button></div>
    </div>
    <div class="cardx">
     <h2><span class="num pill s-ok">2</span>Tile settings</h2>
@@ -641,6 +668,9 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
   <div class="layout" id="lay-det">
     <aside class="dock l" aria-label="Run settings">
       <details class="pn" open><summary>Run settings</summary><div class="pn-b">
+        <label for="moduleType" style="margin-top:0">PV module technology <span class="pill s-warn">Required</span></label>
+        <select id="moduleType" required onchange="moduleTypeHint()"><option value="">Select module technology…</option><option value="crystalline_silicon">Poly / crystalline silicon</option><option value="thin_film">Thin-film</option><option value="mixed">Mixed site (poly + thin-film)</option><option value="other">Other / unknown</option></select>
+        <div class="hint" id="moduleTypeHint">Choose the PV module technology before starting inference. Thin-film mode suppresses Hotspot and Bypass Diode Active predictions.</div>
         <label for="inferMode">Inference workflow</label>
         <select id="inferMode" onchange="modeHint()"><option value="orthomosaic_only">1. Orthomosaic only</option><option value="orthomosaic_with_raw_fallback">2. Raw images primary + orthomosaic gap-fill</option><option value="standalone_thermal_batch">3. Standalone raw-image batch</option></select>
         <div class="banner" id="modeHint" style="margin-top:8px"></div>
@@ -690,6 +720,7 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
       </div></details>
       <details class="pn" open><summary>Review decision <span class="sub" id="revPos"></span></summary><div class="pn-b">
         <label style="margin-top:4px">Selected</label><input id="detId" readonly placeholder="Click a box or a row" /><div class="hint" id="detModuleInfo">Module association: —</div>
+        <div class="hint" id="defectGuidance" style="margin-top:8px">Select a detection to view technology-specific field guidance from the reference PDF.</div>
         <label>Status</label>
         <div class="seg st" id="segStatus" role="radiogroup" aria-label="Status">
           <button data-v="confirmed" role="radio" aria-checked="false" onclick="quickStatus('confirmed')">Confirmed</button>
@@ -706,6 +737,7 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
       <div class="viewer" id="detWrap">
         <canvas id="detectCanvas" width="640" height="360"></canvas>
         <div class="hud tl"><span class="chip prompt" id="detHint">Choose an asset and run detection</span></div>
+        <div class="hud tr"><button class="btn" id="btnNativeTileViewer" onclick="openNativeTileViewer()" disabled>Native resolution</button></div>
         <div class="hud br"><span class="chip" id="zoomD">100%</span></div>
         <div class="hud bl" id="detLegend"></div>
         <div class="overlay" id="detEmpty"><div class="empty-card"><svg class="ic lg"><use href="#i-scan"/></svg><h2>No detections yet</h2>
@@ -717,10 +749,10 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
     <aside class="dock r" aria-label="Detections">
       <details class="pn grow-pn" open><summary>Detections</summary><div class="pn-b" style="display:flex;flex-direction:column;min-height:0">
         <div class="row" style="margin-bottom:6px">
-          <label class="chip" style="display:flex;align-items:center;gap:5px;white-space:nowrap"><input id="showExcluded" type="checkbox" onchange="D.showExcluded=this.checked;renderDetectTable();drawDetect()" style="width:auto">Show excluded</label>
-          <select id="fStatus" onchange="renderDetectTable(true)" style="flex:1;min-width:90px" aria-label="Filter by status"><option value="">All statuses</option><option value="needs_review">needs_review</option><option value="confirmed">confirmed</option><option value="rejected">rejected</option><option value="unclassified">unclassified</option></select>
-          <select id="fClass" onchange="renderDetectTable(true)" style="flex:1;min-width:90px" aria-label="Filter by class"><option value="">All classes</option></select>
-          <select id="fSort" onchange="renderDetectTable(true)" style="flex:1;min-width:90px" aria-label="Sort"><option value="id">Sort: ID</option><option value="conf">Sort: confidence ↓</option></select>
+          <label class="chip" style="display:flex;align-items:center;gap:5px;white-space:nowrap"><input id="showExcluded" type="checkbox" onchange="changeDetectionFilter()" style="width:auto">Show excluded</label>
+          <select id="fStatus" onchange="changeDetectionFilter()" style="flex:1;min-width:90px" aria-label="Filter by status"><option value="">All statuses</option><option value="needs_review">needs_review</option><option value="confirmed">confirmed</option><option value="rejected">rejected</option><option value="unclassified">unclassified</option></select>
+          <select id="fClass" onchange="changeDetectionFilter()" style="flex:1;min-width:90px" aria-label="Filter by class"><option value="">All classes</option></select>
+          <select id="fSort" onchange="renderDetectTable(true)" style="flex:1;min-width:90px" aria-label="Sort"><option value="id">Sort: ID</option></select>
         </div>
         <div class="scroll" style="flex:1;min-height:120px"><table><thead><tr><th>ID</th><th>Class</th><th>Module</th><th>Source</th><th>Conf</th><th>Status</th></tr></thead>
         <tbody id="detectTable"><tr><td colspan="6" class="empty">No detections loaded.</td></tr></tbody></table></div>
@@ -860,6 +892,16 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
 <div><span>Copy / cut / paste, duplicate, delete</span><span><kbd>Ctrl</kbd>+<kbd>C X V</kbd>, <kbd>D</kbd>, <kbd>Del</kbd></span></div>
 <div><span>Undo / nudge / save &amp; next</span><span><kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Shift</kbd>+arrows / <kbd>Space</kbd></span></div>
 </div><div class="dlg-f"><button class="btn" onclick="$('help').close()">Close</button></div></dialog>
+<dialog id="nativeTileDialog" class="native-tile-dialog" aria-labelledby="nativeTileTitle">
+  <div class="native-tile-shell">
+    <header class="native-tile-header">
+      <div><strong id="nativeTileTitle">Native-resolution orthomosaic</strong><div class="hint" id="nativeTileStatus">Loading raster metadata…</div></div>
+      <div class="row" style="gap:6px"><button class="btn" type="button" onclick="loadNextNativeOverlayPage()" id="btnNativeOverlayNext" disabled>Next detection page</button><button class="btn" type="button" onclick="closeNativeTileViewer()">Close</button></div>
+    </header>
+    <div class="native-tile-stage"><canvas id="nativeTileCanvas" aria-label="Native-resolution orthomosaic with editable detection overlays"></canvas><div class="native-tile-help">Wheel: zoom · Drag empty map: pan · Drag an OBB: move it · Use Detect &amp; Review for resize/class editing</div></div>
+  </div>
+</dialog>
+
 <script>
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -935,6 +977,50 @@ async function api(path, opts) {
   if (!r.ok) throw new Error(fmtDetail(body && body.detail) || 'Request failed (' + r.status + ')');
   return body;
 }
+function waitForJobEvents(jobId, onUpdate) {
+  // Prefer durable server-sent events; callers retain the existing status-poll fallback.
+  return new Promise((resolve, reject) => {
+    if (!window.EventSource) { reject(new Error('This browser does not support EventSource.')); return; }
+    const source = new EventSource('/api/v1/jobs/' + encodeURIComponent(jobId) + '/events/stream');
+    let watchdog = null, settled = false;
+    const terminal = new Set(['completed', 'failed', 'cancelled', 'interrupted']);
+    const finish = (error, result) => {
+      if (settled) return;
+      settled = true;
+      if (watchdog) clearTimeout(watchdog);
+      source.close();
+      error ? reject(error) : resolve(result);
+    };
+    const armWatchdog = () => {
+      if (watchdog) clearTimeout(watchdog);
+      watchdog = setTimeout(() => finish(new Error('No job events received; falling back to status polling.')), 45000);
+    };
+    const handle = (item) => {
+      armWatchdog();
+      try { if (onUpdate) onUpdate(item); } catch (error) { console.debug('Job event UI update:', error.message); }
+      if (terminal.has(String(item.status || '').toLowerCase())) finish(null, item);
+    };
+    armWatchdog();
+    source.onopen = armWatchdog;
+    source.addEventListener('snapshot', event => {
+      try { handle(JSON.parse(event.data)); }
+      catch (error) { finish(new Error('Invalid job snapshot from the local server: ' + error.message)); }
+    });
+    source.addEventListener('job', event => {
+      try {
+        const record = JSON.parse(event.data);
+        handle({job_id: jobId, status: record.status, phase: record.phase, message: record.message,
+          progress: record.payload && record.payload.progress ? record.payload.progress : {},
+          error: record.payload && record.payload.error ? record.payload.error : null});
+      } catch (error) { finish(new Error('Invalid job event from the local server: ' + error.message)); }
+    });
+    source.addEventListener('heartbeat', armWatchdog);
+    source.onerror = () => {
+      if (source.readyState === EventSource.CLOSED) finish(new Error('The job event stream is unavailable.'));
+      // While CONNECTING, leave the watchdog running; it triggers the polling fallback if reconnect stalls.
+    };
+  });
+}
 const post = (p, b) => api(p, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(b)});
 function toast(msg, kind, ms) {
   const t = document.createElement('div'); t.className = 'toast ' + (kind || ''); t.textContent = msg;
@@ -997,13 +1083,18 @@ function updatePipeline() {
   $('pipeDet').textContent = D.list.length ? D.list.length + ' detections · ' + n('needs_review') + ' need review' : 'No detections yet';
 }
 
-const BROWSE_START = {negativeCropSource: 'DetectInputFolder', negativeFolder: 'TrainingInputFolder', rawFolderPath: 'DetectInputFolder', calibrationPath: 'DetectInputFolder', moduleFootprintsPath: 'DetectInputFolder', datasetParent: 'TrainingInputFolder', mdRaster: 'DetectInputFolder', mdGeojson: 'DetectInputFolder', mdOut: 'ExportDatasetFolder', assetPath: 'DetectInputFolder', annotPath: 'DetectInputFolder', weightsPath: 'WeightsFolder', inspRoot: 'ExportDatasetFolder', onnxWeightsPath: 'WeightsFolder', onnxOutputFolder: 'WeightsFolder'};
+const BROWSE_START = {mdSourceRoot: 'DetectInputFolder', negativeCropSource: 'DetectInputFolder', negativeFolder: 'TrainingInputFolder', rawFolderPath: 'DetectInputFolder', calibrationPath: 'DetectInputFolder', moduleFootprintsPath: 'DetectInputFolder', datasetParent: 'TrainingInputFolder', mdRaster: 'DetectInputFolder', mdGeojson: 'DetectInputFolder', mdOut: 'ExportDatasetFolder', assetPath: 'DetectInputFolder', annotPath: 'DetectInputFolder', weightsPath: 'WeightsFolder', inspRoot: 'ExportDatasetFolder', onnxWeightsPath: 'WeightsFolder', onnxOutputFolder: 'WeightsFolder'};
 const browseStart = id => ((typeof SET !== 'undefined' && SET.PATHS) ? SET.PATHS[BROWSE_START[id]] : '') || '';
 async function browseInto(inputId, kind, title) {
   try { const res = await post('/api/v1/browse', {kind, title, initial_dir: browseStart(inputId)}); if (res.path) { $(inputId).value = res.path; store('p.' + inputId, res.path); updatePipeline(); $(inputId).dispatchEvent(new Event('change')); } }
   catch (e) { toast('File dialog unavailable: ' + e.message + ' — paste the path instead.', 'warn'); }
 }
-['annotPath', 'assetPath', 'rawFolderPath', 'calibrationPath', 'calibrationCrs', 'moduleFootprintsPath', 'weightsPath', 'datasetParent', 'mdRaster', 'mdGeojson', 'mdOut', 'onnxWeightsPath', 'onnxOutputFolder'].forEach(id => { const v = store('p.' + id); if (v && $(id)) $(id).value = v; $(id).addEventListener('change', () => { store('p.' + id, $(id).value); if (id === 'weightsPath') loadDetClasses($(id).value.trim()); if (id === 'moduleFootprintsPath' && $('moduleFootprintsStatus')) $('moduleFootprintsStatus').textContent = 'Path changed. Validate the selected module-footprint layer again.'; if (id === 'datasetParent') { preparedDataset = null; $('datasetScan').textContent = 'Dataset folder changed. Scan again before training.'; } updatePipeline(); }); });
+['annotPath', 'assetPath', 'rawFolderPath', 'calibrationPath', 'calibrationCrs', 'moduleFootprintsPath', 'weightsPath', 'datasetParent', 'mdRaster', 'mdGeojson', 'mdSourceRoot', 'mdOut', 'onnxWeightsPath', 'onnxOutputFolder'].forEach(id => { const v = store('p.' + id); if (v && $(id)) $(id).value = v; $(id).addEventListener('change', () => { store('p.' + id, $(id).value); if (id === 'weightsPath') loadDetClasses($(id).value.trim()); if (id === 'moduleFootprintsPath' && $('moduleFootprintsStatus')) $('moduleFootprintsStatus').textContent = 'Path changed. Validate the selected module-footprint layer again.'; if (id === 'datasetParent') { preparedDataset = null; $('datasetScan').textContent = 'Dataset folder changed. Scan again before training.'; } updatePipeline(); }); });
+const savedModuleType = store('p.moduleType');
+if (savedModuleType && $('moduleType') && [...$('moduleType').options].some(option => option.value === savedModuleType)) $('moduleType').value = savedModuleType;
+if ($('moduleType')) $('moduleType').addEventListener('change', () => { store('p.moduleType', $('moduleType').value); moduleTypeHint(); });
+if ($('moduleType')) moduleTypeHint();
+if ($('mdInputMode')) datasetInputMode();
 async function pollHealth() {
   try { await api('/api/v1/health'); $('healthDot').className = 'dot ok'; $('healthTxt').textContent = 'Engine online'; }
   catch (e) { $('healthDot').className = 'dot bad'; $('healthTxt').textContent = 'Engine offline'; }
@@ -1481,16 +1572,60 @@ function tryAutosave() {
 /* ================= MAKE DATASET + TRAINING ================= */
 let preparedDataset = null;
 function mdTileSize() { return $('mdTileProfile').value.split('x').map(Number); }
+function datasetInputMode() {
+  const batch = $('mdInputMode').value === 'folder';
+  $('mdSingleInputs').hidden = batch;
+  $('mdFolderInputs').hidden = !batch;
+  $('btnMakeDataset').innerHTML = batch ? '<svg class="ic"><use href="#i-play"/></svg>Build all datasets' : '<svg class="ic"><use href="#i-play"/></svg>Build dataset';
+}
+function moduleTypeHint() {
+  const type = $('moduleType').value;
+  const hint = type === 'thin_film'
+    ? 'Thin-film selected: Hotspot, Bypass Diode Active, Suspected Soiling, Shade-Induced Module Short Circuit, Substring Short Circuit, Single/Multicell Hotspot and Junction Box Hot classes are suppressed at prediction time.'
+    : type === 'crystalline_silicon'
+      ? 'Poly / crystalline silicon selected: Cell Failure and the Full/Partial Interior/Edge Cell Hot classes are suppressed at prediction time.'
+      : type === 'mixed'
+        ? 'Mixed site selected: no technology-specific classes are suppressed. Detections may vary by module technology; review every finding against the module type.'
+      : type === 'other'
+        ? 'Other / unknown selected: the full configured QC taxonomy is enabled. Review predictions carefully for technology-specific applicability.'
+        : 'Choose the PV module technology before starting inference.';
+  $('moduleTypeHint').textContent = hint;
+}
 async function makeDataset() {
-  const tif_path = $('mdRaster').value.trim(), geojson_path = $('mdGeojson').value.trim(), out_dir = $('mdOut').value.trim();
+  const batchMode = $('mdInputMode').value === 'folder';
+  const tif_path = $('mdRaster').value.trim(), geojson_path = $('mdGeojson').value.trim();
+  const source_root = $('mdSourceRoot').value.trim(), out_dir = $('mdOut').value.trim();
   const geojson_crs = $('mdGeojsonCrs').value.trim() || null;
   const map_selected_classes_to_hotspot = $('mdMapHotspot').checked;
-  if (!tif_path || !geojson_path || !out_dir) { toast('Choose the orthomosaic, issue GeoJSON and output folder.', 'warn'); return; }
+  const selectedModuleType = $('mdModuleType').value || null;
+  if ((batchMode ? !source_root : (!tif_path || !geojson_path)) || !out_dir) {
+    toast(batchMode ? 'Choose the source parent folder and output folder.' : 'Choose the orthomosaic, issue GeoJSON and output folder.', 'warn');
+    return;
+  }
+  if (!batchMode && !selectedModuleType) {
+    toast('Select the module technology before creating a single-site dataset.', 'warn');
+    $('mdModuleType').focus();
+    return;
+  }
   const [tile_width, tile_height] = mdTileSize(), overlap = Number($('mdOverlap').value) / 100;
   if (!Number.isFinite(overlap) || overlap < 0 || overlap > 0.8) { toast('Overlap must be between 0 and 80%.', 'warn'); return; }
-  $('mdResult').textContent = 'Building dataset…';
+  $('mdResult').textContent = batchMode ? 'Discovering orthomosaic / issue-JSON pairs and building datasets…' : 'Building dataset…';
   try {
-    const res = await withBusy($('btnMakeDataset'), 'Building…', () => post('/api/v1/dataset/make', {tif_path, geojson_path, out_dir, tile_width, tile_height, overlap, geojson_crs, map_selected_classes_to_hotspot}));
+    const res = await withBusy($('btnMakeDataset'), 'Building…', () => batchMode
+      ? post('/api/v1/dataset/make-folder', {source_root, out_dir, tile_width, tile_height, overlap, geojson_crs, map_selected_classes_to_hotspot, module_type: selectedModuleType})
+      : post('/api/v1/dataset/make', {tif_path, geojson_path, out_dir, tile_width, tile_height, overlap, geojson_crs, map_selected_classes_to_hotspot, module_type: selectedModuleType}));
+    if (batchMode) {
+      const built = (res.datasets || []).filter(item => item.status === 'completed');
+      const failed = (res.datasets || []).filter(item => item.status !== 'completed');
+      const builtList = built.map(item => '<li><b>' + esc(item.source_folder.split(/[\\/]/).pop()) + '</b>: ' + Number(item.tiles_written || 0) + ' tiles, ' + Number(item.label_instances_written || 0) + ' labels<br><span class="mono">' + esc(item.dataset_dir) + '</span></li>').join('');
+      const failedList = failed.map(item => '<li>' + esc(item.source_folder || 'Source folder') + ': ' + esc(item.error || 'Build failed') + '</li>').join('');
+      const skippedList = (res.skipped_folders || []).map(item => '<li>' + esc(item.relative_folder) + ': ' + esc(item.reason) + '</li>').join('');
+      $('mdResult').innerHTML = '<div class="banner"><span class="pill ' + (failed.length || (res.skipped_folders || []).length ? 's-warn' : 's-ok') + '">' + (built.length ? 'Batch build finished' : 'No datasets built') + '</span> ' + built.length + ' dataset(s) created from ' + res.discovered_count + ' discovered pair(s); ' + failed.length + ' failed; ' + (res.skipped_folders || []).length + ' folder(s) skipped.<br>Total: ' + Number(res.tiles_written || 0) + ' tiles · ' + Number(res.label_instances_written || 0) + ' OBB labels.<ul>' + builtList + failedList + skippedList + '</ul>' + (built.length ? '<div style="margin-top:8px"><button class="btn primary sm" id="useMadeDatasetBtn">Use all created datasets in Train →</button></div>' : '') + '</div>';
+      if (built.length) $('useMadeDatasetBtn').addEventListener('click', () => useMadeDataset(res.out_dir), {once: true});
+      $('mdOut').dispatchEvent(new Event('change'));
+      toast(built.length + ' dataset(s) created', built.length && !failed.length ? 'ok' : 'warn');
+      return;
+    }
     const missingFeatures = res.features_without_any_complete_tile || [];
     const skippedTiles = Number(res.tiles_omitted_due_to_partial_issues || 0);
     $('mdResult').innerHTML = '<div class="banner"><span class="pill s-ok">Dataset created</span> ' + res.tiles_written + ' / ' + (res.tiles_considered || res.tiles_written) + ' candidate tiles written · ' + res.label_instances_written + ' OBB labels · ' + (res.classes_used || []).length + ' class(es) present · labelled tiles only · no automatic negatives<br>Tiles omitted to avoid cropped issues: ' + skippedTiles + '<br>Features without a complete tile: ' + missingFeatures.length + (missingFeatures.length ? ' <span class="warn">— inspect export_manifest.json before training.</span>' : '') + '<br>Native CRS: ' + esc(res.orthomosaic_crs || 'not reported') + '<br>GSD: ' + (res.orthomosaic_gsd && res.orthomosaic_gsd.mean_m_per_px ? Number(res.orthomosaic_gsd.mean_m_per_px).toFixed(4) + ' m/px (native; not normalized)' : 'not calculated') + '<br>Hotspot remap: ' + (res.hotspot_remap_enabled ? 'enabled' : 'off') + '<br><span class="mono" style="word-break:break-all">' + esc(res.dataset_dir) + '</span><div style="margin-top:8px"><button class="btn primary sm" id="useMadeDatasetBtn">Use this dataset in Train →</button></div></div>';
@@ -1624,7 +1759,7 @@ async function startTraining() {
   tlog('Training job queued · ' + activeTrainingJobId);
   try {
     let jobStatus = null;
-    while (true) {
+    const refreshTrainingMetrics = async () => {
       try {
         liveState = await api('/api/v1/train/live-metrics');
         if (liveState.status === 'cancelling') {
@@ -1644,23 +1779,42 @@ async function startTraining() {
         }
         if (liveState.metrics) renderTrainingMetrics(liveState.metrics, liveState);
       } catch (pollError) { console.debug('Live metric refresh:', pollError.message); }
-      try {
-        jobStatus = await api('/api/v1/jobs/' + encodeURIComponent(activeTrainingJobId) + '/status');
-        statusPollErrors = 0;
-      } catch (pollError) {
-        statusPollErrors += 1;
-        if (statusPollErrors >= 5) throw new Error('Could not reconnect to the training job after 5 attempts: ' + pollError.message);
-        trainState('Reconnecting…', 's-warn');
-        await new Promise(resolve => setTimeout(resolve, Math.min(4000, 700 * (2 ** (statusPollErrors - 1)))));
-        continue;
+    };
+    await refreshTrainingMetrics();
+    let metricRefreshBusy = false;
+    const metricTimer = setInterval(async () => {
+      if (metricRefreshBusy) return;
+      metricRefreshBusy = true;
+      try { await refreshTrainingMetrics(); } finally { metricRefreshBusy = false; }
+    }, 4000);
+    try {
+      jobStatus = await waitForJobEvents(activeTrainingJobId, update => {
+        if (update.status === 'cancelling' || update.phase === 'cancelling') {
+          trainState('Cancelling', 's-warn'); $('btnCancelTraining').disabled = true;
+        } else if (update.status === 'running') {
+          trainState('Training', 's-warn');
+        }
+      });
+    } catch (streamError) {
+      console.warn('Training SSE unavailable; using compatibility status polling:', streamError.message);
+      while (true) {
+        try {
+          jobStatus = await api('/api/v1/jobs/' + encodeURIComponent(activeTrainingJobId) + '/status');
+          statusPollErrors = 0;
+        } catch (pollError) {
+          statusPollErrors += 1;
+          if (statusPollErrors >= 5) throw new Error('Could not reconnect to the training job after 5 attempts: ' + pollError.message);
+          trainState('Reconnecting…', 's-warn');
+          await new Promise(resolve => setTimeout(resolve, Math.min(4000, 700 * (2 ** (statusPollErrors - 1)))));
+          continue;
+        }
+        if (['completed', 'cancelled', 'failed', 'interrupted'].includes(jobStatus.status)) break;
+        if (jobStatus.status === 'cancelling' || jobStatus.phase === 'cancelling') {
+          trainState('Cancelling', 's-warn'); $('btnCancelTraining').disabled = true;
+        }
+        await new Promise(resolve => setTimeout(resolve, 1500));
       }
-      if (jobStatus.status === 'completed' || jobStatus.status === 'cancelled' || jobStatus.status === 'failed') break;
-      if (jobStatus.status === 'cancelling') {
-        trainState('Cancelling', 's-warn');
-        $('btnCancelTraining').disabled = true;
-      }
-      await new Promise(resolve => setTimeout(resolve, 1500));
-    }
+    } finally { clearInterval(metricTimer); }
     const persisted = await api('/api/v1/jobs/' + encodeURIComponent(activeTrainingJobId));
     const res = {...(persisted.result || {}), status: persisted.status, job_id: persisted.job_id,
       run_id: persisted.run_id, project_id: persisted.project_id, error: persisted.error};
@@ -2038,7 +2192,7 @@ function restoreModuleDimensionPreferences() {
   $('moduleDimensionRows').querySelectorAll('.module-dimension-row[data-extra="1"]').forEach(row => { row.hidden = value.multiple !== true; });
   if (value.enabled && !$('moduleDimensionRows').children.length) addModuleDimensionRow();
 }
-const D = {list: [], assets: [], assetIndex: -1, currentAssetPath: '', jobId: null, imageDetectionZip: null, sourceWidth: 0, sourceHeight: 0, scaleX: 1, scaleY: 1, sel: null, tablePage: 0, img: null, dirty: false, running: false, rej: true, showExcluded: false, names: true, enh: false, classes: [], manSeq: 1, moduleDimensions: []};
+const D = {list: [], assets: [], assetIndex: -1, currentAssetPath: '', jobId: null, runId: null, imageDetectionZip: null, sourceWidth: 0, sourceHeight: 0, scaleX: 1, scaleY: 1, sel: null, tablePage: 0, pageSize: 100, pageCursors: [null], page: null, facets: null, pageBusy: false, img: null, dirty: false, running: false, rej: true, showExcluded: false, names: true, enh: false, classes: [], manSeq: 1, moduleDimensions: [], moduleType: null};
 const dC = $('detectCanvas'), dX = dC.getContext('2d');
 const VD = new View($('detWrap'), dC, v => { $('zoomD').textContent = Math.round(v.s * 100) + '%'; drawDetect(); });
 async function loadDetClasses(weightsPath = '') {
@@ -2085,14 +2239,77 @@ function loadImagePreview(path) {
   });
 }
 function snapshotActiveDetectionAsset() {
+  // Keep the visible page only as a transient compatibility cache; the database
+  // remains authoritative and exports stream all pages from the server.
   if (D.assetIndex < 0 || !D.assets[D.assetIndex]) return;
-  D.assets[D.assetIndex].detections = D.list.map(d => ({...d,
+  D.assets[D.assetIndex].visible_page_detections = D.list.map(d => ({...d,
     polygon: d.polygon.map(p => [p[0] / (D.scaleX || 1), p[1] / (D.scaleY || 1)])}));
-  D.assets[D.assetIndex].detection_count = D.assets[D.assetIndex].detections.length;
 }
 function hasPendingDetectionEdits() {
-  return D.list.some(d => d.local_edited) || D.assets.some(asset =>
-    (asset.detections || []).some(d => d.local_edited));
+  return D.list.some(d => d.local_edited);
+}
+async function refreshDetectionPage(reset = true) {
+  if (!D.runId || !D.currentAssetPath || !D.img || D.pageBusy) return;
+  D.pageBusy = true;
+  try {
+    if (reset) {
+      const previousClass = $('fClass').value;
+      D.pageCursors = [null];
+      D.tablePage = 0;
+      D.facets = await api('/api/v1/runs/' + encodeURIComponent(D.runId) +
+        '/detections/summary?' + qs({asset_path: D.currentAssetPath}));
+      const countsByClass = new Map((D.facets.class_counts || []).map(row => [Number(row.model_index), Number(row.count)]));
+      $('fClass').innerHTML = '<option value="">All classes</option>' + D.classes.map(klass => {
+        const index = Number(klass.index), count = countsByClass.get(index) || 0;
+        return '<option value="' + index + '">' + esc(klass.display_name || klass.name || ('Class ' + index)) + ' (' + count + ')</option>';
+      }).join('');
+      if ([...$('fClass').options].some(option => option.value === previousClass)) $('fClass').value = previousClass;
+    }
+    const query = {
+      limit: D.pageSize,
+      include_excluded: D.showExcluded,
+      asset_path: D.currentAssetPath
+    };
+    if (D.pageCursors[D.tablePage]) query.cursor = D.pageCursors[D.tablePage];
+    if ($('fClass').value !== '') query.model_index = Number($('fClass').value);
+    if ($('fStatus').value) query.review_status = $('fStatus').value;
+    const page = await api('/api/v1/runs/' + encodeURIComponent(D.runId) +
+      '/detections/page?' + qs(query));
+    D.page = page;
+    D.list = (page.items || []).map(item => {
+      const klass = D.classes.find(value => Number(value.index) === Number(item.model_index)) || {};
+      const geometry = item.geometry || {};
+      const sourcePolygon = geometry.polygon || [];
+      return {...item,
+        class_index: Number(item.model_index),
+        class_name: item.class_name || klass.name || ('class_' + item.model_index),
+        class_display_name: item.class_display_name || klass.display_name || ('Class ' + item.model_index),
+        polygon: sourcePolygon.map(point => [Number(point[0]) * D.scaleX, Number(point[1]) * D.scaleY]),
+        local_edited: false
+      };
+    });
+    D.sel = D.list.find(item => !item.excluded)?.id || (D.list.length ? D.list[0].id : null);
+    D.dirty = false;
+    ED.reset();
+    $('detLegend').innerHTML = [...new Set(D.list.map(item => item.class_index))].sort((a,b)=>a-b).map(index => {
+      const item = D.list.find(value => value.class_index === index);
+      return '<span class="chip"><span class="sw" style="background:' + detCol(item) + '"></span>' + esc(item.class_display_name) + '</span>';
+    }).join('');
+    renderDetectTable();
+    fillForm();
+    drawDetect();
+    if (NT.open) ntQueueDraw();
+    updatePipeline();
+  } finally {
+    D.pageBusy = false;
+  }
+}
+async function changeDetectionFilter() {
+  const saved = await saveDetectionEdits({quiet: true});
+  if (!saved) { toast('Save pending edits and add any drawn box to Reviewed Missed Issues before changing filters.', 'warn', 6500); return; }
+  D.showExcluded = $('showExcluded').checked;
+  try { await refreshDetectionPage(true); }
+  catch (error) { toast('Could not load filtered detections: ' + error.message, 'err', 7000); }
 }
 async function selectDetectionAsset(index, force = false) {
   if (!D.assets.length || index < 0 || index >= D.assets.length) return;
@@ -2100,11 +2317,10 @@ async function selectDetectionAsset(index, force = false) {
     const saved = await saveDetectionEdits({quiet: true});
     if (!saved) {
       $('detAssetSelect').value = String(D.assetIndex);
-      toast('Save or finish the pending edits on this image before switching to another result.', 'warn', 6500);
+      toast('Save pending edits and add drawn boxes to Reviewed Missed Issues before switching assets.', 'warn', 6500);
       return;
     }
   }
-  if (D.assetIndex >= 0 && index !== D.assetIndex) snapshotActiveDetectionAsset();
   D.assetIndex = index;
   const asset = D.assets[index];
   D.currentAssetPath = asset.asset_path;
@@ -2114,29 +2330,29 @@ async function selectDetectionAsset(index, force = false) {
   $('detAssetInfo').textContent = (asset.label || asset.asset_name) + ' · ' + asset.width + '×' + asset.height + ' source px · ' + processLabel + ' · ' + asset.coordinate_space + (moduleDimensionSummary ? ' · module reference: ' + moduleDimensionSummary : '') + (asset.registration_status ? ' · registration: ' + asset.registration_status + (asset.registration_inliers ? ' (' + asset.registration_inliers + '/' + asset.registration_matches + ' inliers)' : '') : '') + (asset.detail_only ? ' · evidence preview only; the primary map layer carries these detections for export' : '') + (asset.registration_message ? ' · ' + asset.registration_message : '') + (asset.anomaly_copy_path ? ' · copied to anomaly folder' : '') + (asset.anomaly_copy_error ? ' · copy failed: ' + asset.anomaly_copy_error : '') + (asset.error ? ' · ' + asset.error : '');
   $('detectOut').textContent = asset.status + ' · ' + asset.detection_count + ' detections · ' + processLabel + ' · ' + asset.coordinate_space;
   D.sourceWidth = Number(asset.width) || 0; D.sourceHeight = Number(asset.height) || 0;
+  $('btnNativeTileViewer').disabled = !D.runId || !D.sourceWidth || !D.sourceHeight || !!asset.detail_only;
   if (!D.sourceWidth || !D.sourceHeight) {
     D.img = null; D.list = []; D.sel = null; D.scaleX = 1; D.scaleY = 1;
     dC.width = 1200; dC.height = 700; dX.clearRect(0, 0, dC.width, dC.height);
     dX.fillStyle = '#ef4444'; dX.font = '16px sans-serif'; dX.fillText(asset.error || 'This image could not be decoded; see the asset result details.', 24, 40);
     $('fClass').innerHTML = '<option value="">All classes</option>'; $('detLegend').innerHTML = '';
-    ED.reset(); renderDetectTable(); fillForm(); return;
+    D.page = null; D.facets = null; ED.reset(); renderDetectTable(); fillForm(); return;
   }
   try {
     const img = await loadImagePreview(asset.asset_path);
     D.img = img; dC.width = img.naturalWidth; dC.height = img.naturalHeight;
     D.scaleX = dC.width / D.sourceWidth; D.scaleY = dC.height / D.sourceHeight;
-    D.list = (asset.detections || []).map(det => ({...det, polygon: det.polygon.map(p => [p[0] * D.scaleX, p[1] * D.scaleY])}));
-    D.sel = D.list.find(item => !item.excluded)?.id || (D.list.length ? D.list[0].id : null); D.dirty = D.list.some(item => item.local_edited);
-    const names = [...new Set(D.list.map(d => d.class_name))];
-    $('fClass').innerHTML = '<option value="">All classes</option>' + names.map(n => { const d = D.list.find(x => x.class_name === n); return '<option value="' + esc(n) + '">' + esc(d ? d.class_display_name : n) + '</option>'; }).join('');
-    $('detLegend').innerHTML = [...new Set(D.list.map(d => d.class_index))].sort().map(ci => { const d = D.list.find(x => x.class_index === ci); return '<span class="chip"><span class="sw" style="background:' + detCol(d) + '"></span>' + esc(d.class_display_name) + '</span>'; }).join('');
-    ED.reset(); D.manSeq = 1; VD.mode = 'fit'; VD.fit(); renderDetectTable(); fillForm(); drawDetect();
-    if (D.sel) { const selected = selDet(); VD.zoomBox(polyBox(selected.polygon), 4); }
+    D.list = []; D.sel = null; D.dirty = false; D.page = null; D.facets = null;
+    D.pageCursors = [null]; D.tablePage = 0;
+    ED.reset(); D.manSeq = 1; VD.mode = 'fit'; VD.fit();
+    await refreshDetectionPage(true);
+    if (D.sel) { const selected = selDet(); if (selected) VD.zoomBox(polyBox(selected.polygon), 4); }
   } catch (error) {
     D.img = null; D.list = []; D.sel = null; dX.clearRect(0, 0, dC.width, dC.height);
     renderDetectTable(); throw error;
   }
 }
+
 async function cancelDetection() {
   if (!D.jobId || !D.running) { toast('No active inference job is available to cancel.', 'warn'); return; }
   const buttons = [$('btnCancelDetection'), $('btnCancelDetectionOverlay')].filter(Boolean);
@@ -2172,6 +2388,8 @@ async function inspectModuleFootprints() {
 async function runDetection() {
   if (D.running) return;
   const mode = $('inferMode').value;
+  const module_type = $('moduleType').value;
+  if (!module_type) { toast('Select the PV module technology before starting inference.', 'warn'); $('moduleType').focus(); return; }
   const asset_path = $('assetPath').value.trim();
   const raw_folder_path = $('rawFolderPath').value.trim();
   const calibration_path = $('calibrationPath').value.trim();
@@ -2192,7 +2410,7 @@ async function runDetection() {
   try { moduleDimensionConfig = collectModuleDimensionConfig(); }
   catch (error) { toast(error.message, 'warn'); $('useModuleDimensions').focus(); return; }
   saveModuleDimensionPreferences();
-  const t0 = Date.now(); D.running = true; D.jobId = null; D.imageDetectionZip = null; D.imageDetectionZipStale = false;
+  const t0 = Date.now(); D.running = true; D.moduleType = module_type; D.jobId = null; D.imageDetectionZip = null; D.imageDetectionZipStale = false;
   D.showExcluded = false; if ($('showExcluded')) $('showExcluded').checked = false;
   $('btnImageDetectionZip').hidden = true; $('btnImageDetectionZip').disabled = false;
   $('btnRefreshReviewedZip').hidden = true; $('imageDetectionZipCount').textContent = '';
@@ -2200,42 +2418,55 @@ async function runDetection() {
   const timer = setInterval(() => { $('detElapsed').textContent = Math.floor((Date.now() - t0) / 1000) + ' s'; }, 1000);
   $('detElapsed').textContent = '0 s'; $('detBusy').hidden = false; $('detEmpty').hidden = true;
   $('detectOut').textContent = 'Preparing inference…'; $('detAssetNav').hidden = true;
-  D.assets = []; D.list = []; D.img = null; D.sel = null;
+  D.assets = []; D.list = []; D.img = null; D.sel = null; D.runId = null; D.page = null; D.facets = null; $('btnNativeTileViewer').disabled = true;
   try {
-    const started = await post('/api/v1/detect', {mode, asset_path: needsOrtho ? asset_path : null,
+    const started = await post('/api/v1/detect', {mode, module_type, asset_path: needsOrtho ? asset_path : null,
       raw_folder_path: needsRaw ? raw_folder_path : null,
       calibration_path: mode === 'orthomosaic_with_raw_fallback' && calibration_path ? calibration_path : null,
       calibration_crs: mode === 'orthomosaic_with_raw_fallback' && calibration_crs ? calibration_crs : null,
       module_footprints_path: module_footprints_path || null,
       weights_path, ...moduleDimensionConfig, conf, iou: (SET.DETECTION && SET.DETECTION.NMS_IOU) || 0.45});
     D.jobId = started.job_id; $('btnCancelDetection').disabled = false;
+    if (started.gsd_comparison && started.gsd_comparison.status === 'warning') {
+      toast(started.gsd_comparison.warning, 'warn', 12000);
+    }
     let job, pollErrors = 0;
-    while (true) {
-      try {
-        job = await api('/api/v1/detect/' + encodeURIComponent(started.job_id) + '/status');
-        pollErrors = 0;
-      } catch (pollError) {
-        pollErrors += 1;
-        if (pollErrors >= 5) throw new Error('Could not reconnect to the inference job after 5 attempts: ' + pollError.message);
-        $('detectOut').textContent = 'Temporary connection interruption; reconnecting to the existing inference job (' + pollErrors + '/5)…';
-        await new Promise(resolve => setTimeout(resolve, Math.min(4000, 700 * (2 ** (pollErrors - 1)))));
-        continue;
-      }
-      if (job.status === 'failed') throw new Error((job.error && job.error.message) || job.error || 'Inference failed without an error message.');
-      if (job.status === 'cancelled') throw new Error(job.message || 'Inference was cancelled safely.');
-      if (job.status === 'completed') break;
-      const progress = job.progress || {};
-      const detail = progress.message || job.message || job.phase || job.status;
+    const renderInferenceProgress = update => {
+      const progress = update.progress || {};
+      const detail = progress.message || update.message || update.phase || update.status;
       const current = progress.tile_current, total = progress.tile_total;
       const imageCurrent = progress.asset_current, imageTotal = progress.asset_total;
       const countLabel = Number.isFinite(current) && Number.isFinite(total) && total
         ? ' · tile ' + current + '/' + total
         : (Number.isFinite(imageCurrent) && Number.isFinite(imageTotal) && imageTotal ? ' · image ' + imageCurrent + '/' + imageTotal : '');
       $('detectOut').textContent = detail + countLabel;
-      await new Promise(resolve => setTimeout(resolve, 650));
+    };
+    try {
+      job = await waitForJobEvents(started.job_id, renderInferenceProgress);
+    } catch (streamError) {
+      console.warn('Inference SSE unavailable; using compatibility status polling:', streamError.message);
+      while (true) {
+        try {
+          job = await api('/api/v1/detect/' + encodeURIComponent(started.job_id) + '/status');
+          pollErrors = 0;
+        } catch (pollError) {
+          pollErrors += 1;
+          if (pollErrors >= 5) throw new Error('Could not reconnect to the inference job after 5 attempts: ' + pollError.message);
+          $('detectOut').textContent = 'Temporary connection interruption; reconnecting to the existing inference job (' + pollErrors + '/5)…';
+          await new Promise(resolve => setTimeout(resolve, Math.min(4000, 700 * (2 ** (pollErrors - 1)))));
+          continue;
+        }
+        renderInferenceProgress(job);
+        if (['failed', 'cancelled', 'completed', 'interrupted'].includes(job.status)) break;
+        await new Promise(resolve => setTimeout(resolve, 650));
+      }
     }
-    // Load the full result JSON once, after the status endpoint confirms completion.
-    job = await api('/api/v1/detect/' + encodeURIComponent(started.job_id));
+    if (job.status === 'failed' || job.status === 'interrupted') throw new Error((job.error && job.error.message) || job.error || job.message || 'Inference failed without an error message.');
+    if (job.status === 'cancelled') throw new Error(job.message || 'Inference was cancelled safely.');
+    if (job.status !== 'completed') throw new Error(job.message || 'Inference ended without a completed status.');
+    // Load the compact result bootstrap; detection geometry is fetched in bounded pages.
+    job = await api('/api/v1/detect/' + encodeURIComponent(started.job_id) + '/summary');
+    D.runId = job.run_id || started.run_id || null;
     const res = job.result;
     if (!res || !Array.isArray(res.assets) || !res.assets.length) throw new Error('Inference finished without returning any image results.');
     D.imageDetectionZip = res.image_detection_zip || null;
@@ -2310,31 +2541,43 @@ async function runDetection() {
 const selDet = () => D.list.find(d => d.id === D.sel);
 const polyBox = p => bbox(p);
 function visibleDets() {
-  const st = $('fStatus').value, cl = $('fClass').value; let v = D.list.filter(d => (D.showExcluded || !d.excluded) && (!st || d.review_status === st) && (!cl || d.class_name === cl));
-  if ($('fSort').value === 'conf') v = [...v].sort((a, b) => b.confidence - a.confidence); return v;
+  let values = D.list.filter(d => (D.showExcluded || !d.excluded) && (!$('fStatus').value || d.review_status === $('fStatus').value));
+  if ($('fSort').value === 'conf') values = [...values].sort((a, b) => b.confidence - a.confidence);
+  return values;
 }
 function renderStats() {
-  const active = D.list.filter(d => !d.excluded), excluded = D.list.length - active.length;
-  const n = s => active.filter(d => d.review_status === s).length;
-  $('detStats').innerHTML = D.list.length ? '<span class="chip">Active <b>' + active.length + '</b></span><span class="chip warn">Needs review <b>' + n('needs_review') + '</b></span><span class="chip good">Confirmed <b>' + n('confirmed') + '</b></span><span class="chip bad">Rejected <b>' + n('rejected') + '</b></span>' + (excluded ? '<span class="chip">Excluded <b>' + excluded + '</b></span>' : '') : '<span style="color:var(--faint)">No detections loaded</span>';
-  $('bDet').textContent = active.length ? n('needs_review') + '/' + active.length : '';
-  if (curTab() === 'detection') sb(D.list.length ? n('needs_review') + ' of ' + D.list.length + ' still need review' : '');
+  const facets = D.facets || {}, active = Number(facets.active_count || 0), excluded = Number(facets.excluded_count || 0);
+  const statuses = facets.status_counts || {};
+  const needs = Number(statuses.needs_review || 0), confirmed = Number(statuses.confirmed || 0), rejected = Number(statuses.rejected || 0);
+  const total = Number(facets.total_count || 0);
+  $('detStats').innerHTML = total ? '<span class="chip">Active <b>' + active + '</b></span><span class="chip warn">Needs review <b>' + needs + '</b></span><span class="chip good">Confirmed <b>' + confirmed + '</b></span><span class="chip bad">Rejected <b>' + rejected + '</b></span>' + (excluded ? '<span class="chip">Excluded <b>' + excluded + '</b></span>' : '') : '<span style="color:var(--faint)">No detections loaded</span>';
+  $('bDet').textContent = active ? needs + '/' + active : '';
+  if (curTab() === 'detection') sb(total ? needs + ' of ' + active + ' active detections still need review' : '');
 }
 const DETECTION_TABLE_PAGE_SIZE = 100;
-function changeDetectionPage(delta) {
-  const filtered = visibleDets();
-  const pageCount = Math.max(1, Math.ceil(filtered.length / DETECTION_TABLE_PAGE_SIZE));
-  D.tablePage = Math.max(0, Math.min(pageCount - 1, (D.tablePage || 0) + Number(delta || 0)));
-  renderDetectTable();
+async function changeDetectionPage(delta) {
+  if (D.pageBusy || !D.page) return;
+  const saved = await saveDetectionEdits({quiet: true});
+  if (!saved) { toast('Save pending edits and add drawn boxes to Reviewed Missed Issues before paging.', 'warn', 6500); return; }
+  if (delta > 0) {
+    if (!D.page.has_more || !D.page.next_cursor) return;
+    D.pageCursors[D.tablePage + 1] = D.page.next_cursor;
+    D.tablePage += 1;
+  } else {
+    if (D.tablePage <= 0) return;
+    D.tablePage -= 1;
+  }
+  try { await refreshDetectionPage(false); }
+  catch (error) { toast('Could not load detection page: ' + error.message, 'err', 7000); }
 }
 function renderDetectTable(resetPage = false) {
   renderStats();
   const v = visibleDets(), tb = $('detectTable');
   if (resetPage) D.tablePage = 0;
-  const pageCount = Math.max(1, Math.ceil(v.length / DETECTION_TABLE_PAGE_SIZE));
-  D.tablePage = Math.max(0, Math.min(pageCount - 1, Number(D.tablePage) || 0));
+  const total = Number((D.page && D.page.total_count) || 0);
+  const pageCount = Math.max(1, Math.ceil(total / DETECTION_TABLE_PAGE_SIZE));
   const start = D.tablePage * DETECTION_TABLE_PAGE_SIZE;
-  const pageRows = v.slice(start, start + DETECTION_TABLE_PAGE_SIZE);
+  const pageRows = v;
   tb.innerHTML = pageRows.length ? pageRows.map(d => {
     const source = d.detection_source === 'raw_image' ? 'Image primary'
       : d.detection_source === 'orthomosaic_gap_fill' ? 'Ortho gap-fill'
@@ -2351,38 +2594,50 @@ function renderDetectTable(resetPage = false) {
     return '<tr data-detection-id="' + esc(d.id) + '" class="clickable ' + (d.id === D.sel ? 'selected' : '') + (d.excluded ? ' excluded-row' : '') + '" onclick="selectDetection(\'' + esc(d.id) + '\',true)"><td class="mono">' + esc(d.id.replace('det-', '')) + '</td><td><span class="lbl-chip"><span class="sw" style="background:' + detCol(d) + '"></span>' + esc(d.class_display_name) + '</span></td><td><span class="pill ' + moduleClass + '" title="' + esc(association.reason || association.state || '') + '">' + esc(moduleLabel) + '</span></td><td><span class="pill ' + sourceClass + '">' + source + '</span></td><td>' + (d.confidence * 100).toFixed(0) + '%</td><td><span class="pill s-' + esc(d.review_status) + '">' + esc(d.excluded ? 'excluded · ' + d.review_status.replace('_', ' ') : d.review_status.replace('_', ' ')) + '</span></td></tr>';
   }).join('') : '<tr><td colspan="6" class="empty">' + (D.list.length ? 'No detections match the filters.' : 'No detections loaded.') + '</td></tr>';
   const pos = v.findIndex(d => d.id === D.sel);
-  $('revPos').textContent = pos >= 0 ? (pos + 1) + ' / ' + v.length : '';
-  $('detHint').textContent = D.list.length ? (D.sel ? 'Reviewing ' + D.sel + ' · C confirm · X reject · Enter save & next' : 'Click a box or a row to review') : 'Choose an asset and run detection';
+  $('revPos').textContent = total ? 'page ' + (D.tablePage + 1) + ' · ' + total + ' total' : '';
+  $('detHint').textContent = total ? (D.sel ? 'Reviewing ' + D.sel + ' · C confirm · X reject · Enter save & next' : 'Click a box or a row to review') : 'Choose an asset and run detection';
   const pageInfo = $('detectPageInfo');
-  pageInfo.textContent = v.length ? (start + 1) + '–' + Math.min(start + DETECTION_TABLE_PAGE_SIZE, v.length) + ' of ' + v.length + ' detections · page ' + (D.tablePage + 1) + '/' + pageCount : '0 detections';
+  pageInfo.textContent = total ? (start + 1) + '–' + Math.min(start + pageRows.length, total) + ' of ' + total + ' detections · page ' + (D.tablePage + 1) + (D.page && D.page.has_more ? '+' : '/' + pageCount) : '0 detections';
   $('detectPrevPage').disabled = D.tablePage <= 0;
-  $('detectNextPage').disabled = D.tablePage >= pageCount - 1;
+  $('detectNextPage').disabled = !(D.page && D.page.has_more);
   drawDetect();
 }
 function setStatusUI(v) { $('status').value = v; document.querySelectorAll('#segStatus button').forEach(b => b.setAttribute('aria-checked', b.dataset.v === v)); }
-function fillForm() { const d = selDet(); $('detId').value = d ? d.id : ''; if (d) { setStatusUI(d.review_status); $('reviewNotes').value = d.notes || ''; } else { setStatusUI(''); $('reviewNotes').value = ''; } const association = d && d.module_association ? d.module_association : {}; const associationState = association.state || (d && d.module_id ? 'matched' : 'not_configured'); const associationLabel = associationState === 'not_configured' ? 'not configured' : (d && d.module_id ? d.module_id : associationState); $('detModuleInfo').textContent = d ? ('Module: ' + associationLabel + (association.overlap_ratio != null ? ' · overlap ' + (Number(association.overlap_ratio) * 100).toFixed(1) + '%' : '') + (association.reason ? ' · ' + association.reason : '')) : 'Module association: —'; const excludeButton = $('btnExcludeDetection'); if (excludeButton) { excludeButton.disabled = !d || !!d.excluded || !!d.manual; excludeButton.textContent = d && d.excluded ? 'Excluded' : 'Exclude'; } const undoButton = $('btnUndoReviewAction'); if (undoButton) undoButton.disabled = !d; const missed = $('btnSaveMissedIssue'); if (missed) { const eligible = !!(d && d.manual && String(d.id).startsWith('man-') && D.jobId && D.currentAssetPath && !d.saved_to_training); missed.disabled = !eligible; missed.textContent = d && d.saved_to_training ? 'Already added to Reviewed Missed Issues' : 'Add existing drawn box to Reviewed Missed Issues'; } }
+let defectGuidanceRequest = 0;
+async function refreshDefectGuidance(d) {
+  const panel = $('defectGuidance'); if (!panel) return;
+  const requestId = ++defectGuidanceRequest;
+  if (!d) { panel.textContent = 'Select a detection to view technology-specific field guidance from the reference PDF.'; return; }
+  const moduleType = D.moduleType || $('moduleType').value || 'other';
+  panel.textContent = 'Loading advisory field guidance…';
+  try {
+    const data = await api('/api/v1/defect-guidance?' + qs({module_type: moduleType, class_name: d.class_name || ''}));
+    if (requestId !== defectGuidanceRequest) return;
+    if (!data.available) { panel.textContent = 'No specific field guidance is defined for this technology/class combination. The detector classification is unchanged.'; return; }
+    const severity = data.reference_severity ? ' Reference severity in guide: ' + data.reference_severity + ' (advisory only).' : '';
+    const subcategories = data.cell_hot_subcategories && data.cell_hot_subcategories.length
+      ? ' Suggested thin-film field subcategories: ' + data.cell_hot_subcategories.join(', ') + '.' : '';
+    const sourcePages = data.source_pages ? ' Reference PDF pages ' + data.source_pages + '.' : '';
+    panel.textContent = 'PDF field reference (advisory): ' + data.thermal_pattern + ' Recommended check: ' + data.recommended_check + severity + subcategories + sourcePages + (data.temperature_delta_note ? ' ' + data.temperature_delta_note : '') + ' This is not an automated diagnosis or class remapping.';
+  } catch (error) {
+    if (requestId === defectGuidanceRequest) panel.textContent = 'Field guidance is unavailable: ' + error.message;
+  }
+}
+function fillForm() { const d = selDet(); $('detId').value = d ? d.id : ''; if (d) { setStatusUI(d.review_status); $('reviewNotes').value = d.notes || ''; } else { setStatusUI(''); $('reviewNotes').value = ''; } refreshDefectGuidance(d); const association = d && d.module_association ? d.module_association : {}; const associationState = association.state || (d && d.module_id ? 'matched' : 'not_configured'); const associationLabel = associationState === 'not_configured' ? 'not configured' : (d && d.module_id ? d.module_id : associationState); $('detModuleInfo').textContent = d ? ('Module: ' + associationLabel + (association.overlap_ratio != null ? ' · overlap ' + (Number(association.overlap_ratio) * 100).toFixed(1) + '%' : '') + (association.reason ? ' · ' + association.reason : '')) : 'Module association: —'; const excludeButton = $('btnExcludeDetection'); if (excludeButton) { excludeButton.disabled = !d || !!d.excluded || !!d.manual; excludeButton.textContent = d && d.excluded ? 'Excluded' : 'Exclude'; } const undoButton = $('btnUndoReviewAction'); if (undoButton) undoButton.disabled = !d; const missed = $('btnSaveMissedIssue'); if (missed) { const eligible = !!(d && d.manual && String(d.id).startsWith('man-') && D.jobId && D.currentAssetPath && !d.saved_to_training); missed.disabled = !eligible; missed.textContent = d && d.saved_to_training ? 'Already added to Reviewed Missed Issues' : 'Add existing drawn box to Reviewed Missed Issues'; } }
 function selectDetection(id, fromList) {
+  // A selection is always a member of the currently loaded server page.
+  const selected = D.list.find(item => item.id === id);
+  if (!selected) return;
   D.sel = id; fillForm();
   const visibleRows = [...$('detectTable').querySelectorAll('tr[data-detection-id]')];
-  let selectedRow = visibleRows.find(row => row.dataset.detectionId === id) || null;
-  if (!selectedRow) {
-    const allVisible = visibleDets();
-    const selectedIndex = allVisible.findIndex(item => item.id === id);
-    if (selectedIndex >= 0) {
-      D.tablePage = Math.floor(selectedIndex / DETECTION_TABLE_PAGE_SIZE);
-      renderDetectTable();
-      selectedRow = [...$('detectTable').querySelectorAll('tr[data-detection-id]')]
-        .find(row => row.dataset.detectionId === id) || null;
-    }
-  } else {
-    visibleRows.forEach(row => row.classList.toggle('selected', row === selectedRow));
-  }
+  const selectedRow = visibleRows.find(row => row.dataset.detectionId === id) || null;
+  visibleRows.forEach(row => row.classList.toggle('selected', row === selectedRow));
   if (selectedRow) selectedRow.scrollIntoView({block: 'nearest'});
   const d = selDet(); if (d) { const b = polyBox(d.polygon); if (!VD.visible(b)) VD.centerOn((b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2); }
   drawDetect();
 }
 function zoomToSel() { const d = selDet(); if (!d) { toast('Select a detection first.', 'warn'); return; } VD.zoomBox(polyBox(d.polygon), 8); }
-function stepDet(d) { const v = visibleDets(); if (!v.length) return; const i = v.findIndex(x => x.id === D.sel); selectDetection(v[Math.min(v.length - 1, Math.max(0, (i < 0 ? 0 : i + d)))].id); }
+async function stepDet(d) { const v = visibleDets(); if (!v.length) return; const i = v.findIndex(x => x.id === D.sel); const next = i + Number(d || 0); if (next >= 0 && next < v.length) { selectDetection(v[next].id); return; } if (next >= v.length && D.page && D.page.has_more) { await changeDetectionPage(1); const first = visibleDets()[0]; if (first) selectDetection(first.id); return; } if (next < 0 && D.tablePage > 0) { await changeDetectionPage(-1); const previous = visibleDets(); if (previous.length) selectDetection(previous[previous.length - 1].id); return; } toast('End of list', 'info'); }
 function quickStatus(s) { if (!selDet()) { toast('Select a detection first.', 'warn'); return; } setStatusUI(s); }
 async function saveDetectionEdits(options = {}) {
   const quiet = options.quiet === true;
@@ -2513,8 +2768,8 @@ async function excludeSelectedDetection() {
     detection.excluded = !!result.excluded; detection.excluded_at = result.excluded_at;
     D.showExcluded = true; $('showExcluded').checked = true;
     snapshotActiveDetectionAsset();
-    renderDetectTable(); fillForm();
     markReviewedZipStale();
+    await refreshDetectionPage(true);
     toast('Detection excluded from downstream exports. Original record retained. Refresh the Images ZIP when ready.', 'ok');
   } catch (error) { toast('Could not exclude detection: ' + error.message, 'err', 7000); }
 }
@@ -2537,8 +2792,9 @@ async function undoSelectedDetectionAction() {
     if (Object.prototype.hasOwnProperty.call(result, 'module_id')) detection.module_id = result.module_id;
     if (Object.prototype.hasOwnProperty.call(result, 'module_association')) detection.module_association = result.module_association;
     detection.local_edited = false;
-    snapshotActiveDetectionAsset(); renderDetectTable(); fillForm(); drawDetect();
+    snapshotActiveDetectionAsset();
     markReviewedZipStale();
+    await refreshDetectionPage(true);
     toast('Undid the latest ' + String(result.undone_action || 'review') + ' action. Refresh the Images ZIP when ready.', 'ok');
   } catch (error) { toast('Could not undo the latest action: ' + error.message, 'err', 7000); }
 }
@@ -2556,13 +2812,22 @@ async function submitReview(advance) {
       const savedEdits = await saveDetectionEdits({quiet: true});
       if (!savedEdits) throw new Error('Save the pending class / OBB edits before saving the review decision.');
     }
+    const reviewedId = d.id;
     const res = await post('/api/v1/detections/' + encodeURIComponent(d.id) + '/review', {status, notes});
     d.review_status = res.status; d.notes = res.notes; D.dirty = hasPendingDetectionEdits();
     snapshotActiveDetectionAsset();
     markReviewedZipStale();
     $('reviewOut').innerHTML = '<span class="pill s-ok">Saved</span> ' + esc(d.id) + ' → ' + esc(res.status);
-    const v = visibleDets(), i = v.findIndex(x => x.id === d.id); renderDetectTable(); updatePipeline();
-    if (advance) { const nx = $('fStatus').value ? v[i + 1] || v[i - 1] : v[i + 1]; if (nx && nx.id !== d.id) selectDetection(nx.id); else toast('End of list', 'info'); }
+    // Refresh the same server cursor: a changed review status may remove the row
+    // from the active status filter, and the DB facets must stay authoritative.
+    await refreshDetectionPage(false);
+    updatePipeline();
+    if (!advance && D.list.some(item => item.id === reviewedId)) selectDetection(reviewedId);
+    else if (advance) {
+      const next = visibleDets()[0];
+      if (next) selectDetection(next.id);
+      else if (D.page && D.page.has_more) await changeDetectionPage(1);
+    }
   } catch (e) { toast(e.message, 'err'); }
 }
 
@@ -2623,10 +2888,48 @@ function downloadImageDetectionZip() {
   link.remove();
 }
 
+async function fetchAllRunDetectionsForAsset(asset, includeExcluded = true, includeManual = true) {
+  if (!D.runId || !asset || !asset.asset_path) throw new Error('The active inference run or asset path is unavailable.');
+  const results = [];
+  const visited = new Set();
+  let cursor = null;
+  while (true) {
+    const query = {limit: 2000, include_excluded: !!includeExcluded, asset_path: asset.asset_path};
+    if (cursor) query.cursor = cursor;
+    const page = await api('/api/v1/runs/' + encodeURIComponent(D.runId) + '/detections/page?' + qs(query));
+    results.push(...(page.items || []).map(item => {
+      const geometry = item.geometry || {};
+      return {
+        id: item.id, asset_path: item.asset_path || asset.asset_path,
+        class_index: Number(item.model_index ?? item.class_index ?? 0), class_id: item.class_id,
+        class_name: item.class_name, class_display_name: item.class_display_name,
+        confidence: Number(item.confidence || 0), polygon: (geometry.polygon || []).map(point => [Number(point[0]), Number(point[1])]),
+        review_status: item.review_status || 'needs_review', excluded: !!item.excluded,
+        notes: item.notes || '', detection_source: item.detection_source || null,
+        source_image: item.source_image || null, module_id: item.module_id || null,
+        module_association: item.module_association || null, edited: !!item.edited, manual: false
+      };
+    }));
+    if (!page.has_more) break;
+    if (!page.next_cursor || visited.has(page.next_cursor)) throw new Error('The detection export cursor did not advance; refusing to export an incomplete result.');
+    visited.add(page.next_cursor);
+    cursor = page.next_cursor;
+  }
+  // Manual boxes are local until explicitly saved to the Reviewed Missed Issues workflow.
+  if (includeManual && D.currentAssetPath === asset.asset_path) {
+    for (const item of D.list.filter(value => value.manual)) {
+      results.push({...item, asset_path: asset.asset_path,
+        polygon: (item.polygon || []).map(point => [Number(point[0]) / (D.scaleX || 1), Number(point[1]) / (D.scaleY || 1)]),
+        manual: true, detection_source: 'manual_review'});
+    }
+  }
+  return results;
+}
+
 async function exportGeoJSON() {
-  if (!D.jobId || !D.assets.length) { toast('Run inference before exporting GeoJSON.', 'warn'); return; }
-  // Save the active review canvas back to original source-image pixels before export.
-  snapshotActiveDetectionAsset();
+  if (!D.jobId || !D.runId || !D.assets.length) { toast('Run inference before exporting GeoJSON.', 'warn'); return; }
+  const saved = await saveDetectionEdits({quiet: true});
+  if (!saved) { toast('Save pending edits and add drawn boxes to Reviewed Missed Issues before exporting.', 'warn', 6500); return; }
   // Raw frames are intentionally omitted because their polygons are image pixels, not lon/lat.
   const georeferenced = D.assets.filter(asset =>
     asset.coordinate_space === 'georeferenced' && asset.crs && Array.isArray(asset.transform) && asset.transform.length >= 6
@@ -2635,50 +2938,191 @@ async function exportGeoJSON() {
     toast('GeoJSON requires a georeferenced orthomosaic. Raw-image results remain available in CSV/JSON pixel exports.', 'warn');
     return;
   }
-  const assets = georeferenced.map(asset => ({
-    asset_id: asset.asset_id,
-    detections: (asset.detections || []).map(detection => ({
-      id: detection.id,
-      class_index: Number(detection.class_index),
-      confidence: Number(detection.confidence),
-      polygon: (detection.polygon || []).map(point => [Number(point[0]), Number(point[1])]),
-      review_status: detection.review_status || 'needs_review',
-      detection_source: detection.detection_source || null,
-      source_image: detection.source_image || null
-    }))
-  }));
   try {
+    const assets = [];
+    for (const asset of georeferenced) {
+      const detections = await fetchAllRunDetectionsForAsset(asset, true, false);
+      assets.push({asset_id: asset.asset_id, detections: detections.map(detection => ({
+        id: detection.id, class_index: Number(detection.class_index), confidence: Number(detection.confidence),
+        polygon: (detection.polygon || []).map(point => [Number(point[0]), Number(point[1])]),
+        review_status: detection.review_status || 'needs_review', detection_source: detection.detection_source || null,
+        source_image: detection.source_image || null
+      }))});
+    }
     const geojson = await post('/api/v1/detect/' + encodeURIComponent(D.jobId) + '/export-geojson', {assets});
     if (!geojson || geojson.type !== 'FeatureCollection' || !Array.isArray(geojson.features))
       throw new Error('The server did not return a valid GeoJSON FeatureCollection.');
     if (!geojson.features.length) { toast('The selected georeferenced results contain no detections to export.', 'info'); return; }
     download('detections.geojson', JSON.stringify(geojson, null, 2), 'application/geo+json');
     toast('Exported ' + geojson.features.length + ' georeferenced detection(s) to detections.geojson.', 'ok');
-  } catch (error) {
-    toast('GeoJSON export failed: ' + error.message, 'err');
-  }
+  } catch (error) { toast('GeoJSON export failed: ' + error.message, 'err'); }
 }
 
-function exportReview(fmt) {
-  // Store active canvas edits back in source-image pixel coordinates first.
-  snapshotActiveDetectionAsset();
-  // Registered raw-frame detections are represented once in the authoritative fused map layer.
-  // The inference API omits their duplicate source-image asset to keep review edits and exports aligned.
-  const rows = D.assets.filter(asset => !asset.detail_only).flatMap(asset => (asset.detections || []).map(d => ({
-    id: d.id, asset_path: asset.asset_path, coordinate_space: asset.coordinate_space || 'image_pixels',
-    class: d.class_display_name, class_display_name: d.class_display_name, class_name: d.class_name,
-    class_id: d.class_id ?? null, confidence: d.confidence,
-    status: d.review_status, excluded: !!d.excluded, notes: d.notes || '', detection_source: d.detection_source || asset.source_type || 'unknown',
-    source_image: d.source_image || (String(asset.source_type || '').startsWith('raw_image') ? asset.asset_name : null),
-    module_id: d.module_id || null, module_association: d.module_association || null,
-    polygon: (d.polygon || []).map(p => [p[0], p[1]]), manual: !!d.manual, edited: !!d.edited,
-    module_dimensions: D.moduleDimensions || []
-  })));
-  if (!rows.length) { toast('No detections to export.', 'warn'); return; }
-  if (fmt === 'json') download('detections_review.json', JSON.stringify(rows, null, 1), 'application/json');
-  else { const q = v => '"' + String(v ?? '').replace(/"/g, '""') + '"'; download('detections_review.csv', ['id,asset_path,coordinate_space,class,class_display_name,class_name,class_id,confidence,status,excluded,notes,detection_source,source_image,module_id,module_association,polygon,manual,edited,module_dimensions'].concat(rows.map(r => [r.id, r.asset_path, r.coordinate_space, r.class, r.class_display_name, r.class_name, r.class_id, r.confidence, r.status, r.excluded, r.notes, r.detection_source, r.source_image, r.module_id, JSON.stringify(r.module_association || {}), JSON.stringify(r.polygon), r.manual, r.edited, JSON.stringify(r.module_dimensions || [])].map(q).join(','))).join('\n'), 'text/csv'); }
-  D.dirty = false;
+async function exportReview(fmt) {
+  if (!D.runId || !D.assets.length) { toast('Run inference before exporting review data.', 'warn'); return; }
+  const saved = await saveDetectionEdits({quiet: true});
+  if (!saved) { toast('Save pending edits and add drawn boxes to Reviewed Missed Issues before exporting.', 'warn', 6500); return; }
+  try {
+    const assetRows = [];
+    for (const asset of D.assets.filter(item => !item.detail_only)) {
+      const detections = await fetchAllRunDetectionsForAsset(asset, true);
+      for (const detection of detections) assetRows.push({
+        id: detection.id, asset_path: asset.asset_path, coordinate_space: asset.coordinate_space || 'image_pixels',
+        class: detection.class_display_name, class_display_name: detection.class_display_name,
+        class_name: detection.class_name, class_id: detection.class_id ?? null, confidence: detection.confidence,
+        status: detection.review_status, excluded: !!detection.excluded, notes: detection.notes || '',
+        detection_source: detection.detection_source || asset.source_type || 'unknown',
+        source_image: detection.source_image || (String(asset.source_type || '').startsWith('raw_image') ? asset.asset_name : null),
+        module_id: detection.module_id || null, module_association: detection.module_association || null,
+        polygon: detection.polygon || [], manual: !!detection.manual, edited: !!detection.edited,
+        module_dimensions: D.moduleDimensions || []
+      });
+    }
+    if (!assetRows.length) { toast('No detections to export.', 'warn'); return; }
+    if (fmt === 'json') download('detections_review.json', JSON.stringify(assetRows, null, 1), 'application/json');
+    else {
+      const q = value => '"' + String(value ?? '').replace(/"/g, '""') + '"';
+      const columns = 'id,asset_path,coordinate_space,class,class_display_name,class_name,class_id,confidence,status,excluded,notes,detection_source,source_image,module_id,module_association,polygon,manual,edited,module_dimensions';
+      download('detections_review.csv', [columns].concat(assetRows.map(row => [row.id, row.asset_path, row.coordinate_space,
+        row.class, row.class_display_name, row.class_name, row.class_id, row.confidence, row.status, row.excluded,
+        row.notes, row.detection_source, row.source_image, row.module_id, JSON.stringify(row.module_association || {}),
+        JSON.stringify(row.polygon), row.manual, row.edited, JSON.stringify(row.module_dimensions || [])].map(q).join(','))).join('\n'), 'text/csv');
+    }
+    D.dirty = false;
+    toast('Exported ' + assetRows.length + ' detection record(s) across all pages.', 'ok');
+  } catch (error) { toast('Review export failed: ' + error.message, 'err', 7000); }
 }
+
+
+const NT = {info: null, open: false, scale: 1, centerX: 0, centerY: 0, cache: new Map(), pointer: null, redrawQueued: false};
+const ntCanvas = $('nativeTileCanvas'), ntContext = ntCanvas.getContext('2d');
+function ntResize() {
+  if (!NT.open) return;
+  const bounds = ntCanvas.getBoundingClientRect(), ratio = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
+  const width = Math.max(1, Math.round(bounds.width * ratio)), height = Math.max(1, Math.round(bounds.height * ratio));
+  if (ntCanvas.width !== width || ntCanvas.height !== height) { ntCanvas.width = width; ntCanvas.height = height; ntDraw(); }
+}
+function ntQueueDraw() { if (NT.redrawQueued) return; NT.redrawQueued = true; requestAnimationFrame(() => { NT.redrawQueued = false; ntDraw(); }); }
+function ntScreenToSource(x, y) { return [NT.centerX + (x - ntCanvas.width / 2) / NT.scale, NT.centerY + (y - ntCanvas.height / 2) / NT.scale]; }
+function ntSourceToScreen(point) { return [ntCanvas.width / 2 + (point[0] - NT.centerX) * NT.scale, ntCanvas.height / 2 + (point[1] - NT.centerY) * NT.scale]; }
+function ntCurrentZoom() { return Math.max(0, Math.min(Number(NT.info.max_zoom || 0), Math.round(Number(NT.info.max_zoom || 0) + Math.log2(Math.max(NT.scale, 0.0001))))); }
+function ntDraw() {
+  if (!NT.open || !NT.info) return;
+  const width = ntCanvas.width, height = ntCanvas.height, info = NT.info;
+  ntContext.clearRect(0, 0, width, height); ntContext.fillStyle = '#080b12'; ntContext.fillRect(0, 0, width, height);
+  const z = ntCurrentZoom(), span = 256 * (1 << (Number(info.max_zoom) - z));
+  const left = Math.max(0, NT.centerX - width / (2 * NT.scale));
+  const top = Math.max(0, NT.centerY - height / (2 * NT.scale));
+  const right = Math.min(Number(info.width), NT.centerX + width / (2 * NT.scale));
+  const bottom = Math.min(Number(info.height), NT.centerY + height / (2 * NT.scale));
+  const x0 = Math.max(0, Math.floor(left / span)), y0 = Math.max(0, Math.floor(top / span));
+  const x1 = Math.max(x0, Math.floor(Math.max(0, right - 0.001) / span));
+  const y1 = Math.max(y0, Math.floor(Math.max(0, bottom - 0.001) / span));
+  let queued = 0;
+  for (let y = y0; y <= y1 && queued < 160; y += 1) for (let x = x0; x <= x1 && queued < 160; x += 1) {
+    const key = [info.asset_id, z, x, y].join(':');
+    const sx = ntCanvas.width / 2 + (x * span - NT.centerX) * NT.scale;
+    const sy = ntCanvas.height / 2 + (y * span - NT.centerY) * NT.scale;
+    const size = span * NT.scale, cached = NT.cache.get(key);
+    if (cached && cached.image && cached.loaded) ntContext.drawImage(cached.image, sx, sy, size, size);
+    else if (!cached) {
+      const image = new Image(); NT.cache.set(key, {image, loaded: false});
+      image.onload = () => { const item = NT.cache.get(key); if (item) item.loaded = true; ntQueueDraw(); };
+      image.onerror = () => { NT.cache.set(key, {image: null, loaded: false, failed: true}); };
+      image.src = '/api/v1/runs/' + encodeURIComponent(D.runId) + '/tiles/' + encodeURIComponent(info.asset_id) + '/' + z + '/' + x + '/' + y + '.png';
+      queued += 1;
+    }
+  }
+  // Draw all OBBs from the currently loaded database page in native source pixels.
+  for (const detection of D.list) {
+    const sourcePolygon = (detection.polygon || []).map(point => [point[0] / (D.scaleX || 1), point[1] / (D.scaleY || 1)]);
+    if (sourcePolygon.length < 3) continue;
+    const points = sourcePolygon.map(ntSourceToScreen);
+    const selected = detection.id === D.sel;
+    ntContext.beginPath(); points.forEach((point, index) => index ? ntContext.lineTo(point[0], point[1]) : ntContext.moveTo(point[0], point[1])); ntContext.closePath();
+    ntContext.strokeStyle = selected ? '#ffffff' : (detection.review_status === 'confirmed' ? '#00d9a3' : detCol(detection));
+    ntContext.lineWidth = selected ? 3 : 2; ntContext.setLineDash(detection.excluded ? [6, 4] : []); ntContext.stroke();
+    if (selected) { ntContext.fillStyle = '#ffffff22'; ntContext.fill(); }
+  }
+  ntContext.setLineDash([]);
+  $('nativeTileStatus').textContent = info.width + '×' + info.height + ' native pixels · zoom ' + z + '/' + info.max_zoom + ' · overlays ' + D.list.length + ' (current review page)';
+  $('btnNativeOverlayNext').disabled = !(D.page && D.page.has_more) || D.pageBusy;
+}
+async function openNativeTileViewer() {
+  if (!D.runId || !D.currentAssetPath || !D.sourceWidth || !D.sourceHeight) { toast('Select an orthomosaic result first.', 'warn'); return; }
+  const saved = await saveDetectionEdits({quiet: true});
+  if (!saved) { toast('Save pending edits and add drawn boxes to Reviewed Missed Issues before opening the native viewer.', 'warn', 6500); return; }
+  try {
+    const info = await api('/api/v1/runs/' + encodeURIComponent(D.runId) + '/tiles/info?' + qs({asset_path: D.currentAssetPath}));
+    NT.info = info; NT.cache.clear(); NT.scale = 1; NT.centerX = Number(info.width) / 2; NT.centerY = Number(info.height) / 2; NT.open = true;
+    $('nativeTileDialog').showModal();
+    requestAnimationFrame(() => {
+      ntResize();
+      const fit = Math.min(ntCanvas.width / Math.max(1, info.width), ntCanvas.height / Math.max(1, info.height));
+      NT.scale = Math.max(0.01, fit); NT.centerX = Number(info.width) / 2; NT.centerY = Number(info.height) / 2; ntDraw();
+    });
+  } catch (error) { NT.open = false; toast('Native-resolution viewer unavailable: ' + error.message, 'err', 7000); }
+}
+function closeNativeTileViewer() { NT.open = false; $('nativeTileDialog').close(); }
+async function loadNextNativeOverlayPage() { await changeDetectionPage(1); ntQueueDraw(); }
+ntCanvas.addEventListener('wheel', event => {
+  if (!NT.open || !NT.info) return;
+  event.preventDefault(); const rect = ntCanvas.getBoundingClientRect();
+  const px = (event.clientX - rect.left) * ntCanvas.width / rect.width, py = (event.clientY - rect.top) * ntCanvas.height / rect.height;
+  const anchor = ntScreenToSource(px, py), factor = event.deltaY < 0 ? 1.25 : 0.8;
+  NT.scale = Math.max(0.005, Math.min(16, NT.scale * factor));
+  NT.centerX = anchor[0] - (px - ntCanvas.width / 2) / NT.scale;
+  NT.centerY = anchor[1] - (py - ntCanvas.height / 2) / NT.scale; ntQueueDraw();
+}, {passive: false});
+ntCanvas.addEventListener('pointerdown', event => {
+  if (!NT.open || !NT.info) return;
+  const rect = ntCanvas.getBoundingClientRect(), px = (event.clientX - rect.left) * ntCanvas.width / rect.width, py = (event.clientY - rect.top) * ntCanvas.height / rect.height;
+  const source = ntScreenToSource(px, py);
+  const target = [...D.list].reverse().find(item => !item.manual && inPoly(source, (item.polygon || []).map(point => [point[0] / (D.scaleX || 1), point[1] / (D.scaleY || 1)])));
+  if (target) {
+    selectDetection(target.id, true);
+    NT.pointer = {type: 'detection', id: target.id, start: source, original: target.polygon.map(point => [...point]), moved: false};
+  } else NT.pointer = {type: 'pan', x: px, y: py};
+  ntCanvas.setPointerCapture(event.pointerId); ntCanvas.classList.add('dragging');
+});
+ntCanvas.addEventListener('pointermove', event => {
+  if (!NT.open || !NT.pointer) return;
+  const rect = ntCanvas.getBoundingClientRect(), px = (event.clientX - rect.left) * ntCanvas.width / rect.width, py = (event.clientY - rect.top) * ntCanvas.height / rect.height;
+  if (NT.pointer.type === 'pan') {
+    NT.centerX -= (px - NT.pointer.x) / NT.scale; NT.centerY -= (py - NT.pointer.y) / NT.scale;
+    NT.pointer.x = px; NT.pointer.y = py;
+  } else {
+    const detection = D.list.find(item => item.id === NT.pointer.id);
+    if (detection) {
+      const source = ntScreenToSource(px, py), dx = (source[0] - NT.pointer.start[0]) * (D.scaleX || 1), dy = (source[1] - NT.pointer.start[1]) * (D.scaleY || 1);
+      if (Math.abs(dx) + Math.abs(dy) > 1) NT.pointer.moved = true;
+      detection.polygon = NT.pointer.original.map(point => [point[0] + dx, point[1] + dy]);
+    }
+  }
+  ntQueueDraw();
+});
+async function ntEndPointer() {
+  const pointer = NT.pointer; NT.pointer = null; ntCanvas.classList.remove('dragging');
+  if (!pointer || pointer.type !== 'detection' || !pointer.moved) { ntQueueDraw(); return; }
+  const detection = D.list.find(item => item.id === pointer.id); if (!detection) return;
+  try {
+    const polygon = detection.polygon.map(point => [point[0] / (D.scaleX || 1), point[1] / (D.scaleY || 1)]);
+    const result = await post('/api/v1/detect/' + encodeURIComponent(D.jobId) + '/detections/' + encodeURIComponent(detection.id) + '/edit', {
+      asset_path: D.currentAssetPath, class_index: Number(detection.class_index), polygon
+    });
+    detection.polygon = result.polygon.map(point => [point[0] * D.scaleX, point[1] * D.scaleY]);
+    detection.edited = true; detection.local_edited = false; D.dirty = hasPendingDetectionEdits();
+    snapshotActiveDetectionAsset(); markReviewedZipStale(); renderDetectTable(); drawDetect(); ntQueueDraw();
+    toast('Detection OBB moved and saved in source-pixel coordinates.', 'ok');
+  } catch (error) {
+    detection.polygon = pointer.original; ntQueueDraw(); toast('Could not save moved OBB: ' + error.message, 'err', 7000);
+  }
+}
+ntCanvas.addEventListener('pointerup', ntEndPointer);
+ntCanvas.addEventListener('pointercancel', ntEndPointer);
+$('nativeTileDialog').addEventListener('close', () => { NT.open = false; NT.pointer = null; });
+window.addEventListener('resize', ntResize);
+
 function drawDetect() {
   if (!D.img) { dX.clearRect(0, 0, dC.width, dC.height); return; } const s = ovScale(VD); dX.clearRect(0, 0, dC.width, dC.height); dX.drawImage(D.img, 0, 0); dX.font = '600 ' + (12 * s) + 'px sans-serif';
   const poly = d => { dX.beginPath(); d.polygon.forEach((p, k) => k ? dX.lineTo(p[0], p[1]) : dX.moveTo(p[0], p[1])); dX.closePath(); };
@@ -3020,6 +3464,7 @@ function initializeApplicationUI() {
 }
 restorePersistentUIState().finally(() => { restoreModuleDimensionPreferences(); initializeApplicationUI(); });
 </script>
+
 </body>
 </html>
 """

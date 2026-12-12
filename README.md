@@ -6,7 +6,7 @@
 
 [![CI](https://github.com/Sharath-J-Rao/Solar-PV-Thermography-Issues-Detection/actions/workflows/ci.yml/badge.svg)](https://github.com/Sharath-J-Rao/Solar-PV-Thermography-Issues-Detection/actions/workflows/ci.yml)
 [![Security](https://github.com/Sharath-J-Rao/Solar-PV-Thermography-Issues-Detection/actions/workflows/security.yml/badge.svg)](https://github.com/Sharath-J-Rao/Solar-PV-Thermography-Issues-Detection/actions/workflows/security.yml)
-![Release](https://img.shields.io/badge/release-v2.1.10.31-orange)
+![Release](https://img.shields.io/badge/release-v2.1.10.43-orange)
 ![Python](https://img.shields.io/badge/python-3.10%20%7C%203.12-blue)
 ![Model](https://img.shields.io/badge/model-YOLO26--OBB-7b2cbf)
 ![Classes](https://img.shields.io/badge/QC%20classes-41-success)
@@ -28,8 +28,10 @@ A **local-first** desktop-style application (FastAPI backend + browser UI, bound
 | 🧩 **Associate** | Optional PV-module polygon layer (GeoJSON, plus Shapefile/GeoPackage via Fiona): detections are matched to module IDs, with ambiguous and unmatched cases kept explicit |
 | 🏋️ **Train** | Class-selective folder supervision, explicit negative samples, seven optimizers |
 | 📦 **Export** | GeoJSON, review CSV/JSON, and an images ZIP with original + OBB-annotated copies (EXIF/GPS/ICC/XMP preserved) |
+| 📖 **Guide** | Advisory field-guidance panel (thermal patterns, recommended checks) tied to the module technology of the run; never changes class, confidence or labels |
+| 📡 **Observe** | Live job progress over Server-Sent Events (polling fallback), per-phase timing, bounded paginated review API for very large runs |
 | ⚡ **Accelerate** | ONNX inference with explicit Auto / CPU / CUDA / DirectML selection, CPU fallback and persisted provider reporting |
-| 🛡️ **Operate** | SQLite store, rotating logs, support bundles, symlink-safe backup / restore, deployment preflight |
+| 🛡️ **Operate** | SQLite store, rotating logs, support bundles, symlink-safe backup / restore, deployment preflight, disk-space guards, managed artifact retention |
 
 ## 🧭 How it fits together
 
@@ -52,6 +54,8 @@ flowchart LR
 2. **Orthomosaic GeoTIFF** — overlapping tiles (near-empty tiles with <1% valid pixels are skipped by default and reported separately), OBBs restored to map space, cross-tile duplicates merged.
 3. **Option 2: raw-image primary** — raw detections are authoritative once registered to the orthomosaic; orthomosaic detections fill gaps (`orthomosaic_gap_fill`).
 
+> A persistent warm inference worker serves jobs serially, with duplicate-job protection. Optional pose-aware Geo-NMS uses explicit off-nadir metadata only, and a GSD mismatch against the model's training scale raises an advisory warning; neither alters pixels or map geometry.
+
 > Any oriented box with a corner outside the source image is discarded whole — never clamped.
 
 ## 🚀 Quick start
@@ -59,7 +63,7 @@ flowchart LR
 ### Windows
 
 1. Install **Python 3.10**.
-2. Run `Install_Training_Components.bat` (training + ONNX). Optional: `Install_Advanced_Localization_Components.bat`, `Install_Module_Vector_Components.bat` (Shapefile/GeoPackage module layers) and `Install_ONNX_DirectML_Components.bat` (DirectML GPU inference).
+2. Run `Install_Training_Components.bat` (training + ONNX). Optional: `Install_Advanced_Localization_Components.bat`, `Install_Module_Vector_Components.bat` (Shapefile/GeoPackage module layers) `Install_ONNX_DirectML_Components.bat` (DirectML GPU inference) or `Install_ONNX_CUDA_Components.bat` (NVIDIA CUDA inference; TensorRT is intentionally not installed).
 3. Launch with `Launch_Solar_PV_Thermography_Detection_App.bat`.
 
 ### Developer install
@@ -78,6 +82,7 @@ python -m pytest -q
 | `localization` | PyTorch, pycolmap |
 | `vector` | Fiona (Shapefile / GeoPackage module layers; GeoJSON needs nothing extra) |
 | `directml` | ONNX Runtime DirectML (use instead of `inference` on Windows) |
+| `cuda` | ONNX Runtime GPU (mutually exclusive with the CPU and DirectML wheels) |
 | `test` | pytest, httpx, jsonschema |
 
 ## 🗂️ Repository layout
@@ -87,7 +92,8 @@ thermoai/      application package (API, UI, training, inference, store, geo, ex
 config/        default settings and the 41-class taxonomy
 schemas/       JSON schemas (annotations, review manifest, GeoJSON)
 tests/         regression suite
-docs/          release notes · validation · audits · implementation logs
+reference/     supplied defect and remediation field guide (advisory source material)
+docs/          release notes · validation · audits · implementation logs · handoff notes
 .github/       CI, security scanning, Dependabot, issue / PR templates
 deployment_preflight.py   environment / install check (also run by the launcher)
 Check_Real_Directory.ps1  managed-folder reparse-point check (Windows)
@@ -105,13 +111,16 @@ See [SECURITY.md](SECURITY.md) to report a vulnerability.
 
 ## ⚠️ Validation notice
 
-This project does **not** claim zero defects or production certification. Open gates: Windows/CUDA/DirectML runs, DJI/FLIR/Sentera radiometry, native localization, backup/restore acceptance on real databases, and flight-level accuracy. The v2.1.10.31 notes record that no tests were executed for this increment and hosted CodeQL, Bandit and pip-audit results are not yet confirmed. See [`docs/validation/VALIDATION_v2.1.10.31.md`](docs/validation/VALIDATION_v2.1.10.31.md) and [`STATUS.md`](STATUS.md).
+This project does **not** claim zero defects or production certification. Open gates: Windows/CUDA/DirectML runs, DJI/FLIR/Sentera radiometry, native localization, backup/restore acceptance on real databases, and flight-level accuracy. The last complete regression run (v2.1.10.40) recorded 215 passed; v2.1.10.43 recorded 73 focused tests passed with compilation clean, and the next full-suite checkpoint is v2.1.10.45. Hosted CodeQL, Bandit and pip-audit results are not yet confirmed. See [`docs/validation/VALIDATION_v2.1.10.43.md`](docs/validation/VALIDATION_v2.1.10.43.md) and [`STATUS.md`](STATUS.md).
 
 ## 🛣️ Roadmap
 
 - AI Review Assistant, provider operations and MCP integration (final implementation stage; no AI code or credentials today)
 - PIX4Dmapper, PIX4Dmatic and Metashape calibration support
 - Independent test-set evaluation and metrics
+- Full extraction of the inference pipeline from API-owned construction
+- Thin-film hotspot-like inference remapping (on hold)
+- Optional TensorRT support (deferred)
 - Windows, CUDA and DirectML hardware acceptance
 - Compulsory module-dimension entry in the final version
 - Trained multi-channel (RGB + reflectance) model support
@@ -120,10 +129,10 @@ This project does **not** claim zero defects or production certification. Open g
 
 ## 📚 Documentation
 
-Start at the [docs index](docs/README.md). Latest: [release notes v2.1.10.31](docs/release-notes/RELEASE_NOTES_v2.1.10.31.md).
+Start at the [docs index](docs/README.md). Latest: [release notes v2.1.10.43](docs/release-notes/RELEASE_NOTES_v2.1.10.43.md).
 
 ## 🤝 Contributing
 
 Issues and pull requests are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
 
-<div align="center"><sub>Built by <a href="https://github.com/Sharath-J-Rao">Sharath J Rao</a> · v2.1.10.31</sub></div>
+<div align="center"><sub>Built by <a href="https://github.com/Sharath-J-Rao">Sharath J Rao</a> · v2.1.10.43</sub></div>

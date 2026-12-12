@@ -1,5 +1,11 @@
-## Current release — v2.1.10.31
+# SolarPV status — v2.1.10.43
 
-The `.31` source adds no-data orthomosaic tile skipping with separate counts, strengthens ONNX input/max_det contract checks, and updates the four regression test references plus a three-overlap regression case. Test modules were edited, but no tests were executed. Testing Data remains untouched.
+Current source release: **2.1.10.43**.
 
-The first production audit is source-remediated except for the larger headless inference-runtime extraction and future multi-modal input support. The regression report's source fixes are included from `.30`; the previously identified test references are now corrected in `.31`. Windows/OneDrive runtime acceptance and real GPU/provider parity remain unverified. Photogrammetry (#15) is deferred. Items #10, #13, #16, #19 and #21 remain excluded; AI/MCP remains later.
+The `.43` batch adds a FastAPI-free persisted-job dispatch boundary, duplicate-job dispatch protection for the warm worker and optional pose-weighted Geo-NMS driven only by explicit off-nadir metadata.
+
+Validation: **73 focused tests passed**, 26 warnings; Python compilation passed. The next complete pytest checkpoint is `.45`.
+
+The inference pipeline is not yet fully extracted from API-owned construction. Native Windows process acceptance, CUDA hardware parity, large-site performance and real-site accuracy remain unverified. TensorRT remains optional/deferred.
+
+The user-supplied `reference/defects-and-remediations.pdf` remains included in release archives. Its field guidance is advisory; it does not alter detector taxonomy or model decisions.

@@ -11,6 +11,8 @@ import numpy as np
 import math
 import hashlib
 import logging
+import os
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from .ingest import IngestError, inspect_asset
 from .manifest import new_manifest
@@ -22,10 +24,65 @@ from .obb import (
     deduplicate_tile_detections,
 )
 from .tiling import TileWindow, make_tile_windows
+from .module_types import MODULE_TYPE_EXCLUDED_CLASS_NAMES, normalize_module_type
 
 
 class InferenceError(RuntimeError):
     pass
+
+
+def registration_worker_count(image_count: int, requested: int | None = None) -> int:
+    """Return a safe bounded worker count for independent raw-frame registration.
+
+    The default is at most four threads. Operators can lower/raise it with
+    SOLARPV_REGISTRATION_WORKERS, but the value is always clamped to [1, 4].
+    """
+    count = max(0, int(image_count))
+    if count <= 1:
+        return count
+    if requested is None:
+        configured = os.environ.get("SOLARPV_REGISTRATION_WORKERS", "2")
+        try:
+            requested = int(configured)
+        except (TypeError, ValueError):
+            requested = 2
+    if isinstance(requested, bool):
+        requested = 1
+    return min(count, 4, max(1, int(requested)))
+
+
+MODULE_TYPE_EXCLUDED_CLASSES = MODULE_TYPE_EXCLUDED_CLASS_NAMES
+
+
+def module_type_excluded_class_indices(module_type: str, class_map: Any) -> frozenset[int]:
+    """Resolve module-specific excluded classes by canonical name, never by hard-coded index."""
+    try:
+        module_key = normalize_module_type(module_type)
+    except ValueError as exc:
+        raise InferenceError(str(exc)) from exc
+    excluded_names = MODULE_TYPE_EXCLUDED_CLASSES.get(module_key, frozenset())
+    if not excluded_names:
+        return frozenset()
+    found: dict[str, int] = {}
+    for index, entry in class_map.model_by_index.items():
+        name = str(entry.get("name", "")).strip().casefold()
+        if name in excluded_names:
+            found[name] = int(index)
+    missing = excluded_names.difference(found)
+    if missing:
+        raise InferenceError(
+            "The configured QC taxonomy is missing module-specific classes: " + ", ".join(sorted(missing))
+        )
+    return frozenset(found.values())
+
+
+def filter_detections_for_module_type(detections: list[Any], class_map: Any,
+                                      module_type: str) -> list[Any]:
+    """Remove predictions that are not applicable to the selected PV module technology."""
+    excluded_indices = module_type_excluded_class_indices(module_type, class_map)
+    if not excluded_indices:
+        return list(detections)
+    return [item for item in detections if int(getattr(item, "class_index", -1)) not in excluded_indices]
 
 
 class InferenceCancelled(BaseException):
@@ -1068,7 +1125,8 @@ class InferencePipeline:
     def _map_raw_detection_to_orthomosaic(det: OBBDetection, homography: Any,
                                           width: int, height: int,
                                           source_name: str,
-                                          support_polygon: tuple[tuple[float, float], ...] | None = None) -> OBBDetection | None:
+                                          support_polygon: tuple[tuple[float, float], ...] | None = None,
+                                          view_weight: float | None = None) -> OBBDetection | None:
         """Transform one raw-frame polygon into orthomosaic pixel coordinates."""
         try:
             import cv2
@@ -1120,6 +1178,7 @@ class InferencePipeline:
                 source_id=f"raw:{source_name}",
                 source_detection_id=det.source_detection_id,
                 source_detection_aliases=det.source_detection_aliases,
+                view_weight=view_weight,
             )
         except Exception:
             logging.debug("Could not map a raw-frame detection into the orthomosaic; retaining it in image pixels.", exc_info=True)
@@ -1209,6 +1268,7 @@ class InferencePipeline:
         registrar_error: str | None = None
         pose_summary: dict[str, Any] | None = None
         registrations_available = False
+        registration_workers_used = 0
 
         if ortho_res.coordinate_space == "georeferenced" and ortho_res.crs and ortho_res.transform:
             try:
@@ -1219,31 +1279,63 @@ class InferencePipeline:
                     support_image_paths=raw_image_paths,
                 ) as registrar:
                     registrations_available = True
-                    pose_summary = dict(registrar.pose_summary)
-                    registration_total = sum(1 for result in raw_results if result.detections)
-                    registration_index = 0
+                    registration_indices = [index for index, result in enumerate(raw_results) if result.detections]
+                    registration_total = len(registration_indices)
+                    registration_workers = registration_worker_count(registration_total)
+                    registration_workers_used = registration_workers
+                    registrations_by_index: dict[int, Any] = {}
+                    if registration_total:
+                        with ThreadPoolExecutor(max_workers=registration_workers,
+                                                thread_name_prefix="raw-frame-registration") as pool:
+                            future_indexes = {
+                                pool.submit(registrar.register, raw_results[index].asset_path): index
+                                for index in registration_indices
+                            }
+                            completed = 0
+                            for future in as_completed(future_indexes):
+                                result_index = future_indexes[future]
+                                completed += 1
+                                try:
+                                    registrations_by_index[result_index] = future.result()
+                                except Exception as exc:
+                                    # A single frame registration failure must not discard
+                                    # valid results from other frames in the same survey.
+                                    from .photo_registration import ImageRegistration
+                                    logging.exception("Raw-frame registration failed for %s",
+                                                      raw_results[result_index].asset_path)
+                                    registrations_by_index[result_index] = ImageRegistration(
+                                        "unregistered", None, None, 0, 0, 0.0, None, False,
+                                        f"Registration attempt failed safely: {type(exc).__name__}: {exc}",
+                                    )
+                                self._progress(
+                                    phase="registering_raw_images", asset_path=raw_results[result_index].asset_path,
+                                    asset_current=completed, asset_total=registration_total,
+                                    message=(f"Registered raw frame {completed}/{registration_total}: "
+                                             f"{Path(raw_results[result_index].asset_path).name}; preserving source order."),
+                                )
+                    # Apply results to the lists in original input order. Registration
+                    # completion order never affects detections, exports or review UI.
                     for result_index, result in enumerate(raw_results):
                         if not result.detections:
                             raw_results[result_index] = replace(
                                 result, registration_status="not_needed_no_detections", detail_only=False)
                             continue
-                        registration_index += 1
-                        self._progress(
-                            phase="registering_raw_images", asset_path=result.asset_path,
-                            asset_current=registration_index, asset_total=registration_total,
-                            message=(f"Registering detected raw frame {registration_index}/{registration_total}: "
-                                     f"{Path(result.asset_path).name}; verifying camera position and image features."),
-                        )
-                        registration = registrar.register(result.asset_path)
+                        registration = registrations_by_index[result_index]
                         mapped_here: list[OBBDetection] = []
                         unmapped_here: list[OBBDetection] = []
                         if (registration.status == "registered" and registration.homography is not None
                                 and registration.absolute_anchor_verified):
+                            camera_pose = registrar.camera_pose_for(result.asset_path)
                             for detection in result.detections:
+                                weight = pose_view_weight(
+                                    getattr(camera_pose, "off_nadir_angle_deg", None),
+                                    detection.polygon, result.width, result.height,
+                                )
                                 mapped = self._map_raw_detection_to_orthomosaic(
                                     detection, registration.homography, ortho_res.width or 0,
                                     ortho_res.height or 0, Path(result.asset_path).name,
                                     support_polygon=registration.support_polygon,
+                                    view_weight=weight,
                                 )
                                 if mapped is not None:
                                     mapped_here.append(mapped)
@@ -1306,6 +1398,7 @@ class InferencePipeline:
                             "detection_count": len(result.detections),
                             "message": registration.error,
                         })
+                    pose_summary = dict(registrar.pose_summary)
             except Exception as exc:
                 registrar_error = f"Image registration could not be initialized: {type(exc).__name__}: {exc}"
 
@@ -1385,6 +1478,7 @@ class InferencePipeline:
         manifest["image_registration"] = {
             "calibration_input": str(calibration_path) if calibration_path else None,
             "camera_pose_summary": pose_summary,
+            "registration_workers": registration_workers_used,
             "registration_attempts": registration_rows,
             "registered_image_count": sum(1 for row in registration_rows if row.get("status") == "registered"),
             "registered_without_map_detections_count": sum(1 for row in registration_rows if row.get("status") == "registered_no_detections_inside_orthomosaic"),

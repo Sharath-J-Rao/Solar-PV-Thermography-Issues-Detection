@@ -6,6 +6,7 @@ import importlib
 import json
 import os
 import sqlite3
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -53,7 +54,8 @@ def run_preflight(app_root: str | Path, app_home: str | Path, *, create_director
                       "thermoai/diagnostics.py", "config/classes.json", "Check_Real_Directory.ps1",
                       "Launch_Solar_PV_Thermography_Detection_App.bat",
                       "Install_Training_Components.bat", "Install_Advanced_Localization_Components.bat",
-                      "Install_Module_Vector_Components.bat", "Install_ONNX_DirectML_Components.bat"]
+                      "Install_Module_Vector_Components.bat", "Install_ONNX_DirectML_Components.bat",
+                      "Install_ONNX_CUDA_Components.bat"]
     missing = [item for item in required_files
                if not (root / item).is_file() or is_link_or_reparse_point(root / item)]
     add("application_tree", root_safe and not missing, "Required files present" if not missing else "Missing/unsafe: " + ", ".join(missing))
@@ -62,7 +64,8 @@ def run_preflight(app_root: str | Path, app_home: str | Path, *, create_director
                      "Launch_Solar_PV_Thermography_Detection_App.bat",
                      "Install_Training_Components.bat",
                      "Install_Advanced_Localization_Components.bat",
-                     "Install_Module_Vector_Components.bat", "Install_ONNX_DirectML_Components.bat"]
+                     "Install_Module_Vector_Components.bat", "Install_ONNX_DirectML_Components.bat",
+                     "Install_ONNX_CUDA_Components.bat"]
     mismatched = []
     for relative in version_files:
         candidate = root / relative
@@ -122,6 +125,18 @@ def run_preflight(app_root: str | Path, app_home: str | Path, *, create_director
             add(f"writable_{name}", True, str(path))
         except (OSError, PathBoundaryError) as exc:
             add(f"writable_{name}", False, f"{path}: {exc}")
+
+    try:
+        minimum_free_mb = max(0, int(os.environ.get("SOLARPV_MIN_FREE_DISK_MB", "512")))
+        disk_anchor = home if home.exists() else home.parent
+        disk_usage = shutil.disk_usage(disk_anchor)
+        free_mb = int(disk_usage.free // (1024 * 1024))
+        add("available_disk_space", free_mb >= minimum_free_mb,
+            f"{free_mb} MiB free on {disk_anchor}; configured minimum {minimum_free_mb} MiB",
+            required=False)
+    except (OSError, ValueError) as exc:
+        add("available_disk_space", False, f"Could not inspect free disk space: {type(exc).__name__}: {exc}",
+            required=False)
 
     try:
         if not home_safe:
