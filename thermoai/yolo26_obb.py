@@ -267,7 +267,7 @@ class YOLO26OBBAdapter:
         # NumPy colour inputs in BGR order and converts them internally to RGB, so
         # reverse exactly once here. Repeated-channel thermal grayscale is unchanged.
         model_inputs = [
-            np.ascontiguousarray(image[:, :, ::-1]) if image.ndim == 3 and image.shape[2] >= 3 else image
+            np.ascontiguousarray(image[:, :, 2::-1]) if image.ndim == 3 and image.shape[2] >= 3 else image
             for image in images
         ]
         results = self.model.predict(
@@ -278,7 +278,7 @@ class YOLO26OBBAdapter:
             nms=not self.config.nms_free,
             max_det=self.config.max_det,
             device=self.config.device,
-            rect=True,
+            rect=self.config.rect,
             stream=False,
             verbose=False,
         )
@@ -487,12 +487,14 @@ def decode_yolo26_obb_onnx_output(
     candidates: list[OBBDetection] = []
     if end2end:
         # YOLO26 one-to-one head emits one row per retained detection, without NMS.
-        for row in preds:
-            cx, cy, w, h, score, raw_cls, angle_rad = map(float, row)
+        # Filter padded/zero-confidence rows in NumPy before converting survivors.
+        finite_rows = np.isfinite(preds).all(axis=1)
+        candidate_mask = finite_rows & (preds[:, 4] >= float(conf_thresh)) & (preds[:, 2] > 0) & (preds[:, 3] > 0)
+        candidate_mask &= np.abs(preds[:, 5] - np.rint(preds[:, 5])) <= 1e-3
+        candidate_mask &= (preds[:, 5] >= 0) & (preds[:, 5] < nc)
+        for row in preds[candidate_mask]:
+            cx, cy, w, h, score, raw_cls, angle_rad = (float(value) for value in row)
             cls_id = int(round(raw_cls))
-            if (not np.isfinite(row).all() or score < conf_thresh or w <= 0 or h <= 0
-                    or abs(raw_cls - cls_id) > 1e-3 or not 0 <= cls_id < nc):
-                continue
             polygon = xywha_to_polygon(cx, cy, w, h, angle_rad)
             candidates.append(OBBDetection(
                 polygon=tuple((float(x), float(y)) for x, y in polygon),

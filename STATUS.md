@@ -1,9 +1,13 @@
+## Current release — v2.1.10.30
 
-## Current release — v2.1.10.28
+The `.29` source resolves the first, 11-page **Full Webapp & Inference Production Audit** findings listed in `AUDIT_v2.1.10.30.md`, except for the explicitly deferred headless-worker extraction, future multi-modal input contract and external Windows/GPU/security acceptance. The separate Regression Analysis Report is the next step. Photogrammetry (#15) remains paused until that second audit pass is packaged. No tests were run or modified and Testing Data was not accessed.
+
+
+## Previous release — v2.1.10.28
 
 Continued from the recovered v2.1.10.27 source package. This increment contains source changes for inference lifecycle recovery (#12), ONNX provider selection/reporting (#14), Windows deployment preflight (#17), and shared backup/restore/support-bundle path security (#18). The duplicate byte-identical AI-named launcher was removed; the canonical `Launch_Solar_PV_Thermography_Detection_App.bat` remains. Photogrammetry calibration (#15) is deferred. The earlier `.27` review, export, settings and module-association features are retained. No test execution or test-file changes were performed, and Testing Data was not accessed. Independent test-set evaluation remains untouched; GitHub publication is excluded; AI/MCP features remain last.
 
-# v2.1.10.28 status (inherited implementation register)
+# v2.1.10.28 status (historical implementation register)
 
 ## Implemented in v2.1.10.19
 

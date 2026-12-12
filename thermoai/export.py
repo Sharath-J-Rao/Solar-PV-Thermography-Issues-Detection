@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import math
+import logging
 import os
 import re
 import tempfile
@@ -123,9 +124,8 @@ def build_inference_geojson(
                     area_m2 = polygon_area_m2(map_points, source_crs.to_string())
                     area_crs = source_crs.to_string()
                 except Exception:
-                    # Geometry remains exportable where its CRS is geographic or
-                    # uses non-metre units; area is intentionally left unavailable.
-                    pass
+                    # Geometry remains exportable when area is undefined for its CRS.
+                    logging.debug("Area omitted for an export geometry that has no supported planar area.", exc_info=True)
                 properties = {
                     # Existing consumer fields are retained for backward compatibility.
                     "uid": detection_id,
@@ -387,7 +387,7 @@ def _render_annotated_image(
     an annotated copy is rejected rather than silently losing camera metadata.
     """
     try:
-        from PIL import Image, ImageDraw, ImageFont, PngImagePlugin
+        from PIL import Image, ImageDraw, ImageFont
         from .ingest import inspect_asset
         from .inference import _open_asset_window_reader, _to_rgb_uint8
     except ImportError as exc:
@@ -426,8 +426,10 @@ def _render_annotated_image(
         points = [(float(point[0]), float(point[1])) for point in points_raw]
         if not all(math.isfinite(value) for point in points for value in point):
             raise ExportError("Cannot draw a detection with non-finite coordinates.")
-        if any(x < 0 or y < 0 or x >= width or y >= height for x, y in points):
+        if any(x < 0 or y < 0 or x > width or y > height for x, y in points):
             raise ExportError("Cannot draw an OBB that extends beyond its original image bounds.")
+        # Image-space geometry uses inclusive outer bounds; Pillow uses pixel indices.
+        draw_points = [(min(x, max(0, width - 1)), min(y, max(0, height - 1))) for x, y in points]
 
         class_index = int(detection.get("class_index", -1))
         class_info = class_map.model_class(class_index)
@@ -442,9 +444,9 @@ def _render_annotated_image(
 
         review_status = str(detection.get("review_status") or "needs_review").lower()
         review_color = _review_overlay_color(review_status)
-        draw.line([*points, points[0]], fill=class_color, width=stroke + 3, joint="curve")
-        draw.line([*points, points[0]], fill=review_color, width=stroke, joint="curve")
-        for x, y in points:
+        draw.line([*draw_points, draw_points[0]], fill=class_color, width=stroke + 3, joint="curve")
+        draw.line([*draw_points, draw_points[0]], fill=review_color, width=stroke, joint="curve")
+        for x, y in draw_points:
             draw.ellipse(
                 (x - radius, y - radius, x + radius, y + radius),
                 fill=review_color, outline=(255, 255, 255), width=max(1, stroke // 2),
@@ -470,11 +472,9 @@ def _render_annotated_image(
         rendered_detection_ids.append(detection_id)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    source_suffix = source_path.suffix.lower()
     # Every annotated image is a JPEG, including TIFF sources. Transferable camera
     # metadata (EXIF/GPS/ICC/XMP) is embedded and verified; TIFF-only storage tags stay
     # in the original TIFF and the sidecar inventory because JPEG has no TIFF IFD.
-    output_format = "JPEG"
     save_kwargs: dict[str, Any] = {}
     exif_bytes = source_metadata["exif_bytes"]
     if exif_bytes:
@@ -486,20 +486,11 @@ def _render_annotated_image(
         try:
             save_kwargs["dpi"] = (float(dpi[0]), float(dpi[1]))
         except (TypeError, ValueError):
-            pass
+            logging.debug("Ignoring invalid source DPI metadata for %s", source_path, exc_info=True)
     xmp_bytes = source_metadata.get("xmp_bytes") or b""
-    if output_format == "JPEG":
-        if xmp_bytes:
-            save_kwargs["xmp"] = xmp_bytes
-        canvas.save(output_path, format="JPEG", quality=96, subsampling=0, optimize=True, **save_kwargs)
-    else:
-        png_info = PngImagePlugin.PngInfo()
-        if xmp_bytes:
-            try:
-                png_info.add_itxt("XML:com.adobe.xmp", xmp_bytes.decode("utf-8"))
-            except UnicodeDecodeError as exc:
-                raise ExportError(f"Embedded XMP is not UTF-8 and cannot be preserved in the annotated PNG: {source_path.name}.") from exc
-        canvas.save(output_path, format="PNG", compress_level=6, pnginfo=png_info, **save_kwargs)
+    if xmp_bytes:
+        save_kwargs["xmp"] = xmp_bytes
+    canvas.save(output_path, format="JPEG", quality=96, subsampling=0, optimize=True, **save_kwargs)
 
     # Read the rendered result back and compare complete tag/value inventories,
     # not merely tag IDs or the GPS latitude/longitude pair.
@@ -705,7 +696,7 @@ def _create_image_detection_zip_impl(
                     raise ExportError("OBB polygon contains non-finite pixel coordinates.")
                 width, height = int(asset.get("width") or 0), int(asset.get("height") or 0)
                 if width > 0 and height > 0 and any(
-                    x < 0 or y < 0 or x >= width or y >= height for x, y in points
+                    x < 0 or y < 0 or x > width or y > height for x, y in points
                 ):
                     raise ExportError("OBB polygon extends beyond the original image pixel bounds.")
                 confidence = float(detection.get("confidence", 0.0))
@@ -788,7 +779,7 @@ def _create_image_detection_zip_impl(
         # Create a visually annotated JPEG beside a full source/render metadata inventory.
         annotated_suffix = ".jpg"
         # Keep the source suffix in the annotated name so e.g. tile.jpg and tile.tif
-        # cannot collide after both are rendered to a common JPEG/PNG format.
+        # cannot collide after both are rendered to the common JPEG format.
         annotated_name = f"{original_resolved.name}.annotated{annotated_suffix}"
         annotated_relative = PurePosixPath(*original_relative.parts[:-1], annotated_name).as_posix()
         annotated_arcname = f"{root_name}/annotated_images/{annotated_relative}"
@@ -905,11 +896,15 @@ def _create_image_detection_zip_impl(
 
     csv_buffer = io.StringIO(newline="")
     fieldnames = ["image", "detection_id", "source_detection_id", "canonical_review_detection_id", "class_index", "class_id", "class_name",
-                  "class_display_name", "confidence", "review_status", "notes", "polygon_px"]
+                  "class_display_name", "confidence", "review_status", "notes", "module_id", "module_association", "polygon_px"]
     writer = csv.DictWriter(csv_buffer, fieldnames=fieldnames, extrasaction="ignore")
     writer.writeheader()
     for row in all_detection_rows:
-        writer.writerow({**row, "polygon_px": json.dumps(row["polygon_px"], separators=(",", ":"))})
+        writer.writerow({
+            **row,
+            "module_association": json.dumps(row.get("module_association") or {}, separators=(",", ":")),
+            "polygon_px": json.dumps(row["polygon_px"], separators=(",", ":")),
+        })
 
     temporary_path: Path | None = None
     try:
@@ -998,7 +993,7 @@ def _create_image_detection_zip_impl(
             try:
                 temporary_path.unlink(missing_ok=True)
             except OSError:
-                pass
+                logging.warning("Could not remove temporary image ZIP file %s", temporary_path, exc_info=True)
 
     archive_hash = _sha256_file(export_path)
     return {
@@ -1155,6 +1150,10 @@ class ExportService:
             "asset_path": result.asset_path,
             "coordinate_space": result.coordinate_space,
             "status": result.status,
+            "tile_count": int(result.tile_count),
+            "processed_tile_count": int(result.processed_tile_count),
+            "failed_tile_count": int(result.failed_tile_count),
+            "error": result.error,
             "sha256": result.sha256,
             "detections": items,
         }

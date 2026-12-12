@@ -1,3 +1,19 @@
+## v2.1.10.30 — Regression Analysis Report remediation
+
+- Fixed clipped Option 2 polygon persistence (3–16 vertices; non-zero area required).
+- Fixed review dirty-state tracking and made reviewed ZIP refresh explicit.
+- Added module association fields to detections.csv.
+- Refined Windows reparse-tag detection for OneDrive compatibility.
+- No tests edited or executed; four reported test regressions remain pending.
+
+## v2.1.10.29 — Webapp & Inference Production Audit
+
+- First audit PDF is the active remediation scope; the separate Regression Analysis Report is next.
+- `.29` source changes cover OBB/ONNX correctness, job API/polling, asynchronous reviewed-image ZIP generation, bounded tile/raw batching, CRS performance, photo-registration resource cleanup, non-mutating dataset scan, operational logging and 100-row review-table pagination.
+- Open in this audit: full FastAPI bootstrap is still used by inference child workers; this needs a separate headless-runtime refactor. Current YOLO26-OBB remains 41-class/3-channel RGB; multi-modal contracts are future work. Clean Windows/GPU/hosted security acceptance remains external.
+- After the Regression Analysis Report is remediated, resume photogrammetry calibration/projection (#15).
+- User restrictions: no test execution or edits; Testing Data remains untouched. Excluded items #10, #13, #16, #19 and #21 remain excluded; AI/MCP last.
+
 ## v2.1.10.28 consolidated status
 
 - Schema v8 adds reversible soft exclusion; class/OBB edits, review decisions, exclusion and undo remain synchronized with persisted inference results and audit events.

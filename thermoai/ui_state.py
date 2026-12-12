@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import logging
 import re
 import threading
 import uuid
@@ -53,7 +54,7 @@ class UIStateStore:
             try:
                 os.replace(self.path, backup)
             except OSError:
-                pass
+                logging.warning("Could not preserve corrupt UI-state file %s", self.path, exc_info=True)
             return {}
 
         if not isinstance(saved, dict):
@@ -62,7 +63,7 @@ class UIStateStore:
             try:
                 os.replace(self.path, backup)
             except OSError:
-                pass
+                logging.warning("Could not preserve structurally invalid UI-state file %s", self.path, exc_info=True)
             return {}
         clean: dict[str, str] = {}
         for key, value in saved.items():
@@ -107,5 +108,5 @@ class UIStateStore:
                     temporary.unlink(missing_ok=True)
                 except OSError:
                     # A cleanup failure must not turn a successful atomic save into a false error.
-                    pass
+                    logging.warning("Could not remove temporary UI-state file %s", temporary, exc_info=True)
             return data

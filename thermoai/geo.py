@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import Iterable, Any
 import math
+from functools import lru_cache
 import numpy as np
 from pyproj import CRS, Transformer
 from shapely.geometry import Polygon, mapping
@@ -12,13 +13,25 @@ class GeoError(ValueError):
     pass
 
 
+@lru_cache(maxsize=64)
+def _cached_crs(crs_input: str) -> CRS:
+    """Cache normalized CRS objects so repeated features do not reparse PROJ metadata."""
+    return CRS.from_user_input(crs_input)
+
+
+@lru_cache(maxsize=64)
+def _cached_transformer(source_crs: str, target_crs: str) -> Transformer:
+    """Cache axis-order-safe transforms shared by repeated feature exports."""
+    return Transformer.from_crs(_cached_crs(source_crs), _cached_crs(target_crs), always_xy=True)
+
+
 def transform_points(points: Iterable[Iterable[float]], source_crs: str, target_crs: str) -> np.ndarray:
     pts = np.asarray(list(points), dtype=float)
     if pts.ndim != 2 or pts.shape[1] != 2 or not np.isfinite(pts).all():
         raise GeoError("points must be a finite Nx2 array")
     try:
-        transformer = Transformer.from_crs(CRS.from_user_input(source_crs), CRS.from_user_input(target_crs), always_xy=True)
-        x, y = transformer.transform(pts[:, 0], pts[:, 1])
+        transformer = _cached_transformer(str(source_crs), str(target_crs))
+        x, y = transformer.transform(pts[:, 0], pts[:, 1], errcheck=True)
     except Exception as exc:
         raise GeoError(f"Unable to transform {source_crs} to {target_crs}: {exc}") from exc
     out = np.column_stack([x, y])
@@ -28,17 +41,27 @@ def transform_points(points: Iterable[Iterable[float]], source_crs: str, target_
 
 
 def polygon_area_m2(points: Iterable[Iterable[float]], source_crs: str) -> float:
-    """Calculate area in the source projected CRS; reject geographic CRS."""
-    crs = CRS.from_user_input(source_crs)
-    if crs.is_geographic:
-        raise GeoError("Area must not be calculated in a geographic CRS such as EPSG:4326")
+    """Calculate planar area in square metres for any projected linear CRS.
+
+    The axis conversion factors support both metres and valid projected foot-based
+    systems without silently treating feet as metres. Geographic CRS is rejected.
+    """
+    try:
+        crs = _cached_crs(str(source_crs))
+    except Exception as exc:
+        raise GeoError(f"Invalid area CRS {source_crs!r}: {exc}") from exc
+    if crs.is_geographic or not crs.is_projected:
+        raise GeoError("Area requires a projected CRS, not a geographic or geocentric CRS")
     axes = crs.axis_info
-    if len(axes) < 2 or any((axis.unit_name or "").lower() not in ("metre", "meter") for axis in axes[:2]):
-        raise GeoError("Area CRS must use metres on both horizontal axes")
+    if len(axes) < 2:
+        raise GeoError("Projected CRS does not define two horizontal axes")
+    factors = [axis.unit_conversion_factor for axis in axes[:2]]
+    if any(factor is None or not math.isfinite(float(factor)) or float(factor) <= 0 for factor in factors):
+        raise GeoError("Projected CRS has unsupported horizontal unit conversion factors")
     poly = Polygon(np.asarray(list(points), dtype=float))
     if not poly.is_valid or poly.area <= 0:
         raise GeoError("Cannot calculate area for invalid/zero-area polygon")
-    return float(poly.area)
+    return float(poly.area) * float(factors[0]) * float(factors[1])
 
 
 def polygon_to_wgs84(points: Iterable[Iterable[float]], source_crs: str) -> list[list[float]]:

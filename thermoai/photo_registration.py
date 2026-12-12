@@ -6,11 +6,13 @@ verify the mapping. A position-only match is never accepted as a georeference.
 from __future__ import annotations
 
 import csv
+import logging
 import math
 import os
 import re
 import shlex
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable
 from xml.etree import ElementTree as ET
@@ -56,6 +58,14 @@ def _norm(value: Any) -> str:
     return re.sub(r"[^a-z0-9]+", "", str(value or "").strip().casefold())
 
 
+@lru_cache(maxsize=64)
+def _cached_transformer(source_crs: str, target_crs: str):
+    """Reuse PROJ transformers across camera records and embedded image poses."""
+    from pyproj import CRS, Transformer
+    return Transformer.from_crs(CRS.from_user_input(source_crs),
+                                 CRS.from_user_input(target_crs), always_xy=True)
+
+
 def _number(value: Any) -> float | None:
     try:
         cleaned = str(value).strip().replace(",", ".")
@@ -92,7 +102,7 @@ def _image_keys(image_name: str) -> set[str]:
     try:
         keys.add(str(path.resolve()).casefold())
     except OSError:
-        pass
+        logging.debug("Could not resolve optional image path alias for %s", image_name, exc_info=True)
     return {key for key in keys if key}
 
 
@@ -384,7 +394,6 @@ def load_camera_pose_index(
                         formats.add("DJI Terra POS / generic camera POS table")
             for pose in poses:
                 try:
-                    from pyproj import Transformer
                     src = CRS.from_user_input(pose.crs)
                     if not math.isfinite(float(pose.x)) or not math.isfinite(float(pose.y)):
                         raise ValueError("camera position contains non-finite coordinates")
@@ -393,7 +402,7 @@ def load_camera_pose_index(
                     if src.is_geographic and not (-180.0 <= float(pose.x) <= 180.0 and -90.0 <= float(pose.y) <= 90.0):
                         raise ValueError("geographic camera coordinates are outside longitude/latitude bounds")
                     if src != destination_crs:
-                        transformer = Transformer.from_crs(src, destination_crs, always_xy=True)
+                        transformer = _cached_transformer(src.to_string(), destination_crs.to_string())
                         tx, ty = transformer.transform(pose.x, pose.y, errcheck=True)
                     else:
                         tx, ty = pose.x, pose.y
@@ -444,10 +453,11 @@ def embedded_photo_pose(path: str | Path, target_crs: str) -> CameraPose | None:
             altitude = float(alt) if alt is not None else None
             if altitude is not None and not math.isfinite(altitude):
                 return None
-            from pyproj import CRS, Transformer
-            transformer = Transformer.from_crs(CRS.from_epsg(4326), CRS.from_user_input(target_crs), always_xy=True)
-            x, y = transformer.transform(longitude, latitude)
-            return CameraPose(image.name, float(x), float(y), altitude, CRS.from_user_input(target_crs).to_string())
+            from pyproj import CRS
+            destination = CRS.from_user_input(target_crs)
+            transformer = _cached_transformer("EPSG:4326", destination.to_string())
+            x, y = transformer.transform(longitude, latitude, errcheck=True)
+            return CameraPose(image.name, float(x), float(y), altitude, destination.to_string())
     except Exception:
         return None
     return None
@@ -555,6 +565,33 @@ def _sift_correspondences(raw_rgb: np.ndarray, ortho_rgb: np.ndarray,
 
 _LIGHTGLUE_CACHE: dict[str, tuple[Any, Any]] = {}
 _LIGHTGLUE_LOCK = None
+
+
+def clear_lightglue_cache() -> None:
+    """Release optional matcher models between registration jobs to free GPU VRAM."""
+    global _LIGHTGLUE_LOCK
+    if not _LIGHTGLUE_CACHE:
+        return
+    try:
+        import torch
+        lock = _LIGHTGLUE_LOCK
+        if lock is None:
+            _LIGHTGLUE_CACHE.clear()
+            return
+        with lock:
+            for extractor, matcher in _LIGHTGLUE_CACHE.values():
+                for model in (extractor, matcher):
+                    try:
+                        model.to("cpu")
+                    except Exception:
+                        logging.warning("Could not move a cached LightGlue model to CPU before eviction.", exc_info=True)
+            _LIGHTGLUE_CACHE.clear()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        # Cleanup must not mask the registration result or its original exception.
+        logging.warning("LightGlue cache cleanup was incomplete; dropping application references.", exc_info=True)
+        _LIGHTGLUE_CACHE.clear()
 
 
 def _lightglue_correspondences(raw_rgb: np.ndarray, ortho_rgb: np.ndarray
@@ -716,19 +753,21 @@ def _pycolmap_filter_correspondences(raw_rgb: np.ndarray, ortho_rgb: np.ndarray,
             # diagnostic strength only. Some image pairs are planar/weakly parallaxed;
             # failure here does not authorize or block the separately validated 2-D H.
             triangulated_points = 0
-            reconstruction_error = None
-            try:
-                models = pycolmap.incremental_mapping(str(database_path), str(image_dir), str(sparse_dir))
-                model_values = list(models.values()) if isinstance(models, dict) else list(models or [])
-                if model_values:
-                    model = max(model_values, key=lambda item: (
-                        item.num_reg_images() if callable(getattr(item, "num_reg_images", None)) else 0,
-                        item.num_points3D() if callable(getattr(item, "num_points3D", None)) else 0,
-                    ))
-                    count = getattr(model, "num_points3D", None)
-                    triangulated_points = int(count() if callable(count) else count or 0)
-            except Exception as exc:
-                reconstruction_error = f"{type(exc).__name__}: {exc}"
+            reconstruction_error = "Skipped: diagnostic SfM is disabled (set THERMOAI_ENABLE_COLMAP_SFM_DIAGNOSTICS=1 to enable)."
+            if os.environ.get("THERMOAI_ENABLE_COLMAP_SFM_DIAGNOSTICS", "").strip().casefold() in {"1", "true", "yes"}:
+                reconstruction_error = None
+                try:
+                    models = pycolmap.incremental_mapping(str(database_path), str(image_dir), str(sparse_dir))
+                    model_values = list(models.values()) if isinstance(models, dict) else list(models or [])
+                    if model_values:
+                        model = max(model_values, key=lambda item: (
+                            item.num_reg_images() if callable(getattr(item, "num_reg_images", None)) else 0,
+                            item.num_points3D() if callable(getattr(item, "num_points3D", None)) else 0,
+                        ))
+                        count = getattr(model, "num_points3D", None)
+                        triangulated_points = int(count() if callable(count) else count or 0)
+                except Exception as exc:
+                    reconstruction_error = f"{type(exc).__name__}: {exc}"
 
             return raw_ties, ortho_ties, {
                 "reason": None if len(raw_ties) >= 16 else "PyCOLMAP produced fewer than 16 verified tie points",
@@ -801,6 +840,7 @@ def _match_homography(raw_rgb: np.ndarray, ortho_rgb: np.ndarray, *, ortho_featu
                 support_preview, *_ = OrthomosaicRegistrar._read_raw(support_path, max_dim=1000)
                 support_previews.append(support_preview)
             except Exception:
+                logging.debug("Could not decode an optional registration-support frame %s", support_path, exc_info=True)
                 continue
         verified_raw, verified_ortho, colmap_meta = _pycolmap_filter_correspondences(
             raw_rgb, ortho_rgb, candidate_raw, candidate_ortho, support_previews
@@ -865,7 +905,8 @@ class OrthomosaicRegistrar:
         try:
             self.ds.close()
         except Exception:
-            pass
+            logging.warning("Could not close the orthomosaic registration raster cleanly.", exc_info=True)
+        clear_lightglue_cache()
 
     def __enter__(self) -> "OrthomosaicRegistrar":
         return self

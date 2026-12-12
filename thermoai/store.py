@@ -10,6 +10,7 @@ import sqlite3
 import uuid
 import os
 import errno
+import logging
 import threading
 from datetime import datetime, timezone
 from typing import Iterator, Any
@@ -1166,6 +1167,37 @@ class SQLiteStore:
             "exports": [{**dict(row), "metadata": _load(row["metadata_json"], {})} for row in exports],
         }
 
+    def get_job_status(self, job_id: str) -> dict[str, Any] | None:
+        """Return lightweight lifecycle data without decoding request/result JSON.
+
+        This is the polling path for browser clients and worker supervisors. Large
+        inference result payloads are loaded only by get_job() when a terminal
+        result is actually needed.
+        """
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT id,run_id,project_id,kind,status,phase,message,progress_json,error_json,"
+                "created_at,updated_at,started_at,ended_at FROM jobs WHERE id=?",
+                (job_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "job_id": row["id"],
+            "run_id": row["run_id"],
+            "project_id": row["project_id"],
+            "kind": row["kind"],
+            "status": row["status"],
+            "phase": row["phase"],
+            "message": row["message"],
+            "progress": _load(row["progress_json"], {}),
+            "error": _load(row["error_json"]),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "started_at": row["started_at"],
+            "ended_at": row["ended_at"],
+        }
+
     def get_job(self, job_id: str) -> dict[str, Any] | None:
         with self.connect() as conn:
             row = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
@@ -1201,7 +1233,7 @@ class SQLiteStore:
                                         if isinstance(geometry, dict) and geometry.get("polygon"):
                                             detection["polygon"] = geometry["polygon"]
                                 except (OSError, RuntimeError):
-                                    pass
+                                    logging.debug("Could not resolve persisted evidence path while rehydrating job %s.", row["id"], exc_info=True)
         return {"job_id": row["id"], "run_id": row["run_id"], "project_id": row["project_id"],
                 "kind": row["kind"], "status": row["status"], "phase": row["phase"], "message": row["message"],
                 "progress": _load(row["progress_json"], {}), "request": _load(row["request_json"], {}),
@@ -1268,6 +1300,38 @@ class SQLiteStore:
                     {"recovered_at": now}, created_at=now,
                 )
         return len(interrupted)
+
+    def list_active_worker_jobs(self) -> list[dict[str, Any]]:
+        """Return lightweight active child-worker identities for the API reaper."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT id,run_id,kind,status,phase,message,progress_json "
+                "FROM jobs WHERE kind IN ('training','inference') "
+                "AND status IN ('queued','running') ORDER BY created_at"
+            ).fetchall()
+        output = []
+        for row in rows:
+            progress = _load(row["progress_json"], {})
+            progress = progress if isinstance(progress, dict) else {}
+            output.append({
+                "job_id": str(row["id"]), "run_id": row["run_id"],
+                "kind": str(row["kind"]), "status": str(row["status"]),
+                "phase": str(row["phase"]), "message": str(row["message"]),
+                "worker_pid": progress.get("worker_pid"),
+                "worker_identity": progress.get("worker_identity"),
+                "cancel_file": progress.get("cancel_file"),
+            })
+        return output
+
+    def get_latest_active_job_status(self, kind: str) -> dict[str, Any] | None:
+        """Return only the lightweight status of the newest active job."""
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT id FROM jobs WHERE kind=? AND status IN ('queued','running') "
+                "ORDER BY created_at DESC LIMIT 1",
+                (str(kind),),
+            ).fetchone()
+        return self.get_job_status(str(row["id"])) if row else None
 
     def get_latest_active_job(self, kind: str) -> dict[str, Any] | None:
         """Return the newest queued/running job of the requested worker kind."""
@@ -1416,7 +1480,7 @@ class SQLiteStore:
                 )
                 asset_status = str(asset.get("status") or "").strip().lower()
                 asset_failed = bool(asset.get("error")) or asset_status in {
-                    "decode_error", "inference_error", "failed", "error", "unreadable"
+                    "decode_error", "inference_error", "partial_error", "failed", "error", "unreadable"
                 }
                 if asset_failed:
                     # Failed assets remain linked for diagnostics, but their previous
@@ -1447,8 +1511,12 @@ class SQLiteStore:
                         raise StoreError(f"Detection violates the 41-class schema: {detection_id}")
 
                     polygon = detection.get("polygon") or []
-                    if not isinstance(polygon, list) or len(polygon) != 4:
-                        raise StoreError(f"Detection {detection_id} must contain a four-corner OBB polygon")
+                    # Option 2 may clip a raw-image detection against the orthomosaic
+                    # boundary. The resulting valid map footprint can have 3–16 vertices;
+                    # reviewer-authored/editable OBBs remain four-corner in the dedicated
+                    # _validate_review_obb_polygon() path below.
+                    if not isinstance(polygon, list) or not 3 <= len(polygon) <= 16:
+                        raise StoreError(f"Detection {detection_id} must contain a polygon with 3–16 vertices")
                     normalized_polygon: list[list[float]] = []
                     for point in polygon:
                         if not isinstance(point, (list, tuple)) or len(point) != 2:
@@ -1457,6 +1525,15 @@ class SQLiteStore:
                         if not math.isfinite(x_value) or not math.isfinite(y_value):
                             raise StoreError(f"Detection {detection_id} contains non-finite geometry")
                         normalized_polygon.append([x_value, y_value])
+
+                    # Reject collapsed polygons while preserving valid clipped footprints.
+                    polygon_area_twice = abs(sum(
+                        normalized_polygon[index][0] * normalized_polygon[(index + 1) % len(normalized_polygon)][1]
+                        - normalized_polygon[(index + 1) % len(normalized_polygon)][0] * normalized_polygon[index][1]
+                        for index in range(len(normalized_polygon))
+                    ))
+                    if polygon_area_twice <= 1e-6:
+                        raise StoreError(f"Detection {detection_id} polygon has zero area")
 
                     requested_review_status = str(detection.get("review_status") or "needs_review")
                     if requested_review_status not in valid_review_states:
@@ -1565,6 +1642,7 @@ class SQLiteStore:
             try:
                 candidate = Path(row["path"]).expanduser().resolve(strict=True)
             except (OSError, RuntimeError):
+                logging.debug("Skipping stale or inaccessible persisted asset path %r during lookup.", row["path"], exc_info=True)
                 continue
             if candidate == target:
                 match = row
@@ -1695,6 +1773,7 @@ class SQLiteStore:
                         target_asset = item
                         break
                 except (OSError, RuntimeError):
+                    logging.debug("Skipping inaccessible asset path while resolving a detection edit.", exc_info=True)
                     continue
             if target_asset is None:
                 raise StoreError("The selected image is missing from the completed inference result")
@@ -1884,6 +1963,7 @@ class SQLiteStore:
                         target_asset = candidate
                         break
                 except (OSError, RuntimeError):
+                    logging.debug("Skipping inaccessible source-image path while resolving a review record.", exc_info=True)
                     continue
             if target_asset is None:
                 raise StoreError("The source image is missing from the saved inference result")
@@ -1920,7 +2000,7 @@ class SQLiteStore:
                 try:
                     same_source = bool(evidence_path) and Path(evidence_path).expanduser().resolve() == target_path
                 except (OSError, RuntimeError):
-                    pass
+                    logging.debug("Could not resolve optional source-evidence path; retaining detection history without that association.", exc_info=True)
                 for evidence_detection in evidence_asset.get("detections") or []:
                     if not isinstance(evidence_detection, dict) or str(evidence_detection.get("id")) != detection_id:
                         continue

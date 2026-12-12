@@ -11,6 +11,7 @@ import csv
 import hashlib
 import json
 import math
+import logging
 import os
 import random
 import re
@@ -194,7 +195,7 @@ def infer_dataset_parent_from_prepared_summary(summary: dict[str, Any] | None) -
                     and discover_dataset_yamls(candidate)):
                 return candidate
         except (OSError, RuntimeError, ValueError):
-            pass
+            logging.debug("Could not use the declared source-parent path in the prepared dataset summary.", exc_info=True)
 
     source_dirs: list[Path] = []
     expected_yamls: list[Path] = []
@@ -355,20 +356,13 @@ def _load_source(yaml_path: Path) -> dict[str, Any]:
     if not images:
         raise TrainingDataError(f"No supported training images were found from train/val entries in {yaml_path}")
 
-    # Migrate already-created datasets in place: remove OBB rows that extend beyond
-    # the image boundary, with original labels/images recoverable from _label_backups.
-    from .label_cleanup import clean_out_of_bounds_pairs
-    label_pairs = [(image, _image_label_path(image)) for image in images]
-    try:
-        cleanup = clean_out_of_bounds_pairs(label_pairs, yaml_path.parent)
-        if cleanup["removed_images"]:
-            cleanup["image_list_files_updated"] = _remove_deleted_images_from_image_lists(
-                config, root, cleanup["removed_images"], yaml_path
-            )
-        else:
-            cleanup["image_list_files_updated"] = 0
-    except Exception as exc:
-        raise TrainingDataError(f"Could not clean out-of-image OBB labels for {yaml_path}: {exc}") from exc
+    # Scanning and preparing a dataset must never modify the user's source files.
+    # _validate_obb_labels below reports invalid/out-of-bounds normalized coordinates
+    # without deleting images, rewriting labels, or editing train/val image lists.
+    cleanup = {
+        "rows_removed": 0, "files_modified": 0, "images_removed": 0,
+        "image_list_files_updated": 0, "backup_directory": None,
+    }
 
     # Ordinary source folders are positive datasets only. YOLO treats a missing or
     # empty label file as a background image, so exclude those images here; background
@@ -376,8 +370,7 @@ def _load_source(yaml_path: Path) -> dict[str, Any]:
     images = [image for image in images if image.is_file()]
     if not images:
         raise TrainingDataError(
-            f"All images in {yaml_path} were removed because every annotation extended outside its image. "
-            "Original files were backed up under _label_backups. Review the source dataset before training."
+            f"No labelled positive images remain in {yaml_path}. Check the paired labels and image paths."
         )
     labelled_images: list[Path] = []
     missing_label_files = 0

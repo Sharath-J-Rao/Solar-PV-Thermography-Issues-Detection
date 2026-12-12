@@ -1,4 +1,4 @@
-"""Local browser GUI for Solar PV Thermography Detection App v2.1.10.28."""
+"""Local browser GUI for Solar PV Thermography Detection App v2.1.10.30."""
 from __future__ import annotations
 
 
@@ -632,6 +632,7 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
       <i class="sep"></i>
       <button class="btn" onclick="exportReview('csv')" title="Export review as CSV"><svg class="ic"><use href="#i-download"/></svg>CSV</button>
       <button class="btn" onclick="exportReview('json')" title="Export review as JSON"><svg class="ic"><use href="#i-download"/></svg>JSON</button>
+      <button class="btn" id="btnRefreshReviewedZip" onclick="refreshReviewedImageZip()" title="Regenerate the annotated Images ZIP from the latest saved review state" hidden><svg class="ic"><use href="#i-refresh"/></svg>Refresh Images ZIP</button>
       <button class="btn" id="btnImageDetectionZip" onclick="downloadImageDetectionZip()" title="Download untouched originals plus OBB-annotated image copies, pixel-space annotations and metadata inventories" hidden><svg class="ic"><use href="#i-download"/></svg>Images ZIP <span id="imageDetectionZipCount"></span></button>
       <button class="btn primary" onclick="exportGeoJSON()" title="Export georeferenced detections as WGS84 GeoJSON"><svg class="ic"><use href="#i-download"/></svg>GeoJSON</button>
     </div>
@@ -717,12 +718,16 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
       <details class="pn grow-pn" open><summary>Detections</summary><div class="pn-b" style="display:flex;flex-direction:column;min-height:0">
         <div class="row" style="margin-bottom:6px">
           <label class="chip" style="display:flex;align-items:center;gap:5px;white-space:nowrap"><input id="showExcluded" type="checkbox" onchange="D.showExcluded=this.checked;renderDetectTable();drawDetect()" style="width:auto">Show excluded</label>
-          <select id="fStatus" onchange="renderDetectTable()" style="flex:1;min-width:90px" aria-label="Filter by status"><option value="">All statuses</option><option value="needs_review">needs_review</option><option value="confirmed">confirmed</option><option value="rejected">rejected</option><option value="unclassified">unclassified</option></select>
-          <select id="fClass" onchange="renderDetectTable()" style="flex:1;min-width:90px" aria-label="Filter by class"><option value="">All classes</option></select>
-          <select id="fSort" onchange="renderDetectTable()" style="flex:1;min-width:90px" aria-label="Sort"><option value="id">Sort: ID</option><option value="conf">Sort: confidence ↓</option></select>
+          <select id="fStatus" onchange="renderDetectTable(true)" style="flex:1;min-width:90px" aria-label="Filter by status"><option value="">All statuses</option><option value="needs_review">needs_review</option><option value="confirmed">confirmed</option><option value="rejected">rejected</option><option value="unclassified">unclassified</option></select>
+          <select id="fClass" onchange="renderDetectTable(true)" style="flex:1;min-width:90px" aria-label="Filter by class"><option value="">All classes</option></select>
+          <select id="fSort" onchange="renderDetectTable(true)" style="flex:1;min-width:90px" aria-label="Sort"><option value="id">Sort: ID</option><option value="conf">Sort: confidence ↓</option></select>
         </div>
         <div class="scroll" style="flex:1;min-height:120px"><table><thead><tr><th>ID</th><th>Class</th><th>Module</th><th>Source</th><th>Conf</th><th>Status</th></tr></thead>
         <tbody id="detectTable"><tr><td colspan="6" class="empty">No detections loaded.</td></tr></tbody></table></div>
+        <div class="row" id="detectPager" style="justify-content:space-between;align-items:center;margin-top:7px">
+          <span class="hint" id="detectPageInfo" aria-live="polite">0 detections</span>
+          <span class="row" style="gap:5px"><button class="btn" id="detectPrevPage" onclick="changeDetectionPage(-1)" disabled>Previous</button><button class="btn" id="detectNextPage" onclick="changeDetectionPage(1)" disabled>Next</button></span>
+        </div>
       </div></details>
     </aside>
   </div>
@@ -1592,23 +1597,36 @@ async function startTraining() {
   trainBusy = true; activeTrainingJobId = null; $('btnCancelTraining').disabled = true; $('btnCancelTraining').textContent = 'Cancel training safely';
   $('trainLog').innerHTML = ''; const t0 = Date.now(), timer = setInterval(() => { $('trainElapsed').textContent = Math.floor((Date.now() - t0) / 1000) + ' s'; }, 1000);
   $('trainBar').classList.add('indet'); trainState('Preparing…', 's-warn'); $('trainElapsed').textContent = '0 s';
-  let requestFinished = false, startMessageWritten = false, liveState = null;
-  const trainRequest = post('/api/v1/train', {
+  let startMessageWritten = false, liveState = null, statusPollErrors = 0;
+  let started;
+  try {
+    started = await post('/api/v1/train', {
     dataset_parent,
     prepared_dataset_dir,
     prepared_dataset_summary: {...preparedDataset, source_parent: preparedDataset.source_parent || dataset_parent},
     validation_fraction, split_seed, split_strategy: selectedSplit, include_reviewed_missed_issues,
     imgsz_h: h, imgsz_w: w
-  });
-  trainRequest.then(() => { requestFinished = true; }, () => { requestFinished = true; });
+    });
+  } catch (startError) {
+    trainState('Error', 's-err');
+    toast('Could not start training: ' + startError.message, 'err', 9000);
+    clearInterval(timer); trainBusy = false; activeTrainingJobId = null;
+    $('btnCancelTraining').disabled = true; $('trainBar').classList.remove('indet');
+    return;
+  }
+  activeTrainingJobId = started.job_id;
+  if (!activeTrainingJobId) {
+    trainState('Error', 's-err'); toast('The training API did not return a persistent job ID.', 'err');
+    clearInterval(timer); trainBusy = false; $('btnCancelTraining').disabled = true;
+    $('trainBar').classList.remove('indet'); return;
+  }
+  $('btnCancelTraining').disabled = false;
+  tlog('Training job queued · ' + activeTrainingJobId);
   try {
-    while (!requestFinished) {
+    let jobStatus = null;
+    while (true) {
       try {
         liveState = await api('/api/v1/train/live-metrics');
-        if (liveState.job_id) {
-          activeTrainingJobId = liveState.job_id;
-          $('btnCancelTraining').disabled = false;
-        }
         if (liveState.status === 'cancelling') {
           trainState('Cancelling', 's-warn');
           $('btnCancelTraining').disabled = true;
@@ -1626,9 +1644,27 @@ async function startTraining() {
         }
         if (liveState.metrics) renderTrainingMetrics(liveState.metrics, liveState);
       } catch (pollError) { console.debug('Live metric refresh:', pollError.message); }
-      if (!requestFinished) await new Promise(resolve => setTimeout(resolve, 1500));
+      try {
+        jobStatus = await api('/api/v1/jobs/' + encodeURIComponent(activeTrainingJobId) + '/status');
+        statusPollErrors = 0;
+      } catch (pollError) {
+        statusPollErrors += 1;
+        if (statusPollErrors >= 5) throw new Error('Could not reconnect to the training job after 5 attempts: ' + pollError.message);
+        trainState('Reconnecting…', 's-warn');
+        await new Promise(resolve => setTimeout(resolve, Math.min(4000, 700 * (2 ** (statusPollErrors - 1)))));
+        continue;
+      }
+      if (jobStatus.status === 'completed' || jobStatus.status === 'cancelled' || jobStatus.status === 'failed') break;
+      if (jobStatus.status === 'cancelling') {
+        trainState('Cancelling', 's-warn');
+        $('btnCancelTraining').disabled = true;
+      }
+      await new Promise(resolve => setTimeout(resolve, 1500));
     }
-    const res = await trainRequest;
+    const persisted = await api('/api/v1/jobs/' + encodeURIComponent(activeTrainingJobId));
+    const res = {...(persisted.result || {}), status: persisted.status, job_id: persisted.job_id,
+      run_id: persisted.run_id, project_id: persisted.project_id, error: persisted.error};
+    if (res.status === 'failed') throw new Error((res.error && res.error.message) || persisted.message || 'Training failed.');
     if (!startMessageWritten && res.started_utc) { tlog('Training started.'); startMessageWritten = true; }
     if (res.status === 'cancelled') {
       tlog('Training cancelled safely. Partial checkpoint remains in the run folder; it was not promoted as a model release.', 'warn');
@@ -2002,7 +2038,7 @@ function restoreModuleDimensionPreferences() {
   $('moduleDimensionRows').querySelectorAll('.module-dimension-row[data-extra="1"]').forEach(row => { row.hidden = value.multiple !== true; });
   if (value.enabled && !$('moduleDimensionRows').children.length) addModuleDimensionRow();
 }
-const D = {list: [], assets: [], assetIndex: -1, currentAssetPath: '', jobId: null, imageDetectionZip: null, sourceWidth: 0, sourceHeight: 0, scaleX: 1, scaleY: 1, sel: null, img: null, dirty: false, running: false, rej: true, showExcluded: false, names: true, enh: false, classes: [], manSeq: 1, moduleDimensions: []};
+const D = {list: [], assets: [], assetIndex: -1, currentAssetPath: '', jobId: null, imageDetectionZip: null, sourceWidth: 0, sourceHeight: 0, scaleX: 1, scaleY: 1, sel: null, tablePage: 0, img: null, dirty: false, running: false, rej: true, showExcluded: false, names: true, enh: false, classes: [], manSeq: 1, moduleDimensions: []};
 const dC = $('detectCanvas'), dX = dC.getContext('2d');
 const VD = new View($('detWrap'), dC, v => { $('zoomD').textContent = Math.round(v.s * 100) + '%'; drawDetect(); });
 async function loadDetClasses(weightsPath = '') {
@@ -2015,12 +2051,12 @@ async function loadDetClasses(weightsPath = '') {
   $('detClass').innerHTML = D.classes.map(c => '<option value="' + c.index + '">' + esc(c.display_name || c.name) + '</option>').join('');
 }
 const detClassSel = () => { const i = Number($('detClass').value) || 0, c = D.classes.find(x => x.index === i); if (!c) throw new Error('Selected class index is not in the canonical taxonomy: ' + i); return {class_index: i, class_name: c.name, class_display_name: c.display_name, class_id: c.class_id}; };
-function detSetClass() { $('detClass').blur(); const d = selDet(); if (!d) return; ED.push(); Object.assign(d, detClassSel()); d.edited = true; ED.a.commit(); }
+function detSetClass() { $('detClass').blur(); const d = selDet(); if (!d) return; ED.push(); Object.assign(d, detClassSel()); d.local_edited = true; ED.a.commit(); }
 const ED = new BoxEditor({
   canvas: dC, view: VD, ready: () => !!D.img,
   items: () => visibleDets().filter(d => D.rej || d.review_status !== 'rejected'),
   pts: d => d.polygon,
-  setPts: (d, q) => { d.polygon = q.map(p => [r2(p[0]), r2(p[1])]); d.edited = true; },
+  setPts: (d, q) => { d.polygon = q.map(p => [r2(p[0]), r2(p[1])]); d.local_edited = true; },
   getSel: () => selDet() || null,
   setSel: d => { D.sel = d ? d.id : null; if (d) $('detClass').value = String(d.class_index); },
   selChanged: () => { fillForm(); renderDetectTable(); const r = document.querySelector('#detectTable tr.selected'); if (r) r.scrollIntoView({block: 'nearest'}); },
@@ -2055,8 +2091,8 @@ function snapshotActiveDetectionAsset() {
   D.assets[D.assetIndex].detection_count = D.assets[D.assetIndex].detections.length;
 }
 function hasPendingDetectionEdits() {
-  return D.list.some(d => d.edited) || D.assets.some(asset =>
-    (asset.detections || []).some(d => d.edited));
+  return D.list.some(d => d.local_edited) || D.assets.some(asset =>
+    (asset.detections || []).some(d => d.local_edited));
 }
 async function selectDetectionAsset(index, force = false) {
   if (!D.assets.length || index < 0 || index >= D.assets.length) return;
@@ -2090,7 +2126,7 @@ async function selectDetectionAsset(index, force = false) {
     D.img = img; dC.width = img.naturalWidth; dC.height = img.naturalHeight;
     D.scaleX = dC.width / D.sourceWidth; D.scaleY = dC.height / D.sourceHeight;
     D.list = (asset.detections || []).map(det => ({...det, polygon: det.polygon.map(p => [p[0] * D.scaleX, p[1] * D.scaleY])}));
-    D.sel = D.list.find(item => !item.excluded)?.id || (D.list.length ? D.list[0].id : null); D.dirty = D.list.some(item => item.edited);
+    D.sel = D.list.find(item => !item.excluded)?.id || (D.list.length ? D.list[0].id : null); D.dirty = D.list.some(item => item.local_edited);
     const names = [...new Set(D.list.map(d => d.class_name))];
     $('fClass').innerHTML = '<option value="">All classes</option>' + names.map(n => { const d = D.list.find(x => x.class_name === n); return '<option value="' + esc(n) + '">' + esc(d ? d.class_display_name : n) + '</option>'; }).join('');
     $('detLegend').innerHTML = [...new Set(D.list.map(d => d.class_index))].sort().map(ci => { const d = D.list.find(x => x.class_index === ci); return '<span class="chip"><span class="sw" style="background:' + detCol(d) + '"></span>' + esc(d.class_display_name) + '</span>'; }).join('');
@@ -2156,9 +2192,10 @@ async function runDetection() {
   try { moduleDimensionConfig = collectModuleDimensionConfig(); }
   catch (error) { toast(error.message, 'warn'); $('useModuleDimensions').focus(); return; }
   saveModuleDimensionPreferences();
-  const t0 = Date.now(); D.running = true; D.jobId = null; D.imageDetectionZip = null;
+  const t0 = Date.now(); D.running = true; D.jobId = null; D.imageDetectionZip = null; D.imageDetectionZipStale = false;
   D.showExcluded = false; if ($('showExcluded')) $('showExcluded').checked = false;
-  $('btnImageDetectionZip').hidden = true; $('imageDetectionZipCount').textContent = '';
+  $('btnImageDetectionZip').hidden = true; $('btnImageDetectionZip').disabled = false;
+  $('btnRefreshReviewedZip').hidden = true; $('imageDetectionZipCount').textContent = '';
   $('btnDetect').disabled = true; $('btnCancelDetection').disabled = true; $('btnCancelDetection').textContent = 'Cancel detection safely';
   const timer = setInterval(() => { $('detElapsed').textContent = Math.floor((Date.now() - t0) / 1000) + ' s'; }, 1000);
   $('detElapsed').textContent = '0 s'; $('detBusy').hidden = false; $('detEmpty').hidden = true;
@@ -2172,9 +2209,18 @@ async function runDetection() {
       module_footprints_path: module_footprints_path || null,
       weights_path, ...moduleDimensionConfig, conf, iou: (SET.DETECTION && SET.DETECTION.NMS_IOU) || 0.45});
     D.jobId = started.job_id; $('btnCancelDetection').disabled = false;
-    let job;
+    let job, pollErrors = 0;
     while (true) {
-      job = await api('/api/v1/detect/' + encodeURIComponent(started.job_id));
+      try {
+        job = await api('/api/v1/detect/' + encodeURIComponent(started.job_id) + '/status');
+        pollErrors = 0;
+      } catch (pollError) {
+        pollErrors += 1;
+        if (pollErrors >= 5) throw new Error('Could not reconnect to the inference job after 5 attempts: ' + pollError.message);
+        $('detectOut').textContent = 'Temporary connection interruption; reconnecting to the existing inference job (' + pollErrors + '/5)…';
+        await new Promise(resolve => setTimeout(resolve, Math.min(4000, 700 * (2 ** (pollErrors - 1)))));
+        continue;
+      }
       if (job.status === 'failed') throw new Error((job.error && job.error.message) || job.error || 'Inference failed without an error message.');
       if (job.status === 'cancelled') throw new Error(job.message || 'Inference was cancelled safely.');
       if (job.status === 'completed') break;
@@ -2188,11 +2234,15 @@ async function runDetection() {
       $('detectOut').textContent = detail + countLabel;
       await new Promise(resolve => setTimeout(resolve, 650));
     }
+    // Load the full result JSON once, after the status endpoint confirms completion.
+    job = await api('/api/v1/detect/' + encodeURIComponent(started.job_id));
     const res = job.result;
     if (!res || !Array.isArray(res.assets) || !res.assets.length) throw new Error('Inference finished without returning any image results.');
     D.imageDetectionZip = res.image_detection_zip || null;
+    D.imageDetectionZipStale = false;
+    $('btnRefreshReviewedZip').hidden = true;
     if (D.imageDetectionZip && D.imageDetectionZip.download_url) {
-      $('btnImageDetectionZip').hidden = false;
+      $('btnImageDetectionZip').hidden = false; $('btnImageDetectionZip').disabled = false;
       $('imageDetectionZipCount').textContent = '(' + Number(D.imageDetectionZip.image_count || 0) + ')';
       $('btnImageDetectionZip').title = 'Download ' + (D.imageDetectionZip.file_name || 'image detections ZIP') +
         '; ' + Number(D.imageDetectionZip.image_count || 0) + ' original image(s) + ' + Number(D.imageDetectionZip.annotated_image_count || 0) + ' annotated image(s), ' +
@@ -2270,9 +2320,22 @@ function renderStats() {
   $('bDet').textContent = active.length ? n('needs_review') + '/' + active.length : '';
   if (curTab() === 'detection') sb(D.list.length ? n('needs_review') + ' of ' + D.list.length + ' still need review' : '');
 }
-function renderDetectTable() {
-  renderStats(); const v = visibleDets(), tb = $('detectTable');
-  tb.innerHTML = v.length ? v.map(d => {
+const DETECTION_TABLE_PAGE_SIZE = 100;
+function changeDetectionPage(delta) {
+  const filtered = visibleDets();
+  const pageCount = Math.max(1, Math.ceil(filtered.length / DETECTION_TABLE_PAGE_SIZE));
+  D.tablePage = Math.max(0, Math.min(pageCount - 1, (D.tablePage || 0) + Number(delta || 0)));
+  renderDetectTable();
+}
+function renderDetectTable(resetPage = false) {
+  renderStats();
+  const v = visibleDets(), tb = $('detectTable');
+  if (resetPage) D.tablePage = 0;
+  const pageCount = Math.max(1, Math.ceil(v.length / DETECTION_TABLE_PAGE_SIZE));
+  D.tablePage = Math.max(0, Math.min(pageCount - 1, Number(D.tablePage) || 0));
+  const start = D.tablePage * DETECTION_TABLE_PAGE_SIZE;
+  const pageRows = v.slice(start, start + DETECTION_TABLE_PAGE_SIZE);
+  tb.innerHTML = pageRows.length ? pageRows.map(d => {
     const source = d.detection_source === 'raw_image' ? 'Image primary'
       : d.detection_source === 'orthomosaic_gap_fill' ? 'Ortho gap-fill'
       : d.detection_source === 'orthomosaic' ? 'Orthomosaic' : 'Manual / other';
@@ -2285,17 +2348,38 @@ function renderDetectTable() {
       associationState === 'not_configured' ? 'Not configured' : '—');
     const moduleClass = associationState === 'matched' ? 's-ok' :
       associationState === 'ambiguous' || associationState === 'error' ? 's-warn' : '';
-    return '<tr class="clickable ' + (d.id === D.sel ? 'selected' : '') + (d.excluded ? ' excluded-row' : '') + '" onclick="selectDetection(\'' + esc(d.id) + '\',true)"><td class="mono">' + esc(d.id.replace('det-', '')) + '</td><td><span class="lbl-chip"><span class="sw" style="background:' + detCol(d) + '"></span>' + esc(d.class_display_name) + '</span></td><td><span class="pill ' + moduleClass + '" title="' + esc(association.reason || association.state || '') + '">' + esc(moduleLabel) + '</span></td><td><span class="pill ' + sourceClass + '">' + source + '</span></td><td>' + (d.confidence * 100).toFixed(0) + '%</td><td><span class="pill s-' + esc(d.review_status) + '">' + esc(d.excluded ? 'excluded · ' + d.review_status.replace('_', ' ') : d.review_status.replace('_', ' ')) + '</span></td></tr>';
+    return '<tr data-detection-id="' + esc(d.id) + '" class="clickable ' + (d.id === D.sel ? 'selected' : '') + (d.excluded ? ' excluded-row' : '') + '" onclick="selectDetection(\'' + esc(d.id) + '\',true)"><td class="mono">' + esc(d.id.replace('det-', '')) + '</td><td><span class="lbl-chip"><span class="sw" style="background:' + detCol(d) + '"></span>' + esc(d.class_display_name) + '</span></td><td><span class="pill ' + moduleClass + '" title="' + esc(association.reason || association.state || '') + '">' + esc(moduleLabel) + '</span></td><td><span class="pill ' + sourceClass + '">' + source + '</span></td><td>' + (d.confidence * 100).toFixed(0) + '%</td><td><span class="pill s-' + esc(d.review_status) + '">' + esc(d.excluded ? 'excluded · ' + d.review_status.replace('_', ' ') : d.review_status.replace('_', ' ')) + '</span></td></tr>';
   }).join('') : '<tr><td colspan="6" class="empty">' + (D.list.length ? 'No detections match the filters.' : 'No detections loaded.') + '</td></tr>';
-  const pos = v.findIndex(d => d.id === D.sel); $('revPos').textContent = pos >= 0 ? (pos + 1) + ' / ' + v.length : '';
+  const pos = v.findIndex(d => d.id === D.sel);
+  $('revPos').textContent = pos >= 0 ? (pos + 1) + ' / ' + v.length : '';
   $('detHint').textContent = D.list.length ? (D.sel ? 'Reviewing ' + D.sel + ' · C confirm · X reject · Enter save & next' : 'Click a box or a row to review') : 'Choose an asset and run detection';
+  const pageInfo = $('detectPageInfo');
+  pageInfo.textContent = v.length ? (start + 1) + '–' + Math.min(start + DETECTION_TABLE_PAGE_SIZE, v.length) + ' of ' + v.length + ' detections · page ' + (D.tablePage + 1) + '/' + pageCount : '0 detections';
+  $('detectPrevPage').disabled = D.tablePage <= 0;
+  $('detectNextPage').disabled = D.tablePage >= pageCount - 1;
   drawDetect();
 }
 function setStatusUI(v) { $('status').value = v; document.querySelectorAll('#segStatus button').forEach(b => b.setAttribute('aria-checked', b.dataset.v === v)); }
 function fillForm() { const d = selDet(); $('detId').value = d ? d.id : ''; if (d) { setStatusUI(d.review_status); $('reviewNotes').value = d.notes || ''; } else { setStatusUI(''); $('reviewNotes').value = ''; } const association = d && d.module_association ? d.module_association : {}; const associationState = association.state || (d && d.module_id ? 'matched' : 'not_configured'); const associationLabel = associationState === 'not_configured' ? 'not configured' : (d && d.module_id ? d.module_id : associationState); $('detModuleInfo').textContent = d ? ('Module: ' + associationLabel + (association.overlap_ratio != null ? ' · overlap ' + (Number(association.overlap_ratio) * 100).toFixed(1) + '%' : '') + (association.reason ? ' · ' + association.reason : '')) : 'Module association: —'; const excludeButton = $('btnExcludeDetection'); if (excludeButton) { excludeButton.disabled = !d || !!d.excluded || !!d.manual; excludeButton.textContent = d && d.excluded ? 'Excluded' : 'Exclude'; } const undoButton = $('btnUndoReviewAction'); if (undoButton) undoButton.disabled = !d; const missed = $('btnSaveMissedIssue'); if (missed) { const eligible = !!(d && d.manual && String(d.id).startsWith('man-') && D.jobId && D.currentAssetPath && !d.saved_to_training); missed.disabled = !eligible; missed.textContent = d && d.saved_to_training ? 'Already added to Reviewed Missed Issues' : 'Add existing drawn box to Reviewed Missed Issues'; } }
 function selectDetection(id, fromList) {
-  D.sel = id; fillForm(); renderDetectTable(); const r = document.querySelector('#detectTable tr.selected'); if (r) r.scrollIntoView({block: 'nearest'});
+  D.sel = id; fillForm();
+  const visibleRows = [...$('detectTable').querySelectorAll('tr[data-detection-id]')];
+  let selectedRow = visibleRows.find(row => row.dataset.detectionId === id) || null;
+  if (!selectedRow) {
+    const allVisible = visibleDets();
+    const selectedIndex = allVisible.findIndex(item => item.id === id);
+    if (selectedIndex >= 0) {
+      D.tablePage = Math.floor(selectedIndex / DETECTION_TABLE_PAGE_SIZE);
+      renderDetectTable();
+      selectedRow = [...$('detectTable').querySelectorAll('tr[data-detection-id]')]
+        .find(row => row.dataset.detectionId === id) || null;
+    }
+  } else {
+    visibleRows.forEach(row => row.classList.toggle('selected', row === selectedRow));
+  }
+  if (selectedRow) selectedRow.scrollIntoView({block: 'nearest'});
   const d = selDet(); if (d) { const b = polyBox(d.polygon); if (!VD.visible(b)) VD.centerOn((b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2); }
+  drawDetect();
 }
 function zoomToSel() { const d = selDet(); if (!d) { toast('Select a detection first.', 'warn'); return; } VD.zoomBox(polyBox(d.polygon), 8); }
 function stepDet(d) { const v = visibleDets(); if (!v.length) return; const i = v.findIndex(x => x.id === D.sel); selectDetection(v[Math.min(v.length - 1, Math.max(0, (i < 0 ? 0 : i + d)))].id); }
@@ -2306,9 +2390,9 @@ async function saveDetectionEdits(options = {}) {
     if (!quiet) toast('Run inference and select a result image before saving detection edits.', 'warn');
     return false;
   }
-  const pending = D.list.filter(item => item.edited && !item.manual);
+  const pending = D.list.filter(item => item.local_edited && !item.manual);
   if (!pending.length) {
-    const unsavedManual = D.list.some(item => item.manual && !item.saved_to_training && item.edited);
+    const unsavedManual = D.list.some(item => item.manual && !item.saved_to_training && item.local_edited);
     if (unsavedManual && !quiet) toast('Drawn boxes are saved through “Add existing drawn box to Reviewed Missed Issues”.', 'info', 6000);
     else if (!quiet) toast('There are no unsaved class or OBB edits on this image.', 'info');
     return !unsavedManual;
@@ -2332,15 +2416,17 @@ async function saveDetectionEdits(options = {}) {
         class_name: saved.class_name,
         class_display_name: saved.class_display_name,
         polygon: saved.polygon.map(point => [point[0] * D.scaleX, point[1] * D.scaleY]),
-        edited: false
+        edited: true,
+        local_edited: false
       });
       if (Object.prototype.hasOwnProperty.call(saved, 'module_id')) detection.module_id = saved.module_id;
       if (Object.prototype.hasOwnProperty.call(saved, 'module_association')) detection.module_association = saved.module_association;
     }
     snapshotActiveDetectionAsset();
     D.dirty = hasPendingDetectionEdits();
+    snapshotActiveDetectionAsset();
+    markReviewedZipStale();
     renderDetectTable(); drawDetect();
-    if (options.refresh !== false) await refreshReviewedImageZip();
     if (!quiet) {
       $('reviewOut').innerHTML = '<span class="pill s-ok">Saved</span> ' + pending.length +
         ' class / OBB edit(s) persisted to the inference run and review history.';
@@ -2356,18 +2442,66 @@ async function saveDetectionEdits(options = {}) {
   }
 }
 
+function markReviewedZipStale() {
+  if (!D.imageDetectionZip) return;
+  D.imageDetectionZipStale = true;
+  const downloadButton = $('btnImageDetectionZip');
+  if (downloadButton) {
+    downloadButton.hidden = false;
+    downloadButton.disabled = true;
+    downloadButton.title = 'Review data has changed. Refresh the annotated Images ZIP before downloading.';
+  }
+  const refreshButton = $('btnRefreshReviewedZip');
+  if (refreshButton) refreshButton.hidden = false;
+}
+
 async function refreshReviewedImageZip() {
   if (!D.jobId || !D.imageDetectionZip) return true;
+  const jobId = D.jobId;
+  const refreshButton = $('btnRefreshReviewedZip');
+  if (refreshButton) { refreshButton.disabled = true; refreshButton.textContent = 'Refreshing ZIP…'; }
   try {
-    const descriptor = await post('/api/v1/detect/' + encodeURIComponent(D.jobId) + '/refresh-image-zip', {});
-    D.imageDetectionZip = descriptor;
-    const button = $('btnImageDetectionZip');
-    if (button) { button.hidden = false; $('imageDetectionZipCount').textContent = descriptor.annotated_image_count + ' annotated'; }
-    return true;
+    // This expensive rebuild is now user-initiated, never triggered by each review click.
+    const queued = await post('/api/v1/detect/' + encodeURIComponent(jobId) + '/refresh-image-zip', {});
+    const statusUrl = queued.status_url || ('/api/v1/detect/' + encodeURIComponent(jobId) + '/refresh-image-zip/status');
+    let task, pollErrors = 0;
+    const startedAt = Date.now();
+    while (Date.now() - startedAt < 20 * 60 * 1000) {
+      try {
+        task = await api(statusUrl);
+        pollErrors = 0;
+      } catch (pollError) {
+        pollErrors += 1;
+        if (pollErrors >= 5) throw new Error('Could not reconnect to the reviewed ZIP task after 5 attempts: ' + pollError.message);
+        await new Promise(resolve => setTimeout(resolve, Math.min(4000, 700 * (2 ** (pollErrors - 1)))));
+        continue;
+      }
+      if (task.status === 'completed' && task.descriptor) {
+        D.imageDetectionZip = task.descriptor;
+        D.imageDetectionZipStale = false;
+        const downloadButton = $('btnImageDetectionZip');
+        if (downloadButton) {
+          downloadButton.hidden = false; downloadButton.disabled = false;
+          downloadButton.title = 'Download the latest review-aware annotated JPEG ZIP.';
+          $('imageDetectionZipCount').textContent = task.descriptor.annotated_image_count + ' annotated';
+        }
+        if (refreshButton) refreshButton.hidden = true;
+        toast('Reviewed Images ZIP refreshed.', 'ok');
+        return true;
+      }
+      if (task.status === 'failed' || task.status === 'interrupted') {
+        throw new Error(task.error || 'Reviewed ZIP generation failed.');
+      }
+      await new Promise(resolve => setTimeout(resolve, 700));
+    }
+    throw new Error('Reviewed ZIP generation did not finish within 20 minutes. The background task may still be active.');
   } catch (error) {
-    const button = $('btnImageDetectionZip'); if (button) button.hidden = true;
-    toast('Review was saved, but the annotated JPEG ZIP could not be refreshed: ' + error.message + '. The previous ZIP is no longer offered as the current review export.', 'warn', 9000);
+    const downloadButton = $('btnImageDetectionZip');
+    if (downloadButton) downloadButton.disabled = true;
+    toast('Review data is saved, but the Images ZIP is still stale: ' + error.message, 'warn', 9000);
     return false;
+  } finally {
+    if (refreshButton) { refreshButton.disabled = false; refreshButton.textContent = 'Refresh Images ZIP'; }
   }
 }
 async function excludeSelectedDetection() {
@@ -2380,8 +2514,8 @@ async function excludeSelectedDetection() {
     D.showExcluded = true; $('showExcluded').checked = true;
     snapshotActiveDetectionAsset();
     renderDetectTable(); fillForm();
-    await refreshReviewedImageZip();
-    toast('Detection excluded from downstream exports. Original record retained.', 'ok');
+    markReviewedZipStale();
+    toast('Detection excluded from downstream exports. Original record retained. Refresh the Images ZIP when ready.', 'ok');
   } catch (error) { toast('Could not exclude detection: ' + error.message, 'err', 7000); }
 }
 async function undoSelectedDetectionAction() {
@@ -2402,9 +2536,10 @@ async function undoSelectedDetectionAction() {
     if (Array.isArray(restored.polygon)) detection.polygon = restored.polygon.map(point => [point[0] * D.scaleX, point[1] * D.scaleY]);
     if (Object.prototype.hasOwnProperty.call(result, 'module_id')) detection.module_id = result.module_id;
     if (Object.prototype.hasOwnProperty.call(result, 'module_association')) detection.module_association = result.module_association;
+    detection.local_edited = false;
     snapshotActiveDetectionAsset(); renderDetectTable(); fillForm(); drawDetect();
-    await refreshReviewedImageZip();
-    toast('Undid the latest ' + String(result.undone_action || 'review') + ' action.', 'ok');
+    markReviewedZipStale();
+    toast('Undid the latest ' + String(result.undone_action || 'review') + ' action. Refresh the Images ZIP when ready.', 'ok');
   } catch (error) { toast('Could not undo the latest action: ' + error.message, 'err', 7000); }
 }
 
@@ -2417,14 +2552,14 @@ async function submitReview(advance) {
   const status = $('status').value, notes = $('reviewNotes').value;
   if (!status) { toast('Choose a status first.', 'warn'); return; }
   try {
-    if (D.list.some(item => item.edited && !item.manual)) {
-      const savedEdits = await saveDetectionEdits({quiet: true, refresh: false});
+    if (D.list.some(item => item.local_edited && !item.manual)) {
+      const savedEdits = await saveDetectionEdits({quiet: true});
       if (!savedEdits) throw new Error('Save the pending class / OBB edits before saving the review decision.');
     }
     const res = await post('/api/v1/detections/' + encodeURIComponent(d.id) + '/review', {status, notes});
-    d.review_status = res.status; d.notes = res.notes; D.dirty = D.list.some(item => item.edited);
+    d.review_status = res.status; d.notes = res.notes; D.dirty = hasPendingDetectionEdits();
     snapshotActiveDetectionAsset();
-    await refreshReviewedImageZip();
+    markReviewedZipStale();
     $('reviewOut').innerHTML = '<span class="pill s-ok">Saved</span> ' + esc(d.id) + ' → ' + esc(res.status);
     const v = visibleDets(), i = v.findIndex(x => x.id === d.id); renderDetectTable(); updatePipeline();
     if (advance) { const nx = $('fStatus').value ? v[i + 1] || v[i - 1] : v[i + 1]; if (nx && nx.id !== d.id) selectDetection(nx.id); else toast('End of list', 'info'); }
@@ -2458,7 +2593,9 @@ async function saveMissedIssueToTraining() {
       class_index: Number(d.class_index), polygon, notes: $('reviewNotes').value || ''
     });
     d.saved_to_training = true; d.review_status = 'confirmed'; d.notes = $('reviewNotes').value || '';
-    D.dirty = true; fillForm(); renderDetectTable(); updatePipeline();
+    d.edited = true; d.local_edited = false;
+    snapshotActiveDetectionAsset(); D.dirty = hasPendingDetectionEdits(); markReviewedZipStale();
+    fillForm(); renderDetectTable(); updatePipeline();
     $('reviewOut').textContent = 'Saved once to Reviewed Missed Issues · ' + (result.sample_count || 1) + ' reviewed sample(s) · training-only · class ' + classInfo.index + ' · ' + (result.dataset_yaml || result.dataset_path || 'dataset registered');
     toast(result.created === false ? 'This missed issue was already saved; no duplicate sample was created.' : 'Missed issue added to the separate training-only dataset.', 'ok', 6500);
   } catch (error) {
@@ -2468,6 +2605,10 @@ async function saveMissedIssueToTraining() {
 }
 
 function downloadImageDetectionZip() {
+  if (D.imageDetectionZipStale) {
+    toast('The review has changed. Click Refresh Images ZIP before downloading.', 'warn');
+    return;
+  }
   if (!D.jobId || !D.imageDetectionZip || !D.imageDetectionZip.download_url) {
     toast('A downloadable detected-image ZIP is not available for this inference run.', 'warn');
     return;

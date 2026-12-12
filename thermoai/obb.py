@@ -2,10 +2,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import logging
 import math
-from typing import Iterable
+from typing import Any, Iterable
 import numpy as np
 from shapely.geometry import Polygon, box
+try:
+    from shapely.strtree import STRtree
+except ImportError:  # pragma: no cover - optional on older Shapely builds
+    STRtree = None
 
 
 class OBBError(ValueError):
@@ -78,12 +83,83 @@ def polygon_to_xywha(points: Iterable[Iterable[float]]) -> tuple[float, float, f
     return float(cx), float(cy), float(w), float(h), float(ang)
 
 
-def polygon_iou(a: Iterable[Iterable[float]], b: Iterable[Iterable[float]]) -> float:
-    pa, pb = Polygon(np.asarray(list(a), dtype=float)), Polygon(np.asarray(list(b), dtype=float))
-    if not pa.is_valid or not pb.is_valid or pa.area <= 0 or pb.area <= 0:
+def _valid_polygon(points: Iterable[Iterable[float]]) -> Polygon | None:
+    """Build a valid polygon once, returning None for malformed geometry."""
+    try:
+        values = np.asarray(list(points), dtype=float)
+        if values.ndim != 2 or values.shape[1] != 2 or len(values) < 3 or not np.isfinite(values).all():
+            return None
+        polygon = Polygon(values)
+        return polygon if polygon.is_valid and polygon.area > 0 else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _polygon_iou_cached(a: Polygon, b: Polygon) -> float:
+    """Calculate IoU from cached polygons without constructing a union geometry."""
+    ax0, ay0, ax1, ay1 = a.bounds
+    bx0, by0, bx1, by1 = b.bounds
+    if ax1 <= bx0 or bx1 <= ax0 or ay1 <= by0 or by1 <= ay0:
         return 0.0
-    union = pa.union(pb).area
-    return float(pa.intersection(pb).area / union) if union > 0 else 0.0
+    area_a, area_b = float(a.area), float(b.area)
+    if area_a <= 0.0 or area_b <= 0.0:
+        return 0.0
+    intersection = float(a.intersection(b).area)
+    union = area_a + area_b - intersection
+    return intersection / union if union > 0.0 else 0.0
+
+
+def _spatial_index(polygons: list[Polygon | None]):
+    """Build an STRtree with lookup compatible with Shapely 1.x and 2.x."""
+    valid = [(index, poly) for index, poly in enumerate(polygons) if poly is not None]
+    if not valid or STRtree is None:
+        return None, {}, {}, None
+    geoms = [poly for _, poly in valid]
+    identity_to_indices: dict[int, list[int]] = {}
+    wkb_to_indices: dict[bytes, list[int]] = {}
+    for index, poly in valid:
+        identity_to_indices.setdefault(id(poly), []).append(index)
+        # Shapely 1.x may return cloned geometry wrappers from STRtree.query().
+        wkb_to_indices.setdefault(bytes(poly.wkb), []).append(index)
+    try:
+        return STRtree(geoms), identity_to_indices, wkb_to_indices, [index for index, _ in valid]
+    except Exception:
+        logging.warning("Could not build OBB STRtree; using bounding-box filtering", exc_info=True)
+        return None, {}, {}, None
+
+
+def _spatial_candidates(tree: Any, identity_to_indices: dict[int, list[int]],
+                        wkb_to_indices: dict[bytes, list[int]], tree_indices: list[int] | None,
+                        polygon: Polygon, polygon_count: int) -> set[int]:
+    if tree is None:
+        return set(range(polygon_count))
+    try:
+        found = tree.query(polygon)
+        result: set[int] = set()
+        for item in found:
+            if isinstance(item, (int, np.integer)):
+                local_index = int(item)
+                if tree_indices is not None and 0 <= local_index < len(tree_indices):
+                    result.add(tree_indices[local_index])
+            else:
+                matched = identity_to_indices.get(id(item))
+                if matched is None:
+                    try:
+                        matched = wkb_to_indices.get(bytes(item.wkb), ())
+                    except Exception:
+                        matched = ()
+                result.update(matched)
+        return result
+    except Exception:
+        logging.warning("OBB STRtree query failed; falling back to bounding boxes", exc_info=True)
+        return set(range(polygon_count))
+
+
+def polygon_iou(a: Iterable[Iterable[float]], b: Iterable[Iterable[float]]) -> float:
+    pa, pb = _valid_polygon(a), _valid_polygon(b)
+    if pa is None or pb is None:
+        return 0.0
+    return float(_polygon_iou_cached(pa, pb))
 
 
 def clip_polygon(points: Iterable[Iterable[float]], width: int, height: int) -> np.ndarray:
@@ -114,23 +190,41 @@ class OBBDetection:
 def deduplicate_detections(
     detections: Iterable[OBBDetection], *, iou_threshold: float = 0.5, class_aware: bool = True
 ) -> list[OBBDetection]:
-    """Greedy polygon NMS. Ties preserve input order for deterministic results."""
+    """Greedy polygon NMS with cached polygons and spatial candidate lookup."""
     if not 0 <= iou_threshold <= 1:
         raise OBBError("iou_threshold must be between 0 and 1")
     items = list(detections)
     for det in items:
         if not math.isfinite(det.confidence) or not 0 <= det.confidence <= 1:
             raise OBBError("Detection confidence must be in [0,1]")
-        if len(det.polygon) < 3:
-            raise OBBError("Detection polygon must have at least 3 points")
-    ordered = sorted(enumerate(items), key=lambda item: (-item[1].confidence, item[0]))
-    kept: list[OBBDetection] = []
-    for _, candidate in ordered:
-        if any((not class_aware or candidate.class_index == other.class_index)
-               and polygon_iou(candidate.polygon, other.polygon) > iou_threshold for other in kept):
-            continue
-        kept.append(candidate)
-    return kept
+    polygons = [_valid_polygon(det.polygon) for det in items]
+    if any(poly is None for poly in polygons):
+        raise OBBError("Detection polygon must be valid and have positive area")
+    tree, identity_map, wkb_map, tree_indices = _spatial_index(polygons)
+    order = sorted(range(len(items)), key=lambda index: (-items[index].confidence, index))
+    kept_indices: list[int] = []
+    kept_index_set: set[int] = set()
+    for candidate_index in order:
+        candidate = items[candidate_index]
+        candidate_poly = polygons[candidate_index]
+        assert candidate_poly is not None
+        nearby = _spatial_candidates(tree, identity_map, wkb_map, tree_indices, candidate_poly, len(items))
+        duplicate = False
+        # STRtree returns only intersecting bounding boxes. Intersect that set
+        # with the retained indices rather than walking every retained polygon.
+        for other_index in sorted(nearby.intersection(kept_index_set)):
+            other = items[other_index]
+            if class_aware and candidate.class_index != other.class_index:
+                continue
+            other_poly = polygons[other_index]
+            assert other_poly is not None
+            if _polygon_iou_cached(candidate_poly, other_poly) > iou_threshold:
+                duplicate = True
+                break
+        if not duplicate:
+            kept_indices.append(candidate_index)
+            kept_index_set.add(candidate_index)
+    return [items[index] for index in kept_indices]
 
 
 def deduplicate_tile_detections(
@@ -139,58 +233,81 @@ def deduplicate_tile_detections(
     iou_threshold: float = 0.45,
     center_distance_ratio: float = 0.25,
 ) -> list[OBBDetection]:
-    """Remove cross-tile repeats without collapsing nearby same-class issues.
+    """Remove cross-tile repeats without relying on mutable object identities.
 
-    Ultralytics already performs per-tile NMS. This function only compares boxes
-    emitted by different tiles and requires both high polygon IoU and very close
-    centers. The center-distance gate protects two real neighbouring issues
-    whose fitted OBBs overlap because their footprints are adjacent or touch.
+    Geometry is cached in parallel arrays and an STRtree limits comparisons to
+    intersecting bounds. Invalid model polygons are logged and skipped instead
+    of aborting the complete orthomosaic run.
     """
     if not 0.0 <= iou_threshold <= 1.0:
         raise OBBError("iou_threshold must be in [0,1]")
     if not math.isfinite(center_distance_ratio) or center_distance_ratio < 0:
         raise OBBError("center_distance_ratio must be finite and non-negative")
 
-    items = list(detections)
-    ordered = sorted(enumerate(items), key=lambda item: (-item[1].confidence, item[0]))
-    kept: list[OBBDetection] = []
-
-    def center_and_scale(det: OBBDetection) -> tuple[float, float, float]:
-        poly = Polygon(np.asarray(det.polygon, dtype=float))
-        if not poly.is_valid or poly.area <= 0:
-            raise OBBError("Detection polygon must be valid and have positive area")
+    valid_items: list[OBBDetection] = []
+    polygons: list[Polygon | None] = []
+    metadata: list[tuple[float, float, float] | None] = []
+    for index, det in enumerate(detections):
+        if not math.isfinite(det.confidence) or not 0 <= det.confidence <= 1:
+            logging.warning("Skipping tile detection %d with invalid confidence", index)
+            continue
+        poly = _valid_polygon(det.polygon)
+        if poly is None:
+            logging.warning("Skipping invalid/zero-area tile detection %d (source=%s)", index, det.source_id)
+            continue
         centroid = poly.centroid
-        return float(centroid.x), float(centroid.y), math.sqrt(float(poly.area))
+        valid_items.append(det)
+        polygons.append(poly)
+        metadata.append((float(centroid.x), float(centroid.y), math.sqrt(float(poly.area))))
 
-    metadata = {id(det): center_and_scale(det) for det in items}
-    for _, candidate in ordered:
-        duplicate_index = None
-        cx, cy, scale = metadata[id(candidate)]
-        for kept_index, other in enumerate(kept):
-            # Same-tile duplicates are handled by the detector's own NMS and
-            # should not be silently removed by this cross-tile reconciliation.
+    tree, identity_map, wkb_map, tree_indices = _spatial_index(polygons)
+    order = sorted(range(len(valid_items)), key=lambda index: (-valid_items[index].confidence, index))
+    kept: list[OBBDetection] = []
+    kept_polygons: list[Polygon] = []
+    kept_metadata: list[tuple[float, float, float]] = []
+    kept_source_indices: list[int] = []
+    kept_position_by_source_index: dict[int, int] = {}
+    for candidate_index in order:
+        candidate = valid_items[candidate_index]
+        candidate_poly = polygons[candidate_index]
+        candidate_meta = metadata[candidate_index]
+        assert candidate_poly is not None and candidate_meta is not None
+        cx, cy, scale = candidate_meta
+        nearby = _spatial_candidates(tree, identity_map, wkb_map, tree_indices, candidate_poly, len(valid_items))
+        duplicate_position = None
+        # Resolve only the STRtree hits that have already been retained.
+        # This avoids an O(N²) retained-list scan on large tile collections.
+        candidate_kept_positions = sorted(
+            kept_position_by_source_index[index]
+            for index in nearby
+            if index in kept_position_by_source_index
+        )
+        for kept_position in candidate_kept_positions:
+            other = kept[kept_position]
             if candidate.source_id and other.source_id and candidate.source_id == other.source_id:
                 continue
             if candidate.class_index != other.class_index:
                 continue
-            if polygon_iou(candidate.polygon, other.polygon) <= iou_threshold:
+            if _polygon_iou_cached(candidate_poly, kept_polygons[kept_position]) <= iou_threshold:
                 continue
-            ox, oy, other_scale = metadata[id(other)]
-            distance = math.hypot(cx - ox, cy - oy)
-            if distance <= center_distance_ratio * min(scale, other_scale):
-                duplicate_index = kept_index
+            ox, oy, other_scale = kept_metadata[kept_position]
+            if math.hypot(cx - ox, cy - oy) <= center_distance_ratio * min(scale, other_scale):
+                duplicate_position = kept_position
                 break
-        if duplicate_index is None:
+        if duplicate_position is None:
+            kept_position_by_source_index[candidate_index] = len(kept)
             kept.append(candidate)
-        else:
-            # Keep one canonical geometric detection while retaining the IDs of
-            # every source-frame observation it represents. Review/export can map
-            # all corresponding raw images to the same persistent review record.
-            canonical = kept[duplicate_index]
-            aliases = set(canonical.source_detection_aliases)
-            aliases.update(candidate.source_detection_aliases)
-            if candidate.source_detection_id and candidate.source_detection_id != canonical.source_detection_id:
-                aliases.add(candidate.source_detection_id)
-            aliases.discard(canonical.source_detection_id)
-            kept[duplicate_index] = replace(canonical, source_detection_aliases=tuple(sorted(aliases)))
+            kept_polygons.append(candidate_poly)
+            kept_metadata.append(candidate_meta)
+            kept_source_indices.append(candidate_index)
+            continue
+
+        canonical = kept[duplicate_position]
+        aliases = set(canonical.source_detection_aliases)
+        aliases.update(candidate.source_detection_aliases)
+        if candidate.source_detection_id and candidate.source_detection_id != canonical.source_detection_id:
+            aliases.add(candidate.source_detection_id)
+        aliases.discard(canonical.source_detection_id)
+        # The canonical geometry is unchanged, so its parallel cached geometry remains valid.
+        kept[duplicate_position] = replace(canonical, source_detection_aliases=tuple(sorted(aliases)))
     return kept

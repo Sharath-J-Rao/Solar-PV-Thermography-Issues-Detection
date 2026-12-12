@@ -44,6 +44,8 @@ class ONNXDetector:
         self.intra_op_threads = intra_op_threads
         self.session = None
         self.selection: ProviderSelection | None = None
+        self._input_contract_cache: dict[str, Any] | None = None
+        self._output_names_cache: tuple[str, ...] = ()
 
     @staticmethod
     def _session_options(ort: Any, provider: str, threads: int | None) -> Any:
@@ -52,10 +54,10 @@ class ONNXDetector:
             if isinstance(threads, bool) or int(threads) < 1:
                 raise DetectorError("intra_op_threads must be a positive integer")
             options.intra_op_num_threads = int(threads)
-        # DirectML requires sequential execution and disables ORT's memory pattern
-        # planner; these options are harmless for the CPU fallback.
-        options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        # DirectML requires sequential execution and disabled memory patterns.
+        # CPU/CUDA retain ONNX Runtime's normal execution mode and memory planner.
         if provider == "DmlExecutionProvider":
+            options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
             options.enable_mem_pattern = False
         return options
 
@@ -97,6 +99,8 @@ class ONNXDetector:
             return ort.InferenceSession(str(self.model_path), sess_options=options, providers=providers)
 
         self.session = None
+        self._input_contract_cache = None
+        self._output_names_cache = ()
         selected = "CPUExecutionProvider"
         active: tuple[str, ...] = ()
         for provider in candidates:
@@ -122,6 +126,14 @@ class ONNXDetector:
             detail = "; ".join(fallback_notes) or "No usable ONNX Runtime provider was found."
             raise DetectorError(f"Unable to load ONNX model: {detail}")
         fallback = "; ".join(fallback_notes) if fallback_notes else None
+        # Session metadata is invariant for the lifetime of this model session.
+        input_items = self.session.get_inputs()
+        if len(input_items) != 1:
+            raise DetectorError(f"Expected exactly one model input; found {len(input_items)}")
+        self._input_contract_cache = {"name": input_items[0].name,
+                                      "shape": tuple(input_items[0].shape),
+                                      "type": input_items[0].type}
+        self._output_names_cache = tuple(item.name for item in self.session.get_outputs())
 
         self.selection = ProviderSelection(
             provider=selected, available=available, fallback_reason=fallback,
@@ -216,13 +228,15 @@ class ONNXDetector:
     def input_contract(self) -> dict[str, Any]:
         if self.session is None:
             raise DetectorError("Call load() before input_contract()")
-        inputs = self.session.get_inputs()
-        if len(inputs) != 1:
-            raise DetectorError(f"Expected exactly one model input; found {len(inputs)}")
-        item = inputs[0]
-        return {"name": item.name, "shape": tuple(item.shape), "type": item.type}
+        if self._input_contract_cache is None:
+            inputs = self.session.get_inputs()
+            if len(inputs) != 1:
+                raise DetectorError(f"Expected exactly one model input; found {len(inputs)}")
+            item = inputs[0]
+            self._input_contract_cache = {"name": item.name, "shape": tuple(item.shape), "type": item.type}
+        return dict(self._input_contract_cache)
 
-    def infer_raw(self, batch: np.ndarray) -> RawInference:
+    def infer_raw(self, batch: np.ndarray, *, validate_finite: bool = True) -> RawInference:
         """Run one tensor batch; this method intentionally does not guess OBB output layout."""
         if self.session is None:
             raise DetectorError("Call load() before infer_raw()")
@@ -231,15 +245,15 @@ class ONNXDetector:
             raise DetectorError("batch must have shape (N, 3, H, W)")
         if arr.dtype != np.float32:
             raise DetectorError("batch dtype must be float32")
-        if not np.isfinite(arr).all():
+        if validate_finite and not np.isfinite(arr).all():
             raise DetectorError("batch contains non-finite values")
         contract = self.input_contract()
         expected = contract["shape"]
         for actual, exp, dim in zip(arr.shape, expected, range(4)):
             if isinstance(exp, int) and exp > 0 and actual != exp:
                 raise DetectorError(f"Input shape mismatch at dimension {dim}: got {actual}, expected {exp}")
-        names = [output.name for output in self.session.get_outputs()]
-        values = self.session.run(names, {contract["name"]: arr})
+        names = self._output_names_cache or tuple(output.name for output in self.session.get_outputs())
+        values = self.session.run(list(names), {contract["name"]: arr})
         return RawInference(tuple(names), tuple(np.asarray(value) for value in values))
 
 
@@ -252,12 +266,19 @@ class ONNXRuntimeOBBAdapter:
 
     def __init__(self, model_path: str | Path, *, class_map: Any,
                  prefer_cuda: bool = True, execution_provider: str | None = None,
-                 max_det: int = 1000, intra_op_threads: int | None = None):
+                 max_det: int = 1000, max_batch_size: int = 8,
+                 intra_op_threads: int | None = None):
         self.model_path = Path(model_path).expanduser().resolve()
         self.class_map = class_map
         self.prefer_cuda = bool(prefer_cuda)
         self.execution_provider = execution_provider
+        if isinstance(max_det, bool) or int(max_det) < 1:
+            raise DetectorError("max_det must be a positive integer")
+        if isinstance(max_batch_size, bool) or not 1 <= int(max_batch_size) <= 64:
+            raise DetectorError("max_batch_size must be an integer in [1,64]")
         self.max_det = int(max_det)
+        self.max_batch_size = int(max_batch_size)
+        self.exported_max_det: int | None = None
         self.detector = ONNXDetector(self.model_path, prefer_cuda=self.prefer_cuda,
                                      execution_provider=execution_provider,
                                      intra_op_threads=intra_op_threads)
@@ -311,8 +332,11 @@ class ONNXRuntimeOBBAdapter:
             expected_map_hash = str(sidecar.get("class_map_hash") or "").strip()
             if expected_map_hash and expected_map_hash != self.class_map.hash:
                 raise DetectorError("ONNX sidecar class-map hash does not match the configured 41-class taxonomy.")
-            if sidecar.get("class_count") not in (None, 41) or sidecar.get("num_classes") not in (None, 41):
-                raise DetectorError("ONNX sidecar does not describe the required 41-class model.")
+            class_count = len(self.class_map.model_by_index)
+            for field in ("class_count", "num_classes"):
+                value = sidecar.get(field)
+                if value is not None and (isinstance(value, bool) or int(value) != class_count):
+                    raise DetectorError(f"ONNX sidecar {field} does not match the configured {class_count}-class taxonomy.")
         return {**internal, **sidecar, "_internal": internal, "_sidecar": sidecar}
 
     def load(self) -> ProviderSelection:
@@ -339,14 +363,15 @@ class ONNXRuntimeOBBAdapter:
         if names_value is not None:
             names = self._literal(names_value, "names")
             if isinstance(names, dict):
-                ordered = [str(names.get(i, names.get(str(i), ""))) for i in range(41)]
+                class_count = len(self.class_map.model_by_index)
+                ordered = [str(names.get(i, names.get(str(i), ""))) for i in range(class_count)]
             elif isinstance(names, (list, tuple)):
                 ordered = [str(value) for value in names]
             else:
-                raise DetectorError("ONNX metadata 'names' must be a 41-entry list or index mapping.")
-            expected = [self.class_map.model_by_index[i]["name"] for i in range(41)]
+                raise DetectorError("ONNX metadata 'names' must be a list or index mapping matching the configured taxonomy.")
+            expected = [self.class_map.model_by_index[i]["name"] for i in sorted(self.class_map.model_by_index)]
             if ordered != expected:
-                raise DetectorError("ONNX embedded class names/order do not match the configured 41-class taxonomy.")
+                raise DetectorError("ONNX embedded class names/order do not match the configured class taxonomy.")
         elif not sidecar:
             raise DetectorError("ONNX model has neither embedded class names nor an application metadata sidecar.")
         size_value = sidecar.get("input_size_hw") or internal.get("imgsz")
@@ -364,8 +389,27 @@ class ONNXRuntimeOBBAdapter:
             raise DetectorError("ONNX metadata height differs from the model's fixed input tensor.")
         if isinstance(shape[3], int) and int(shape[3]) != width:
             raise DetectorError("ONNX metadata width differs from the model's fixed input tensor.")
-        exported_max_det = int(sidecar.get("max_det") or self.max_det)
-        if self.max_det > exported_max_det:
+        sidecar_max_det = sidecar.get("max_det")
+        if sidecar_max_det is not None:
+            if isinstance(sidecar_max_det, bool):
+                raise DetectorError("ONNX metadata max_det must be a positive integer")
+            try:
+                exported_max_det = int(sidecar_max_det)
+            except (TypeError, ValueError) as exc:
+                raise DetectorError("ONNX metadata max_det must be a positive integer") from exc
+            if exported_max_det < 1 or str(exported_max_det) != str(sidecar_max_det).strip():
+                raise DetectorError("ONNX metadata max_det must be a positive integer")
+        else:
+            exported_max_det = None
+            output_items = self.detector.session.get_outputs() if self.detector.session is not None else []
+            if len(output_items) == 1:
+                output_shape = tuple(output_items[0].shape)
+                if len(output_shape) == 3 and output_shape[-1] == 7 and isinstance(output_shape[1], int):
+                    exported_max_det = int(output_shape[1])
+                elif len(output_shape) == 3 and output_shape[1] == 7 and isinstance(output_shape[2], int):
+                    exported_max_det = int(output_shape[2])
+        self.exported_max_det = exported_max_det
+        if exported_max_det is not None and (exported_max_det < 1 or self.max_det > exported_max_det):
             raise DetectorError(
                 f"Selected MaxDetections={self.max_det} exceeds this ONNX export's fixed max_det={exported_max_det}. "
                 "Re-export with a larger MaxDetections value or lower the application setting."
@@ -374,7 +418,7 @@ class ONNXRuntimeOBBAdapter:
         return self.provider_selection
 
     @staticmethod
-    def _letterbox_rgb(image: np.ndarray, target_hw: tuple[int, int]) -> tuple[np.ndarray, tuple[float, int, int, int, int]]:
+    def _letterbox_rgb(image: np.ndarray, target_hw: tuple[int, int]) -> tuple[np.ndarray, tuple[float, float, int, int, int, int]]:
         try:
             import cv2
         except ImportError as exc:
@@ -423,7 +467,7 @@ class ONNXRuntimeOBBAdapter:
             boxed, transform = self._letterbox_rgb(image, self.predict_imgsz)
             prepared.append(np.ascontiguousarray(boxed.transpose(2, 0, 1), dtype=np.float32) / 255.0)
             transforms.append(transform)
-        batch_limit = len(prepared) if self._dynamic_batch else max(1, self._fixed_batch)
+        batch_limit = min(len(prepared), self.max_batch_size) if self._dynamic_batch else max(1, self._fixed_batch)
         results: list[list[Any]] = []
         for start in range(0, len(prepared), batch_limit):
             chunk = prepared[start:start + batch_limit]
@@ -431,7 +475,7 @@ class ONNXRuntimeOBBAdapter:
             if valid_count < batch_limit:
                 chunk = chunk + [chunk[-1]] * (batch_limit - valid_count)
             batch = np.stack(chunk, axis=0).astype(np.float32, copy=False)
-            raw = self.detector.infer_raw(batch)
+            raw = self.detector.infer_raw(batch, validate_finite=False)
             if len(raw.outputs) != 1:
                 raise DetectorError(f"Expected one OBB output tensor; model returned {len(raw.outputs)}.")
             output = raw.outputs[0]
@@ -452,9 +496,11 @@ class ONNXRuntimeOBBAdapter:
                 scale_x, scale_y, pad_left, pad_top, source_w, source_h = transforms[start + index]
                 restored = []
                 for detection in detections:
+                    # Do not clamp each OBB vertex independently: that can collapse
+                    # or self-intersect rotated boxes and hide tile-edge overflow.
+                    # The shared inference mapper applies the same strict bounds as PyTorch.
                     polygon = tuple(
-                        (min(float(source_w), max(0.0, (float(x) - pad_left) / scale_x)),
-                         min(float(source_h), max(0.0, (float(y) - pad_top) / scale_y)))
+                        ((float(x) - pad_left) / scale_x, (float(y) - pad_top) / scale_y)
                         for x, y in detection.polygon
                     )
                     if len(polygon) >= 3:

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import logging
 import threading
 from pathlib import Path
 from typing import Any
@@ -295,7 +296,7 @@ class SettingsStore:
             try:
                 os.replace(self.path, backup)
             except OSError:
-                pass
+                logging.warning("Could not move corrupt settings file %s aside; defaults will be used.", self.path, exc_info=True)
             return data
         if not isinstance(saved, dict):
             # Preserve structurally invalid JSON (for example, a list at the root) for diagnosis.
@@ -303,7 +304,7 @@ class SettingsStore:
             try:
                 os.replace(self.path, backup)
             except OSError:
-                pass
+                logging.warning("Could not move structurally invalid settings file %s aside; defaults will be used.", self.path, exc_info=True)
             return data
         for sid, vals in saved.items():
             if sid in data and isinstance(vals, dict):
@@ -311,8 +312,8 @@ class SettingsStore:
                     if k in FIELDS[sid]:
                         try:
                             data[sid][k] = coerce(FIELDS[sid][k], v)
-                        except SettingsError:
-                            pass  # a corrupted value falls back to its default
+                        except SettingsError as exc:
+                            logging.warning("Ignoring invalid persisted setting %s.%s and using its default: %s", sid, k, exc)
         return data
 
     def get(self) -> dict[str, dict[str, Any]]:
@@ -358,7 +359,7 @@ class SettingsStore:
             try:
                 tmp.unlink(missing_ok=True)
             except OSError:
-                pass
+                logging.warning("Could not remove temporary settings file %s", tmp, exc_info=True)
 
 
 def apply_preset(store: SettingsStore, name: str) -> dict[str, dict[str, Any]]:

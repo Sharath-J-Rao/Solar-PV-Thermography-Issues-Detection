@@ -375,6 +375,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
     app.state.backup_lock = threading.RLock()
     app.state.inference_processes = {}
     app.state.inference_processes_lock = threading.RLock()
+    app.state.review_zip_tasks = {}
+    app.state.review_zip_tasks_lock = threading.RLock()
     settings = SettingsStore(app_home / "user_settings.json")
     app.state.settings = settings
     ui_state = UIStateStore(app_home / "ui_state.json")
@@ -386,14 +388,12 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
     app.state.training_worker_context = None
     app.state.training_executor = None
     app.state.training_run_lock = threading.Lock()
-    app.state.detection_jobs = {}
-    app.state.detection_jobs_lock = threading.RLock()
     app.state.job_persist_clock = {}
     app.state.detection_run_lock = threading.Lock()
     app.state.inference_adapter_cache = {"key": None, "adapter": None}
     app.state.inference_adapter_lock = threading.RLock()
     app.state.onnx_export_lock = threading.Lock()
-    active_training = store.get_latest_active_job("training")
+    active_training = store.get_latest_active_job_status("training")
     if active_training:
         app.state.active_training_job_id = active_training["job_id"]
 
@@ -413,7 +413,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                 progress = {key: value for key, value in snapshot.items()
                             if key not in {"status", "error", "metrics"}}
                 try:
-                    existing = store.get_job(job_id)
+                    existing = store.get_job_status(job_id)
                     if existing:
                         progress = {**(existing.get("progress") or {}), **progress}
                     worker_context = getattr(app.state, "training_worker_context", None)
@@ -433,20 +433,17 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
             snapshot = dict(app.state.training_snapshot)
         job_id = getattr(app.state, "active_training_job_id", None)
         if not job_id:
-            latest = store.get_latest_active_job("training")
+            latest = store.get_latest_active_job_status("training")
             if latest:
                 job_id = latest["job_id"]
                 app.state.active_training_job_id = job_id
         if job_id:
-            job = store.get_job(job_id)
+            job = store.get_job_status(job_id)
             if job and job.get("kind") == "training":
                 progress = job.get("progress") or {}
-                snapshot = {**snapshot, **progress, "status": ("cancelling" if job.get("phase") == "cancelling" else job.get("status")),
-                            "job_id": job_id, "run_id": job.get("run_id"),
-                            "error": job.get("error")}
-                result = job.get("result") or {}
-                if result:
-                    snapshot.update({key: value for key, value in result.items() if key not in snapshot})
+                snapshot = {**snapshot, **progress,
+                            "status": ("cancelling" if job.get("phase") == "cancelling" else job.get("status")),
+                            "job_id": job_id, "run_id": job.get("run_id"), "error": job.get("error")}
         return snapshot
 
     def installation_path_state_files() -> tuple[Path, Path]:
@@ -472,7 +469,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
             try:
                 temp_path.unlink(missing_ok=True)
             except OSError:
-                pass
+                logging.warning("Could not remove temporary installation-path file %s", temp_path, exc_info=True)
     def refresh_detection_module_association(job_id: str, detection_id: str) -> dict[str, Any] | None:
         """Recalculate a detection's module link after a reviewer changes its OBB."""
         job = store.get_job(job_id)
@@ -748,6 +745,14 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
             raise HTTPException(status_code=404, detail="Job not found.")
         return item
 
+    @app.get("/api/v1/jobs/{job_id}/status")
+    def get_persisted_job_status(job_id: str) -> dict[str, Any]:
+        """Lightweight job polling; avoids loading request/result payloads."""
+        item = store.get_job_status(job_id)
+        if item is None:
+            raise HTTPException(status_code=404, detail="Job not found.")
+        return item
+
     @app.get("/api/v1/jobs/{job_id}/events")
     def get_persisted_job_events(job_id: str, limit: int = Query(default=1000, ge=1, le=5000)) -> list[dict[str, Any]]:
         """Return chronological persisted lifecycle/progress events for an existing job."""
@@ -758,7 +763,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
 
     @app.post("/api/v1/jobs/{job_id}/cancel")
     def cancel_persisted_job(job_id: str) -> dict[str, Any]:
-        item = store.get_job(job_id)
+        item = store.get_job_status(job_id)
         if item is None:
             raise HTTPException(status_code=404, detail="Job not found.")
         kind = str(item.get("kind"))
@@ -1157,6 +1162,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
         context_path = None
         worker_log = None
         process = None
+        supervisor_started = False
         try:
             project = store.ensure_default_project()
             try:
@@ -1242,29 +1248,64 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                     except Exception:
                         logging.exception("Could not persist training worker attachment failure for %s", job_id)
                     raise RuntimeError("Could not attach the training worker to its persistent job record.") from attach_error
-                # Keep the established UI contract: it polls live metrics while this
-                # request waits for the child process to finish.
-                while process.poll() is None:
-                    time.sleep(0.5)
-            persisted = store.get_job(job_id)
-            if persisted is None:
-                raise RuntimeError("The training worker exited but its persistent job record is missing.")
-            if persisted["status"] in {"completed", "cancelled"}:
-                result = persisted.get("result") or {}
-                return {
-                    **result, "status": persisted["status"], "job_id": job_id, "run_id": run_id,
-                    "project_id": project["id"], "run": result.get("run_dir"),
-                    "worker_log": str(worker_log.resolve()) if worker_log else None,
-                    "worker_exit_code": process.returncode,
-                }
-            if persisted["status"] not in {"failed", "cancelled", "interrupted"}:
-                detail = f"Training worker exited with code {process.returncode} before recording a terminal state."
-                store.update_job(job_id, status="failed", phase="worker_failed", message=detail,
-                                 error={"type": "WorkerExit", "message": detail})
-                persisted = store.get_job(job_id) or persisted
-            error = persisted.get("error") or {}
-            message = error.get("message") or persisted.get("message") or "Training worker did not complete."
-            raise HTTPException(status_code=422, detail=str(message))
+
+            # Do not keep the browser's POST request open for the duration of a
+            # potentially multi-hour training run. The supervisor owns the child
+            # lifecycle and the browser polls the durable job record separately.
+            def supervise_training_worker() -> None:
+                try:
+                    exit_code = process.wait()
+                    latest = store.get_job_status(job_id)
+                    if latest is None:
+                        logging.error("Training worker %s exited but its persistent job record is missing", job_id)
+                        return
+                    if latest.get("status") in {"queued", "running", "cancelling"}:
+                        cancelling = latest.get("status") == "cancelling" or latest.get("phase") == "cancelling"
+                        if cancelling:
+                            store.update_job(
+                                job_id, status="cancelled", phase="cancelled",
+                                message="Training worker stopped after a cancellation request.",
+                            )
+                        else:
+                            detail = f"Training worker exited with code {exit_code} before recording a terminal state."
+                            store.update_job(
+                                job_id, status="failed", phase="worker_failed", message=detail,
+                                error={"type": "WorkerExit", "message": detail, "exit_code": exit_code},
+                            )
+                except Exception as supervise_error:
+                    logging.exception("Could not supervise training worker %s", job_id)
+                    try:
+                        latest = store.get_job_status(job_id)
+                        if latest and latest.get("status") in {"queued", "running", "cancelling"}:
+                            store.update_job(
+                                job_id, status="failed", phase="worker_supervision_failed",
+                                message="Training worker supervision failed.",
+                                error={"type": type(supervise_error).__name__, "message": str(supervise_error)},
+                            )
+                    except Exception:
+                        logging.exception("Could not persist training supervision failure for %s", job_id)
+                finally:
+                    for cleanup_path in (context_path, Path(temporary_context), Path(cancel_file)):
+                        try:
+                            if cleanup_path is not None and not is_link_or_reparse_point(cleanup_path):
+                                cleanup_path.unlink(missing_ok=True)
+                        except OSError:
+                            logging.warning("Could not clean training worker file %s", cleanup_path, exc_info=True)
+                    if getattr(app.state, "active_training_job_id", None) == job_id:
+                        app.state.active_training_job_id = None
+                        if app.state.training_run_lock.locked():
+                            app.state.training_run_lock.release()
+
+            threading.Thread(
+                target=supervise_training_worker, daemon=True,
+                name=f"training-supervisor-{job_id[:8]}",
+            ).start()
+            supervisor_started = True
+            return {
+                "job_id": job_id, "run_id": run_id, "project_id": project["id"],
+                "worker_pid": process.pid, "status": "queued",
+                "worker_log": str(worker_log.resolve()) if worker_log else None,
+            }
         except HTTPException:
             raise
         except Exception as exc:
@@ -1287,18 +1328,20 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                     logging.exception("Could not persist failed training worker launch")
             raise HTTPException(status_code=500, detail=f"Could not start isolated training worker: {exc}") from exc
         finally:
-            if context_path is not None:
-                context_path.unlink(missing_ok=True)
-            if "temporary_context" in locals():
-                Path(temporary_context).unlink(missing_ok=True)
-            if "cancel_file" in locals():
-                Path(cancel_file).unlink(missing_ok=True)
-            if getattr(app.state, "active_training_job_id", None) == job_id:
-                app.state.active_training_job_id = None
-            if app.state.training_run_lock.locked():
-                app.state.training_run_lock.release()
+            if not supervisor_started:
+                for cleanup_path in (context_path, Path(temporary_context) if "temporary_context" in locals() else None,
+                                     Path(cancel_file) if "cancel_file" in locals() else None):
+                    try:
+                        if cleanup_path is not None and not is_link_or_reparse_point(cleanup_path):
+                            cleanup_path.unlink(missing_ok=True)
+                    except OSError:
+                        logging.warning("Could not clean failed training worker file %s", cleanup_path, exc_info=True)
+                if getattr(app.state, "active_training_job_id", None) == job_id:
+                    app.state.active_training_job_id = None
+                    if app.state.training_run_lock.locked():
+                        app.state.training_run_lock.release()
 
-    @app.post("/api/v1/train")
+    @app.post("/api/v1/train", status_code=202)
     def start_training(request: TrainRequest) -> dict[str, Any]:
         # The HTTP API owns the job and launches the child. The child re-enters
         # this exact handler with a persisted context, so there is only one trainer.
@@ -1367,7 +1410,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
             # to the original dataset parent, but this protects legacy records too.
             referenced_by_other_jobs: set[Path] = set()
             try:
-                other_jobs = store.list_records("jobs", training_project["id"])
+                other_jobs = store.list_project_records(training_project["id"], "jobs")
             except Exception:
                 other_jobs = []
                 logging.exception("Could not inspect persisted jobs before dataset-cache cleanup; preserving caches")
@@ -2005,7 +2048,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                     with log_path.open("a", encoding="utf-8") as handle:
                         handle.write(f"\nTRAINING ERROR: {type(exc).__name__}: {exc}\n")
                 except OSError:
-                    pass
+                    logging.warning("Could not append the training failure to log %s", log_path, exc_info=True)
             try:
                 store.update_job(training_job_id, status="failed", phase="failed",
                                  message="Training failed.", error={"type": type(exc).__name__, "message": str(exc)})
@@ -2199,11 +2242,6 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
 
     def _job_update(job_id: str, **updates: Any) -> None:
         now = time.time()
-        with app.state.detection_jobs_lock:
-            job = app.state.detection_jobs.get(job_id)
-            if job is not None:
-                job.update(updates)
-                job["updated_at"] = now
         # Progress events can arrive for every tile. Persist at most once per
         # second unless a lifecycle transition/result/error needs immediate save.
         terminal_or_transition = any(k in updates for k in ("status", "result", "error"))
@@ -2213,7 +2251,10 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
             if persistent:
                 try:
                     store.update_job(job_id, **persistent)
-                    app.state.job_persist_clock[job_id] = now
+                    if updates.get("status") in {"completed", "failed", "cancelled", "interrupted"}:
+                        app.state.job_persist_clock.pop(job_id, None)
+                    else:
+                        app.state.job_persist_clock[job_id] = now
                 except Exception:
                     logging.exception("Could not persist inference job %s", job_id)
 
@@ -2269,6 +2310,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
             "coordinate_space": result.coordinate_space,
             "status": result.status,
             "tile_count": int(result.tile_count),
+            "processed_tile_count": int(result.processed_tile_count),
+            "failed_tile_count": int(result.failed_tile_count),
             "processing_unit": result.processing_unit,
             "anomaly_copy_path": result.anomaly_copy_path,
             "anomaly_copy_error": result.anomaly_copy_error,
@@ -2390,12 +2433,12 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                                 "fallback_reason": selection.fallback_reason,
                             }
 
-                existing_progress = dict((store.get_job(job_id) or {}).get("progress") or {})
+                worker_progress: dict[str, Any] = {}
                 if provider_report is not None:
-                    existing_progress["onnx_provider"] = provider_report
+                    worker_progress["onnx_provider"] = provider_report
                 _job_update(
                     job_id,
-                    progress=existing_progress,
+                    progress=dict(worker_progress),
                     phase="model_ready",
                     message=(
                         f"Model ready via {backend_label}; orthomosaic tiles {tile_width}×{tile_height}; "
@@ -2410,14 +2453,12 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                     return cancel_path.is_file()
 
                 def report_progress(event: dict[str, Any]) -> None:
-                    latest = store.get_job(job_id)
-                    persisted_progress = dict((latest or {}).get("progress") or {})
-                    persisted_progress.update(event)
-                    persisted_progress.update({"worker_type": "inference_process", "worker_pid": os.getpid(),
-                                               "worker_identity": process_identity_for_pid(os.getpid()),
-                                               "cancel_file": str(cancel_path)})
+                    worker_progress.update(event)
+                    worker_progress.update({"worker_type": "inference_process", "worker_pid": os.getpid(),
+                                            "worker_identity": process_identity_for_pid(os.getpid()),
+                                            "cancel_file": str(cancel_path)})
                     _job_update(job_id, phase=event.get("phase", "processing"),
-                                message=event.get("message", "Processing…"), progress=persisted_progress)
+                                message=event.get("message", "Processing…"), progress=dict(worker_progress))
 
                 pipeline = InferencePipeline(
                     lambda tile: adapter.predict(tile, conf=request.conf, iou=request.iou),
@@ -2635,6 +2676,9 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                             safe_base = "_" + safe_base
                         job_record = store.get_job(job_id) or {}
                         project_id = str(job_record.get("project_id") or "")
+                        run_id = str(job_record.get("run_id") or "")
+                        if not run_id:
+                            raise ValueError("The inference job has no persistent run association.")
                         if not project_id:
                             raise ValueError("The inference job has no persistent project association.")
                         export_dir = app_home / "projects" / project_id / "exports"
@@ -2920,7 +2964,6 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
         if not weights.is_file() or model_format not in {".pt", ".onnx"}:
             raise HTTPException(status_code=422, detail=f"Select an existing YOLO26-OBB .pt or .onnx model file: {weights}")
         job_id = uuid.uuid4().hex
-        now = time.time()
         try:
             project = store.ensure_default_project()
             db_mode = {
@@ -2959,15 +3002,6 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"Could not create persistent inference record: {exc}") from exc
-        with app.state.detection_jobs_lock:
-            # Keep only a small hot cache; completed jobs remain in SQLite.
-            for old_id, old_job in list(app.state.detection_jobs.items()):
-                if old_job.get("status") in {"completed", "failed", "interrupted"} and now - old_job.get("updated_at", now) > 3600:
-                    app.state.detection_jobs.pop(old_id, None)
-            app.state.detection_jobs[job_id] = {"job_id": job_id, "run_id": run_id, "project_id": project["id"],
-                                                "status": "queued", "phase": "queued", "message": "Inference queued…",
-                                                "progress": {}, "result": None, "error": None,
-                                                "created_at": now, "updated_at": now}
         import subprocess
         import sys
         worker_log_dir = app_home / "logs" / "inference_workers"
@@ -3040,7 +3074,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
             exit_code = None
             try:
                 exit_code = process.wait()
-                latest = store.get_job(job_id)
+                latest = store.get_job_status(job_id)
                 if latest and latest.get("status") in {"queued", "running"}:
                     if exit_code == 0 and latest.get("phase") == "cancelling":
                         store.update_job(job_id, status="cancelled", phase="cancelled",
@@ -3054,7 +3088,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
             except Exception:
                 logging.exception("Could not supervise inference worker %s", job_id)
                 try:
-                    latest = store.get_job(job_id)
+                    latest = store.get_job_status(job_id)
                     if latest and latest.get("status") in {"queued", "running"}:
                         store.update_job(job_id, status="failed", phase="worker_supervision_failed",
                                          message="Inference worker supervision failed.",
@@ -3063,6 +3097,12 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
                 except Exception:
                     logging.exception("Could not persist inference worker supervision failure for %s", job_id)
             finally:
+                cancel_file = app_home / "cache" / "inference_workers" / f"{job_id}.cancel"
+                try:
+                    if not is_link_or_reparse_point(cancel_file) and is_regular_nonsymlink_file(cancel_file):
+                        cancel_file.unlink(missing_ok=True)
+                except OSError:
+                    logging.warning("Could not remove inference cancellation marker for %s", job_id, exc_info=True)
                 with app.state.inference_processes_lock:
                     app.state.inference_processes.pop(job_id, None)
 
@@ -3078,23 +3118,52 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
             raise HTTPException(status_code=404, detail="Inference job not found.")
         return persisted
 
-    @app.post("/api/v1/detect/{job_id}/refresh-image-zip")
-    def refresh_reviewed_image_detection_zip(job_id: str) -> dict[str, Any]:
-        """Rebuild the image archive using current persisted class, geometry, review and exclusion state."""
+    @app.get("/api/v1/detect/{job_id}/status")
+    def get_detection_job_status(job_id: str) -> dict[str, Any]:
+        """Return progress without parsing the potentially large result payload."""
+        persisted = store.get_job_status(job_id)
+        if persisted is None or persisted.get("kind") != "inference":
+            raise HTTPException(status_code=404, detail="Inference job not found.")
+        return persisted
+
+    def _persist_review_zip_task(job_id: str, task_id: str, status: str, *,
+                                 descriptor: dict[str, Any] | None = None,
+                                 error: str | None = None) -> dict[str, Any]:
+        """Persist reviewed-ZIP lifecycle without changing the inference job's terminal status."""
+        current = store.get_job(job_id)
+        if current is None or current.get("kind") != "inference":
+            raise StoreError("Inference job disappeared while refreshing its reviewed image ZIP.")
+        result = dict(current.get("result") or {})
+        task = {"task_id": task_id, "status": status, "updated_at": datetime.now(timezone.utc).isoformat()}
+        if descriptor is not None:
+            result["image_detection_zip"] = descriptor
+            task["descriptor"] = descriptor
+        if error:
+            task["error"] = str(error)
+        result["review_image_zip_task"] = task
+        progress = dict(current.get("progress") or {})
+        progress["review_image_zip"] = task
+        store.update_job(job_id, result=result, progress=progress,
+                         message=("Reviewed image ZIP refreshed." if status == "completed" else
+                                  f"Reviewed image ZIP {status}."))
+        return task
+
+    def _build_reviewed_image_detection_zip(job_id: str, task_id: str) -> dict[str, Any]:
+        """Build an updated annotated-image ZIP away from the HTTP request thread."""
         from .config import load_class_map
         from .export import ExportError, create_image_detection_zip
 
         job = store.get_job(job_id)
         if job is None or job.get("kind") != "inference":
-            raise HTTPException(status_code=404, detail="Inference job not found.")
+            raise StoreError("Inference job not found.")
         if job.get("status") != "completed" or not isinstance(job.get("result"), dict):
-            raise HTTPException(status_code=409, detail="The reviewed image ZIP is available after inference completes.")
-        result = job["result"]
+            raise StoreError("The reviewed image ZIP is available after inference completes.")
+        result = dict(job["result"])
         image_assets = result.get("image_detection_assets")
         source_root_value = result.get("image_zip_source_root")
         metadata = dict(result.get("image_zip_metadata") or {})
         if not isinstance(image_assets, list) or not image_assets or not source_root_value:
-            raise HTTPException(status_code=409, detail="This inference run has no persisted source-image evidence for ZIP regeneration.")
+            raise StoreError("This inference run has no persisted source-image evidence for ZIP regeneration.")
         detections = {item["id"]: item for item in store.list_detections(
             str(job.get("run_id") or ""), include_retired=False, include_excluded=True
         )}
@@ -3133,7 +3202,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
             if rows:
                 regenerated_assets.append(cloned)
         if not regenerated_assets:
-            raise HTTPException(status_code=409, detail="All source-image detections are excluded; there is nothing left to annotate in the ZIP.")
+            raise StoreError("All source-image detections are excluded; there is nothing left to annotate in the ZIP.")
 
         export_dir = app_home / "projects" / str(job["project_id"]) / "exports"
         export_dir.mkdir(parents=True, exist_ok=True)
@@ -3141,27 +3210,24 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
         previous_name = Path(str(previous.get("storage_name") or f"{job_id[:12]}_image_detections.zip")).stem
         storage_name = f"{previous_name}_reviewed_{uuid.uuid4().hex[:8]}.zip"
         archive_path = export_dir / storage_name
-        try:
-            archive_result = create_image_detection_zip(
-                regenerated_assets, source_root=source_root_value,
-                anomaly_output_folder=(result.get("anomaly_output_folder") or None),
-                output_path=archive_path, archive_root_name=str(metadata.get("archive_root_name") or previous_name),
-                metadata={**metadata, "reviewed_export": True,
-                          "excluded_detection_count": excluded_count,
-                          "reviewed_from_job": job_id},
-                class_map=class_map,
-            )
-            export_id = store.register_export(
-                str(job["project_id"]), "image_detection_zip", archive_path,
-                run_id=job.get("run_id"), job_id=job_id, sha256=archive_result["sha256"],
-                metadata={"file_name": archive_result["file_name"],
-                          "image_count": archive_result["image_count"],
-                          "annotated_image_count": archive_result["annotated_image_count"],
-                          "detection_count": archive_result["detection_count"],
-                          "excluded_detection_count": excluded_count, "reviewed": True},
-            )
-        except (ExportError, StoreError, OSError, ValueError) as exc:
-            raise HTTPException(status_code=422, detail=f"Could not regenerate the reviewed image ZIP: {exc}") from exc
+        archive_result = create_image_detection_zip(
+            regenerated_assets, source_root=source_root_value,
+            anomaly_output_folder=(result.get("anomaly_output_folder") or None),
+            output_path=archive_path, archive_root_name=str(metadata.get("archive_root_name") or previous_name),
+            metadata={**metadata, "reviewed_export": True,
+                      "excluded_detection_count": excluded_count,
+                      "reviewed_from_job": job_id},
+            class_map=class_map,
+        )
+        export_id = store.register_export(
+            str(job["project_id"]), "image_detection_zip", archive_path,
+            run_id=job.get("run_id"), job_id=job_id, sha256=archive_result["sha256"],
+            metadata={"file_name": archive_result["file_name"],
+                      "image_count": archive_result["image_count"],
+                      "annotated_image_count": archive_result["annotated_image_count"],
+                      "detection_count": archive_result["detection_count"],
+                      "excluded_detection_count": excluded_count, "reviewed": True},
+        )
         descriptor = {
             "export_id": export_id, "file_name": archive_result["file_name"],
             "storage_name": storage_name,
@@ -3175,12 +3241,97 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
             "file_size_bytes": archive_result["file_size_bytes"],
             "reviewed": True, "excluded_detection_count": excluded_count,
         }
-        result["image_detection_assets"] = image_assets
-        result["image_detection_zip"] = descriptor
-        result.pop("image_detection_zip_error", None)
-        store.update_job(job_id, result=result, phase="completed",
+        latest = store.get_job(job_id)
+        if latest is None:
+            raise StoreError("Inference job disappeared before reviewed ZIP completion could be recorded.")
+        latest_result = dict(latest.get("result") or {})
+        latest_result["image_detection_zip"] = descriptor
+        completed_task = {"task_id": task_id, "status": "completed",
+                          "descriptor": descriptor,
+                          "updated_at": datetime.now(timezone.utc).isoformat()}
+        latest_result["review_image_zip_task"] = completed_task
+        latest_progress = dict(latest.get("progress") or {})
+        latest_progress["review_image_zip"] = completed_task
+        store.update_job(job_id, result=latest_result, progress=latest_progress,
                          message="Inference completed; reviewed image ZIP refreshed.")
         return descriptor
+
+    def _run_reviewed_image_zip_task(job_id: str, task_id: str) -> None:
+        try:
+            _persist_review_zip_task(job_id, task_id, "running")
+            descriptor = _build_reviewed_image_detection_zip(job_id, task_id)
+            logging.info("Reviewed image ZIP task %s completed for inference job %s", task_id, job_id)
+        except Exception as exc:
+            logging.exception("Reviewed image ZIP task %s failed for inference job %s", task_id, job_id)
+            try:
+                _persist_review_zip_task(job_id, task_id, "failed", error=f"{type(exc).__name__}: {exc}")
+            except Exception:
+                logging.exception("Could not persist reviewed image ZIP failure for job %s", job_id)
+        finally:
+            with app.state.review_zip_tasks_lock:
+                app.state.review_zip_tasks.pop(job_id, None)
+
+    @app.post("/api/v1/detect/{job_id}/refresh-image-zip", status_code=202)
+    def refresh_reviewed_image_detection_zip(job_id: str) -> dict[str, Any]:
+        """Queue an updated reviewed-image ZIP and return immediately."""
+        job = store.get_job(job_id)
+        if job is None or job.get("kind") != "inference":
+            raise HTTPException(status_code=404, detail="Inference job not found.")
+        if job.get("status") != "completed" or not isinstance(job.get("result"), dict):
+            raise HTTPException(status_code=409, detail="The reviewed image ZIP is available after inference completes.")
+        image_assets = job["result"].get("image_detection_assets")
+        source_root_value = job["result"].get("image_zip_source_root")
+        if not isinstance(image_assets, list) or not image_assets or not source_root_value:
+            raise HTTPException(status_code=409, detail="This inference run has no persisted source-image evidence for ZIP regeneration.")
+        with app.state.review_zip_tasks_lock:
+            active = app.state.review_zip_tasks.get(job_id)
+            if active:
+                return {"job_id": job_id, "task_id": active["task_id"], "status": active["status"],
+                        "status_url": f"/api/v1/detect/{job_id}/refresh-image-zip/status"}
+            task_id = uuid.uuid4().hex
+            task = {"task_id": task_id, "status": "queued"}
+            app.state.review_zip_tasks[job_id] = task
+        try:
+            _persist_review_zip_task(job_id, task_id, "queued")
+            thread = threading.Thread(target=_run_reviewed_image_zip_task, args=(job_id, task_id),
+                                      daemon=True, name=f"reviewed-image-zip-{job_id[:8]}")
+            thread.start()
+            with app.state.review_zip_tasks_lock:
+                if app.state.review_zip_tasks.get(job_id, {}).get("task_id") == task_id:
+                    app.state.review_zip_tasks[job_id]["status"] = "running"
+            return {"job_id": job_id, "task_id": task_id, "status": "queued",
+                    "status_url": f"/api/v1/detect/{job_id}/refresh-image-zip/status"}
+        except Exception as exc:
+            with app.state.review_zip_tasks_lock:
+                app.state.review_zip_tasks.pop(job_id, None)
+            try:
+                _persist_review_zip_task(job_id, task_id, "failed", error=f"{type(exc).__name__}: {exc}")
+            except Exception:
+                logging.exception("Could not persist reviewed image ZIP queue failure for %s", job_id)
+            raise HTTPException(status_code=500, detail=f"Could not queue reviewed image ZIP: {exc}") from exc
+
+    @app.get("/api/v1/detect/{job_id}/refresh-image-zip/status")
+    def get_reviewed_image_zip_status(job_id: str) -> dict[str, Any]:
+        """Poll only the small reviewed-ZIP task record, never the inference detections."""
+        persisted = store.get_job_status(job_id)
+        if persisted is None or persisted.get("kind") != "inference":
+            raise HTTPException(status_code=404, detail="Inference job not found.")
+        task = (persisted.get("progress") or {}).get("review_image_zip") or {}
+        if not task:
+            raise HTTPException(status_code=404, detail="No reviewed image ZIP task exists for this job.")
+        if task.get("status") in {"queued", "running"}:
+            with app.state.review_zip_tasks_lock:
+                active = app.state.review_zip_tasks.get(job_id)
+            if not active or active.get("task_id") != task.get("task_id"):
+                # A process restart or unexpected worker loss interrupted the task.
+                try:
+                    _persist_review_zip_task(job_id, str(task.get("task_id") or "unknown"), "failed",
+                                             error="Reviewed ZIP worker is no longer attached; request a new refresh.")
+                except Exception:
+                    logging.exception("Could not persist interrupted reviewed ZIP task for %s", job_id)
+                return {"job_id": job_id, **task, "status": "failed",
+                        "error": "Reviewed ZIP worker is no longer attached; request a new refresh."}
+        return {"job_id": job_id, **task}
 
     @app.get("/api/v1/detect/{job_id}/export-image-zip")
     def download_image_detection_zip(job_id: str):
@@ -3313,4 +3464,57 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True) -> FastA
 
     app.state.execute_persisted_inference_job = execute_persisted_inference_job
     app.state.training_executor = start_training
+
+    # Jobs retained across an API restart no longer have their original
+    # supervisor thread. Reap stale child identities periodically so a worker
+    # that crashes later cannot reserve the accelerator forever.
+    app.state.worker_reaper_stop = threading.Event()
+    if recover_jobs:
+        def reap_retained_workers() -> None:
+            while not app.state.worker_reaper_stop.wait(3.0):
+                try:
+                    active_workers = store.list_active_worker_jobs()
+                    for worker in active_workers:
+                        pid = worker.get("worker_pid")
+                        expected_identity = worker.get("worker_identity")
+                        if not isinstance(expected_identity, str) or not expected_identity:
+                            continue
+                        current_identity = process_identity_for_pid(pid)
+                        if current_identity == expected_identity:
+                            continue
+                        latest = store.get_job_status(worker["job_id"])
+                        if latest is None or latest.get("status") not in {"queued", "running"}:
+                            continue
+                        cancelled = (str(latest.get("phase", "")).casefold() == "cancelling"
+                                     or bool(worker.get("cancel_file") and Path(str(worker["cancel_file"])).exists()))
+                        message = ("Retained worker exited after a cancellation request."
+                                   if cancelled else
+                                   "Retained worker exited without recording a terminal job state.")
+                        try:
+                            store.update_job(
+                                worker["job_id"], status="cancelled" if cancelled else "failed",
+                                phase="cancelled" if cancelled else "worker_liveness_lost",
+                                message=message,
+                                error=None if cancelled else {
+                                    "type": "WorkerLivenessLost", "pid": pid,
+                                    "expected_identity": expected_identity,
+                                    "current_identity": current_identity,
+                                },
+                            )
+                            logging.warning("Reaped retained %s worker for job %s (pid=%s)",
+                                            worker.get("kind"), worker["job_id"], pid)
+                        except Exception:
+                            logging.exception("Could not persist retained worker loss for job %s", worker["job_id"])
+                except Exception:
+                    logging.exception("Retained worker reaper iteration failed")
+
+        app.state.worker_reaper_thread = threading.Thread(
+            target=reap_retained_workers, daemon=True, name="solar-pv-worker-reaper"
+        )
+        app.state.worker_reaper_thread.start()
+
+    @app.on_event("shutdown")
+    def stop_background_supervisors() -> None:
+        app.state.worker_reaper_stop.set()
+
     return app

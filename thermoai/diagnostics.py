@@ -21,7 +21,7 @@ from importlib import metadata
 from pathlib import Path
 from typing import Any
 
-from .filesystem import (is_link_or_reparse_point, is_real_directory, is_regular_nonsymlink_file,
+from .filesystem import (is_link_or_reparse_point, is_link_or_reparse_stat, is_real_directory, is_regular_nonsymlink_file,
                          open_regular_file_verified, reject_linked_path_components, resolve_within_root)
 
 LOG_MAX_BYTES = 4 * 1024 * 1024
@@ -185,8 +185,7 @@ def _read_log_tail(path: Path, app_home: Path) -> bytes:
         flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
         descriptor = os.open(path, flags)
         opened = os.fstat(descriptor)
-        opened_reparse = bool(getattr(opened, "st_file_attributes", 0) &
-                              getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+        opened_reparse = is_link_or_reparse_stat(opened)
         if (not stat.S_ISREG(opened.st_mode) or opened_reparse
                 or not os.path.samestat(before, opened)):
             return b"[log omitted: file changed during collection]\n"

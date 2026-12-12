@@ -12,8 +12,29 @@ def normalized_path_key(path: str | Path) -> str:
     return os.path.normcase(os.path.abspath(os.path.expanduser(str(path)))).casefold()
 
 
+# Windows name-surrogate reparse tags that redirect path resolution. Ordinary
+# cloud placeholder tags (including OneDrive Known Folder Move) are not links.
+_LINK_REPARSE_TAGS = frozenset({
+    0xA0000003,  # IO_REPARSE_TAG_MOUNT_POINT (junction / mounted folder)
+    0xA000000C,  # IO_REPARSE_TAG_SYMLINK
+    0xA000001D,  # IO_REPARSE_TAG_LX_SYMLINK (WSL symbolic link)
+})
+
+
+def is_link_or_reparse_stat(info: os.stat_result) -> bool:
+    """Return whether a stat result is a symlink or a path-redirection reparse tag."""
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    if not (getattr(info, "st_file_attributes", 0) & reparse_flag):
+        return False
+    # Python 3.10+ exposes st_reparse_tag on Windows. Do not reject all reparse
+    # points: cloud hydration/placeholder tags are ordinary OneDrive storage.
+    return int(getattr(info, "st_reparse_tag", 0) or 0) in _LINK_REPARSE_TAGS
+
+
 def is_link_or_reparse_point(path: str | Path) -> bool:
-    """Detect symbolic links and Windows junctions/other reparse points using lstat."""
+    """Detect symlinks and junction-like path redirections without rejecting OneDrive."""
     try:
         info = Path(path).lstat()
     except FileNotFoundError:
@@ -21,10 +42,7 @@ def is_link_or_reparse_point(path: str | Path) -> bool:
     except (OSError, RuntimeError):
         # Fail closed when the path cannot be inspected (for example, access denied).
         return True
-    if stat.S_ISLNK(info.st_mode):
-        return True
-    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
-    return bool(getattr(info, "st_file_attributes", 0) & reparse_flag)
+    return is_link_or_reparse_stat(info)
 
 
 def is_real_directory(path: str | Path) -> bool:
@@ -81,8 +99,7 @@ def open_regular_file_verified(path: str | Path):
         descriptor = os.open(str(file_path), flags)
         try:
             opened = os.fstat(descriptor)
-            opened_reparse = bool(getattr(opened, "st_file_attributes", 0) &
-                                  getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+            opened_reparse = is_link_or_reparse_stat(opened)
             if (not stat.S_ISREG(opened.st_mode) or opened_reparse
                     or not os.path.samestat(before, opened)):
                 raise OSError(f"File identity changed while opening: {file_path}")

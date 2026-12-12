@@ -33,10 +33,11 @@ def main() -> int:
         import traceback
         traceback.print_exc()
         try:
+            from .inference import InferenceCancelled
             item = app.state.store.get_job(args.job_id)
-            if item and item.get("status") in {"queued", "running"}:
+            if item and item.get("status") in {"queued", "running", "cancelling"}:
                 cancel_requested = cancel_path.is_file()
-                cancelled = cancel_requested and isinstance(exc, KeyboardInterrupt)
+                cancelled = cancel_requested and isinstance(exc, (KeyboardInterrupt, InferenceCancelled))
                 app.state.store.update_job(
                     args.job_id,
                     status="cancelled" if cancelled else "failed",
@@ -55,7 +56,8 @@ def main() -> int:
         try:
             cancel_path.unlink(missing_ok=True)
         except OSError:
-            pass
+            import logging
+            logging.warning("Could not remove inference cancellation marker %s", cancel_path, exc_info=True)
 
 
 if __name__ == "__main__":

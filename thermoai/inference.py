@@ -10,10 +10,17 @@ from typing import Any, Callable
 import numpy as np
 import math
 import hashlib
+import logging
 
 from .ingest import IngestError, inspect_asset
 from .manifest import new_manifest
-from .obb import OBBDetection, deduplicate_tile_detections
+from .obb import (
+    OBBDetection,
+    _spatial_candidates,
+    _spatial_index,
+    _valid_polygon,
+    deduplicate_tile_detections,
+)
 from .tiling import TileWindow, make_tile_windows
 
 
@@ -53,11 +60,11 @@ class InferenceConfig:
             raise ValueError("Confidence threshold must be in [0, 1]")
         if not np.isfinite(self.iou_thresh) or not 0.0 <= self.iou_thresh <= 1.0:
             raise ValueError("IoU threshold must be in [0, 1]")
-        if not isinstance(self.raw_batch_size, int) or not 1 <= self.raw_batch_size <= 32:
+        if isinstance(self.raw_batch_size, bool) or not isinstance(self.raw_batch_size, int) or not 1 <= self.raw_batch_size <= 32:
             raise ValueError("Raw image batch size must be an integer in [1, 32]")
-        if not isinstance(self.raw_workers, int) or not 1 <= self.raw_workers <= 16:
+        if isinstance(self.raw_workers, bool) or not isinstance(self.raw_workers, int) or not 1 <= self.raw_workers <= 16:
             raise ValueError("Raw image loading workers must be an integer in [1, 16]")
-        if not isinstance(self.tile_batch_size, int) or not 1 <= self.tile_batch_size <= 32:
+        if isinstance(self.tile_batch_size, bool) or not isinstance(self.tile_batch_size, int) or not 1 <= self.tile_batch_size <= 32:
             raise ValueError("Orthomosaic tile batch size must be an integer in [1, 32]")
 
 
@@ -65,9 +72,11 @@ class InferenceConfig:
 class AssetInferenceResult:
     asset_path: str
     coordinate_space: str  # "georeferenced" | "image_pixels"
-    status: str  # "needs_review" | "clean" | "decode_error" | "inference_error"
+    status: str  # "needs_review" | "partial_error" | "clean" | "decode_error" | "inference_error"
     detections: tuple[OBBDetection, ...]
     tile_count: int = 0
+    processed_tile_count: int = 0
+    failed_tile_count: int = 0
     error: str | None = None
     sha256: str | None = None
     width: int | None = None
@@ -117,19 +126,34 @@ def _open_asset_window_reader(asset: Path, info):
             value_range = None
             if any(str(ds.dtypes[i - 1]).lower() not in {"uint8", "int8"} for i in indexes):
                 try:
-                    from rasterio.enums import Resampling
-                    sample_h = min(1024, ds.height)
-                    sample_w = min(1024, ds.width)
-                    sample = ds.read(indexes=indexes, out_shape=(len(indexes), sample_h, sample_w),
-                                     resampling=Resampling.nearest, masked=True)
-                    sample_values = np.asarray(sample.data, dtype=np.float32)
-                    sample_valid = ~np.ma.getmaskarray(sample) & np.isfinite(sample_values)
-                    valid_values = sample_values[sample_valid]
-                    if valid_values.size:
+                    # Read a bounded grid of small source windows instead of asking
+                    # GDAL to resample the entire raster when internal overviews are
+                    # absent. The 4x4 spatial sample is sufficient for a stable
+                    # display stretch and caps startup I/O regardless of mosaic size.
+                    sample_h = min(256, ds.height)
+                    sample_w = min(256, ds.width)
+                    row_offsets = sorted({int(round((ds.height - sample_h) * step / 3)) for step in range(4)})
+                    col_offsets = sorted({int(round((ds.width - sample_w) * step / 3)) for step in range(4)})
+                    sampled_values: list[np.ndarray] = []
+                    for y_offset in row_offsets:
+                        for x_offset in col_offsets:
+                            sample = ds.read(
+                                indexes=indexes,
+                                window=Window(x_offset, y_offset, sample_w, sample_h),
+                                masked=True,
+                            )
+                            sample_values = np.asarray(sample.data, dtype=np.float32)
+                            sample_valid = ~np.ma.getmaskarray(sample) & np.isfinite(sample_values)
+                            values = sample_values[sample_valid]
+                            if values.size:
+                                sampled_values.append(values)
+                    if sampled_values:
+                        valid_values = np.concatenate(sampled_values)
                         low, high = np.percentile(valid_values, (1.0, 99.0))
                         if np.isfinite(low) and np.isfinite(high) and high > low:
                             value_range = (float(low), float(high))
                 except Exception:
+                    logging.warning("Could not calculate a raster-wide display range for %s; using per-window scaling.", asset, exc_info=True)
                     value_range = None
             palette = None
             if ds.count == 1 and "palette" in str(ds.colorinterp[0]).lower():
@@ -140,6 +164,7 @@ def _open_asset_window_reader(asset: Path, info):
                     for index, color in cmap.items():
                         palette[int(index)] = np.asarray(color[:3], dtype=np.uint8)
                 except Exception:
+                    logging.warning("Could not read the raster color map for %s; using standard RGB conversion.", asset, exc_info=True)
                     palette = None
 
             def read_window(x_off: int, y_off: int, width: int, height: int):
@@ -161,15 +186,22 @@ def _open_asset_window_reader(asset: Path, info):
     except ImportError as exc:
         raise InferenceError("Pillow is required for standard-image inference") from exc
     with Image.open(asset) as source:
-        source.load()
-
         def read_window(x_off: int, y_off: int, width: int, height: int):
             crop = source.crop((x_off, y_off, x_off + width, y_off + height))
             if crop.mode in ("1", "L", "I", "I;16", "I;16B", "I;16L", "F"):
                 values = np.asarray(crop).copy()
                 return values, np.isfinite(values)
-            rgba = np.asarray(crop.convert("RGBA"))
-            return rgba[:, :, :3].copy(), rgba[:, :, 3] > 0
+            if crop.mode == "RGB":
+                rgb = np.asarray(crop).copy()
+                return rgb, np.ones(rgb.shape[:2], dtype=bool)
+            if crop.mode == "RGBA":
+                rgba = np.asarray(crop)
+                return rgba[:, :, :3].copy(), rgba[:, :, 3] > 0
+            if "A" in crop.getbands() or "transparency" in crop.info:
+                rgba = np.asarray(crop.convert("RGBA"))
+                return rgba[:, :, :3].copy(), rgba[:, :, 3] > 0
+            rgb = np.asarray(crop.convert("RGB"))
+            return rgb, np.ones(rgb.shape[:2], dtype=bool)
 
         yield read_window, None
 
@@ -305,8 +337,9 @@ class InferencePipeline:
             try:
                 self.progress_callback(values)
             except Exception:
-                # UI/progress reporting must never interrupt image inference.
-                pass
+                # UI/progress reporting must never interrupt image inference, but
+                # the lost update must remain visible in the application log.
+                logging.warning("Inference progress callback failed; continuing image processing.", exc_info=True)
 
     def _predict_tile_batch(self, images: list[np.ndarray]) -> list[tuple[list[OBBDetection] | None, str | None]]:
         """Predict a bounded tile batch; split on CUDA OOM and isolate tile failures."""
@@ -316,9 +349,14 @@ class InferencePipeline:
         if self.batch_detector_fn is None or len(images) == 1:
             results: list[tuple[list[OBBDetection] | None, str | None]] = []
             for image in images:
+                self._check_cancelled()
                 try:
                     results.append((self.detector_fn(image), None))
+                except InferenceCancelled:
+                    raise
                 except Exception as exc:
+                    if self._is_fatal_provider_error(exc):
+                        raise InferenceError(f"Inference provider/session failed: {exc}") from exc
                     results.append((None, str(exc)))
             return results
         try:
@@ -326,20 +364,35 @@ class InferencePipeline:
             if not isinstance(batch_results, list) or len(batch_results) != len(images):
                 raise InferenceError("Batched detector returned an unexpected number of tile results.")
             return [(list(detections), None) for detections in batch_results]
+        except InferenceCancelled:
+            raise
         except Exception as exc:
             if self._is_memory_error(exc) and len(images) > 1:
                 self._release_cuda_cache()
                 midpoint = max(1, len(images) // 2)
                 self._adaptive_tile_batch_size = min(self._adaptive_tile_batch_size, midpoint)
                 return self._predict_tile_batch(images[:midpoint]) + self._predict_tile_batch(images[midpoint:])
-            # If a batch-level issue is not a memory failure, retry each tile separately
-            # so one malformed tile does not discard detections from the rest.
+            if self._is_fatal_provider_error(exc):
+                raise InferenceError(f"Batched inference provider/session failed; refusing repeated per-tile retries: {exc}") from exc
+            # Preserve the root batch error and check cancellation before every fallback call.
+            import logging
+            logging.warning("Tile batch inference failed; retrying individually: %s", exc, exc_info=True)
             results = []
+            consecutive_failures = 0
             for image in images:
+                self._check_cancelled()
                 try:
                     results.append((self.detector_fn(image), None))
+                    consecutive_failures = 0
+                except InferenceCancelled:
+                    raise
                 except Exception as single_exc:
                     results.append((None, str(single_exc)))
+                    consecutive_failures += 1
+                    if self._is_fatal_provider_error(single_exc) or consecutive_failures >= 3:
+                        remaining = len(images) - len(results)
+                        results.extend([(None, f"Aborted after repeated tile inference failures: {single_exc}")] * remaining)
+                        break
             return results
 
     def run_asset(self, path: str | Path, *, coordinate_space: str, inspection=None) -> AssetInferenceResult:
@@ -360,57 +413,130 @@ class InferencePipeline:
         )
         all_dets: list[OBBDetection] = []
         tile_errors: list[str] = []
+        processed_tile_count = 0
+        tile_offset = 0
         self._adaptive_tile_batch_size = self.config.tile_batch_size
         self._progress(
             phase="tiling", asset_path=str(asset), tile_current=0, tile_total=len(windows),
             message=f"Created {len(windows)} overlapping {self.config.tile_width}×{self.config.tile_height} tiles.",
         )
         try:
-            # One raster/image handle is kept open for the complete orthomosaic run.
-            with _open_asset_window_reader(asset, info) as reader:
-                read_window, value_range = reader
-                tile_offset = 0
-                while tile_offset < len(windows):
-                    batch_size = max(1, min(self.config.tile_batch_size, self._adaptive_tile_batch_size))
-                    batch_windows = windows[tile_offset:tile_offset + batch_size]
-                    batch_images: list[np.ndarray] = []
-                    valid_windows: list[TileWindow] = []
-                    for win in batch_windows:
-                        try:
-                            raw_win, valid_mask = read_window(win.x_off, win.y_off, win.width, win.height)
-                            tile_rgb = _pad_tile(_to_rgb_uint8(raw_win, valid_mask, value_range=value_range), win)
-                            batch_images.append(tile_rgb)
-                            valid_windows.append(win)
-                        except Exception as exc:
-                            tile_errors.append(f"{win.tile_id}: tile read/preparation failed: {exc}")
+            import queue
+            import threading
+
+            # A single producer owns the raster/image handle and serializes reads.
+            # It prepares at most one batch ahead while the main thread runs the
+            # current batch on the inference provider. The bounded queue caps RAM.
+            batch_queue: queue.Queue = queue.Queue(maxsize=1)
+            producer_stop = threading.Event()
+            producer_done = object()
+
+            def publish(item) -> bool:
+                while not producer_stop.is_set():
+                    try:
+                        batch_queue.put(item, timeout=0.2)
+                        return True
+                    except queue.Full:
+                        continue
+                return False
+
+            def produce_tile_batches() -> None:
+                try:
+                    with _open_asset_window_reader(asset, info) as reader:
+                        read_window, value_range = reader
+                        offset = 0
+                        while offset < len(windows) and not producer_stop.is_set():
+                            batch_size = max(1, min(self.config.tile_batch_size, self._adaptive_tile_batch_size))
+                            batch_windows = windows[offset:offset + batch_size]
+                            batch_images: list[np.ndarray] = []
+                            valid_windows: list[TileWindow] = []
+                            batch_errors: list[str] = []
+                            for win in batch_windows:
+                                if producer_stop.is_set():
+                                    break
+                                try:
+                                    raw_win, valid_mask = read_window(win.x_off, win.y_off, win.width, win.height)
+                                    tile_rgb = _pad_tile(
+                                        _to_rgb_uint8(raw_win, valid_mask, value_range=value_range), win
+                                    )
+                                    batch_images.append(tile_rgb)
+                                    valid_windows.append(win)
+                                except Exception as read_exc:
+                                    batch_errors.append(
+                                        f"{win.tile_id}: tile read/preparation failed: {read_exc}"
+                                    )
+                                    logging.warning("Could not prepare orthomosaic tile %s", win.tile_id, exc_info=True)
+                            if producer_stop.is_set():
+                                break
+                            if not publish((offset, batch_windows, batch_images, valid_windows, batch_errors)):
+                                break
+                            offset += len(batch_windows)
+                except BaseException as producer_exc:
+                    logging.exception("Orthomosaic tile producer failed for %s", asset)
+                    publish(("producer_error", producer_exc))
+                finally:
+                    publish(producer_done)
+
+            producer = threading.Thread(
+                target=produce_tile_batches, daemon=True,
+                name=f"ortho-tile-prefetch-{asset.stem[:24]}",
+            )
+            producer.start()
+            try:
+                while True:
+                    self._check_cancelled()
+                    try:
+                        item = batch_queue.get(timeout=0.2)
+                    except queue.Empty:
+                        if not producer.is_alive() and batch_queue.empty():
+                            break
+                        continue
+                    if item is producer_done:
+                        break
+                    if isinstance(item, tuple) and item and item[0] == "producer_error":
+                        raise InferenceError(f"Tile reader failed: {item[1]}") from item[1]
+
+                    batch_start, batch_windows, batch_images, valid_windows, batch_errors = item
+                    tile_errors.extend(batch_errors)
                     if batch_images:
                         self._progress(
                             phase="detecting_tiles", asset_path=str(asset),
-                            tile_current=tile_offset, tile_total=len(windows), batch_size=len(batch_images),
-                            message=f"Running YOLO26-OBB on tile batch: {tile_offset + 1}–{tile_offset + len(batch_windows)} of {len(windows)}.",
+                            tile_current=batch_start, tile_total=len(windows), batch_size=len(batch_images),
+                            message=(f"Running YOLO26-OBB on tile batch: {batch_start + 1}–"
+                                     f"{batch_start + len(batch_windows)} of {len(windows)}."),
                         )
                         predictions = self._predict_tile_batch(batch_images)
                         for win, (tile_dets, prediction_error) in zip(valid_windows, predictions):
+                            self._check_cancelled()
                             if prediction_error or tile_dets is None:
                                 tile_errors.append(f"{win.tile_id}: inference failed: {prediction_error or 'no result'}")
                                 continue
+                            processed_tile_count += 1
                             for det in tile_dets:
                                 confidence = float(det.confidence)
                                 if np.isfinite(confidence) and confidence >= self.config.conf_thresh:
                                     mapped = _map_tile_detection_to_parent(det, win)
                                     if mapped is not None:
                                         all_dets.append(mapped)
-                    tile_offset += len(batch_windows)
+                    tile_offset = batch_start + len(batch_windows)
                     self._progress(
                         phase="detecting_tiles", asset_path=str(asset), tile_current=tile_offset,
                         tile_total=len(windows), batch_size=len(batch_windows),
                         message=f"Processed {tile_offset} of {len(windows)} orthomosaic tiles.",
                     )
+            finally:
+                producer_stop.set()
+                # Reads already in progress are allowed to finish, but cancellation
+                # never blocks on a queued batch or an unbounded executor shutdown.
+                producer.join(timeout=0.5)
+
         except Exception as exc:
             return AssetInferenceResult(
                 asset_path=str(asset), coordinate_space=coordinate_space, status="inference_error",
                 detections=(), tile_count=len(windows),
                 error=f"Tile processing failed for {asset.name}: {exc}", sha256=digest,
+                processed_tile_count=processed_tile_count,
+                failed_tile_count=len(tile_errors) + max(0, len(windows) - tile_offset),
                 width=info.width, height=info.height, crs=info.crs, transform=info.transform,
             )
 
@@ -422,10 +548,13 @@ class InferencePipeline:
         error = None
         if tile_errors:
             error = f"{len(tile_errors)} tile(s) could not be processed. First issue: {tile_errors[0]}"
-        status = "needs_review" if merged else ("inference_error" if tile_errors else "clean")
+        status = ("partial_error" if tile_errors and merged else
+                  "inference_error" if tile_errors else "needs_review" if merged else "clean")
         return AssetInferenceResult(
             asset_path=str(asset), coordinate_space=coordinate_space, status=status,
-            detections=tuple(merged), tile_count=len(windows), error=error, sha256=digest,
+            detections=tuple(merged), tile_count=len(windows),
+            processed_tile_count=processed_tile_count, failed_tile_count=len(tile_errors),
+            error=error, sha256=digest,
             width=info.width, height=info.height, crs=info.crs, transform=info.transform,
         )
 
@@ -544,7 +673,7 @@ class InferencePipeline:
             if not manifest_path.is_symlink() and manifest_path.is_file():
                 manifest_path.unlink()
         except OSError:
-            pass
+            logging.warning("Could not remove the previous anomaly manifest %s", manifest_path, exc_info=True)
 
     @staticmethod
     def _copy_anomaly_image(source: Path, source_root: Path, output_folder: Path) -> Path:
@@ -580,7 +709,7 @@ class InferencePipeline:
         try:
             shutil.copystat(source_resolved, destination, follow_symlinks=False)
         except OSError:
-            pass
+            logging.warning("Could not copy source file timestamps to anomaly image %s", destination, exc_info=True)
         return destination
 
     def run_orthomosaic(self, ortho_path: str | Path, *, inspection=None) -> AssetInferenceResult:
@@ -611,6 +740,15 @@ class InferencePipeline:
         ))
 
     @staticmethod
+    def _is_fatal_provider_error(exc: BaseException) -> bool:
+        message = str(exc).casefold()
+        return any(token in message for token in (
+            "execution provider", "provider failure", "provider is not", "onnxruntimeerror",
+            "failed to create session", "invalid session", "cuda driver", "device lost",
+            "dml execution", "directml", "cudnn_status_not_initialized",
+        ))
+
+    @staticmethod
     def _release_cuda_cache() -> None:
         """Best-effort release of cached CUDA allocator blocks after a batch OOM."""
         try:
@@ -618,7 +756,7 @@ class InferencePipeline:
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
         except Exception:
-            pass
+            logging.debug("Could not release the optional CUDA allocator cache.", exc_info=True)
 
     def _predict_raw_batch(self, images: list[np.ndarray]) -> list[tuple[list[OBBDetection] | None, str | None]]:
         """Predict a small batch, splitting on GPU OOM and isolating per-image errors."""
@@ -627,11 +765,21 @@ class InferencePipeline:
             return []
         if self.batch_detector_fn is None or len(images) == 1:
             output: list[tuple[list[OBBDetection] | None, str | None]] = []
+            consecutive_failures = 0
             for image in images:
+                self._check_cancelled()
                 try:
                     output.append((self.detector_fn(image), None))
+                    consecutive_failures = 0
+                except InferenceCancelled:
+                    raise
                 except Exception as exc:
                     output.append((None, str(exc)))
+                    consecutive_failures += 1
+                    if self._is_fatal_provider_error(exc) or consecutive_failures >= 3:
+                        logging.warning("Stopping raw-image inference retries after repeated provider/tile failure: %s", exc, exc_info=True)
+                        output.extend([(None, f"Aborted after repeated inference failures: {exc}")] * (len(images) - len(output)))
+                        break
             return output
 
         try:
@@ -651,14 +799,26 @@ class InferencePipeline:
                 right = self._predict_raw_batch(images[midpoint:])
                 return left + right
 
-            # A batch-level decode/shape/runtime issue must not lose 7 other files.
-            # Retry each frame individually so the exact failing image is recorded.
+            # Preserve the root batch exception in logs; retry only recoverable
+            # per-image failures and stop promptly on a failed provider/session.
+            logging.warning("Batched raw-image inference failed; isolating images: %s", exc, exc_info=True)
             output = []
-            for image in images:
+            consecutive_failures = 0
+            for index, image in enumerate(images):
+                self._check_cancelled()
                 try:
                     output.append((self.detector_fn(image), None))
+                    consecutive_failures = 0
+                except InferenceCancelled:
+                    raise
                 except Exception as single_exc:
                     output.append((None, str(single_exc)))
+                    consecutive_failures += 1
+                    if self._is_fatal_provider_error(single_exc) or consecutive_failures >= 3:
+                        remaining = len(images) - len(output)
+                        reason = f"Aborted after repeated tile inference failures: {single_exc}"
+                        output.extend([(None, reason)] * remaining)
+                        break
             return output
 
     def run_standalone_batch(
@@ -711,36 +871,38 @@ class InferencePipeline:
 
         prediction_seconds = 0.0
         predicted_images = 0
-        # A decoder pool prepares one batch while the coordinator prefetches the next.
-        # Memory remains bounded to the active batch plus one prefetched batch.
-        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="raw-image-loader") as loader_pool, \
-             ThreadPoolExecutor(max_workers=1, thread_name_prefix="raw-image-prefetch") as prefetch_pool:
-            def schedule(paths: list[str | Path]):
-                stable_paths = list(paths)
-                return prefetch_pool.submit(lambda: list(loader_pool.map(self._prepare_full_image, stable_paths)))
+        # Decode each batch in parallel. The next batch is scheduled only after
+        # the current inference call returns, so CUDA-OOM backoff affects its size.
+        # Executors are managed explicitly: cancellation must not block waiting for
+        # a slow image decode in ThreadPoolExecutor.__exit__.
+        loader_pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="raw-image-loader")
+        prefetch_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="raw-image-prefetch")
+        completed_normally = False
 
+        def schedule(paths: list[str | Path]):
+            stable_paths = list(paths)
+            return prefetch_pool.submit(lambda: list(loader_pool.map(self._prepare_full_image, stable_paths)))
+
+        def await_prepared(future):
+            from concurrent.futures import TimeoutError as FutureTimeoutError
+            while True:
+                self._check_cancelled()
+                try:
+                    return future.result(timeout=0.20)
+                except FutureTimeoutError:
+                    continue
+
+        try:
             offset = 0
             batch_index = 0
             current_size = max(1, min(batch_size, self._adaptive_raw_batch_size))
             current_paths = image_paths[offset:offset + current_size]
             current_future = schedule(current_paths)
             while current_paths:
-                # Wait only for this batch; the future for the following batch is
-                # submitted before current GPU inference begins (CPU/GPU overlap).
-                prepared = current_future.result()
-                next_offset = offset + len(current_paths)
-                next_size = max(1, min(batch_size, self._adaptive_raw_batch_size))
-                next_paths = image_paths[next_offset:next_offset + next_size]
-                next_future = schedule(next_paths) if next_paths else None
+                self._check_cancelled()
+                prepared = await_prepared(current_future)
                 batch_index += 1
                 valid_items = [item for item in prepared if item[2] is not None and item[1] is not None]
-                batch_total = batch_index + ((total_images - next_offset + next_size - 1) // next_size)
-                self._progress(
-                    phase="raw_batch_prepared", batch_current=batch_index, batch_total=batch_total,
-                    asset_current=min(next_offset, total_images), asset_total=total_images,
-                    batch_size=len(current_paths), loaded_count=len(valid_items), prefetching=bool(next_paths),
-                    message=f"Prepared batch {batch_index}: {len(valid_items)} of {len(current_paths)} images decoded; next batch prefetch is {'running' if next_paths else 'complete'}.",
-                )
                 prediction_by_path: dict[str, tuple[Any, list[OBBDetection] | None, str | None]] = {}
                 prediction_started = perf_counter()
                 if valid_items:
@@ -751,14 +913,32 @@ class InferencePipeline:
                 prediction_seconds += elapsed
                 predicted_images += len(valid_items)
                 self._progress(
-                    phase="raw_batch_inferred", batch_current=batch_index, batch_total=batch_total,
+                    phase="raw_batch_inferred", batch_current=batch_index,
+                    batch_total=max(batch_index, (total_images + max(1, self._adaptive_raw_batch_size) - 1)
+                                    // max(1, self._adaptive_raw_batch_size)),
                     batch_size=len(valid_items), batch_inference_seconds=round(elapsed, 3),
                     average_seconds_per_image=round(elapsed / max(1, len(valid_items)), 3),
                     message=(f"GPU inference finished for batch {batch_index}: {len(valid_items)} image(s) in {elapsed:.2f}s "
                              f"({elapsed / max(1, len(valid_items)):.2f}s/image average)."),
                 )
 
+                # Select and begin decoding the next batch only after any adaptive
+                # OOM backoff above has updated _adaptive_raw_batch_size.
+                next_offset = offset + len(current_paths)
+                next_size = max(1, min(batch_size, self._adaptive_raw_batch_size))
+                next_paths = image_paths[next_offset:next_offset + next_size]
+                next_future = schedule(next_paths) if next_paths else None
+                remaining_batches = ((total_images - next_offset + next_size - 1) // next_size) if next_paths else 0
+                current_batch_total = batch_index + remaining_batches
+                self._progress(
+                    phase="raw_batch_prepared", batch_current=batch_index, batch_total=current_batch_total,
+                    asset_current=min(next_offset, total_images), asset_total=total_images,
+                    batch_size=len(current_paths), loaded_count=len(valid_items), prefetching=bool(next_paths),
+                    message=f"Prepared batch {batch_index}: {len(valid_items)} of {len(current_paths)} images decoded; next batch size {len(next_paths)}.",
+                )
+
                 for asset, info, image_rgb, prep_error in prepared:
+                    self._check_cancelled()
                     if prep_error or info is None or image_rgb is None:
                         result = AssetInferenceResult(
                             asset_path=str(asset), coordinate_space="image_pixels", status="decode_error",
@@ -782,9 +962,6 @@ class InferencePipeline:
                                 det for det in detections
                                 if np.isfinite(float(det.confidence)) and float(det.confidence) >= self.config.conf_thresh
                             ]
-                            # Stable source-frame identity survives geographic mapping. The
-                            # file digest avoids collisions between same-named images in
-                            # different folders; the ordinal distinguishes boxes in a frame.
                             frame_key = hashlib.sha256(
                                 str(Path(asset).resolve()).casefold().encode("utf-8")
                             ).hexdigest()[:16]
@@ -809,6 +986,7 @@ class InferencePipeline:
                             copied_relative.append(copied.relative_to(output).as_posix())
                             result = replace(result, anomaly_copy_path=str(copied))
                         except Exception as exc:
+                            logging.warning("Could not copy anomalous source image %s", result.asset_path, exc_info=True)
                             result = replace(result, anomaly_copy_error=str(exc))
                     results.append(result)
                     payload: dict[str, Any] = {
@@ -824,12 +1002,21 @@ class InferencePipeline:
                         phase="raw_image_complete", asset_path=result.asset_path,
                         asset_current=len(results), asset_total=total_images,
                         detection_count=len(result.detections), status=result.status,
-                        batch_current=batch_index, batch_total=batch_total,
+                        batch_current=batch_index, batch_total=current_batch_total,
                         message=f"Finished {len(results)}/{total_images}: {Path(result.asset_path).name} — {len(result.detections)} detection(s).",
                     )
                 offset = next_offset
                 current_paths = next_paths
                 current_future = next_future
+            completed_normally = True
+        finally:
+            if completed_normally:
+                prefetch_pool.shutdown(wait=True)
+                loader_pool.shutdown(wait=True)
+            else:
+                # Do not make cancellation wait for outstanding decode futures.
+                prefetch_pool.shutdown(wait=False, cancel_futures=True)
+                loader_pool.shutdown(wait=False, cancel_futures=True)
 
         if output is not None:
             manifest_path = output / ".solar_pv_anomaly_manifest.json"
@@ -911,28 +1098,32 @@ class InferencePipeline:
                 source_detection_aliases=det.source_detection_aliases,
             )
         except Exception:
+            logging.debug("Could not map a raw-frame detection into the orthomosaic; retaining it in image pixels.", exc_info=True)
             return None
 
     @staticmethod
-    def _same_issue_on_map(first: OBBDetection, second: OBBDetection) -> bool:
+    def _same_issue_on_map(first: OBBDetection, second: OBBDetection,
+                           first_polygon: Any = None, second_polygon: Any = None) -> bool:
         """Conservative cross-source duplicate test; close neighbouring issues remain."""
         if int(first.class_index) != int(second.class_index):
             return False
         try:
             from shapely.geometry import Polygon
-            a, b = Polygon(first.polygon), Polygon(second.polygon)
+            a = first_polygon if first_polygon is not None else Polygon(first.polygon)
+            b = second_polygon if second_polygon is not None else Polygon(second.polygon)
             if not a.is_valid or not b.is_valid or a.area <= 0 or b.area <= 0:
                 return False
             intersection = float(a.intersection(b).area)
             if intersection <= 0:
                 return False
-            union = float(a.union(b).area)
+            union = float(a.area) + float(b.area) - intersection
             iou = intersection / union if union > 0 else 0.0
             overlap_of_smaller = intersection / min(float(a.area), float(b.area))
             distance = float(a.centroid.distance(b.centroid))
             scale = float(np.sqrt(min(float(a.area), float(b.area))))
             return iou >= 0.20 or (overlap_of_smaller >= 0.62 and distance <= 0.35 * scale)
         except Exception:
+            logging.debug("Could not compare two candidate map polygons during cross-source fusion.", exc_info=True)
             return False
 
     def run_orthomosaic_with_raw_fallback(
@@ -1110,14 +1301,32 @@ class InferencePipeline:
         try:
             primary_image = deduplicate_tile_detections(
                 mapped_image_detections, iou_threshold=0.20, center_distance_ratio=0.45)
-        except Exception:
-            primary_image = list(mapped_image_detections)
+        except Exception as exc:
+            logging.exception("Cross-frame raw-image deduplication failed; refusing to emit duplicate map detections")
+            raise InferenceError(
+                f"Cross-frame raw-image deduplication failed: {type(exc).__name__}: {exc}"
+            ) from exc
 
         retained_ortho: list[OBBDetection] = []
         suppressed_ortho = 0
         if ortho_res.coordinate_space == "georeferenced":
+            image_polygons = [_valid_polygon(item.polygon) for item in primary_image]
+            tree, identity_map, wkb_map, tree_indices = _spatial_index(image_polygons)
             for detection in ortho_res.detections:
-                if any(self._same_issue_on_map(detection, image_detection) for image_detection in primary_image):
+                ortho_polygon = _valid_polygon(detection.polygon)
+                candidate_indexes = (
+                    _spatial_candidates(tree, identity_map, wkb_map, tree_indices,
+                                        ortho_polygon, len(primary_image))
+                    if ortho_polygon is not None else set()
+                )
+                duplicate = any(
+                    self._same_issue_on_map(
+                        detection, primary_image[index], ortho_polygon, image_polygons[index]
+                    )
+                    for index in sorted(candidate_indexes)
+                    if image_polygons[index] is not None
+                )
+                if duplicate:
                     suppressed_ortho += 1
                 else:
                     retained_ortho.append(replace(detection, source_id="orthomosaic_gap_fill"))

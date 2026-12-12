@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 import json
 
-VALID_STATUSES = {"manual_review", "clean", "needs_review", "decode_error", "inference_error"}
+VALID_STATUSES = {"manual_review", "clean", "needs_review", "partial_error", "decode_error", "inference_error"}
 
 
 def file_sha256(path: str | Path, chunk_size: int = 1024 * 1024) -> str:
