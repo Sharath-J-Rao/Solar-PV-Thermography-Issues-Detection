@@ -194,3 +194,55 @@ def test_unapproved_anomaly_copy_destination_is_rejected(tmp_path: Path) -> None
         pass
     else:
         raise AssertionError("Unapproved anomaly output folder must be rejected")
+
+
+def test_option2_preserves_cancellation_in_orthomosaic_pass(tmp_path, monkeypatch):
+    """A user cancellation must not silently turn into a successful raw fallback."""
+    import pytest
+    from thermoai.inference import InferenceCancelled
+
+    pipeline = InferencePipeline(lambda _tile: [])
+    def cancel_orthomosaic(*_args, **_kwargs):
+        raise InferenceCancelled("stopped by user")
+    monkeypatch.setattr(pipeline, "run_orthomosaic", cancel_orthomosaic)
+    with pytest.raises(InferenceCancelled, match="stopped by user"):
+        pipeline.run_orthomosaic_with_raw_fallback(
+            tmp_path / "ortho.tif", [tmp_path / "frame.jpg"], batch_id="cancelled"
+        )
+
+
+def test_option2_keeps_raw_primary_when_registrar_errors_mid_start(tmp_path, monkeypatch):
+    """A registrar error after initialization must retain full raw-image review."""
+    import thermoai.inference as inference_module
+    from thermoai.inference import AssetInferenceResult
+    from thermoai import photo_registration
+
+    ortho = tmp_path / "ortho.tif"
+    raw = tmp_path / "frame.tif"
+    _write_rgb_geotiff(ortho, 64, 64)
+    _write_rgb_geotiff(raw, 64, 64)
+    polygon = tuple((float(x), float(y)) for x, y in xywha_to_polygon(30, 30, 8, 8, 0))
+    detection = OBBDetection(polygon=polygon, confidence=.9, class_index=0)
+    pipeline = InferencePipeline(lambda _tile: [], InferenceConfig(tile_width=64, tile_height=64))
+    class Registrar:
+        def __init__(self, *_args, **_kwargs):
+            pass
+        def __enter__(self):
+            return self
+        def __exit__(self, *_args):
+            pass
+    monkeypatch.setattr(photo_registration, "OrthomosaicRegistrar", Registrar)
+    def failed_registration_workers(*_args):
+        raise RuntimeError("registrar unavailable")
+    monkeypatch.setattr(inference_module, "registration_worker_count", failed_registration_workers)
+    def raw_batch(*_args, **_kwargs):
+        result = AssetInferenceResult(str(raw), "image_pixels", "needs_review", (detection,), width=64, height=64)
+        return [result], {"items": []}
+    monkeypatch.setattr(pipeline, "run_standalone_batch", raw_batch)
+    answer = pipeline.run_orthomosaic_with_raw_fallback(ortho, [raw], batch_id="recovered")
+    assert answer["mapped_raw_detection_count"] == 0
+    assert answer["unmapped_raw_detection_count"] == 1
+    assert len(answer["raw_batch"]["results"]) == 1
+    assert len(answer["raw_batch"]["results"][0].detections) == 1
+    assert answer["raw_batch"]["results"][0].registration_status == "unavailable"
+    assert "registrar unavailable" in answer["registration"]["registration_warning"]
