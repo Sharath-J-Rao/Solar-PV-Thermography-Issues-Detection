@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 import threading
 import time
 from pathlib import Path
@@ -81,3 +80,30 @@ def test_linked_pause_signal_fails_closed(tmp_path: Path):
         pytest.skip("Symlink creation is not available for this test account")
     with pytest.raises(RuntimeError, match="pause signal"):
         wait_if_training_paused(_Trainer(), pause_file=pause_file, cancel_file=None)
+
+
+def test_cancel_takes_priority_over_invalid_pause(tmp_path):
+    pause = tmp_path / "job.pause"
+    pause.mkdir()
+    cancel = tmp_path / "job.cancel"
+    cancel.touch()
+    trainer = _Trainer()
+    assert wait_if_training_paused(trainer, pause_file=pause, cancel_file=cancel) == "cancelled"
+    assert trainer.stop
+
+
+def test_resume_during_pause_notification(tmp_path):
+    pause = tmp_path / "job.pause"
+    pause.touch()
+    states = []
+
+    def notify(state):
+        states.append(state)
+        if state == "paused":
+            pause.unlink()
+
+    assert wait_if_training_paused(
+        _Trainer(), pause_file=pause, cancel_file=None,
+        on_state_change=notify, poll_interval=0.05,
+    ) == "running"
+    assert states == ["paused", "running"]
