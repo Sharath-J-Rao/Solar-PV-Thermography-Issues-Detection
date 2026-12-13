@@ -2018,9 +2018,6 @@ class SQLiteStore:
         for row in rows:
             progress = _load(row["progress_json"], {})
             progress = progress if isinstance(progress, dict) else {}
-            # The local PID reaper must never manage independent container workers.
-            if progress.get("dispatch_owner"):
-                continue
             output.append({
                 "job_id": str(row["id"]), "run_id": row["run_id"],
                 "kind": str(row["kind"]), "status": str(row["status"]),
@@ -2031,6 +2028,7 @@ class SQLiteStore:
                 # Keep the persisted cancellation timestamp available to the API
                 # reaper without requiring a second status query for every worker.
                 "cancel_requested_utc": progress.get("cancel_requested_utc"),
+                "dispatch_owner": progress.get("dispatch_owner"),
             })
         return output
 
