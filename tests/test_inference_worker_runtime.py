@@ -168,3 +168,31 @@ def test_cuda_profile_is_optional_and_does_not_install_tensorrt():
     cuda_extra = next(line for line in pyproject.splitlines() if line.startswith("cuda ="))
     assert "onnxruntime-gpu" in cuda_extra
     assert "tensorrt" not in cuda_extra.casefold()
+
+def test_inference_job_identity_is_available_without_optional_raw_image_zip_export():
+    from thermoai.inference_job_runner import _persisted_inference_job_identity
+
+    # An orthomosaic-only job has a project/run association but no raw-image assets,
+    # so the optional image ZIP block is never entered.
+    job = {"kind": "inference", "project_id": "project-1", "run_id": "run-1"}
+    project_id, run_id = _persisted_inference_job_identity(job)
+
+    assert project_id == "project-1"
+    assert run_id == "run-1"
+
+
+@pytest.mark.parametrize(
+    "job",
+    [
+        {},
+        {"kind": "training", "project_id": "project-1", "run_id": "run-1"},
+        {"kind": "inference", "run_id": "run-1"},
+        {"kind": "inference", "project_id": "project-1"},
+    ],
+)
+def test_inference_job_identity_fails_with_clear_validation_error(job):
+    from thermoai.inference_job_runner import _persisted_inference_job_identity
+
+    with pytest.raises(ValueError, match="inference job|project association|run association"):
+        _persisted_inference_job_identity(job)
+

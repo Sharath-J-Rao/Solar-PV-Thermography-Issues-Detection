@@ -22,6 +22,19 @@ from .inference_adapter_cache import InferenceAdapterCache
 from .store import process_identity_for_pid
 
 
+def _persisted_inference_job_identity(job_record: dict[str, Any]) -> tuple[str, str]:
+    """Resolve required project/run ownership before optional result-export branches execute."""
+    if not isinstance(job_record, dict) or job_record.get("kind") != "inference":
+        raise ValueError("The persisted job is not an inference job.")
+    project_id = str(job_record.get("project_id") or "").strip()
+    run_id = str(job_record.get("run_id") or "").strip()
+    if not project_id:
+        raise ValueError("The inference job has no persistent project association.")
+    if not run_id:
+        raise ValueError("The inference job has no persistent run association.")
+    return project_id, run_id
+
+
 def _asset_result_payload(asset_number: int, result: Any, class_entries: list[dict[str, Any]], job_id: str) -> dict[str, Any]:
     detections = []
     for det_number, detection in enumerate(result.detections, start=1):
@@ -186,6 +199,10 @@ class InferenceJobRunner:
             try:
                 from .inference import InferenceCancelled
                 existing_job = store.get_job(job_id) or {}
+                # Resolve persisted ownership once, before raw-image ZIP creation is
+                # considered. Orthomosaic-only jobs do not enter that optional branch,
+                # but evidence compaction still requires the project identifier.
+                project_id, run_id = _persisted_inference_job_identity(existing_job)
                 worker_progress = dict(existing_job.get("progress") or {})
                 worker_progress.update({"worker_type": "inference_process", "worker_pid": os.getpid(),
                                         "worker_identity": process_identity_for_pid(os.getpid()),
@@ -558,13 +575,6 @@ class InferenceJobRunner:
                                                   *(f"COM{i}" for i in range(1, 10)),
                                                   *(f"LPT{i}" for i in range(1, 10))}:
                             safe_base = "_" + safe_base
-                        job_record = store.get_job(job_id) or {}
-                        project_id = str(job_record.get("project_id") or "")
-                        run_id = str(job_record.get("run_id") or "")
-                        if not run_id:
-                            raise ValueError("The inference job has no persistent run association.")
-                        if not project_id:
-                            raise ValueError("The inference job has no persistent project association.")
                         export_dir = app_home / "projects" / project_id / "exports"
                         export_dir.mkdir(parents=True, exist_ok=True)
                         storage_name = f"{safe_base}_{job_id[:8]}_image_detections.zip"
