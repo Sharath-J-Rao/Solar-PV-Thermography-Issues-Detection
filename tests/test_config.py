@@ -28,7 +28,7 @@ def test_taxonomy_with_wrong_count_rejected(tmp_path):
     data = json.loads((ROOT / 'config' / 'classes.json').read_text())
     data['classes'].pop()
     p = tmp_path / 'bad.json'; p.write_text(json.dumps(data))
-    with pytest.raises(ConfigError, match='Expected 41'):
+    with pytest.raises(ConfigError, match='expected 41'):
         load_class_map(p)
 
 
@@ -46,12 +46,13 @@ def test_class_map_loader_reuses_cached_parse_and_invalidates_on_file_change(tmp
     source = ROOT / "config" / "classes.json"
     target = tmp_path / "classes.json"
     target.write_bytes(source.read_bytes())
+    (tmp_path / "classes_v1.json").write_bytes(source.with_name("classes_v1.json").read_bytes())
     first = load_class_map(target)
     second = load_class_map(target)
     assert first is second
     data = json.loads(target.read_text(encoding="utf-8"))
-    data["profile"] = "cache-invalidation-test"
+    data["schema_version"] = "3.1.1"
     target.write_text(json.dumps(data), encoding="utf-8")
     third = load_class_map(target)
-    assert third.profile == "cache-invalidation-test"
+    assert third.schema_version == "3.1.1"
     assert third is not first
