@@ -39,13 +39,13 @@ def test_persistent_worker_command_loop_reuses_runtime_for_multiple_jobs(monkeyp
     monkeypatch.setattr(
         inference_worker,
         "execute_one_job",
-        lambda current_runtime, job_id: calls.append((current_runtime, job_id)) or 0,
+        lambda current_runtime, job_id, dispatch_owner=None: calls.append((current_runtime, job_id, dispatch_owner)) or 0,
     )
 
-    result = inference_worker.serve(runtime, StringIO("job-one\n\njob-two\n__stop__\njob-three\n"))
+    result = inference_worker.serve(runtime, StringIO("job-one\n\njob-two owner-2\n__stop__\njob-three\n"))
 
     assert result == 0
-    assert calls == [(runtime, "job-one"), (runtime, "job-two")]
+    assert calls == [(runtime, "job-one", None), (runtime, "job-two", "owner-2")]
 
 
 def test_worker_rejects_invalid_job_id_without_touching_store():
@@ -58,6 +58,9 @@ def test_worker_marks_nonterminal_executor_return_as_failed(monkeypatch, tmp_pat
     class FakeStore:
         def __init__(self):
             self.updates = []
+
+        def get_job(self, _job_id):
+            return {"status": "running", "progress": {}}
 
         def get_job_status(self, _job_id):
             return {"status": "running", "phase": "inference"}
