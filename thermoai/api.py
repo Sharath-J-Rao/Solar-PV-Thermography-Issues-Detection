@@ -1313,9 +1313,17 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 raise ValueError("Detection is no longer available.")
             item = matches[0]
             poly = _validate_obb_polygon(item.get("polygon"))
-            return edit_detection(job_id, detection_id, DetectionEditRequest(
-                asset_path=str(item["asset_path"]), class_index=int(arguments["class_index"]),
-                polygon=poly))
+            from .routes.detection_actions import edit_detection_action
+            from .schemas import DetectionEditRequest
+            return edit_detection_action(
+                store, job_id, detection_id,
+                DetectionEditRequest(
+                    asset_path=str(item["asset_path"]),
+                    class_index=int(arguments["class_index"]),
+                    polygon=poly,
+                ),
+                refresh_detection_module_association,
+            )
         if name == "save_visual_pattern":
             from .config import load_class_map
             from .vlm_review import VLMReviewError
