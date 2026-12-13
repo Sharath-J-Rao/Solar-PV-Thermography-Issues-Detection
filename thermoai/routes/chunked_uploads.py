@@ -14,7 +14,7 @@ import threading
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -57,6 +57,7 @@ class StartUploadRequest(BaseModel):
     sha256: str = Field(pattern=r"^[0-9a-fA-F]{64}$")
     chunk_size: int = Field(default=_DEFAULT_CHUNK_SIZE, ge=256 * 1024, le=_MAX_CHUNK_SIZE)
     convert_to_cog: bool = False
+    relative_path: str = Field(default="", max_length=1024)
 
 
 @contextmanager
@@ -301,6 +302,25 @@ def _safe_filename(value: str) -> str:
     return name
 
 
+def _safe_relative_path(value: str, filename: str) -> str:
+    """Validate browser folder-relative paths without trusting client path syntax."""
+    raw = str(value or "")
+    if not raw:
+        return ""
+    if len(raw) > 1024 or "\\" in raw or "\x00" in raw or ":" in raw:
+        raise HTTPException(status_code=422, detail="Folder upload path contains an unsupported path character.")
+    path = PurePosixPath(raw)
+    parts = path.parts
+    if path.is_absolute() or not parts or any(part in {"", ".", ".."} for part in parts):
+        raise HTTPException(status_code=422, detail="Folder upload path must be a normalized relative path.")
+    reserved = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+    if any(part.endswith((" ", ".")) or part.upper().split(".", 1)[0] in reserved for part in parts):
+        raise HTTPException(status_code=422, detail="Folder upload path contains a reserved filesystem name.")
+    if parts[-1] != filename:
+        raise HTTPException(status_code=422, detail="Folder upload path must end with the uploaded filename.")
+    return "/".join(parts)
+
+
 def _required_upload_admission_bytes(
     reserved_bytes: int, requested_bytes: int, *, convert_to_cog: bool = False
 ) -> int:
@@ -537,6 +557,7 @@ def build_router(upload_root: str | Path) -> APIRouter:
         # Reservations are serialized across API processes sharing this storage root.
         # TTL cleanup and quota calculation run inside the same lock as session creation.
         filename = _safe_filename(req.filename)
+        relative_path = _safe_relative_path(req.relative_path, filename)
         if req.convert_to_cog and Path(filename).suffix.casefold() not in _RASTER_SUFFIXES:
             raise HTTPException(status_code=400, detail="COG conversion requires a TIFF input.")
         try:
@@ -573,6 +594,7 @@ def build_router(upload_root: str | Path) -> APIRouter:
                 manifest = {
                     "upload_id": upload_id,
                     "filename": filename,
+                    "relative_path": relative_path,
                     "total_size": int(req.total_size),
                     "expected_sha256": req.sha256.lower(),
                     "chunk_size": int(req.chunk_size),
@@ -624,6 +646,9 @@ def build_router(upload_root: str | Path) -> APIRouter:
             if not isinstance(filename, str):
                 raise ValueError("upload filename is invalid")
             _safe_filename(filename)
+            relative_path = data.get("relative_path", "")
+            if not isinstance(relative_path, str) or _safe_relative_path(relative_path, filename) != relative_path:
+                raise ValueError("upload relative path is invalid")
             if (isinstance(total_size, bool) or not isinstance(total_size, int)
                     or not 0 < total_size <= _MAX_UPLOAD_BYTES):
                 raise ValueError("upload size is invalid")
@@ -816,8 +841,17 @@ def build_router(upload_root: str | Path) -> APIRouter:
             reject_linked_path_components(root, complete, label="Upload completion directory")
             filename = _safe_filename(str(manifest["filename"]))
             final_name = f"{upload_id}_{filename}"
-            destination = complete / final_name
-            temporary = complete / f".{upload_id}.{uuid.uuid4().hex}.partial"
+            relative_parent = PurePosixPath(str(manifest.get("relative_path") or "")).parent
+            parent_parts = () if str(relative_parent) == "." else relative_parent.parts
+            destination_parent = complete
+            for part in parent_parts:
+                destination_parent = destination_parent / part
+                if is_link_or_reparse_point(destination_parent):
+                    raise HTTPException(status_code=409, detail="Folder upload destination contains a linked directory.")
+                destination_parent.mkdir(exist_ok=True)
+                reject_linked_path_components(complete, destination_parent, label="Folder upload destination")
+            destination = destination_parent / final_name
+            temporary = destination_parent / f".{upload_id}.{uuid.uuid4().hex}.partial"
             digest = hashlib.sha256()
             total = 0
             assembly_required = _required_assembly_free_bytes(int(manifest["total_size"]))
@@ -917,7 +951,8 @@ def build_router(upload_root: str | Path) -> APIRouter:
                 manifest["content_sha256"] = digest.hexdigest()
                 manifest["completed_path"] = str(result_path.resolve())
                 response = {"upload_id": upload_id, "path": str(result_path.resolve()),
-                            "original_path": str(destination.resolve()), "size_bytes": total,
+                            "original_path": str(destination.resolve()),
+                            "relative_path": str(manifest.get("relative_path") or filename), "size_bytes": total,
                             "sha256": digest.hexdigest(), "converted_to_cog": bool(cog_path)}
                 shutil.rmtree(session, ignore_errors=True)
                 return response
