@@ -2972,7 +2972,9 @@ async function monitorDetectionJob(jobId) {
   if (!id) throw new Error('The Co-Pilot action did not return an inference job ID.');
   showTab('detection');
   D.running = true;
+  D.jobId = id;
   $('btnDetect').disabled = true;
+  $('btnCancelDetection').disabled = false;
   $('detBusy').hidden = false;
   $('detEmpty').hidden = true;
   $('detectOut').textContent = 'Monitoring Co-Pilot inference job ' + id + '…';
@@ -3006,6 +3008,8 @@ async function monitorDetectionJob(jobId) {
   } finally {
     D.running = false;
     $('btnDetect').disabled = false;
+    $('btnCancelDetection').disabled = true;
+    $('btnCancelDetection').textContent = 'Cancel detection safely';
     $('detBusy').hidden = true;
   }
   await reopenDetection();
