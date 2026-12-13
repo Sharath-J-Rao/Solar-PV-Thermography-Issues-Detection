@@ -1393,6 +1393,36 @@ class SQLiteStore:
                                    {"dispatch_owner": owner}, created_at=now)
             return str(row["id"])
 
+    def interrupt_worker_claim(self, job_id: str, owner: str) -> bool:
+        """Retire a claim after the supervisor has confirmed worker termination.
+
+        Never call based solely on heartbeat age: a slow GPU operation may
+        still be running. Interrupted jobs are not automatically retried.
+        """
+        if not isinstance(owner, str) or not owner.strip():
+            return False
+        now = _now()
+        with self.transaction() as conn:
+            row = conn.execute(
+                "SELECT status,run_id,progress_json FROM jobs WHERE id=?", (job_id,),
+            ).fetchone()
+            if row is None or row["status"] != "running":
+                return False
+            progress = _load(row["progress_json"], {})
+            if not isinstance(progress, dict) or progress.get("dispatch_owner") != owner:
+                return False
+            message = "Independent worker terminated before completing the job."
+            conn.execute(
+                "UPDATE jobs SET status='interrupted',phase='interrupted',message=?,"
+                "updated_at=?,ended_at=? WHERE id=?", (message, now, now, job_id),
+            )
+            if row["run_id"]:
+                conn.execute("UPDATE runs SET status='interrupted',updated_at=? WHERE id=?",
+                             (now, row["run_id"]))
+            self._append_job_event(conn, job_id, "worker_interrupted", "interrupted",
+                                   "interrupted", message, {"dispatch_owner": owner}, created_at=now)
+            return True
+
     def heartbeat_worker_claim(self, job_id: str, owner: str) -> bool:
         """Refresh an active claim without replacing concurrent progress fields.
 

@@ -89,3 +89,5 @@ M-05 follow-up: update_job preserves authoritative dispatch ownership, claim tim
 M-05 follow-up: update_job accepts optional dispatch_owner and verifies active ownership within the same write transaction before any status/progress/result mutation. Legacy administrative callers unchanged; independent worker callers and detection-table writes are not yet fenced, so automatic reassignment remains disabled. No tests run or edited.
 
 M-05 follow-up: inference detection snapshot persistence now supports transactional dispatch-owner fencing before asset/detection writes. Legacy callers unchanged; independent worker integration and recovery still pending. No tests run or edited.
+
+M-05 follow-up: added interrupt_worker_claim for supervisor-confirmed worker termination, with atomic owner verification, terminal job/run transitions and lifecycle event. No automatic timeout-based retry or reassignment; supervisor integration remains pending. No tests run or edited.
