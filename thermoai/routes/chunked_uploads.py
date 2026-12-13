@@ -44,7 +44,7 @@ _DEFAULT_MAX_CONCURRENT_CHUNK_STREAMS = 4
 _MAX_CHUNK_STREAM_WAIT_SECONDS = 30.0
 _ASSEMBLY_SAFETY_MIN_BYTES = 256 * 1024 * 1024
 _UPLOAD_TTL = timedelta(hours=24)
-_LOCKS: dict[str, threading.RLock] = {}
+_LOCKS: dict[str, tuple[threading.RLock, int]] = {}
 _LOCKS_GUARD = threading.Lock()
 _QUOTA_THREAD_LOCK = threading.RLock()
 
@@ -57,9 +57,22 @@ class StartUploadRequest(BaseModel):
     convert_to_cog: bool = False
 
 
-def _lock(upload_id: str) -> threading.RLock:
+@contextmanager
+def _lock(upload_id: str):
+    """Retain a session lock only while holders or waiters reference it."""
     with _LOCKS_GUARD:
-        return _LOCKS.setdefault(upload_id, threading.RLock())
+        lock, users = _LOCKS.get(upload_id, (threading.RLock(), 0))
+        _LOCKS[upload_id] = (lock, users + 1)
+    try:
+        with lock:
+            yield
+    finally:
+        with _LOCKS_GUARD:
+            current, users = _LOCKS[upload_id]
+            if users == 1:
+                del _LOCKS[upload_id]
+            else:
+                _LOCKS[upload_id] = (current, users - 1)
 
 
 @contextmanager
