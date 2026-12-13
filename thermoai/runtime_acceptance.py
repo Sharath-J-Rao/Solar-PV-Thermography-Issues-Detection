@@ -11,7 +11,9 @@ import os
 import secrets
 import shutil
 import subprocess
+import sys
 import tempfile
+import uuid
 import time
 import urllib.error
 import urllib.request
@@ -90,6 +92,32 @@ def _hosted_asgi_acceptance(app_root: Path, app_home: Path) -> list[dict[str, An
                            else "Duplicate operation IDs: " + ", ".join(duplicate_ids))
                 except Exception as exc:
                     _check(checks, "fastapi_openapi_generation", False, f"{type(exc).__name__}: {exc}")
+
+                try:
+                    from .onnx_detector import ONNXDetector
+                    cpu_budget = ONNXDetector._container_cpu_limit()
+                    if sys.platform.startswith("linux"):
+                        _check(checks, "linux_cgroup_cpu_budget", isinstance(cpu_budget, int) and cpu_budget >= 1,
+                               f"Detected ONNX CPU thread budget: {cpu_budget!r}.")
+                    else:
+                        _check(checks, "linux_cgroup_cpu_budget", None,
+                               f"Not a Linux host ({sys.platform}); cgroup quota check is Linux-only.")
+                except Exception as exc:
+                    _check(checks, "linux_cgroup_cpu_budget", False, f"{type(exc).__name__}: {exc}")
+
+                try:
+                    from .routes.chunked_uploads import _session_lock
+                    lock_root = data_root / "lock-acceptance"
+                    lock_root.mkdir()
+                    lock_id = uuid.uuid4().hex
+                    lock_session = lock_root / lock_id
+                    lock_session.mkdir()
+                    with _session_lock(lock_session, lock_id):
+                        lock_ok = lock_session.is_dir()
+                    _check(checks, "native_upload_file_lock", lock_ok,
+                           f"Session file lock acquired and released using {os.name} locking.")
+                except Exception as exc:
+                    _check(checks, "native_upload_file_lock", False, f"{type(exc).__name__}: {exc}")
 
                 headers = {"Authorization": f"Bearer {token}"}
                 with TestClient(app, base_url="http://testserver") as client:
