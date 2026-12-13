@@ -938,6 +938,7 @@ def _render_annotated_image(
                 if metadata.get("xmp_bytes") else None,
         }
 
+    output_format = "JPEG"
     return {
         "width": int(info.width),
         "height": int(info.height),
