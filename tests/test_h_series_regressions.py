@@ -9,6 +9,7 @@ from thermoai.retention import cleanup_managed_artifacts
 from thermoai.routes.chunked_uploads import build_router
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Linux cgroup paths require POSIX path semantics")
 def test_nested_custom_cgroup_quota(monkeypatch):
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(os, "sched_getaffinity", lambda _: set(range(16)), raising=False)
