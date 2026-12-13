@@ -2019,7 +2019,8 @@ class SQLiteStore:
                 (run_id, asset_id, str(role), _json(metadata or {})),
             )
 
-    def persist_inference_result(self, job_id: str, result: dict[str, Any]) -> int:
+    def persist_inference_result(self, job_id: str, result: dict[str, Any], *,
+                                 dispatch_owner: str | None = None) -> int:
         """Idempotently persist detections without erasing reviewer decisions or audit events."""
         if not isinstance(result, dict) or not isinstance(result.get("assets"), list):
             raise StoreError("Inference result must contain an assets list")
@@ -2034,12 +2035,19 @@ class SQLiteStore:
         valid_review_states = {"pending", "approved", "rejected", "needs_review", "confirmed", "unclassified"}
         with self.transaction() as conn:
             job = conn.execute(
-                "SELECT id,project_id,run_id,kind,status FROM jobs WHERE id=?", (job_id,)
+                "SELECT id,project_id,run_id,kind,status,progress_json FROM jobs WHERE id=?", (job_id,)
             ).fetchone()
             if job is None or job["kind"] != "inference" or not job["run_id"]:
                 raise StoreError(f"Inference job is not linked to a run: {job_id}")
             if job["status"] not in {"queued", "running", "completed"}:
                 raise StoreError(f"Cannot persist inference results for a {job['status']} job")
+            # Verify the claim before touching assets or detection snapshots.
+            if dispatch_owner is not None:
+                progress = _load(job["progress_json"], {})
+                if (not dispatch_owner or job["status"] != "running"
+                        or not isinstance(progress, dict)
+                        or progress.get("dispatch_owner") != dispatch_owner):
+                    raise StoreError(f"Worker claim is no longer active for job {job_id}")
             run_id, project_id = job["run_id"], job["project_id"]
             # A full inference result is a snapshot of the current detection set. Use a
             # temp table instead of a large NOT IN parameter list (solar sites can exceed

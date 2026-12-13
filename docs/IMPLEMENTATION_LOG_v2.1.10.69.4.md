@@ -87,3 +87,5 @@ M-05 follow-up: added ownership-checked heartbeat_worker_claim with transactiona
 M-05 follow-up: update_job preserves authoritative dispatch ownership, claim timestamp and heartbeat across progress replacements for claimed jobs. Legacy unclaimed jobs unchanged. Fenced execution and recovery remain pending; no tests run or edited.
 
 M-05 follow-up: update_job accepts optional dispatch_owner and verifies active ownership within the same write transaction before any status/progress/result mutation. Legacy administrative callers unchanged; independent worker callers and detection-table writes are not yet fenced, so automatic reassignment remains disabled. No tests run or edited.
+
+M-05 follow-up: inference detection snapshot persistence now supports transactional dispatch-owner fencing before asset/detection writes. Legacy callers unchanged; independent worker integration and recovery still pending. No tests run or edited.
