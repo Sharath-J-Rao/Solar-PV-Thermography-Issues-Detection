@@ -471,6 +471,7 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
     stage_dir.mkdir()
     rollback_dir.mkdir()
     existed_before = {path: is_regular_nonsymlink_file(path) for path in managed_paths}
+    apply_started = False
     try:
         with open_regular_file_verified(archive_file) as archive_stream:
             with zipfile.ZipFile(archive_stream, "r") as archive:
@@ -501,6 +502,18 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
         if not staged_db.is_file():
             raise BackupError("Backup does not contain the application database.")
 
+        # WAL must be checkpointed before replacing the main database file.
+        checkpoint_connection = store.connect()
+        try:
+            checkpoint = checkpoint_connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            if checkpoint is None or checkpoint[0] != 0:
+                raise BackupError("Database is busy; restore aborted before changing application data.")
+        finally:
+            # sqlite3's connection context manager commits/rolls back, but does
+            # not close the handle. Close it before replacing the database and
+            # WAL files; Windows refuses to unlink an open SQLite sidecar.
+            checkpoint_connection.close()
+
         # Keep byte-for-byte rollback copies for each managed file.
         for path in managed_paths:
             if is_regular_nonsymlink_file(path):
@@ -515,19 +528,11 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
                 except OSError as copy_error:
                     raise BackupError(f"Could not safely create rollback copy for {path.name}: {copy_error}") from copy_error
 
-        # WAL must be checkpointed before replacing the main database file.
-        checkpoint_connection = store.connect()
-        try:
-            checkpoint_connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        finally:
-            # sqlite3's connection context manager commits/rolls back, but does
-            # not close the handle. Close it before replacing the database and
-            # WAL files; Windows refuses to unlink an open SQLite sidecar.
-            checkpoint_connection.close()
         for suffix in ("-wal", "-shm"):
             Path(str(store.path) + suffix).unlink(missing_ok=True)
 
         os.replace(staged_db, store.path)
+        apply_started = True
         for name in CONFIG_NAMES:
             target = home / name
             staged = stage_dir / name
@@ -561,6 +566,8 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
             "vlm_pattern_memory_restored": includes_vlm_memory,
         }
     except Exception as exc:
+        if not apply_started:
+            raise BackupError(f"Backup restore aborted before replacing application data: {exc}") from exc
         # Close any transient SQLite sidecars before restoring the previous main DB.
         # A WAL belonging to the failed incoming DB must never be replayed over the rollback copy.
         for suffix in ("-wal", "-shm"):
