@@ -228,3 +228,23 @@ def test_cog_space_failure_keeps_original_chunks_resumable(tmp_path, monkeypatch
     assert "COG output" in completed.text
     assert status.status_code == 200
     assert status.json()["received_chunk_count"] == started.json()["chunk_count"]
+
+
+def test_folder_upload_records_safe_retention_ownership_marker(tmp_path: Path) -> None:
+    payload = b"time,latitude,longitude\\n12:30,1.0,2.0\\n"
+    with TestClient(create_app(tmp_path / "app.sqlite3")) as client:
+        response = client.post("/api/v1/uploads/chunked", json={
+            "filename": "locations.pos",
+            "relative_path": "ManagedSurvey/calibration/locations.pos",
+            "total_size": len(payload),
+            "sha256": hashlib.sha256(payload).hexdigest(),
+            "chunk_size": 256 * 1024,
+        })
+        assert response.status_code == 200, response.text
+        upload_id = response.json()["upload_id"]
+        assert client.put(f"/api/v1/uploads/chunked/{upload_id}/0", content=payload).status_code == 200
+        complete = client.post(f"/api/v1/uploads/chunked/{upload_id}/complete")
+        assert complete.status_code == 200, complete.text
+    folder = Path(complete.json()["folder_path"])
+    assert (folder / "calibration" / "locations.pos").read_bytes() == payload
+    assert (folder / ".solarpv-completed-upload").read_bytes() == b"SolarPV completed browser-folder upload v1\\n"
