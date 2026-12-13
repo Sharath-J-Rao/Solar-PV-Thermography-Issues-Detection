@@ -1,0 +1,9 @@
+SOLAR PV THERMOGRAPHY DETECTION APP — AUDIT REFERENCE
+
+PDF source: Solar PV Codebase Deep Audit Report (1).pdf
+Uploaded source file: 687,742 bytes; 15 pages.
+
+IMPORTANT: The PDF is a findings/reference document, not the current implementation register. Its status labels may be stale. Before every implementation, inspect the latest main branch source and connected components, verify whether the finding is already correctly implemented, partially implemented, incorrect, missing, or no longer applicable, and only then act.
+
+The detailed continuing instructions are in docs/SolarPV_Implementation_Instructions.txt.
+The PDF supplied by the user is retained in ChatGPT Library storage under its original filename. This repository note records the exact audit reference; it is not a substitute for the PDF binary.
