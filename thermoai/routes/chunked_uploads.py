@@ -951,7 +951,7 @@ def build_router(upload_root: str | Path) -> APIRouter:
                 # Hard-link promotion is atomic and refuses to overwrite an existing
                 # folder file. A same-content retry is idempotent; conflicting bytes fail.
                 try:
-                    os.link(temporary, destination, follow_symlinks=False)
+                    os.link(temporary, destination)
                     temporary.unlink()
                 except FileExistsError:
                     if (is_link_or_reparse_point(destination)
