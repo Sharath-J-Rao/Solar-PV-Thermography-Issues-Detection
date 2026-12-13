@@ -285,3 +285,6 @@ H-01 follow-up: cross-filesystem upload storage rejected at router startup (4163
 
 
 **User decision (2026-12-14): M-02 is not required.** Skip all remaining M-02 preprocessing/modality enhancements; retain existing implementations and thermal preprocessing defaults. M-01 also remains not required. Continue applicable H-series work.
+
+
+H-series follow-up: H-01 same-filesystem startup guard (4163311), existing Windows orphan cleanup verified; H-02 nested CPU quotas (c89bbae) and custom mount discovery (ffeb3f5); H-03 cached JSON replay/disconnect handling (0599fb7); H-04 root-owned container source (a812c0e). Runtime tests and Docker build remain unverified. Next H-05 retention inspection. M-01/M-02 not required per user.
