@@ -155,3 +155,6 @@ v2.1.10.70 — H-01 reconciliation: current chunk receiver already spools to the
 
 
 v2.1.10.70 — F-03 follow-up: native tile entries now own AbortControllers; LRU eviction and viewer cleanup abort pending authenticated fetches and revoke pending Blob URLs, while normal image loads remain unchanged. Server work already started may finish. Commit 64a6d33f803a02a47ed442f064714d89c5f22811. Existing GitHub CI runs independently; no test files modified.
+
+
+F-03 closure follow-up: native dialog close event (including Escape) now invokes ntClearTileCache instead of directly clearing the Map, ensuring pending fetch cancellation and Blob cleanup on implicit closure. Commit d4502d22121906be0a2d981132f8e7a23db4ec46. CI validation pending; no test files modified.
