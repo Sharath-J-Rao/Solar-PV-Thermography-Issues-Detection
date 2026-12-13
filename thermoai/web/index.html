@@ -1305,7 +1305,7 @@ function updatePipeline() {
 const BROWSE_START = {mdSourceRoot: 'DetectInputFolder', negativeCropSource: 'DetectInputFolder', negativeFolder: 'TrainingInputFolder', rawFolderPath: 'DetectInputFolder', calibrationPath: 'DetectInputFolder', moduleFootprintsPath: 'DetectInputFolder', datasetParent: 'TrainingInputFolder', mdRaster: 'DetectInputFolder', mdGeojson: 'DetectInputFolder', mdOut: 'ExportDatasetFolder', assetPath: 'DetectInputFolder', annotPath: 'DetectInputFolder', weightsPath: 'WeightsFolder', inspRoot: 'ExportDatasetFolder', onnxWeightsPath: 'WeightsFolder', onnxOutputFolder: 'WeightsFolder'};
 const browseStart = id => ((typeof SET !== 'undefined' && SET.PATHS) ? SET.PATHS[BROWSE_START[id]] : '') || '';
 // Incremental SHA-256: bounded memory even for multi-gigabyte local files.
-async function hashUploadFile(file, progress) {
+async function hashUploadFile(file, progress, signal) {
   const K = new Uint32Array(64), H = new Uint32Array(8);
   let n = 2, count = 0;
   while (count < 64) {
@@ -1335,7 +1335,9 @@ async function hashUploadFile(file, progress) {
   const stride=4*1024*1024;
   let tail=new Uint8Array(0);
   for(let offset=0;offset<file.size;offset+=stride) {
+    if (signal?.aborted) throw new DOMException('Upload cancelled', 'AbortError');
     const bytes=new Uint8Array(await file.slice(offset,offset+stride).arrayBuffer());
+    if (signal?.aborted) throw new DOMException('Upload cancelled', 'AbortError');
     const view=new DataView(bytes.buffer);
     const full=bytes.length-bytes.length%64;
     for(let i=0;i<full;i+=64) block(view,i);
@@ -1343,6 +1345,7 @@ async function hashUploadFile(file, progress) {
     progress(Math.min(100,Math.round((offset+bytes.length)*100/file.size)));
     await new Promise(resolve=>setTimeout(resolve,0));
   }
+  if (signal?.aborted) throw new DOMException('Upload cancelled', 'AbortError');
   const pad=new Uint8Array(tail.length<56?64:128);
   pad.set(tail);pad[tail.length]=128;
   const view=new DataView(pad.buffer);
@@ -1382,7 +1385,7 @@ async function hostedBrowse(kind, title) {
       upload.disabled = true;
       try {
         if (!file.size) throw new Error('Empty files cannot be uploaded.');
-        const digest = await hashUploadFile(file, percent => {status.textContent = 'Calculating SHA-256 ' + percent + '%';});
+        const digest = await hashUploadFile(file, percent => {status.textContent = 'Calculating SHA-256 ' + percent + '%';}, uploadAbort.signal);
         if (finished) return;
         const base = '/api/v1/uploads/chunked', key = 'solarpv.upload.' + digest;
         let session = null;
@@ -1399,7 +1402,7 @@ async function hostedBrowse(kind, title) {
         }
         if (finished) return;
         const result = await post(endpoint + '/complete',{}); localStorage.removeItem(key); finish(result.path);
-      } catch(error) {status.textContent = error.message; upload.disabled = false;}
+      } catch(error) {if (!finished) {status.textContent = error.message; upload.disabled = false;}}
     };
     dialog.showModal(); show();
   });
