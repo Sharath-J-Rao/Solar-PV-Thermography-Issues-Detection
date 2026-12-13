@@ -804,13 +804,11 @@ def execute_training_job(
         selected_weights = next((p for p in (best_weights, last_weights) if usable_checkpoint(p)), None)
         if selected_weights is None:
             raise RuntimeError("Training returned without a nonempty best.pt or last.pt checkpoint.")
-        model_copy = None
-        if selected_weights is not None:
-            models_dir = app_home / "models"
-            models_dir.mkdir(parents=True, exist_ok=True)
-            model_target = models_dir / f"{run_name}_{selected_weights.stem}.pt"
-            shutil.copy2(selected_weights, model_target)
-            model_copy = str(model_target.resolve())
+        models_dir = app_home / "models"
+        models_dir.mkdir(parents=True, exist_ok=True)
+        model_target = models_dir / f"{run_name}_{selected_weights.stem}.pt"
+        shutil.copy2(selected_weights, model_target)
+        model_copy = str(model_target.resolve())
         metadata = {
             **initial_metadata,
             "run_name": run_name,
@@ -855,21 +853,19 @@ def execute_training_job(
                       "data_yaml": str(Path(data_yaml).resolve())},
         )
         dataset_lineage = persist_training_dataset_lineage()
-        model_artifact = Path(model_copy) if model_copy else (best_weights if best_weights.is_file() else run_dir / "weights" / "last.pt")
-        model_id = None
-        if model_artifact.is_file():
-            model_id = store.register_model_version(
-                training_project["id"], model_artifact.stem, model_artifact,
-                framework="ultralytics-yolo26-obb", variant=variant, dataset_id=dataset_id,
-                taxonomy_profile=dataset_class_map.profile, class_map_sha256=dataset_class_map.hash,
-                metadata={"training_run_id": training_run_id, "training_job_id": training_job_id,
-                          "optimizer_requested": str(over.get("optimizer", saved.get("Optimizer", "auto"))),
-                          "optimizer_resolved": actual_optimizer, "split_strategy": split_strategy_used,
-                          "num_classes": len(dataset_class_map.model_by_index),
-                          "training_gsd": dataset_summary.get("training_gsd"),
-                          "run_metadata_path": str((run_dir / "run_metadata.json").resolve())},
-            )
-            store.link_run_model(training_run_id, model_id, output_path=run_dir)
+        model_artifact = Path(model_copy)
+        model_id = store.register_model_version(
+            training_project["id"], model_artifact.stem, model_artifact,
+            framework="ultralytics-yolo26-obb", variant=variant, dataset_id=dataset_id,
+            taxonomy_profile=dataset_class_map.profile, class_map_sha256=dataset_class_map.hash,
+            metadata={"training_run_id": training_run_id, "training_job_id": training_job_id,
+                      "optimizer_requested": str(over.get("optimizer", saved.get("Optimizer", "auto"))),
+                      "optimizer_resolved": actual_optimizer, "split_strategy": split_strategy_used,
+                      "num_classes": len(dataset_class_map.model_by_index),
+                      "training_gsd": dataset_summary.get("training_gsd"),
+                      "run_metadata_path": str((run_dir / "run_metadata.json").resolve())},
+        )
+        store.link_run_model(training_run_id, model_id, output_path=run_dir)
         training_result = {"run_name": run_name, "run_dir": str(run_dir.resolve()),
                            "model_id": model_id, "dataset_id": dataset_id,
                            "model_path": model_copy, "metrics": metrics,
