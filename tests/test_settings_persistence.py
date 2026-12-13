@@ -153,3 +153,10 @@ def test_explicit_deterministic_off_is_forwarded_to_ultralytics() -> None:
     assert training_overrides(settings)["deterministic"] is False
     settings["Deterministic"] = True
     assert training_overrides(settings)["deterministic"] is True
+
+def test_default_onnx_provider_is_auto_without_overriding_saved_cpu(tmp_path: Path) -> None:
+    assert defaults()["DETECTION"]["Provider"] == "auto"
+    settings = SettingsStore(tmp_path / "user_settings.json")
+    assert settings.get()["DETECTION"]["Provider"] == "auto"
+    settings.update({"DETECTION": {"Provider": "CPUExecutionProvider"}})
+    assert SettingsStore(tmp_path / "user_settings.json").get()["DETECTION"]["Provider"] == "CPUExecutionProvider"
