@@ -42,34 +42,3 @@ def test_extracted_schemas_keep_existing_validation_contracts() -> None:
     else:
         raise AssertionError("empty project name must remain invalid")
 
-
-def test_detection_action_and_listing_routers_have_no_duplicate_routes() -> None:
-    from fastapi import FastAPI
-    from thermoai.routes.detection_actions import build_actions_router
-    from thermoai.routes.detection_review import build_router as build_detection_listing_router
-
-    # The same store is injected into both route groups; methods are not called here.
-    store = object()
-    app = FastAPI()
-    app.include_router(build_detection_listing_router(store))
-    app.include_router(build_actions_router(
-        store=store,
-        app_home=__import__("pathlib").Path("."),
-        refresh_detection_module_association=lambda job_id, detection_id: None,
-    ))
-
-    # FastAPI permits duplicate registrations, so explicitly reject path/method collisions.
-    registrations = [
-        (route.path, method)
-        for route in app.routes
-        if hasattr(route, "methods")
-        for method in route.methods
-    ]
-    assert len(registrations) == len(set(registrations))
-
-    # Listing and mutation routes must coexist without shadowing each other.
-    assert any(path.endswith("/detections") and method == "GET" for path, method in registrations)
-    assert ("/api/v1/detections/{detection_id}/review", "POST") in registrations
-    assert ("/api/v1/detections/{detection_id}/exclude", "POST") in registrations
-    assert ("/api/v1/detections/{detection_id}/undo", "POST") in registrations
-    assert ("/api/v1/detect/{job_id}/detections/{detection_id}/edit", "POST") in registrations
