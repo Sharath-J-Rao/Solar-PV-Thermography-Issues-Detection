@@ -4,6 +4,7 @@ Baseline commit: `e211854c50aef4cc5b32b833e9360cb01cc47dcc` (main, 2026-12-13).
 Audit: `SolarPV_Complete_Code_Audit_v2.1.10.69.4.pdf` (37 findings; user ChatGPT Library).
 
 ## Rules
+- Automatically proceed through all applicable audit and roadmap implementations in sequence without waiting for user responses or per-item approval. Commit and log each item, then immediately start the next within the available execution session. If execution must stop, persist the exact checkpoint; resume from it in the next session without repeating work. Do not claim unattended execution when no execution session is active.
 - One applicable finding per implementation; commit to GitHub after each.
 - Update test suite only after every 30 completed implementations; run tests at most once per 10 completed implementations (first at 10).
 - Keep this handover and `docs/IMPLEMENTATION_LOG_v2.1.10.69.4.md` current, avoid redoing commits.
@@ -25,11 +26,14 @@ Audit: `SolarPV_Complete_Code_Audit_v2.1.10.69.4.pdf` (37 findings; user ChatGPT
 7. B-09 follow-up: keep canonical four-corner mapped OBBs within raster bounds; use clipped axis-aligned envelope only when rotated envelope crosses boundary.
 
 ## Counts
-New implementations: 7. Audit findings addressed or already fixed: B-01 through B-09 (9/37). Test runs during this audit sequence: 0. Test-suite modifications: 0.
+New implementations: 7. Audit findings addressed or already fixed: B-01 through B-10 (10/37). Test runs during this audit sequence: 0. Test-suite modifications: 0.
 
 ## Baseline already fixed (do not redo)
 - B-02: raster reader handles are closed after the executor exits in `inference.py`. Cancellation's 0.5s join needs separate consideration.
 - B-03: cross-track collinearity threshold already implemented in `defect_stitching.py`.
 
+## Additional verified baseline fixes
+- B-10: existing worker_progress preserves worker PID, process identity, start time and module metadata during model initialization; no duplicate code change required.
+
 ## Next
-B-10: retrieve exact audit finding and verify current code. Continue without per-item approval; include directly related defects and UI gaps.
+B-11: GPU training resume and hardware metadata preservation.
