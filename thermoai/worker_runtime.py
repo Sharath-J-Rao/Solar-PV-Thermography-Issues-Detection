@@ -40,9 +40,10 @@ def _resolve_worker_paths(database_path: str | Path) -> tuple[Path, Path]:
     if database_input.exists() and not is_regular_nonsymlink_file(database_input):
         raise RuntimeError("The application database must be a regular file.")
     try:
-        database_input.parent.absolute().relative_to(app_home_input)
+        relative_database = database_input.relative_to(app_home_input)
     except ValueError as exc:
         raise RuntimeError("The application database must remain inside the selected application data directory.") from exc
+    database_input = app_home / relative_database
     try:
         reject_linked_path_components(app_home, database_input.parent, label="Application database directory")
         database_input.parent.mkdir(parents=True, exist_ok=True)
