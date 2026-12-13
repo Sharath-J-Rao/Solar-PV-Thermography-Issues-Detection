@@ -48,3 +48,11 @@ Verify the volume contents and retain the original backup before removing the ol
 ## Temporary storage for large rasters
 
 The Compose service deliberately does **not** mount `/tmp` as a 256 MiB tmpfs. The container's normal writable filesystem provides disk-backed temporary files; it is ephemeral and must not be used for application persistence. Managed upload staging and durable application state remain under the `/data` named volume. Monitor host Docker storage capacity when processing large orthomosaics and configure Docker storage on a sufficiently large disk. Large temporary processing files can exhaust the host if the host disk is undersized.
+
+## Managed raw-image copies and retention
+
+In **Settings → Detection**, choose **Detected raw-image copy location**:
+- `sibling` (default) stores per-run anomaly copies beside the selected raw-image source, preserving previous behavior.
+- `application` stores them under the current project in `SOLARPV_HOME/projects/<project-id>/anomaly_images/images detected with anomaly/run-*`, without writing beside the source.
+
+Application startup conservatively removes unreferenced completed browser uploads older than 90 days and managed application backups older than 90 days. Configure `SOLARPV_COMPLETED_UPLOAD_RETENTION_DAYS` and `SOLARPV_BACKUP_RETENTION_DAYS` (positive integers) to change the periods. A referenced upload, a recent file, and all uploads while active jobs exist are preserved. Large/unsafe upload trees are retained for manual inspection. At least two most recent application backups are preserved regardless of age. This housekeeping does **not** delete user-named backups outside the managed backup directory or externally sourced images.
