@@ -34,7 +34,9 @@ from ..filesystem import (
 _UPLOAD_ID = re.compile(r"^[0-9a-f]{32}$")
 _CHUNK_NAME = re.compile(r"^chunk-(\d{8})\.part$")
 _RASTER_SUFFIXES = {".tif", ".tiff", ".btf"}
-_ALLOWED_SUFFIXES = _RASTER_SUFFIXES | {".jpg", ".jpeg", ".png", ".geojson", ".onnx"}
+_CALIBRATION_SUFFIXES = {".csv", ".txt", ".xml", ".xmp"}
+_ALLOWED_SUFFIXES = _RASTER_SUFFIXES | {".jpg", ".jpeg", ".png", ".geojson", ".onnx"} | _CALIBRATION_SUFFIXES
+_MAX_CALIBRATION_SIDECAR_BYTES = 64 * 1024 * 1024
 _DEFAULT_CHUNK_SIZE = 8 * 1024 * 1024
 _MAX_CHUNK_SIZE = 16 * 1024 * 1024
 _MAX_UPLOAD_BYTES = 100 * 1024 * 1024 * 1024
@@ -295,7 +297,7 @@ def _safe_filename(value: str) -> str:
     if name != value or name in {"", ".", ".."} or any(ch in name for ch in ("/", "\\", "\x00")):
         raise HTTPException(status_code=422, detail="Upload filename must be a plain filename without a path.")
     if Path(name).suffix.casefold() not in _ALLOWED_SUFFIXES:
-        raise HTTPException(status_code=415, detail="Unsupported upload type. Select TIFF, JPEG, PNG, GeoJSON or ONNX.")
+        raise HTTPException(status_code=415, detail="Unsupported upload type. Select TIFF, JPEG, PNG, GeoJSON, ONNX or a supported calibration sidecar (CSV, TXT, XML, XMP).")
     return name
 
 
@@ -877,6 +879,19 @@ def build_router(upload_root: str | Path) -> APIRouter:
                         elif suffix == ".onnx":
                             import onnx
                             onnx.checker.check_model(str(temporary), full_check=False)
+                        elif suffix in _CALIBRATION_SUFFIXES:
+                            # Calibration/POS exports are small text sidecars, not
+                            # arbitrary binary payloads. Validate before publication;
+                            # their format-specific parser still performs semantic checks.
+                            if total > _MAX_CALIBRATION_SIDECAR_BYTES:
+                                raise ValueError("Calibration sidecars must not exceed 64 MiB.")
+                            with temporary.open("rb") as source:
+                                payload = source.read(_MAX_CALIBRATION_SIDECAR_BYTES + 1)
+                            if not payload or len(payload) > _MAX_CALIBRATION_SIDECAR_BYTES:
+                                raise ValueError("Calibration sidecar is empty or exceeds 64 MiB.")
+                            text_payload = payload.decode("utf-8-sig")
+                            if not text_payload.strip() or "\\x00" in text_payload:
+                                raise ValueError("Calibration sidecar must contain non-empty UTF-8 text.")
                     except Exception as exc:
                         raise HTTPException(status_code=415, detail=f"Invalid uploaded asset: {exc}") from exc
                 if cog_required and shutil.disk_usage(root).free < cog_required:
