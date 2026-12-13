@@ -341,6 +341,13 @@ def _read_tiff_metadata_with_tifffile(path: Path) -> dict[str, Any]:
                 ) and int(tag.count) == 1:
                     return TiffImagePlugin.IFDRational(value[0], value[1])
                 if isinstance(value, (tuple, list)) and int(tag.count) > 1:
+                    if len(value) == int(tag.count) * 2 and all(
+                        isinstance(item, (int, float, np.integer, np.floating)) for item in value
+                    ):
+                        return tuple(
+                            TiffImagePlugin.IFDRational(value[index], value[index + 1])
+                            for index in range(0, len(value), 2)
+                        )
                     return tuple(
                         TiffImagePlugin.IFDRational(item[0], item[1])
                         if isinstance(item, (tuple, list)) and len(item) == 2
@@ -388,17 +395,22 @@ def _read_tiff_metadata_with_tifffile(path: Path) -> dict[str, Any]:
             for tag_id, value in exif_ifd.items() if tag_id != 40965
         }
         if interop_ifd:
-            nested_exif[40965] = {
+            # Pillow's Exif writer resolves nested Interop IFDs through its _ifds
+            # cache; supplying a dict directly creates a malformed TIFF pointer.
+            exif._ifds[40965] = {
                 tag_id: pillow_value(value, interop_tag_map.get(tag_id))
                 for tag_id, value in interop_ifd.items()
             }
+            nested_exif[40965] = 0
         if nested_exif:
-            exif[34665] = nested_exif
+            exif._ifds[34665] = nested_exif
+            exif[34665] = 0
         if gps_ifd:
-            exif[34853] = {
+            exif._ifds[34853] = {
                 tag_id: pillow_value(value, gps_tag_map.get(tag_id))
                 for tag_id, value in gps_ifd.items()
             }
+            exif[34853] = 0
         try:
             exif_bytes = exif.tobytes() if exif else b""
             normalized = Image.Exif()
