@@ -357,19 +357,19 @@ class FolderMaskOBBTrainer(OBBTrainer):
         super().__init__(*args, **kwargs)
 
     def get_dataloader(self, dataset_path: str, batch_size: int = 16, rank: int = 0, mode: str = "train"):
-        """Use RAM-aware prefetching for training without changing sample order or transforms."""
+        """Use RAM-aware prefetching for training and validation without changing sample order or transforms."""
         loader = super().get_dataloader(dataset_path, batch_size=batch_size, rank=rank, mode=mode)
-        if mode == "train":
-            prefetch_factor = configure_dataloader_prefetch(
-                loader,
-                image_size=getattr(self.args, "imgsz", 640),
-                available_memory_bytes=available_host_memory_bytes(),
+        prefetch_factor = configure_dataloader_prefetch(
+            loader,
+            image_size=getattr(self.args, "imgsz", 640),
+            available_memory_bytes=available_host_memory_bytes(),
+        )
+        if prefetch_factor is not None:
+            LOGGER.info(
+                "%s DataLoader: workers=%d, RAM-aware prefetch_factor=%d per worker",
+                mode,
+                int(loader.num_workers), prefetch_factor,
             )
-            if prefetch_factor is not None:
-                LOGGER.info(
-                    "Training DataLoader: workers=%d, RAM-aware prefetch_factor=%d per worker",
-                    int(loader.num_workers), prefetch_factor,
-                )
         return loader
 
     def _build_train_pipeline(self):
