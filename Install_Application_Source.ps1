@@ -84,14 +84,9 @@ $destination = Join-Path $appParent $AppVersion
 if (Test-Path -LiteralPath $destination) {
     Assert-RealDirectory $destination 'Existing versioned application source'
 }
-$marker = Join-Path $destination 'SOURCE_INSTALL_VERSION.txt'
-if ((Test-Path -LiteralPath $marker -PathType Leaf) -and
-    ((Get-Item -LiteralPath $marker -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0 -and
-    ([System.IO.File]::ReadAllText($marker).Trim() -eq $AppVersion) -and
-    (Test-Path -LiteralPath (Join-Path $destination 'pyproject.toml') -PathType Leaf) -and
-    (Test-Path -LiteralPath (Join-Path $destination 'run_api.py') -PathType Leaf)) {
-    $resolved = $destination
-} else {
+# Refresh the source on every invocation: audit fixes can retain the same version.
+# Only the versioned source directory is replaced; persistent app data stays outside it.
+if ($true) {
     $token = [Guid]::NewGuid().ToString('N')
     $staging = Join-Path $appParent (".stage-" + $AppVersion + "-" + $token)
     $backup = Join-Path $appParent (".old-" + $AppVersion + "-" + $token)
@@ -125,6 +120,7 @@ if ((Test-Path -LiteralPath $marker -PathType Leaf) -and
         throw
     }
 }
+
 $outputParent = Split-Path -Parent $OutputFile
 if ($outputParent -and -not (Test-Path -LiteralPath $outputParent -PathType Container)) {
     New-Item -ItemType Directory -Path $outputParent -Force | Out-Null
