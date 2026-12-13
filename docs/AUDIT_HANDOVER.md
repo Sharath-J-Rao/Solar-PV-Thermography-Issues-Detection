@@ -313,3 +313,7 @@ Section 7.3.2: extracted ONNX provider, AI integration and MCP status endpoints 
 
 
 Section 7.3.3: extracted five negative-sample management endpoints (cc6d75c, 043c23d). Verified shared store factory remains available to four training/dataset consumers; inspected hard-negative mining, normalization and API workflow tests, with no affected references found. Runtime tests and exhaustive caller inspection pending. Next: further API modularization.
+
+
+### Mandatory implementation workflow
+For every remaining audit implementation, inspect connected backend/frontend consumers, imports, shared state, security boundaries and affected tests before and after editing. Resolve discovered regressions and update affected components in the same implementation cycle; do not defer known issues. Preserve desktop/hosted compatibility and existing taxonomy. Record actual validation results and any unresolved limitations; never equate source inspection with passing runtime tests.
