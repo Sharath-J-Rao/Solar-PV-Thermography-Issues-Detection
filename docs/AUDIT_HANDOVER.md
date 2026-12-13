@@ -282,3 +282,6 @@ H-01 follow-up: cross-filesystem upload storage rejected at router startup (4163
 
 
 **User decision (2026-12-14): M-01 is not required.** Skip remaining M-01 work; retain existing implementations and the canonical 41-class taxonomy unchanged. Continue H-series fixes.
+
+
+**User decision (2026-12-14): M-02 is not required.** Skip all remaining M-02 preprocessing/modality enhancements; retain existing implementations and thermal preprocessing defaults. M-01 also remains not required. Continue applicable H-series work.
