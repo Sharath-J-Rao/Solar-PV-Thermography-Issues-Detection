@@ -4,7 +4,7 @@ services:
       context: .
       dockerfile: Dockerfile
       args:
-        SOLARPV_EXTRAS: ${SOLARPV_EXTRAS:-raster,image,inference}
+        SOLARPV_EXTRAS: ${SOLARPV_EXTRAS:-raster,image,inference,mcp,vector}
     image: solarpv:hosted
     restart: unless-stopped
     ports:

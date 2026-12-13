@@ -23,3 +23,15 @@ dist
 tests
 
 docs/history/
+
+.env
+.env.*
+!.env.example
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+**/secrets/
+**/logs/
+**/.ultralytics/
+**/.matplotlib/

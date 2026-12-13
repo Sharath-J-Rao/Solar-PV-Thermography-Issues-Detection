@@ -17,7 +17,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Choose exactly one ONNX Runtime provider profile at build time.
 # CPU default: raster,image,inference; NVIDIA: raster,image,cuda.
-ARG SOLARPV_EXTRAS=raster,image,inference
+ARG SOLARPV_EXTRAS=raster,image,inference,mcp,vector
 WORKDIR /opt/solarpv
 COPY . .
 RUN python -m pip install --upgrade pip \
@@ -33,7 +33,7 @@ EXPOSE 8000
 
 # The API health endpoint is intentionally public for orchestrator liveness checks.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=45s --retries=3 \
-  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/healthz', timeout=3).read()" || exit 1
+  CMD python -c "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:'+os.environ.get('PORT','8000')+'/api/v1/healthz', timeout=3).read()" || exit 1
 
 # run_api.py enforces hosted token, host allowlist and data-root constraints.
 CMD ["python", "run_api.py"]
