@@ -561,6 +561,8 @@ def build_router(upload_root: str | Path) -> APIRouter:
         # TTL cleanup and quota calculation run inside the same lock as session creation.
         filename = _safe_filename(req.filename)
         relative_path = _safe_relative_path(req.relative_path, filename)
+        if Path(filename).suffix.casefold() in _CALIBRATION_SUFFIXES and int(req.total_size) > _MAX_CALIBRATION_SIDECAR_BYTES:
+            raise HTTPException(status_code=413, detail="Calibration/POS sidecars must not exceed 64 MiB.")
         if req.convert_to_cog and Path(filename).suffix.casefold() not in _RASTER_SUFFIXES:
             raise HTTPException(status_code=400, detail="COG conversion requires a TIFF input.")
         try:
@@ -971,9 +973,32 @@ def build_router(upload_root: str | Path) -> APIRouter:
                 cog_path = None
                 if manifest.get("convert_to_cog"):
                     from ..cog import create_cloud_optimized_geotiff
-                    cog_path = create_cloud_optimized_geotiff(
-                        destination, destination_parent / f"{upload_id}_{Path(filename).stem}.cog.tif"
-                    )
+                    cog_destination = destination_parent / f"{upload_id}_{Path(filename).stem}.cog.tif"
+                    if is_link_or_reparse_point(cog_destination):
+                        raise HTTPException(status_code=409, detail="Existing COG output is a link or reparse point.")
+                    if cog_destination.exists():
+                        # A process may stop after atomic COG publication but before
+                        # the upload manifest is marked complete. Reuse only a valid
+                        # same-dimension/band/CRS/transform result from this upload ID.
+                        if not is_regular_nonsymlink_file(cog_destination):
+                            raise HTTPException(status_code=409, detail="Existing COG output is not a regular file.")
+                        try:
+                            with rasterio.open(destination) as original, rasterio.open(cog_destination) as existing_cog:
+                                matches = (
+                                    existing_cog.width == original.width
+                                    and existing_cog.height == original.height
+                                    and existing_cog.count == original.count
+                                    and existing_cog.crs == original.crs
+                                    and existing_cog.transform == original.transform
+                                    and existing_cog.driver == "GTiff"
+                                )
+                        except Exception as exc:
+                            raise HTTPException(status_code=409, detail=f"Existing COG output cannot be verified: {exc}") from exc
+                        if not matches:
+                            raise HTTPException(status_code=409, detail="Existing COG output does not match its staged source.")
+                        cog_path = cog_destination
+                    else:
+                        cog_path = create_cloud_optimized_geotiff(destination, cog_destination)
                     result_path = cog_path
                 manifest["completed"] = True
                 manifest["completed_utc"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
