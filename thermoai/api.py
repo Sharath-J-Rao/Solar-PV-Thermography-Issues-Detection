@@ -3198,8 +3198,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             model_metadata = {
                 "role": "inference_checkpoint", "format": model_format.lstrip("."),
                 "class_count": len(inference_class_map.model_by_index),
-                "taxonomy_profile": inference_class_map.profile,
-                "class_map_sha256": inference_class_map.hash,
+                "taxonomy_validation": "pending_worker_validation",
             }
             if model_format == ".pt":
                 model_metadata["variant_note"] = "Variant not inferred from filename; checkpoint remains authoritative."
@@ -3209,8 +3208,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             model_id = store.register_model_version(
                 project["id"], weights.stem, weights,
                 framework=("onnxruntime-yolo26-obb" if model_format == ".onnx" else "ultralytics-yolo26-obb"),
-                variant=None, taxonomy_profile=inference_class_map.profile,
-                class_map_sha256=inference_class_map.hash, metadata=model_metadata,
+                variant=None, taxonomy_profile="unverified",
+                class_map_sha256=None, metadata=model_metadata,
             )
             from .gsd import compare_gsd, estimate_raster_gsd
             stored_model = store.get_model_version(model_id) or {}

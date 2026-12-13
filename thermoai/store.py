@@ -1142,6 +1142,9 @@ class SQLiteStore:
                 (project_id, str(resolved_path), digest),
             ).fetchone()
             if existing:
+                if taxonomy_profile == "unverified" and not class_map_sha256:
+                    taxonomy_profile = existing["taxonomy_profile"]
+                    class_map_sha256 = existing["class_map_sha256"]
                 if existing["taxonomy_profile"] != taxonomy_profile:
                     raise StoreError("The same model artifact is already registered with a different taxonomy profile")
                 existing_class_hash = existing["class_map_sha256"]

@@ -130,3 +130,5 @@ M-01 ONNX legacy inference: recognize exact archived names/hash, reject conflict
 M-01 export adapter: release metadata checksum/count follows actual checkpoint names, including exact archived v1, rather than active canonical v2. Caller-side sidecar class map and registry profile still need verification. No tests run.
 
 M-01 export API: sidecar class entries and registry profile/hash now use release checksum-selected taxonomy (v1 or v2), not unconditional current mapping. Unknown checksum rejected. No tests run. Remaining: inference registration lineage, packaging archived config, other consumers and general dynamic taxonomy.
+
+M-01 inference registration: API no longer asserts current taxonomy before model validation; new artifacts register unverified, existing exact artifact registrations retain their profile/hash. Worker promotion to verified taxonomy still pending, including transition of unverified rows to verified on export. No tests run.
