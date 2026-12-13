@@ -59,19 +59,38 @@ class ONNXDetector:
             count = len(os.sched_getaffinity(0))
         except (AttributeError, OSError):
             count = os.cpu_count() or 1
-        # Common cgroup v2 and v1 container mount layouts.
+        # Inspect the current cgroup and its ancestors, including the mount root.
+        roots = [(Path("/sys/fs/cgroup"), True), (Path("/sys/fs/cgroup/cpu"), False),
+                 (Path("/sys/fs/cgroup/cpu,cpuacct"), False)]
+        memberships: dict[str, str] = {}
         try:
-            quota, period = Path("/sys/fs/cgroup/cpu.max").read_text().split()
-            if quota != "max" and int(quota) > 0 and int(period) > 0:
-                count = min(count, max(1, int(quota) // int(period)))
+            for line in Path("/proc/self/cgroup").read_text().splitlines():
+                _, controllers, location = line.split(":", 2)
+                for controller in controllers.split(","):
+                    memberships[controller] = location
         except (OSError, ValueError):
-            try:
-                quota = int(Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us").read_text())
-                period = int(Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us").read_text())
-                if quota > 0 and period > 0:
-                    count = min(count, max(1, quota // period))
-            except (OSError, ValueError):
-                pass
+            pass
+        for root, unified in roots:
+            relative = Path(memberships.get("" if unified else "cpu", "/").lstrip("/"))
+            if ".." in relative.parts:
+                continue
+            current = root / relative
+            while True:
+                try:
+                    if unified:
+                        quota_text, period_text = (current / "cpu.max").read_text().split()
+                        quota = -1 if quota_text == "max" else int(quota_text)
+                        period = int(period_text)
+                    else:
+                        quota = int((current / "cpu.cfs_quota_us").read_text())
+                        period = int((current / "cpu.cfs_period_us").read_text())
+                    if quota > 0 and period > 0:
+                        count = min(count, max(1, quota // period))
+                except (OSError, ValueError):
+                    pass
+                if current == root:
+                    break
+                current = current.parent
         return max(1, count)
 
     @staticmethod
