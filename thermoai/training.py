@@ -510,7 +510,14 @@ def _load_source(yaml_path: Path) -> dict[str, Any]:
             f"Dataset folder {yaml_path.parent} ({module_type}) marks classes both present and confirmed absent: {conflict_names}. "
             "Check the selected module technology and source labels; do not combine technologies in one dataset folder."
         )
-    folder_known_classes = sorted(classes_present | known_absent)
+    # Annotation exports declare reviewed model indices, including classes with no positives.
+    raw_active = config.get("known_active_classes", [])
+    if not isinstance(raw_active, list) or any(
+        isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(names)
+        for index in raw_active
+    ):
+        raise TrainingDataError(f"Invalid known_active_classes model indices in {yaml_path}")
+    folder_known_classes = sorted(classes_present | known_absent | set(raw_active))
     if not folder_known_classes:
         raise TrainingDataError(f"No supervised classes could be derived from labelled data in {yaml_path}")
 

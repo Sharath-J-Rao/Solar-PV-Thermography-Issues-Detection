@@ -415,52 +415,61 @@ class YOLO26OBBAdapter:
         from .folder_supervision import get_folder_supervision_trainer
         cancel_path = Path(cancel_file).expanduser().resolve() if cancel_file else None
         pause_path = Path(pause_file).expanduser().resolve() if pause_file else None
-        if cancel_path is not None or pause_path is not None:
-            from .training_control import wait_if_training_paused
+        callbacks = []
+        from .training_control import wait_if_training_paused
 
-            def request_safe_stop(trainer: Any) -> None:
-                # Ultralytics resets trainer.stop during setup, so this callback is
-                # registered after setup as well as at safe batch/epoch boundaries.
-                if cancel_path is not None and cancel_path.is_file():
-                    trainer.stop = True
+        def request_safe_stop(trainer: Any) -> None:
+            # Ultralytics resets trainer.stop during setup, so this callback is
+            # registered after setup as well as at safe batch/epoch boundaries.
+            if cancel_path is not None and cancel_path.is_file():
+                trainer.stop = True
 
-            def wait_at_safe_boundary(trainer: Any) -> None:
-                # Pause only after a batch has finished (before the next batch starts).
-                # A cancel signal interrupts a pause immediately and takes precedence.
-                wait_if_training_paused(
-                    trainer, pause_file=pause_path, cancel_file=cancel_path,
-                    on_state_change=on_pause_state,
-                )
+        def wait_at_safe_boundary(trainer: Any) -> None:
+            # Pause only after a batch has finished (before the next batch starts).
+            # A cancel signal interrupts a pause immediately and takes precedence.
+            wait_if_training_paused(
+                trainer, pause_file=pause_path, cancel_file=cancel_path,
+                on_state_change=on_pause_state,
+            )
 
-            telemetry_state = {"last_publish_monotonic": 0.0}
+        telemetry_state = {"last_publish_monotonic": 0.0}
 
-            def publish_live_batch_metrics(trainer: Any, *, force: bool = False) -> None:
-                # Reading a CUDA loss tensor onto CPU synchronizes the device. The
-                # previous per-batch callback therefore forced a host/device barrier
-                # on every iteration. Publish at most once per 1.5 seconds and once
-                # at epoch end; the JSON replacement itself is atomic but non-durable.
-                import time
-                now = time.monotonic()
-                if not force and now - telemetry_state["last_publish_monotonic"] < 1.5:
-                    return
-                telemetry_state["last_publish_monotonic"] = now
-                try:
-                    from .training_live_metrics import write_live_batch_metrics
-                    write_live_batch_metrics(trainer)
-                except Exception:
-                    import logging
-                    logging.getLogger(__name__).debug("Could not publish live batch metrics", exc_info=True)
+        def publish_live_batch_metrics(trainer: Any, *, force: bool = False) -> None:
+            # Reading a CUDA loss tensor onto CPU synchronizes the device. The
+            # previous per-batch callback therefore forced a host/device barrier
+            # on every iteration. Publish at most once per 1.5 seconds and once
+            # at epoch end; the JSON replacement itself is atomic but non-durable.
+            import time
+            now = time.monotonic()
+            if not force and now - telemetry_state["last_publish_monotonic"] < 1.5:
+                return
+            telemetry_state["last_publish_monotonic"] = now
+            try:
+                from .training_live_metrics import write_live_batch_metrics
+                write_live_batch_metrics(trainer)
+            except Exception:
+                import logging
+                logging.getLogger(__name__).debug("Could not publish live batch metrics", exc_info=True)
 
-            def publish_epoch_metrics(trainer: Any) -> None:
-                publish_live_batch_metrics(trainer, force=True)
+        def publish_epoch_metrics(trainer: Any) -> None:
+            publish_live_batch_metrics(trainer, force=True)
 
-            self.model.add_callback("on_pretrain_routine_end", request_safe_stop)
-            self.model.add_callback("on_train_batch_start", wait_at_safe_boundary)
-            self.model.add_callback("on_train_batch_end", publish_live_batch_metrics)
-            self.model.add_callback("on_train_batch_end", request_safe_stop)
-            self.model.add_callback("on_train_epoch_end", publish_epoch_metrics)
-            self.model.add_callback("on_train_epoch_end", request_safe_stop)
-        return self.model.train(trainer=get_folder_supervision_trainer(), **kwargs)
+        callbacks.append(("on_pretrain_routine_end", request_safe_stop))
+        callbacks.append(("on_train_batch_start", wait_at_safe_boundary))
+        callbacks.append(("on_train_batch_end", publish_live_batch_metrics))
+        callbacks.append(("on_train_batch_end", request_safe_stop))
+        callbacks.append(("on_train_epoch_end", publish_epoch_metrics))
+        callbacks.append(("on_train_epoch_end", request_safe_stop))
+        # Remove only callbacks installed by this invocation, even on failure.
+        try:
+            for event, callback in callbacks:
+                self.model.add_callback(event, callback)
+            return self.model.train(trainer=get_folder_supervision_trainer(), **kwargs)
+        finally:
+            for event, callback in callbacks:
+                registered = self.model.callbacks.get(event, [])
+                if callback in registered:
+                    registered.remove(callback)
 
     def export_onnx(
         self,

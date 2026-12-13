@@ -33,8 +33,10 @@ Audit: `SolarPV_Complete_Code_Audit_v2.1.10.69.4.pdf` (37 findings; user ChatGPT
 
 11. B-14: per-detection batch reclassification undo, raster asset kind correction on registration, cancelling-phase backup guard.
 
+12. B-15: thin-film soiling enabled; annotation known_active_classes consumed; training telemetry callbacks always registered and removed after each invocation. Raster channel-first and untrained inference guards already present.
+
 ## Counts
-New implementations: 11. Audit findings addressed or already fixed: B-01 through B-14 (14/37). Test runs during this audit sequence: 0. Test-suite modifications: 0.
+New implementations: 12. Audit findings addressed or already fixed: B-01 through B-15 (15/37). Test runs during this audit sequence: 0. Test-suite modifications: 0.
 
 ## Baseline already fixed (do not redo)
 - B-02: raster reader handles are closed after the executor exits in `inference.py`. Cancellation's 0.5s join needs separate consideration.
@@ -44,4 +46,4 @@ New implementations: 11. Audit findings addressed or already fixed: B-01 through
 - B-10: existing worker_progress preserves worker PID, process identity, start time and module metadata during model initialization; no duplicate code change required.
 
 ## Next
-Scheduled test run overdue (not executed); next B-15, B-16 and PID presentation alias.
+Scheduled test run overdue (not executed); next B-16 and PID presentation alias.

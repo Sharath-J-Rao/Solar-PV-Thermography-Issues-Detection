@@ -19,7 +19,7 @@ MODULE_TYPE_EXCLUDED_CLASS_NAMES = {
     "thin_film": frozenset({
         "hotspot",
         "diode_failure",
-        "suspected_soiling",
+
         "shade_induced_module_short_circuit",
         "substring_short_circuit",
         "single_cell_hotspot",
