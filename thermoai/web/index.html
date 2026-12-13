@@ -2862,7 +2862,7 @@ async function selectDetectionAsset(index, force = false) {
     D.pageCursors = [null]; D.tablePage = 0;
     ED.reset(); D.manSeq = 1; VD.mode = 'fit'; VD.fit();
     await refreshDetectionPage(true);
-    if (D.sel) { const selected = selDet(); if (selected) VD.zoomBox(polyBox(selected.polygon), 4); }
+    if (D.sel) { const selected = selDet(), bounds = selected ? polyBox(selected.polygon) : null; if (bounds) VD.zoomBox(bounds, 4); }
   } catch (error) {
     D.img = null; D.list = []; D.sel = null; dX.clearRect(0, 0, dC.width, dC.height);
     renderDetectTable(); throw error;
