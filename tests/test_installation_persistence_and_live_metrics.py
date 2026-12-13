@@ -29,8 +29,11 @@ def test_windows_installers_use_the_persistent_private_venv_and_pip_cache() -> N
 def test_mcp_installer_targets_the_application_venv_and_checks_the_sdk() -> None:
     installer = (ROOT / "Install_MCP_Components.bat").read_text(encoding="utf-8")
     assert r"%INSTALL_DIR%\venv\Scripts\python.exe" in installer
-    assert 'pip install -e "%APP_ROOT%[mcp]"' in installer
-    assert "import mcp" in installer
+    assert 'pip install --upgrade "%APP_DIR%[mcp]"' in installer
+    assert 'pip install -e "%APP_ROOT%[mcp]"' not in installer
+    assert "Install_Application_Source.ps1" in installer
+    assert 'set "PYTHONPATH=%APP_DIR%"' in installer
+    assert '"%PYTHON%" -c "import mcp; print(' in installer
     assert r"%INSTALL_DIR%\logs\mcp_dependencies_install.log" in installer
 
 

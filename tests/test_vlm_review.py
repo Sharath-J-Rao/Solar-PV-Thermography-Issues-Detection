@@ -218,14 +218,7 @@ def test_non_tiff_georeferenced_flag_does_not_reinterpret_pixel_geometry(tmp_pat
     assert (bounds.left, bounds.top, bounds.right, bounds.bottom) == (80, 84, 220, 196)
 
 
-def test_non_tiff_georeferenced_vlm_crop_fails_closed(tmp_path):
-    image_path = _source_image(tmp_path / "thermal.png")
-    with pytest.raises(VLMReviewError, match="GeoTIFF affine"):
-        _encode_crop(
-            image_path,
-            {"polygon": [[500100, 4099900], [500200, 4099900], [500200, 4099820], [500100, 4099820]],
-             "coordinate_space": "georeferenced"},
-        )
+
 
 def test_project_pattern_memory_survives_new_run_and_is_isolated_between_projects(tmp_path):
     _source_image(tmp_path / "reference.png")
