@@ -38,7 +38,7 @@ def _axis_starts(length: int, tile_extent: int, step: int) -> list[int]:
     last = length - tile_extent
     if not starts or starts[-1] != last:
         starts.append(last)
-    return sorted(set(starts))
+    return starts
 
 
 def make_tile_windows(
@@ -97,6 +97,10 @@ def extract_padded_tile(array: np.ndarray, window: TileWindow, *, pad_value: flo
     arr = np.asarray(array)
     if arr.ndim not in (2, 3):
         raise TilingError("array must be HxW or HxWxC")
+    if window.x_off < 0 or window.y_off < 0 or window.width <= 0 or window.height <= 0:
+        raise TilingError("window offsets and extents are invalid")
+    if window.pad_right < 0 or window.pad_bottom < 0 or window.width + window.pad_right != window.tile_width or window.height + window.pad_bottom != window.tile_height:
+        raise TilingError("window padding does not match requested tile dimensions")
     tile = arr[window.y_off:window.y_off + window.height, window.x_off:window.x_off + window.width]
     if tile.shape[0] != window.height or tile.shape[1] != window.width:
         raise TilingError("window exceeds source array bounds")
