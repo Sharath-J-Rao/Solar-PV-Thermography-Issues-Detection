@@ -47,3 +47,14 @@ def test_tile_profiles_start_with_saved_settings_default_before_api_load() -> No
     assert '<select id="tileProfileA" onchange="onProfile()"><option value="640x512">640' in html
     assert html.count('value="1024x1024" selected') >= 3
     assert "$('tileProfileA').value = SET.GENERAL.TileProfile" in html
+
+
+def test_hosted_resumable_folder_upload_uses_bounded_chunk_streams() -> None:
+    html = render_ui_html()
+    assert "let session = null, firstStatus = null;" in html
+    assert "let offset = firstStatus ? firstStatus.next_offset : 0;" in html
+    assert "const pendingChunks = [];" in html
+    assert "Math.min(3,pendingChunks.length)" in html
+    assert "await Promise.all(" in html
+    assert "if (firstError) throw firstError;" in html
+    assert "signal:uploadAbort.signal" in html
