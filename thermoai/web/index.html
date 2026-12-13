@@ -823,6 +823,8 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
     <div class="grp" aria-label="Tools">
       <button class="btn icon" id="toolSel" aria-pressed="true" onclick="inspTool('select')" title="Select / move box (V)" aria-label="Select tool"><svg class="ic"><use href="#i-cursor"/></svg></button>
       <button class="btn icon" id="toolDraw" aria-pressed="false" onclick="inspTool('draw')" title="Draw rectangle (R): drag corner to corner" aria-label="Draw rectangle"><svg class="ic"><use href="#i-rect"/></svg></button>
+      <button class="btn" onclick="inspRotate(-5)" title="Rotate selected box 5 degrees counterclockwise">↶ 5°</button>
+      <button class="btn" onclick="inspRotate(5)" title="Rotate selected box 5 degrees clockwise">↷ 5°</button>
       <button class="btn icon" onclick="inspDelete()" title="Delete selected box (Del)" aria-label="Delete box"><svg class="ic"><use href="#i-trash"/></svg></button>
       <button class="btn icon" onclick="EI.undo()" title="Undo box edit (Ctrl+Z)" aria-label="Undo"><svg class="ic"><use href="#i-undo"/></svg></button>
       <button class="btn icon" onclick="EI.copy()" title="Copy selected box (Ctrl+C)" aria-label="Copy box"><svg class="ic"><use href="#i-copy"/></svg></button>
@@ -3862,6 +3864,18 @@ const EI = new BoxEditor({
 });
 iC.addEventListener('mousemove', e => { if (!I.img) return; const [x, y] = toImgI(e); sb(undefined, 'x ' + Math.round(x) + '  y ' + Math.round(y)); });
 function inspSetClass() { $('inspClass').blur(); if (I.sel >= 0 && I.boxes[I.sel]) { EI.push(); I.boxes[I.sel].cls = Number($('inspClass').value) || 0; syncText(); drawInsp(); } }
+function inspRotate(degrees) {
+  const b = I.boxes[I.sel];
+  if (!I.img || !I.boxesOn || !b || I.errors.length) { toast('Select a valid visible box first.', 'warn'); return; }
+  // Rotate in pixel space to preserve geometry on non-square images.
+  const W = iC.width, H = iC.height, p = b.pts.map(([x,y]) => [x*W,y*H]);
+  const cx = p.reduce((s,v) => s+v[0],0)/p.length, cy = p.reduce((s,v) => s+v[1],0)/p.length;
+  const a = degrees*Math.PI/180, c = Math.cos(a), t = Math.sin(a);
+  const q = p.map(([x,y]) => [cx+(x-cx)*c-(y-cy)*t,cy+(x-cx)*t+(y-cy)*c]);
+  // Reject out-of-bounds rotation rather than distort the OBB by clipping.
+  if (q.some(([x,y]) => !Number.isFinite(x) || !Number.isFinite(y) || x<0 || y<0 || x>W || y>H)) { toast('Rotation would extend outside the image.', 'warn'); return; }
+  EI.push(); EI.a.setPts(b,q); syncText(); drawInsp();
+}
 function inspDelete() { EI.remove(); }
 async function inspSaveNext() { if (I.idx < 0) return; const idx = I.idx; if (I.dirty) await inspSave(); if (!I.dirty && I.idx === idx) inspStep(1); }
 function inspTextChanged() { const r = parseLbl($('inspText').value); I.boxes = r.boxes; I.errors = r.errors; I.sel = -1; EI.reset(); $('inspErr').textContent = r.errors.join('\n'); markDirty(); drawInsp(); }
