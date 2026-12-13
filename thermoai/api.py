@@ -117,6 +117,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
 
     from fastapi import FastAPI, HTTPException, Query, Request
     from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
+    from starlette.requests import ClientDisconnect
     from starlette.background import BackgroundTask
 
     def _bind_fastapi_request_type(handler):
@@ -399,6 +400,9 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                     # BaseHTTPMiddleware replays the cached body once and then
                     # delegates disconnect handling to the original ASGI receive.
                     # Replacing receive with an endless body replay breaks that contract.
+            except ClientDisconnect:
+                return Response(content='{"detail":"Client disconnected while sending the request body."}',
+                                status_code=400, media_type="application/json")
             except ValueError as exc:
                 return Response(content=json.dumps({"detail": str(exc)}), status_code=403,
                                 media_type="application/json")
