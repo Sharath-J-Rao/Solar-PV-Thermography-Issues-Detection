@@ -255,3 +255,6 @@ F-04 OBB rotation: added undoable ±5 degree toolbar controls in Label Inspector
 
 
 F-04 historical reopening: added Open previous run by completed inference job ID, using shared result bootstrap and existing authenticated paginated review endpoints. Pending edits block reopening. Commit 189a36c3f13bbaef5ddedaa6a547e50ce95968b8. Job ID entry is manual; history selector and runtime validation remain pending. No tests executed; scheduled tests overdue.
+
+
+F-04 history selector: completed default-project inference jobs can be selected and refreshed, replacing manual ID entry (eb45b5870a70e4adff480b5cc19c9733c70c9da5). User revised testing schedule: defer tests and test-suite updates until 50 completed implementations from the history-selector checkpoint; count 1/50. Runtime validation pending.
