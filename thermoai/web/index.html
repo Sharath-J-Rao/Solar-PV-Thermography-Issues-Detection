@@ -1426,25 +1426,42 @@ async function hostedBrowse(kind, title) {
           const digest = await hashUploadFile(file, percent => {status.textContent = 'Hashing ' + relativePath + ' · ' + percent + '%';}, uploadAbort.signal);
           if (finished) return;
           const base = '/api/v1/uploads/chunked', key = 'solarpv.upload.' + digest + '.' + encodeURIComponent(relativePath);
-          let session = null;
-          try {const id = localStorage.getItem(key); if (id) session = await api(base + '/' + encodeURIComponent(id) + '/status');} catch (_) {}
+          let session = null, firstStatus = null;
+          try {const id = localStorage.getItem(key); if (id) {firstStatus = await api(base + '/' + encodeURIComponent(id) + '/status'); session = firstStatus;}} catch (_) {}
           if (finished) return;
-          if (session && (session.filename !== file.name || session.total_size !== file.size || (session.relative_path || session.filename) !== relativePath)) session = null;
+          if (session && (session.filename !== file.name || session.total_size !== file.size || (session.relative_path || session.filename) !== relativePath)) {session = null; firstStatus = null;}
           if (!session) {
             session = await post(base,{filename:file.name,relative_path:relativePath,total_size:file.size,sha256:digest,chunk_size:4*1024*1024,convert_to_cog:false});
             try {localStorage.setItem(key,session.upload_id);} catch (_) {}
           }
           if (finished) return;
           const endpoint = base + '/' + encodeURIComponent(session.upload_id), received = new Set();
-          let offset = 0;
-          do {const page = await api(endpoint + '/status?' + qs({offset})); for (const chunk of page.received_chunks || []) received.add(chunk); offset = page.next_offset;} while (offset != null);
-          for (let chunk = 0; chunk < session.chunk_count; chunk++) {
-            if (finished) return;
-            if (!received.has(chunk)) await api(endpoint + '/' + chunk,{method:'PUT',body:file.slice(chunk*session.chunk_size,(chunk+1)*session.chunk_size),signal:uploadAbort.signal});
-            status.textContent = 'Uploading ' + (index + 1) + '/' + selected.length + ' · ' + relativePath + ' · ' + Math.round((chunk+1)*100/session.chunk_count) + '%';
+          if (firstStatus) for (const chunk of firstStatus.received_chunks || []) received.add(chunk);
+          let offset = firstStatus ? firstStatus.next_offset : 0;
+          while (offset != null) {
+            const page = await api(endpoint + '/status?' + qs({offset}));
+            for (const chunk of page.received_chunks || []) received.add(chunk);
+            offset = page.next_offset;
           }
+          const pendingChunks = [];
+          for (let chunk = 0; chunk < session.chunk_count; chunk++) if (!received.has(chunk)) pendingChunks.push(chunk);
+          let cursor = 0, uploadedChunks = received.size, firstError = null;
+          // A three-stream pool reduces latency without flooding the upload server.
+          async function sendPendingChunks() {
+            while (!firstError && cursor < pendingChunks.length) {
+              if (finished || uploadAbort.signal.aborted) return;
+              const chunk = pendingChunks[cursor++];
+              try {
+                await api(endpoint + '/' + chunk, {method:'PUT',body:file.slice(chunk*session.chunk_size,(chunk+1)*session.chunk_size),signal:uploadAbort.signal});
+              } catch (error) { firstError = firstError || error; return; }
+              uploadedChunks++;
+              status.textContent = 'Uploading ' + (index + 1) + '/' + selected.length + ' · ' + relativePath + ' · ' + Math.round(uploadedChunks*100/session.chunk_count) + '%';
+            }
+          }
+          await Promise.all(Array.from({length:Math.min(3,pendingChunks.length)}, sendPendingChunks));
+          if (firstError) throw firstError;
           if (finished) return;
-          const result = await post(endpoint + '/complete',{});
+                    const result = await post(endpoint + '/complete',{});
           try {localStorage.removeItem(key);} catch (_) {}
           completed.push(result);
         }
