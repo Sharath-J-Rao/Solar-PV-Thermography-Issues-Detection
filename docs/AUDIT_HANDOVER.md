@@ -264,3 +264,6 @@ F-01: authenticated ZIP downloads stream response.body directly into a user-sele
 
 
 M-04 (3/50): expose opt-in class-agnostic orthomosaic deduplication through DetectRequest, worker configuration and Detect & Review checkbox. Default remains class-aware; raw-frame consensus and AI action defaults unchanged. No tests run or edited.
+
+
+M-04 (4/50): Make Dataset UI now exposes optional grayscale mirror for single and folder builds; only show grayscale training shortcut when mirror exists. Default off; disk budgeting remains pending. No tests run or edited.
