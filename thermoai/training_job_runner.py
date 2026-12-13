@@ -9,6 +9,8 @@ import json
 import logging
 import re
 import shutil
+import os
+import tempfile
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
@@ -690,7 +692,7 @@ def execute_training_job(
             logging.getLogger(__name__).warning(performance_note)
         run_dir.mkdir(parents=True, exist_ok=True)
         (run_dir / "run_metadata.json").write_text(
-            __import__("json").dumps(initial_metadata, indent=2), encoding="utf-8"
+            json.dumps(initial_metadata, indent=2), encoding="utf-8"
         )
         update_training_snapshot(
             status="running", run_name=run_name, run_dir=str(run_dir.resolve()),
@@ -737,8 +739,8 @@ def execute_training_job(
                     **over,
                     amp=bool(saved.get("AMP", False)),
                     workers=effective_workers,
-                    cancel_file=(services.context.model_dump() or {}).get("cancel_file"),
-                    pause_file=(services.context.model_dump() or {}).get("pause_file"),
+                    cancel_file=worker_context.get("cancel_file"),
+                    pause_file=worker_context.get("pause_file"),
                     on_pause_state=publish_training_pause_state,
                 )
         finally:
@@ -748,7 +750,7 @@ def execute_training_job(
         run_dir.mkdir(parents=True, exist_ok=True)
         if log_path.is_file():
             shutil.copy2(log_path, run_dir / "training.log")
-        cancel_file_value = (services.context.model_dump() or {}).get("cancel_file")
+        cancel_file_value = worker_context.get("cancel_file")
         cancellation_requested = bool(cancel_file_value and Path(cancel_file_value).is_file())
         if cancellation_requested:
             ended_utc = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -760,7 +762,7 @@ def execute_training_job(
             cancelled_metadata = {**initial_metadata, "ended_utc": ended_utc, "status": "cancelled",
                                   "cancellation_requested": True, "partial_metrics_available": bool(partial_metrics)}
             (run_dir / "run_metadata.json").write_text(
-                __import__("json").dumps(cancelled_metadata, indent=2), encoding="utf-8"
+                json.dumps(cancelled_metadata, indent=2), encoding="utf-8"
             )
             dataset_record_path = request.dataset_parent or str(data_yaml)
             dataset_id = store.register_dataset(
@@ -807,7 +809,15 @@ def execute_training_job(
         models_dir = app_home / "models"
         models_dir.mkdir(parents=True, exist_ok=True)
         model_target = models_dir / f"{run_name}_{selected_weights.stem}.pt"
-        shutil.copy2(selected_weights, model_target)
+        # Stage on the destination filesystem; publish only a complete checkpoint.
+        fd, staged_name = tempfile.mkstemp(prefix=".checkpoint-", suffix=".tmp", dir=models_dir)
+        os.close(fd)
+        staged_model = Path(staged_name)
+        try:
+            shutil.copy2(selected_weights, staged_model)
+            os.replace(staged_model, model_target)
+        finally:
+            staged_model.unlink(missing_ok=True)
         model_copy = str(model_target.resolve())
         metadata = {
             **initial_metadata,
@@ -834,7 +844,6 @@ def execute_training_job(
             "model_copy": model_copy,
             "install_folder": str(app_home),
         }
-        (run_dir / "run_metadata.json").write_text(__import__("json").dumps(metadata, indent=2), encoding="utf-8")
         metrics = read_run_metrics(run_dir)
         cache_cleanup = cleanup_virtual_dataset_cache()
         ended_utc = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -866,6 +875,7 @@ def execute_training_job(
                       "run_metadata_path": str((run_dir / "run_metadata.json").resolve())},
         )
         store.link_run_model(training_run_id, model_id, output_path=run_dir)
+        (run_dir / "run_metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
         training_result = {"run_name": run_name, "run_dir": str(run_dir.resolve()),
                            "model_id": model_id, "dataset_id": dataset_id,
                            "model_path": model_copy, "metrics": metrics,
