@@ -1131,7 +1131,7 @@ def build_datasets_from_folder(source_root: str | Path, out_dir: str | Path, *,
         dataset_name = f"{relative_token}__{file_token}_dataset" if relative_token else f"{file_token}_dataset"
         if len(dataset_name) > 140:
             import hashlib
-            digest = hashlib.sha1(dataset_name.encode("utf-8")).hexdigest()[:12]
+            digest = hashlib.sha256(dataset_name.encode("utf-8")).hexdigest()[:12]
             dataset_name = f"{dataset_name[:115]}_{digest}_dataset"
         # Each site's generated dataset is placed in exactly one technology
         # bucket, so the trainer can attach distinct supervision masks.
