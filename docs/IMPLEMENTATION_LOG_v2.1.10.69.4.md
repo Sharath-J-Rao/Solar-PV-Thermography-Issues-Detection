@@ -54,3 +54,7 @@ This log is maintained in the repository and the key entries are also reported i
 - **File:** `thermoai/store.py` plus implementation log and handover.
 - **Checks:** Static inspection only; tests not modified or executed per policy.
 - **Next:** B-06 scale/offset GeoTIFF display consistency.
+
+## B-06 — Raster display scaling
+- Apply existing per-band scale/offset helper before RGB conversion in API preview, XYZ tiles and annotation overview; retain raw palette indices and nearest-neighbor palette preview resampling.
+- Static inspection only; runtime tests deferred to scheduled checkpoint.

@@ -140,17 +140,20 @@ def render_overview_png(path: str, width: int, height: int, max_side: int) -> by
         import numpy as np
         import rasterio
         from rasterio.enums import Resampling
-        from .inference import raster_window_to_rgb, get_raster_display_profile
+        from .inference import raster_window_to_rgb, get_raster_display_profile, _apply_raster_display_scaling
 
         indexes, value_range, palette_values = get_raster_display_profile(source_path)
         with rasterio.open(source_path) as ds:
             data = ds.read(indexes=list(indexes), out_shape=(len(indexes), oh, ow),
                            resampling=Resampling.nearest, masked=True)
             dataset_valid = ds.dataset_mask(out_shape=(oh, ow), resampling=Resampling.nearest) > 0
+            values = np.asarray(data.data)
+            if palette_values is None:
+                values = _apply_raster_display_scaling(values, indexes, ds.scales, ds.offsets)
         valid = ~np.ma.getmaskarray(data)
-        valid &= dataset_valid[None, :, :]
+        valid &= dataset_valid[None, :, :] & np.isfinite(values)
         rgb = raster_window_to_rgb(
-            np.asarray(data.data), valid, value_range, palette_values, channel_first=True
+            values, valid, value_range, palette_values, channel_first=True
         )
         preview = Image.fromarray(rgb)
     else:

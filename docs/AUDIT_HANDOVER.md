@@ -16,12 +16,14 @@ Audit: `SolarPV_Complete_Code_Audit_v2.1.10.69.4.pdf` (37 findings; user ChatGPT
 
 3. B-05: compacted inference results no longer embed a partial manual detection list; count derives from authoritative detections table.
 
+4. B-06: apply raster scale/offset to preview, XYZ tiles and annotation overview; preserve palette indices.
+
 ## Counts
-New implementations: 3. Audit findings addressed or already fixed: B-01, B-02, B-03. Test runs during this audit sequence: 0. Test-suite modifications: 0.
+New implementations: 4. Audit findings addressed or already fixed: B-01 through B-06 (6/37). Test runs during this audit sequence: 0. Test-suite modifications: 0.
 
 ## Baseline already fixed (do not redo)
 - B-02: raster reader handles are closed after the executor exits in `inference.py`. Cancellation's 0.5s join needs separate consideration.
 - B-03: cross-track collinearity threshold already implemented in `defect_stitching.py`.
 
 ## Next
-B-06: audit scale/offset handling in preview and XYZ raster routes, implement missing conversions only.
+B-07: verify audit finding against current source.

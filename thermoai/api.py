@@ -2697,7 +2697,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         import numpy as np
         from PIL import Image
         from .ingest import inspect_asset
-        from .inference import raster_window_to_rgb, get_raster_display_profile
+        from .inference import raster_window_to_rgb, get_raster_display_profile, _apply_raster_display_scaling
 
         try:
             asset = Path(path).expanduser()
@@ -2711,12 +2711,16 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 indexes, value_range, palette_values = get_raster_display_profile(asset)
                 with rasterio.open(asset) as ds:
                     data = ds.read(indexes=list(indexes), out_shape=(len(indexes), out_h, out_w),
-                                   resampling=Resampling.bilinear, masked=True)
+                                   resampling=Resampling.nearest if palette_values is not None else Resampling.bilinear, masked=True)
                     dataset_valid = ds.dataset_mask(out_shape=(out_h, out_w), resampling=Resampling.nearest) > 0
                     valid = ~np.ma.getmaskarray(data)
                     valid &= dataset_valid[None, :, :]
+                    values = np.asarray(data.data)
+                    if palette_values is None:
+                        values = _apply_raster_display_scaling(values, indexes, ds.scales, ds.offsets)
+                        valid &= np.isfinite(values)
                     rgb = raster_window_to_rgb(
-                        np.asarray(data.data), valid, value_range, palette_values, channel_first=True
+                        values, valid, value_range, palette_values, channel_first=True
                     )
                 preview = Image.fromarray(rgb)
             else:
@@ -2785,7 +2789,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             from rasterio.enums import Resampling
             from rasterio.windows import Window
             from PIL import Image
-            from .inference import raster_window_to_rgb, get_raster_display_profile
+            from .inference import raster_window_to_rgb, get_raster_display_profile, _apply_raster_display_scaling
         except ImportError as exc:
             raise HTTPException(
                 status_code=503,
@@ -2837,8 +2841,12 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 ) > 0
                 valid = ~np.ma.getmaskarray(data)
                 valid &= dataset_valid[None, :, :]
+                values = np.asarray(data.data)
+                if palette_values is None:
+                    values = _apply_raster_display_scaling(values, indexes, dataset.scales, dataset.offsets)
+                    valid &= np.isfinite(values)
                 rgb = raster_window_to_rgb(
-                    np.asarray(data.data), valid, value_range, palette_values, channel_first=True
+                    values, valid, value_range, palette_values, channel_first=True
                 )
                 alpha = dataset_valid.astype(np.uint8) * 255
                 rgba = np.dstack((rgb, alpha))
