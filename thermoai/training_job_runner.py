@@ -103,6 +103,7 @@ def execute_training_job(
     if not services.training_run_lock.acquire(blocking=False):
         raise HTTPException(status_code=409, detail="A training run is already active. Wait for it to finish before starting another.")
     run_name = ""
+    initial_metadata: dict[str, Any] | None = None
     log_path: Path | None = None
     run_dir: Path | None = None
     virtual_dataset_dir: Path | None = None
@@ -912,6 +913,19 @@ def execute_training_job(
         }
     except Exception as exc:
         cache_cleanup = cleanup_virtual_dataset_cache()
+        if initial_metadata is not None and run_dir is not None:
+            try:
+                failed_metadata = {
+                    **initial_metadata,
+                    "status": "failed",
+                    "ended_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+                (run_dir / "run_metadata.json").write_text(
+                    json.dumps(failed_metadata, indent=2), encoding="utf-8"
+                )
+            except OSError:
+                logging.warning("Could not persist failed run metadata", exc_info=True)
         update_training_snapshot(
             status="failed", run_name=run_name or None,
             run_dir=str(run_dir.resolve()) if run_dir is not None else None,
