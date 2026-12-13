@@ -130,3 +130,6 @@ M-05.9 fast-worker race correction: owner-fenced attach_worker_process no longer
 
 
 M-05.9 API response consistency: inference submission now reads the durable job record after worker attachment/supervisor startup and returns the actual status and phase, rather than always reporting 'queued' after the job has already been atomically claimed as running (or potentially completed by a fast worker). Commit: d8fee49b134676baecd99260249d2b6376c60d1. No tests run or edited.
+
+
+M-05.9 restart crash-window closure: PersistentWorkerChannel.dispatch accepts a before_send callback and fails closed if PID/identity persistence fails; API inference submission now transactionally attaches a verified PID + process identity before writing the executable job command to the warm worker. The API restart reaper can now safely interrupt an inference claim with no persisted PID, because the command is not sent until after attachment; it still requires exact process identity loss before retiring claims with a PID. This closes the previously unsafe claim→spawn→send→attach window without age-based recovery. Commits: 308b703e71fa5b150fdbd8c64637407a8f701f13, c84a82b1942af42a67ef94a8b951ad7736e3929b, abfb68e10d491eb4f8fb95f1939f0d692d789a61, 7b664650df950572f179a811803401622e01787. No tests run or edited.
