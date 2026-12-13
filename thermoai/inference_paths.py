@@ -30,7 +30,7 @@ def discover_raw_image_paths(folder_value: str | Path | None) -> list[Path]:
         ]
         for filename in filenames:
             candidate = current_path / filename
-            if is_link_or_reparse_point(candidate) or candidate.suffix.lower() not in SUPPORTED_RAW_IMAGE_SUFFIXES:
+            if candidate.suffix.lower() not in SUPPORTED_RAW_IMAGE_SUFFIXES or not is_regular_nonsymlink_file(candidate):
                 continue
             try:
                 resolved = candidate.resolve(strict=True)
@@ -39,7 +39,7 @@ def discover_raw_image_paths(folder_value: str | Path | None) -> list[Path]:
                 continue
             if is_regular_nonsymlink_file(resolved):
                 files.append(resolved)
-    files.sort(key=lambda item: str(item).casefold())
+    files.sort(key=lambda item: (str(item).casefold(), str(item)))
     if not files:
         raise ValueError(f"No supported thermal images were found in: {folder}")
     return files
