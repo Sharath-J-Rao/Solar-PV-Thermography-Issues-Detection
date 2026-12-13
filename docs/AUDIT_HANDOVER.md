@@ -51,3 +51,6 @@ New implementations: 12. Audit findings addressed or already fixed: B-01 through
 
 ## Next
 Scheduled test run overdue (not executed); PID presentation alias committed; next B-17 after remaining B-16 validation; B-16 runtime validation and large JPEG dimension limits remain.
+
+### Updated audit PDF checkpoint
+Solar PV Codebase Deep Audit Report (1).pdf, audited v2.1.10.69.4, pages 6–7: next findings are F-01 to F-06, not B-17. F-01 authenticated image fetch and download handling implemented; hosted downloads buffer blobs, and runtime validation remains pending. Next F-02 chunked upload UI. Preserve desktop behavior and 640x512 user-selected default. No tests executed in this change.
