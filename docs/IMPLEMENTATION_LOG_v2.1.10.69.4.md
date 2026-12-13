@@ -76,3 +76,6 @@ This log is maintained in the repository and the key entries are also reported i
 
 ## B-12 — Training resolution defaults
 - Replace hardcoded 512×640 request defaults with optional dimensions; worker resolves omissions from GENERAL.TileProfile (width×height). Explicit dimensions retained. Static review only; inspect other schema consumers at scheduled validation.
+
+## B-13 — Read-only inspector
+- Opening datasets no longer invokes destructive cleanup. Existing invalid-label flags remain. Normalize high-bit-depth grayscale previews using shared contrast range. Explicit save behavior unchanged. Test milestone due.

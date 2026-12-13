@@ -1,9 +1,7 @@
 """Label Inspector backend: browse a YOLO-OBB dataset and edit its label files safely.
 
 Label lines are ``class x1 y1 x2 y2 x3 y3 x4 y4`` with every coordinate normalised to 0..1.
-Opening a dataset automatically removes rows whose OBB corners fall outside the image and
-backs up original files under ``<root>/_label_backups/<timestamp>/``. Saving user edits uses
-the same backup location and deletes an image if its last annotation is removed.
+Opening a dataset is read-only. Explicit label edits retain the existing backup policy.
 """
 from __future__ import annotations
 
@@ -212,12 +210,9 @@ def build_router(*, allowed_root: str | Path | None = None) -> APIRouter:
             names = _read_names(root)
             display_names = _read_display_names(root, names)
             nc = len(names) or None
-            # Opening an existing dataset performs a one-time, backed-up migration of
-            # OBB rows that extend outside their image. This does not recreate labels.
-            from .label_cleanup import clean_out_of_bounds_pairs
+            # Inspect invalid labels without modifying any source files.
             pairs = scan_dataset(root)
-            cleanup = clean_out_of_bounds_pairs(pairs, root)
-            pairs = [(img, lab) for img, lab in pairs if img.is_file()]
+            cleanup = {}
             items = []
             for i, (img, lab) in enumerate(pairs):
                 n_box = 0
@@ -245,7 +240,18 @@ def build_router(*, allowed_root: str | Path | None = None) -> APIRouter:
 
             with Image.open(p) as im:
                 buf = BytesIO()
-                im.convert("RGB").save(buf, format="PNG")
+                if im.mode in {"I", "F"} or im.mode.startswith("I;16"):
+                    import numpy as np
+                    from .thermal_contrast import estimate_value_range
+                    values = np.asarray(im, dtype=np.float32)
+                    valid = np.isfinite(values)
+                    limits = estimate_value_range(values[valid]) if valid.any() else None
+                    pixels = np.zeros(values.shape, dtype=np.uint8)
+                    if limits is not None and limits[1] > limits[0]:
+                        pixels[valid] = np.clip((values[valid] - limits[0]) * 255.0 / (limits[1] - limits[0]), 0, 255).astype(np.uint8)
+                    Image.fromarray(pixels).convert("RGB").save(buf, format="PNG")
+                else:
+                    im.convert("RGB").save(buf, format="PNG")
             return Response(content=buf.getvalue(), media_type="image/png", headers={"Cache-Control": "no-store"})
         except LabelError as exc:
             raise fail(exc) from exc

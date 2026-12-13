@@ -29,8 +29,10 @@ Audit: `SolarPV_Complete_Code_Audit_v2.1.10.69.4.pdf` (37 findings; user ChatGPT
 
 9. B-12: omitted training dimensions resolve from configured width×height tile profile; explicit dimensions remain authoritative.
 
+10. B-13: read-only label inspector open; invalid labels reported without deleting files; normalize high-bit-depth grayscale previews.
+
 ## Counts
-New implementations: 9. Audit findings addressed or already fixed: B-01 through B-12 (12/37). Test runs during this audit sequence: 0. Test-suite modifications: 0.
+New implementations: 10. Audit findings addressed or already fixed: B-01 through B-13 (13/37). Test runs during this audit sequence: 0. Test-suite modifications: 0.
 
 ## Baseline already fixed (do not redo)
 - B-02: raster reader handles are closed after the executor exits in `inference.py`. Cancellation's 0.5s join needs separate consideration.
@@ -40,4 +42,4 @@ New implementations: 9. Audit findings addressed or already fixed: B-01 through 
 - B-10: existing worker_progress preserves worker PID, process identity, start time and module metadata during model initialization; no duplicate code change required.
 
 ## Next
-B-13: label inspector destructive open and display normalization. After next new implementation, scheduled test run is due.
+Scheduled test run due (10 new implementations); then B-14. PID inference presentation alias and B-15/B-16 pending.
