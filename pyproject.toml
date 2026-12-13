@@ -34,6 +34,7 @@ directml = ["onnxruntime-directml>=1.17"]
 cuda = ["onnxruntime-gpu>=1.17"]
 mcp = ["mcp>=1.28,<2"]  # Official MCP SDK v1 maintenance line supports the app's Python 3.10 minimum.
 test = ["pytest>=8", "httpx>=0.27", "jsonschema>=4.21"]
+runtime = ["httpx>=0.27"]  # Enables live ASGI and hosted-upload smoke acceptance without pytest.
 quality = ["ruff>=0.11,<1", "mypy>=1.15,<2"]
 
 [tool.setuptools.packages.find]
