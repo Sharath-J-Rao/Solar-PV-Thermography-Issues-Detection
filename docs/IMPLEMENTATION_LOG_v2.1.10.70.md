@@ -313,3 +313,6 @@ Inspected the current chunk-upload cross-process lock implementation and its sta
 
 
 **F-05 Co-Pilot detection orchestration:** approval of a start_detection action now switches to Detect & Review, attaches to durable job events on desktop, falls back to authenticated status polling for hosted mode/disconnected streams, and reopens the completed result through the existing historical-run workflow. Failed/cancelled/interrupted terminal states are surfaced without discarding the current review. Commit [8563c3e](https://github.com/Sharath-J-Rao/Solar-PV-Thermography-Issues-Detection/commit/8563c3edeb420997bdf35dc6f7663910df4723ae). No browser runtime or tests executed. Testing checkpoint advances from 11/50 to 12/50.
+
+
+F-05 connected-control follow-up: while Co-Pilot inference is being monitored, the active job ID is now assigned to the Detect & Review cancellation control; cancellation is enabled during monitoring and the control is reset on terminal completion. This keeps cancellation attached to the same persisted job rather than only attaching read-only progress. Commit [4079551](https://github.com/Sharath-J-Rao/Solar-PV-Thermography-Issues-Detection/commit/4079551ee423b0f793cf66af254862a3b8d0b6f1). No browser runtime or tests executed; implementation count remains 12/50.
