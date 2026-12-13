@@ -3080,6 +3080,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 app_home, store, virtual_merge_retention_days=virtual_days,
                 reviewed_zip_retention_days=reviewed_days,
                 copilot_input_retention_days=copilot_days,
+                completed_upload_retention_days=int(os.environ.get("SOLARPV_COMPLETED_UPLOAD_RETENTION_DAYS", "90")),
+                backup_retention_days=int(os.environ.get("SOLARPV_BACKUP_RETENTION_DAYS", "90")),
             )
             logging.info("Managed artifact retention completed: %s", app.state.managed_retention_report)
         except Exception:
