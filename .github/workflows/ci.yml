@@ -46,6 +46,29 @@ jobs:
       - name: Run clean-install deployment preflight on Windows
         if: runner.os == 'Windows'
         run: python deployment_preflight.py --app-root "$env:GITHUB_WORKSPACE" --app-home "$env:RUNNER_TEMP\solarpv-deployment-preflight"
+      - name: Exercise live FastAPI, ASGI replay, upload locking and hosted folder uploads on Windows
+        if: runner.os == 'Windows'
+        run: python deployment_preflight.py --app-root "$env:GITHUB_WORKSPACE" --app-home "$env:RUNNER_TEMP\solarpv-runtime-acceptance" --runtime --json
+      - name: Exercise live FastAPI, ASGI replay, POSIX locking and hosted folder uploads on Linux
+        if: runner.os == 'Linux' && matrix.python-version == '3.10'
+        run: python deployment_preflight.py --app-root "$GITHUB_WORKSPACE" --app-home "$RUNNER_TEMP/solarpv-runtime-acceptance" --runtime --json
+
+  docker-runtime-acceptance:
+    name: Docker hosted runtime and persistent-volume acceptance
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: pip
+      - name: Install hosted runtime dependencies
+        run: python -m pip install -e ".[test,raster,image,inference,mcp,vector]"
+      - name: Verify dependency consistency
+        run: python -m pip check
+      - name: Build and exercise hosted Docker runtime, non-root storage and volume persistence
+        run: python deployment_preflight.py --app-root "$GITHUB_WORKSPACE" --app-home "$RUNNER_TEMP/solarpv-docker-preflight" --docker --json
 
   yolo26-runtime:
     name: Pinned YOLO26-OBB runtime contract
