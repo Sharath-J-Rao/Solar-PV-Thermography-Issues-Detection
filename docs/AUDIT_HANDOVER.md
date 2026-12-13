@@ -234,3 +234,6 @@ v2.1.10.70 — F-03 follow-up: native tile entries now own AbortControllers; LRU
 
 
 F-03 closure follow-up: native dialog close event (including Escape) now invokes ntClearTileCache instead of directly clearing the Map, ensuring pending fetch cancellation and Blob cleanup on implicit closure. Commit d4502d22121906be0a2d981132f8e7a23db4ec46. CI validation pending; no test files modified.
+
+
+F-01 download follow-up: remove direct unauthenticated anchor fallback from downloadProtected so fresh hosted sessions prompt/retry via fetchWithHostedAuth. Desktop downloads now also buffer the response as a Blob, which increases memory use for large ZIPs; streaming download design remains pending. Commit d549ff0db3963a0d96514df354bc01622d35a56c. CI validation pending; no test files modified.
