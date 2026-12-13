@@ -59,7 +59,7 @@ SCHEMA: list[dict[str, Any]] = [
                 F("LR_Final", "LR final (lrf)", "float", 0.01, "Final LR as a fraction of lr0", min=0, max=1, arg="lrf"),
                 F("Workers", "Workers", "int", 0, "Manual DataLoader worker count. Used when AutoWorkers is off.", min=0, max=64, arg="workers"),
                 F("AutoWorkers", "Auto-tune data workers", "bool", True,
-                  "On CUDA, choose a conservative worker count from CPU cores (capped at 4 on Windows) to keep the GPU fed. Turn off to use Workers exactly."),
+                  "On CUDA, choose workers from CPUs available to this process (including container quotas; capped at 4 on Windows). Turn off to use Workers exactly."),
                 F("NBS", "NBS (nominal batch)", "int", 64, "Nominal batch size for loss normalisation", min=1, max=4096, arg="nbs"),
                 F("Cos_LR", "Cosine LR", "bool", False, "Use a cosine LR scheduler", arg="cos_lr"),
             ]},
@@ -110,7 +110,7 @@ SCHEMA: list[dict[str, Any]] = [
                 F("SavePlots", "Save plots", "bool", True, "Save training metric plots to the runs dir", arg="plots"),
                 F("Rect", "Rectangular", "bool", False,
                   "Disabled by default for square 1024x1024 tiles; enable only when the dataset is consistently rectangular", arg="rect"),
-                F("Deterministic", "Deterministic", "bool", True, "Force deterministic CUDA ops", arg="deterministic"),
+                F("Deterministic", "Deterministic", "bool", False, "Off by default for CUDA throughput. Deterministic kernels can be slower; enable only when run-to-run reproducibility is required.", arg="deterministic"),
                 F("Seed", "Random seed", "int", 42, "RNG seed (0 = random each run)", min=0, max=2**31 - 1),
                 F("SavePeriod", "Save period", "int", -1, "Checkpoint every N epochs (-1 = off)", min=-1, max=1000, arg="save_period"),
                 F("TimeLimit", "Time limit (h)", "float", 0.0, "Max training hours (0 = no limit)", min=0, max=1000),
@@ -389,6 +389,27 @@ def resolve_device(value: str) -> str | int | None:
     return value  # "cpu" or "0,1"
 
 
+def _effective_cpu_count() -> int:
+    """Return CPUs available to this process, respecting affinity and quotas."""
+    process_cpu_count = getattr(os, "process_cpu_count", None)
+    if callable(process_cpu_count):
+        try:
+            value = process_cpu_count()
+            if value is not None and int(value) > 0:
+                return int(value)
+        except (OSError, TypeError, ValueError, NotImplementedError):
+            pass
+    affinity = getattr(os, "sched_getaffinity", None)
+    if callable(affinity):
+        try:
+            value = len(affinity(0))
+            if value > 0:
+                return value
+        except (OSError, TypeError, ValueError, NotImplementedError):
+            pass
+    return max(1, int(os.cpu_count() or 1))
+
+
 def resolve_training_workers(
     train: dict[str, Any],
     device: str | int | None,
@@ -396,25 +417,38 @@ def resolve_training_workers(
     cpu_count: int | None = None,
     platform_name: str | None = None,
 ) -> int:
-    """Choose a conservative DataLoader worker count without changing CPU-only runs.
+    """Choose DataLoader workers from CPUs actually available to this process.
 
     ``Workers`` remains an explicit override when ``AutoWorkers`` is disabled. For
-    CUDA runs, auto mode uses half the logical CPU count (bounded to 2..8), with
-    a stricter four-worker cap on Windows to avoid excessive spawned-process RAM
-    use. CPU training keeps the configured value because worker processes can
-    make CPU-only training slower on memory-constrained systems.
+    CUDA runs, auto mode uses roughly half the process-visible CPU count, bounded
+    to 1..8 (and at most four on Windows). ``process_cpu_count`` and CPU affinity
+    are preferred over host-wide ``cpu_count`` so containers and constrained
+    service deployments do not oversubscribe their assigned CPU quota. CPU-only
+    training keeps the configured worker value because additional processes can
+    make CPU-bound runs slower and increase memory use.
     """
     requested = max(0, int(train.get("Workers", 0) or 0))
     if not bool(train.get("AutoWorkers", True)):
         return requested
-    is_cuda = (
-        (isinstance(device, int) and device >= 0)
-        or (isinstance(device, str) and device.strip().casefold() in {"cuda", "0", "1", "0,1"})
-    )
+    # bool is a subclass of int in Python, but it is never a valid device id.
+    # Explicit torch-style strings such as ``cuda:0`` can also be supplied by
+    # saved settings/API clients even though the standard UI offers ``cuda``.
+    if isinstance(device, bool):
+        is_cuda = False
+    elif isinstance(device, int):
+        is_cuda = device >= 0
+    elif isinstance(device, str):
+        normalized_device = device.strip().casefold()
+        is_cuda = (
+            normalized_device in {"cuda", "0", "1", "0,1"}
+            or (normalized_device.startswith("cuda:") and normalized_device[5:].isdigit())
+        )
+    else:
+        is_cuda = getattr(device, "type", None) == "cuda"
     if not is_cuda:
         return requested
-    cores = max(1, int(cpu_count if cpu_count is not None else (os.cpu_count() or 4)))
-    workers = max(2, min(8, cores // 2))
+    cores = max(1, int(cpu_count if cpu_count is not None else _effective_cpu_count()))
+    workers = max(1, min(8, cores // 2))
     platform_value = platform_name if platform_name is not None else os.name
     if str(platform_value).casefold() in {"nt", "windows", "win32"}:
         workers = min(workers, 4)

@@ -33,7 +33,7 @@ The default URL is `http://127.0.0.1:8765`. HTTP is restricted to loopback. Remo
 
 ## Tools and confirmation
 
-Read tools expose API health, project/dataset/job summaries, job progress, and compact inference summaries. Lists are capped at 100 entries; API responses are capped at 2 MiB. Returned summaries omit local file paths, raw detections, and unrecognized fields.
+Read tools expose API health, project/dataset/job summaries, job progress, and compact inference summaries. Lists are capped at 100 entries; MCP request payloads are capped at 1 MiB and API responses at 2 MiB. The HTTP client disables environment proxies and never follows redirects, so a configured bearer token is never forwarded to a redirected origin. Returned summaries omit local file paths, raw detections, and unrecognized fields.
 
 The only mutating tools currently exposed are training start, inference start, and job cancellation. Each uses MCP elicitation to request an explicit user approval from the host. The tool schema has no model-controlled `confirmed` switch. If the MCP client lacks elicitation support, the request fails closed; do not enable mutations in clients that cannot display and collect the approval. No review mutation is exposed because the current API has no sufficiently established review write contract for this bridge.
 
@@ -41,7 +41,7 @@ The bridge forwards requested input paths to the configured SolarPV API, which r
 
 ## Audit and limits
 
-Sanitized action history is appended to `logs/mcp_audit.jsonl` under `SOLARPV_HOME` (or the platform app-data default). It records timestamps, tool/event names, safe resource IDs, status, and outcome; request payloads, filesystem paths, tokens, and response bodies are excluded. This is a single-API bridge and does not add user identity, tenant isolation, or hosted authorization beyond the API's existing controls.
+Sanitized action history is appended to `logs/mcp_audit.jsonl` under `SOLARPV_HOME` (or the platform app-data default). The audit target must be a regular non-linked file; the append path uses no-follow and non-blocking flags where the platform provides them and verifies the opened file identity before writing. It records timestamps, tool/event names, safe resource IDs, status, and outcome; request payloads, filesystem paths, tokens, and response bodies are excluded. This is a single-API bridge and does not add user identity, tenant isolation, or hosted authorization beyond the API's existing controls.
 
 ### Training pause and resume
 

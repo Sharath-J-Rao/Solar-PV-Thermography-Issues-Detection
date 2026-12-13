@@ -16,6 +16,7 @@ services:
       PORT: "8000"
       SOLARPV_API_TOKEN: "${SOLARPV_API_TOKEN:?Set a long random SOLARPV_API_TOKEN in .env}"
       SOLARPV_ALLOWED_HOSTS: "${SOLARPV_ALLOWED_HOSTS:?Set comma-separated hostnames in .env}"
+      SOLARPV_TRUSTED_PROXY_IPS: "${SOLARPV_TRUSTED_PROXY_IPS:-127.0.0.1,::1}"
     volumes:
       - ./solarpv-data:/data
     security_opt:

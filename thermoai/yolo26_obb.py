@@ -523,6 +523,11 @@ class YOLO26OBBAdapter:
         )
 
 
+    def close(self) -> None:
+        """Drop the loaded Ultralytics model so accelerator memory can be reclaimed."""
+        self.model = None
+
+
 def decode_yolo26_obb_onnx_output(
     raw_output: np.ndarray,
     *,

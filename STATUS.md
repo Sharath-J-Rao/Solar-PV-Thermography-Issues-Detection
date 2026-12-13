@@ -1,10 +1,9 @@
-# SolarPV status — v2.1.10.61
+# SolarPV status — 2.1.10.61.1.15
 
-The v2.1.10.61 increment prioritizes training throughput before further roadmap work:
+This is an audit/progress build. Main implementation numbering resumes at v2.1.10.62.
 
-- Removed per-batch CUDA-to-CPU loss synchronization from the live-metrics callback by throttling snapshots to 1.5 seconds and epoch end.
-- Removed per-update `fsync` for transient live dashboard JSON while retaining atomic replacement.
-- Enabled conservative CUDA DataLoader worker auto-tuning by default (2–8 workers, Windows cap 4), with an explicit manual override.
-- Added GPU/runtime/training configuration fields to `run_metadata.json` so a target-machine benchmark can establish whether the RTX 4090 is input-bound or compute-bound.
+Focused validation is recorded in `VALIDATION_v2.1.10.61.1.15.md`. Actual RTX 4090 speedup and solar-defect precision/recall parity remain unmeasured and require target GPU and labelled validation data.
 
-See `TRAINING_PERFORMANCE_DIAGNOSTICS.md`, `RELEASE_NOTES_v2.1.10.61.md`, `IMPLEMENTATION_GAPS_v2.1.10.61.md`, and `VALIDATION_v2.1.10.61.md`. The RTX 4090 benchmark remains unverified because this build environment has CPU-only PyTorch and no Ultralytics installation.
+Per-band GeoTIFF scale/offset tags affect display/inference values but do not prove Celsius calibration; overflowed transformed samples are now invalidated rather than counted as usable pixels.
+
+See `PROGRESS_SNAPSHOT_v2.1.10.61.1.15.md`, `EXPERT_AUDIT_v2.1.10.61.1.15.md`, `RELEASE_NOTES_v2.1.10.61.1.15.md` and `TRAINING_PERFORMANCE_DIAGNOSTICS.md`.

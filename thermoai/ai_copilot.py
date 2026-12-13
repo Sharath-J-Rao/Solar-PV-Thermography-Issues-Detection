@@ -1,13 +1,20 @@
 """Allowlisted AI Co-Pilot tools and short-lived, user-confirmed actions."""
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
+import sqlite3
 import threading
 import time
 import uuid
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
+from .filesystem import is_link_or_reparse_point, is_regular_nonsymlink_file
 from .schemas import ModuleDimensionSet
 from .settings import FIELDS
 
@@ -174,8 +181,177 @@ def tool_arguments(call: dict[str, Any]) -> dict[str, Any]:
     return value
 
 
-def create_pending_action(name: str, arguments: dict[str, Any]) -> str:
+class PendingActionLedger:
+    """Small persistent, atomic ledger for short-lived Co-Pilot approval tokens.
+
+    Only a SHA-256 token digest is stored. The ledger is separate from the core
+    application schema because pending approvals are ephemeral operational state,
+    not durable project or detection data. SQLite transactions make token consume
+    single-use across API processes sharing this application directory.
+    """
+
+    def __init__(self, path: str | Path, *, max_pending: int = 100):
+        self.path = Path(path).expanduser().absolute()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if is_link_or_reparse_point(self.path) or (self.path.exists() and not is_regular_nonsymlink_file(self.path)):
+            raise RuntimeError("Co-Pilot action ledger must be a regular, non-linked file.")
+        if isinstance(max_pending, bool) or not 1 <= int(max_pending) <= 1000:
+            raise ValueError("Pending Co-Pilot action limit must be between 1 and 1000.")
+        self.max_pending = int(max_pending)
+        with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("""CREATE TABLE IF NOT EXISTS pending_actions (
+                token_hash TEXT PRIMARY KEY,
+                conversation_id TEXT NOT NULL,
+                action_name TEXT NOT NULL,
+                arguments_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL
+            )""")
+            columns = {str(row["name"]) for row in conn.execute("PRAGMA table_info(pending_actions)").fetchall()}
+            if "conversation_id" not in columns:
+                # Previously staged approvals had no conversation binding. They
+                # are ephemeral and must not survive this security migration.
+                conn.execute("ALTER TABLE pending_actions ADD COLUMN conversation_id TEXT NOT NULL DEFAULT ''")
+            conn.execute("DELETE FROM pending_actions WHERE conversation_id='' ")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_pending_actions_expiry ON pending_actions(expires_at)")
+            conn.execute(
+                "DELETE FROM pending_actions WHERE expires_at<=?",
+                (datetime.now(timezone.utc).isoformat(timespec="seconds"),),
+            )
+        if os.name != "nt":
+            try:
+                os.chmod(self.path, 0o600)
+            except OSError:
+                pass
+
+    @contextmanager
+    def _connect(self):
+        if is_link_or_reparse_point(self.path) or (self.path.exists() and not is_regular_nonsymlink_file(self.path)):
+            raise RuntimeError("Co-Pilot action ledger path changed to a linked or non-regular file.")
+        conn = sqlite3.connect(self.path, timeout=10.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=10000")
+        try:
+            yield conn
+            if conn.in_transaction:
+                conn.commit()
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def create(self, token_hash: str, name: str, arguments: dict[str, Any], *,
+               conversation_id: str, ttl_seconds: int = 600) -> None:
+        if not re.fullmatch(r"[0-9a-f]{64}", str(token_hash)):
+            raise ValueError("Invalid approval token digest.")
+        conversation_key = _normalized_conversation_id(conversation_id)
+        if conversation_key is None:
+            raise ValueError("A valid Co-Pilot conversation is required for action approval.")
+        action_name = str(name).strip()
+        if not action_name or len(action_name) > 80 or not isinstance(arguments, dict):
+            raise ValueError("Invalid pending Co-Pilot action.")
+        arguments_json = json.dumps(arguments, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+        if len(arguments_json.encode("utf-8")) > 64 * 1024:
+            raise ValueError("Pending Co-Pilot action exceeds the 64 KiB limit.")
+        if isinstance(ttl_seconds, bool) or not 30 <= int(ttl_seconds) <= 900:
+            raise ValueError("Pending Co-Pilot action lifetime must be between 30 and 900 seconds.")
+        now = datetime.now(timezone.utc)
+        created_at = now.isoformat(timespec="seconds")
+        expires_at = (now + timedelta(seconds=int(ttl_seconds))).isoformat(timespec="seconds")
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("DELETE FROM pending_actions WHERE expires_at<=?", (created_at,))
+            conn.execute(
+                "DELETE FROM pending_actions WHERE token_hash IN (SELECT token_hash FROM pending_actions "
+                "ORDER BY created_at ASC LIMIT MAX(0,(SELECT COUNT(*) FROM pending_actions)-?+1))",
+                (self.max_pending,),
+            )
+            conn.execute(
+                "INSERT INTO pending_actions(token_hash,conversation_id,action_name,arguments_json,created_at,expires_at) "
+                "VALUES(?,?,?,?,?,?)",
+                (token_hash, conversation_key, action_name, arguments_json, created_at, expires_at),
+            )
+
+    def consume(self, token_hash: str, *, conversation_id: str) -> tuple[str, dict[str, Any]] | None:
+        conversation_key = _normalized_conversation_id(conversation_id)
+        if conversation_key is None:
+            return None
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT conversation_id,action_name,arguments_json FROM pending_actions "
+                "WHERE token_hash=? AND expires_at>?",
+                (token_hash, now),
+            ).fetchone()
+            if row is None:
+                conn.execute("DELETE FROM pending_actions WHERE token_hash=? OR expires_at<=?", (token_hash, now))
+                return None
+            # A mismatched conversation must not consume the legitimate token;
+            # the correct conversation can still approve or decline it.
+            if str(row["conversation_id"]) != conversation_key:
+                return None
+            conn.execute("DELETE FROM pending_actions WHERE token_hash=?", (token_hash,))
+            try:
+                arguments = json.loads(row["arguments_json"])
+            except (TypeError, ValueError, json.JSONDecodeError):
+                return None
+            if not isinstance(arguments, dict):
+                return None
+            return str(row["action_name"]), arguments
+
+    def discard(self, token_hash: str, *, conversation_id: str) -> bool:
+        conversation_key = _normalized_conversation_id(conversation_id)
+        if conversation_key is None:
+            return False
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            cursor = conn.execute(
+                "DELETE FROM pending_actions WHERE token_hash=? AND conversation_id=?",
+                (token_hash, conversation_key),
+            )
+            return cursor.rowcount > 0
+
+    def protected_attachment_ids(self) -> set[str]:
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        found: set[str] = set()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("DELETE FROM pending_actions WHERE expires_at<=?", (now,))
+            rows = conn.execute("SELECT arguments_json FROM pending_actions WHERE expires_at>?", (now,)).fetchall()
+            for row in rows:
+                try:
+                    arguments = json.loads(row["arguments_json"])
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    continue
+                ids = arguments.get("attachment_ids") if isinstance(arguments, dict) else None
+                if isinstance(ids, list):
+                    found.update(str(value) for value in ids if re.fullmatch(r"[0-9a-f]{32}", str(value)))
+        return found
+
+
+def _normalized_conversation_id(value: str | None) -> str | None:
+    try:
+        return str(uuid.UUID(str(value)))
+    except (TypeError, ValueError, AttributeError):
+        return None
+
+
+def _token_digest(token: str) -> str:
+    return hashlib.sha256(str(token).encode("ascii", errors="strict")).hexdigest()
+
+
+def create_pending_action(name: str, arguments: dict[str, Any], *,
+                          ledger: PendingActionLedger | None = None,
+                          conversation_id: str | None = None) -> str:
     token = uuid.uuid4().hex
+    if ledger is not None:
+        ledger.create(_token_digest(token), name, dict(arguments), conversation_id=str(conversation_id or ""))
+        return token
+    # Backward-compatible in-memory fallback is used by isolated helper tests.
     with _PENDING_LOCK:
         now = time.monotonic()
         for old in [key for key, item in _PENDING.items() if item[0] <= now]:
@@ -184,8 +360,10 @@ def create_pending_action(name: str, arguments: dict[str, Any]) -> str:
     return token
 
 
-def pending_attachment_ids() -> set[str]:
+def pending_attachment_ids(*, ledger: PendingActionLedger | None = None) -> set[str]:
     """Attachment IDs referenced by not-yet-expired staged actions (protected from cleanup)."""
+    if ledger is not None:
+        return ledger.protected_attachment_ids()
     now = time.monotonic()
     found: set[str] = set()
     with _PENDING_LOCK:
@@ -198,13 +376,25 @@ def pending_attachment_ids() -> set[str]:
     return found
 
 
-def discard_pending_action(token: str) -> bool:
-    """Drop a declined pending action immediately so any attachment protection is released."""
+def discard_pending_action(token: str, *, ledger: PendingActionLedger | None = None,
+                           conversation_id: str | None = None) -> bool:
+    """Drop a declined pending action only from the conversation that created it."""
+    if ledger is not None:
+        try:
+            return ledger.discard(_token_digest(token), conversation_id=str(conversation_id or ""))
+        except (UnicodeEncodeError, ValueError):
+            return False
     with _PENDING_LOCK:
         return _PENDING.pop(str(token), None) is not None
 
 
-def consume_pending_action(token: str) -> tuple[str, dict[str, Any]] | None:
+def consume_pending_action(token: str, *, ledger: PendingActionLedger | None = None,
+                           conversation_id: str | None = None) -> tuple[str, dict[str, Any]] | None:
+    if ledger is not None:
+        try:
+            return ledger.consume(_token_digest(token), conversation_id=str(conversation_id or ""))
+        except (UnicodeEncodeError, ValueError):
+            return None
     with _PENDING_LOCK:
         item = _PENDING.pop(str(token), None)
     if item is None or item[0] <= time.monotonic():

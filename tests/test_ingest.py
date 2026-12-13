@@ -43,3 +43,16 @@ def test_unsupported_file_extension_rejected(tmp_path):
     path=tmp_path/'payload.exe'; path.write_bytes(b'MZ')
     with pytest.raises(IngestError,match='Unsupported asset extension'):
         inspect_asset(path)
+
+
+def test_palette_geotiff_is_detected_from_rasterio_enum_name(tmp_path):
+    path = tmp_path / "palette.tif"
+    values = np.zeros((8, 8), dtype=np.uint8)
+    with rasterio.open(
+        path, "w", driver="GTiff", width=8, height=8, count=1, dtype="uint8",
+        crs="EPSG:32643", transform=from_origin(500000, 1500000, 1, 1),
+    ) as dataset:
+        dataset.write_colormap(1, {index: (index, 0, 0, 255) for index in range(256)})
+        dataset.write(values, 1)
+    info = inspect_asset(path, calculate_hash=False)
+    assert any("Palette-indexed raster" in warning for warning in info.warnings)

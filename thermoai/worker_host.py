@@ -8,10 +8,9 @@ from typing import Any
 class HeadlessWorkerHost:
     """Provide application state and route-shaped decorators without an ASGI app.
 
-    Existing execution handlers are still being extracted from ``api.py``. Until
-    that work is complete, the API composition layer can initialize those handlers
-    against this host without importing FastAPI or registering HTTP routes in the
-    child process.
+    Worker execution handlers are composed from framework-independent runners.
+    This host provides only the small application-state surface those runners need;
+    it never constructs FastAPI or registers HTTP routes in a child process.
     """
 
     def __init__(self, version: str) -> None:

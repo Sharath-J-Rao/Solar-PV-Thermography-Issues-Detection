@@ -107,17 +107,23 @@ def _shutdown_runtime(runtime: Any) -> None:
     """Release model/provider resources when the persistent process is exiting."""
     state = getattr(runtime, "state", None)
     cache = getattr(state, "inference_adapter_cache", None)
-    adapter = cache.get("adapter") if isinstance(cache, dict) else None
-    if adapter is not None:
-        for method_name in ("close", "unload", "shutdown"):
-            method = getattr(adapter, method_name, None)
-            if callable(method):
-                try:
-                    method()
-                except Exception:
-                    logging.warning("Inference adapter %s failed during shutdown", method_name, exc_info=True)
-                break
-    if isinstance(cache, dict):
+    if cache is not None and callable(getattr(cache, "close", None)):
+        try:
+            cache.close()
+        except Exception:
+            logging.warning("Inference adapter cache failed during shutdown", exc_info=True)
+    elif isinstance(cache, dict):
+        # Backward-compatible shutdown for mocked/older runtime hosts.
+        adapter = cache.get("adapter")
+        if adapter is not None:
+            for method_name in ("close", "unload", "shutdown"):
+                method = getattr(adapter, method_name, None)
+                if callable(method):
+                    try:
+                        method()
+                    except Exception:
+                        logging.warning("Inference adapter %s failed during shutdown", method_name, exc_info=True)
+                    break
         cache.clear()
     try:
         import gc

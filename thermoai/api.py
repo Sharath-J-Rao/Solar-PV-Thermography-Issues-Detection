@@ -15,12 +15,9 @@ import uuid
 import time
 import asyncio
 import math
-from contextlib import redirect_stdout, redirect_stderr, contextmanager
+from contextlib import asynccontextmanager, redirect_stdout, redirect_stderr, contextmanager
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
-from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
-from starlette.background import BackgroundTask
 from . import __version__
 from .store import SQLiteStore, StoreError, SCHEMA_VERSION, process_identity_for_pid
 from .filesystem import (PathBoundaryError, is_link_or_reparse_point, is_real_directory,
@@ -31,7 +28,6 @@ from .diagnostics import build_support_bundle, configure_app_logging
 from .secret_store import SecretStore
 from .settings import FIELDS, SettingsError, SettingsStore, training_overrides, resolve_training_workers
 from .ui_state import UIStateStore
-from .telemetry import PhaseTelemetry
 from .worker_control import PersistentWorkerChannel
 from .worker_host import HeadlessWorkerHost
 from .training_models import TrainRequest
@@ -106,6 +102,48 @@ def run_native_dialog(kind: str, title: str, initial_dir: str = "", timeout: flo
 
 def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                worker_mode: bool = False) -> FastAPI | HeadlessWorkerHost:
+    # The isolated inference worker composes execution handlers from this module,
+    # but it never serves HTTP. Avoid importing FastAPI/Starlette in that process;
+    # the lightweight stand-ins below exist only so unused route declarations can
+    # be evaluated while the headless host's decorators discard them.
+    if worker_mode:
+        FastAPI = None  # noqa: N806 - mirrors the API factory's conditional dependency
+        Request = Any  # noqa: N806
+
+        class HTTPException(RuntimeError):  # noqa: N818 - headless placeholder only
+            def __init__(self, status_code: int = 500, detail: Any = None, **_kwargs: Any) -> None:
+                super().__init__(str(detail if detail is not None else status_code))
+                self.status_code = status_code
+                self.detail = detail
+
+        def Query(default: Any = None, **_kwargs: Any) -> Any:  # noqa: N802
+            return default
+
+        class _UnusedResponse:
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                raise RuntimeError("HTTP response objects are unavailable in the headless worker.")
+
+        FileResponse = HTMLResponse = Response = StreamingResponse = _UnusedResponse  # noqa: N806
+
+        class BackgroundTask:  # noqa: N818 - headless placeholder only
+            def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+                raise RuntimeError("Background response tasks are unavailable in the headless worker.")
+    else:
+        from fastapi import FastAPI, HTTPException, Query, Request
+        from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
+        from starlette.background import BackgroundTask
+
+    def _bind_fastapi_request_type(handler):
+        """Resolve Request from this factory's local FastAPI import before route registration.
+
+        `from __future__ import annotations` stores local annotation names as strings.
+        FastAPI evaluates those strings against the endpoint module globals, where the
+        lazily imported Request symbol intentionally does not exist (headless workers
+        must not import Starlette). Bind the concrete type on the function first.
+        """
+        handler.__annotations__["request"] = Request
+        return handler
+
     database_input = Path(database_path).expanduser().absolute()
     app_home_input = Path(os.environ.get("SOLARPV_HOME") or database_input.parent).expanduser().absolute()
     if is_link_or_reparse_point(app_home_input):
@@ -159,6 +197,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             raise SettingsError("RunsDir must remain inside the selected installation folder") from exc
 
     store = SQLiteStore(database_path)
+    from .ai_copilot import PendingActionLedger
+    ai_action_ledger = PendingActionLedger(app_home / "ai_pending_actions.sqlite3")
     # Cache validated footprint catalogs across inference and later reviewer edits.
     # File size/mtime fingerprints invalidate changed GeoJSON and Shapefile sidecars.
     module_catalog_cache: dict[tuple[Any, ...], Any] = {}
@@ -197,8 +237,41 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
     recovered_jobs = store.recover_interrupted_jobs() if recover_jobs else 0
     # Temporary compatibility host while worker execution closures are being moved
     # into framework-independent application services. It does not build ASGI routes.
+    @asynccontextmanager
+    async def app_lifespan(live_app):
+        """Own application-level background worker cleanup using FastAPI lifespan."""
+        try:
+            yield
+        finally:
+            stop_event = getattr(live_app.state, "worker_reaper_stop", None)
+            if stop_event is not None:
+                stop_event.set()
+            # Do not let the daemon reaper outlive the application/SQLite store.
+            # Its wait is event-driven; a bounded join also covers an iteration
+            # already inside a DB query without making shutdown unbounded.
+            reaper_thread = getattr(live_app.state, "worker_reaper_thread", None)
+            if isinstance(reaper_thread, threading.Thread) and reaper_thread.is_alive():
+                reaper_thread.join(timeout=4.0)
+                if reaper_thread.is_alive():
+                    logging.getLogger(__name__).warning(
+                        "Worker reaper did not stop within the 4-second shutdown grace period"
+                    )
+            # EOF lets an active persistent inference job finish normally before
+            # the child exits. Cleanup errors must not prevent the ASGI app from
+            # completing shutdown or leave a stale process reference behind.
+            channel = getattr(live_app.state, "inference_worker_channel", None)
+            try:
+                if channel is not None:
+                    channel.stop(grace_seconds=2.0)
+            except Exception:
+                logging.getLogger(__name__).warning(
+                    "Could not stop persistent inference worker cleanly during app shutdown", exc_info=True
+                )
+            finally:
+                live_app.state.inference_worker_process = None
+
     app = (HeadlessWorkerHost(__version__) if worker_mode else
-           FastAPI(title="Solar PV Thermography Detection App", version=__version__))
+           FastAPI(title="Solar PV Thermography Detection App", version=__version__, lifespan=app_lifespan))
     app.state.http_metrics_lock = threading.RLock()
     app.state.http_requests_total = 0
     app.state.http_duration_seconds_sum = 0.0
@@ -286,7 +359,13 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             try:
                 for key, value in request.query_params.multi_items():
                     _validate_user_path(key.casefold(), value)
-                if request.method.upper() in {"POST", "PUT", "PATCH"}:
+                content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().casefold()
+                is_json_body = content_type == "application/json" or content_type.endswith("+json")
+                # Only buffer JSON bodies for hosted path validation. Binary uploads
+                # (GeoTIFF chunks, raw image attachments, etc.) must flow through
+                # Request.stream() to their bounded disk spool; reading them here
+                # would silently reintroduce whole-chunk RAM buffering in hosted mode.
+                if request.method.upper() in {"POST", "PUT", "PATCH"} and is_json_body:
                     body = await request.body()
                     if body:
                         try:
@@ -305,14 +384,27 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         if origin and request.method.upper() in {"POST", "PUT", "PATCH", "DELETE"}:
             try:
                 parsed_origin = urlsplit(origin)
-                origin_port = parsed_origin.port or (443 if parsed_origin.scheme == "https" else 80)
+                origin_scheme = parsed_origin.scheme.casefold()
+                origin_port = parsed_origin.port or (443 if origin_scheme == "https" else 80)
             except ValueError:
-                parsed_origin, origin_port = None, None
+                parsed_origin, origin_scheme, origin_port = None, "", None
             origin_host = parsed_origin.hostname.casefold() if parsed_origin and parsed_origin.hostname else None
-            expected_port = request_port or (443 if request.url.scheme == "https" else 80)
+            request_scheme = str(request.url.scheme or "").casefold()
+            expected_port = request_port or (443 if request_scheme == "https" else 80)
             allowed_origin_host = request_host in ({"127.0.0.1", "localhost", "::1", "testserver"}
                                                    if deploy_mode == "desktop" else hosted_allowed_hosts)
-            if (parsed_origin is None or parsed_origin.scheme not in {"http", "https"}
+            # An origin is the (scheme, host, port) tuple. Checking only host/port
+            # would permit a forged cross-scheme Origin when an explicit port makes
+            # the numeric ports match (for example http://host:443 -> https://host).
+            # Browser Origin values contain no credentials, query, or fragment.
+            origin_shape_valid = bool(
+                parsed_origin is not None
+                and parsed_origin.username is None and parsed_origin.password is None
+                and parsed_origin.path in {"", "/"}
+                and not parsed_origin.query and not parsed_origin.fragment
+            )
+            if (not origin_shape_valid or origin_scheme not in {"http", "https"}
+                    or origin_scheme != request_scheme
                     or not allowed_origin_host or origin_host != request_host or origin_port != expected_port):
                 return Response(content='{"detail":"Cross-origin requests are not permitted."}',
                                 status_code=403, media_type="application/json")
@@ -345,6 +437,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         return response
 
     app.state.store = store
+    app.state.ai_action_ledger = ai_action_ledger
     app.state.recovered_jobs = recovered_jobs
     app.state.home_dir = app_home
     app.state.database_path = database_path
@@ -389,7 +482,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             if not root.is_dir() or is_link_or_reparse_point(app_home / "cache") or is_link_or_reparse_point(root):
                 return
             result = sweep_attachments(root, max_age_seconds=hours * 3600.0, max_total_bytes=cap_mib * 1024 * 1024,
-                                       protect=pending_attachment_ids())
+                                       protect=pending_attachment_ids(ledger=ai_action_ledger))
             if result.removed_attachments:
                 logging.getLogger(__name__).info("Co-Pilot attachment cleanup removed %d item(s), %d bytes",
                                                  result.removed_attachments, result.removed_bytes)
@@ -406,11 +499,28 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
     app.state.training_worker_context = None
     app.state.training_executor = None
     app.state.training_run_lock = threading.Lock()
-    app.state.job_persist_clock = {}
+    try:
+        configured_cancel_grace = float(os.environ.get("SOLARPV_WORKER_CANCEL_GRACE_SECONDS", "120"))
+    except (TypeError, ValueError):
+        configured_cancel_grace = 120.0
+    # Keep the deadline finite and bounded; a minimum of one second still allows
+    # an explicitly configured short grace period in automated recovery checks.
+    app.state.worker_cancel_grace_seconds = max(1.0, min(3600.0, configured_cancel_grace))
+    # Coordinates API-side accelerator reservations with ONNX export. The durable
+    # jobs table remains the cross-process authority once a training/inference job
+    # has been inserted; this lock closes the small check-then-reserve race.
     app.state.detection_run_lock = threading.Lock()
-    app.state.inference_adapter_cache = {"key": None, "adapter": None}
-    app.state.inference_adapter_lock = threading.RLock()
     app.state.onnx_export_lock = threading.Lock()
+
+    @contextmanager
+    def accelerator_dispatch_guard():
+        if not app.state.detection_run_lock.acquire(blocking=False):
+            raise HTTPException(409, "The accelerator is reserved by another start/export operation. Try again shortly.")
+        try:
+            yield
+        finally:
+            app.state.detection_run_lock.release()
+
     active_training = store.get_latest_active_job_status("training")
     if active_training:
         app.state.active_training_job_id = active_training["job_id"]
@@ -578,6 +688,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             raise HTTPException(status_code=500, detail=f"Could not create backup: {exc}") from exc
 
     @app.post("/api/v1/backup/restore")
+    @_bind_fastapi_request_type
     async def restore_application_backup(request: Request) -> dict[str, Any]:
         """Restore a raw ZIP request body after checksum/schema/job-state validation."""
         # A restore while workers are active could replace their durable job database.
@@ -1129,6 +1240,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     @app.get("/api/v1/system/integrations")
+    @_bind_fastapi_request_type
     def integration_status(request: Request) -> dict[str, Any]:
         """Expose safe local setup information for the AI advisor and external MCP host."""
         import importlib.util
@@ -1211,6 +1323,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                             if sessions else "No MCP host session is currently detected.")}
 
     @app.post("/api/v1/train/ai/attachments")
+    @_bind_fastapi_request_type
     async def upload_copilot_attachment(request: Request) -> dict[str, Any]:
         """Stream one image/raster into a private temporary folder for AI review and detection."""
         filename = __import__("urllib.parse", fromlist=["unquote"]).unquote(request.headers.get("x-filename", "")).strip()
@@ -1437,8 +1550,11 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                     value = execute_copilot_read(name, arguments)
                     results.append({"tool": name, "result": value})
                 else:
+                    if conversation_id is None:
+                        raise ValueError("State-changing actions require a saved Co-Pilot conversation. Start a conversation and retry.")
                     inherited_fields = list(arguments.pop("_inherited", []) or [])
-                    token = create_pending_action(name, arguments)
+                    token = create_pending_action(name, arguments, ledger=ai_action_ledger,
+                                                  conversation_id=conversation_id)
                     actions.append({"token": token, "tool": name, "arguments": arguments,
                                     "inherited_fields": inherited_fields,
                                     "summary": copilot_action_summary(name, arguments, inherited_fields)})
@@ -1702,7 +1818,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         from .ai_copilot import consume_pending_action
         if request.confirmed is not True:
             raise HTTPException(status_code=400, detail="Explicit approval is required.")
-        pending = consume_pending_action(request.action_token)
+        pending = consume_pending_action(request.action_token, ledger=ai_action_ledger,
+                                         conversation_id=request.conversation_id)
         if pending is None:
             raise HTTPException(status_code=404, detail="Action expired or was already used. Ask the Co-Pilot again.")
         name, arguments = pending
@@ -1716,7 +1833,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
     @app.post("/api/v1/train/ai/actions/decline")
     def decline_copilot_action_route(request: AICopilotDeclineRequest) -> dict[str, Any]:
         from .ai_copilot import discard_pending_action
-        declined = discard_pending_action(request.action_token)
+        declined = discard_pending_action(request.action_token, ledger=ai_action_ledger,
+                                          conversation_id=request.conversation_id)
         if declined:
             sweep_copilot_attachments(force=True)
         return {"declined": declined}
@@ -1910,7 +2028,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         try:
             project = store.ensure_default_project()
             try:
-                run_id = store.create_training_run_job_if_idle(job_id, project["id"], request.model_dump())
+                with accelerator_dispatch_guard():
+                    run_id = store.create_training_run_job_if_idle(job_id, project["id"], request.model_dump())
             except StoreError as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
             app.state.active_training_job_id = job_id
@@ -1980,14 +2099,13 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 except Exception as attach_error:
                     # A worker whose PID/identity was not saved must not remain orphaned.
                     try:
-                        process.terminate()
-                        process.wait(timeout=10)
+                        from .process_tree import terminate_process_tree
+                        terminate_process_tree(
+                            process, expected_identity=process_identity_for_pid(process.pid),
+                            grace_seconds=2.0, kill_grace_seconds=2.0,
+                        )
                     except Exception:
-                        try:
-                            process.kill()
-                            process.wait(timeout=5)
-                        except Exception:
-                            logging.exception("Could not stop unattached training worker %s", process.pid)
+                        logging.exception("Could not stop unattached training worker %s", process.pid)
                     try:
                         store.update_job(job_id, status="failed", phase="worker_attach_failed",
                                          message="Could not attach the training worker to its persistent job record.",
@@ -2060,14 +2178,13 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         except Exception as exc:
             if process is not None and process.poll() is None:
                 try:
-                    process.terminate()
-                    process.wait(timeout=10)
+                    from .process_tree import terminate_process_tree
+                    terminate_process_tree(
+                        process, expected_identity=process_identity_for_pid(process.pid),
+                        grace_seconds=2.0, kill_grace_seconds=2.0,
+                    )
                 except Exception:
-                    try:
-                        process.kill()
-                        process.wait(timeout=5)
-                    except Exception:
-                        logging.exception("Could not reap failed training worker %s", process.pid)
+                    logging.exception("Could not reap failed training worker %s", process.pid)
             if run_id:
                 try:
                     store.update_job(job_id, status="failed", phase="worker_failed",
@@ -2088,8 +2205,10 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                         logging.warning("Could not clean failed training worker file %s", cleanup_path, exc_info=True)
                 if getattr(app.state, "active_training_job_id", None) == job_id:
                     app.state.active_training_job_id = None
-                    if app.state.training_run_lock.locked():
-                        app.state.training_run_lock.release()
+                # The reservation lock was acquired by this launch attempt even if
+                # it failed before the durable job row existed. Always release it.
+                if app.state.training_run_lock.locked():
+                    app.state.training_run_lock.release()
 
     @app.post("/api/v1/train", status_code=202)
     def start_training(request: TrainRequest) -> dict[str, Any]:
@@ -2119,783 +2238,23 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                     raise HTTPException(status_code=422, detail=str(exc)) from exc
             return launch_training_worker(request)
 
-        # Recovered jobs may contain a request serialized by an earlier release.
-        # Normalize it again before any cache-path validation or trainer setup.
-        request = normalize_legacy_virtual_dataset_request(request)
-        from .yolo26_obb import YOLO26OBBAdapter, YOLO26OBBConfig, YOLO26OBBError
-        from .training import (TrainingDataError, read_run_metrics, prepare_virtual_dataset,
-                               infer_dataset_parent_from_prepared_summary, _safe_yaml_load, _class_names)
-        from .config import class_map_from_names, validate_class_names
+        # The worker execution body is framework-independent. The API retains only
+        # route dispatch and preflight validation; the same runner is composed
+        # directly by run_training_worker.py without constructing this app.
+        from .training_job_runner import execute_training_job
 
-        if not app.state.training_run_lock.acquire(blocking=False):
-            raise HTTPException(status_code=409, detail="A training run is already active. Wait for it to finish before starting another.")
-        run_name = ""
-        log_path: Path | None = None
-        run_dir: Path | None = None
-        virtual_dataset_dir: Path | None = None
-        preview_dataset_dir: Path | None = None
-        virtual_dataset_manifest: dict[str, Any] | None = None
-        lineage_source_records: list[dict[str, Any]] = []
-        auto_clear_dataset_cache = True
-        cache_cleanup: dict[str, Any] = {"enabled": False, "cleared": False}
-        try:
-            worker_context = app.state.training_worker_context
-            training_project = next(
-                (item for item in store.list_projects() if item["id"] == worker_context.get("project_id")), None
-            )
-            if training_project is None:
-                raise StoreError("The training worker project no longer exists")
-            training_run_id = str(worker_context.get("run_id") or "")
-            training_job_id = str(worker_context.get("job_id") or "")
-            persistent_job = store.get_job(training_job_id)
-            if not training_run_id or not persistent_job or persistent_job.get("run_id") != training_run_id:
-                raise StoreError("The training worker context does not match its persistent run/job record")
-            app.state.active_training_job_id = training_job_id
-        except Exception as exc:
-            app.state.training_run_lock.release()
-            raise HTTPException(status_code=500, detail=f"Could not attach to persistent training record: {exc}") from exc
-
-        def cleanup_virtual_dataset_cache() -> dict[str, Any]:
-            """Remove only this request's preview and run-owned virtual datasets."""
-            if not auto_clear_dataset_cache:
-                return {"enabled": False, "cleared": False,
-                        "reason": "Automatic dataset-cache cleanup is disabled in settings."}
-            cache_root = app_home / "cache" / "datasets"
-            cache_root.mkdir(parents=True, exist_ok=True)
-            cache_root = cache_root.resolve(strict=True)
-            targets = []
-            if virtual_dataset_dir is not None:
-                targets.append(("training", virtual_dataset_dir))
-            if preview_dataset_dir is not None and preview_dataset_dir != virtual_dataset_dir:
-                targets.append(("preview", preview_dataset_dir))
-            if not targets:
-                return {"enabled": True, "cleared": False,
-                        "reason": "No generated virtual dataset cache was associated with this run."}
-            cleared: list[str] = []
-            missing: list[str] = []
-            errors: list[str] = []
-            preserved_for_other_jobs: list[str] = []
-            # A preview cache can be referenced by an older queued, interrupted,
-            # or restart-recovered request. Never remove a directory while another
-            # retryable job record still points into it. New requests are normalized
-            # to the original dataset parent, but this protects legacy records too.
-            referenced_by_other_jobs: set[Path] = set()
-            try:
-                other_jobs = store.list_project_records(training_project["id"], "jobs")
-            except Exception:
-                other_jobs = []
-                logging.exception("Could not inspect persisted jobs before dataset-cache cleanup; preserving caches")
-                # Fail closed: cleanup is deferred if reference inspection fails.
-                return {"enabled": True, "cleared": False,
-                        "reason": "Cache cleanup deferred because other persisted job references could not be checked."}
-            for other_job in other_jobs:
-                if str(other_job.get("id") or other_job.get("job_id") or "") == training_job_id:
-                    continue
-                if str(other_job.get("status") or "").casefold() not in {"queued", "running", "cancelling", "interrupted"}:
-                    continue
-                request_data = other_job.get("request") if isinstance(other_job.get("request"), dict) else {}
-                progress_data = other_job.get("progress") if isinstance(other_job.get("progress"), dict) else {}
-                possible_refs = (
-                    request_data.get("prepared_dataset_dir"),
-                    request_data.get("data_yaml"),
-                    progress_data.get("virtual_dataset_dir"),
-                    progress_data.get("virtual_dataset_yaml"),
-                )
-                for raw_ref in possible_refs:
-                    if not raw_ref:
-                        continue
-                    try:
-                        reference = Path(str(raw_ref)).expanduser().resolve()
-                    except (OSError, RuntimeError, ValueError):
-                        continue
-                    ref_dir = reference.parent if reference.name.casefold() == "data.yaml" else reference
-                    if ref_dir.parent == cache_root and ref_dir.name.startswith("virtual_merge_"):
-                        referenced_by_other_jobs.add(ref_dir)
-            for label, raw_target in targets:
-                try:
-                    target = resolve_within_root(
-                        cache_root, raw_target, label=f"{label.title()} virtual dataset", must_exist=False
-                    )
-                except PathBoundaryError as exc:
-                    errors.append(f"{label}: {exc}")
-                    continue
-                if target.parent != cache_root or not target.name.startswith("virtual_merge_"):
-                    errors.append(f"{label}: path is not a direct generated virtual-merge child")
-                    continue
-                if target in referenced_by_other_jobs:
-                    preserved_for_other_jobs.append(str(target))
-                    continue
-                if not target.exists():
-                    missing.append(str(target))
-                    continue
-                try:
-                    shutil.rmtree(target)
-                    cleared.append(str(target))
-                except OSError as cleanup_error:
-                    errors.append(f"{label}: {cleanup_error}")
-            return {
-                "enabled": True,
-                "cleared": bool(cleared),
-                "paths": cleared,
-                "missing_paths": missing,
-                "preserved_for_other_jobs": preserved_for_other_jobs,
-                "reason": "; ".join(errors) if errors else None,
-            }
-
-        def persist_training_dataset_lineage() -> dict[str, Any]:
-            """Link verified source folders, reviewed corrections and negative samples to this run."""
-            linked_sources = 0
-            linked_reviewed = 0
-            linked_negatives = 0
-            source_metadata: list[dict[str, Any]] = []
-            review_root = (app_home / "reviewed_missed_issues" / training_project["id"]).resolve()
-            for source_record in lineage_source_records:
-                source_dir = Path(str(source_record.get("dataset") or "")).expanduser().resolve()
-                source_yaml = Path(str(source_record.get("yaml") or "")).expanduser().resolve()
-                if source_record.get("reviewed_missed_issues"):
-                    # Reuse the existing project-level Reviewed Missed Issues record.
-                    existing = next((item for item in store.list_project_records(training_project["id"], "datasets")
-                                     if Path(str(item.get("path") or "")).resolve() == review_root), None)
-                    review_dataset_id = (str(existing["id"]) if existing else store.register_dataset(
-                        training_project["id"], "Reviewed Missed Issues", review_root,
-                        taxonomy_profile=dataset_class_map.profile,
-                        summary={"kind": "reviewed_missed_issues", "training_only": True},
-                    ))
-                    store.link_run_dataset(
-                        training_run_id, review_dataset_id, role="reviewed_missed_issues",
-                        metadata={"training_only": True, "source_dataset": str(source_dir),
-                                  "source_yaml": str(source_yaml),
-                                  "image_count": int(source_record.get("images", 0) or 0),
-                                  "active_classes": list(source_record.get("active_classes") or [])},
-                    )
-                    linked_reviewed += 1
-                else:
-                    source_dataset_id = store.register_dataset(
-                        training_project["id"], source_dir.name or "Training source dataset", source_dir,
-                        taxonomy_profile=dataset_class_map.profile,
-                        summary={"source_yaml": str(source_yaml),
-                                 "training_only": bool(source_record.get("training_only", False)),
-                                 "split": source_record.get("split"),
-                                 "active_classes": list(source_record.get("active_classes") or []),
-                                 "image_count": int(source_record.get("images", 0) or 0)},
-                    )
-                    store.link_run_dataset(
-                        training_run_id, source_dataset_id, role="source",
-                        metadata={"source_yaml": str(source_yaml), "split": source_record.get("split"),
-                                  "active_classes": list(source_record.get("active_classes") or []),
-                                  "image_count": int(source_record.get("images", 0) or 0)},
-                    )
-                    linked_sources += 1
-                source_metadata.append({"dataset": str(source_dir), "yaml": str(source_yaml),
-                                        "reviewed_missed_issues": bool(source_record.get("reviewed_missed_issues")),
-                                        "split": source_record.get("split")})
-
-            if virtual_dataset_manifest:
-                for negative_source in virtual_dataset_manifest.get("negative_sources") or []:
-                    if not isinstance(negative_source, dict) or not negative_source.get("folder"):
-                        continue
-                    negative_dir = Path(str(negative_source["folder"])).expanduser().resolve()
-                    if not negative_dir.is_dir():
-                        continue
-                    negative_dataset_id = store.register_dataset(
-                        training_project["id"], negative_dir.name or "Negative Samples", negative_dir,
-                        taxonomy_profile=dataset_class_map.profile,
-                        summary={"kind": "negative_samples", "category": negative_source.get("category"),
-                                 "image_count": int(negative_source.get("images", 0) or 0)},
-                    )
-                    store.link_run_dataset(
-                        training_run_id, negative_dataset_id, role="negative_samples",
-                        metadata={"category": negative_source.get("category"),
-                                  "image_count": int(negative_source.get("images", 0) or 0)},
-                    )
-                    linked_negatives += 1
-            return {"source_datasets_linked": linked_sources,
-                    "reviewed_missed_issue_sources_linked": linked_reviewed,
-                    "negative_sample_sources_linked": linked_negatives,
-                    "sources": source_metadata}
-
-        update_training_snapshot(status="preparing", run_name=None, run_dir=None, metrics=None,
-                                 started_utc=None, ended_utc=None, error=None, cache_cleanup=None)
-        try:
-            # New GUI clients submit the durable source parent, never a temporary
-            # virtual_merge data.yaml. Older clients may still submit only the cached
-            # YAML. If that cache has expired, reconstruct the parent from the source
-            # records in the server-generated preparation summary and build a fresh merge.
-            dataset_parent_value = str(request.dataset_parent or "").strip() or None
-            data_yaml_value = str(request.data_yaml or "").strip() or None
-            dataset_summary = request.prepared_dataset_summary or {}
-            if dataset_parent_value and data_yaml_value:
-                raise ValueError("Provide either the real dataset parent folder or a standalone data.yaml, not both")
-            if not dataset_parent_value and not data_yaml_value:
-                raise ValueError("Select the real source dataset parent folder and click Scan & prepare before training")
-            if not dataset_parent_value and data_yaml_value:
-                candidate_yaml = Path(data_yaml_value).expanduser().resolve()
-                if not candidate_yaml.is_file():
-                    raise TrainingDataError(
-                        f"Dataset YAML does not exist: {candidate_yaml}. If this was a prepared virtual merge, "
-                        "rescan the original Datasets parent folder; the app cannot safely infer an unrelated "
-                        "standalone YAML path."
-                    )
-
-            all_saved_settings = settings.get()
-            saved = all_saved_settings["TRAINING"]
-            auto_clear_dataset_cache = bool(
-                all_saved_settings.get("PATHS", {}).get("AutoClearDatasetCacheAfterRun", True)
-            )
-            if request.params:
-                from .settings import coerce
-
-                for key, value in request.params.items():
-                    if key not in FIELDS["TRAINING"]:
-                        raise SettingsError(f"Unknown training setting: {key}")
-                    saved[key] = coerce(FIELDS["TRAINING"][key], value)
-
-            if dataset_parent_value:
-                selected_parent = Path(dataset_parent_value).expanduser().resolve()
-                cache_parent = (app_home / "cache" / "datasets").resolve()
-                is_cache_path = False
-                try:
-                    selected_parent.relative_to(cache_parent)
-                    is_cache_path = True
-                except ValueError:
-                    pass
-                if is_cache_path or selected_parent.name.casefold().startswith("virtual_merge_"):
-                    raise TrainingDataError(
-                        "A temporary virtual_merge cache folder was selected as the dataset source. "
-                        "Select the original Datasets parent folder (for example, Training Data\\Datasets) instead; "
-                        "the app will generate a fresh virtual merge for this run."
-                    )
-                dataset_parent_value = str(selected_parent)
-                # The UI preview is disposable. Validate its path only for cleanup;
-                # training always receives a fresh run-owned virtual dataset.
-                if request.prepared_dataset_dir:
-                    try:
-                        cache_root = app_home / "cache" / "datasets"
-                        cache_root.mkdir(parents=True, exist_ok=True)
-                        cache_root = cache_root.resolve(strict=True)
-                        preview_dataset_dir = resolve_within_root(
-                            cache_root, request.prepared_dataset_dir, label="Prepared preview dataset", must_exist=False
-                        )
-                        if preview_dataset_dir.parent != cache_root or not preview_dataset_dir.name.startswith("virtual_merge_"):
-                            raise TrainingDataError("Prepared preview dataset path is outside the generated dataset cache")
-                        if not preview_dataset_dir.exists():
-                            preview_dataset_dir = None
-                    except PathBoundaryError as exc:
-                        raise TrainingDataError("Prepared preview dataset path is invalid or outside the application cache") from exc
-                include_reviewed = bool(
-                    request.include_reviewed_missed_issues
-                    or dataset_summary.get("reviewed_missed_issues_included", False)
-                )
-                review_yamls = []
-                if include_reviewed:
-                    from .annotation import list_review_dataset_yamls
-                    review_root = app_home / "reviewed_missed_issues" / training_project["id"]
-                    review_yamls = list_review_dataset_yamls(review_root)
-                    if not review_yamls:
-                        raise TrainingDataError(
-                            "Include Reviewed Missed Issues is enabled, but no reviewed missed-issue datasets are available. "
-                            "Save the reviewed corrections first, then scan the dataset again."
-                        )
-                prepared = prepare_virtual_dataset(
-                    dataset_parent_value,
-                    app_home / "cache" / "datasets",
-                    validation_fraction=request.validation_fraction,
-                    seed=request.split_seed,
-                    split_strategy=request.split_strategy,
-                    negative_samples=negative_sample_store().collect_images(),
-                    training_only_yamls=review_yamls,
-                )
-                prepared["reviewed_missed_issues_included"] = bool(review_yamls)
-                prepared["reviewed_missed_issue_dataset_yamls"] = [str(path) for path in review_yamls]
-                data_yaml = Path(prepared["data_yaml"]).resolve()
-                virtual_dataset_dir = Path(prepared["dataset_dir"]).resolve()
-                dataset_summary = prepared
-                # Persist the durable source parent and the job-owned cache path so
-                # diagnostics/recovery never mistake the temporary YAML for source data.
-                current_job = store.get_job(training_job_id) or {}
-                job_progress = dict(current_job.get("progress") or {})
-                job_progress.update({
-                    "dataset_source_parent": str(dataset_parent_value),
-                    "virtual_dataset_dir": str(virtual_dataset_dir),
-                    "virtual_dataset_yaml": str(data_yaml),
-                    "virtual_dataset_owner_job_id": training_job_id,
-                })
-                store.update_job(training_job_id, progress=job_progress,
-                                 phase="dataset_prepared",
-                                 message="Fresh virtual training dataset prepared from the selected source folder.")
-            else:
-                data_yaml = Path(str(data_yaml_value)).expanduser().resolve()
-                if not data_yaml.is_file():
-                    raise TrainingDataError(
-                        f"Standalone dataset YAML does not exist: {data_yaml}. Browse to the original data.yaml or select its dataset parent folder."
-                    )
-                dataset_summary = dataset_summary or {"data_yaml": str(data_yaml), "virtual_merge": False}
-                if request.prepared_dataset_dir:
-                    # Legacy prepared cache path remains supported only while it exists.
-                    try:
-                        cache_root = resolve_within_root(
-                            app_home, Path("cache") / "datasets", label="Dataset cache root", must_exist=True
-                        )
-                        candidate_dir = resolve_within_root(
-                            cache_root, request.prepared_dataset_dir, label="Prepared dataset path", must_exist=True
-                        )
-                        data_yaml = resolve_within_root(
-                            candidate_dir, data_yaml, label="Prepared dataset YAML", must_exist=True
-                        )
-                    except PathBoundaryError as exc:
-                        raise TrainingDataError(
-                            "Prepared virtual dataset cache has expired or is outside the application cache. "
-                            "Select the real dataset parent folder and scan again."
-                        ) from exc
-                    if candidate_dir.parent != cache_root or not candidate_dir.name.startswith("virtual_merge_") or not candidate_dir.is_dir() or not data_yaml.is_file():
-                        raise TrainingDataError("Prepared virtual dataset cache has expired or is invalid; select the real dataset parent and scan again")
-                    virtual_dataset_dir = candidate_dir
-                    dataset_summary.update({"virtual_merge": True, "dataset_dir": str(candidate_dir),
-                                            "data_yaml": str(data_yaml), "positive_source_images_copied": False})
-                else:
-                    # Older callers sometimes sent only the temporary data.yaml, without
-                    # the parent directory field. Recognize an extant app-owned cache so
-                    # its manifest/lineage and run-scoped cleanup are still applied.
-                    try:
-                        cache_root = app_home / "cache" / "datasets"
-                        cache_root.mkdir(parents=True, exist_ok=True)
-                        cache_root = cache_root.resolve(strict=True)
-                        cached_yaml = resolve_within_root(
-                            cache_root, data_yaml, label="Legacy virtual dataset YAML", must_exist=True
-                        )
-                        if (cached_yaml.name.casefold() == "data.yaml"
-                                and cached_yaml.parent.parent == cache_root
-                                and cached_yaml.parent.name.startswith("virtual_merge_")):
-                            virtual_dataset_dir = cached_yaml.parent
-                            dataset_summary.update({"virtual_merge": True,
-                                                     "dataset_dir": str(virtual_dataset_dir),
-                                                     "data_yaml": str(cached_yaml),
-                                                     "positive_source_images_copied": False})
-                            data_yaml = cached_yaml
-                    except PathBoundaryError:
-                        # External standalone YAMLs are intentionally allowed outside the app cache.
-                        pass
-
-            # Record a real split only for application-prepared virtual datasets; an external YAML
-            # may define its own split and must not be mislabeled as image-level or source-folder.
-            split_strategy_used = (
-                str(dataset_summary.get("split_strategy", request.split_strategy))
-                if dataset_summary.get("virtual_merge") else "external_data_yaml"
-            )
-
-            # The virtual dataset manifest is server-generated and stored beside the
-            # validated cached data.yaml. Use it as the source of truth for lineage;
-            # never trust a source-folder list supplied by the browser.
-            if virtual_dataset_dir is not None:
-                manifest_path = resolve_within_root(
-                    virtual_dataset_dir, "dataset_manifest.json",
-                    label="Prepared dataset manifest", must_exist=True,
-                )
-                if manifest_path.is_symlink() or not manifest_path.is_file():
-                    raise TrainingDataError("Prepared virtual dataset manifest is missing or unsafe; scan the dataset again.")
-                try:
-                    virtual_dataset_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError) as exc:
-                    raise TrainingDataError(f"Prepared virtual dataset manifest is invalid: {exc}") from exc
-                if not isinstance(virtual_dataset_manifest, dict) or not isinstance(virtual_dataset_manifest.get("sources"), list):
-                    raise TrainingDataError("Prepared virtual dataset manifest has no valid source lineage list.")
-                lineage_source_records = [item for item in virtual_dataset_manifest["sources"] if isinstance(item, dict)]
-                review_root = (app_home / "reviewed_missed_issues" / training_project["id"]).resolve()
-                for source_record in lineage_source_records:
-                    source_dir = Path(str(source_record.get("dataset") or "")).expanduser().resolve()
-                    source_yaml = Path(str(source_record.get("yaml") or "")).expanduser().resolve()
-                    if not source_dir.is_dir() or not source_yaml.is_file():
-                        raise TrainingDataError(
-                            f"A source dataset referenced by the prepared manifest is missing: {source_record.get('dataset')}"
-                        )
-                    try:
-                        source_yaml.relative_to(source_dir)
-                    except ValueError as exc:
-                        raise TrainingDataError("A source dataset YAML points outside its source dataset folder.") from exc
-                    if source_record.get("reviewed_missed_issues"):
-                        if not source_record.get("training_only"):
-                            raise TrainingDataError("Reviewed Missed Issues must remain training-only and cannot enter validation.")
-                        try:
-                            source_dir.relative_to(review_root)
-                        except ValueError as exc:
-                            raise TrainingDataError("Reviewed Missed Issues source path is outside this project's reviewed dataset folder.") from exc
-                dataset_summary = {
-                    **dataset_summary,
-                    "sources": lineage_source_records,
-                    "reviewed_missed_issues_included": any(bool(item.get("reviewed_missed_issues")) for item in lineage_source_records),
-                    "reviewed_missed_issues_images": int(virtual_dataset_manifest.get("reviewed_missed_issues_images", 0) or 0),
-                    "negative_sources": list(virtual_dataset_manifest.get("negative_sources") or []),
-                }
-
-            # The model output width and class semantics must exactly match the dataset YAML.
-            # Never silently train a 4-class model against the full 41-class QC taxonomy.
-            dataset_config = _safe_yaml_load(data_yaml)
-            if not dataset_summary.get("training_gsd"):
-                from .gsd import load_dataset_gsd, summarize_training_gsd
-                standalone_gsd = load_dataset_gsd(data_yaml, dataset_config)
-                if standalone_gsd:
-                    dataset_summary["training_gsd"] = summarize_training_gsd([
-                        {"dataset_dir": data_yaml.parent, "yaml_path": data_yaml, "gsd": standalone_gsd}
-                    ])
-            dataset_class_names = _class_names(dataset_config, data_yaml)
-            validate_class_names(dataset_class_names, source=f"dataset YAML {data_yaml}")
-            dataset_class_map = class_map_from_names(dataset_class_names)
-
-            over = training_overrides(saved)
-            # Preserve the resolved device even when Resume replaces the ordinary
-            # Ultralytics overrides with its checkpoint-resume argument.
-            training_device = over.get("device", "cpu")
-            effective_workers = resolve_training_workers(saved, training_device)
-            variant = request.variant or saved["Variant"]
-            from .yolo26_obb import SUPPORTED_VARIANTS
-            if variant not in SUPPORTED_VARIANTS:
-                raise YOLO26OBBError(
-                    f"Unsupported model variant {variant!r}. Choose one of: {', '.join(SUPPORTED_VARIANTS)}."
-                )
-            epochs = request.epochs or int(over.get("epochs", saved["Epochs"]))
-            batch = request.batch or int(over.get("batch", saved["Batch"]))
-            over.pop("epochs", None)
-            over.pop("batch", None)
-
-            runs_dir = resolve_configured_runs_dir(saved["RunsDir"])
-            runs_dir.mkdir(parents=True, exist_ok=True)
-            base_name = re.sub(r"[^A-Za-z0-9._-]+", "_", str(saved["RunName"] or "pv_yolo26m_obb"))
-            if base_name == "pv_yolo26m_obb":
-                base_name = f"pv_{variant.replace('-', '_')}"
-            stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
-            resume_dir: Path | None = None
-            if saved["ResumeFromLast"]:
-                candidates = [
-                    item for item in runs_dir.iterdir()
-                    if item.is_dir() and item.name.startswith(base_name)
-                    and (item / "weights" / "last.pt").is_file()
-                ]
-                if not candidates:
-                    raise YOLO26OBBError(
-                        f"Cannot resume: no run beginning '{base_name}' with weights/last.pt was found in {runs_dir}"
-                    )
-                resume_dir = max(candidates, key=lambda item: item.stat().st_mtime)
-                run_name = resume_dir.name
-            else:
-                run_name = f"{base_name}_{stamp}"
-            run_dir = runs_dir / run_name
-            log_dir = app_home / "logs"
-            log_dir.mkdir(parents=True, exist_ok=True)
-            log_path = log_dir / f"training_{run_name}_{stamp}.log"
-
-            weights = None
-            if resume_dir is not None:
-                weights = resume_dir / "weights" / "last.pt"
-                over = {"resume": True}
-            elif saved["FineTune"]:
-                if not saved["BaseModel"]:
-                    raise YOLO26OBBError("Fine-tune is on but no Base model weights file is set")
-                weights = saved["BaseModel"]
-
-            cfg = YOLO26OBBConfig(
-                variant=variant,
-                imgsz=(request.imgsz_h, request.imgsz_w),
-                rect=bool(saved["Rect"]),
-                seed=int(over.get("seed", 42)),
-            )
-            adapter = YOLO26OBBAdapter(
-                cfg,
-                class_map=dataset_class_map,
-                model_yaml_dir=app_home / "cache" / "model_yamls",
-            )
-            adapter.build_model(weights=weights)
-            if weights is not None:
-                checkpoint_names = adapter.class_names
-                if checkpoint_names != dataset_class_names:
-                    raise YOLO26OBBError(
-                        "Selected checkpoint does not match the complete configured QC taxonomy in exact order. "
-                        "Legacy four-class checkpoints and reordered/custom checkpoints are unsupported; "
-                        "train a new model with the v2.1.1 dataset YAML."
-                    )
-            over.pop("rect", None)
-            over.pop("seed", None)
-            over.pop("amp", None)
-            over.pop("workers", None)
-
-            root_logger = logging.getLogger()
-            file_handler = logging.FileHandler(log_path, encoding="utf-8")
-            file_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
-            root_logger.addHandler(file_handler)
-            started_utc = datetime.now(timezone.utc).isoformat(timespec="seconds")
-            hardware_metadata: dict[str, Any] = {}
-            try:
-                import torch
-                hardware_metadata["torch_version"] = str(torch.__version__)
-                hardware_metadata["cuda_runtime_version"] = str(torch.version.cuda or "")
-                hardware_metadata["cuda_available"] = bool(torch.cuda.is_available())
-                if torch.cuda.is_available() and training_device != "cpu":
-                    device_index = int(training_device) if isinstance(training_device, (int, str)) and str(training_device).isdigit() else torch.cuda.current_device()
-                    properties = torch.cuda.get_device_properties(device_index)
-                    hardware_metadata.update({
-                        "gpu_name": str(properties.name),
-                        "gpu_total_memory_bytes": int(properties.total_memory),
-                        "gpu_compute_capability": f"{properties.major}.{properties.minor}",
-                    })
-            except Exception as hardware_exc:
-                hardware_metadata["hardware_probe_error"] = str(hardware_exc)[:400]
-
-            initial_metadata = {
-                **hardware_metadata,
-                "run_name": run_name, "variant": variant, "started_utc": started_utc,
-                "data_yaml": str(data_yaml.resolve()), "dataset_parent": str(dataset_parent_value or ""),
-                "dataset": dataset_summary,
-                "training_gsd": dataset_summary.get("training_gsd"),
-                "epochs_requested": epochs, "batch": batch,
-                "optimizer_requested": str(over.get("optimizer", saved.get("Optimizer", "auto"))),
-                "training_device": str(training_device),
-                "amp_enabled": bool(saved.get("AMP", False)),
-                "workers_effective": int(effective_workers),
-                "workers_auto": bool(saved.get("AutoWorkers", True)),
-                "workers_manual_setting": int(saved.get("Workers", 0) or 0),
-                "deterministic": bool(saved.get("Deterministic", True)),
-                "cache_setting": str(saved.get("Cache", "False")),
-                "split_strategy": split_strategy_used,
-                "image_size_hw": [request.imgsz_h, request.imgsz_w],
-                "class_map_hash": dataset_class_map.hash,
-                "class_map_schema_version": dataset_class_map.schema_version,
-                "class_map_profile": dataset_class_map.profile,
-                "num_classes": len(dataset_class_map.model_by_index),
-                "run_dir": str(run_dir.resolve()),
-                "install_folder": str(app_home), "status": "running",
-            }
-            run_dir.mkdir(parents=True, exist_ok=True)
-            (run_dir / "run_metadata.json").write_text(
-                __import__("json").dumps(initial_metadata, indent=2), encoding="utf-8"
-            )
-            update_training_snapshot(
-                status="running", run_name=run_name, run_dir=str(run_dir.resolve()),
-                started_utc=started_utc, ended_utc=None, error=None,
-                epochs_requested=epochs, variant=variant,
-                auto_clear_dataset_cache=auto_clear_dataset_cache, cache_cleanup=None,
-            )
-            def publish_training_pause_state(state: str) -> None:
-                """Persist cooperative pause acknowledgement from the worker process."""
-                try:
-                    current_job = store.get_job_status(training_job_id)
-                    if not current_job or current_job.get("status") not in {"queued", "running"}:
-                        return
-                    progress = dict(current_job.get("progress") or {})
-                    progress.update({
-                        "pause_state": state,
-                        "pause_updated_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                    })
-                    if state == "paused":
-                        phase, message = "paused", "Training is paused safely between batches."
-                    elif state == "running":
-                        phase, message = "training", "Training resumed after the pause request."
-                    elif state == "cancelling":
-                        phase, message = "cancelling", "Cancellation requested while training was paused."
-                    else:
-                        phase, message = "training_control_error", "A training control signal became unsafe; stopping this run."
-                    store.update_job(training_job_id, phase=phase, message=message, progress=progress)
-                    update_training_snapshot(status=("paused" if state == "paused" else "running"),
-                                             pause_state=state)
-                except Exception:
-                    logging.exception("Could not persist training pause state %s for %s", state, training_job_id)
-
-            try:
-                with log_path.open("a", encoding="utf-8") as log_handle, redirect_stdout(log_handle), redirect_stderr(log_handle):
-                    adapter.train(
-                        data_yaml,
-                        epochs=epochs,
-                        batch=batch,
-                        project=str(runs_dir),
-                        name=run_name,
-                        # run_name contains microseconds and run_dir is pre-created for live metadata.
-                        # exist_ok=True keeps Ultralytics writing to the exact directory polled by the API.
-                        exist_ok=True,
-                        **over,
-                        amp=bool(saved.get("AMP", False)),
-                        workers=effective_workers,
-                        cancel_file=(app.state.training_worker_context or {}).get("cancel_file"),
-                        pause_file=(app.state.training_worker_context or {}).get("pause_file"),
-                        on_pause_state=publish_training_pause_state,
-                    )
-            finally:
-                root_logger.removeHandler(file_handler)
-                file_handler.close()
-
-            run_dir.mkdir(parents=True, exist_ok=True)
-            if log_path.is_file():
-                shutil.copy2(log_path, run_dir / "training.log")
-            cancel_file_value = (app.state.training_worker_context or {}).get("cancel_file")
-            cancellation_requested = bool(cancel_file_value and Path(cancel_file_value).is_file())
-            if cancellation_requested:
-                ended_utc = datetime.now(timezone.utc).isoformat(timespec="seconds")
-                try:
-                    partial_metrics = read_run_metrics(run_dir)
-                except Exception:
-                    partial_metrics = None
-                cache_cleanup = cleanup_virtual_dataset_cache()
-                cancelled_metadata = {**initial_metadata, "ended_utc": ended_utc, "status": "cancelled",
-                                      "cancellation_requested": True, "partial_metrics_available": bool(partial_metrics)}
-                (run_dir / "run_metadata.json").write_text(
-                    __import__("json").dumps(cancelled_metadata, indent=2), encoding="utf-8"
-                )
-                dataset_record_path = request.dataset_parent or str(data_yaml)
-                dataset_id = store.register_dataset(
-                    training_project["id"], Path(dataset_record_path).name or "Training dataset",
-                    dataset_record_path, taxonomy_profile=dataset_class_map.profile,
-                    summary={**dataset_summary, "class_count": len(dataset_class_map.model_by_index),
-                             "class_map_hash": dataset_class_map.hash, "split_strategy": split_strategy_used},
-                )
-                store.link_run_dataset(training_run_id, dataset_id, role="training",
-                                       metadata={"split_strategy": split_strategy_used,
-                                                 "cancelled": True, "data_yaml": str(data_yaml)})
-                dataset_lineage = persist_training_dataset_lineage()
-                cancelled_result = {"status": "cancelled", "run_name": run_name,
-                                    "run_dir": str(run_dir.resolve()), "dataset_id": dataset_id,
-                                    "partial_metrics": partial_metrics, "cache_cleanup": cache_cleanup,
-                                    "dataset_lineage": dataset_lineage,
-                                    "cancellation_requested": True}
-                store.update_job(training_job_id, status="cancelled", phase="cancelled",
-                                 message="Training stopped at a safe batch/epoch boundary.", result=cancelled_result)
-                update_training_snapshot(status="cancelled", run_name=run_name, run_dir=str(run_dir.resolve()),
-                                         ended_utc=ended_utc, metrics=partial_metrics,
-                                         cache_cleanup=cache_cleanup, error=None)
-                return {**cancelled_result, "job_id": training_job_id, "run_id": training_run_id,
-                        "project_id": training_project["id"], "started_utc": started_utc,
-                        "ended_utc": ended_utc}
-            trainer = getattr(adapter.model, "trainer", None)
-            optimizer_object = getattr(trainer, "optimizer", None)
-            # Ultralytics keeps args.optimizer as the requested value (often "auto").
-            # Record the actual instantiated optimizer class instead, including Auto resolution.
-            actual_optimizer = (
-                type(optimizer_object).__name__
-                if optimizer_object is not None
-                else str(over.get("optimizer", saved.get("Optimizer", "auto")))
-            )
-            best_weights = run_dir / "weights" / "best.pt"
-            model_copy = None
-            if best_weights.is_file():
-                models_dir = app_home / "models"
-                models_dir.mkdir(parents=True, exist_ok=True)
-                model_target = models_dir / f"{run_name}_best.pt"
-                shutil.copy2(best_weights, model_target)
-                model_copy = str(model_target.resolve())
-            metadata = {
-                "run_name": run_name,
-                "variant": variant,
-                "started_utc": started_utc,
-                "ended_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                "status": "completed",
-                "data_yaml": str(data_yaml.resolve()),
-                "dataset_parent": str(dataset_parent_value or ""),
-                "model_config_yaml": str(adapter.generated_yaml_path) if adapter.generated_yaml_path else None,
-                "dataset": dataset_summary,
-                "epochs_requested": epochs,
-                "batch": batch,
-                "optimizer_requested": str(over.get("optimizer", saved.get("Optimizer", "auto"))),
-                "optimizer_resolved": actual_optimizer,
-                "split_strategy": split_strategy_used,
-                "image_size_hw": [request.imgsz_h, request.imgsz_w],
-                "num_classes": len(dataset_class_map.model_by_index),
-                "class_map_schema_version": dataset_class_map.schema_version,
-                "class_map_profile": dataset_class_map.profile,
-                "class_map_hash": dataset_class_map.hash,
-                "run_dir": str(run_dir.resolve()),
-                "model_copy": model_copy,
-                "install_folder": str(app_home),
-            }
-            (run_dir / "run_metadata.json").write_text(__import__("json").dumps(metadata, indent=2), encoding="utf-8")
-            metrics = read_run_metrics(run_dir)
-            cache_cleanup = cleanup_virtual_dataset_cache()
-            ended_utc = datetime.now(timezone.utc).isoformat(timespec="seconds")
-            dataset_record_path = request.dataset_parent or str(data_yaml)
-            dataset_id = store.register_dataset(
-                training_project["id"], Path(dataset_record_path).name or "Training dataset",
-                dataset_record_path, taxonomy_profile=dataset_class_map.profile,
-                summary={**dataset_summary, "class_count": len(dataset_class_map.model_by_index),
-                         "class_map_hash": dataset_class_map.hash,
-                         "split_strategy": split_strategy_used},
-            )
-            store.link_run_dataset(
-                training_run_id, dataset_id, role="training",
-                metadata={"split_strategy": split_strategy_used,
-                          "class_map_hash": dataset_class_map.hash,
-                          "data_yaml": str(Path(data_yaml).resolve())},
-            )
-            dataset_lineage = persist_training_dataset_lineage()
-            model_artifact = Path(model_copy) if model_copy else (best_weights if best_weights.is_file() else run_dir / "weights" / "last.pt")
-            model_id = None
-            if model_artifact.is_file():
-                model_id = store.register_model_version(
-                    training_project["id"], model_artifact.stem, model_artifact,
-                    framework="ultralytics-yolo26-obb", variant=variant, dataset_id=dataset_id,
-                    taxonomy_profile=dataset_class_map.profile, class_map_sha256=dataset_class_map.hash,
-                    metadata={"training_run_id": training_run_id, "training_job_id": training_job_id,
-                              "optimizer_requested": str(over.get("optimizer", saved.get("Optimizer", "auto"))),
-                              "optimizer_resolved": actual_optimizer, "split_strategy": split_strategy_used,
-                              "num_classes": len(dataset_class_map.model_by_index),
-                              "training_gsd": dataset_summary.get("training_gsd"),
-                              "run_metadata_path": str((run_dir / "run_metadata.json").resolve())},
-                )
-                store.link_run_model(training_run_id, model_id, output_path=run_dir)
-            training_result = {"run_name": run_name, "run_dir": str(run_dir.resolve()),
-                               "model_id": model_id, "dataset_id": dataset_id,
-                               "model_path": model_copy, "metrics": metrics,
-                               "variant": variant, "optimizer_requested": str(over.get("optimizer", saved.get("Optimizer", "auto"))),
-                               "optimizer_resolved": actual_optimizer, "split_strategy": split_strategy_used,
-                               "dataset_lineage": dataset_lineage}
-            store.update_job(training_job_id, status="completed", phase="completed",
-                             message="Training completed.", result=training_result)
-            update_training_snapshot(
-                status="completed", run_name=run_name, run_dir=str(run_dir.resolve()),
-                ended_utc=ended_utc, metrics=metrics, cache_cleanup=cache_cleanup, error=None,
-            )
-            return {
-                "status": "completed",
-                "run_id": training_run_id,
-                "job_id": training_job_id,
-                "project_id": training_project["id"],
-                "dataset_id": dataset_id,
-                "model_id": model_id,
-                "variant": variant,
-                "optimizer_requested": str(over.get("optimizer", saved.get("Optimizer", "auto"))),
-                "optimizer_resolved": actual_optimizer,
-                "split_strategy": split_strategy_used,
-                "epochs": epochs,
-                "run_name": run_name,
-                "run": str(run_dir.resolve()),
-                "model_path": model_copy,
-                "model_config_yaml": str(adapter.generated_yaml_path) if adapter.generated_yaml_path else None,
-                "log_path": str((run_dir / "training.log").resolve()) if (run_dir / "training.log").is_file() else str(log_path.resolve()),
-                "metrics": metrics,
-                "cache_cleanup": cache_cleanup,
-                "started_utc": started_utc,
-                "ended_utc": ended_utc,
-            }
-        except Exception as exc:
-            cache_cleanup = cleanup_virtual_dataset_cache()
-            update_training_snapshot(
-                status="failed", run_name=run_name or None,
-                run_dir=str(run_dir.resolve()) if run_dir is not None else None,
-                ended_utc=datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                error=f"{type(exc).__name__}: {exc}", cache_cleanup=cache_cleanup,
-            )
-            if log_path is not None:
-                try:
-                    log_path.parent.mkdir(parents=True, exist_ok=True)
-                    with log_path.open("a", encoding="utf-8") as handle:
-                        handle.write(f"\nTRAINING ERROR: {type(exc).__name__}: {exc}\n")
-                except OSError:
-                    logging.warning("Could not append the training failure to log %s", log_path, exc_info=True)
-            try:
-                store.update_job(training_job_id, status="failed", phase="failed",
-                                 message="Training failed.", error={"type": type(exc).__name__, "message": str(exc)})
-            except Exception:
-                logging.exception("Could not persist failed training job %s", training_job_id)
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        finally:
-            if getattr(app.state, "active_training_job_id", None) == training_job_id:
-                app.state.active_training_job_id = None
-            if app.state.training_run_lock.locked():
-                app.state.training_run_lock.release()
+        return execute_training_job(
+            request,
+            host=app,
+            app_home=app_home,
+            settings=settings,
+            store=store,
+            negative_sample_store=negative_sample_store,
+            normalize_legacy_virtual_dataset_request=normalize_legacy_virtual_dataset_request,
+            resolve_configured_runs_dir=resolve_configured_runs_dir,
+            update_training_snapshot=update_training_snapshot,
+            http_exception_cls=HTTPException,
+        )
 
     app.state.start_training_handler = start_training
 
@@ -3158,10 +2517,15 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 if col_off >= dataset.width or row_off >= dataset.height:
                     raise HTTPException(status_code=404, detail="Tile does not intersect the source raster.")
                 window = Window(col_off, row_off, tile_span, tile_span)
+                # Palette rasters store categorical color-table indices, not
+                # continuous measurements. Interpolating index values can create
+                # synthetic palette entries/colors, so always use nearest-neighbor
+                # for palette data and bilinear only for continuous raster bands.
+                tile_resampling = Resampling.nearest if palette_values is not None else Resampling.bilinear
                 data = dataset.read(
                     indexes=list(indexes), window=window,
                     out_shape=(len(indexes), 256, 256),
-                    boundless=True, masked=True, resampling=Resampling.bilinear,
+                    boundless=True, masked=True, resampling=tile_resampling,
                 )
                 dataset_valid = dataset.dataset_mask(
                     window=window, out_shape=(256, 256), boundless=True,
@@ -3225,568 +2589,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             raise HTTPException(status_code=422, detail=f"No supported thermal images were found in: {folder}")
         return files
 
-    def _job_update(job_id: str, **updates: Any) -> None:
-        now = time.time()
-        # Progress events can arrive for every tile. Persist at most once per
-        # second unless a lifecycle transition/result/error needs immediate save.
-        terminal_or_transition = any(k in updates for k in ("status", "result", "error"))
-        last_saved = app.state.job_persist_clock.get(job_id, 0.0)
-        if terminal_or_transition or now - last_saved >= 1.0:
-            persistent = {k: v for k, v in updates.items() if k in {"status", "phase", "message", "progress", "result", "error"}}
-            if persistent:
-                try:
-                    store.update_job(job_id, **persistent)
-                    if updates.get("status") in {"completed", "failed", "cancelled", "interrupted"}:
-                        app.state.job_persist_clock.pop(job_id, None)
-                    else:
-                        app.state.job_persist_clock[job_id] = now
-                except Exception:
-                    logging.exception("Could not persist inference job %s", job_id)
 
-    def _asset_result_payload(asset_number: int, result: Any, class_entries: list[dict[str, Any]], job_id: str) -> dict[str, Any]:
-        detections = []
-        for det_number, detection in enumerate(result.detections, start=1):
-            index = int(detection.class_index)
-            if index < 0 or index >= len(class_entries):
-                raise ValueError(f"Model emitted class index outside the canonical taxonomy: {index}")
-            entry = class_entries[index]
-            source_detection_id = getattr(detection, "source_detection_id", None)
-            detection_id = (
-                f"det-{job_id[:12]}-src-{source_detection_id}"
-                if source_detection_id else f"det-{job_id[:12]}-{asset_number:03d}-{det_number:05d}"
-            )
-            detections.append({
-                "id": detection_id,
-                "source_detection_id": source_detection_id,
-                "source_detection_aliases": list(getattr(detection, "source_detection_aliases", ()) or ()),
-                "source_frame_id": getattr(detection, "source_frame_id", None),
-                "source_frame_aliases": list(getattr(detection, "source_frame_aliases", ()) or ()),
-                "consensus_frame_count": int(getattr(detection, "consensus_frame_count", 0)),
-                "consensus_promoted": bool(getattr(detection, "consensus_promoted", False)),
-                "class_index": index,
-                "class_name": entry["name"],
-                "class_display_name": entry["display_name"],
-                "class_id": int(entry["class_id"]),
-                "confidence": round(float(detection.confidence), 4),
-                "polygon": [[float(x), float(y)] for x, y in detection.polygon],
-                "review_status": "needs_review",
-                "notes": "",
-                "source_id": getattr(detection, "source_id", None),
-                "detection_source": (
-                    "raw_image" if str(getattr(detection, "source_id", "") or "").startswith("raw:")
-                    else "orthomosaic_gap_fill" if getattr(detection, "source_id", None) == "orthomosaic_gap_fill"
-                    else ("raw_image" if str(result.source_type).startswith("raw_image") else "orthomosaic")
-                ),
-                "source_image": (str(getattr(detection, "source_id", "")).split("raw:", 1)[1]
-                                 if str(getattr(detection, "source_id", "") or "").startswith("raw:")
-                                 else (Path(result.asset_path).name if str(result.source_type).startswith("raw_image") else None)),
-            })
-        return {
-            "asset_id": f"asset-{asset_number:03d}",
-            "asset_path": result.asset_path,
-            "asset_name": Path(result.asset_path).name,
-            "label": result.display_name or Path(result.asset_path).name,
-            "source_type": result.source_type,
-            "detail_only": bool(result.detail_only),
-            "registration_status": result.registration_status,
-            "registration_method": result.registration_method,
-            "registration_inliers": int(result.registration_inliers),
-            "registration_matches": int(result.registration_matches),
-            "registration_inlier_ratio": result.registration_inlier_ratio,
-            "registration_error": result.registration_error,
-            "registration_message": result.registration_message,
-            "mapped_detection_count": int(result.mapped_detection_count),
-            "thermal_contrast_profile": __import__("thermoai.thermal_contrast", fromlist=["active_profile_name"]).active_profile_name(),
-            "coordinate_space": result.coordinate_space,
-            "status": result.status,
-            "tile_count": int(result.tile_count),
-            "processed_tile_count": int(result.processed_tile_count),
-            "failed_tile_count": int(result.failed_tile_count),
-            "skipped_nodata_tile_count": int(result.skipped_nodata_tile_count),
-            "processing_unit": result.processing_unit,
-            "anomaly_copy_path": result.anomaly_copy_path,
-            "anomaly_copy_error": result.anomaly_copy_error,
-            "width": result.width,
-            "height": result.height,
-            "crs": result.crs,
-            "transform": list(result.transform) if result.transform else None,
-            "sha256": result.sha256,
-            "error": result.error,
-            "detection_count": len(detections),
-            "detections": detections,
-        }
 
-    def _run_detection_job(job_id: str, request: DetectRequest, mode: Any, raw_paths: list[Path]) -> None:
-        # Only one GPU inference run at a time; avoids simultaneous model loads and VRAM spikes.
-        with app.state.detection_run_lock:
-            try:
-                from .inference import InferenceCancelled
-                existing_job = store.get_job(job_id) or {}
-                worker_progress = dict(existing_job.get("progress") or {})
-                worker_progress.update({"worker_type": "inference_process", "worker_pid": os.getpid(),
-                                        "worker_identity": process_identity_for_pid(os.getpid()),
-                                        "worker_started_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                                        "module_type": request.module_type})
-                if request.module_type == "mixed":
-                    worker_progress["module_type_warning"] = (
-                        "Mixed site selected: detections may vary by module technology; review all findings."
-                    )
-                _job_update(job_id, status="running", phase="validating_input", message="Inference child process started; validating inputs…", progress=worker_progress)
-                from .config import load_class_map
-                from .inference import InferenceConfig, InferenceMode, InferencePipeline
-                from .settings import resolve_device
-                from .yolo26_obb import YOLO26OBBAdapter, YOLO26OBBConfig
-
-                orthomosaic_info = None
-                orthomosaic_error = None
-                if mode != InferenceMode.STANDALONE_THERMAL_BATCH:
-                    _job_update(job_id, phase="inspecting_orthomosaic", message="Inspecting orthomosaic metadata…")
-                    from .ingest import inspect_asset
-                    try:
-                        # Hashing multi-gigabyte rasters is not required for inference.
-                        orthomosaic_info = inspect_asset(request.asset_path, calculate_hash=False)
-                        if orthomosaic_info.kind != "raster":
-                            raise ValueError("The selected orthomosaic is not a readable GeoTIFF raster.")
-                        if not orthomosaic_info.crs or not orthomosaic_info.transform:
-                            raise ValueError("The selected GeoTIFF has no valid CRS/affine transform.")
-                    except Exception as exc:
-                        if mode == InferenceMode.ORTHOMOSAIC_ONLY:
-                            raise ValueError(f"Orthomosaic validation failed: {exc}") from exc
-                        orthomosaic_error = f"Orthomosaic could not be used; raw-folder fallback will run: {exc}"
-                        # Keep any readable raster dimensions for the result preview.
-                        # No CRS is claimed when this validation failed.
-
-                _job_update(job_id, phase="loading_model", message="Loading selected model on configured device…")
-                general = settings.get().get("GENERAL", {})
-                detection_settings = settings.get().get("DETECTION", {})
-                profile = str(general.get("TileProfile", "1024x1024"))
-                try:
-                    tile_width, tile_height = (int(value) for value in profile.split("x", 1))
-                except (TypeError, ValueError):
-                    raise ValueError(f"Invalid saved tile profile: {profile!r}")
-                if tile_width < 64 or tile_height < 64:
-                    raise ValueError(f"Invalid inference tile dimensions: {tile_width}×{tile_height}")
-                overlap = float(general.get("TileOverlapPct", 20)) / 100.0
-                device = resolve_device(str(detection_settings.get("Device", "auto")))
-                max_det = int(detection_settings.get("MaxDetections", 1000))
-                raw_batch_size = int(detection_settings.get("RawBatchSize", 8))
-                raw_workers = int(detection_settings.get("RawLoadWorkers", 4))
-                tile_batch_size = int(detection_settings.get("TileBatchSize", 8))
-                onnx_provider = str(detection_settings.get("Provider", "CPUExecutionProvider"))
-                if max_det < 1:
-                    raise ValueError("Maximum detections per tile must be at least 1")
-                if not 1 <= raw_batch_size <= 32:
-                    raise ValueError("Raw-image GPU batch size must be between 1 and 32")
-                if not 1 <= raw_workers <= 16:
-                    raise ValueError("Raw-image loading workers must be between 1 and 16")
-                if not 1 <= tile_batch_size <= 32:
-                    raise ValueError("Orthomosaic tile batch size must be between 1 and 32")
-                cmap = load_class_map()
-                adapter_key = (
-                    str(Path(request.weights_path).expanduser().resolve()) if request.weights_path else "<default-model>",
-                    (Path(request.weights_path).expanduser().stat().st_mtime_ns,
-                     Path(request.weights_path).expanduser().stat().st_size) if request.weights_path else None,
-                    str(device), tile_height, tile_width, max_det, onnx_provider,
-                )
-                provider_report = None
-                with app.state.inference_adapter_lock:
-                    cache = app.state.inference_adapter_cache
-                    adapter = cache.get("adapter") if cache.get("key") == adapter_key else None
-                    if adapter is None:
-                        model_suffix = Path(request.weights_path).suffix.lower() if request.weights_path else ".pt"
-                        if model_suffix == ".onnx":
-                            from .onnx_detector import ONNXRuntimeOBBAdapter
-                            adapter = ONNXRuntimeOBBAdapter(
-                                request.weights_path, class_map=cmap,
-                                prefer_cuda=str(device).lower() not in {"cpu", "mps"},
-                                execution_provider=onnx_provider,
-                                max_det=max_det,
-                            )
-                            provider_selection = adapter.load()
-                            backend_label = f"ONNX Runtime / {provider_selection.provider}"
-                        elif model_suffix == ".pt":
-                            adapter = YOLO26OBBAdapter(
-                                YOLO26OBBConfig(device=device, max_det=max_det),
-                                class_map=cmap,
-                                model_yaml_dir=app_home / "cache" / "model_yamls",
-                            )
-                            adapter.build_model(weights=request.weights_path)
-                            backend_label = f"PyTorch / Ultralytics ({device})"
-                        else:
-                            raise ValueError("Unsupported model file. Select a YOLO26-OBB .pt checkpoint or a validated 41-class .onnx export.")
-                        app.state.inference_adapter_cache = {"key": adapter_key, "adapter": adapter,
-                                                              "backend": backend_label}
-                    else:
-                        backend_label = cache.get("backend", f"PyTorch / Ultralytics ({device})")
-                    if str(Path(request.weights_path).suffix.lower() if request.weights_path else ".pt") == ".onnx":
-                        selection = getattr(adapter, "provider_selection", None)
-                        if selection is not None:
-                            provider_report = {
-                                "requested_provider": selection.requested_provider,
-                                "selected_provider": selection.provider,
-                                "available_providers": list(selection.available),
-                                "session_providers": list(selection.session_providers),
-                                "fallback_reason": selection.fallback_reason,
-                            }
-
-                worker_progress: dict[str, Any] = {}
-                phase_telemetry = PhaseTelemetry()
-                if provider_report is not None:
-                    worker_progress["onnx_provider"] = provider_report
-                _job_update(
-                    job_id,
-                    progress=dict(worker_progress),
-                    phase="model_ready",
-                    message=(
-                        f"Model ready via {backend_label}; orthomosaic tiles {tile_width}×{tile_height}; "
-                        f"model input {adapter.predict_imgsz[1]}×{adapter.predict_imgsz[0]}; "
-                        f"orthomosaic tile batches {tile_batch_size}; raw-image batches {raw_batch_size} with {raw_workers} CPU loading workers; "
-                        f"module technology {module_type}."
-                        + (f" {module_warning}" if module_warning else "")
-                    ),
-                )
-
-                cancel_path = (app_home / "cache" / "inference_workers" / f"{job_id}.cancel").resolve()
-
-                def cancellation_requested() -> bool:
-                    return cancel_path.is_file()
-
-                def report_progress(event: dict[str, Any]) -> None:
-                    worker_progress.update(event)
-                    worker_progress["stage_telemetry"] = phase_telemetry.observe(event.get("phase"))
-                    worker_progress.update({"worker_type": "inference_process", "worker_pid": os.getpid(),
-                                            "worker_identity": process_identity_for_pid(os.getpid()),
-                                            "cancel_file": str(cancel_path)})
-                    _job_update(job_id, phase=event.get("phase", "processing"),
-                                message=event.get("message", "Processing…"), progress=dict(worker_progress))
-
-                from .inference import filter_detections_for_module_type
-
-                def predict_for_module(tile):
-                    return filter_detections_for_module_type(
-                        adapter.predict(tile, conf=request.conf, iou=request.iou), cmap, module_type
-                    )
-
-                def predict_batch_for_module(images):
-                    return [
-                        filter_detections_for_module_type(detections, cmap, module_type)
-                        for detections in adapter.predict_batch(images, conf=request.conf, iou=request.iou)
-                    ]
-
-                def predict_raw_batch_for_module(images, confidence):
-                    return [
-                        filter_detections_for_module_type(detections, cmap, module_type)
-                        for detections in adapter.predict_batch(images, conf=confidence, iou=request.iou)
-                    ]
-
-                pipeline = InferencePipeline(
-                    predict_for_module,
-                    InferenceConfig(mode=mode, tile_width=tile_width, tile_height=tile_height,
-                                    overlap_fraction=overlap, conf_thresh=request.conf,
-                                    iou_thresh=request.iou, raw_batch_size=raw_batch_size,
-                                    raw_workers=raw_workers, tile_batch_size=tile_batch_size),
-                    progress_callback=report_progress,
-                    batch_detector_fn=predict_batch_for_module,
-                    cancel_check=cancellation_requested,
-                    raw_batch_detector_fn=predict_raw_batch_for_module,
-                )
-                results = []
-                image_source_results = []
-                raw_source_root = Path(request.raw_folder_path).expanduser().resolve() if request.raw_folder_path else None
-                anomaly_output_folder = (raw_source_root.parent / "images detected with anomaly") if raw_source_root else None
-                raw_manifest = None
-                if mode == InferenceMode.ORTHOMOSAIC_ONLY:
-                    # Preflight above has already confirmed raster, CRS and affine transform.
-                    results = [pipeline.run_orthomosaic(request.asset_path, inspection=orthomosaic_info)]
-                elif mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK:
-                    fallback = pipeline.run_orthomosaic_with_raw_fallback(
-                        request.asset_path, raw_paths, batch_id=uuid.uuid4().hex[:12],
-                        orthomosaic_inspection=orthomosaic_info,
-                        orthomosaic_error=orthomosaic_error,
-                        raw_source_root=raw_source_root,
-                        anomaly_output_folder=anomaly_output_folder,
-                        calibration_path=request.calibration_path,
-                        calibration_crs=request.calibration_crs,
-                    )
-                    results = ([fallback["primary_map"]] if fallback.get("primary_map") is not None
-                               else [fallback["orthomosaic"]])
-                    if fallback.get("raw_batch"):
-                        results.extend(fallback["raw_batch"]["results"])
-                        # The image_results collection retains original full-frame
-                        # pixel polygons even where registered map copies are the
-                        # authoritative editable layer in Option 2.
-                        image_source_results = list(fallback["raw_batch"].get("image_results") or [])
-                        raw_manifest = fallback["raw_batch"]["manifest"]
-                elif mode == InferenceMode.STANDALONE_THERMAL_BATCH:
-                    report_progress({"phase": "processing_images", "message": f"Processing {len(raw_paths)} raw images…", "asset_current": 0, "asset_total": len(raw_paths)})
-                    results, raw_manifest = pipeline.run_standalone_batch(
-                        raw_paths, batch_id=uuid.uuid4().hex[:12],
-                        source_root=raw_source_root,
-                        anomaly_output_folder=anomaly_output_folder,
-                    )
-                    image_source_results = list(results)
-                else:
-                    raise ValueError(f"Unsupported inference mode: {mode}")
-
-                stage_telemetry = phase_telemetry.finish()
-                worker_progress["stage_telemetry"] = stage_telemetry
-                _job_update(job_id, progress=dict(worker_progress))
-
-                class_entries = [cmap.model_by_index[i] for i in sorted(cmap.model_by_index)]
-                assets = [_asset_result_payload(i, result, class_entries, job_id) for i, result in enumerate(results, start=1)]
-                # Keep the source-image coordinate records separately from the
-                # fused orthomosaic review layer so the ZIP contains the original
-                # pixel-space polygons even after successful geographic mapping.
-                image_detection_assets = [
-                    _asset_result_payload(100000 + index, result, class_entries, job_id)
-                    for index, result in enumerate(image_source_results, start=1)
-                    if result.detections
-                ]
-                # Map every raw-frame observation identity (including detections
-                # absorbed during cross-frame deduplication) to the canonical
-                # persisted review detection ID. This keeps image ZIP and map
-                # review records traceable to one detection decision.
-                detection_id_by_source_observation: dict[str, str] = {}
-                for map_asset in assets:
-                    for map_detection in map_asset.get("detections") or []:
-                        canonical_id = str(map_detection.get("id") or "")
-                        if not canonical_id:
-                            continue
-                        for observation_id in [map_detection.get("source_detection_id"),
-                                                *(map_detection.get("source_detection_aliases") or [])]:
-                            if observation_id:
-                                detection_id_by_source_observation.setdefault(str(observation_id), canonical_id)
-                for image_asset in image_detection_assets:
-                    for image_detection in image_asset.get("detections") or []:
-                        observation_id = str(image_detection.get("source_detection_id") or "")
-                        canonical_id = detection_id_by_source_observation.get(observation_id)
-                        if canonical_id:
-                            image_detection["id"] = canonical_id
-                            image_detection["canonical_review_detection_id"] = canonical_id
-                        else:
-                            image_detection["canonical_review_detection_id"] = image_detection.get("id")
-
-                # Associate detections only against real module polygons supplied by
-                # the operator. Physical dimensions are never used to fabricate a
-                # footprint or stretch a detector polygon. Raw-frame records inherit
-                # the matched module ID from their canonical map detection.
-                module_association_summaries = []
-                if request.module_footprints_path:
-                    from .module_association import associate_asset_detections
-                    catalog_cache = {}
-                    canonical_module_associations = {}
-                    for map_asset in assets:
-                        if map_asset.get("coordinate_space") != "georeferenced":
-                            continue
-                        target_crs = str(map_asset.get("crs") or "")
-                        if not target_crs:
-                            association_summary = {
-                                "status": "skipped", "reason": "georeferenced_asset_has_no_crs",
-                                "matched": 0, "unmatched": 0, "ambiguous": 0,
-                                "errors": len(map_asset.get("detections") or []),
-                            }
-                            for map_detection in map_asset.get("detections") or []:
-                                map_detection["module_association"] = {
-                                    "state": "error", "reason": "georeferenced_asset_has_no_crs",
-                                    "module_id": None,
-                                }
-                                map_detection["module_id"] = None
-                        else:
-                            try:
-                                if target_crs not in catalog_cache:
-                                    catalog_cache[target_crs] = get_module_catalog(request.module_footprints_path, target_crs)
-                                association_summary = associate_asset_detections(map_asset, catalog_cache[target_crs])
-                            except Exception as association_exc:
-                                # Association is optional and must never discard valid detector results.
-                                reason = f"module_footprint_association_failed: {type(association_exc).__name__}: {association_exc}"
-                                association_summary = {
-                                    "status": "error", "reason": reason,
-                                    "matched": 0, "unmatched": 0, "ambiguous": 0,
-                                    "errors": len(map_asset.get("detections") or []),
-                                    "footprint_source": Path(request.module_footprints_path).name,
-                                    "analysis_crs": target_crs,
-                                }
-                                for map_detection in map_asset.get("detections") or []:
-                                    map_detection["module_association"] = {
-                                        "state": "error", "reason": reason, "module_id": None,
-                                        "footprint_crs": target_crs,
-                                    }
-                                    map_detection["module_id"] = None
-                        association_summary["asset_id"] = map_asset.get("asset_id")
-                        map_asset["module_association"] = association_summary
-                        module_association_summaries.append(association_summary)
-                        for map_detection in map_asset.get("detections") or []:
-                            detection_id = str(map_detection.get("id") or "")
-                            if detection_id:
-                                canonical_module_associations[detection_id] = map_detection.get("module_association")
-                    for image_asset in image_detection_assets:
-                        for image_detection in image_asset.get("detections") or []:
-                            canonical_id = str(image_detection.get("canonical_review_detection_id") or "")
-                            association = canonical_module_associations.get(canonical_id)
-                            if association is not None:
-                                image_detection["module_association"] = dict(association)
-                                image_detection["module_id"] = association.get("module_id")
-                            else:
-                                # An unregistered/raw-only frame has no defensible map-space
-                                # polygon, so explicitly leave its module identity unmatched.
-                                image_detection["module_association"] = {
-                                    "state": "unmatched",
-                                    "reason": "raw_image_has_no_registered_map_detection",
-                                    "module_id": None,
-                                }
-                                image_detection["module_id"] = None
-                    if not module_association_summaries:
-                        module_association_summaries.append({
-                            "status": "skipped", "reason": "no_georeferenced_detection_assets"
-                        })
-                module_dimensions_enabled = bool(request.use_module_dimensions)
-                module_dimension_payload = ([item.normalized_dimensions() for item in request.module_dimensions]
-                                             if module_dimensions_enabled else [])
-                for asset_result in assets:
-                    asset_result["module_dimensions_enabled"] = module_dimensions_enabled
-                    asset_result["module_dimensions"] = module_dimension_payload
-                total_detections = sum(item["detection_count"] for item in assets if not item.get("detail_only"))
-                if mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK and 'fallback' in locals():
-                    # The fused map layer already contains all successfully mapped image detections.
-                    # Count only image detections that could not be mapped in addition to that layer.
-                    primary_map_result = fallback.get("primary_map")
-                    total_detections = (
-                        len(primary_map_result.detections) if primary_map_result is not None else 0
-                    ) + int(fallback.get("unmapped_raw_detection_count", 0))
-                total_tiles = sum(item["tile_count"] for item in assets)
-                errors = [f"{item['asset_name']}: {item['error']}" for item in assets if item.get("error")]
-                coordinate_spaces = sorted({item["coordinate_space"] for item in assets})
-                classes = [{"index": i, "name": entry["name"], "display_name": entry["display_name"],
-                            "class_id": entry["class_id"], "group": entry.get("group", "issues"),
-                            "color": entry.get("color", "#f97316")}
-                           for i, entry in enumerate(class_entries)]
-                completed_result = {"mode": mode.value, "assets": assets, "classes": classes,
-                                    "module_dimensions_enabled": module_dimensions_enabled,
-                                    "multiple_module_dimensions": bool(request.multiple_module_dimensions),
-                                    "module_dimensions": module_dimension_payload,
-                                    "module_footprints_path": request.module_footprints_path,
-                                    "module_association": module_association_summaries,
-                                    "asset_count": len(assets), "tile_count": total_tiles,
-                                    "detection_count": total_detections,
-                                    "coordinate_space": coordinate_spaces[0] if len(coordinate_spaces) == 1 else "mixed",
-                                    "anomaly_output_folder": raw_manifest.get("anomaly_output_folder") if raw_manifest else None,
-                                    "anomaly_image_count": int(raw_manifest.get("anomaly_image_count", 0)) if raw_manifest else 0,
-                                    "anomaly_copy_errors": int(raw_manifest.get("anomaly_copy_errors", 0)) if raw_manifest else 0,
-                                    "raw_image_count": int(raw_manifest.get("raw_image_count", 0)) if raw_manifest else 0,
-                                    "registration": fallback.get("registration") if mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK and 'fallback' in locals() else None,
-                                    "mapped_raw_detection_count": int(fallback.get("mapped_raw_detection_count", 0)) if mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK and 'fallback' in locals() else 0,
-                                    "orthomosaic_gap_fill_count": int(fallback.get("orthomosaic_gap_fill_count", 0)) if mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK and 'fallback' in locals() else 0,
-                                    "orthomosaic_duplicates_suppressed": int(fallback.get("orthomosaic_duplicates_suppressed", 0)) if mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK and 'fallback' in locals() else 0,
-                                    "unmapped_raw_detection_count": int(fallback.get("unmapped_raw_detection_count", 0)) if mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK and 'fallback' in locals() else 0,
-                                    "stage_telemetry": stage_telemetry,
-                                    "error": "; ".join(errors) if errors else None}
-                image_zip_descriptor = None
-                image_zip_error = None
-                image_zip_metadata = {}
-                if image_detection_assets and raw_source_root is not None:
-                    try:
-                        from .export import create_image_detection_zip
-                        from .config import load_class_map
-
-                        requested_base = (Path(request.asset_path).stem if request.asset_path
-                                          else Path(request.raw_folder_path or "thermal_images").name)
-                        safe_base = re.sub(r"[^A-Za-z0-9._ -]+", "_", str(requested_base)).strip(" ._-")[:100]
-                        if not safe_base:
-                            safe_base = "image_detections"
-                        if safe_base.upper() in {"CON", "PRN", "AUX", "NUL",
-                                                  *(f"COM{i}" for i in range(1, 10)),
-                                                  *(f"LPT{i}" for i in range(1, 10))}:
-                            safe_base = "_" + safe_base
-                        job_record = store.get_job(job_id) or {}
-                        project_id = str(job_record.get("project_id") or "")
-                        run_id = str(job_record.get("run_id") or "")
-                        if not run_id:
-                            raise ValueError("The inference job has no persistent run association.")
-                        if not project_id:
-                            raise ValueError("The inference job has no persistent project association.")
-                        export_dir = app_home / "projects" / project_id / "exports"
-                        export_dir.mkdir(parents=True, exist_ok=True)
-                        storage_name = f"{safe_base}_{job_id[:8]}_image_detections.zip"
-                        archive_path = export_dir / storage_name
-                        image_zip_metadata = {
-                            "job_id": job_id, "run_id": run_id, "project_id": project_id,
-                            "archive_root_name": safe_base,
-                            "inference_mode": mode.value,
-                            "source_orthomosaic": Path(request.asset_path).name if request.asset_path else None,
-                            "source_images_folder": raw_source_root.name,
-                            "module_dimensions_enabled": module_dimensions_enabled,
-                            "module_dimensions": module_dimension_payload,
-                            "module_dimension_unit": "m",
-                            "module_footprints_source": Path(request.module_footprints_path).name if request.module_footprints_path else None,
-                            "module_association_enabled": bool(request.module_footprints_path),
-                            "option2_policy": ("raw_image_pixel_detections_preserved; mapped detections also represented in primary map; orthomosaic is gap-fill only"
-                                               if mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK else "standalone raw-image batch"),
-                        }
-                        image_zip_result = create_image_detection_zip(
-                            image_detection_assets, source_root=raw_source_root,
-                            anomaly_output_folder=(raw_manifest or {}).get("anomaly_output_folder"),
-                            output_path=archive_path, archive_root_name=safe_base,
-                            metadata=image_zip_metadata, class_map=load_class_map(),
-                        )
-                        export_id = store.register_export(
-                            project_id, "image_detection_zip", archive_path, run_id=run_id,
-                            job_id=job_id, sha256=image_zip_result["sha256"],
-                            metadata={"file_name": f"{safe_base}.zip",
-                                      "image_count": image_zip_result["image_count"],
-                                      "annotated_image_count": image_zip_result.get("annotated_image_count", 0),
-                                      "metadata_inventory_count": image_zip_result.get("metadata_inventory_count", 0),
-                                      "detection_count": image_zip_result["detection_count"],
-                                      "omitted_image_count": image_zip_result["omitted_image_count"],
-                                      "coordinate_space": "image_pixels", **image_zip_metadata},
-                        )
-                        image_zip_descriptor = {
-                            "export_id": export_id, "file_name": f"{safe_base}.zip",
-                            "storage_name": storage_name,
-                            "download_url": f"/api/v1/detect/{job_id}/export-image-zip",
-                            "image_count": image_zip_result["image_count"],
-                            "annotated_image_count": image_zip_result.get("annotated_image_count", 0),
-                            "metadata_inventory_count": image_zip_result.get("metadata_inventory_count", 0),
-                            "detection_count": image_zip_result["detection_count"],
-                            "omitted_image_count": image_zip_result["omitted_image_count"],
-                            "sha256": image_zip_result["sha256"],
-                            "file_size_bytes": image_zip_result["file_size_bytes"],
-                        }
-                    except Exception as archive_exc:
-                        image_zip_error = f"Image-detection ZIP could not be prepared: {type(archive_exc).__name__}: {archive_exc}"
-                        logging.exception("Could not create image-detection ZIP for inference job %s", job_id)
-                if image_detection_assets and raw_source_root is not None:
-                    # Keep pixel-space evidence and the source root so review edits can
-                    # rebuild the annotated JPEG ZIP instead of leaving a stale first-run archive.
-                    completed_result["image_detection_assets"] = image_detection_assets
-                    completed_result["image_zip_source_root"] = str(raw_source_root)
-                    completed_result["image_zip_metadata"] = image_zip_metadata
-                if image_zip_descriptor is not None:
-                    completed_result["image_detection_zip"] = image_zip_descriptor
-                if image_zip_error:
-                    completed_result["image_detection_zip_error"] = image_zip_error
-                # Save normalized detections before exposing the run as completed.
-                # If persistence fails, the job is marked failed rather than reporting
-                # a completed but unrecorded inference run.
-                persisted_count = store.persist_inference_result(job_id, completed_result)
-                completed_result["persisted_detection_count"] = persisted_count
-
-                # Compact only after successful SQLite persistence. Map-space geometry
-                # remains queryable from indexed detection rows; raw-frame polygons move
-                # to an atomic sidecar with an inline fallback on write failure.
-                from .inference_evidence import compact_inference_result
-                completed_result = compact_inference_result(
-                    completed_result, app_home, str(project_id), job_id
-                )
-                _job_update(job_id, status="completed", phase="completed", message="Inference completed.", result=completed_result)
-                cancel_path.unlink(missing_ok=True)
-            except InferenceCancelled as exc:
-                cancel_file = app_home / "cache" / "inference_workers" / f"{job_id}.cancel"
-                cancel_file.unlink(missing_ok=True)
-                _job_update(job_id, status="cancelled", phase="cancelled", message=str(exc),
-                            error={"type": "cancelled", "message": str(exc)})
-            except Exception as exc:
-                _job_update(job_id, status="failed", phase="failed", message="Inference failed.",
-                            error={"type": type(exc).__name__, "message": str(exc)})
 
     @app.post("/api/v1/model/export-onnx")
     def export_model_onnx(request: ExportONNXRequest) -> dict[str, Any]:
@@ -3833,6 +2637,13 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         created_target = False
         metadata_created = False
         try:
+            active_training = store.get_latest_active_job("training")
+            active_inference = store.get_latest_active_job("inference")
+            if active_training or active_inference:
+                active = active_training or active_inference
+                raise HTTPException(409, detail=(
+                    f"Wait for active {active.get('kind')} job {active.get('job_id')} before exporting ONNX."
+                ))
             from .config import load_class_map
             from .settings import resolve_device
             from .yolo26_obb import YOLO26OBBAdapter, YOLO26OBBConfig, sha256_file
@@ -4050,9 +2861,12 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                           "class_map_sha256": inference_class_map.hash,
                           "class_count": len(inference_class_map.model_by_index),
                           "detection_priority": "raw_image_primary_orthomosaic_gap_fill" if mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK else "single_source"}
-            run_id = store.create_inference_run_job_if_idle(
-                job_id, project["id"], db_mode, model_id, run_config
-            )
+            with accelerator_dispatch_guard():
+                run_id = store.create_inference_run_job_if_idle(
+                    job_id, project["id"], db_mode, model_id, run_config
+                )
+        except HTTPException:
+            raise
         except StoreError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except Exception as exc:
@@ -4072,8 +2886,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                              error={"type": type(exc).__name__, "message": str(exc)})
             raise HTTPException(status_code=500, detail=f"Could not create inference worker log directory: {exc}") from exc
 
-        # The worker is persistent for the lifetime of this API process. Reusing the
-        # child also reuses app.state.inference_adapter_cache, so ONNX/PyTorch model
+        # The worker is persistent for the lifetime of this API process. Its own
+        # framework-independent runtime owns the adapter cache, so ONNX/PyTorch model
         # initialization is paid only for the first job after worker startup.
         worker_log_path = worker_log_dir / "persistent_worker.log"
         if is_link_or_reparse_point(worker_log_path):
@@ -4570,18 +3384,6 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         return payload
 
 
-    from .inference import InferenceMode
-    from .inference_service import InferenceExecutionService
-
-    inference_execution_service = InferenceExecutionService(
-        store=store,
-        request_model=DetectRequest,
-        mode_type=InferenceMode,
-        raw_image_paths=_raw_image_paths,
-        run_detection_job=_run_detection_job,
-    )
-    app.state.inference_service = inference_execution_service
-    app.state.execute_persisted_inference_job = inference_execution_service.execute
     app.state.training_executor = start_training
 
     # Jobs retained across an API restart no longer have their original
@@ -4599,10 +3401,66 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                         if not isinstance(expected_identity, str) or not expected_identity:
                             continue
                         current_identity = process_identity_for_pid(pid)
-                        if current_identity == expected_identity:
-                            continue
                         latest = store.get_job_status(worker["job_id"])
                         if latest is None or latest.get("status") not in {"queued", "running"}:
+                            continue
+
+                        # Cancellation must remain cooperative by default: let the
+                        # worker reach its next safe batch/epoch boundary. If the API
+                        # restarted, this same persisted deadline is enforced by the
+                        # reaper even though the original supervisor thread is gone.
+                        if (worker.get("kind") == "training"
+                                and str(latest.get("phase", "")).casefold() == "cancelling"
+                                and current_identity == expected_identity):
+                            cancel_requested = worker.get("cancel_requested_utc")
+                            try:
+                                requested_at = datetime.fromisoformat(
+                                    str(cancel_requested).replace("Z", "+00:00")
+                                ) if cancel_requested else None
+                                if requested_at is not None and requested_at.tzinfo is None:
+                                    requested_at = requested_at.replace(tzinfo=timezone.utc)
+                            except (TypeError, ValueError):
+                                requested_at = None
+                            grace = float(app.state.worker_cancel_grace_seconds)
+                            elapsed = ((datetime.now(timezone.utc) - requested_at).total_seconds()
+                                       if requested_at is not None else 0.0)
+                            if requested_at is not None and elapsed >= grace:
+                                try:
+                                    from .process_tree import terminate_process_tree
+                                    termination = terminate_process_tree(
+                                        pid, expected_identity=expected_identity,
+                                        grace_seconds=1.0, kill_grace_seconds=2.0,
+                                    )
+                                    if termination.get("verified") and termination.get("terminated"):
+                                        latest_after_stop = store.get_job_status(worker["job_id"])
+                                        if (latest_after_stop is not None
+                                                and latest_after_stop.get("status") in {"queued", "running"}
+                                                and str(latest_after_stop.get("phase", "")).casefold() == "cancelling"):
+                                            progress = dict(latest_after_stop.get("progress") or {})
+                                            progress.update({
+                                                "cancel_timeout_enforced": True,
+                                                "cancel_timeout_seconds": grace,
+                                                "worker_termination": termination,
+                                            })
+                                            store.update_job(
+                                                worker["job_id"], status="cancelled", phase="cancelled_timeout",
+                                                message="Training worker exceeded its cancellation grace period; its process tree was terminated.",
+                                                progress=progress, error=None,
+                                            )
+                                            logging.warning(
+                                                "Terminated retained training worker after cancellation timeout: job=%s pid=%s",
+                                                worker["job_id"], pid,
+                                            )
+                                        continue
+                                    if not termination.get("verified"):
+                                        logging.warning(
+                                            "Skipped cancellation timeout termination for job %s: %s",
+                                            worker["job_id"], termination.get("reason", "identity check failed"),
+                                        )
+                                except Exception:
+                                    logging.exception("Could not enforce training cancellation timeout for job %s", worker["job_id"])
+
+                        if current_identity == expected_identity:
                             continue
                         cancelled = (str(latest.get("phase", "")).casefold() == "cancelling"
                                      or bool(worker.get("cancel_file") and Path(str(worker["cancel_file"])).exists()))
@@ -4655,16 +3513,5 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             # read failure must never prevent the local inspection app from starting.
             app.state.managed_retention_report = {"aborted": True, "removed_count": 0}
             logging.exception("Managed artifact retention failed; existing artifacts were preserved")
-
-    @app.on_event("shutdown")
-    def stop_background_supervisors() -> None:
-        app.state.worker_reaper_stop.set()
-        # Closing stdin sends EOF to the persistent child. If a job is active,
-        # it finishes normally before the child reads EOF and exits; do not hard-kill
-        # a long production inference merely because the API is shutting down.
-        channel = getattr(app.state, "inference_worker_channel", None)
-        if channel is not None:
-            channel.stop(grace_seconds=2.0)
-        app.state.inference_worker_process = None
 
     return app

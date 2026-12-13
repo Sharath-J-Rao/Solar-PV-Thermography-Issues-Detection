@@ -12,30 +12,22 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Run one persisted Solar PV training job")
     parser.add_argument("--context", required=True, help="Application-created JSON worker context")
     args = parser.parse_args()
-    context_path = Path(args.context).expanduser().resolve(strict=True)
+    context_path = Path(args.context).expanduser().absolute()
     context = TrainingWorkerContext.read_file(context_path)
-    database_path = Path(context.database_path).expanduser().resolve()
-    app_home = Path(context.app_home).expanduser().resolve()
+    # Keep the un-resolved lexical path until the runtime can reject symlinks and
+    # Windows reparse points. Resolving here would erase evidence of a redirected
+    # application directory before the security boundary checks run.
+    app_home = Path(context.app_home).expanduser().absolute()
     os.environ["SOLARPV_HOME"] = str(app_home)
-    app_home.mkdir(parents=True, exist_ok=True)
 
-    # The training handler itself remains API-composed until it is extracted.
-    # Keep that unresolved dependency explicit; request validation and worker
-    # lifecycle handling live in framework-independent modules.
-    from thermoai.api import create_app
+    from thermoai.training_worker_runtime import create_training_runtime
 
-    app = create_app(database_path, recover_jobs=False, worker_mode=True)
-    app.state.training_worker_context = context.model_dump()
-    app.state.active_training_job_id = context.job_id
-    executor = app.state.training_executor
-    if not callable(executor):
-        raise RuntimeError("The application did not expose the existing training handler to the worker")
-
+    runtime = create_training_runtime(context)
     return TrainingWorkerService(
         context=context,
         context_path=context_path,
-        store=app.state.store,
-        executor=executor,
+        store=runtime.store,
+        executor=runtime.executor,
     ).run()
 
 

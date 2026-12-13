@@ -4,7 +4,7 @@ import json
 from fastapi.testclient import TestClient
 
 from thermoai.api import create_app
-from thermoai.settings import SettingsStore
+from thermoai.settings import FIELDS, SettingsStore, defaults, training_overrides
 from thermoai.ui_state import UIStateStore
 
 
@@ -133,3 +133,23 @@ def test_ui_state_rejects_non_string_values_without_overwriting_existing_state(t
     else:
         raise AssertionError("Non-string UI-state values must be rejected")
     assert path.read_text(encoding="utf-8") == before
+
+
+def test_new_training_settings_default_to_nondeterministic_for_cuda_throughput() -> None:
+    training = defaults()["TRAINING"]
+    assert training["Deterministic"] is False
+    assert "can be slower" in FIELDS["TRAINING"]["Deterministic"]["hint"]
+
+
+def test_saved_deterministic_preference_is_preserved_across_default_change(tmp_path: Path) -> None:
+    path = tmp_path / "user_settings.json"
+    path.write_text(json.dumps({"TRAINING": {"Deterministic": True}}), encoding="utf-8")
+    assert SettingsStore(path).get()["TRAINING"]["Deterministic"] is True
+
+
+def test_explicit_deterministic_off_is_forwarded_to_ultralytics() -> None:
+    settings = defaults()["TRAINING"]
+    settings["Deterministic"] = False
+    assert training_overrides(settings)["deterministic"] is False
+    settings["Deterministic"] = True
+    assert training_overrides(settings)["deterministic"] is True

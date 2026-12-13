@@ -1737,6 +1737,9 @@ class SQLiteStore:
                 "worker_pid": progress.get("worker_pid"),
                 "worker_identity": progress.get("worker_identity"),
                 "cancel_file": progress.get("cancel_file"),
+                # Keep the persisted cancellation timestamp available to the API
+                # reaper without requiring a second status query for every worker.
+                "cancel_requested_utc": progress.get("cancel_requested_utc"),
             })
         return output
 

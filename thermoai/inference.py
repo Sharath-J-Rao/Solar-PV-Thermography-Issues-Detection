@@ -179,8 +179,36 @@ DetectorFn = Callable[[np.ndarray], list[OBBDetection]]
 ProgressFn = Callable[[dict[str, Any]], None]
 
 
+def _apply_raster_display_scaling(
+    values: np.ndarray,
+    indexes: tuple[int, ...],
+    scales: tuple[float, ...] | list[float],
+    offsets: tuple[float, ...] | list[float],
+) -> np.ndarray:
+    """Apply per-band GeoTIFF scale/offset for display without claiming calibration."""
+    array = np.asarray(values)
+    if array.ndim != 3 or array.shape[0] != len(indexes):
+        raise InferenceError("Raster display samples must have shape (selected_bands, height, width)")
+    try:
+        selected_scales = np.asarray([scales[index - 1] for index in indexes], dtype=np.float64)
+        selected_offsets = np.asarray([offsets[index - 1] for index in indexes], dtype=np.float64)
+    except (IndexError, TypeError, ValueError) as exc:
+        raise InferenceError("Raster band scale/offset metadata does not match the selected bands") from exc
+    if not np.isfinite(selected_scales).all() or not np.isfinite(selected_offsets).all():
+        raise InferenceError("Raster band scale/offset metadata must be finite")
+    if np.all(selected_scales == 1.0) and np.all(selected_offsets == 0.0):
+        return array
+    scaled = array.astype(np.float32, copy=True)
+    with np.errstate(over="ignore", invalid="ignore"):
+        scaled *= selected_scales.astype(np.float32)[:, None, None]
+        scaled += selected_offsets.astype(np.float32)[:, None, None]
+    return scaled
+
+
 @lru_cache(maxsize=32)
-def _cached_raster_display_profile(asset_value: str, mtime_ns: int, size_bytes: int):
+def _cached_raster_display_profile(
+    asset_value: str, mtime_ns: int, ctime_ns: int, size_bytes: int, device_id: int, inode: int
+):
     """Cache stable display bands, palette and asset-wide stretch by file identity."""
     try:
         import rasterio
@@ -190,20 +218,26 @@ def _cached_raster_display_profile(asset_value: str, mtime_ns: int, size_bytes: 
 
     asset = Path(asset_value)
     with rasterio.open(asset) as ds:
-        colorinterp = tuple(str(value).split(".")[-1].casefold() for value in ds.colorinterp)
+        colorinterp = tuple(str(getattr(value, "name", value)).split(".")[-1].casefold() for value in ds.colorinterp)
         is_palette = ds.count == 1 and bool(colorinterp) and colorinterp[0] == "palette"
         indexes = (1,) if ds.count < 3 or is_palette else (1, 2, 3)
         palette_values = None
         if is_palette:
             try:
                 cmap = ds.colormap(1)
-                palette = np.zeros((max(cmap) + 1, 3), dtype=np.uint8)
+                expected_indexes = range(256)
+                if len(cmap) != 256 or any(index not in cmap for index in expected_indexes):
+                    raise InferenceError(
+                        f"Palette-indexed raster {asset.name} does not contain a complete 256-entry colour table"
+                    )
+                palette = np.zeros((256, 3), dtype=np.uint8)
                 for index, color in cmap.items():
                     palette[int(index)] = np.asarray(color[:3], dtype=np.uint8)
                 palette_values = tuple(tuple(int(v) for v in row) for row in palette)
-            except Exception:
-                logging.warning("Could not read palette from %s; using grayscale rendering", asset, exc_info=True)
-                palette_values = None
+            except InferenceError:
+                raise
+            except Exception as exc:
+                raise InferenceError(f"Could not read the embedded palette from {asset.name}: {exc}") from exc
 
         value_range = None
         if not is_palette and any(str(ds.dtypes[i - 1]).lower() not in {"uint8", "int8"} for i in indexes):
@@ -216,7 +250,9 @@ def _cached_raster_display_profile(asset_value: str, mtime_ns: int, size_bytes: 
                     for x_offset in col_offsets:
                         window = Window(x_offset, y_offset, sample_w, sample_h)
                         sample = ds.read(indexes=list(indexes), window=window, masked=True)
-                        values = np.asarray(sample.data, dtype=np.float32)
+                        values = _apply_raster_display_scaling(
+                            np.asarray(sample.data), indexes, ds.scales, ds.offsets
+                        ).astype(np.float32, copy=False)
                         valid = ~np.ma.getmaskarray(sample) & np.isfinite(values)
                         dataset_valid = ds.dataset_mask(window=window) > 0
                         valid &= dataset_valid[None, :, :]
@@ -235,7 +271,10 @@ def get_raster_display_profile(asset: str | Path):
     """Return a cached asset-wide display profile shared by inference, annotation and XYZ tiles."""
     path = Path(asset).expanduser().resolve(strict=True)
     stat = path.stat()
-    return _cached_raster_display_profile(str(path), stat.st_mtime_ns, stat.st_size)
+    return _cached_raster_display_profile(
+        str(path), stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size,
+        int(getattr(stat, "st_dev", 0)), int(getattr(stat, "st_ino", 0)),
+    )
 
 
 @contextmanager
@@ -256,13 +295,18 @@ def _open_asset_window_reader(asset: Path, info):
                     indexed = ds.read(1, window=win, masked=True)
                     values = np.asarray(indexed.data)
                     valid = (~np.ma.getmaskarray(indexed)) & dataset_valid
+                    valid &= _palette_index_valid_mask(values, len(palette_values))
                     rgb = raster_window_to_rgb(values, valid, value_range, palette_values, channel_first=False)
                     rgb_chw = np.moveaxis(rgb, -1, 0)
                     return rgb_chw, np.repeat(valid[None, :, :], 3, axis=0)
                 data = ds.read(indexes=list(indexes), window=win, masked=True)
                 valid = ~np.ma.getmaskarray(data)
                 valid &= dataset_valid[None, :, :]
-                return np.asarray(data.data), valid
+                values = _apply_raster_display_scaling(
+                    np.asarray(data.data), indexes, ds.scales, ds.offsets
+                )
+                valid &= np.isfinite(values)
+                return values, valid
 
             yield read_window, value_range
         return
@@ -366,6 +410,19 @@ def _to_rgb_uint8(
     return result
 
 
+def _palette_index_valid_mask(indexes: np.ndarray, palette_size: int) -> np.ndarray:
+    """Return true only for finite integer indices represented by the palette."""
+    values = np.asarray(indexes)
+    if palette_size < 1:
+        raise InferenceError("Raster color table is empty")
+    try:
+        finite = np.isfinite(values)
+        integral = finite & (values == np.floor(values))
+        return integral & (values >= 0) & (values < palette_size)
+    except (TypeError, ValueError) as exc:
+        raise InferenceError("Palette indices must be finite numeric values") from exc
+
+
 def raster_window_to_rgb(
     arr: np.ndarray,
     valid_mask: np.ndarray | None,
@@ -393,15 +450,18 @@ def raster_window_to_rgb(
         palette = np.asarray(palette_values, dtype=np.uint8)
         if palette.ndim != 2 or palette.shape[1] != 3 or palette.shape[0] == 0:
             raise InferenceError("Raster color table must contain RGB entries")
-        lookup = np.clip(indexes.astype(np.int64), 0, len(palette) - 1)
-        rgb = palette[lookup].copy()
+        valid_indexes = _palette_index_valid_mask(indexes, len(palette))
         if valid_mask is not None:
             mask = np.asarray(valid_mask, dtype=bool)
             if mask.ndim == 3:
                 mask = mask[0] if channel_first else mask[:, :, 0]
             if mask.shape != indexes.shape:
                 raise InferenceError(f"Palette validity mask {mask.shape} does not match raster {indexes.shape}")
-            rgb[~mask] = 0
+            valid_indexes &= mask
+        rgb = np.zeros((*indexes.shape, 3), dtype=np.uint8)
+        if np.any(valid_indexes):
+            lookup = np.asarray(indexes[valid_indexes], dtype=np.int64)
+            rgb[valid_indexes] = palette[lookup]
         return rgb
     return _to_rgb_uint8(values, valid_mask, value_range=value_range, channel_first=channel_first)
 

@@ -3723,7 +3723,8 @@ aiDropzone.addEventListener('click', event => { if (event.target === aiDropzone 
 aiDropzone.addEventListener('dragover', event => { event.preventDefault(); aiDropzone.classList.add('dragover'); });
 aiDropzone.addEventListener('dragleave', () => aiDropzone.classList.remove('dragover'));
 aiDropzone.addEventListener('drop', event => { event.preventDefault(); aiDropzone.classList.remove('dragover'); uploadAIAttachments(event.dataTransfer.files); });
-function addCopilotAction(action) {
+function addCopilotAction(action, conversationId) {
+  const actionConversationId = conversationId || aiConversationId;
   const card = document.createElement('div'); card.className = 'cardx'; card.style.margin = '6px 0';
   const title = document.createElement('b'); title.textContent = action.summary || 'SolarPV action needs approval'; card.appendChild(title);
   if (Array.isArray(action.inherited_fields) && action.inherited_fields.length) {
@@ -3737,7 +3738,7 @@ function addCopilotAction(action) {
   approve.onclick = async () => {
     approve.disabled = true; decline.disabled = true; approve.textContent = 'Running…';
     try {
-      const result = await post('/api/v1/train/ai/actions/execute', {action_token: action.token, confirmed: true});
+      const result = await post('/api/v1/train/ai/actions/execute', {action_token: action.token, conversation_id: actionConversationId, confirmed: true});
       if (action.tool === 'change_setting' && typeof loadSettings === 'function') loadSettings().catch(() => {});
       addAIChatMessage('assistant', action.tool + ' result: ' + JSON.stringify(result.result));
       aiChatHistory.push({role:'assistant',content:action.tool + ' result: ' + JSON.stringify(result.result)});
@@ -3748,7 +3749,7 @@ function addCopilotAction(action) {
     } catch (error) { addAIChatMessage('assistant', error.message, true); approve.disabled = false; decline.disabled = false; approve.textContent = 'Approve and run'; }
   };
   decline.onclick = () => {
-    if (action && action.token) post('/api/v1/train/ai/actions/decline', {action_token: action.token}).catch(() => {});
+    if (action && action.token) post('/api/v1/train/ai/actions/decline', {action_token: action.token, conversation_id: actionConversationId}).catch(() => {});
     card.remove(); addAIChatMessage('assistant', 'Action declined; no change was made.');
   };
   controls.append(approve, decline); card.appendChild(controls); $('aiTranscript').appendChild(card);
@@ -3808,7 +3809,7 @@ async function sendAIChat() {
       else if (!reply || line !== reply) addAIChatMessage('assistant', line);
       aiChatHistory.push({role:'assistant',content:line});
     }
-    for (const action of (result.pending_actions || [])) addCopilotAction(action);
+    for (const action of (result.pending_actions || [])) addCopilotAction(action, result.conversation_id);
     if (result.fallback_used) toast('Primary provider unavailable; used configured fallback provider ' + result.provider + '.', 'warn', 6500);
   } catch (error) { addAIChatMessage('assistant', error.message, true); }
   finally { button.disabled = false; input.focus(); }

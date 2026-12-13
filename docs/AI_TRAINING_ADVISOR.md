@@ -40,3 +40,8 @@ Example request body for step 4:
 ```
 
 The AI Co-Pilot workspace includes text-only chat and a training recommendation panel over this API. Chat messages are sent to the configured provider and cannot invoke tools. AI services are optional and need a valid provider key/model to return recommendations.
+
+
+### Conversation-bound action approvals
+
+State-changing Co-Pilot proposals are tied to the browser-local conversation UUID that created them. Approve and decline actions must submit that same conversation ID; a cross-thread request is rejected without consuming the real pending token. This prevents accidental cross-conversation token use but is not an authentication or RBAC mechanism.

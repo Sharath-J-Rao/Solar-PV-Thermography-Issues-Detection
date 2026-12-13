@@ -1,25 +1,37 @@
-# Solar PV Thermography Detection App v2.1.10.61
+# Solar PV Thermography Detection App v2.1.10.61.1.15 — Audit Progress Build
 
-**Stabilized source release.** The Windows setup flow installs base application requirements automatically.
+**Progress snapshot, not a main feature release.** Audit/progress builds use `2.1.10.61.1.x`; main implementation numbering resumes at `2.1.10.62`.
 
-## Install and start training
+## Included progress to date
 
-1. Extract this ZIP.
-2. Run `Launch_Solar_PV_Thermography_Detection_App.bat`; it creates/reuses the private environment at `<application-folder>\venv`, installs base requirements, and runs deployment preflight. Pip downloads/build wheels are cached in `<application-folder>\cache\pip`, both under the permanent application folder.
-3. To train, run `Install_Training_Components.bat`. It selects CUDA PyTorch for a supported NVIDIA driver or CPU PyTorch otherwise, then installs ONNX and pinned Ultralytics into the same environment.
-4. To enable MCP, run `Install_MCP_Components.bat`; it installs the MCP SDK into that same persistent private environment. Restart the external MCP host after copying its configuration from the AI Co-Pilot tab.
-5. Restart the app and follow [TRAINING_QUICKSTART.md](TRAINING_QUICKSTART.md).
+- Training live-metrics synchronization and CUDA DataLoader worker-selection efficiency improvements.
+- New-install training defaults avoid forcing deterministic CUDA kernels; existing saved settings are preserved and surfaced in logs/metadata.
+- RAM-aware prefetch limits for the custom OBB trainer, supporting square and rectangular image sizes with native Windows/POSIX RAM probes and Linux cgroup limits; psutil is optional.
+- Framework-independent training and inference worker runtimes, with confined worker context/database/cleanup paths.
+- Persistent, single-use Co-Pilot approvals bound to the originating browser conversation; this is not user authentication/RBAC.
+- MCP transport hardening and backup/restore/API request-injection repairs.
+- Coordinated training/inference/ONNX accelerator reservations.
+- Hosted large-GeoTIFF chunk resumability, disk admission/rechecks, cross-process local-filesystem locks, disk-backed spooling and bounded concurrent streams.
+- Worker process-tree termination requires verified creation identity and rechecks identity before force escalation.
+- Hosted security middleware inspects only JSON request bodies for path fields; binary chunk and image uploads remain streamed rather than prebuffered in RAM.
+- Browser write Origin checks compare scheme, host and effective port; malformed origins are rejected and forwarded headers are trusted only from configured proxy IP/CIDR entries.
+- Optional COG conversion rejects symlink/reparse source or destination paths before GDAL I/O and validates integer block sizes.
+- Rasterio color interpretation enums are read through `.name`; palette-indexed rasters load their colour lookup table correctly, use nearest-neighbor for categorical indices and reject invalid/incomplete palette entries.
+- GeoTIFF per-band scale/offset metadata is applied to display/inference samples; non-finite overflow values are removed from validity masks while raw-DN calibration state is preserved.
+- Raster display-profile cache keys include modification/change time, size, device and inode so same-size replacements do not reuse stale contrast/palette metadata.
+- FastAPI shutdown uses lifespan management and bounded worker-reaper joining.
 
-## AI Co-Pilot, training controls, and MCP
+## Install
 
-The AI Co-Pilot can inspect jobs/settings/detections and propose supported actions for explicit operator approval. Training can be paused/resumed cooperatively at a safe batch boundary; cancellation remains available. Chat transcripts are stored in SQLite by browser-local conversation ID with bounded retention. Uploaded image bytes are not persisted as chat transcript content.
+1. Extract the ZIP.
+2. Run `Launch_Solar_PV_Thermography_Detection_App.bat`.
+3. Run `Install_Training_Components.bat` for training components.
+4. Run `Install_MCP_Components.bat` only when MCP integration is required.
 
-MCP tools run through a separate stdio process managed by an external MCP host. The MCP SDK is installed into the same private venv as the app. See [docs/AI_TRAINING_ADVISOR.md](docs/AI_TRAINING_ADVISOR.md) and [docs/MCP_COPILOT.md](docs/MCP_COPILOT.md).
+## Audit records
 
-## Training Metrics
+See `PROGRESS_SNAPSHOT_v2.1.10.61.1.15.md`, `EXPERT_AUDIT_v2.1.10.61.1.15.md`, `VALIDATION_v2.1.10.61.1.15.md`, `IMPLEMENTATION_GAPS_v2.1.10.61.1.15.md` and `TRAINING_PERFORMANCE_DIAGNOSTICS.md`. Older milestone documents are retained as history.
 
-The Metrics tab reconnects to active jobs independently of the page-level monitor. Current batch progress, loss values, and learning rate are read from a throttled atomic live snapshot (at most every 1.5 seconds plus epoch end); epoch history continues to be read from `results.csv`.
+## Acceptance still open
 
-## Release status
-
-This release removes per-batch host synchronization from live metrics and enables conservative CUDA DataLoader worker auto-tuning. RTX 4090 hardware validation, external MCP handshake, Windows installer execution, and production acceptance remain open. See [STATUS.md](STATUS.md), [TRAINING_PERFORMANCE_DIAGNOSTICS.md](TRAINING_PERFORMANCE_DIAGNOSTICS.md), [RELEASE_NOTES_v2.1.10.61.md](RELEASE_NOTES_v2.1.10.61.md), [IMPLEMENTATION_GAPS_v2.1.10.61.md](IMPLEMENTATION_GAPS_v2.1.10.61.md), [ROADMAP_IMPLEMENTATION_STATUS_v2.1.10.61.md](ROADMAP_IMPLEMENTATION_STATUS_v2.1.10.61.md), and [VALIDATION_v2.1.10.61.md](VALIDATION_v2.1.10.61.md).
+RTX 4090 benchmark, target Windows installer/process acceptance, real-site precision/recall, external MCP host interoperability, production-scale GeoTIFF uploads and multi-node object storage have not been accepted in this environment.

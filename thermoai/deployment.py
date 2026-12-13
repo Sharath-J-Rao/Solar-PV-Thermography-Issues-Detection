@@ -50,8 +50,10 @@ def run_preflight(app_root: str | Path, app_home: str | Path, *, create_director
     add("application_home_safe", home_safe, "Application data root is not a symbolic link or reparse point"
         if home_safe else "Application data root cannot be a symbolic link or Windows reparse point")
     required_files = ["run_api.py", "run_training_worker.py", "deployment_preflight.py",
-                      "thermoai/api.py", "thermoai/inference_worker.py", "thermoai/backup.py",
-                      "thermoai/diagnostics.py", "config/classes.json", "Check_Real_Directory.ps1",
+                      "thermoai/api.py", "thermoai/inference_worker.py", "thermoai/training_worker_runtime.py",
+                      "thermoai/training_worker_service.py", "thermoai/routes/chunked_uploads.py",
+                      "thermoai/backup.py", "thermoai/diagnostics.py", "config/classes.json",
+                      "Check_Real_Directory.ps1",
                       "Launch_Solar_PV_Thermography_Detection_App.bat",
                       "Install_Training_Components.bat", "Install_Advanced_Localization_Components.bat",
                       "Install_Module_Vector_Components.bat", "Install_ONNX_DirectML_Components.bat",
@@ -66,7 +68,7 @@ def run_preflight(app_root: str | Path, app_home: str | Path, *, create_director
                      "Install_Training_Components.bat",
                      "Install_Advanced_Localization_Components.bat",
                      "Install_Module_Vector_Components.bat", "Install_ONNX_DirectML_Components.bat",
-                     "Install_ONNX_CUDA_Components.bat"]
+                     "Install_ONNX_CUDA_Components.bat", "Install_MCP_Components.bat"]
     mismatched = []
     for relative in version_files:
         candidate = root / relative

@@ -5,6 +5,8 @@ import os
 import tempfile
 from pathlib import Path
 
+from .filesystem import (PathBoundaryError, is_link_or_reparse_point, is_regular_nonsymlink_file, reject_linked_path_components)
+
 
 class COGError(RuntimeError):
     """Raised when an optional COG conversion cannot be completed safely."""
@@ -26,18 +28,31 @@ def create_cloud_optimized_geotiff(
     The source is never modified. The caller explicitly chooses when conversion is
     appropriate because large rasters may require substantial temporary disk space.
     """
-    src = Path(source).expanduser().resolve(strict=True)
-    dst_input = Path(destination).expanduser()
-    if src.is_symlink() or not src.is_file() or src.suffix.casefold() not in {".tif", ".tiff"}:
+    src_input = Path(source).expanduser().absolute()
+    dst_input = Path(destination).expanduser().absolute()
+    # Check the caller-supplied path before resolving it: resolve() follows a
+    # symlink and would make a later is_symlink() check ineffective. Validate
+    # every existing path component as well as the final source file.
+    try:
+        reject_linked_path_components(src_input.anchor, src_input, label="COG source path")
+        reject_linked_path_components(dst_input.anchor, dst_input.parent, label="COG destination directory")
+    except (PathBoundaryError, OSError, RuntimeError) as exc:
+        raise COGError(f"COG source/destination path is not safe: {exc}") from exc
+    if not is_regular_nonsymlink_file(src_input) or src_input.suffix.casefold() not in {".tif", ".tiff"}:
         raise COGError("COG source must be a regular, non-symlink GeoTIFF file.")
-    if isinstance(blocksize, bool) or int(blocksize) < 128 or int(blocksize) > 1024 or int(blocksize) % 16:
-        raise COGError("COG blocksize must be a multiple of 16 between 128 and 1024 pixels.")
+    src = src_input.resolve(strict=True)
+    if isinstance(blocksize, bool) or not isinstance(blocksize, int) or blocksize < 128 or blocksize > 1024 or blocksize % 16:
+        raise COGError("COG blocksize must be an integer multiple of 16 between 128 and 1024 pixels.")
     resampling = str(overview_resampling).strip().casefold()
     if resampling not in _ALLOWED_RESAMPLING:
         raise COGError(f"Unsupported COG overview resampling method: {overview_resampling!r}.")
     dst_input.parent.mkdir(parents=True, exist_ok=True)
-    if dst_input.exists() and dst_input.is_symlink():
-        raise COGError("COG destination cannot be a symbolic link.")
+    try:
+        reject_linked_path_components(dst_input.anchor, dst_input.parent, label="COG destination directory")
+    except (PathBoundaryError, OSError, RuntimeError) as exc:
+        raise COGError(f"COG destination directory is not safe: {exc}") from exc
+    if is_link_or_reparse_point(dst_input) or (dst_input.exists() and not is_regular_nonsymlink_file(dst_input)):
+        raise COGError("COG destination must be absent or a regular non-linked file.")
     dst_parent = dst_input.parent.resolve(strict=True)
     dst = dst_parent / dst_input.name
     if src == dst or dst.exists():

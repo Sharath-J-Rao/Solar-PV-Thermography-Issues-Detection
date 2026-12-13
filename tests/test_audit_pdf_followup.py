@@ -154,3 +154,46 @@ def test_inference_reader_pool_rejects_unbounded_values():
         InferenceConfig(tile_reader_workers=5)
     with pytest.raises(ValueError, match="prefetch batches"):
         InferenceConfig(tile_prefetch_batches=5)
+
+
+def _child_waits_for_upload_session_lock(session_path, upload_id, attempting, acquired):
+    from pathlib import Path
+
+    from thermoai.routes.chunked_uploads import _session_lock
+
+    attempting.set()
+    with _session_lock(Path(session_path), upload_id):
+        acquired.set()
+
+
+def test_upload_session_mutations_are_serialized_across_processes(tmp_path):
+    import multiprocessing
+
+    from thermoai.routes.chunked_uploads import _session_lock
+
+    upload_id = "e" * 32
+    session = tmp_path / "staging" / upload_id
+    session.mkdir(parents=True)
+    context = multiprocessing.get_context("spawn")
+    attempting = context.Event()
+    acquired = context.Event()
+    child = context.Process(
+        target=_child_waits_for_upload_session_lock,
+        args=(str(session), upload_id, attempting, acquired),
+    )
+
+    with _session_lock(session, upload_id):
+        child.start()
+        try:
+            assert attempting.wait(5), "child process did not start the lock attempt"
+            assert not acquired.wait(0.2), "second process bypassed the upload session lock"
+        finally:
+            # The child must always be released, even if an assertion fails.
+            pass
+
+    assert acquired.wait(5), "child process did not acquire the lock after release"
+    child.join(timeout=5)
+    if child.is_alive():
+        child.terminate()
+        child.join(timeout=5)
+    assert child.exitcode == 0

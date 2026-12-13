@@ -66,11 +66,13 @@ class AITrainingChatRequest(BaseModel):
 
 class AICopilotActionRequest(BaseModel):
     action_token: str = Field(min_length=32, max_length=32, pattern="^[0-9a-f]{32}$")
+    conversation_id: str = Field(min_length=36, max_length=36)
     confirmed: bool = False
 
 
 class AICopilotDeclineRequest(BaseModel):
     action_token: str = Field(min_length=32, max_length=32, pattern="^[0-9a-f]{32}$")
+    conversation_id: str = Field(min_length=36, max_length=36)
 
 
 class PrepareDatasetRequest(BaseModel):

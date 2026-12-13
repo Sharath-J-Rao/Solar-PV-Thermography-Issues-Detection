@@ -45,3 +45,36 @@ def test_api_sets_basic_security_headers(tmp_path: Path) -> None:
     assert response.headers["x-content-type-options"] == "nosniff"
     assert response.headers["x-frame-options"] == "DENY"
     assert response.headers["referrer-policy"] == "no-referrer"
+
+
+def test_api_rejects_cross_scheme_origin_even_when_explicit_port_matches(tmp_path: Path) -> None:
+    # TestClient's HTTPS base URL gives the request an HTTPS ASGI scheme. The
+    # explicit :443 on the forged HTTP origin makes the old host/port-only
+    # comparison accept it; scheme equality must still reject it.
+    with TestClient(create_app(tmp_path / "app.sqlite3"), base_url="https://testserver") as client:
+        response = client.put(
+            "/api/v1/ui-state",
+            headers={"origin": "http://testserver:443"},
+            json={"values": {"tab": "training"}},
+        )
+    assert response.status_code == 403
+
+
+def test_api_rejects_non_origin_url_components_in_origin_header(tmp_path: Path) -> None:
+    with TestClient(create_app(tmp_path / "app.sqlite3")) as client:
+        response = client.put(
+            "/api/v1/ui-state",
+            headers={"origin": "http://user@testserver/path?x=1"},
+            json={"values": {"tab": "training"}},
+        )
+    assert response.status_code == 403
+
+
+def test_api_accepts_matching_same_origin_write(tmp_path: Path) -> None:
+    with TestClient(create_app(tmp_path / "app.sqlite3"), base_url="https://testserver") as client:
+        response = client.put(
+            "/api/v1/ui-state",
+            headers={"origin": "https://testserver"},
+            json={"values": {"tab": "training"}},
+        )
+    assert response.status_code == 200, response.text

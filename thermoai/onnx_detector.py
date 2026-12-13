@@ -141,6 +141,13 @@ class ONNXDetector:
         )
         return self.selection
 
+    def close(self) -> None:
+        """Drop the ONNX Runtime session and cached metadata references."""
+        self.session = None
+        self.selection = None
+        self._input_contract_cache = None
+        self._output_names_cache = ()
+
     def selection_report(self) -> dict[str, Any] | None:
         """Return a JSON-safe summary of the requested and actually active providers."""
         selection = self.selection
@@ -545,3 +552,12 @@ class ONNXRuntimeOBBAdapter:
     def predict(self, image: np.ndarray, *, conf: float = 0.25,
                 iou: float = 0.45) -> list[Any]:
         return self.predict_batch([image], conf=conf, iou=iou)[0]
+
+    def close(self) -> None:
+        """Release the ONNX session and adapter-owned references."""
+        self.detector.close()
+        self._contract = None
+        self._output_names_cache = ()
+        self.metadata = {}
+        self.provider_selection = None
+

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import ipaddress
 import threading
 import time
 import urllib.error
@@ -17,6 +18,40 @@ from thermoai import __version__
 
 HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
+
+
+def _trusted_proxy_ips(value: str | None = None) -> str:
+    """Return validated proxy IP/CIDR entries for Uvicorn's forwarded-header trust list.
+
+    Never accept the wildcard `*`: forwarded scheme/client metadata must only be
+    honored when the TCP peer is an explicitly trusted reverse proxy. An empty
+    value deliberately disables forwarded-header trust.
+    """
+    raw = os.environ.get("SOLARPV_TRUSTED_PROXY_IPS", "127.0.0.1,::1") if value is None else value
+    raw = str(raw).strip()
+    if not raw:
+        return ""
+    entries = [item.strip() for item in raw.split(",")]
+    if any(not item or item == "*" for item in entries):
+        raise RuntimeError("SOLARPV_TRUSTED_PROXY_IPS must contain explicit IP addresses/CIDRs; wildcard trust is forbidden.")
+    networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for item in entries:
+        try:
+            network = ipaddress.ip_network(item, strict=False)
+        except ValueError as exc:
+            raise RuntimeError(
+                f"Invalid trusted proxy entry {item!r}; use an IP address or CIDR in SOLARPV_TRUSTED_PROXY_IPS."
+            ) from exc
+        if network.prefixlen == 0:
+            raise RuntimeError("Default-route networks are not permitted in SOLARPV_TRUSTED_PROXY_IPS.")
+        # Avoid redundant entries when a later CIDR already includes an earlier
+        # host/network; this keeps Uvicorn's trust set minimal and deterministic.
+        if any(network.version == existing.version and network.subnet_of(existing) for existing in networks):
+            continue
+        networks = [existing for existing in networks
+                    if not (existing.version == network.version and existing.subnet_of(network))]
+        networks.append(network)
+    return ",".join(str(network) for network in networks)
 
 
 def _urls(port: int) -> tuple[str, str]:
@@ -149,7 +184,10 @@ def main() -> None:
         app = create_app(data_root / "app.sqlite3")
         server_socket = _bind_hosted_socket(port)
         try:
-            server = uvicorn.Server(uvicorn.Config(app, host="0.0.0.0", port=port, log_level="info"))
+            server = uvicorn.Server(uvicorn.Config(
+                app, host="0.0.0.0", port=port, log_level="info",
+                proxy_headers=True, forwarded_allow_ips=_trusted_proxy_ips(),
+            ))
             server.run(sockets=[server_socket])
         finally:
             server_socket.close()
@@ -177,7 +215,9 @@ def main() -> None:
     threading.Thread(target=_open_browser_after_health, args=(port,),
                      name="web-ui-opener", daemon=True).start()
     try:
-        server = uvicorn.Server(uvicorn.Config(app, host=HOST, port=port, log_level="info"))
+        server = uvicorn.Server(uvicorn.Config(
+            app, host=HOST, port=port, log_level="info", proxy_headers=False, forwarded_allow_ips="",
+        ))
         server.run(sockets=[server_socket])
     finally:
         server_socket.close()

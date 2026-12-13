@@ -9,6 +9,7 @@ from typing import Any
 
 from .config import canonical_class_entries
 from .filesystem import normalized_path_key as _path_key
+from .training_performance import available_host_memory_bytes, configure_dataloader_prefetch
 
 import numpy as np
 import torch
@@ -35,7 +36,7 @@ from ultralytics.data.dataset import YOLODataset
 from ultralytics.data.utils import get_split_fraction
 from ultralytics.models.yolo.obb import OBBTrainer, OBBValidator
 from ultralytics.nn.tasks import E2ELoss, OBBModel
-from ultralytics.utils import RANK, colorstr
+from ultralytics.utils import LOGGER, RANK, colorstr
 from ultralytics.utils.loss import v8OBBLoss
 from ultralytics.utils.torch_utils import unwrap_model
 
@@ -354,6 +355,22 @@ class FolderMaskOBBTrainer(OBBTrainer):
     def __init__(self, *args, **kwargs):
         self._step_active_classes: torch.Tensor | None = None
         super().__init__(*args, **kwargs)
+
+    def get_dataloader(self, dataset_path: str, batch_size: int = 16, rank: int = 0, mode: str = "train"):
+        """Use RAM-aware prefetching for training without changing sample order or transforms."""
+        loader = super().get_dataloader(dataset_path, batch_size=batch_size, rank=rank, mode=mode)
+        if mode == "train":
+            prefetch_factor = configure_dataloader_prefetch(
+                loader,
+                image_size=getattr(self.args, "imgsz", 640),
+                available_memory_bytes=available_host_memory_bytes(),
+            )
+            if prefetch_factor is not None:
+                LOGGER.info(
+                    "Training DataLoader: workers=%d, RAM-aware prefetch_factor=%d per worker",
+                    int(loader.num_workers), prefetch_factor,
+                )
+        return loader
 
     def _build_train_pipeline(self):
         """Discard partial active-class state whenever Ultralytics rebuilds a loader (including OOM retry)."""

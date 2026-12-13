@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import sys
 import urllib.error
 import urllib.parse
@@ -24,6 +25,7 @@ from .store import process_identity_for_pid
 
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+_MAX_REQUEST_BYTES = 1 * 1024 * 1024
 _MAX_LIST_ITEMS = 100
 _MAX_FIELD_CHARS = 500
 
@@ -49,8 +51,13 @@ def _default_app_home() -> Path:
 def _validated_api_url(value: str, token: str | None) -> str:
     raw = str(value or "").strip().rstrip("/")
     parsed = urllib.parse.urlsplit(raw)
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise MCPConfigurationError("SOLARPV_MCP_API_URL contains an invalid port.") from exc
     if (parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username
-            or parsed.password or parsed.query or parsed.fragment or parsed.path not in {"", "/"}):
+            or parsed.password or parsed.query or parsed.fragment or parsed.path not in {"", "/"}
+            or (port is not None and not 1 <= port <= 65535)):
         raise MCPConfigurationError("SOLARPV_MCP_API_URL must be a plain HTTP(S) API origin without credentials or path.")
     host = parsed.hostname.casefold()
     loopback = host in {"localhost", "127.0.0.1", "::1"}
@@ -91,11 +98,15 @@ class JSONLAuditLog:
         self.path = logs / "mcp_audit.jsonl"
         if is_link_or_reparse_point(self.path):
             raise MCPConfigurationError("SolarPV MCP audit file cannot be a link or reparse point.")
+        if self.path.exists() and not is_regular_nonsymlink_file(self.path):
+            raise MCPConfigurationError("SolarPV MCP audit target must be a regular file.")
 
     def write(self, tool: str, event: str, *, resource_id: str | None = None,
               http_status: int | None = None, outcome: str = "ok") -> None:
         if is_link_or_reparse_point(self.path):
             raise MCPConfigurationError("SolarPV MCP audit file became a link or reparse point.")
+        if self.path.exists() and not is_regular_nonsymlink_file(self.path):
+            raise MCPConfigurationError("SolarPV MCP audit target must remain a regular file.")
         record = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "tool": tool,
@@ -104,8 +115,23 @@ class JSONLAuditLog:
             "http_status": http_status,
             "outcome": outcome,
         }
-        with self.path.open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps(record, ensure_ascii=True, separators=(",", ":")) + "\n")
+        payload = (json.dumps(record, ensure_ascii=True, separators=(",", ":")) + "\n").encode("utf-8")
+        flags = (os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0)
+                 | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                 | getattr(os, "O_CLOEXEC", 0))
+        descriptor = os.open(str(self.path), flags, 0o600)
+        try:
+            opened = os.fstat(descriptor)
+            if not stat.S_ISREG(opened.st_mode) or is_link_or_reparse_point(self.path):
+                raise MCPConfigurationError("SolarPV MCP audit target must remain a regular, non-linked file.")
+            current = self.path.stat()
+            if not os.path.samestat(opened, current):
+                raise MCPConfigurationError("SolarPV MCP audit file changed while opening.")
+            written = os.write(descriptor, payload)
+            if written != len(payload):
+                raise OSError("Could not append the complete MCP audit record.")
+        finally:
+            os.close(descriptor)
 
 
 class MCPProcessPresence:
@@ -150,6 +176,13 @@ class MCPProcessPresence:
             marker.unlink()
 
 
+class _RejectRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Never follow API redirects: a bearer token must stay on its configured origin."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D401
+        return None
+
+
 class SolarPVApiClient:
     """Bounded client for a running SolarPV REST API."""
 
@@ -165,13 +198,21 @@ class SolarPVApiClient:
             raise MCPConfigurationError("MCP API timeout must be within 0.5..60 seconds.")
         self.timeout = float(timeout)
         self.audit = audit or JSONLAuditLog()
-        self._opener = opener or urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self._opener = opener or urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), _RejectRedirectHandler(),
+        )
 
     def request(self, method: str, path: str, *, payload: dict[str, Any] | None = None,
                 tool: str, resource_id: str | None = None, sensitive: bool = False) -> Any:
-        if not path.startswith("/api/v1/") or ".." in path or "?" in path or "#" in path:
+        method = str(method or "").upper()
+        if method not in {"GET", "POST", "DELETE"}:
+            raise ValueError("Unsupported SolarPV API method.")
+        if (not isinstance(path, str) or not path.startswith("/api/v1/") or ".." in path
+                or "?" in path or "#" in path or "\\" in path):
             raise ValueError("Unsupported SolarPV API path.")
-        data = None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        data = None if payload is None else json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        if data is not None and len(data) > _MAX_REQUEST_BYTES:
+            raise ValueError("SolarPV MCP request payload exceeds the 1 MiB request limit.")
         headers = {"Accept": "application/json", "Cache-Control": "no-store"}
         if data is not None:
             headers["Content-Type"] = "application/json"

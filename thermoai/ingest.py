@@ -145,7 +145,7 @@ def inspect_asset(
                     )
                 if crs is None:
                     warnings.append("Raster has no CRS; map export is disabled until georeferencing is provided.")
-                colorinterp = tuple(str(value).split(".")[-1] for value in ds.colorinterp)
+                colorinterp = tuple(str(getattr(value, "name", value)).split(".")[-1].casefold() for value in ds.colorinterp)
                 if "palette" in colorinterp:
                     warnings.append(
                         "Palette-indexed raster detected; exact LUT and temperature range must be verified before temperature conversion."
