@@ -301,3 +301,6 @@ Section 7 cleanup: removed unused ONNXRuntimeOBBAdapter.close output-name cache 
 
 
 Section 7.2: legacy create_app(worker_mode=True) now delegates directly to create_inference_runtime; removed mock HTTP classes and redundant conditional API/router construction. Existing worker runtime and desktop/hosted API paths retained. Commit d88d02f7efe9738ec0d8e8fc80719839d0c0235d. Fake host decorators remain pending caller verification; runtime tests not executed.
+
+
+Section 7.2 follow-up: removed fake HTTP decorators and include_router from HeadlessWorkerHost (7d754cb); updated connected worker runtime regression test (49244ec) to assert state/version and absence of HTTP methods. Inspected inference and training worker entry points; runtime tests and exhaustive repository caller scan remain unverified. Next: Section 7.3 API modularization.
