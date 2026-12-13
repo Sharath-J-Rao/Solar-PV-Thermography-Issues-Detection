@@ -39,3 +39,11 @@ def test_selected_detection_displays_technology_specific_pdf_guidance():
     assert "This is not an automated diagnosis or class remapping." in html
     assert "D.moduleType || $('moduleType').value" in html
     assert "Reference PDF pages" in html
+
+def test_tile_profiles_start_with_saved_settings_default_before_api_load() -> None:
+    html = render_ui_html()
+    assert '<select id="mdTileProfile"><option value="640x512">640' in html
+    assert '<select id="tileProfile"><option value="512x640">640' in html
+    assert '<select id="tileProfileA" onchange="onProfile()"><option value="640x512">640' in html
+    assert html.count('value="1024x1024" selected') >= 3
+    assert "$('tileProfileA').value = SET.GENERAL.TileProfile" in html
