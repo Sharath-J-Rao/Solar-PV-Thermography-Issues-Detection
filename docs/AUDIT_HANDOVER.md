@@ -64,3 +64,5 @@ F-02 follow-up: chunked upload supports JPEG/PNG, GeoJSON and ONNX with format-s
 F-03 implemented: native tile viewer 384-entry LRU cache, stale callback identity guards, cache release on modal close. Runtime tests not run. F-02 and B-16 remain partial; next easy item F-06.
 
 F-06 partial: restored missing layers/lock SVG symbols and responsive grid/check CSS. Remaining stale copy and polygon guards require targeted inspection. Retain 640x512 default. No runtime tests run.
+
+F-06 follow-up: corrected dataset and annotation UI defaults/copy to 640x512, guarded empty polygon label and selected overlay rendering. Runtime tests pending; other malformed polygon paths not verified.

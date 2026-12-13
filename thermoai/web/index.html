@@ -539,7 +539,7 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
    <div class="cardx">
     <h2><span class="num pill s-ok">2</span>Tile settings</h2>
     <label for="mdTileProfile" style="margin-top:0">Tile profile</label>
-    <select id="mdTileProfile"><option value="1024x1024" selected>1024 × 1024 (default; YOLO26-OBB)</option><option value="640x512">640 × 512 (H20T native profile)</option><option value="1280x1024">1280 × 1024 (H30T native)</option></select>
+    <select id="mdTileProfile"><option value="640x512" selected>640 × 512 (default; H20T native profile)</option><option value="1024x1024">1024 × 1024 (square profile)</option><option value="1280x1024">1280 × 1024 (H30T native)</option></select>
     <label for="mdOverlap">Tile overlap (%)</label><input id="mdOverlap" type="number" min="0" max="80" step="5" value="20" />
     <label class="check" style="margin-top:12px"><input id="mdMapHotspot" type="checkbox" /> Map selected source classes to Hotspot</label>
     <div class="hint">Optional label consolidation only; image pixels, geometry, GSD and tile dimensions are unchanged. Maps Suspected Soiling, Dirt, Vegetation, Single Cell Hotspot, Multicell Hotspot, Shadow, Suspected Hotspot, Cracked Modules, Shade Induced Hotspot and issue type Hot to the existing Hotspot class. Coldspot is not included.
@@ -965,11 +965,11 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
     <label for="annotPath">Orthomosaic / thermal image</label>
     <div class="in-row"><input id="annotPath" placeholder="Select a GeoTIFF or image…" /><button class="btn" onclick="browseInto('annotPath','file','Select orthomosaic or thermal image')"><svg class="ic"><use href="#i-folder"/></svg>Browse…</button></div>
     <div class="two-col">
-      <div><label for="tileProfileA">Tile profile</label><select id="tileProfileA" onchange="onProfile()"><option value="1024x1024" selected>1024 × 1024 (default; YOLO26-OBB)</option><option value="640x512">640 × 512 (H20T native profile)</option><option value="1280x1024">1280 × 1024 (H30T native)</option><option value="custom">Custom…</option></select></div>
+      <div><label for="tileProfileA">Tile profile</label><select id="tileProfileA" onchange="onProfile()"><option value="640x512" selected>640 × 512 (default; H20T native profile)</option><option value="1024x1024">1024 × 1024 (square profile)</option><option value="1280x1024">1280 × 1024 (H30T native)</option><option value="custom">Custom…</option></select></div>
       <div><label for="overlapPct">Tile overlap (%)</label><input id="overlapPct" type="number" min="0" max="50" step="5" value="20" /></div>
     </div>
     <div id="customTile" style="display:none"><label>Custom W × H (px)</label><div class="two-col"><input id="ctW" type="number" min="64" max="4096" value="1024" aria-label="Tile width" /><input id="ctH" type="number" min="64" max="4096" value="1024" aria-label="Tile height" /></div></div>
-    <div class="hint">Default is 1024×1024 to match YOLO26-OBB; keep the same profile for dataset generation, training and inference. H20T/H30T profiles remain available.</div>
+    <div class="hint">Default is 640×512 (H20T native); keep the same profile for dataset generation, training and inference. Square and H30T profiles remain available.</div>
   </div>
   <div class="dlg-f"><button class="btn" onclick="$('srcDlg').close()">Cancel</button><button class="btn primary" id="btnLoadAsset" onclick="loadAsset()">Load &amp; tile</button></div></dialog>
 
@@ -3605,10 +3605,10 @@ function drawDetect() {
   D.list.forEach(d => {
     if (!ids.has(d.id) || d.id === D.sel) return; const rej = d.review_status === 'rejected'; if (rej && !D.rej) return;
     dX.strokeStyle = rej ? '#64748b' : (d.review_status === 'confirmed' ? '#00d9a3' : detCol(d)); dX.lineWidth = 2 * s; dX.setLineDash(rej ? [5 * s, 4 * s] : []); poly(d); dX.stroke();
-    if (D.names && !many && !rej) { dX.fillStyle = dX.strokeStyle; dX.fillText(d.class_display_name, d.polygon[0][0], Math.max(12 * s, d.polygon[0][1] - 4 * s)); }
+    if (D.names && !many && !rej && Array.isArray(d.polygon) && d.polygon.length >= 3 && Array.isArray(d.polygon[0])) { dX.fillStyle = dX.strokeStyle; dX.fillText(d.class_display_name, d.polygon[0][0], Math.max(12 * s, d.polygon[0][1] - 4 * s)); }
   });
   dX.setLineDash([]); const d = selDet();
-  if (d) { poly(d); dX.fillStyle = '#ffffff22'; dX.fill(); dX.strokeStyle = '#000'; dX.lineWidth = 6 * s; dX.stroke(); dX.strokeStyle = '#fff'; dX.lineWidth = 3 * s; dX.stroke(); dX.fillStyle = '#fff'; dX.strokeStyle = '#000c'; dX.lineWidth = 3 * s; const t = (d.class_display_name) + ' ' + (d.confidence * 100).toFixed(0) + '%'; dX.strokeText(t, d.polygon[0][0], Math.max(12 * s, d.polygon[0][1] - 5 * s)); dX.fillText(t, d.polygon[0][0], Math.max(12 * s, d.polygon[0][1] - 5 * s)); ED.drawHandles(dX, d.polygon, s); }
+  if (d && Array.isArray(d.polygon) && d.polygon.length >= 3 && Array.isArray(d.polygon[0])) { poly(d); dX.fillStyle = '#ffffff22'; dX.fill(); dX.strokeStyle = '#000'; dX.lineWidth = 6 * s; dX.stroke(); dX.strokeStyle = '#fff'; dX.lineWidth = 3 * s; dX.stroke(); dX.fillStyle = '#fff'; dX.strokeStyle = '#000c'; dX.lineWidth = 3 * s; const t = (d.class_display_name) + ' ' + (d.confidence * 100).toFixed(0) + '%'; dX.strokeText(t, d.polygon[0][0], Math.max(12 * s, d.polygon[0][1] - 5 * s)); dX.fillText(t, d.polygon[0][0], Math.max(12 * s, d.polygon[0][1] - 5 * s)); ED.drawHandles(dX, d.polygon, s); }
   ED.drawPreview(dX, s, '#38bdf8');
 }
 function inPoly(p, poly) { let c = false; for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) { const a = poly[i], b = poly[j]; if ((a[1] > p[1]) !== (b[1] > p[1]) && p[0] < (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0]) c = !c; } return c; }
