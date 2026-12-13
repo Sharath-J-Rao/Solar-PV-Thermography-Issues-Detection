@@ -331,6 +331,12 @@ def _read_tiff_metadata_with_tifffile(path: Path) -> dict[str, Any]:
             return str(value)
 
         main_ifd = {int(tag.code): tag.value for tag in tags.values()}
+        # Strip physical TIFF storage pointers from the EXIF payload. They describe
+        # the source container's byte layout and must not be copied into a JPEG IFD.
+        storage_offset_tags = {
+            273, 279, 288, 289, 324, 325, 330, 513, 514,
+        }
+        exif_source_ifd = {key: value for key, value in main_ifd.items() if key not in storage_offset_tags}
         exif_pointer = main_ifd.get(34665)
         gps_pointer = main_ifd.get(34853)
         exif_ifd = read_ifd(exif_pointer)
@@ -341,7 +347,7 @@ def _read_tiff_metadata_with_tifffile(path: Path) -> dict[str, Any]:
         # through it once so source and rendered inventories use the same value
         # normalization (especially rational values and nested GPS fields).
         exif = Image.Exif()
-        for tag_id, value in main_ifd.items():
+        for tag_id, value in exif_source_ifd.items():
             if tag_id not in {34665, 34853}:
                 exif[tag_id] = pillow_value(value)
         nested_exif = {
@@ -424,6 +430,16 @@ def _read_tiff_metadata_with_tifffile(path: Path) -> dict[str, Any]:
 
 def _read_embedded_image_metadata(path: Path) -> dict[str, Any]:
     """Read camera metadata, with a GDAL fallback for unsupported TIFF containers."""
+    if path.suffix.lower() in {".tif", ".tiff", ".btf", ".bigtiff"}:
+        try:
+            import tifffile
+            with tifffile.TiffFile(path) as tif:
+                if tif.is_bigtiff:
+                    # Do not silently accept a Pillow read that omits nested BigTIFF
+                    # camera IFDs; fail closed if the independent parser cannot verify them.
+                    return _read_tiff_metadata_with_tifffile(path)
+        except ImportError as exc:
+            raise ExportError("tifffile is required to verify embedded BigTIFF camera metadata.") from exc
     try:
         return _read_pillow_metadata(path)
     except Exception as exc:
