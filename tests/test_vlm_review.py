@@ -12,6 +12,7 @@ from thermoai.vlm_review import (
     VLMReviewLedger,
     analyze_detection_patterns,
     padded_crop_bounds,
+    _encode_crop,
 )
 
 
@@ -135,15 +136,96 @@ def test_vlm_uncertain_or_unknown_class_never_becomes_reclassification(tmp_path)
     assert result["findings"][0]["suggested_class"] is None
 
 
-def test_vlm_rejects_more_than_sixteen_crops_per_provider_request():
-    with pytest.raises(VLMReviewError, match="1–16"):
+def test_vlm_batches_more_than_sixteen_crops_into_bounded_provider_requests(tmp_path):
+    image_path = _source_image(tmp_path / "thermal.png")
+    calls = []
+
+    def fake_provider(messages, **_kwargs):
+        content = messages[1]["content"]
+        ids = [
+            part["text"].split("Detection ID: ", 1)[1].split(";", 1)[0]
+            for part in content if part.get("type") == "text" and part.get("text", "").startswith("Detection ID: ")
+        ]
+        calls.append(ids)
+        return {"content": json.dumps({"items": [
+            {"detection_id": item, "matches_pattern": False, "pattern": "No match",
+             "suggested_class": None, "confidence": 0.9, "uncertain": False,
+             "explanation": "No visual match."}
+            for item in ids
+        ]})}
+
+    result = analyze_detection_patterns(
+        job_id="job-3",
+        detections=[_detection(image_path, f"d-{index}") for index in range(17)],
+        instruction="Compare these patterns.",
+        class_taxonomy=_TAXONOMY,
+        provider=fake_provider,
+    )
+    assert [len(batch) for batch in calls] == [16, 1]
+    assert result["analysed_count"] == 17
+    assert result["provider_batch_count"] == 2
+
+
+def test_vlm_rejects_more_than_one_hundred_selected_detections():
+    with pytest.raises(VLMReviewError, match="1–100"):
         analyze_detection_patterns(
             job_id="job-3",
-            detections=[{"id": f"d-{index}"} for index in range(17)],
-            instruction="Compare these patterns.", class_taxonomy=_TAXONOMY,
+            detections=[{"id": f"d-{index}"} for index in range(101)],
+            instruction="Compare these patterns.",
+            class_taxonomy=_TAXONOMY,
             provider=lambda *_args, **_kwargs: {"content": "{}"},
         )
 
+
+def test_georeferenced_orthomosaic_vlm_crop_uses_source_image_pixel_geometry(tmp_path):
+    rasterio = pytest.importorskip("rasterio")
+    np = pytest.importorskip("numpy")
+    Image = pytest.importorskip("PIL.Image")
+    from rasterio.transform import from_origin
+
+    path = tmp_path / "georeferenced-thermal.tif"
+    # The raster has a large map-coordinate origin. Detection polygons stored by
+    # SolarPV are nevertheless source-raster pixel coordinates; CRS/affine are
+    # asset metadata and must not be applied a second time to these polygons.
+    transform = from_origin(500000.0, 4100000.0, 1.0, 1.0)
+    data = np.arange(240 * 300, dtype=np.uint16).reshape((240, 300))
+    with rasterio.open(
+        path, "w", driver="GTiff", width=300, height=240, count=1,
+        dtype="uint16", crs="EPSG:32643", transform=transform,
+    ) as dataset:
+        dataset.write(data, 1)
+
+    data_uri, bounds = _encode_crop(
+        path,
+        {"polygon": [[100, 100], [200, 100], [200, 180], [100, 180]],
+         "coordinate_space": "georeferenced", "crs": "EPSG:32643",
+         "transform": list(transform)[:6]},
+    )
+    assert (bounds.left, bounds.top, bounds.right, bounds.bottom) == (80, 84, 220, 196)
+    crop_bytes = base64.b64decode(data_uri.split(",", 1)[1], validate=True)
+    import io
+    with Image.open(io.BytesIO(crop_bytes)) as image:
+        assert image.size == (140, 112)
+
+
+def test_non_tiff_georeferenced_flag_does_not_reinterpret_pixel_geometry(tmp_path):
+    image_path = _source_image(tmp_path / "thermal.png")
+    data_uri, bounds = _encode_crop(
+        image_path,
+        {"polygon": [[100, 100], [200, 100], [200, 180], [100, 180]],
+         "coordinate_space": "georeferenced", "crs": "EPSG:32643"},
+    )
+    assert (bounds.left, bounds.top, bounds.right, bounds.bottom) == (80, 84, 220, 196)
+
+
+def test_non_tiff_georeferenced_vlm_crop_fails_closed(tmp_path):
+    image_path = _source_image(tmp_path / "thermal.png")
+    with pytest.raises(VLMReviewError, match="GeoTIFF affine"):
+        _encode_crop(
+            image_path,
+            {"polygon": [[500100, 4099900], [500200, 4099900], [500200, 4099820], [500100, 4099820]],
+             "coordinate_space": "georeferenced"},
+        )
 
 def test_project_pattern_memory_survives_new_run_and_is_isolated_between_projects(tmp_path):
     _source_image(tmp_path / "reference.png")
