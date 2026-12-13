@@ -304,3 +304,6 @@ Section 7.2: legacy create_app(worker_mode=True) now delegates directly to creat
 
 
 Section 7.2 follow-up: removed fake HTTP decorators and include_router from HeadlessWorkerHost (7d754cb); updated connected worker runtime regression test (49244ec) to assert state/version and absence of HTTP methods. Inspected inference and training worker entry points; runtime tests and exhaustive repository caller scan remain unverified. Next: Section 7.3 API modularization.
+
+
+Section 7.3.1: extracted backup/restore/support endpoints into routes/maintenance.py (e0f8381, fe55b97). Manually verified route URLs, request annotation, lock identity, streaming limits, error handling and cleanup. Existing backup integration tests use unchanged HTTP endpoints; no test changes required for those inspected. Runtime execution and broader caller inspection pending. Next: further independent API router extraction.
