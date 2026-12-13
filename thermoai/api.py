@@ -292,11 +292,6 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                             status_code=400, media_type="application/json")
 
         path = request.url.path
-        # Guard registered AI endpoints as well as attachment upload routes.
-        # A disabled deployment must not execute provider calls or AI actions.
-        if not ai_copilot_enabled and path.startswith("/api/v1/train/ai/"):
-            return Response(content='{"detail":"AI Co-Pilot is disabled for this deployment."}',
-                            status_code=404, media_type="application/json")
         public_health = path in {"/api/v1/health", "/api/v1/healthz", "/api/v1/readyz"}
         if deploy_mode == "hosted" and path.startswith("/api/v1/") and not public_health:
             import hmac
@@ -306,6 +301,12 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 return Response(content='{"detail":"A valid bearer token is required."}',
                                 status_code=401, media_type="application/json",
                                 headers={"WWW-Authenticate": "Bearer"})
+
+        # Authorize hosted callers before reporting disabled feature availability.
+        # This prevents a disabled endpoint from bypassing the usual API auth check.
+        if not ai_copilot_enabled and path.startswith("/api/v1/train/ai/"):
+            return Response(content='{"detail":"AI Co-Pilot is disabled for this deployment."}',
+                            status_code=404, media_type="application/json")
 
         if deploy_mode == "hosted" and path.startswith("/api/v1/") and not public_health:
             # Inspect only path-like request fields; replay the body so FastAPI can
