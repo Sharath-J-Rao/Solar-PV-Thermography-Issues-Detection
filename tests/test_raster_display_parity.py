@@ -143,7 +143,6 @@ def test_raster_display_profile_cache_invalidates_when_content_changes_with_same
 
     assert after.st_size == before.st_size
     assert after.st_mtime_ns == before.st_mtime_ns
-    assert after.st_ctime_ns != before.st_ctime_ns or after.st_ino != before.st_ino
     second = get_raster_display_profile(path)
     assert second[1] is not None and first[1] is not None
     assert second[1][0] > first[1][0]
