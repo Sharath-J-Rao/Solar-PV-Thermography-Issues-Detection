@@ -138,7 +138,7 @@ class InferenceJobRunner:
         self._module_catalog_cache: dict[tuple[Any, ...], Any] = {}
         self._module_catalog_cache_lock = threading.RLock()
 
-    def _job_update(self, job_id: str, **updates: Any) -> None:
+    def _job_update(self, job_id: str, *, dispatch_owner: str | None = None, **updates: Any) -> None:
         now = time.time()
         terminal_or_transition = any(k in updates for k in ("status", "result", "error"))
         last_saved = self._job_persist_clock.get(job_id, 0.0)
@@ -147,7 +147,7 @@ class InferenceJobRunner:
                           if k in {"status", "phase", "message", "progress", "result", "error"}}
             if persistent:
                 try:
-                    self.store.update_job(job_id, **persistent)
+                    self.store.update_job(job_id, dispatch_owner=dispatch_owner, **persistent) if dispatch_owner else self.store.update_job(job_id, **persistent)
                     if updates.get("status") in {"completed", "failed", "cancelled", "interrupted"}:
                         self._job_persist_clock.pop(job_id, None)
                     else:
@@ -184,12 +184,12 @@ class InferenceJobRunner:
                 cache.pop(next(iter(cache)))
         return catalog
 
-    def run_detection_job(self, job_id: str, request: Any, mode: Any, raw_paths: list[Path]) -> None:
+    def run_detection_job(self, job_id: str, request: Any, mode: Any, raw_paths: list[Path], *, dispatch_owner: str | None = None) -> None:
         """Run one detector job. This method is also the persistent-worker callback."""
         app_home = self.app_home
         store = self.store
         settings = self.settings
-        _job_update = self._job_update
+        _job_update = lambda target_job_id, **updates: self._job_update(\n            target_job_id, dispatch_owner=dispatch_owner, **updates\n        )
         # Call the module-level _asset_result_payload helper directly.
         get_module_catalog = self.get_module_catalog
         from .module_types import module_type_warning, normalize_module_type
@@ -201,6 +201,11 @@ class InferenceJobRunner:
             try:
                 from .inference import InferenceCancelled
                 existing_job = store.get_job(job_id) or {}
+                persisted_owner = str((existing_job.get("progress") or {}).get("dispatch_owner") or "")
+                if dispatch_owner and (persisted_owner != dispatch_owner or existing_job.get("status") != "running"):
+                    raise RuntimeError("Inference dispatch ownership was lost before execution.")
+                if persisted_owner and not dispatch_owner:
+                    raise RuntimeError("Inference job is reserved by an independent worker.")
                 # Resolve persisted ownership once, before raw-image ZIP creation is
                 # considered. Orthomosaic-only jobs do not enter that optional branch,
                 # but evidence compaction still requires the project identifier.
@@ -671,7 +676,7 @@ class InferenceJobRunner:
                 # Save normalized detections before exposing the run as completed.
                 # If persistence fails, the job is marked failed rather than reporting
                 # a completed but unrecorded inference run.
-                persisted_count = store.persist_inference_result(job_id, completed_result)
+                persisted_count = store.persist_inference_result(job_id, completed_result, dispatch_owner=dispatch_owner) if dispatch_owner else store.persist_inference_result(job_id, completed_result)
                 completed_result["persisted_detection_count"] = persisted_count
 
                 # Compact only after successful SQLite persistence. Map-space geometry
