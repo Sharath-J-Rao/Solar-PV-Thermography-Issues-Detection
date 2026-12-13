@@ -94,3 +94,5 @@ H-01 follow-up: in-memory upload locks now reference-count holders and waiters a
 H-01 follow-up: named spool file is flushed/fsynced and closed before atomic promotion into chunk target (Windows-compatible close-before-rename); duplicate and failure paths remove spool file. No second chunk copy. Crash-orphan spool cleanup and cross-device mount handling remain pending; raw TIFF retained. No runtime tests.
 
 H-01 follow-up: new spool names include creator PID; startup cleanup removes expired regular spool files on POSIX only when creator PID no longer exists. Windows and legacy anonymous spool files retained conservatively. Original TIFFs retained intentionally; automatic deletion not authorized. No runtime tests. Next H-02.
+
+H-02: automatic CUDA/DirectML/CPU selection already exists in ONNX detector; added Linux affinity and common cgroup v1/v2 quota-aware default intra-op thread count. Explicit thread settings and Windows defaults unchanged. Nested nonstandard cgroup mount layouts and runtime benchmarks remain unverified. No tests run.

@@ -48,12 +48,43 @@ class ONNXDetector:
         self._output_names_cache: tuple[str, ...] = ()
 
     @staticmethod
+    def _container_cpu_limit() -> int | None:
+        """Return a conservative CPU budget on Linux, respecting affinity and cgroups."""
+        import os
+        import sys
+
+        if not sys.platform.startswith("linux"):
+            return None
+        try:
+            count = len(os.sched_getaffinity(0))
+        except (AttributeError, OSError):
+            count = os.cpu_count() or 1
+        # Common cgroup v2 and v1 container mount layouts.
+        try:
+            quota, period = Path("/sys/fs/cgroup/cpu.max").read_text().split()
+            if quota != "max" and int(quota) > 0 and int(period) > 0:
+                count = min(count, max(1, int(quota) // int(period)))
+        except (OSError, ValueError):
+            try:
+                quota = int(Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us").read_text())
+                period = int(Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us").read_text())
+                if quota > 0 and period > 0:
+                    count = min(count, max(1, quota // period))
+            except (OSError, ValueError):
+                pass
+        return max(1, count)
+
+    @staticmethod
     def _session_options(ort: Any, provider: str, threads: int | None) -> Any:
         options = ort.SessionOptions()
         if threads is not None:
             if isinstance(threads, bool) or int(threads) < 1:
                 raise DetectorError("intra_op_threads must be a positive integer")
             options.intra_op_num_threads = int(threads)
+        else:
+            budget = ONNXDetector._container_cpu_limit()
+            if budget is not None:
+                options.intra_op_num_threads = budget
         # DirectML requires sequential execution and disabled memory patterns.
         # CPU/CUDA retain ONNX Runtime's normal execution mode and memory planner.
         if provider == "DmlExecutionProvider":
