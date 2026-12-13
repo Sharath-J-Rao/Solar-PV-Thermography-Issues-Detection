@@ -6,9 +6,16 @@ Audit: `SolarPV_Complete_Code_Audit_v2.1.10.69.4.pdf` (37 findings; user ChatGPT
 ## Rules
 - Automatically proceed through all applicable audit and roadmap implementations in sequence without waiting for user responses or per-item approval. Commit and log each item, then immediately start the next within the available execution session. If execution must stop, persist the exact checkpoint; resume from it in the next session without repeating work. Do not claim unattended execution when no execution session is active.
 - One applicable finding per implementation; commit to GitHub after each.
-- Update test suite only after every 30 completed implementations; run tests at most once per 10 completed implementations (first at 10).
+- Do not run tests or modify the test suite until 50 completed implementations from the F-04 history-selector checkpoint; current count is 12/50.
 - Keep this handover and `docs/IMPLEMENTATION_LOG_v2.1.10.70.md` current, avoid redoing commits.
 - Do not confuse static verification with executed tests.
+
+## Current checkpoint — 2026-12-14
+- Current implementation counter: **12/50** since the F-04 history-selector checkpoint. Tests run: **0**; test-suite modifications: **0**. Do not test or edit tests before 50.
+- B-01 through B-15 are recorded as implemented or already present; B-16 has source fixes for JPEG dimensions and estimated peak memory, but tiled JPEG export and BigTIFF embedded-camera-metadata verification remain open.
+- F-01, F-03, F-05 and F-06 have source implementations; F-02 now supports resumable image/vector/model and calibration-sidecar uploads plus fresh-session hosted picker authentication. Raw-folder browser upload/grouping remains open. F-04 has Label Inspector rotation/history and Detect & Review ±5° rotation controls.
+- H-01 through H-05 have source-level implementation and connected-caller review. Do not mark them runtime-accepted until Windows/POSIX locking, ASGI replay/disconnect, Linux cgroup and Docker/volume/concurrency checks are actually executed.
+- Current run committed B-16 memory admission, F-02 calibration sidecars and first-session picker correction, F-04 Detect & Review rotation, F-05 Co-Pilot detection monitoring, and F-06 malformed-polygon guards. M-01/M-02 remain excluded; preserve the canonical 41-class taxonomy and thermal preprocessing defaults.
 
 ## Completed
 1. B-01: hosted path containment in `thermoai/api.py`. Absolute paths must remain within SOLARPV_DATA_ROOT using existing `resolve_within_root`; reject relative paths in hosted requests; desktop unchanged.
@@ -39,8 +46,8 @@ Audit: `SolarPV_Complete_Code_Audit_v2.1.10.69.4.pdf` (37 findings; user ChatGPT
 
 14. PID inference presentation alias: Suspected Crack Module in worker payloads, review UI, store reads/edits and exports. Canonical model name, IDs and taxonomy hash unchanged. Historical exported files unchanged.
 
-## Counts
-New implementations: 12. Audit findings addressed or already fixed: B-01 through B-15 (15/37). Test runs during this audit sequence: 0. Test-suite modifications: 0.
+## Historical baseline counts
+The initial audit checkpoint recorded 12 new implementations and B-01 through B-15 addressed/already fixed. The current implementation counter and open scope are maintained in the Current checkpoint section above.
 
 ## Baseline already fixed (do not redo)
 - B-02: raster reader handles are closed after the executor exits in `inference.py`. Cancellation's 0.5s join needs separate consideration.
@@ -50,7 +57,7 @@ New implementations: 12. Audit findings addressed or already fixed: B-01 through
 - B-10: existing worker_progress preserves worker PID, process identity, start time and module metadata during model initialization; no duplicate code change required.
 
 ## Next
-Scheduled test run overdue (not executed); PID presentation alias committed; next B-17 after remaining B-16 validation; B-16 runtime validation and large JPEG dimension limits remain.
+Continue B/F/H connected-consumer source audit and implement remaining safe partial items. Prioritize B-16 tiled/large-image export limitations and F-02 raw-folder upload/grouping. Keep H-01–H-05 marked acceptance-pending until the required OS/container runtime checks can be executed. Testing remains deferred until 50/50.
 
 ### Updated audit PDF checkpoint
 Solar PV Codebase Deep Audit Report (1).pdf, audited v2.1.10.69.4, pages 6–7: next findings are F-01 to F-06, not B-17. F-01 authenticated image fetch and download handling implemented; hosted downloads buffer blobs, and runtime validation remains pending. Next F-02 chunked upload UI. Preserve desktop behavior and 640x512 user-selected default. No tests executed in this change.
