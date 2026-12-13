@@ -951,9 +951,13 @@ def build_router(upload_root: str | Path) -> APIRouter:
                 manifest["completed_utc"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
                 manifest["content_sha256"] = digest.hexdigest()
                 manifest["completed_path"] = str(result_path.resolve())
+                relative_value = str(manifest.get("relative_path") or filename)
+                folder_root = complete / PurePosixPath(relative_value).parts[0] if "/" in relative_value else None
                 response = {"upload_id": upload_id, "path": str(result_path.resolve()),
                             "original_path": str(destination.resolve()),
-                            "relative_path": str(manifest.get("relative_path") or filename), "size_bytes": total,
+                            "relative_path": relative_value,
+                            "folder_path": str(folder_root.resolve()) if folder_root is not None else None,
+                            "size_bytes": total,
                             "sha256": digest.hexdigest(), "converted_to_cog": bool(cog_path)}
                 shutil.rmtree(session, ignore_errors=True)
                 return response
