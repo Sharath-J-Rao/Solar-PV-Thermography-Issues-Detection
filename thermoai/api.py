@@ -384,8 +384,22 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                         buffered.extend(chunk)
                     body = bytes(buffered)
                     del buffered
-                    # Starlette's cached request must replay the consumed stream.
+                    # BaseHTTPMiddleware creates a downstream Request around the
+                    # original receive callable; setting only request._body does not
+                    # replay bytes to that new Request. Replay the buffered JSON once,
+                    # then delegate to the original receive for disconnect handling.
+                    original_receive = request._receive
+                    body_replayed = False
+
+                    async def replay_json_body_once():
+                        nonlocal body_replayed
+                        if not body_replayed:
+                            body_replayed = True
+                            return {"type": "http.request", "body": body, "more_body": False}
+                        return await original_receive()
+
                     request._body = body
+                    request._receive = replay_json_body_once
                     if body:
                         try:
                             payload = json.loads(body.decode("utf-8"))
