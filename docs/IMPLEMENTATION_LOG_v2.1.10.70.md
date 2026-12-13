@@ -228,3 +228,6 @@ Section 7.2 follow-up: removed fake HTTP decorators and include_router from Head
 
 
 Section 7.3.1: extracted backup/restore/support endpoints into routes/maintenance.py (e0f8381, fe55b97). Manually verified route URLs, request annotation, lock identity, streaming limits, error handling and cleanup. Existing backup integration tests use unchanged HTTP endpoints; no test changes required for those inspected. Runtime execution and broader caller inspection pending. Next: further independent API router extraction.
+
+
+Section 7.3.2: extracted ONNX provider, AI integration and MCP status endpoints into routes/system_integrations.py (df3a96b, 8548958). Adjusted package-root depth for installer discovery; retained desktop restrictions and request typing. Inspected MCP, ONNX provider, AI provider security and API workflow tests; no affected patch targets found in those files. Runtime tests and exhaustive caller inspection pending. Next: additional API extraction.
