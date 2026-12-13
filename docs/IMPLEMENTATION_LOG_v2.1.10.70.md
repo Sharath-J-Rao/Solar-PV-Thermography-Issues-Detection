@@ -247,3 +247,6 @@ Section 7.3.5: extracted dataset make/make-folder endpoints into routes/dataset_
 
 
 Section 7.3.6: extracted ONNX export endpoint into routes/onnx_export.py (6435e43, 9facf72). Injected existing app state, store, settings, app home and training snapshot; preserved shared locks, model registry, taxonomy and rollback behavior. Inspected ONNX provider and API workflow test references. Runtime tests and exhaustive consumer verification pending.
+
+
+Section 7.3.7: extracted live training metrics, training-run listing and historical run metrics endpoints into routes/training_metrics.py (a011952, d384511). Injected existing settings, training snapshot and configured-runs resolver; retained path containment checks and existing response/error contracts. Inspected training live-metrics, installation persistence, API modularization and request-injection tests. Runtime tests and exhaustive frontend caller verification pending.
