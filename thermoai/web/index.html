@@ -614,7 +614,7 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
   </div>
   </div>
   <div id="metricsView" hidden>
-   <div class="cardx"><div class="row"><h2 style="margin:0">Training runs &amp; metrics</h2><span class="sp"></span><select id="metricsRunSelect" aria-label="Training run" style="max-width:360px" onchange="loadSelectedMetrics()"></select><button class="btn ghost" onclick="loadTrainingRuns()">Refresh</button><button class="btn" onclick="downloadTrainingMetricsCsv()">Download CSV</button></div>
+   <div class="cardx"><div class="row"><h2 style="margin:0">Training runs &amp; metrics</h2><span class="sp"></span><select id="metricsRunSelect" aria-label="Training run" style="max-width:360px" onchange="loadSelectedMetrics()"></select><button class="btn ghost" onclick="loadTrainingRuns()">Refresh</button><button class="btn" onclick="downloadTrainingMetricsCsv()">Download CSV</button><button class="btn" onclick="shareTrainingMetrics()">Share Metrics</button><button class="btn ghost" id="revokeMetricsShareBtn" onclick="revokeTrainingMetricsShare()" disabled>Revoke Link</button></div><div id="metricsSharePanel" hidden><input id="metricsShareUrl" readonly aria-label="Read-only metrics link" style="width:100%"><button class="btn" onclick="copyTrainingMetricsShare()">Copy Link</button><div class="hint">Expires in one hour or when SolarPV restarts. External AI requires a reachable HTTPS deployment. Anyone with this link can read the selected run metrics.</div></div>
     <div id="metricsRunInfo" class="hint" style="margin-top:10px">No training run selected.</div>
     <div id="metricsLiveBatch" class="hint" aria-live="polite" style="margin-top:7px">Waiting for the first training batch snapshot…</div>
    </div>
@@ -2479,6 +2479,43 @@ async function loadTrainingRuns() {
     else if (options.length) await loadSelectedMetrics();
     else { currentMetrics = null; $('metricsRunInfo').textContent = 'No training runs with recorded metrics were found in the selected installation folder.'; $('metricsTableHead').innerHTML = '<tr><th>Epoch</th><th>Metrics</th></tr>'; $('metricsTableBody').innerHTML = '<tr><td colspan="2" class="empty">No metrics loaded.</td></tr>'; drawMetricChart($('lossChart'), [], [], 'No metrics'); drawMetricChart($('qualityChart'), [], [], 'No metrics'); }
   } catch (e) { $('metricsRunInfo').textContent = 'Could not load training runs: ' + e.message; }
+}
+let metricsShareId = null;
+let metricsShareBusy = false;
+async function shareTrainingMetrics() {
+  const run = $('metricsRunSelect').value;
+  if (!run || metricsShareBusy) return;
+  metricsShareBusy = true;
+  try {
+    if (metricsShareId) await api('/api/v1/train/metrics/share/' + encodeURIComponent(metricsShareId), {method:'DELETE'});
+    metricsShareId = null;
+    $('metricsSharePanel').hidden = true;
+    $('revokeMetricsShareBtn').disabled = true;
+    const result = await api('/api/v1/train/metrics/share?run_name=' + encodeURIComponent(run), {method:'POST'});
+    metricsShareId = result.share_id;
+    $('metricsShareUrl').value = new URL(result.path, location.origin).href;
+    $('metricsSharePanel').hidden = false;
+    $('revokeMetricsShareBtn').disabled = false;
+  } catch (error) { toast('Could not share metrics: ' + error.message, 'err'); }
+  finally { metricsShareBusy = false; }
+}
+async function copyTrainingMetricsShare() {
+  const field = $('metricsShareUrl');
+  try { await navigator.clipboard.writeText(field.value); toast('Metrics link copied', 'ok'); }
+  catch (_) { field.focus(); field.select(); toast('Copy the selected link.', 'info'); }
+}
+async function revokeTrainingMetricsShare() {
+  if (!metricsShareId || metricsShareBusy) return;
+  metricsShareBusy = true;
+  try {
+    await api('/api/v1/train/metrics/share/' + encodeURIComponent(metricsShareId), {method:'DELETE'});
+    metricsShareId = null;
+    $('metricsShareUrl').value = '';
+    $('metricsSharePanel').hidden = true;
+    $('revokeMetricsShareBtn').disabled = true;
+    toast('Metrics link revoked', 'ok');
+  } catch (error) { toast('Could not revoke link: ' + error.message, 'err'); }
+  finally { metricsShareBusy = false; }
 }
 function downloadTrainingMetricsCsv() {
   const selected = $('metricsRunSelect').value;
