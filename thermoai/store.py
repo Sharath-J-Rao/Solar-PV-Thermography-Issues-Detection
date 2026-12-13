@@ -1459,7 +1459,7 @@ class SQLiteStore:
             )
             return {"job_id": job_id, "status": row["status"], "progress": progress}
 
-    def update_job(self, job_id: str, **updates: Any) -> None:
+    def update_job(self, job_id: str, *, dispatch_owner: str | None = None, **updates: Any) -> None:
         """Persist a valid job transition and append its lifecycle/progress event."""
         now = _now()
         allowed = {"status", "phase", "message", "progress", "result", "error"}
@@ -1472,6 +1472,14 @@ class SQLiteStore:
             current = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
             if current is None:
                 raise StoreError(f"Unknown job: {job_id}")
+            # Independent workers must supply their claim token for fenced writes.
+            # Legacy callers and administrative updates retain their existing API.
+            if dispatch_owner is not None:
+                progress = _load(current["progress_json"], {})
+                if (not dispatch_owner or current["status"] != "running"
+                        or not isinstance(progress, dict)
+                        or progress.get("dispatch_owner") != dispatch_owner):
+                    raise StoreError(f"Worker claim is no longer active for job {job_id}")
             old_status = str(current["status"])
             new_status = str(updates.get("status", old_status))
             if new_status not in valid_statuses:

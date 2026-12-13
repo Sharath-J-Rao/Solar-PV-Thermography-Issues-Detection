@@ -162,3 +162,5 @@ M-05 partial: added transactional SQLite claim_queued_worker_job for independent
 M-05 follow-up: added ownership-checked heartbeat_worker_claim with transactional progress merge and no phase/status changes. Heartbeats are diagnostic only; automatic expiry/reassignment deliberately disabled until fenced writes and recovery are implemented. No runtime caller switched, no tests run or edited. Next preserve claim fields in update_job and integrate fenced execution/recovery.
 
 M-05 follow-up: update_job preserves authoritative dispatch ownership, claim timestamp and heartbeat across progress replacements for claimed jobs. Legacy unclaimed jobs unchanged. Fenced execution and recovery remain pending; no tests run or edited.
+
+M-05 follow-up: update_job accepts optional dispatch_owner and verifies active ownership within the same write transaction before any status/progress/result mutation. Legacy administrative callers unchanged; independent worker callers and detection-table writes are not yet fenced, so automatic reassignment remains disabled. No tests run or edited.
