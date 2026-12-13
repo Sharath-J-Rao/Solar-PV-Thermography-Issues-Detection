@@ -7,7 +7,7 @@ import shutil
 from typing import Any
 
 from .ai_attachments import DEFAULT_DETECTION_INPUT_RETENTION_DAYS, sweep_unreferenced_detection_inputs
-from .filesystem import is_link_or_reparse_point, is_real_directory, is_regular_nonsymlink_file
+from .filesystem import is_link_or_reparse_point, is_real_directory, is_regular_nonsymlink_file, reject_linked_path_components, PathBoundaryError
 
 _ACTIVE_STATUSES = {"queued", "running", "cancelling", "interrupted"}
 
@@ -28,13 +28,16 @@ def _managed_direct_child(root: Path, candidate: str | Path, prefix: str) -> Pat
     try:
         resolved_root = root.resolve(strict=True)
         raw = Path(candidate).expanduser()
-        target = (raw if raw.is_absolute() else resolved_root / raw).resolve(strict=False)
+        unresolved = raw if raw.is_absolute() else resolved_root / raw
+        if is_link_or_reparse_point(unresolved):
+            return None
+        target = reject_linked_path_components(resolved_root, unresolved, label="Managed retention artifact")
         if target.parent != resolved_root or not target.name.casefold().startswith(prefix.casefold()):
             return None
         if is_link_or_reparse_point(target):
             return None
         return target
-    except (OSError, RuntimeError, ValueError):
+    except (OSError, RuntimeError, ValueError, PathBoundaryError):
         return None
 
 
@@ -210,6 +213,10 @@ def cleanup_managed_artifacts(
                     continue
                 evidence_dir = project_dir / "evidence" / "inference" if evidence_root.name == "projects" else project_dir
                 if not evidence_dir.exists() or is_link_or_reparse_point(evidence_dir) or not is_real_directory(evidence_dir):
+                    continue
+                try:
+                    reject_linked_path_components(home, evidence_dir, label="Evidence retention directory")
+                except (OSError, PathBoundaryError):
                     continue
                 for candidate in evidence_dir.glob("*.json.gz"):
                     if is_link_or_reparse_point(candidate) or not is_regular_nonsymlink_file(candidate):

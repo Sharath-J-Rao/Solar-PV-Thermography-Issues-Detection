@@ -104,3 +104,5 @@ H-03 follow-up: hosted JSON POST/PUT/PATCH path validation now caps declared and
 H-04 follow-up: deployment preflight no longer requires Windows BAT/PS1 files or duplicate launcher checks on Linux; uses DRONETHERMO_DATA precedence consistent with hosted startup; report publication uses unique temporary files. Windows checks retained. Docker build/runtime validation pending. No tests run. Next H-05.
 
 H-05 partial: standalone raw-image anomaly copies and manifest now live in a unique run directory beneath the existing sibling anomaly folder; no previous-run deletion. Existing per-image output paths preserved in results. Retention of these user-adjacent copies intentionally conservative; managed temporary artifact TTL review pending. No runtime tests.
+
+H-05 retention follow-up: existing TTL sweep already covers managed datasets, reviewed ZIPs, evidence and Co-Pilot inputs. Hardened direct-child and evidence directory checks against linked path components, removed duplicate evidence root check. User-adjacent anomaly copies are not automatically deleted. Runtime validation pending; next M-01.
