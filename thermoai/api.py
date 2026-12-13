@@ -42,7 +42,7 @@ from .schemas import (
     GeoJSONAssetInput, GeoJSONDetectionInput, GeoJSONExportRequest,
     ModuleDimensionSet,
     ModuleFootprintsInspectRequest, PrepareDatasetRequest, ReviewedMissedIssueRequest,
-    SettingsPatch, SettingsReset, TrainRequest, UIStatePatch,
+    SettingsPatch, SettingsReset, UIStatePatch,
 )
 # Tk must own the process main thread, but FastAPI runs sync handlers in a worker thread
 # ("main thread is not in main loop"). The dialog therefore runs in a short-lived child process.
@@ -73,10 +73,6 @@ class DialogUnavailable(RuntimeError):
 
 def run_native_dialog(kind: str, title: str, initial_dir: str = "", timeout: float = 600.0) -> str:
     """Show a native file/folder chooser in a child process and return the chosen path ('' if cancelled)."""
-    import json
-    import subprocess
-    import sys
-
     try:
         proc = subprocess.run([sys.executable, "-c", _DIALOG_SCRIPT, kind, title, initial_dir],
                               capture_output=True, text=True, timeout=timeout)
@@ -1225,8 +1221,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         if name in {"cancel_job", "pause_job", "resume_job"}:
             return _execute_copilot_job_lifecycle_action(store, app_home, name, arguments)
         if name == "start_training":
-            from .training_models import TrainRequest as CopilotTrainRequest
-            request_value = CopilotTrainRequest(dataset_parent=str(arguments.get("dataset_parent", "")),
+            request_value = TrainRequest(dataset_parent=str(arguments.get("dataset_parent", "")),
                                                 epochs=arguments.get("epochs"), batch=arguments.get("batch"))
             return start_training(request_value)
         if name == "start_detection":
