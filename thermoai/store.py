@@ -1089,7 +1089,8 @@ class SQLiteStore:
                                framework: str, variant: str | None = None, dataset_id: str | None = None,
                                taxonomy_profile: str = CURRENT_TAXONOMY_PROFILE,
                                class_map_sha256: str | None = None, sha256: str | None = None,
-                               metadata: dict[str, Any] | None = None) -> str:
+                               metadata: dict[str, Any] | None = None,
+                               taxonomy_path: str | Path | None = None) -> str:
         """Register a model artifact using its verified file hash and stable lineage metadata."""
         resolved_path = Path(weights_path).expanduser().resolve(strict=True)
         if not resolved_path.is_file():
@@ -1104,6 +1105,23 @@ class SQLiteStore:
             raise StoreError("Model checkpoint checksum does not match the file on disk")
         digest = computed_digest or supplied_digest
         new_metadata = dict(metadata or {})
+        # Only validated taxonomy snapshots may enter the reserved metadata field.
+        if "model_taxonomy" in new_metadata:
+            raise StoreError("Use taxonomy_path to register a validated model taxonomy")
+        if taxonomy_path is not None:
+            from .config import load_model_class_map
+            class_map = load_model_class_map(taxonomy_path)
+            if taxonomy_profile != class_map.profile:
+                raise StoreError("Model taxonomy profile does not match the supplied taxonomy")
+            if class_map_sha256 and class_map_sha256 != class_map.hash:
+                raise StoreError("Model taxonomy checksum does not match the supplied taxonomy")
+            class_map_sha256 = class_map.hash
+            new_metadata["model_taxonomy"] = {
+                "profile": class_map.profile,
+                "schema_version": class_map.schema_version,
+                "hash": class_map.hash,
+                "classes": [dict(class_map.model_by_index[i]) for i in range(len(class_map.model_by_index))],
+            }
         now = _now()
         with self.transaction() as conn:
             if conn.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone() is None:

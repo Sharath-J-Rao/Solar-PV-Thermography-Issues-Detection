@@ -108,3 +108,5 @@ H-05 partial: standalone raw-image anomaly copies and manifest now live in a uni
 H-05 retention follow-up: existing TTL sweep already covers managed datasets, reviewed ZIPs, evidence and Co-Pilot inputs. Hardened direct-child and evidence directory checks against linked path components, removed duplicate evidence root check. User-adjacent anomaly copies are not automatically deleted. Runtime validation pending; next M-01.
 
 M-01 partial: introduced explicit model-specific taxonomy loader with variable positive class count, unique stable IDs/names and contiguous model indices; canonical 41-class loader and training validation unchanged. No runtime callers switched yet; model/run persistence, database migration, decoder/UI/export integration remain pending. No tests run.
+
+M-01 partial: model registry accepts explicit taxonomy_path, validates profile/hash and stores ordered taxonomy snapshot in existing metadata_json; reserved snapshot cannot be injected through generic metadata. Existing callers unchanged. No schema migration yet; noncanonical inference remains disabled pending decoder, detection storage and UI integration. No tests run.
