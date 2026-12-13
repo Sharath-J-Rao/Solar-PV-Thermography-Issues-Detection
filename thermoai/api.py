@@ -2602,6 +2602,35 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    @app.get("/api/v1/hosted/files")
+    def hosted_files(path: str = ""):
+        """List only real entries within the configured hosted data root."""
+        if deploy_mode != "hosted":
+            raise HTTPException(status_code=404, detail="Hosted picker is unavailable.")
+        try:
+            root = hosted_data_root
+            directory = Path(path) if path else root
+            directory = directory.resolve(strict=True)
+            directory.relative_to(root)
+            if not directory.is_dir():
+                raise ValueError("Not a directory")
+            entries = []
+            for child in directory.iterdir():
+                if child.is_symlink():
+                    continue
+                try:
+                    child.resolve(strict=True).relative_to(root)
+                    if child.is_dir() or child.is_file():
+                        entries.append({"name": child.name, "path": str(child), "directory": child.is_dir()})
+                except (OSError, ValueError):
+                    continue
+                if len(entries) >= 2000:
+                    break
+            return {"path": str(directory), "parent": str(directory.parent) if directory != root else None,
+                    "entries": sorted(entries, key=lambda entry: (not entry["directory"], entry["name"].casefold()))}
+        except (OSError, ValueError):
+            raise HTTPException(status_code=400, detail="Directory is unavailable within the hosted data root.")
+
     @app.post("/api/v1/browse")
     def browse_path(request: BrowseRequest) -> dict[str, str]:
         if deploy_mode == "hosted":

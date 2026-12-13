@@ -54,3 +54,5 @@ Scheduled test run overdue (not executed); PID presentation alias committed; nex
 
 ### Updated audit PDF checkpoint
 Solar PV Codebase Deep Audit Report (1).pdf, audited v2.1.10.69.4, pages 6–7: next findings are F-01 to F-06, not B-17. F-01 authenticated image fetch and download handling implemented; hosted downloads buffer blobs, and runtime validation remains pending. Next F-02 chunked upload UI. Preserve desktop behavior and 640x512 user-selected default. No tests executed in this change.
+
+F-02 partial implementation: hosted root-confined server picker and resumable GeoTIFF upload UI committed. Browser SHA-256 currently limited to 256 MiB to avoid unbounded memory; large-file incremental hashing, raw folders and non-TIFF upload support remain pending. No tests run. Next finish F-02 before F-03.

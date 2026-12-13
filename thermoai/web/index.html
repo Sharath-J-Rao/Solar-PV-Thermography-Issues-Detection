@@ -1284,8 +1284,62 @@ function updatePipeline() {
 
 const BROWSE_START = {mdSourceRoot: 'DetectInputFolder', negativeCropSource: 'DetectInputFolder', negativeFolder: 'TrainingInputFolder', rawFolderPath: 'DetectInputFolder', calibrationPath: 'DetectInputFolder', moduleFootprintsPath: 'DetectInputFolder', datasetParent: 'TrainingInputFolder', mdRaster: 'DetectInputFolder', mdGeojson: 'DetectInputFolder', mdOut: 'ExportDatasetFolder', assetPath: 'DetectInputFolder', annotPath: 'DetectInputFolder', weightsPath: 'WeightsFolder', inspRoot: 'ExportDatasetFolder', onnxWeightsPath: 'WeightsFolder', onnxOutputFolder: 'WeightsFolder'};
 const browseStart = id => ((typeof SET !== 'undefined' && SET.PATHS) ? SET.PATHS[BROWSE_START[id]] : '') || '';
+async function hostedBrowse(kind, title) {
+  const dialog = document.createElement('dialog');
+  const heading = document.createElement('h3'); heading.textContent = title || 'Select server path';
+  const list = document.createElement('div'); list.style.cssText = 'max-height:50vh;overflow:auto;display:grid;gap:5px';
+  const status = document.createElement('p');
+  const select = document.createElement('button'); select.textContent = 'Select this folder'; select.hidden = kind !== 'dir';
+  const upload = document.createElement('input'); upload.type = 'file'; upload.accept = '.tif,.tiff'; upload.hidden = kind === 'dir';
+  const cancel = document.createElement('button'); cancel.textContent = 'Cancel';
+  dialog.append(heading,status,list,select,upload,cancel); document.body.append(dialog);
+  return new Promise(resolve => {
+    let current = '', finished = false;
+    const finish = path => { if (finished) return; finished = true; dialog.close(); dialog.remove(); resolve({path}); };
+    cancel.onclick = () => finish(''); dialog.oncancel = event => {event.preventDefault(); finish('');};
+    select.onclick = () => finish(current);
+    async function show(path = '') {
+      try {
+        const data = await api('/api/v1/hosted/files?' + qs({path})); current = data.path; status.textContent = current; list.replaceChildren();
+        const add = (label, action) => {const button = document.createElement('button'); button.textContent = label; button.onclick = action; list.append(button);};
+        if (data.parent) add('↑ Parent folder', () => show(data.parent));
+        for (const item of data.entries) {
+          if (item.directory) add('📁 ' + item.name, () => show(item.path));
+          else if (kind !== 'dir') add(item.name, () => finish(item.path));
+        }
+      } catch(error) {status.textContent = error.message;}
+    }
+    upload.onchange = async () => {
+      const file = upload.files[0]; if (!file) return;
+      upload.disabled = true;
+      try {
+        if (file.size > 256 * 1024 * 1024) throw new Error('Browser hashing currently supports TIFFs up to 256 MiB; use a server-staged file for larger rasters.');
+        status.textContent = 'Calculating SHA-256…';
+        const digest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', await file.arrayBuffer())), n => n.toString(16).padStart(2,'0')).join('');
+        const base = '/api/v1/uploads/chunked', key = 'solarpv.upload.' + digest;
+        let session = null;
+        try {const id = localStorage.getItem(key); if (id) session = await api(base + '/' + encodeURIComponent(id) + '/status');} catch (_) {}
+        if (!session) {session = await post(base,{filename:file.name,total_size:file.size,sha256:digest,chunk_size:4*1024*1024,convert_to_cog:false}); localStorage.setItem(key,session.upload_id);}
+        const endpoint = base + '/' + encodeURIComponent(session.upload_id);
+        const received = new Set();
+        let offset = 0;
+        do {const page = await api(endpoint + '/status?' + qs({offset})); for (const index of page.received_chunks || []) received.add(index); offset = page.next_offset;} while (offset != null);
+        for (let i=0;i<session.chunk_count;i++) {
+          if (!received.has(i)) await api(endpoint + '/' + i,{method:'PUT',body:file.slice(i*session.chunk_size,(i+1)*session.chunk_size)});
+          status.textContent = 'Uploading ' + Math.round((i+1)*100/session.chunk_count) + '%';
+        }
+        const result = await post(endpoint + '/complete',{}); localStorage.removeItem(key); finish(result.path);
+      } catch(error) {status.textContent = error.message; upload.disabled = false;}
+    };
+    dialog.showModal(); show();
+  });
+}
+async function choosePath(request) {
+  if (hostedApiToken) return hostedBrowse(request.kind, request.title);
+  return post('/api/v1/browse', request);
+}
 async function browseInto(inputId, kind, title) {
-  try { const res = await post('/api/v1/browse', {kind, title, initial_dir: browseStart(inputId)}); if (res.path) { $(inputId).value = res.path; store('p.' + inputId, res.path); updatePipeline(); $(inputId).dispatchEvent(new Event('change')); } }
+  try { const res = await choosePath({kind, title, initial_dir: browseStart(inputId)}); if (res.path) { $(inputId).value = res.path; store('p.' + inputId, res.path); updatePipeline(); $(inputId).dispatchEvent(new Event('change')); } }
   catch (e) { toast('File dialog unavailable: ' + e.message + ' — paste the path instead.', 'warn'); }
 }
 ['annotPath', 'assetPath', 'rawFolderPath', 'calibrationPath', 'calibrationCrs', 'moduleFootprintsPath', 'weightsPath', 'datasetParent', 'mdRaster', 'mdGeojson', 'mdSourceRoot', 'mdOut', 'onnxWeightsPath', 'onnxOutputFolder'].forEach(id => { const v = store('p.' + id); if (v && $(id)) $(id).value = v; $(id).addEventListener('change', () => { store('p.' + id, $(id).value); if (id === 'weightsPath') loadDetClasses($(id).value.trim()); if (id === 'moduleFootprintsPath' && $('moduleFootprintsStatus')) $('moduleFootprintsStatus').textContent = 'Path changed. Validate the selected module-footprint layer again.'; if (id === 'datasetParent') { preparedDataset = null; $('datasetScan').textContent = 'Dataset folder changed. Scan again before training.'; updateAIRecommendationState(); } updatePipeline(); }); });
@@ -1724,7 +1778,7 @@ async function exportDataset() {
   if (A.exporting) return;
   if (!A.info) { toast('Open a source first.', 'warn'); return; }
   if (!A.labels.length && !A.reviewed.size) { toast('Nothing to export — add labels or mark tiles reviewed.', 'warn'); return; }
-  const dir = await post('/api/v1/browse', {kind: 'dir', title: 'Choose export folder', initial_dir: (SET.PATHS && SET.PATHS.ExportDatasetFolder) || ''}).then(r => r.path).catch(e => { toast('Folder dialog unavailable: ' + e.message, 'err'); return ''; });
+  const dir = await choosePath({kind: 'dir', title: 'Choose export folder', initial_dir: (SET.PATHS && SET.PATHS.ExportDatasetFolder) || ''}).then(r => r.path).catch(e => { toast('Folder dialog unavailable: ' + e.message, 'err'); return ''; });
   if (!dir) return;
   A.exporting = true;
   try {
@@ -3579,7 +3633,7 @@ document.addEventListener('change', async e => {
 });
 document.addEventListener('click', async e => {
   const b = e.target.closest && e.target.closest('[data-browse]'); if (!b) return;
-  const inp = $(b.dataset.browse); try { const r = await post('/api/v1/browse', {kind: b.dataset.kind, title: 'Select path', initial_dir: inp.value}); if (r.path) { inp.value = r.path; inp.dispatchEvent(new Event('change', {bubbles: true})); } }
+  const inp = $(b.dataset.browse); try { const r = await choosePath({kind: b.dataset.kind, title: 'Select path', initial_dir: inp.value}); if (r.path) { inp.value = r.path; inp.dispatchEvent(new Event('change', {bubbles: true})); } }
   catch (err) { toast('File dialog unavailable: ' + err.message + ' — type the path instead.', 'warn'); }
 });
 async function loadPreset(name) {
