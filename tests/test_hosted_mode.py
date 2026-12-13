@@ -86,3 +86,67 @@ def test_invalid_ai_feature_flag_fails_closed(tmp_path, monkeypatch):
     monkeypatch.setenv("SOLARPV_ENABLE_AI_COPILOT", "ambiguous")
     with pytest.raises(RuntimeError, match="SOLARPV_ENABLE_AI_COPILOT"):
         _hosted_app(tmp_path, monkeypatch)
+
+
+def test_external_inference_dispatch_keeps_queued_job_for_independent_worker(tmp_path, monkeypatch):
+    """Hosted API creates a durable queue item without starting a local GPU process."""
+    from PIL import Image
+    import subprocess
+
+    monkeypatch.setenv("SOLARPV_INFERENCE_DISPATCH_MODE", "external")
+    app, data_root = _hosted_app(tmp_path, monkeypatch)
+    raw_folder = data_root / "thermal"
+    raw_folder.mkdir()
+    Image.new("RGB", (64, 64)).save(raw_folder / "frame.png")
+    weights = data_root / "model.pt"
+    weights.write_bytes(b"unvalidated model - worker will validate")
+
+    def refuse_local_worker(*_args, **_kwargs):
+        raise AssertionError("External inference must not spawn a local worker")
+
+    monkeypatch.setattr(subprocess, "Popen", refuse_local_worker)
+    headers = {"Authorization": "Bearer " + "t" * 48}
+    with TestClient(app) as client:
+        response = client.post("/api/v1/detect", json={
+            "mode": "standalone_thermal_batch", "module_type": "other",
+            "raw_folder_path": str(raw_folder), "weights_path": str(weights),
+        }, headers=headers)
+        assert response.status_code == 202, response.text
+        payload = response.json()
+        assert payload["status"] == "queued"
+        assert payload["worker_pid"] is None
+        assert payload["worker_mode"] == "external_polling"
+        latest = client.get(f"/api/v1/detect/{payload['job_id']}/status", headers=headers)
+        assert latest.status_code == 200
+        assert latest.json()["status"] == "queued"
+    claimed = app.state.store.claim_queued_worker_job("inference", "independent-worker")
+    assert claimed == payload["job_id"]
+    assert app.state.store.claim_queued_worker_job("inference", "competing-worker") is None
+
+
+def test_external_dispatch_rejected_in_desktop_and_unknown_modes(tmp_path, monkeypatch):
+    import pytest
+    monkeypatch.setenv("SOLARPV_INFERENCE_DISPATCH_MODE", "external")
+    monkeypatch.setenv("SOLARPV_DEPLOY_MODE", "desktop")
+    with pytest.raises(RuntimeError, match="requires hosted"):
+        create_app(tmp_path / "desktop" / "app.sqlite3")
+    monkeypatch.setenv("SOLARPV_INFERENCE_DISPATCH_MODE", "insecure")
+    with pytest.raises(RuntimeError, match="DISPATCH_MODE"):
+        create_app(tmp_path / "desktop" / "app.sqlite3")
+
+
+def test_external_queued_inference_survives_api_restart_and_can_be_cancelled(tmp_path):
+    """Queue restart/claim/cancel use durable state; not a local process identity."""
+    from thermoai.job_lifecycle import JobLifecycleService
+    from thermoai.store import SQLiteStore
+
+    store = SQLiteStore(tmp_path / "app.sqlite3")
+    project = store.ensure_default_project()
+    store.create_job("waiting-job", project["id"], None, "inference", {})
+    assert store.recover_interrupted_jobs(preserve_queued_inference=True) == 0
+    assert store.get_job_status("waiting-job")["status"] == "queued"
+    result = JobLifecycleService(store=store, app_home=tmp_path).cancel("waiting-job")
+    assert result["status"] == "cancelled"
+    assert store.get_job_status("waiting-job")["status"] == "cancelled"
+    assert store.claim_queued_worker_job("inference", "different-process") is None
+    assert not (tmp_path / "cache" / "inference_workers" / "waiting-job.cancel").exists()
