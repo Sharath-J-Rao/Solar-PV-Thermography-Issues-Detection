@@ -80,8 +80,15 @@ def _can_stitch(first: OBBDetection, second: OBBDetection,
         distance = float(first_poly.distance(second_poly))
         if distance > max_gap:
             return False
-        # Reject perpendicular/crossing contact and broad corner-only proximity:
-        # the nearest points must be reasonably close to the dominant axes.
+        # Require the object centres to remain close to the same dominant
+        # major axis. This rejects lateral contact between adjacent PV strings
+        # even when their OBB angles match and their corners happen to be close.
+        delta_x = float(second_poly.centroid.x - first_poly.centroid.x)
+        delta_y = float(second_poly.centroid.y - first_poly.centroid.y)
+        cross_track = abs(-math.sin(first_angle) * delta_x + math.cos(first_angle) * delta_y)
+        max_cross_track = 0.35 * min(first_short, second_short)
+        if cross_track > max_cross_track:
+            return False
         return True
     except Exception:
         logging.debug("Class-aware defect stitch comparison failed for %s", class_name, exc_info=True)

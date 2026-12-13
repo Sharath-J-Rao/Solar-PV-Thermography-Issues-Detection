@@ -746,53 +746,51 @@ class InferencePipeline:
                     reader_count = min(int(self.config.tile_reader_workers), 4)
                     with ThreadPoolExecutor(max_workers=reader_count, thread_name_prefix="solar-tile-reader",
                                             initializer=initialize_reader) as readers:
-                        try:
-                            while offset < len(windows) and not producer_stop.is_set():
-                                batch_size = max(1, min(self.config.tile_batch_size, self._adaptive_tile_batch_size))
-                                batch_windows = windows[offset:offset + batch_size]
-                                # Keep each worker on a deterministic subset and retain order
-                                # when the chunk results are merged for inference.
-                                chunks = [batch_windows[index::reader_count] for index in range(reader_count)]
-                                chunks = [chunk for chunk in chunks if chunk]
-                                chunk_results = list(readers.map(_read_tile_chunk, chunks))
-                                by_tile: dict[str, tuple[TileWindow, np.ndarray | None, str | None, bool]] = {}
-                                for chunk_result in chunk_results:
-                                    for result in chunk_result:
-                                        by_tile[result[0].tile_id] = result
-                                batch_images: list[np.ndarray] = []
-                                valid_windows: list[TileWindow] = []
-                                batch_errors: list[str] = []
-                                for win in batch_windows:
-                                    result = by_tile.get(win.tile_id)
-                                    if result is None:
-                                        continue
-                                    _, tile_rgb, error_message, skipped = result
-                                    if skipped:
-                                        skipped_nodata_tile_count += 1
-                                    elif error_message:
-                                        batch_errors.append(error_message)
-                                    elif tile_rgb is not None:
-                                        batch_images.append(tile_rgb)
-                                        valid_windows.append(win)
-                                if producer_stop.is_set():
-                                    break
-                                if not publish((offset, batch_windows, batch_images, valid_windows, batch_errors)):
-                                    break
-                                offset += len(batch_windows)
-                        finally:
-                            # Each thread owns its handle. Close every handle after the
-                            # executor has stopped, including cancellation/error exits.
-                            for context in reader_contexts:
-                                try:
-                                    context.__exit__(None, None, None)
-                                except Exception:
-                                    logging.debug("Could not close a tile reader cleanly", exc_info=True)
+                        while offset < len(windows) and not producer_stop.is_set():
+                            batch_size = max(1, min(self.config.tile_batch_size, self._adaptive_tile_batch_size))
+                            batch_windows = windows[offset:offset + batch_size]
+                            # Keep each worker on a deterministic subset and retain order
+                            # when the chunk results are merged for inference.
+                            chunks = [batch_windows[index::reader_count] for index in range(reader_count)]
+                            chunks = [chunk for chunk in chunks if chunk]
+                            chunk_results = list(readers.map(_read_tile_chunk, chunks))
+                            by_tile: dict[str, tuple[TileWindow, np.ndarray | None, str | None, bool]] = {}
+                            for chunk_result in chunk_results:
+                                for result in chunk_result:
+                                    by_tile[result[0].tile_id] = result
+                            batch_images: list[np.ndarray] = []
+                            valid_windows: list[TileWindow] = []
+                            batch_errors: list[str] = []
+                            for win in batch_windows:
+                                result = by_tile.get(win.tile_id)
+                                if result is None:
+                                    continue
+                                _, tile_rgb, error_message, skipped = result
+                                if skipped:
+                                    skipped_nodata_tile_count += 1
+                                elif error_message:
+                                    batch_errors.append(error_message)
+                                elif tile_rgb is not None:
+                                    batch_images.append(tile_rgb)
+                                    valid_windows.append(win)
+                            if producer_stop.is_set():
+                                break
+                            if not publish((offset, batch_windows, batch_images, valid_windows, batch_errors)):
+                                break
+                            offset += len(batch_windows)
                 except BaseException as producer_exc:
                     logging.exception("Orthomosaic tile producer failed for %s", asset)
                     publish(("producer_error", producer_exc))
                 finally:
+                    # ThreadPoolExecutor.__exit__ has joined every reader thread.
+                    # Close thread-owned GDAL handles only after no worker can still
+                    # be inside ds.read() or ds.dataset_mask(), even on exceptions.
+                    for context in reader_contexts:
+                        try:
+                            context.__exit__(None, None, None)
+                        except Exception:
+                            logging.debug("Could not close a tile reader cleanly", exc_info=True)
                     publish(producer_done)
-
             producer = threading.Thread(
                 target=produce_tile_batches, daemon=True,
                 name=f"ortho-tile-prefetch-{asset.stem[:24]}",
@@ -917,7 +915,10 @@ class InferencePipeline:
                 # Read the complete source image as one array. There is deliberately
                 # no call to make_tile_windows() in this raw-image code path.
                 image_array, valid_mask = read_window(0, 0, info.width, info.height)
-                image_rgb = _to_rgb_uint8(image_array, valid_mask, value_range=value_range)
+                image_rgb = _to_rgb_uint8(
+                    image_array, valid_mask, value_range=value_range,
+                    channel_first=(info.kind == "raster"),
+                )
                 self._progress(
                     phase="detecting_full_image", asset_path=str(asset), asset_current=1,
                     asset_total=1, image_width=info.width, image_height=info.height,
@@ -1060,7 +1061,10 @@ class InferencePipeline:
             with _open_asset_window_reader(asset, info) as reader:
                 read_window, value_range = reader
                 image_array, valid_mask = read_window(0, 0, info.width, info.height)
-                image_rgb = _to_rgb_uint8(image_array, valid_mask, value_range=value_range)
+                image_rgb = _to_rgb_uint8(
+                    image_array, valid_mask, value_range=value_range,
+                    channel_first=(info.kind == "raster"),
+                )
             return asset, info, image_rgb, None
         except Exception as exc:
             return asset, None, None, str(exc)
@@ -1445,8 +1449,14 @@ class InferencePipeline:
                 clipped = max(clipped.geoms, key=lambda part: part.area)
             if clipped.geom_type != "Polygon" or clipped.area < 1.0:
                 return None
-            coords = np.asarray(clipped.exterior.coords[:-1], dtype=float)
-            if len(coords) < 3 or len(coords) > 16 or not np.isfinite(coords).all():
+            # Clipping an OBB against the raster boundary can create 3–8
+            # vertices. Persist a canonical four-corner OBB so editing,
+            # reclassification and GeoJSON consumers share one geometry contract.
+            clipped_obb = clipped.minimum_rotated_rectangle
+            if clipped_obb.geom_type != "Polygon" or clipped_obb.area < 1.0:
+                return None
+            coords = np.asarray(clipped_obb.exterior.coords[:-1], dtype=float)
+            if len(coords) != 4 or not np.isfinite(coords).all():
                 return None
             return OBBDetection(
                 polygon=tuple((float(x), float(y)) for x, y in coords),
@@ -1624,7 +1634,15 @@ class InferencePipeline:
                                     unmapped_here.append(detection)
                             mapped_image_detections.extend(mapped_here)
                         else:
-                            unmapped_here = list(result.detections)
+                            # Low-confidence detections are only eligible for
+                            # multi-view promotion after registration. A frame that
+                            # cannot be registered must not leak the consensus floor
+                            # into final single-frame results.
+                            unmapped_here = [
+                                detection for detection in result.detections
+                                if np.isfinite(float(detection.confidence))
+                                and float(detection.confidence) >= self.config.conf_thresh
+                            ]
                         any_mapped = bool(mapped_here)
                         if any_mapped:
                             display_registration_status = "registered"

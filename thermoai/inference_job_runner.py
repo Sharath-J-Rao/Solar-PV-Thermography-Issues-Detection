@@ -262,21 +262,33 @@ class InferenceJobRunner:
                     raise ValueError("Raw-image loading workers must be between 1 and 16")
                 if not 1 <= tile_batch_size <= 32:
                     raise ValueError("Orthomosaic tile batch size must be between 1 and 32")
+                weights_value = str(getattr(request, "weights_path", None) or "").strip()
+                if not weights_value:
+                    raise ValueError(
+                        "A trained .pt checkpoint or validated .onnx model is required; "
+                        "randomly initialized model weights are never valid for inference."
+                    )
+                model_path = Path(weights_value).expanduser()
+                if model_path.is_symlink() or not model_path.is_file():
+                    raise ValueError("The selected inference model must be an existing regular, non-linked file.")
+                if model_path.suffix.lower() not in {".pt", ".onnx"}:
+                    raise ValueError("Select a trained YOLO26-OBB .pt checkpoint or validated .onnx model.")
+                model_path = model_path.resolve(strict=True)
                 cmap = load_class_map()
+                model_stat = model_path.stat()
                 adapter_key = (
-                    str(Path(request.weights_path).expanduser().resolve()) if request.weights_path else "<default-model>",
-                    (Path(request.weights_path).expanduser().stat().st_mtime_ns,
-                     Path(request.weights_path).expanduser().stat().st_size) if request.weights_path else None,
+                    str(model_path),
+                    (model_stat.st_mtime_ns, model_stat.st_size),
                     str(device), tile_height, tile_width, max_det, onnx_provider,
                 )
                 provider_report = None
 
                 def create_model_adapter():
-                    model_suffix = Path(request.weights_path).suffix.lower() if request.weights_path else ".pt"
+                    model_suffix = model_path.suffix.lower()
                     if model_suffix == ".onnx":
                         from .onnx_detector import ONNXRuntimeOBBAdapter
                         created = ONNXRuntimeOBBAdapter(
-                            request.weights_path, class_map=cmap,
+                            str(model_path), class_map=cmap,
                             prefer_cuda=str(device).lower() not in {"cpu", "mps"},
                             execution_provider=onnx_provider,
                             max_det=max_det,
@@ -289,14 +301,14 @@ class InferenceJobRunner:
                             class_map=cmap,
                             model_yaml_dir=app_home / "cache" / "model_yamls",
                         )
-                        created.build_model(weights=request.weights_path)
+                        created.build_model(weights=str(model_path))
                         return created, f"PyTorch / Ultralytics ({device})"
                     raise ValueError("Unsupported model file. Select a YOLO26-OBB .pt checkpoint or a validated 41-class .onnx export.")
 
                 adapter, backend_label = self.adapter_cache.get_or_create(
                     adapter_key, create_model_adapter
                 )
-                if str(Path(request.weights_path).suffix.lower() if request.weights_path else ".pt") == ".onnx":
+                if str(model_path.suffix.lower()) == ".onnx":
                     selection = getattr(adapter, "provider_selection", None)
                     if selection is not None:
                         provider_report = {
@@ -307,7 +319,10 @@ class InferenceJobRunner:
                             "fallback_reason": selection.fallback_reason,
                         }
 
-                worker_progress: dict[str, Any] = {}
+                # Preserve process identity, start time and module metadata written
+                # before model construction; replacing this with {} breaks orphan
+                # recovery and safe process-tree cancellation during model startup.
+                worker_progress = dict(worker_progress)
                 phase_telemetry = PhaseTelemetry()
                 if provider_report is not None:
                     worker_progress["onnx_provider"] = provider_report
