@@ -114,16 +114,12 @@ foreach ($root in $registryRoots) {
 # Check common per-user and machine installation locations as an additional fallback.
 $commonPaths = @(
     (Join-Path $env:LOCALAPPDATA 'Programs\Python\Python311\python.exe'),
-    (Join-Path $env:LOCALAPPDATA 'Programs\Python\Python311\python.exe'),
     (Join-Path $env:LOCALAPPDATA 'Programs\Python\Python312\python.exe'),
     (Join-Path $env:LOCALAPPDATA 'Programs\Python\Python313\python.exe'),
-    (Join-Path $env:ProgramFiles 'Python311\python.exe'),
     (Join-Path $env:ProgramFiles 'Python311\python.exe'),
     (Join-Path $env:ProgramFiles 'Python312\python.exe'),
     (Join-Path $env:ProgramFiles 'Python313\python.exe'),
     'C:\Python311\python.exe',
-    'C:\Python311\python.exe',
-    'D:\Python311\python.exe',
     'D:\Python311\python.exe'
 )
 foreach ($commonPath in $commonPaths) { Add-PythonCandidate -Path $commonPath }
