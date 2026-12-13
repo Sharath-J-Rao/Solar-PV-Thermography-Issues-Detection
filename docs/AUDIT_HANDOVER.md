@@ -377,3 +377,13 @@ Manual connected-component review: re-read defect stitching, OBB geometry, infer
 H-01–H-05 source-level recheck: spool/atomic promotion/lock lifecycle, cgroup quota-aware ONNX defaults, JSON body caps/replay, Linux deployment preflight and named-volume non-root Docker setup, and managed retention guards remain present. H findings remain acceptance-pending until Windows/POSIX locking, ASGI disconnect/replay, Linux cgroup, Docker build/startup/volume write and concurrent cleanup are executed. Tests were not run or edited.
 
 Testing checkpoint: 8/50 since the F-04 history-selector baseline (was 6/50). Do not run or modify tests before 50. Remaining B/F/H work is explicitly separated into source implementation gaps and platform/runtime acceptance; do not mark B/F/H fully closed while raw-folder uploads, tiled JPEG, BigTIFF camera metadata verification or runtime acceptance remain open. M-01/M-02 remain not required; preserve the canonical 41-class taxonomy and thermal preprocessing defaults.
+
+
+### 2026-12-14 — F-series connected-consumer regression fixes
+F-02 fresh-session regression fixed: choosePath() previously chose the hosted picker only when a bearer token was already cached; a first-time hosted session could attempt the forbidden desktop tkinter browse endpoint. It now probes the hosted file endpoint through fetchWithHostedAuth(), prompting/retrying before opening the hosted picker, and falls back to native browse only for the explicit desktop-mode 404. Commit 927e40bdb41f6db16cdc35d22f55e12afeb62e3e.
+
+F-04 Detect & Review OBB rotation added: ±5° controls rotate model detections in source-pixel coordinates, reject out-of-bounds geometry, and use the existing edit persistence path. Manual missed-issue drawings are excluded. Commit a89a4009e9d023edac1103a7410e591a480f1876. Browser runtime validation pending.
+
+F-06 connected geometry guards: review canvas skips malformed polygons, OBB handles render only for four-corner geometry, invalid selection/initial zoom is guarded, and visible-page snapshots no longer throw while copying malformed polygon records. Commits 9d40e74e8a924dec0c8e7c1b9bdd80a0c34592ea, 8875a068a0736d2a390cbe04dfab725f43cfcdf6 and e745553572349f297ee75cd3735fbc31ce04d4eb. No tests or browser runtime executed.
+
+Testing checkpoint: 11/50 since the F-04 history-selector baseline (was 8/50). Do not run or modify tests before 50. F-02 raw-folder browser upload/grouping remains pending; CSV/TXT/XML/XMP calibration sidecar upload is implemented. Runtime acceptance remains distinct from source implementation.
