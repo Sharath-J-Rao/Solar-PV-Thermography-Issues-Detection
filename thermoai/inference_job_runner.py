@@ -408,6 +408,7 @@ class InferenceJobRunner:
                     batch_detector_fn=predict_batch_for_module,
                     cancel_check=cancellation_requested,
                     raw_batch_detector_fn=predict_raw_batch_for_module,
+                    multiband_profile=getattr(adapter, "multiband_profile", None),
                 )
                 results = []
                 image_source_results = []
