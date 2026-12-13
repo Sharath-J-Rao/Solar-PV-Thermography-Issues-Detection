@@ -371,6 +371,7 @@ def _read_tiff_metadata_with_tifffile(path: Path) -> dict[str, Any]:
         # the source container's byte layout and must not be copied into a JPEG IFD.
         storage_offset_tags = {
             273, 279, 288, 289, 324, 325, 330, 513, 514,
+            700, 34675,  # XMP and ICC are embedded in their own JPEG APP segments below.
         }
         exif_source_ifd = {key: value for key, value in main_ifd.items() if key not in storage_offset_tags}
         exif_pointer = pointer_offset(main_tag_map.get(34665))
