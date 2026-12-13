@@ -1504,8 +1504,9 @@ class SQLiteStore:
                 raise StoreError("Worker process attachment rejected: dispatch ownership mismatch.")
             if dispatch_owner and dispatch_owner != persisted_owner:
                 raise StoreError("Worker process attachment rejected: dispatch claim was lost.")
-            if dispatch_owner and row["status"] != "running":
-                raise StoreError("Worker process attachment rejected: claimed job is not running.")
+            # A very fast worker may finish before the parent records its PID.
+            # Matching ownership is sufficient; attachment only merges process metadata
+            # and must never move a terminal job back to running.
             progress.update(metadata or {})
             progress.update({
                 "worker_type": str(worker_type),
