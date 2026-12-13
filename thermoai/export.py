@@ -660,6 +660,21 @@ def _render_annotated_image(
         })
         rendered_detection_ids.append(detection_id)
 
+    # Index each OBB only into the raster tiles it intersects. Without this
+    # index, large orthomosaics would rescan every detection for every tile.
+    records_by_tile: dict[tuple[int, int], list[dict[str, Any]]] = {}
+    for record in render_records:
+        points = record["points"]
+        min_x, max_x = min(point[0] for point in points), max(point[0] for point in points)
+        min_y, max_y = min(point[1] for point in points), max(point[1] for point in points)
+        first_column = max(0, int(min_x // tile_size))
+        last_column = min((width - 1) // tile_size, int(max_x // tile_size))
+        first_row = max(0, int(min_y // tile_size))
+        last_row = min((height - 1) // tile_size, int(max_y // tile_size))
+        for tile_row in range(first_row, last_row + 1):
+            for tile_column in range(first_column, last_column + 1):
+                records_by_tile.setdefault((tile_column, tile_row), []).append(record)
+
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="solarpv-annotated-", dir=str(output_path.parent)) as temporary_directory:
         temporary_root = Path(temporary_directory)
@@ -691,7 +706,7 @@ def _render_annotated_image(
                         )
                         tile = Image.fromarray(rgb)
                         draw = ImageDraw.Draw(tile)
-                        for record in render_records:
+                        for record in records_by_tile.get((x_off // tile_size, y_off // tile_size), ()):
                             points = record["points"]
                             min_x = min(point[0] for point in points)
                             max_x = max(point[0] for point in points)
