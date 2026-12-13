@@ -16,7 +16,7 @@ dependencies = [
   "pydantic>=2.6,<3",
   "uvicorn[standard]>=0.27,<1",
   "PyYAML>=6.0,<7",
-  "cryptography>=42,<45",  # encrypts the AI Co-Pilot API key at rest (thermoai/secret_store.py)
+  "cryptography>=50,<51",  # encrypts the AI Co-Pilot API key at rest (thermoai/secret_store.py)
 ]
 
 [project.optional-dependencies]
