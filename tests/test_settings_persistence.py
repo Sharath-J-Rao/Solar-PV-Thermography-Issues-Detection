@@ -160,3 +160,10 @@ def test_default_onnx_provider_is_auto_without_overriding_saved_cpu(tmp_path: Pa
     assert settings.get()["DETECTION"]["Provider"] == "auto"
     settings.update({"DETECTION": {"Provider": "CPUExecutionProvider"}})
     assert SettingsStore(tmp_path / "user_settings.json").get()["DETECTION"]["Provider"] == "CPUExecutionProvider"
+
+
+def test_anomaly_copy_location_defaults_to_legacy_sibling_and_can_be_saved(tmp_path: Path) -> None:
+    assert defaults()["DETECTION"]["AnomalyOutputMode"] == "sibling"
+    store = SettingsStore(tmp_path / "user_settings.json")
+    store.update({"DETECTION": {"AnomalyOutputMode": "application"}})
+    assert SettingsStore(tmp_path / "user_settings.json").get()["DETECTION"]["AnomalyOutputMode"] == "application"
