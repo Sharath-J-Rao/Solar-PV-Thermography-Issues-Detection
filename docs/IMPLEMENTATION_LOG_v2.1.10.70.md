@@ -173,3 +173,6 @@ F-02 connected-component review: inspected browser resume flow and chunked_uploa
 
 
 F-04 partial: Label Inspector frontend now validates dataset-specific nonnegative integer class indices and matching display-name coverage rather than requiring exactly 41 classes. Existing canonical datasets remain supported; training/inference taxonomy restrictions unchanged. OBB rotation and historical run reopening remain separate. Commit: fa5df188660a885e6d2ed46b1c0fe3ffb5132ed3. Runtime tests pending.
+
+
+F-04 OBB rotation: added undoable ±5 degree toolbar controls in Label Inspector, rotating about centroid in pixel coordinates and rejecting out-of-bounds results without clipping. Existing label serialization and save API reused. Commit e0da4ce3b451c5f0640363662473d64d050b3774. Runtime tests not executed; historical run reopening remains pending. Scheduled test run overdue.
