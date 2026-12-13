@@ -458,6 +458,28 @@ def _cleanup_upload_storage(staging: Path, complete: Path, *, now: datetime | No
             continue
 
 
+def _windows_process_absent(pid: int) -> bool:
+    """Return true only when Windows confirms that the PID does not exist."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    open_process = kernel.OpenProcess
+    open_process.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    open_process.restype = wintypes.HANDLE
+    close_handle = kernel.CloseHandle
+    close_handle.argtypes = (wintypes.HANDLE,)
+    close_handle.restype = wintypes.BOOL
+    if not 0 < pid <= 0xFFFFFFFF:
+        return False
+    handle = open_process(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if handle:
+        close_handle(handle)
+        return False
+    # ERROR_INVALID_PARAMETER means no such process; access denied is inconclusive.
+    return ctypes.get_last_error() == 87
+
+
 def _cleanup_orphan_spools(spool_root: Path) -> None:
     """Reclaim expired spool files only when their creating process is gone."""
     expiry = datetime.now(timezone.utc) - _UPLOAD_TTL
@@ -472,8 +494,9 @@ def _cleanup_orphan_spools(spool_root: Path) -> None:
             if datetime.fromtimestamp(candidate.stat().st_mtime, timezone.utc) >= expiry:
                 continue
             # Windows os.kill(pid, 0) is not a safe liveness probe.
-            # Retain Windows orphans rather than risk terminating a process.
             if os.name == "nt":
+                if _windows_process_absent(pid):
+                    candidate.unlink(missing_ok=True)
                 continue
             try:
                 os.kill(pid, 0)
