@@ -567,3 +567,5 @@ Commit ee8008364a8bf487965ac99d21bc385ed920c1cf streams job result fields from t
 
 ### Section 7 — training and export cleanup continuation
 - User prioritizes Section 7 before roadmap and autonomous workflow. Removed duplicate ONNX destination guard (ada40d2), unreachable checkpoint selection branches and optional model registration (e37315c). Prior checkpoint selection correction 6d4d9a1 rejects missing/empty checkpoints and selects best/last. Source inspection only; runtime acceptance pending. Atomic checkpoint publication, metadata failure consistency, prefetch timing, full connected-component audit and remaining Section 7 design items remain open. Preserve masks, taxonomy and thermal defaults.
+
+- Section 7 continuation bf0542c: stage checkpoint copy on destination filesystem and publish with os.replace; reuse existing worker context, use existing json import, defer completed metadata until model registration/lineage. Runtime verification, failed metadata reconciliation, collision policy and remaining Section 7 audit still open. No roadmap changes.
