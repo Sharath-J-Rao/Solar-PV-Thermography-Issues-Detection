@@ -174,6 +174,7 @@ def configure_dataloader_prefetch(
         batch_size=int(batch_size_value),
         image_size=image_size,
         available_memory_bytes=available_memory_bytes,
+        default_factor=max(1, int(getattr(loader, "prefetch_factor", None) or 4)),
     )
     if factor is not None:
         # PyTorch consumes this value when its iterator is created. Ultralytics'
