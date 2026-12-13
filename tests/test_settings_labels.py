@@ -54,6 +54,18 @@ def test_training_overrides_mapping() -> None:
     assert o["cache"] == "ram" and o["device"] == "cpu" and o["seed"] > 0
 
 
+def test_unwired_legacy_settings_are_no_longer_exposed() -> None:
+    # Retain the effective general tile overlap, not the unused detection duplicate.
+    assert "TileOverlapPct" in FIELDS["GENERAL"]
+    assert "TileOverlap" not in FIELDS["DETECTION"]
+    # These optional UI placeholders had no execution consumers.
+    assert "UseCache" not in FIELDS["DETECTION"]
+    assert "SaveDetectionInput" not in FIELDS["DETECTION"]
+    assert "ReviewExportFolder" not in FIELDS["PATHS"]
+    # Training's device override is active and must remain available.
+    assert "TrainDevice" in FIELDS["TRAINING"]
+
+
 def test_corrupt_settings_file_falls_back(tmp_path: Path) -> None:
     (tmp_path / "user_settings.json").write_text('{"TRAINING": {"Epochs": "zzz"}, "x": 1}', encoding="utf-8")
     c = TestClient(create_app(tmp_path / "t.sqlite"))
