@@ -31,8 +31,10 @@ Audit: `SolarPV_Complete_Code_Audit_v2.1.10.69.4.pdf` (37 findings; user ChatGPT
 
 10. B-13: read-only label inspector open; invalid labels reported without deleting files; normalize high-bit-depth grayscale previews.
 
+11. B-14: per-detection batch reclassification undo, raster asset kind correction on registration, cancelling-phase backup guard.
+
 ## Counts
-New implementations: 10. Audit findings addressed or already fixed: B-01 through B-13 (13/37). Test runs during this audit sequence: 0. Test-suite modifications: 0.
+New implementations: 11. Audit findings addressed or already fixed: B-01 through B-14 (14/37). Test runs during this audit sequence: 0. Test-suite modifications: 0.
 
 ## Baseline already fixed (do not redo)
 - B-02: raster reader handles are closed after the executor exits in `inference.py`. Cancellation's 0.5s join needs separate consideration.
@@ -42,4 +44,4 @@ New implementations: 10. Audit findings addressed or already fixed: B-01 through
 - B-10: existing worker_progress preserves worker PID, process identity, start time and module metadata during model initialization; no duplicate code change required.
 
 ## Next
-Scheduled test run due (10 new implementations); then B-14. PID inference presentation alias and B-15/B-16 pending.
+Scheduled test run overdue (not executed); next B-15, B-16 and PID presentation alias.

@@ -23,6 +23,13 @@ DEFAULT_PROJECT_ID = "00000000-0000-4000-8000-000000000041"
 
 
 
+def _asset_kind(asset: dict[str, Any]) -> str:
+    """Identify raster assets without treating every raw thermal TIFF as an orthomosaic."""
+    source = str(asset.get("source_type", "")).lower()
+    return "raster" if ("ortho" in source or source == "primary_map" or
+                        asset.get("kind") == "raster" or bool(asset.get("crs"))) else "image"
+
+
 def process_identity_for_pid(pid: int | str | None) -> str | None:
     """Return a stable identity for a live process, not merely its reusable PID.
 
@@ -1870,10 +1877,10 @@ class SQLiteStore:
                 row = conn.execute("SELECT id FROM assets WHERE project_id=? AND path=? AND sha256 IS NULL", (project_id, path)).fetchone()
             if row:
                 asset_id = row["id"]
-                conn.execute("UPDATE assets SET metadata_json=? WHERE id=?", (_json(metadata), asset_id))
+                conn.execute("UPDATE assets SET metadata_json=?,kind=? WHERE id=?", (_json(metadata), _asset_kind(asset), asset_id))
                 return asset_id
             asset_id = str(uuid.uuid4())
-            kind = "raster" if str(asset.get("source_type", "")).lower().find("ortho") >= 0 else "image"
+            kind = _asset_kind(asset)
             calibration_state = "available" if asset.get("crs") or asset.get("registration_status") == "registered" else "unknown"
             conn.execute("INSERT INTO assets(id,project_id,path,sha256,kind,metadata_json,calibration_state,created_at) VALUES(?,?,?,?,?,?,?,?)",
                          (asset_id, project_id, path, digest, kind, _json(metadata), calibration_state, now))
@@ -1954,12 +1961,12 @@ class SQLiteStore:
                 if existing:
                     db_asset_id = existing["id"]
                     conn.execute(
-                        "UPDATE assets SET path=?,metadata_json=?,calibration_state=? WHERE id=?",
-                        (asset_path, _json(metadata), calibration_state, db_asset_id),
+                        "UPDATE assets SET path=?,metadata_json=?,calibration_state=?,kind=? WHERE id=?",
+                        (asset_path, _json(metadata), calibration_state, _asset_kind(asset), db_asset_id),
                     )
                 else:
                     db_asset_id = str(uuid.uuid4())
-                    kind = "raster" if "ortho" in str(asset.get("source_type", "")).lower() else "image"
+                    kind = _asset_kind(asset)
                     conn.execute(
                         "INSERT INTO assets(id,project_id,path,sha256,kind,metadata_json,calibration_state,created_at) "
                         "VALUES(?,?,?,?,?,?,?,?)",
@@ -2785,6 +2792,17 @@ class SQLiteStore:
                              (restored_excluded_at, detection_id))
                 restored.update({"excluded": restored_excluded_at is not None,
                                  "excluded_at": restored_excluded_at})
+            elif action == "batch_reclassify":
+                from .config import load_class_map
+                class_index = int(old_value["class_index"])
+                class_id = int(old_value["class_id"])
+                info = load_class_map().model_class(class_index)
+                if int(info["class_id"]) != class_id:
+                    raise StoreError("Stored class identity is inconsistent")
+                conn.execute("UPDATE detections SET model_index=?,class_id=? WHERE id=?",
+                             (class_index, class_id, detection_id))
+                restored.update({"class_index": class_index, "class_id": class_id,
+                                 "class_name": info["name"], "class_display_name": info["display_name"]})
             elif action == "edit_class_and_obb":
                 class_index = int(old_value.get("class_index", row["model_index"]))
                 class_id = int(old_value.get("class_id", row["class_id"]))

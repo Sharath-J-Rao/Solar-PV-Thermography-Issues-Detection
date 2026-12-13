@@ -721,12 +721,12 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         # A restore while workers are active could replace their durable job database.
         with store.connect() as connection:
             active_jobs = connection.execute(
-                "SELECT COUNT(*) FROM jobs WHERE status IN ('queued','running')"
+                "SELECT COUNT(*) FROM jobs WHERE status IN ('queued','running','cancelling') OR CASE WHEN json_valid(progress_json) THEN json_extract(progress_json, '$.phase') = 'cancelling' ELSE 0 END"
             ).fetchone()[0]
             active_runs = connection.execute(
                 "SELECT COUNT(*) FROM runs WHERE status IN ('queued','running')"
             ).fetchone()[0]
-        connection.close()
+
         if active_jobs or active_runs:
             raise HTTPException(status_code=409, detail="Stop or wait for all active jobs before restoring a backup.")
 
@@ -754,12 +754,12 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 # final active-job check until restore finishes; this closes the queue/restore race.
                 with store.connect() as connection:
                     active_jobs = connection.execute(
-                        "SELECT COUNT(*) FROM jobs WHERE status IN ('queued','running')"
+                        "SELECT COUNT(*) FROM jobs WHERE status IN ('queued','running','cancelling') OR CASE WHEN json_valid(progress_json) THEN json_extract(progress_json, '$.phase') = 'cancelling' ELSE 0 END"
                     ).fetchone()[0]
                     active_runs = connection.execute(
                         "SELECT COUNT(*) FROM runs WHERE status IN ('queued','running')"
                     ).fetchone()[0]
-                connection.close()
+
                 if active_jobs or active_runs:
                     raise HTTPException(status_code=409, detail="An application job started during upload; restore was not applied.")
                 return restore_backup_file(store, app_home, upload_path)
