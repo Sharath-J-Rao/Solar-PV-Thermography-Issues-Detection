@@ -224,6 +224,16 @@ def _cached_raster_display_profile(
         colorinterp = tuple(str(getattr(value, "name", value)).split(".")[-1].casefold() for value in ds.colorinterp)
         is_palette = ds.count == 1 and bool(colorinterp) and colorinterp[0] == "palette"
         indexes = (1,) if ds.count < 3 or is_palette else (1, 2, 3)
+        if ds.count >= 3 and not is_palette:
+            # Explicit GDAL colour roles take precedence over storage order.
+            roles = ("red", "green", "blue")
+            if all(colorinterp.count(role) == 1 for role in roles):
+                indexes = tuple(colorinterp.index(role) + 1 for role in roles)
+            else:
+                # Accept exact descriptive band names, never guess from band count.
+                descriptions = tuple(str(value or "").strip().casefold() for value in ds.descriptions)
+                if all(descriptions.count(role) == 1 for role in roles):
+                    indexes = tuple(descriptions.index(role) + 1 for role in roles)
         palette_values = None
         if is_palette:
             try:
