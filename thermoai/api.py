@@ -411,9 +411,14 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                     if body:
                         try:
                             payload = json.loads(body.decode("utf-8"))
-                        except (UnicodeDecodeError, json.JSONDecodeError):
-                            payload = None
-                        _walk_paths(payload)
+                        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+                            return Response(content='{"detail":"Invalid JSON request."}',
+                                            status_code=400, media_type="application/json")
+                        try:
+                            _walk_paths(payload)
+                        except RecursionError:
+                            return Response(content='{"detail":"JSON nesting is too deep."}',
+                                            status_code=400, media_type="application/json")
                     # BaseHTTPMiddleware replays the cached body once and then
                     # delegates disconnect handling to the original ASGI receive.
                     # Replacing receive with an endless body replay breaks that contract.
