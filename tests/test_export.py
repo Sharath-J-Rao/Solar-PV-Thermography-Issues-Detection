@@ -66,3 +66,25 @@ def test_export_image_detections(tmp_path: Path) -> None:
     assert loaded["coordinate_space"] == "image_pixels"
     assert len(loaded["detections"]) == 1
     assert "severity" not in loaded["detections"][0]
+
+
+def test_geojson_export_preserves_logical_stitch_metadata():
+    poly = tuple((float(x), float(y)) for x, y in xywha_to_polygon(100.0, 100.0, 80.0, 20.0, 0.0))
+    det = OBBDetection(
+        polygon=poly, confidence=0.94, class_index=5, source_id="r000_c000",
+        logical_defect_id="ld-test123", stitched_fragment_count=3,
+        stitched_source_ids=("r000_c000", "r000_c001", "r001_c000"),
+        stitch_method="class_aware_tile_seam",
+    )
+    result = AssetInferenceResult(
+        asset_path="ortho.tif", coordinate_space="georeferenced", status="needs_review",
+        detections=(det,), tile_count=3,
+    )
+    exported = ExportService().export_geojson(
+        result, crs="EPSG:32632", transform=from_origin(500000, 5000000, 0.05, 0.05),
+    )
+    properties = exported.payload["features"][0]["properties"]
+    assert properties["logical_defect_id"] == "ld-test123"
+    assert properties["stitched_fragment_count"] == 3
+    assert len(properties["stitched_source_ids"]) == 3
+    assert properties["stitch_method"] == "class_aware_tile_seam"

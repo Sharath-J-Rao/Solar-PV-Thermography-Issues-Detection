@@ -48,7 +48,7 @@ SCHEMA: list[dict[str, Any]] = [
             {"title": "Basic training parameters", "fields": [
                 F("Device", "Device", "select", "auto", "cpu / cuda / auto", options=_DEVICES),
                 F("Epochs", "Epochs", "int", 100, "Total training epochs", min=1, max=2000, arg="epochs"),
-                F("Batch", "Batch size", "int", 8, "Images per batch (reduce on GPU out-of-memory)", min=1, max=512, arg="batch"),
+                F("Batch", "Batch size", "int", 8, "Default 8 images per batch. Grayscale and palette images are expanded by the training loader to the model's standard three channels; reduce batch on GPU out-of-memory.", min=1, max=512, arg="batch"),
                 F("LR0", "Learning rate (lr0)", "float", 0.01, "Initial learning rate", min=0, max=1, arg="lr0"),
                 F("Patience", "Patience", "int", 8, "Early-stopping patience (epochs)", min=0, max=1000, arg="patience"),
             ]},
@@ -70,9 +70,9 @@ SCHEMA: list[dict[str, Any]] = [
                 F("Perspective", "Perspective", "float", 0.0, "Perspective transform (0-0.001)", min=0, max=0.001, arg="perspective"),
                 F("Erasing", "Erasing", "float", 0.4, "Random erasing probability", min=0, max=0.9, arg="erasing"),
                 F("CutMix", "CutMix", "float", 0.0, "CutMix probability", min=0, max=1, arg="cutmix"),
-                F("HSV_H", "HSV hue", "float", 0.015, "Hue variation", min=0, max=1, arg="hsv_h"),
-                F("HSV_S", "HSV saturation", "float", 0.7, "Saturation variation", min=0, max=1, arg="hsv_s"),
-                F("HSV_V", "HSV value", "float", 0.4, "Brightness variation", min=0, max=1, arg="hsv_v"),
+                F("HSV_H", "HSV hue", "float", 0.0, "Disabled by default for thermal/grayscale/palette data so hue changes cannot invent false thermal colours. Enable only for colour datasets after validation.", min=0, max=1, arg="hsv_h"),
+                F("HSV_S", "HSV saturation", "float", 0.0, "Disabled by default for thermal/grayscale/palette data; avoid changing the source thermal colour map. Enable only for colour datasets after validation.", min=0, max=1, arg="hsv_s"),
+                F("HSV_V", "HSV value", "float", 0.2, "Mild brightness/value augmentation. Increase only after checking grayscale and palette validation performance.", min=0, max=1, arg="hsv_v"),
                 F("Degrees", "Rotation (deg)", "float", 0.0, "Random rotation degrees", min=0, max=180, arg="degrees"),
                 F("Translate", "Translation", "float", 0.1, "Translation ratio", min=0, max=1, arg="translate"),
                 F("Scale", "Scale", "float", 0.5, "Scaling ratio", min=0, max=1, arg="scale"),
@@ -212,10 +212,10 @@ SCHEMA: list[dict[str, Any]] = [
 
 # Hard-coded presets taken from the thermal app (Quick Presets).
 PRESETS: dict[str, dict[str, Any]] = {
-    "rgb_cpu": {"Epochs": 50, "Batch": 8, "Workers": 4, "LR0": 0.01, "Mosaic": 1.0, "Degrees": 5.0, "FlipLR": 0.5},
-    "rgb_gpu": {"Epochs": 100, "Batch": 32, "Workers": 8, "LR0": 0.01, "Mosaic": 1.0, "Degrees": 5.0, "FlipLR": 0.5},
-    "ir_cpu": {"Epochs": 75, "Batch": 8, "Workers": 4, "LR0": 0.005, "Mosaic": 0.5, "Degrees": 0.0, "FlipLR": 0.3},
-    "ir_gpu": {"Epochs": 150, "Batch": 24, "Workers": 8, "LR0": 0.005, "Mosaic": 0.5, "Degrees": 0.0, "FlipLR": 0.3},
+    "rgb_cpu": {"Epochs": 50, "Batch": 8, "Workers": 4, "LR0": 0.01, "Mosaic": 1.0, "Degrees": 5.0, "FlipLR": 0.5, "HSV_H": 0.0, "HSV_S": 0.0, "HSV_V": 0.2},
+    "rgb_gpu": {"Epochs": 100, "Batch": 8, "Workers": 8, "LR0": 0.01, "Mosaic": 1.0, "Degrees": 5.0, "FlipLR": 0.5, "HSV_H": 0.0, "HSV_S": 0.0, "HSV_V": 0.2},
+    "ir_cpu": {"Epochs": 75, "Batch": 8, "Workers": 4, "LR0": 0.005, "Mosaic": 0.5, "Degrees": 0.0, "FlipLR": 0.3, "HSV_H": 0.0, "HSV_S": 0.0, "HSV_V": 0.2},
+    "ir_gpu": {"Epochs": 150, "Batch": 8, "Workers": 8, "LR0": 0.005, "Mosaic": 0.5, "Degrees": 0.0, "FlipLR": 0.3, "HSV_H": 0.0, "HSV_S": 0.0, "HSV_V": 0.2},
 }
 
 

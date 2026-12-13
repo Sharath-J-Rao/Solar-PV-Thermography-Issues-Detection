@@ -25,7 +25,10 @@ from .module_types import MODULE_TYPE_EXCLUDED_CLASS_NAMES, module_type_folder_n
 
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
-EXCLUDED_DIRS = {".git", ".venv", "venv", "__pycache__", "runs", "models", "logs", "cache", "dist", "build", "node_modules"}
+EXCLUDED_DIRS = {
+    ".git", ".venv", "venv", "__pycache__", "runs", "models", "logs", "cache",
+    "dist", "build", "node_modules", "gray scale", "grayscale", "gray_scale",
+}
 
 
 class TrainingDataError(ValueError):
@@ -388,6 +391,36 @@ def folder_supervision_group_id(module_type: str, active_classes: list[int] | tu
     return f"{normalized_type}_mask_{digest}"
 
 
+def _inspect_training_image_modes(images: list[Path]) -> dict[str, int]:
+    """Count source image modes without changing pixels or file formats.
+
+    Ultralytics' standard OpenCV loader expands L/1 grayscale and P palette images
+    to three-channel BGR for the model. Keep the original source files untouched;
+    this metadata makes those inputs visible in the preparation manifest.
+    """
+    try:
+        from PIL import Image
+    except ImportError:
+        return {"inspection_unavailable": len(images)}
+    counts: dict[str, int] = {}
+    for image_path in images:
+        try:
+            with Image.open(image_path) as image:
+                mode = str(image.mode or "unknown")
+                if mode in {"1", "L", "LA", "I", "I;16", "I;16L", "I;16B", "F"}:
+                    category = "grayscale"
+                elif mode == "P":
+                    category = "paletted"
+                elif mode in {"RGB", "RGBA", "RGBX"}:
+                    category = "color"
+                else:
+                    category = f"other:{mode}"
+                counts[category] = counts.get(category, 0) + 1
+        except Exception as exc:
+            raise TrainingDataError(f"Training image cannot be inspected ({image_path}): {exc}") from exc
+    return counts
+
+
 def _load_source(yaml_path: Path) -> dict[str, Any]:
     config = _safe_yaml_load(yaml_path)
     from .gsd import load_dataset_gsd
@@ -451,6 +484,7 @@ def _load_source(yaml_path: Path) -> dict[str, Any]:
     labelled_count, missing_labels = _validate_obb_labels(labels, len(names), yaml_path)
     if labelled_count == 0:
         raise TrainingDataError(f"No valid labelled positive images were found in {yaml_path}")
+    image_mode_counts = _inspect_training_image_modes(images)
 
     # Folder-level supervision is the union of every class reviewed in this source dataset.
     classes_present: set[int] = set()
@@ -486,6 +520,7 @@ def _load_source(yaml_path: Path) -> dict[str, Any]:
         "gsd": source_gsd,
         "names": names,
         "images": images,
+        "image_mode_counts": image_mode_counts,
         "module_type": module_type,
         "training_only": bool(config.get("training_only", False)),
         "reviewed_missed_issues": bool(config.get("reviewed_missed_issues", False)),
@@ -510,70 +545,168 @@ def _select_validation_source_folders(
     validation_fraction: float,
     seed: int,
 ) -> tuple[set[int], dict[str, Any]]:
-    """Choose whole source folders for validation without removing a class from training.
+    """Select whole validation folders independently within each module technology.
 
-    A folder is only eligible when every class annotated in it is also annotated in at
-    least one other source folder. The greedy selection then rechecks class coverage after
-    every selection, so two folders cannot jointly remove a class from training.
+    Poly/crystalline-silicon and thin-film therefore receive the same requested
+    holdout fraction (subject to whole-folder rounding and class-coverage safety).
+    Class coverage is checked *within* a technology; a thin-film folder can never
+    make a Poly-only class appear represented in Poly training data, or vice versa.
+    Training-only reviewer datasets can support class coverage but are never held out.
     """
-    # Training-only sources (reviewer-created missed issues) can contribute class coverage,
-    # but must never be selected as validation folders.
+    import zlib
+
     available = [index for index, images in enumerate(source_images) if images]
-    candidates = [index for index in available if not sources[index].get("training_only", False)]
-    if len(candidates) < 2:
+    if not available:
+        raise TrainingDataError("Source-folder holdout has no labelled source folders with unique images.")
+
+    by_technology: dict[str, list[int]] = {}
+    for index in available:
+        technology = str(sources[index].get("module_type") or "other").strip().casefold() or "other"
+        by_technology.setdefault(technology, []).append(index)
+
+    selected_all: set[int] = set()
+    technology_summaries: dict[str, dict[str, Any]] = {}
+    blocked_reasons: list[str] = []
+    total_candidates = 0
+    total_requested = 0
+
+    for technology in sorted(by_technology):
+        technology_indices = by_technology[technology]
+        candidates = [
+            index for index in technology_indices
+            if not sources[index].get("training_only", False)
+        ]
+        training_only_count = sum(1 for index in technology_indices if sources[index].get("training_only", False))
+        candidate_count = len(candidates)
+        total_candidates += candidate_count
+
+        if candidate_count < 2:
+            technology_summaries[technology] = {
+                "available_source_folders": candidate_count,
+                "training_only_source_folders": training_only_count,
+                "requested_validation_folders": 0,
+                "selected_validation_folders": 0,
+                "actual_validation_folder_fraction": 0.0,
+                "validation_folders": [],
+                "training_folders": [str(sources[index]["dataset_dir"]) for index in technology_indices],
+                "status": "kept_in_training",
+                "reason": "At least two ordinary source folders of this module technology are required for a safe folder holdout.",
+            }
+            continue
+
+        # Round independently per technology. At least one complete folder is held
+        # out when possible, but at least one ordinary folder always remains in train.
+        desired_count = min(
+            candidate_count - 1,
+            max(1, int(math.floor(candidate_count * float(validation_fraction) + 0.5))),
+        )
+        total_requested += desired_count
+
+        # Only same-technology source folders can satisfy same-technology class coverage.
+        class_sources: dict[int, set[int]] = {}
+        for index in technology_indices:
+            for class_index in sources[index]["folder_known_classes"]:
+                class_sources.setdefault(int(class_index), set()).add(index)
+
+        stable_seed = (int(seed) + zlib.crc32(technology.encode("utf-8"))) & 0xFFFFFFFF
+        ordered_candidates = list(candidates)
+        random.Random(stable_seed).shuffle(ordered_candidates)
+        selected_technology: set[int] = set()
+        blocked: list[dict[str, Any]] = []
+        for candidate in ordered_candidates:
+            if len(selected_technology) >= desired_count:
+                break
+            candidate_classes = [int(value) for value in sources[candidate]["folder_known_classes"]]
+            uncovered = [
+                class_index for class_index in candidate_classes
+                if len(class_sources.get(class_index, set()) - selected_technology - {candidate}) < 1
+            ]
+            if uncovered:
+                blocked.append({
+                    "folder": str(sources[candidate]["dataset_dir"]),
+                    "classes_without_remaining_training_source": uncovered,
+                })
+                continue
+            selected_technology.add(candidate)
+
+        selected_all.update(selected_technology)
+        validation_images = sum(len(source_images[index]) for index in selected_technology)
+        total_technology_images = sum(len(source_images[index]) for index in technology_indices)
+        actual_fraction = len(selected_technology) / candidate_count if candidate_count else 0.0
+        status = "balanced" if len(selected_technology) == desired_count else (
+            "reduced_for_class_coverage" if selected_technology else "kept_in_training"
+        )
+        technology_summaries[technology] = {
+            "available_source_folders": candidate_count,
+            "training_only_source_folders": training_only_count,
+            "requested_validation_folders": desired_count,
+            "selected_validation_folders": len(selected_technology),
+            "actual_validation_folder_fraction": actual_fraction,
+            "actual_validation_image_fraction": validation_images / total_technology_images if total_technology_images else 0.0,
+            "validation_folders": [str(sources[index]["dataset_dir"]) for index in sorted(selected_technology)],
+            "training_folders": [
+                str(sources[index]["dataset_dir"])
+                for index in technology_indices if index not in selected_technology
+            ],
+            "status": status,
+            "class_coverage_blocked_candidates": blocked,
+        }
+        if len(selected_technology) < desired_count:
+            blocked_reasons.append(
+                f"{technology}: selected {len(selected_technology)} of {desired_count} requested validation folders "
+                "because the remaining training folders would lose class coverage."
+            )
+
+    if total_candidates < 2:
         raise TrainingDataError(
             "Source-folder holdout needs at least two ordinary dataset folders with unique images. "
             "Reviewer-created missed-issue samples remain training-only and cannot serve as validation. "
             "Choose Image-level split when fewer than two ordinary source folders are available."
         )
-
-    # Build class coverage from every source because training-only reviewer crops remain in training.
-    class_sources: dict[int, set[int]] = {}
-    for index in available:
-        for class_index in sources[index]["folder_known_classes"]:
-            class_sources.setdefault(int(class_index), set()).add(index)
-
-    # Start with reproducible ordinary-folder candidates; training-only sources are never candidates.
-    candidates = list(candidates)
-    random.Random(int(seed)).shuffle(candidates)
-    desired_count = min(len(candidates) - 1, max(1, int(round(len(candidates) * validation_fraction))))
-    selected: set[int] = set()
-
-    # Add a candidate only when every class still has at least one source in training.
-    for candidate in candidates:
-        if len(selected) >= desired_count:
-            break
-        candidate_classes = [int(value) for value in sources[candidate]["folder_known_classes"]]
-        if all(len(class_sources.get(class_index, set()) - selected - {candidate}) >= 1
-               for class_index in candidate_classes):
-            selected.add(candidate)
-
-    # An empty validation set would quietly defeat the requested folder-holdout strategy.
-    if not selected:
+    if not selected_all:
+        details = " ".join(blocked_reasons)
         raise TrainingDataError(
-            "Source-folder holdout cannot be created safely: every dataset folder contains at least one "
-            "class that has no positive examples in another folder. Those unique-class folders must stay "
-            "in training. Add another source folder covering the same classes, or choose Image-level split."
+            "Source-folder holdout cannot be created safely: class-coverage protection leaves no eligible "
+            "validation folder in any module technology. Add more source folders covering the same classes, "
+            "or choose Image-level split. " + details
         )
 
-    # Report when the class-coverage safeguard had to reduce the requested validation size.
     total_images = sum(len(source_images[index]) for index in available)
-    validation_images = sum(len(source_images[index]) for index in selected)
-    summary = {
-        "available_source_folders": len(candidates),
-        "training_only_source_folders": sum(1 for index in available if sources[index].get("training_only", False)),
-        "selected_validation_folders": len(selected),
-        "requested_validation_folders": desired_count,
-        "actual_validation_folder_fraction": len(selected) / len(candidates),
+    validation_images = sum(len(source_images[index]) for index in selected_all)
+    all_validation_folders = [str(sources[index]["dataset_dir"]) for index in sorted(selected_all)]
+    all_training_folders = [
+        str(sources[index]["dataset_dir"])
+        for index in available if index not in selected_all
+    ]
+    return selected_all, {
+        "stratification_policy": (
+            "The requested validation fraction is applied independently to Poly/crystalline-silicon "
+            "and Thin-film source folders. Whole-folder rounding may produce different counts when "
+            "the technology folder totals differ; class coverage is protected within each technology."
+        ),
+        "available_source_folders": total_candidates,
+        "training_only_source_folders": sum(
+            1 for index in available if sources[index].get("training_only", False)
+        ),
+        "selected_validation_folders": len(selected_all),
+        "requested_validation_folders": total_requested,
+        "actual_validation_folder_fraction": len(selected_all) / total_candidates if total_candidates else 0.0,
         "actual_validation_image_fraction": validation_images / total_images if total_images else 0.0,
         "training_class_coverage_preserved": True,
-        "validation_folders": [str(sources[index]["dataset_dir"]) for index in sorted(selected)],
+        "validation_folders": all_validation_folders,
+        "training_folders": all_training_folders,
         "training_only_folders": [
             str(sources[index]["dataset_dir"])
-            for index in available if index not in selected
+            for index in available if sources[index].get("training_only", False)
+        ],
+        "technology_breakdown": technology_summaries,
+        "warnings": blocked_reasons + [
+            f"{technology}: only {summary['available_source_folders']} ordinary source folder(s) were found; "
+            "this technology remains in training because a within-technology holdout cannot be formed."
+            for technology, summary in technology_summaries.items()
+            if summary.get("status") == "kept_in_training"
         ],
     }
-    return selected, summary
 
 
 def _split_negative_records_by_source_folder(
@@ -772,6 +905,7 @@ def prepare_virtual_dataset(
             "module_type": module_type,
             "gsd": source.get("gsd"),
             "images": len(images),
+            "image_modes": dict(source.get("image_mode_counts") or {}),
             "training_only": bool(source.get("training_only", False)),
             "reviewed_missed_issues": bool(source.get("reviewed_missed_issues", False)),
             "labelled_images": source["labelled_images"],
@@ -1049,6 +1183,17 @@ def prepare_virtual_dataset(
             for (folder, category), count in sorted(negative_source_counts.items())
         ],
         "sources": source_summaries,
+        "training_image_mode_counts": {
+            mode: sum(int(source.get("image_mode_counts", {}).get(mode, 0)) for source in sources)
+            for mode in sorted({
+                mode for source in sources for mode in (source.get("image_mode_counts") or {})
+            })
+        },
+        "training_image_loader_note": (
+            "Grayscale (1/L/LA/I) and palette-indexed (P) inputs are retained as source files. "
+            "The standard Ultralytics OpenCV dataset loader expands these images to three-channel "
+            "BGR for the model; the model channel count remains three."
+        ),
     }
     (merged_dir / "dataset_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return {

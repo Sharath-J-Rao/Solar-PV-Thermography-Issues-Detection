@@ -197,6 +197,11 @@ class OBBDetection:
     # Set only when sub-threshold detections are supported by distinct raw frames.
     consensus_frame_count: int = 0
     consensus_promoted: bool = False
+    # Logical identity/provenance for a defect reconstructed from adjacent tiles.
+    logical_defect_id: str | None = None
+    stitched_fragment_count: int = 1
+    stitched_source_ids: tuple[str, ...] = ()
+    stitch_method: str | None = None
 
     def __post_init__(self) -> None:
         """Reject class IDs outside the canonical model taxonomy at the boundary.

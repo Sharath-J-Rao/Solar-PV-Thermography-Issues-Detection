@@ -2044,6 +2044,7 @@ class SQLiteStore:
                         "id", "class_index", "class_name", "class_display_name", "class_id",
                         "confidence", "polygon", "review_status", "notes",
                         "source_detection_id", "source_detection_aliases",
+                        "logical_defect_id", "stitched_fragment_count", "stitched_source_ids", "stitch_method",
                     }
                     measurement = {
                         "detection_source": detection.get("detection_source"),
@@ -2051,6 +2052,10 @@ class SQLiteStore:
                         "source_id": detection.get("source_id"),
                         "source_detection_id": detection.get("source_detection_id"),
                         "source_detection_aliases": list(detection.get("source_detection_aliases") or []),
+                        "logical_defect_id": detection.get("logical_defect_id"),
+                        "stitched_fragment_count": int(detection.get("stitched_fragment_count") or 1),
+                        "stitched_source_ids": list(detection.get("stitched_source_ids") or []),
+                        "stitch_method": detection.get("stitch_method"),
                         "source_frame_id": detection.get("source_frame_id"),
                         "source_frame_aliases": list(detection.get("source_frame_aliases") or []),
                         "consensus_frame_count": int(detection.get("consensus_frame_count") or 0),

@@ -40,6 +40,10 @@ def _asset_result_payload(asset_number: int, result: Any, class_entries: list[di
             "source_detection_aliases": list(getattr(detection, "source_detection_aliases", ()) or ()),
             "source_frame_id": getattr(detection, "source_frame_id", None),
             "source_frame_aliases": list(getattr(detection, "source_frame_aliases", ()) or ()),
+            "logical_defect_id": getattr(detection, "logical_defect_id", None),  # v68 tile stitching
+            "stitched_fragment_count": int(getattr(detection, "stitched_fragment_count", 1)),
+            "stitched_source_ids": list(getattr(detection, "stitched_source_ids", ()) or ()),
+            "stitch_method": getattr(detection, "stitch_method", None),
             "consensus_frame_count": int(getattr(detection, "consensus_frame_count", 0)),
             "consensus_promoted": bool(getattr(detection, "consensus_promoted", False)),
             "class_index": index,

@@ -112,3 +112,32 @@ def test_inference_cancelled_from_tile_producer_is_not_wrapped_as_tile_error(tmp
     pipeline = InferencePipeline(lambda _tile: [], InferenceConfig(tile_width=64, tile_height=64))
     with pytest.raises(inference_module.InferenceCancelled, match="cancel requested"):
         pipeline.run_orthomosaic(ortho)
+
+
+def test_orthomosaic_inference_stitches_adjacent_string_hot_tile_fragments(tmp_path: Path):
+    ortho = tmp_path / "string-hot-seam.tif"
+    _write_rgb_geotiff(ortho, width=900, height=700)
+    calls = {"n": 0}
+
+    def fake_detector(tile_rgb: np.ndarray) -> list[OBBDetection]:
+        calls["n"] += 1
+        # First tile begins at x=0. Second tile begins at x=260. The two
+        # detections map to [450,520] and [523,593] in parent pixels.
+        if calls["n"] == 1:
+            poly = tuple((float(x), float(y)) for x, y in xywha_to_polygon(485, 250, 70, 20, 0))
+            return [OBBDetection(poly, 0.88, 5)]  # canonical String Hot class
+        if calls["n"] == 2:
+            poly = tuple((float(x), float(y)) for x, y in xywha_to_polygon(298, 250, 70, 20, 0))
+            return [OBBDetection(poly, 0.91, 5)]
+        return []
+
+    pipeline = InferencePipeline(fake_detector, InferenceConfig(
+        tile_width=640, tile_height=512, overlap_fraction=0.2,
+    ))
+    result = pipeline.run_orthomosaic(ortho)
+    assert result.status == "needs_review", result.error
+    assert len(result.detections) == 1
+    detection = result.detections[0]
+    assert detection.stitched_fragment_count == 2
+    assert detection.logical_defect_id and detection.logical_defect_id.startswith("ld-")
+    assert set(detection.stitched_source_ids) == {"r0000_c0000", "r0000_c0001"}

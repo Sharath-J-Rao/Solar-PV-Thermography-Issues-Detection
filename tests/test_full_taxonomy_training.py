@@ -18,13 +18,79 @@ from thermoai.training import TrainingDataError, prepare_virtual_dataset
 ROOT = Path(__file__).parents[1]
 
 
+@pytest.mark.parametrize(
+    "class_name",
+    [
+        "tracker_malfunction",
+        "string_failure",
+        "string_reverse_polarity",
+        "table_disorientation",
+    ],
+)
+def test_seam_spanning_operational_classes_are_clipped_and_retained(class_name: str) -> None:
+    from shapely.geometry import box as make_box
+    from thermoai.dataset_builder import _components_for_tile
+
+    # The issue crosses an internal tile edge at x=100, but remains wholly inside
+    # the original raster (width=200). The visible half must be labelled in this tile.
+    polygon = make_box(90, 20, 110, 40)
+    components, unsafe_partial = _components_for_tile(
+        polygon, class_name, make_box(0, 0, 100, 100),
+        min_area_px=4.0, source_width=200, source_height=100,
+    )
+
+    assert unsafe_partial is False
+    assert len(components) == 1
+    assert components[0].area == pytest.approx(200.0)
+    assert make_box(0, 0, 100, 100).covers(components[0])
+
+
+def test_non_spanning_issue_class_still_blocks_unsafe_partial_tile() -> None:
+    from shapely.geometry import box as make_box
+    from thermoai.dataset_builder import _components_for_tile
+
+    polygon = make_box(90, 20, 110, 40)
+    components, unsafe_partial = _components_for_tile(
+        polygon, "hotspot", make_box(0, 0, 100, 100),
+        min_area_px=4.0, source_width=200, source_height=100,
+    )
+
+    assert components == []
+    assert unsafe_partial is True
+
+
+@pytest.mark.parametrize(
+    "class_name",
+    [
+        "tracker_malfunction",
+        "string_failure",
+        "string_reverse_polarity",
+        "table_disorientation",
+    ],
+)
+def test_seam_spanning_classes_are_not_clipped_beyond_source_raster_edge(class_name: str) -> None:
+    from shapely.geometry import box as make_box
+    from thermoai.dataset_builder import _components_for_tile
+
+    polygon = make_box(90, 20, 110, 40)
+    components, unsafe_partial = _components_for_tile(
+        polygon, class_name, make_box(0, 0, 100, 100),
+        min_area_px=4.0, source_width=100, source_height=100,
+    )
+
+    assert components == []
+    assert unsafe_partial is True
+
+
 def _write_dataset(folder: Path, names: list[str], source_tag: str, count: int = 4) -> None:
     (folder / "images").mkdir(parents=True)
     (folder / "labels").mkdir()
     for index in range(count):
         stem = f"{source_tag}_{index:03d}"
-        # Discovery validates paths and labels, not image decoding, so a tiny placeholder is enough.
-        (folder / "images" / f"{stem}.png").write_bytes(b"test image placeholder")
+        # Use real grayscale PNGs so training-mode inspection and OpenCV loader tests
+        # exercise the same file formats that are used by customer datasets.
+        from PIL import Image
+        Image.new("L", (32, 24), 96 + index).save(folder / "images" / f"{stem}.png")
         (folder / "labels" / f"{stem}.txt").write_text(
             "0 0.10 0.10 0.20 0.10 0.20 0.20 0.10 0.20\n", encoding="utf-8"
         )
@@ -90,6 +156,46 @@ def test_poly_and_thin_film_sources_receive_distinct_supervision_masks(tmp_path:
         for source in manifest["source_folders"]
     )
 
+
+
+def test_virtual_merge_accepts_grayscale_and_paletted_png_sources(tmp_path: Path) -> None:
+    from PIL import Image
+
+    taxonomy = load_annotation_classes()
+    names = [item["name"] for item in sorted(taxonomy["classes"], key=lambda item: item["class_id"])]
+    parent = tmp_path / "datasets"
+    gray_folder = parent / "gray_site"
+    palette_folder = parent / "palette_site"
+    for folder in (gray_folder, palette_folder):
+        (folder / "images").mkdir(parents=True)
+        (folder / "labels").mkdir()
+        for index in range(2):
+            stem = f"sample_{index}"
+            if folder == gray_folder:
+                Image.new("L", (32, 24), 80 + index).save(folder / "images" / f"{stem}.png")
+            else:
+                palette = Image.new("P", (32, 24))
+                colors = [value for i in range(256) for value in (i, 0, 255 - i)]
+                palette.putpalette(colors)
+                palette.putdata([32 + index] * (32 * 24))
+                palette.save(folder / "images" / f"{stem}.png")
+            (folder / "labels" / f"{stem}.txt").write_text(
+                "0 0.10 0.10 0.20 0.10 0.20 0.20 0.10 0.20\n", encoding="utf-8"
+            )
+        yaml_names = "\n".join(f"  {idx}: {name}" for idx, name in enumerate(names))
+        (folder / "data.yaml").write_text(
+            f"path: {folder.as_posix()}\ntrain: images\nval: images\nnc: {len(names)}\nnames:\n{yaml_names}\n",
+            encoding="utf-8",
+        )
+
+    result = prepare_virtual_dataset(parent, tmp_path / "cache", validation_fraction=0.25, seed=23)
+    by_dataset = {Path(item["dataset"]).name: item["image_modes"] for item in result["sources"]}
+    assert by_dataset["gray_site"]["grayscale"] == 2
+    assert by_dataset["palette_site"]["paletted"] == 2
+    manifest = json.loads((Path(result["dataset_dir"]) / "dataset_manifest.json").read_text(encoding="utf-8"))
+    assert manifest["training_image_mode_counts"]["grayscale"] == 2
+    assert manifest["training_image_mode_counts"]["paletted"] == 2
+    assert "three-channel" in manifest["training_image_loader_note"]
 
 
 def test_virtual_training_manifest_aggregates_verified_source_gsd(tmp_path: Path) -> None:

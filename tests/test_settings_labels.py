@@ -29,7 +29,7 @@ def test_settings_roundtrip_and_validation(client: TestClient) -> None:
 
 def test_preset_and_reset(client: TestClient) -> None:
     r = client.post("/api/v1/settings/preset/ir_gpu").json()["TRAINING"]
-    assert (r["Epochs"], r["Batch"], r["LR0"], r["Mosaic"]) == (150, 24, 0.005, 0.5)
+    assert (r["Epochs"], r["Batch"], r["LR0"], r["Mosaic"]) == (150, 8, 0.005, 0.5)
     assert client.post("/api/v1/settings/preset/zzz").status_code == 422
     assert client.post("/api/v1/settings/reset", json={"sections": ["TRAINING"]}).json()["TRAINING"]["Epochs"] == 100
 

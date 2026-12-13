@@ -25,6 +25,7 @@ from .inference import _open_asset_window_reader, _pad_tile, _to_rgb_uint8
 from .thermal_contrast import active_profile_name
 from .tiling import make_tile_windows
 from .module_types import MODULE_TYPE_EXCLUDED_CLASS_NAMES, module_type_folder_name, normalize_module_type
+from .defect_stitching import build_parent_defect_groups
 
 
 class DatasetBuildError(ValueError):
@@ -75,6 +76,57 @@ def _polygon_parts(geometry: Any) -> list[Any]:
             parts.extend(_polygon_parts(child))
         return parts
     return []
+
+
+# These annotations describe conditions that commonly span multiple adjacent tiles.
+# Keep their visible portions in each tile instead of dropping every intersecting tile.
+# Other issue classes retain the strict complete-object crop guard below.
+_TILE_SPANNING_ISSUE_CLASSES = frozenset({
+    "tracker_malfunction",     # Tracker Malfunction
+    "string_failure",          # String Hot
+    "string_reverse_polarity", # String Short Circuit
+    "table_disorientation",    # Table Disorientation
+})
+
+
+def _components_for_tile(
+    polygon: Any,
+    source_class_name: str,
+    tile_extent: Any,
+    *,
+    min_area_px: float,
+    source_width: int,
+    source_height: int,
+) -> tuple[list[Any], bool]:
+    """Return labelable polygon components and whether an unsafe partial remains.
+
+    Tracker/string-level annotations may legitimately cross an internal tile seam.
+    For those classes only, intersect the issue geometry with each tile and label the
+    visible polygon fragment. An issue clipped by the outer orthomosaic boundary is
+    still rejected because the source image itself does not contain the full evidence.
+
+    The boolean result is true when a partial issue cannot safely be represented and
+    therefore the whole tile must remain omitted to avoid an unlabelled defect fragment.
+    """
+    if tile_extent.covers(polygon):
+        return [part for part in _polygon_parts(polygon) if part.area >= min_area_px], False
+
+    if source_class_name not in _TILE_SPANNING_ISSUE_CLASSES:
+        return [], True
+
+    min_x, min_y, max_x, max_y = polygon.bounds
+    eps = 1e-7
+    if min_x < -eps or min_y < -eps or max_x > source_width + eps or max_y > source_height + eps:
+        return [], True
+
+    try:
+        clipped = polygon.intersection(tile_extent)
+    except Exception:
+        return [], True
+    components = [part for part in _polygon_parts(clipped) if part.area >= min_area_px]
+    if not components:
+        return [], True
+    return components, False
 
 
 def _build_dataset_from_geojson_impl(
@@ -295,9 +347,20 @@ def _build_dataset_from_geojson_impl(
         indices = spatial_index.query(tile_extent, predicate="intersects")
         if not len(indices):
             continue
-        if any(not tile_extent.covers(feature_polygons[int(index)][4]) for index in indices):
-            continue
-        candidate_tile_count += 1
+        tile_has_labelable_issue = False
+        tile_has_unsafe_partial = False
+        for index in indices:
+            _, _, source_class_name, _, polygon = feature_polygons[int(index)]
+            components, unsafe_partial = _components_for_tile(
+                polygon, source_class_name, tile_extent,
+                min_area_px=min_area_px, source_width=width, source_height=height,
+            )
+            tile_has_labelable_issue = tile_has_labelable_issue or bool(components)
+            tile_has_unsafe_partial = tile_has_unsafe_partial or unsafe_partial
+            if tile_has_unsafe_partial:
+                break
+        if tile_has_labelable_issue and not tile_has_unsafe_partial:
+            candidate_tile_count += 1
     estimated_tile_bytes = (tile_width * tile_height * 3 + 65536) * candidate_tile_count
     estimated_metadata_bytes = 10 * 1024 * 1024
     estimated_output_bytes = estimated_tile_bytes + estimated_metadata_bytes
@@ -331,6 +394,7 @@ def _build_dataset_from_geojson_impl(
     tile_records: list[dict[str, Any]] = []
     saved_tiles = saved_labels = negative_tiles = 0
     skipped_partial_tile_labels = 0
+    clipped_partial_tile_labels = 0
     partial_tile_ids: set[str] = set()
     assigned_feature_ids: set[str] = set()
     all_feature_ids = {item[3] for item in feature_polygons}
@@ -344,22 +408,30 @@ def _build_dataset_from_geojson_impl(
             feature_ids: list[str] = []
             tile_source_classes: set[str] = set()
             tile_training_classes: set[str] = set()
+            clipped_partial_feature_ids: set[str] = set()
+            clipped_partial_source_classes: set[str] = set()
+            defect_fragments: list[dict[str, Any]] = []
             partial_issue_in_tile = False
             # Shapely 2 STRtree returns indices; sort to retain source-feature order deterministically.
             candidate_indices = sorted(int(index) for index in spatial_index.query(tile_extent, predicate="intersects"))
             for index in candidate_indices:
                 class_index, source_class_index, source_class_name, feature_id, polygon = feature_polygons[index]
-                # Never convert a defect clipped by a tile/image edge into a smaller,
-                # misleading bounding box. Keep the object only in tiles that contain
-                # the complete source polygon; overlapping neighbouring tiles can still
-                # provide a complete view of the same issue.
-                if not tile_extent.covers(polygon):
+                components, unsafe_partial = _components_for_tile(
+                    polygon, source_class_name, tile_extent,
+                    min_area_px=min_area_px, source_width=width, source_height=height,
+                )
+                if unsafe_partial:
                     skipped_partial_tile_labels += 1
                     partial_issue_in_tile = True
                     continue
-                for component in _polygon_parts(polygon):
-                    if component.area < min_area_px:
-                        continue
+                if not tile_extent.covers(polygon):
+                    # This is an intentionally clipped fragment of a tracker/string-level
+                    # annotation crossing an internal tile seam. Keep it labelled in the
+                    # current tile instead of omitting all tiles containing that issue.
+                    clipped_partial_tile_labels += 1
+                    clipped_partial_feature_ids.add(feature_id)
+                    clipped_partial_source_classes.add(source_class_name)
+                for component in components:
                     minimum_rectangle = component.minimum_rotated_rectangle
                     if minimum_rectangle.geom_type != "Polygon":
                         continue
@@ -395,6 +467,14 @@ def _build_dataset_from_geojson_impl(
                     feature_ids.append(feature_id)
                     tile_source_classes.add(source_class_name)
                     tile_training_classes.add(names[class_index])
+                    defect_fragments.append({
+                        "parent_defect_id": feature_id,
+                        "source_class_name": source_class_name,
+                        "training_class_name": names[class_index],
+                        "fragment_index": len(defect_fragments),
+                        "clipped_at_tile_seam": feature_id in clipped_partial_feature_ids,
+                        "polygon_tile_norm": [float(value) for value in normalized],
+                    })
 
             # A tile containing any cropped part of an issue is omitted entirely;
             # partial defects must never be treated as unlabelled background.
@@ -422,8 +502,11 @@ def _build_dataset_from_geojson_impl(
                 "valid_width": window.width, "valid_height": window.height,
                 "output_width": window.tile_width, "output_height": window.tile_height,
                 "labels": len(lines), "feature_ids": feature_ids,
+                "defect_fragments": defect_fragments,
                 "source_classes": sorted(tile_source_classes),
                 "training_classes": sorted(tile_training_classes),
+                "clipped_partial_feature_ids": sorted(clipped_partial_feature_ids),
+                "clipped_partial_source_classes": sorted(clipped_partial_source_classes),
                 "georeference": georef,
             })
 
@@ -436,10 +519,11 @@ def _build_dataset_from_geojson_impl(
             f"features without a complete tile: {len(all_feature_ids - assigned_feature_ids)}."
         )
 
+    logical_defect_groups = build_parent_defect_groups(tile_records)
     yaml_names = "\n".join(f"  {item['model_index']}: {json.dumps(item['name'], ensure_ascii=False)}" for item in mapping)
     data_yaml_path = dataset_dir / "data.yaml"
     data_yaml_path.write_text(
-        "# Generated by Solar PV Thermography Detection App v2.1.10.62. All 41 configured QC classes are retained.\n"
+        "# Generated by Solar PV Thermography Detection App v2.1.10.68. All 41 configured QC classes are retained.\n"
         "# Training/validation are prepared by the Train workspace; do not use this single-folder YAML directly for final metrics.\n"
         f"path: {json.dumps(dataset_dir.resolve().as_posix(), ensure_ascii=False)}\n"
         f"module_type: {json.dumps(module_type)}\n"
@@ -508,13 +592,29 @@ def _build_dataset_from_geojson_impl(
         "tiles_written": saved_tiles,
         "tiles_omitted_due_to_partial_issues": len(partial_tile_ids),
         "partial_tile_ids": sorted(partial_tile_ids),
+        "clipped_partial_tile_labels": clipped_partial_tile_labels,
+        "tile_spanning_issue_classes_clipped_at_internal_seams": sorted(_TILE_SPANNING_ISSUE_CLASSES),
+        "partial_issue_policy": (
+            "Tracker Malfunction, String Hot, String Short Circuit and Table Disorientation "
+            "geometries are clipped to internal tile boundaries and labelled per tile. These "
+            "classes do not cause a tile to be omitted merely because the issue crosses a tile "
+            "seam. Source-orthomosaic-edge truncation and partial fragments of other classes "
+            "continue to block the affected tile to avoid unlabelled defects."
+        ),
         "features_without_any_complete_tile": sorted(all_feature_ids - assigned_feature_ids),
         "features_with_complete_tile": sorted(assigned_feature_ids),
         "positive_label_instances": saved_labels,
+        "logical_defect_groups": logical_defect_groups,
+        "logical_defect_group_policy": (
+            "All tile fragments derived from one source GeoJSON feature retain the same parent_defect_id "
+            "in export_manifest.json. Standard YOLO OBB learns per-tile geometry, not cross-image identity; "
+            "inference reconstructs configured string/tracker/table seam groups after tile NMS."
+        ),
         "negative_tiles_written": negative_tiles, "tiles": tile_records,
         "skipped_invalid_features": skipped_invalid,
         "skipped_non_polygon_features": skipped_non_polygon,
         "skipped_partial_tile_labels": skipped_partial_tile_labels,
+        "clipped_partial_tile_labels": clipped_partial_tile_labels,
         "adjacent_feature_policy": "Independent GeoJSON features are not unioned; neighbouring defects preserve their own class index and OBB row.",
         "crs_policy": "Issue coordinates are transformed to orthomosaic native CRS before pixel mapping. PNG tiles preserve the source CRS and per-tile affine transform through .pgw, .prj and GDAL PAM .aux.xml sidecars.",
         "gsd_policy": "Source GSD is recorded in metres per pixel where CRS units permit; imagery is never resampled or normalized to a common GSD.",
@@ -549,6 +649,7 @@ def _build_dataset_from_geojson_impl(
         "skipped_invalid_features": skipped_invalid,
         "skipped_non_polygon_features": skipped_non_polygon,
         "skipped_partial_tile_labels": skipped_partial_tile_labels,
+        "clipped_partial_tile_labels": clipped_partial_tile_labels,
     }
 
 def _validate_staged_dataset(dataset_dir: Path, result: dict[str, Any]) -> dict[str, Any]:
@@ -711,6 +812,7 @@ def build_dataset_from_geojson(
     map_selected_classes_to_hotspot: bool = False,
     dataset_name: str | None = None,
     module_type: str = "other",
+    grayscale_mirror_parent: str | Path | None = None,
 ) -> dict[str, Any]:
     """Build a dataset transactionally; no partial final folder is left after failure."""
     import yaml
@@ -771,6 +873,11 @@ def build_dataset_from_geojson(
         result["dataset_dir"] = str(final_dir)
         result["data_yaml"] = str(yaml_path.resolve())
         result["manifest_path"] = str((final_dir / "export_manifest.json").resolve())
+        if grayscale_mirror_parent is not None:
+            from .grayscale_dataset import create_grayscale_dataset_mirror
+            mirror_result = create_grayscale_dataset_mirror(final_dir, grayscale_mirror_parent)
+            result["grayscale_mirror"] = mirror_result
+            result["grayscale_dataset_dir"] = mirror_result["dataset_dir"]
         return result
     except Exception:
         if promoted:
@@ -1038,6 +1145,7 @@ def build_datasets_from_folder(source_root: str | Path, out_dir: str | Path, *,
                 map_selected_classes_to_hotspot=map_selected_classes_to_hotspot,
                 dataset_name=dataset_name,
                 module_type=module_type,
+                grayscale_mirror_parent=output_root / "gray scale" / bucket.name,
             )
             results.append({
                 "status": "completed", "module_type": module_type,
@@ -1045,6 +1153,8 @@ def build_datasets_from_folder(source_root: str | Path, out_dir: str | Path, *,
                 "source_folder": pair["source_folder"],
                 "tif_path": pair["tif_path"], "geojson_path": pair["geojson_path"],
                 "dataset_dir": result["dataset_dir"], "data_yaml": result["data_yaml"],
+                "grayscale_dataset_dir": result.get("grayscale_dataset_dir"),
+                "grayscale_mirror": result.get("grayscale_mirror"),
                 "tiles_written": int(result.get("tiles_written", 0)),
                 "label_instances_written": int(result.get("label_instances_written", 0)),
                 "classes_used": result.get("classes_used", []),
@@ -1071,6 +1181,10 @@ def build_datasets_from_folder(source_root: str | Path, out_dir: str | Path, *,
         "skipped_folders": skipped, "datasets": results,
         "technology_folders": sorted({item["technology_folder"] for item in completed}),
         "module_types": sorted({item["module_type"] for item in completed}),
+        "grayscale_mirrors": [
+            {"source_dataset_dir": item["dataset_dir"], **(item.get("grayscale_mirror") or {})}
+            for item in completed if item.get("grayscale_mirror")
+        ],
         "tiles_written": sum(item.get("tiles_written", 0) for item in completed),
         "label_instances_written": sum(item.get("label_instances_written", 0) for item in completed),
     }

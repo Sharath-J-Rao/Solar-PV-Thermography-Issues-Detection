@@ -160,3 +160,121 @@ def test_long_string_containment_deduplicates_even_when_iou_is_below_threshold()
     ], iou_threshold=0.45)
     assert len(merged) == 1
     assert "contained-repeat" in merged[0].source_detection_aliases
+
+
+def test_class_aware_stitching_reconstructs_one_string_hot_from_adjacent_tiles():
+    from thermoai.defect_stitching import stitch_tile_spanning_detections
+
+    first = ((0, 0), (100, 0), (100, 20), (0, 20))
+    second = ((103, 0), (203, 0), (203, 20), (103, 20))
+    stitched = stitch_tile_spanning_detections([
+        OBBDetection(first, 0.88, 5, source_id="tile-1", source_detection_id="frag-1"),
+        OBBDetection(second, 0.91, 5, source_id="tile-2", source_detection_id="frag-2"),
+    ], class_names_by_index={5: "string_failure"})
+    assert len(stitched) == 1
+    assert stitched[0].stitched_fragment_count == 2
+    assert stitched[0].logical_defect_id.startswith("ld-")
+    assert stitched[0].stitch_method == "class_aware_tile_seam"
+    assert stitched[0].confidence == pytest.approx(0.91)
+    assert stitched[0].stitched_source_ids == ("tile-1", "tile-2")
+    assert "frag-1" in stitched[0].source_detection_aliases
+
+
+def test_class_aware_stitching_handles_all_four_tile_spanning_issue_classes():
+    from thermoai.defect_stitching import stitch_tile_spanning_detections
+
+    names = {5: "string_failure", 6: "string_reverse_polarity",
+             10: "tracker_malfunction", 20: "table_disorientation"}
+    results = []
+    for class_index in names:
+        # Table disorientation has the strictest gap rule; these fragments touch.
+        first = ((0, 0), (50, 0), (50, 20), (0, 20))
+        second = ((50, 0), (100, 0), (100, 20), (50, 20))
+        results.append(stitch_tile_spanning_detections([
+            OBBDetection(first, 0.9, class_index, source_id="tile-left"),
+            OBBDetection(second, 0.85, class_index, source_id="tile-right"),
+        ], class_names_by_index=names))
+    assert all(len(result) == 1 for result in results)
+    assert all(result[0].stitched_fragment_count == 2 for result in results)
+
+
+def test_class_aware_stitching_does_not_merge_two_detections_from_same_tile():
+    from thermoai.defect_stitching import stitch_tile_spanning_detections
+
+    first = ((0, 0), (100, 0), (100, 20), (0, 20))
+    second = ((103, 0), (203, 0), (203, 20), (103, 20))
+    stitched = stitch_tile_spanning_detections([
+        OBBDetection(first, 0.9, 5, source_id="same-tile"),
+        OBBDetection(second, 0.88, 5, source_id="same-tile"),
+    ], class_names_by_index={5: "string_failure"})
+    assert len(stitched) == 2
+
+
+def test_class_aware_stitching_does_not_merge_other_classes_or_mismatched_classes():
+    from thermoai.defect_stitching import stitch_tile_spanning_detections
+
+    first = ((0, 0), (100, 0), (100, 20), (0, 20))
+    second = ((103, 0), (203, 0), (203, 20), (103, 20))
+    ordinary = stitch_tile_spanning_detections([
+        OBBDetection(first, 0.9, 2, source_id="tile-1"),
+        OBBDetection(second, 0.88, 2, source_id="tile-2"),
+    ], class_names_by_index={2: "hotspot"})
+    mismatch = stitch_tile_spanning_detections([
+        OBBDetection(first, 0.9, 5, source_id="tile-1"),
+        OBBDetection(second, 0.88, 6, source_id="tile-2"),
+    ], class_names_by_index={5: "string_failure", 6: "string_reverse_polarity"})
+    assert len(ordinary) == 2
+    assert len(mismatch) == 2
+
+
+def test_class_aware_stitching_respects_gap_and_orientation_guards():
+    from thermoai.defect_stitching import stitch_tile_spanning_detections
+
+    first = ((0, 0), (100, 0), (100, 20), (0, 20))
+    too_far = ((130, 0), (230, 0), (230, 20), (130, 20))
+    perpendicular = ((100, 23), (120, 23), (120, 123), (100, 123))
+    separated = stitch_tile_spanning_detections([
+        OBBDetection(first, 0.9, 5, source_id="tile-1"),
+        OBBDetection(too_far, 0.88, 5, source_id="tile-2"),
+    ], class_names_by_index={5: "string_failure"})
+    angled = stitch_tile_spanning_detections([
+        OBBDetection(first, 0.9, 5, source_id="tile-1"),
+        OBBDetection(perpendicular, 0.88, 5, source_id="tile-2"),
+    ], class_names_by_index={5: "string_failure"})
+    assert len(separated) == 2
+    assert len(angled) == 2
+
+
+def test_dataset_parent_defect_groups_keep_one_identity_across_tiles():
+    from thermoai.defect_stitching import build_parent_defect_groups
+
+    groups = build_parent_defect_groups([
+        {"tile_id": "r0c0", "image": "images/a.png", "label": "labels/a.txt",
+         "defect_fragments": [{"parent_defect_id": "feature-1", "source_class_name": "string_failure",
+                               "training_class_name": "string_failure", "fragment_index": 0,
+                               "clipped_at_tile_seam": True}]},
+        {"tile_id": "r0c1", "image": "images/b.png", "label": "labels/b.txt",
+         "defect_fragments": [{"parent_defect_id": "feature-1", "source_class_name": "string_failure",
+                               "training_class_name": "string_failure", "fragment_index": 0,
+                               "clipped_at_tile_seam": True}]},
+    ])
+    assert groups["feature-1"]["fragment_count"] == 2
+    assert groups["feature-1"]["tile_ids"] == ["r0c0", "r0c1"]
+
+
+def test_class_aware_stitching_supports_transitive_fragments_without_duplicate_tile_ids():
+    from thermoai.defect_stitching import stitch_tile_spanning_detections
+
+    boxes = [
+        ((0, 0), (80, 0), (80, 20), (0, 20)),
+        ((83, 0), (163, 0), (163, 20), (83, 20)),
+        ((166, 0), (246, 0), (246, 20), (166, 20)),
+    ]
+    merged = stitch_tile_spanning_detections([
+        OBBDetection(boxes[0], 0.87, 5, source_id="tile-1"),
+        OBBDetection(boxes[1], 0.91, 5, source_id="tile-2"),
+        OBBDetection(boxes[2], 0.89, 5, source_id="tile-3"),
+    ], class_names_by_index={5: "string_failure"})
+    assert len(merged) == 1
+    assert merged[0].stitched_fragment_count == 3
+    assert merged[0].stitched_source_ids == ("tile-1", "tile-2", "tile-3")

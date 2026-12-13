@@ -27,6 +27,7 @@ from .obb import (
 )
 from .tiling import TileWindow, make_tile_windows
 from .module_types import MODULE_TYPE_EXCLUDED_CLASS_NAMES, normalize_module_type
+from .defect_stitching import stitch_tile_spanning_detections
 
 
 class InferenceError(RuntimeError):
@@ -846,6 +847,10 @@ class InferencePipeline:
             message="Merging duplicate OBB detections across overlapping tiles.",
         )
         merged = deduplicate_tile_detections(all_dets, iou_threshold=self.config.iou_thresh)
+        # Standard tile NMS removes duplicate observations; this second, stricter
+        # class-aware pass reconstructs one logical defect from adjacent tile fragments
+        # for the explicitly configured string/tracker/table classes only.
+        merged = stitch_tile_spanning_detections(merged)
         error = None
         if tile_errors:
             error = f"{len(tile_errors)} tile(s) could not be processed. First issue: {tile_errors[0]}"

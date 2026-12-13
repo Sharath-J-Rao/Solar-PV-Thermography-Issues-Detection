@@ -2280,7 +2280,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
 
         try:
             from .module_types import module_type_folder_name
-            technology_output = Path(request.out_dir).expanduser() / module_type_folder_name(request.module_type)
+            technology_folder = module_type_folder_name(request.module_type)
+            technology_output = Path(request.out_dir).expanduser() / technology_folder
             return build_dataset_from_geojson(
                 request.tif_path,
                 request.geojson_path,
@@ -2293,6 +2294,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 include_background_tiles=request.include_background_tiles,
                 map_selected_classes_to_hotspot=request.map_selected_classes_to_hotspot,
                 module_type=request.module_type,
+                grayscale_mirror_parent=Path(request.out_dir).expanduser() / "gray scale" / technology_folder,
             )
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc

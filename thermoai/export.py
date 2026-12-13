@@ -1126,6 +1126,10 @@ class ExportService:
                         "area_m2": float(area_m2),
                         "review_status": "needs_review",
                         "source_id": det.source_id,
+                        "logical_defect_id": getattr(det, "logical_defect_id", None),
+                        "stitched_fragment_count": int(getattr(det, "stitched_fragment_count", 1)),
+                        "stitched_source_ids": list(getattr(det, "stitched_source_ids", ()) or ()),
+                        "stitch_method": getattr(det, "stitch_method", None),
                     },
                 }
             )
@@ -1169,6 +1173,10 @@ class ExportService:
                     "polygon_px": [[float(x), float(y)] for x, y in det.polygon],
                     "review_status": "needs_review",
                     "source_id": det.source_id,
+                    "logical_defect_id": getattr(det, "logical_defect_id", None),
+                    "stitched_fragment_count": int(getattr(det, "stitched_fragment_count", 1)),
+                    "stitched_source_ids": list(getattr(det, "stitched_source_ids", ()) or ()),
+                    "stitch_method": getattr(det, "stitch_method", None),
                 }
             )
 

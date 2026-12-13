@@ -58,6 +58,11 @@ def test_batch_builder_recursively_creates_one_dataset_per_source_folder(tmp_pat
     assert result["failed_count"] == 0
     dataset_dirs = [Path(item["dataset_dir"]) for item in result["datasets"]]
     assert all((folder / "data.yaml").is_file() for folder in dataset_dirs)
+    gray_dirs = [Path(item["grayscale_dataset_dir"]) for item in result["datasets"]]
+    assert all(folder.is_dir() and (folder / "data.yaml").is_file() for folder in gray_dirs)
+    assert all(folder.name.endswith("_gray") for folder in gray_dirs)
+    assert all((folder / "images").is_dir() and (folder / "labels").is_dir() for folder in gray_dirs)
+    assert len(result["grayscale_mirrors"]) == 2
     assert len({folder.name for folder in dataset_dirs}) == 2
     assert {Path(item["dataset_dir"]).parent.name for item in result["datasets"]} == {"poly", "thin_film"}
     assert {item["module_type"] for item in result["datasets"]} == {"crystalline_silicon", "thin_film"}
@@ -66,6 +71,30 @@ def test_batch_builder_recursively_creates_one_dataset_per_source_folder(tmp_pat
         assert data["module_type"] == item["module_type"]
         assert set(data["known_absent_classes"]) == set(MODULE_TYPE_EXCLUDED_CLASS_NAMES[item["module_type"]])
     assert len(discover_dataset_yamls(output_root)) == 2
+
+
+def test_single_make_dataset_api_also_creates_grayscale_mirror(tmp_path: Path) -> None:
+    source = tmp_path / "incoming" / "poly_site"
+    _write_source_pair(source, "single")
+    output_root = tmp_path / "Training Datasets"
+    client = TestClient(create_app(tmp_path / "single-make-api.sqlite"))
+
+    response = client.post("/api/v1/dataset/make", json={
+        "tif_path": str(source / "Orthomosaic.tif"),
+        "geojson_path": str(source / "Issues.json"),
+        "out_dir": str(output_root),
+        "tile_width": 640, "tile_height": 512, "overlap": 0.2,
+        "geojson_crs": "EPSG:32632", "module_type": "crystalline_silicon",
+    })
+    assert response.status_code == 200, response.text
+    result = response.json()
+    original = Path(result["dataset_dir"])
+    gray = Path(result["grayscale_dataset_dir"])
+    assert original.parent == output_root / "poly"
+    assert gray == output_root / "gray scale" / "poly" / f"{original.name}_gray"
+    assert (gray / "data.yaml").is_file()
+    assert len(list((gray / "images").glob("*.png"))) == result["tiles_written"]
+    assert len(list((gray / "labels").glob("*.txt"))) == result["tiles_written"]
 
 
 def test_batch_pair_discovery_does_not_guess_ambiguous_pairs(tmp_path: Path) -> None:
@@ -180,6 +209,12 @@ def test_make_dataset_manifest_records_disk_estimate(tmp_path: Path) -> None:
     assert estimate["candidate_tile_count"] >= 1
     assert estimate["estimated_required_bytes"] > estimate["estimated_rgb_png_bytes"]
     assert estimate["safety_reserve_bytes"] >= 0
+    # The source defect must retain one parent identity even if Make Dataset
+    # emits a separate local OBB label for each tile fragment.
+    groups = manifest["logical_defect_groups"]
+    assert "a" in groups
+    assert groups["a"]["fragment_count"] >= 1
+    assert groups["a"]["tile_ids"]
     import yaml
     generated_yaml = yaml.safe_load(Path(result["data_yaml"]).read_text(encoding="utf-8"))
     assert generated_yaml["solar_pv_gsd"]["mean_m_per_px"] > 0
