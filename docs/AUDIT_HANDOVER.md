@@ -298,3 +298,6 @@ B-02 reader cleanup verified after executor shutdown; bounded producer join stil
 
 
 Section 7 cleanup: removed unused ONNXRuntimeOBBAdapter.close output-name cache assignment; actual detector-owned cache initialization, reads and cleanup remain intact. Commit 011aeeba19395287d147a9d23dd4e283b0f76769. Static inspection only; tests not executed. Remaining Section 7 items pending reconciliation.
+
+
+Section 7.2: legacy create_app(worker_mode=True) now delegates directly to create_inference_runtime; removed mock HTTP classes and redundant conditional API/router construction. Existing worker runtime and desktop/hosted API paths retained. Commit d88d02f7efe9738ec0d8e8fc80719839d0c0235d. Fake host decorators remain pending caller verification; runtime tests not executed.
