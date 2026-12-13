@@ -349,15 +349,6 @@ def _sha256_regular_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _publish_spooled_chunk(spool: Any, temporary: Path) -> None:
-    """Copy a disk-spooled request body into a unique, fsynced staging file."""
-    with temporary.open("xb") as output:
-        spool.seek(0)
-        shutil.copyfileobj(spool, output, length=1024 * 1024)
-        output.flush()
-        os.fsync(output.fileno())
-
-
 async def _receive_chunk_to_spool(request: Request, expected_size: int, spool: Any) -> tuple[int, str]:
     """Stream an ASGI body into a disk-backed spool while hashing and enforcing size.
 
