@@ -74,7 +74,11 @@ def test_onnx_export_emits_decodable_nms_free_runtime_output(tmp_path: Path) -> 
 
     onnx_target = tmp_path / "pv_yolo26n_obb.onnx"
     meta = adapter.export_onnx(output_path=onnx_target, opset=17, dynamic=False)
-    assert meta.ultralytics_version == PINNED_ULTRALYTICS_VERSION
+    import ultralytics
+    from packaging.version import Version
+    from thermoai.yolo26_obb import MIN_ULTRALYTICS_VERSION, MAX_ULTRALYTICS_VERSION
+    assert meta.ultralytics_version == ultralytics.__version__
+    assert Version(MIN_ULTRALYTICS_VERSION) <= Version(meta.ultralytics_version) < Version(MAX_ULTRALYTICS_VERSION)
     assert meta.num_classes == 41
     assert meta.onnx_path == str(onnx_target)
     assert onnx_target.is_file()
