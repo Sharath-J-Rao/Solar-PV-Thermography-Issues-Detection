@@ -126,7 +126,12 @@ def _session_lock(session: Path, upload_id: str):
                 if opened.st_size == 0:
                     os.write(descriptor, b"\0")
                 os.lseek(descriptor, 0, os.SEEK_SET)
-                msvcrt.locking(descriptor, msvcrt.LK_LOCK, 1)
+                try:
+                    msvcrt.locking(descriptor, msvcrt.LK_LOCK, 1)
+                except OSError as exc:
+                    raise HTTPException(
+                        status_code=503, detail="Upload session is busy; retry the request shortly."
+                    ) from exc
                 lock_kind = "windows"
             else:
                 import fcntl
@@ -203,7 +208,12 @@ def _quota_lock(root: Path):
                 if opened.st_size == 0:
                     os.write(descriptor, b"\0")
                 os.lseek(descriptor, 0, os.SEEK_SET)
-                msvcrt.locking(descriptor, msvcrt.LK_LOCK, 1)
+                try:
+                    msvcrt.locking(descriptor, msvcrt.LK_LOCK, 1)
+                except OSError as exc:
+                    raise HTTPException(
+                        status_code=503, detail="Upload quota is busy; retry the request shortly."
+                    ) from exc
                 lock_kind = "windows"
             else:
                 import fcntl
