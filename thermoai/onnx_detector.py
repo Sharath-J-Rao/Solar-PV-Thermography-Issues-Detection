@@ -372,6 +372,7 @@ class ONNXRuntimeOBBAdapter:
         self._dynamic_batch = False
         self._fixed_batch = 1
         self._class_map_validated = False
+        self.multiband_profile: tuple[tuple[int, ...], tuple[tuple[float, float], ...]] | None = None
 
     @staticmethod
     def _literal(value: Any, field: str) -> Any:
@@ -447,12 +448,38 @@ class ONNXRuntimeOBBAdapter:
         shape = contract["shape"]
         if contract["type"] != "tensor(float)":
             raise DetectorError(f"Expected float32 ONNX input, got {contract['type']}.")
-        if len(shape) != 4 or shape[1] != 3:
-            raise DetectorError(f"Expected ONNX input (batch,3,height,width); got {shape}.")
+        if len(shape) != 4 or isinstance(shape[1], bool) or not isinstance(shape[1], int) or shape[1] not in {3, 4, 5, 6}:
+            raise DetectorError(f"Expected ONNX input (batch,3..6,height,width) with a fixed channel count; got {shape}.")
         self._dynamic_batch = not isinstance(shape[0], int) or int(shape[0]) <= 0
         self._fixed_batch = int(shape[0]) if not self._dynamic_batch else 0
         metadata = self._read_metadata()
         self.metadata = metadata
+        # The legacy RGB/thermal pathway does not need a model input profile.
+        # Multispectral ONNX exports must declare their exact one-based band
+        # order and per-band physical value ranges; no implicit RGB expansion.
+        self.multiband_profile = None
+        if shape[1] != 3:
+            band_indices = metadata.get("_sidecar", {}).get("input_bands")
+            declared_ranges = metadata.get("_sidecar", {}).get("input_band_ranges")
+            if not isinstance(band_indices, (list, tuple)) or len(band_indices) != shape[1]:
+                raise DetectorError("Multiband ONNX requires input_bands in its metadata sidecar.")
+            if not isinstance(declared_ranges, (list, tuple)) or len(declared_ranges) != shape[1]:
+                raise DetectorError("Multiband ONNX requires per-channel input_band_ranges in its metadata sidecar.")
+            if (any(isinstance(index, bool) or not isinstance(index, int) or not 1 <= index <= 256
+                    for index in band_indices) or len(set(band_indices)) != len(band_indices)):
+                raise DetectorError("Multiband ONNX input_bands must be distinct one-based raster band indexes.")
+            validated_ranges = []
+            for pair in declared_ranges:
+                if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                    raise DetectorError("Multiband ONNX input_band_ranges must be [min,max] pairs.")
+                try:
+                    minimum, maximum = float(pair[0]), float(pair[1])
+                except (TypeError, ValueError, OverflowError) as exc:
+                    raise DetectorError("Multiband ONNX input normalization range is invalid.") from exc
+                if not (np.isfinite(minimum) and np.isfinite(maximum) and maximum > minimum):
+                    raise DetectorError("Multiband ONNX input normalization ranges must have finite min < max.")
+                validated_ranges.append((minimum, maximum))
+            self.multiband_profile = (tuple(band_indices), tuple(validated_ranges))
         internal = metadata.get("_internal", {})
         sidecar = metadata.get("_sidecar", {})
         task = str(internal.get("task") or sidecar.get("task") or "").lower()
@@ -539,7 +566,7 @@ class ONNXRuntimeOBBAdapter:
         return self.provider_selection
 
     @staticmethod
-    def _letterbox_rgb(image: np.ndarray, target_hw: tuple[int, int]) -> tuple[np.ndarray, tuple[float, float, int, int, int, int]]:
+    def _letterbox_rgb(image: np.ndarray, target_hw: tuple[int, int], *, channels: int = 3) -> tuple[np.ndarray, tuple[float, float, int, int, int, int]]:
         try:
             import cv2
         except ImportError as exc:
@@ -549,18 +576,16 @@ class ONNXRuntimeOBBAdapter:
             array = np.repeat(array[:, :, None], 3, axis=2)
         elif array.ndim == 3 and array.shape[2] == 1:
             array = np.repeat(array, 3, axis=2)
-        if array.ndim != 3 or array.shape[2] != 3:
-            raise DetectorError(
-                f"RGB model requires exactly three channels (or a grayscale input); got {array.shape}. "
-                "Multispectral inputs require an explicit model preprocessing profile."
-            )
+        if array.ndim != 3 or array.shape[2] != channels:
+            raise DetectorError(f"ONNX model expects {channels} input channels; received {array.shape}.")
         if min(array.shape[:2]) <= 0:
             raise DetectorError("ONNX image dimensions must be positive.")
-        if array.dtype != np.uint8:
-            raise DetectorError(
-                f"ONNX image input must already be normalized to uint8 RGB; got {array.dtype}. "
-                "Normalize raster data through the shared display/tensor pipeline before inference."
-            )
+        if channels == 3:
+            if array.dtype != np.uint8:
+                raise DetectorError("Legacy RGB ONNX input must be normalized uint8 RGB.")
+        elif (array.dtype != np.float32 or not np.isfinite(array).all()
+              or np.any(array < 0.0) or np.any(array > 1.0)):
+            raise DetectorError("Multiband ONNX input must be finite float32 data normalized to [0,1].")
         source_h, source_w = array.shape[:2]
         target_h, target_w = target_hw
         scale = min(target_h / source_h, target_w / source_w)
@@ -574,7 +599,8 @@ class ONNXRuntimeOBBAdapter:
         right = int(round(pad_w / 2 + 0.1))
         top = int(round(pad_h / 2 - 0.1))
         bottom = int(round(pad_h / 2 + 0.1))
-        canvas = np.full((target_h, target_w, 3), 114, dtype=np.uint8)
+        canvas = np.full((target_h, target_w, channels), 114 if channels == 3 else (114.0 / 255.0),
+                         dtype=np.uint8 if channels == 3 else np.float32)
         canvas[top:target_h - bottom, left:target_w - right] = array
         # Keep the exact resize and padding transform so decoded model-space OBBs
         # can be restored to the caller's original image/tile pixel coordinates.
@@ -591,9 +617,11 @@ class ONNXRuntimeOBBAdapter:
         from .yolo26_obb import decode_yolo26_obb_onnx_output
         prepared = []
         transforms = []
+        channels = int(self._contract["shape"][1])
         for image in images:
-            boxed, transform = self._letterbox_rgb(image, self.predict_imgsz)
-            prepared.append(np.ascontiguousarray(boxed.transpose(2, 0, 1), dtype=np.float32) / 255.0)
+            boxed, transform = self._letterbox_rgb(image, self.predict_imgsz, channels=channels)
+            tensor = np.ascontiguousarray(boxed.transpose(2, 0, 1), dtype=np.float32)
+            prepared.append(tensor / 255.0 if channels == 3 else tensor)
             transforms.append(transform)
         batch_limit = min(len(prepared), self.max_batch_size) if self._dynamic_batch else max(1, self._fixed_batch)
         results: list[list[Any]] = []
@@ -653,4 +681,5 @@ class ONNXRuntimeOBBAdapter:
         self._contract = None
         self.metadata = {}
         self.provider_selection = None
+        self.multiband_profile = None
 
