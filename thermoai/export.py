@@ -1,6 +1,8 @@
 """GeoJSON and image-coordinate export service (WP-09)."""
 from __future__ import annotations
 
+from .config import inference_display_name
+
 import base64
 import colorsys
 import csv
@@ -140,7 +142,7 @@ def build_inference_geojson(
                     "class_name": str(class_info["name"]),
                     "model_class_name": str(class_info["name"]),
                     "model_index": class_index,
-                    "class_display_name": str(class_info["display_name"]),
+                    "class_display_name": inference_display_name(class_info),
                     "confidence": float(detection.get("confidence", 0.0)),
                     "review_status": review_status,
                     "t_max_c": None,
@@ -482,7 +484,7 @@ def _render_annotated_image(
         if not math.isfinite(confidence) or not 0.0 <= confidence <= 1.0:
             raise ExportError("Cannot draw a detection with invalid confidence.")
         detection_id = str(detection.get("detection_id") or detection.get("id") or "")
-        label = f"{class_info['display_name']}  {confidence:.1%}  [{review_status.upper()}]  {detection_id}"
+        label = f"{inference_display_name(class_info)}  {confidence:.1%}  [{review_status.upper()}]  {detection_id}"
         text_box = draw.textbbox((0, 0), label, font=font)
         label_width = max(1, text_box[2] - text_box[0])
         label_height = max(1, text_box[3] - text_box[1])
@@ -746,7 +748,7 @@ def _create_image_detection_zip_impl(
                     "class_index": class_index,
                     "class_id": int(class_info["class_id"]),
                     "class_name": str(class_info["name"]),
-                    "class_display_name": str(class_info["display_name"]),
+                    "class_display_name": inference_display_name(class_info),
                     "confidence": confidence,
                     "review_status": str(detection.get("review_status") or "needs_review"),
                     "notes": str(detection.get("notes") or ""),
@@ -1147,7 +1149,7 @@ class ExportService:
                         "class_index": det.class_index,
                         "class_id": int(cls_info["class_id"]),
                         "class_name": cls_info["name"],
-                        "class_display_name": cls_info["display_name"],
+                        "class_display_name": inference_display_name(cls_info),
                         "confidence": float(det.confidence),
                         "area_m2": float(area_m2),
                         "review_status": "needs_review",
@@ -1194,7 +1196,7 @@ class ExportService:
                     "class_index": det.class_index,
                     "class_id": int(cls_info["class_id"]),
                     "class_name": cls_info["name"],
-                    "class_display_name": cls_info["display_name"],
+                    "class_display_name": inference_display_name(cls_info),
                     "confidence": float(det.confidence),
                     "polygon_px": [[float(x), float(y)] for x, y in det.polygon],
                     "review_status": "needs_review",

@@ -2513,13 +2513,14 @@ function restoreModuleDimensionPreferences() {
   $('moduleDimensionRows').querySelectorAll('.module-dimension-row[data-extra="1"]').forEach(row => { row.hidden = value.multiple !== true; });
   if (value.enabled && !$('moduleDimensionRows').children.length) addModuleDimensionRow();
 }
+const inferenceClassAlias = c => c.name === 'potential_induced_degradation' ? {...c, display_name: 'Suspected Crack Module'} : c;
 const D = {list: [], assets: [], assetIndex: -1, currentAssetPath: '', jobId: null, runId: null, imageDetectionZip: null, sourceWidth: 0, sourceHeight: 0, scaleX: 1, scaleY: 1, sel: null, tablePage: 0, pageSize: 100, pageCursors: [null], page: null, facets: null, pageBusy: false, img: null, dirty: false, running: false, rej: true, showExcluded: false, names: true, enh: false, classes: [], manSeq: 1, moduleDimensions: [], moduleType: null};
 const dC = $('detectCanvas'), dX = dC.getContext('2d');
 const VD = new View($('detWrap'), dC, v => { $('zoomD').textContent = Math.round(v.s * 100) + '%'; drawDetect(); });
 async function loadDetClasses(weightsPath = '') {
   try {
     // Class metadata comes from the canonical taxonomy; do not load a full .pt merely to populate a dropdown.
-    D.classes = (await api('/api/v1/detection/classes')).classes;
+    D.classes = (await api('/api/v1/detection/classes')).classes.map(inferenceClassAlias);
   } catch (e) {
     if (!D.classes.length) { $('detClass').innerHTML = '<option value="">Class list unavailable</option>'; toast('Could not load the configured QC class taxonomy: ' + e.message, 'err'); return; }
   }
@@ -2604,7 +2605,7 @@ async function refreshDetectionPage(reset = true) {
       return {...item,
         class_index: Number(item.model_index),
         class_name: item.class_name || klass.name || ('class_' + item.model_index),
-        class_display_name: item.class_display_name || klass.display_name || ('Class ' + item.model_index),
+        class_display_name: klass.name === 'potential_induced_degradation' ? 'Suspected Crack Module' : (item.class_display_name || klass.display_name || ('Class ' + item.model_index)),
         polygon: sourcePolygon.map(point => [Number(point[0]) * D.scaleX, Number(point[1]) * D.scaleY]),
         local_edited: false
       };
@@ -2802,7 +2803,7 @@ async function runDetection() {
         Number(D.imageDetectionZip.detection_count || 0) + ' detection(s). Originals are byte-identical; annotated copies retain verified EXIF/GPS/ICC/XMP metadata.';
     }
     if (Array.isArray(res.classes) && res.classes.length) {
-      D.classes = res.classes;
+      D.classes = res.classes.map(inferenceClassAlias);
       $('detClass').innerHTML = D.classes.map(c => '<option value="' + c.index + '">' + esc(c.display_name || c.name) + '</option>').join('');
     }
     D.assets = res.assets;

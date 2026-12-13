@@ -1,6 +1,8 @@
 """SQLite persistence for local projects, assets, runs, detections and production history."""
 from __future__ import annotations
 
+from .config import inference_display_name
+
 from contextlib import contextmanager
 from pathlib import Path
 import hashlib
@@ -1723,7 +1725,7 @@ class SQLiteStore:
                         })
                         if class_info:
                             detection["class_name"] = class_info["name"]
-                            detection["class_display_name"] = class_info["display_name"]
+                            detection["class_display_name"] = inference_display_name(class_info)
                         reconstructed.append(detection)
                     existing = reconstructed
                 else:
@@ -2309,7 +2311,7 @@ class SQLiteStore:
                 raise StoreError("The selected image is missing from the completed inference result")
             detection_payload = {
                 "id": annotation_id, "class_index": int(model_index), "class_id": int(class_id),
-                "class_name": str(class_name), "class_display_name": str(class_display_name),
+                "class_name": str(class_name), "class_display_name": ("Suspected Crack Module" if str(class_name) == "potential_induced_degradation" else str(class_display_name)),
                 "confidence": 1.0, "polygon": polygon, "review_status": "confirmed",
                 "notes": str(notes or ""), "detection_source": "reviewer_manual",
                 "source_image": Path(target_path).name, "manual": True, "saved_to_training": True,
@@ -2482,7 +2484,7 @@ class SQLiteStore:
                 "class_id": int(class_id),
                 "polygon": normalized_polygon,
                 "class_name": str(class_name),
-                "class_display_name": str(class_display_name),
+                "class_display_name": ("Suspected Crack Module" if str(class_name) == "potential_induced_degradation" else str(class_display_name)),
             }
 
             # Keep CRS, affine transform, coordinate space and dimensions unchanged.
@@ -2532,7 +2534,7 @@ class SQLiteStore:
                     "class_index": int(class_index),
                     "class_id": int(class_id),
                     "class_name": str(class_name),
-                    "class_display_name": str(class_display_name),
+                    "class_display_name": ("Suspected Crack Module" if str(class_name) == "potential_induced_degradation" else str(class_display_name)),
                     "polygon": normalized_polygon,
                     "edited": True,
                 })
@@ -2552,7 +2554,7 @@ class SQLiteStore:
                         continue
                     evidence_detection.update({
                         "class_index": int(class_index), "class_id": int(class_id),
-                        "class_name": str(class_name), "class_display_name": str(class_display_name),
+                        "class_name": str(class_name), "class_display_name": ("Suspected Crack Module" if str(class_name) == "potential_induced_degradation" else str(class_display_name)),
                         "edited": True,
                     })
                     if same_source:
@@ -2802,7 +2804,7 @@ class SQLiteStore:
                 conn.execute("UPDATE detections SET model_index=?,class_id=? WHERE id=?",
                              (class_index, class_id, detection_id))
                 restored.update({"class_index": class_index, "class_id": class_id,
-                                 "class_name": info["name"], "class_display_name": info["display_name"]})
+                                 "class_name": info["name"], "class_display_name": inference_display_name(info)})
             elif action == "edit_class_and_obb":
                 class_index = int(old_value.get("class_index", row["model_index"]))
                 class_id = int(old_value.get("class_id", row["class_id"]))
@@ -2973,7 +2975,7 @@ class SQLiteStore:
                 "id": row["id"], "asset_id": row["asset_id"], "asset_path": row["asset_path"],
                 "model_index": model_index, "class_index": model_index, "class_id": row["class_id"],
                 "class_name": class_info["name"] if class_info else f"class_{model_index}",
-                "class_display_name": class_info["display_name"] if class_info else f"Class {model_index}",
+                "class_display_name": inference_display_name(class_info) if class_info else f"Class {model_index}",
                 "confidence": row["confidence"], "geometry": _load(row["geometry_json"], {}),
                 "measurement": measurement, "detection_source": measurement.get("detection_source"),
                 "source_image": measurement.get("source_image"),

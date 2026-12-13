@@ -217,3 +217,8 @@ def canonical_class_taxonomy() -> dict[str, Any]:
         "hash": class_map.hash,
         "classes": entries,
     }
+
+
+def inference_display_name(entry: dict[str, Any]) -> str:
+    """Presentation alias only; never change model keys, indices or taxonomy hashes."""
+    return "Suspected Crack Module" if entry.get("name") == "potential_induced_degradation" else str(entry["display_name"])

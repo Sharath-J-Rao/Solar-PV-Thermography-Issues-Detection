@@ -37,6 +37,8 @@ Audit: `SolarPV_Complete_Code_Audit_v2.1.10.69.4.pdf` (37 findings; user ChatGPT
 
 13. B-16 partial: TIFF storage-tag comparison and raster channel order, provider provenance, eager LightGlue lock, hosted native-dialog restrictions, manifest compatibility. BigTIFF metadata fallback added using Rasterio metadata domains; embedded camera metadata verification unavailable on fallback.
 
+14. PID inference presentation alias: Suspected Crack Module in worker payloads, review UI, store reads/edits and exports. Canonical model name, IDs and taxonomy hash unchanged. Historical exported files unchanged.
+
 ## Counts
 New implementations: 12. Audit findings addressed or already fixed: B-01 through B-15 (15/37). Test runs during this audit sequence: 0. Test-suite modifications: 0.
 
@@ -48,4 +50,4 @@ New implementations: 12. Audit findings addressed or already fixed: B-01 through
 - B-10: existing worker_progress preserves worker PID, process identity, start time and module metadata during model initialization; no duplicate code change required.
 
 ## Next
-Scheduled test run overdue (not executed); next PID presentation alias; B-16 runtime validation and large JPEG dimension limits remain.
+Scheduled test run overdue (not executed); PID presentation alias committed; next B-17 after remaining B-16 validation; B-16 runtime validation and large JPEG dimension limits remain.

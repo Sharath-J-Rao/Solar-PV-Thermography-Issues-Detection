@@ -7,6 +7,8 @@ services here.
 """
 from __future__ import annotations
 
+from .config import inference_display_name
+
 import logging
 import os
 import re
@@ -61,7 +63,7 @@ def _asset_result_payload(asset_number: int, result: Any, class_entries: list[di
             "consensus_promoted": bool(getattr(detection, "consensus_promoted", False)),
             "class_index": index,
             "class_name": entry["name"],
-            "class_display_name": entry["display_name"],
+            "class_display_name": inference_display_name(entry),
             "class_id": int(entry["class_id"]),
             "confidence": round(float(detection.confidence), 4),
             "polygon": [[float(x), float(y)] for x, y in detection.polygon],
@@ -550,7 +552,7 @@ class InferenceJobRunner:
                 total_tiles = sum(item["tile_count"] for item in assets)
                 errors = [f"{item['asset_name']}: {item['error']}" for item in assets if item.get("error")]
                 coordinate_spaces = sorted({item["coordinate_space"] for item in assets})
-                classes = [{"index": i, "name": entry["name"], "display_name": entry["display_name"],
+                classes = [{"index": i, "name": entry["name"], "display_name": inference_display_name(entry),
                             "class_id": entry["class_id"], "group": entry.get("group", "issues"),
                             "color": entry.get("color", "#f97316")}
                            for i, entry in enumerate(class_entries)]
