@@ -1383,7 +1383,7 @@ async function hostedBrowse(kind, title) {
   const list = document.createElement('div'); list.style.cssText = 'max-height:50vh;overflow:auto;display:grid;gap:5px';
   const status = document.createElement('p');
   const select = document.createElement('button'); select.textContent = 'Select this folder'; select.hidden = kind !== 'dir';
-  const upload = document.createElement('input'); upload.type = 'file'; upload.accept = '.tif,.tiff,.btf,.jpg,.jpeg,.png,.geojson,.onnx,.csv,.txt,.xml,.xmp'; upload.multiple = true; upload.hidden = kind === 'dir';
+  const upload = document.createElement('input'); upload.type = 'file'; upload.accept = '.tif,.tiff,.btf,.jpg,.jpeg,.png,.geojson,.onnx,.csv,.txt,.xml,.xmp,.pos'; upload.multiple = true; upload.hidden = kind === 'dir';
   const folderUpload = document.createElement('input'); folderUpload.type = 'file'; folderUpload.multiple = true; folderUpload.hidden = kind !== 'dir';
   folderUpload.setAttribute('webkitdirectory', ''); folderUpload.setAttribute('directory', '');
   const folderLabel = document.createElement('label'); folderLabel.textContent = 'Upload a folder from this computer (preserves subfolders)';
@@ -1410,7 +1410,7 @@ async function hostedBrowse(kind, title) {
     async function uploadFiles(fileList, preserveFolders) {
       const files = Array.from(fileList || []);
       if (!files.length) return;
-      const allowed = new Set(['.tif','.tiff','.btf','.jpg','.jpeg','.png','.geojson','.onnx','.csv','.txt','.xml','.xmp']);
+      const allowed = new Set(['.tif','.tiff','.btf','.jpg','.jpeg','.png','.geojson','.onnx','.csv','.txt','.xml','.xmp','.pos']);
       const selected = files.filter(file => allowed.has('.' + String(file.name).split('.').pop().toLowerCase()));
       let skipped = files.length - selected.length;
       if (!selected.length) { status.textContent = 'No supported files were found in the selection.'; return; }
