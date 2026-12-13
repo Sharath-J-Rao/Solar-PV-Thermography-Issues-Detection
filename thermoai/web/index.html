@@ -1182,6 +1182,24 @@ async function loadProtectedImage(image, path, signal) {
 async function downloadProtected(path, filename) {
   // Authenticate even on the first download in a fresh hosted session.
   try {
+    // Chromium's file picker must run before awaiting network authentication.
+    if (window.isSecureContext && typeof window.showSaveFilePicker === 'function') {
+      let handle;
+      try { handle = await window.showSaveFilePicker({suggestedName: filename || 'download.zip'}); }
+      catch (error) { if (error.name === 'AbortError') return; if (error.name !== 'SecurityError' && error.name !== 'NotAllowedError') throw error; }
+      if (handle) {
+        const response = await fetchWithHostedAuth(path);
+        if (!response.ok) throw new Error('Download failed (' + response.status + ')');
+        if (!response.body) throw new Error('Streaming download unavailable.');
+        // pipeTo closes on success and aborts the writable on source failure.
+        let writable;
+        try { writable = await handle.createWritable(); }
+        catch (error) { await response.body.cancel().catch(() => {}); throw error; }
+        await response.body.pipeTo(writable);
+        return;
+      }
+    }
+    // Compatibility fallback for browsers without the File System Access API.
     const response = await fetchWithHostedAuth(path);
     if (!response.ok) throw new Error('Download failed (' + response.status + ')');
     const url = URL.createObjectURL(await response.blob());
