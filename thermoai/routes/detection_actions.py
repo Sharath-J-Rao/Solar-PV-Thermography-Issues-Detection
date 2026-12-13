@@ -76,6 +76,40 @@ def save_reviewed_missed_issue(store: SQLiteStore, app_home: Path, job_id: str, 
 
 
 
+def edit_detection_action(
+    store: SQLiteStore, job_id: str, detection_id: str, request: DetectionEditRequest,
+    refresh_detection_module_association: Callable[[str, str], Any],
+) -> dict[str, Any]:
+    """Share the authoritative class/OBB edit path between REST and Co-Pilot actions."""
+    from ..config import load_class_map
+
+    class_map = load_class_map()
+    class_entry = class_map.model_by_index.get(int(request.class_index))
+    if class_entry is None:
+        raise HTTPException(status_code=422, detail="The selected class is not in the canonical 41-class taxonomy.")
+    try:
+        result = store.edit_detection_geometry_and_class(
+            job_id=job_id,
+            detection_id=detection_id,
+            asset_path=request.asset_path,
+            class_index=int(request.class_index),
+            class_id=int(class_entry["class_id"]),
+            class_name=str(class_entry["name"]),
+            class_display_name=str(class_entry["display_name"]),
+            polygon=request.polygon,
+        )
+        association = refresh_detection_module_association(job_id, detection_id)
+        if association is not None:
+            result["module_id"] = association.get("module_id")
+            result["module_association"] = association
+        return result
+    except StoreError as exc:
+        message = str(exc)
+        status_code = 404 if message.startswith("Unknown detection") else 422
+        raise HTTPException(status_code=status_code, detail=message) from exc
+
+
+
 def build_actions_router(*, store: SQLiteStore, app_home: Path,
                          refresh_detection_module_association: Callable[[str, str], Any]) -> APIRouter:
     """Reuse the authoritative store and module-association updater."""
@@ -123,32 +157,7 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
     @router.post("/api/v1/detect/{job_id}/detections/{detection_id}/edit")
     def edit_detection(job_id: str, detection_id: str, request: DetectionEditRequest) -> dict[str, Any]:
         """Persist class reclassification and OBB geometry edits for one source image."""
-        from ..config import load_class_map
-
-        class_map = load_class_map()
-        class_entry = class_map.model_by_index.get(int(request.class_index))
-        if class_entry is None:
-            raise HTTPException(status_code=422, detail="The selected class is not in the canonical 41-class taxonomy.")
-        try:
-            result = store.edit_detection_geometry_and_class(
-                job_id=job_id,
-                detection_id=detection_id,
-                asset_path=request.asset_path,
-                class_index=int(request.class_index),
-                class_id=int(class_entry["class_id"]),
-                class_name=str(class_entry["name"]),
-                class_display_name=str(class_entry["display_name"]),
-                polygon=request.polygon,
-            )
-            association = refresh_detection_module_association(job_id, detection_id)
-            if association is not None:
-                result["module_id"] = association.get("module_id")
-                result["module_association"] = association
-            return result
-        except StoreError as exc:
-            message = str(exc)
-            status_code = 404 if message.startswith("Unknown detection") else 422
-            raise HTTPException(status_code=status_code, detail=message) from exc
+        return edit_detection_action(store, job_id, detection_id, request, refresh_detection_module_association)
 
     @router.get("/api/v1/runs/{run_id}/lineage")
     def get_run_lineage(run_id: str) -> dict[str, Any]:
