@@ -17,10 +17,10 @@ function Assert-RealDirectory([string]$Path, [string]$Label) {
     }
 }
 function Copy-SourceTree([string]$From, [string]$To) {
-    New-Item -ItemType Directory -LiteralPath $To -Force | Out-Null
+    New-Item -ItemType Directory -Path $To -Force | Out-Null
     foreach ($item in Get-ChildItem -LiteralPath $From -Force) {
         $name = $item.Name
-        if ($item.PSIsContainer -and $excludedDirectories.Contains($name.ToLowerInvariant())) { continue }
+        if ($item.PSIsContainer -and $excludedDirectories -contains $name.ToLowerInvariant()) { continue }
         if (-not $item.PSIsContainer -and ($name -match '\.(pyc|pyo|log|tmp)$')) { continue }
         if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
             throw "Refusing to copy a linked/reparse source entry: $($item.FullName)"
@@ -41,8 +41,12 @@ $appParent = Join-Path $home 'app'
 if (-not (Test-Path -LiteralPath $appParent)) { New-Item -ItemType Directory -Path $appParent -Force | Out-Null }
 Assert-RealDirectory $appParent 'Permanent application source parent'
 $destination = Join-Path $appParent $AppVersion
+if (Test-Path -LiteralPath $destination) {
+    Assert-RealDirectory $destination 'Existing versioned application source'
+}
 $marker = Join-Path $destination 'SOURCE_INSTALL_VERSION.txt'
 if ((Test-Path -LiteralPath $marker -PathType Leaf) -and
+    ((Get-Item -LiteralPath $marker -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0 -and
     ([System.IO.File]::ReadAllText($marker).Trim() -eq $AppVersion) -and
     (Test-Path -LiteralPath (Join-Path $destination 'pyproject.toml') -PathType Leaf) -and
     (Test-Path -LiteralPath (Join-Path $destination 'run_api.py') -PathType Leaf)) {

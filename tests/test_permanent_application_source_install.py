@@ -43,3 +43,6 @@ def test_permanent_source_installer_uses_staging_and_excludes_runtime_state() ->
     assert ".stage-" in installer
     assert ".old-" in installer
     assert "ReparsePoint" in installer
+    assert "New-Item -ItemType Directory -Path $To -Force" in installer
+    assert "$excludedDirectories -contains $name.ToLowerInvariant()" in installer
+    assert ".Contains($name.ToLowerInvariant())" not in installer
