@@ -18,10 +18,14 @@ services:
       SOLARPV_ALLOWED_HOSTS: "${SOLARPV_ALLOWED_HOSTS:?Set comma-separated hostnames in .env}"
       SOLARPV_TRUSTED_PROXY_IPS: "${SOLARPV_TRUSTED_PROXY_IPS:-127.0.0.1,::1}"
     volumes:
-      - ./solarpv-data:/data
+      - solarpv_data:/data
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
     tmpfs:
       - /tmp:size=256m,mode=1777
+
+volumes:
+  solarpv_data:
+    name: ${SOLARPV_DATA_VOLUME:-solarpv_data}
