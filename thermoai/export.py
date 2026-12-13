@@ -492,6 +492,10 @@ def _read_embedded_image_metadata(path: Path) -> dict[str, Any]:
                     return _read_tiff_metadata_with_tifffile(path)
         except ImportError as exc:
             raise ExportError("tifffile is required to verify embedded BigTIFF camera metadata.") from exc
+        except ExportError:
+            raise
+        except Exception as exc:
+            raise ExportError(f"BigTIFF embedded camera metadata could not be verified: {exc}") from exc
     try:
         return _read_pillow_metadata(path)
     except Exception as exc:
