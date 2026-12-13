@@ -67,3 +67,6 @@ This log is maintained in the repository and the key entries are also reported i
 ## B-08 — Confidence filtering follow-up
 - Existing unregistered-frame threshold filter verified; reject non-finite scores in remaining raw fallback and evidence archive paths.
 - Static inspection only; tests deferred.
+
+## B-09 — Boundary-safe four-corner OBB
+- Existing four-corner normalization verified. If its rotated envelope extends outside the raster, use the clipped geometry's in-bounds axis-aligned envelope. Edge-only orientation tradeoff; static review, tests deferred.

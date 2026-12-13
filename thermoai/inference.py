@@ -1455,6 +1455,12 @@ class InferencePipeline:
             clipped_obb = clipped.minimum_rotated_rectangle
             if clipped_obb.geom_type != "Polygon" or clipped_obb.area < 1.0:
                 return None
+            # A rotated envelope can extend beyond the clipped raster footprint.
+            # Use an in-bounds axis-aligned envelope only for these edge cases.
+            if not box(0, 0, width, height).covers(clipped_obb):
+                clipped_obb = clipped.envelope
+            if clipped_obb.area < 1.0:
+                return None
             coords = np.asarray(clipped_obb.exterior.coords[:-1], dtype=float)
             if len(coords) != 4 or not np.isfinite(coords).all():
                 return None

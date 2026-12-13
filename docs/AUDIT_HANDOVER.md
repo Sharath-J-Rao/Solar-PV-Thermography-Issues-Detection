@@ -22,12 +22,14 @@ Audit: `SolarPV_Complete_Code_Audit_v2.1.10.69.4.pdf` (37 findings; user ChatGPT
 
 6. B-08 follow-up: reject non-finite confidence consistently in raw fallback and image evidence export.
 
+7. B-09 follow-up: keep canonical four-corner mapped OBBs within raster bounds; use clipped axis-aligned envelope only when rotated envelope crosses boundary.
+
 ## Counts
-New implementations: 6. Audit findings addressed or already fixed: B-01 through B-08 (8/37). Test runs during this audit sequence: 0. Test-suite modifications: 0.
+New implementations: 7. Audit findings addressed or already fixed: B-01 through B-09 (9/37). Test runs during this audit sequence: 0. Test-suite modifications: 0.
 
 ## Baseline already fixed (do not redo)
 - B-02: raster reader handles are closed after the executor exits in `inference.py`. Cancellation's 0.5s join needs separate consideration.
 - B-03: cross-track collinearity threshold already implemented in `defect_stitching.py`.
 
 ## Next
-B-09: existing four-corner normalization verified; check raster-boundary containment before marking resolved.
+B-10: retrieve exact audit finding and verify current code. Continue without per-item approval; include directly related defects and UI gaps.
