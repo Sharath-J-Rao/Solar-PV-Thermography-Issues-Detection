@@ -56,3 +56,21 @@ def test_hosted_binary_chunk_route_is_not_prebuffered_by_path_guard(tmp_path, mo
             headers={**headers, "Content-Type": "application/octet-stream"},
         )
     assert chunk.status_code == 200, chunk.text
+
+
+def test_hosted_json_guard_rejects_malformed_deep_and_oversized_bodies(tmp_path, monkeypatch):
+    data_root = tmp_path / "data"
+    data_root.mkdir()
+    monkeypatch.setenv("SOLARPV_DEPLOY_MODE", "hosted")
+    monkeypatch.setenv("SOLARPV_DATA_ROOT", str(data_root))
+    monkeypatch.setenv("SOLARPV_API_TOKEN", "t" * 48)
+    monkeypatch.setenv("SOLARPV_ALLOWED_HOSTS", "testserver")
+    monkeypatch.setenv("SOLARPV_HOME", str(tmp_path / "app"))
+    app = create_app(tmp_path / "app" / "solar.sqlite3")
+    headers = {"Authorization": "Bearer " + "t" * 48, "Content-Type": "application/json"}
+    with TestClient(app) as client:
+        for body in (b"{", b"[" * 2000 + b"0" + b"]" * 2000):
+            response = client.post("/api/v1/uploads/chunked", content=body, headers=headers)
+            assert response.status_code == 400, response.text
+        response = client.post("/api/v1/uploads/chunked", content=b" " * (16 * 1024 * 1024 + 1), headers=headers)
+        assert response.status_code == 413, response.text
