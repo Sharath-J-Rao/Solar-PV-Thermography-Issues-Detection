@@ -41,8 +41,16 @@ echo This option replaces the current ONNX Runtime package with the Windows Dire
 echo It is optional; CPU inference remains available if DirectML is unsupported.
 choice /C YN /M "Install DirectML ONNX Runtime"
 if errorlevel 2 exit /b 0
+rem Download the compatible replacement wheel before changing the environment.
+set "ORT_WHEEL_DIR=%PIP_CACHE_DIR%\onnxruntime-directml-staging"
+if not exist "%ORT_WHEEL_DIR%" mkdir "%ORT_WHEEL_DIR%"
+"%PYTHON%" -m pip download --only-binary=:all: --no-deps --dest "%ORT_WHEEL_DIR%" "onnxruntime-directml>=1.17" --disable-pip-version-check --no-input
+if errorlevel 1 goto :installfail
 "%PYTHON%" -m pip uninstall -y onnxruntime onnxruntime-gpu onnxruntime-directml
-"%PYTHON%" -m pip install --upgrade "%APP_DIR%[directml]" --disable-pip-version-check --no-input --progress-bar on --log "%INSTALL_DIR%\logs\directml_install.log"
+if errorlevel 1 goto :installfail
+"%PYTHON%" -m pip install --no-index --find-links "%ORT_WHEEL_DIR%" --no-deps "onnxruntime-directml>=1.17"
+if errorlevel 1 goto :installfail
+"%PYTHON%" -m pip install "%APP_DIR%[directml]" --disable-pip-version-check --no-input --progress-bar on --log "%INSTALL_DIR%\logs\directml_install.log"
 if errorlevel 1 goto :installfail
 "%PYTHON%" -m pip check
 if errorlevel 1 goto :installfail

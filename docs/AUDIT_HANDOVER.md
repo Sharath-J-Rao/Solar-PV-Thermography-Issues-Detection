@@ -80,3 +80,5 @@ Hosted/desktop data continuity: hosted run_api now prioritizes DRONETHERMO_DATA 
 S-02: Windows directory and source-copy checks now permit documented Cloud Files reparse tags only, reject other reparse tags, and apply consistent checks to saved/preferred/fallback directories. Source marker reuse remains conservative. Windows runtime validation pending; hosted root restrictions unchanged. Next S-03.
 
 S-03 partial: saved Python executable path now UTF-8 without BOM, Program Files discovery includes Python 3.12/3.13, launcher rotates application.log at startup above 10 MiB retaining one backup. CMD Unicode decoding and continuous log rotation remain unverified; ONNX transactional switching and LightGlue pin pending. No tests run.
+
+S-03 follow-up: CUDA and DirectML switchers pre-download target wheel before uninstalling existing providers, then install from staged wheel directory. Download failure preserves existing environment. Post-uninstall installation failure rollback remains pending; no runtime tests.

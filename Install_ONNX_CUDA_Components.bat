@@ -42,9 +42,17 @@ echo TensorRT is NOT installed by this script and remains a separate optional fu
 echo Confirm a compatible NVIDIA driver and CUDA/cuDNN runtime environment is present.
 choice /C YN /M "Install NVIDIA CUDA ONNX Runtime"
 if errorlevel 2 exit /b 0
+rem Download the compatible replacement wheel before changing the environment.
+set "ORT_WHEEL_DIR=%PIP_CACHE_DIR%\onnxruntime-gpu-staging"
+if not exist "%ORT_WHEEL_DIR%" mkdir "%ORT_WHEEL_DIR%"
+"%PYTHON%" -m pip download --only-binary=:all: --no-deps --dest "%ORT_WHEEL_DIR%" "onnxruntime-gpu>=1.17" --disable-pip-version-check --no-input
+if errorlevel 1 goto :installfail
 "%PYTHON%" -m pip uninstall -y onnxruntime onnxruntime-gpu onnxruntime-directml
 if errorlevel 1 goto :installfail
-"%PYTHON%" -m pip install --upgrade "%APP_DIR%[cuda]" --disable-pip-version-check --no-input --progress-bar on --log "%INSTALL_DIR%\logs\cuda_install.log"
+"%PYTHON%" -m pip install --no-index --find-links "%ORT_WHEEL_DIR%" --no-deps "onnxruntime-gpu>=1.17"
+if errorlevel 1 goto :installfail
+if errorlevel 1 goto :installfail
+"%PYTHON%" -m pip install "%APP_DIR%[cuda]" --disable-pip-version-check --no-input --progress-bar on --log "%INSTALL_DIR%\logs\cuda_install.log"
 if errorlevel 1 goto :installfail
 "%PYTHON%" -m pip check
 if errorlevel 1 goto :installfail
