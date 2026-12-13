@@ -10,7 +10,7 @@ set "STATE_FILE=%VERSION_STATE_DIR%\installation_path.txt"
 set "LEGACY_STATE_FILE=%STATE_DIR%\installation_path.txt"
 if not exist "%VERSION_STATE_DIR%" mkdir "%VERSION_STATE_DIR%" >nul 2>nul
 set "RESOLVED_PATH_FILE=%TEMP%\solarpv_vector_path_%RANDOM%_%RANDOM%.txt"
-powershell -NoProfile -ExecutionPolicy Bypass -File "%APP_ROOT%\Resolve_Application_Folder.ps1" -StateDir "%STATE_DIR%" -VersionStateFile "%STATE_FILE%" -LegacyStateFile "%LEGACY_STATE_FILE%" -DefaultPath "D:\Sharath(DONT DELETE)\Solar PV Thermography Detection\Files" -AdjacentPath "%APP_ROOT%\..\SolarPV_Thermography_AI" -OutputFile "%RESOLVED_PATH_FILE%"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%APP_ROOT%\Resolve_Application_Folder.ps1" -StateDir "%STATE_DIR%" -VersionStateFile "%STATE_FILE%" -LegacyStateFile "%LEGACY_STATE_FILE%" -DefaultPath "%LOCALAPPDATA%\SolarPV_Thermography_AI" -AdjacentPath "%APP_ROOT%\..\SolarPV_Thermography_AI" -OutputFile "%RESOLVED_PATH_FILE%"
 if errorlevel 1 goto :pathfail
 if not exist "%RESOLVED_PATH_FILE%" goto :pathfail
 set /p "INSTALL_DIR="<"%RESOLVED_PATH_FILE%"

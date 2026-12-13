@@ -66,3 +66,5 @@ F-03 implemented: native tile viewer 384-entry LRU cache, stale callback identit
 F-06 partial: restored missing layers/lock SVG symbols and responsive grid/check CSS. Remaining stale copy and polygon guards require targeted inspection. Retain 640x512 default. No runtime tests run.
 
 F-06 follow-up: corrected dataset and annotation UI defaults/copy to 640x512, guarded empty polygon label and selected overlay rendering. Runtime tests pending; other malformed polygon paths not verified.
+
+S-01 implemented: all seven Windows BAT launchers/installers use %LOCALAPPDATA%\SolarPV_Thermography_AI instead of a personal D: path. Existing saved-folder precedence and ZIP-adjacent fallback unchanged. No runtime tests run. Next S-02.

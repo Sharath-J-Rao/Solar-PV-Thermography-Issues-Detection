@@ -20,7 +20,7 @@ set "SOLARPV_SHARED_STATE_DIR=%STATE_DIR%"
 if not exist "%VERSION_STATE_DIR%" mkdir "%VERSION_STATE_DIR%" >nul 2>nul
 
 set "RESOLVED_PATH_FILE=%TEMP%\solarpv_path_%RANDOM%_%RANDOM%.txt"
-powershell -NoProfile -ExecutionPolicy Bypass -File "%APP_ROOT%\Resolve_Application_Folder.ps1" -StateDir "%STATE_DIR%" -VersionStateFile "%STATE_FILE%" -LegacyStateFile "%LEGACY_STATE_FILE%" -DefaultPath "D:\Sharath(DONT DELETE)\Solar PV Thermography Detection\Files" -AdjacentPath "%APP_ROOT%\..\SolarPV_Thermography_AI" -OutputFile "%RESOLVED_PATH_FILE%"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%APP_ROOT%\Resolve_Application_Folder.ps1" -StateDir "%STATE_DIR%" -VersionStateFile "%STATE_FILE%" -LegacyStateFile "%LEGACY_STATE_FILE%" -DefaultPath "%LOCALAPPDATA%\SolarPV_Thermography_AI" -AdjacentPath "%APP_ROOT%\..\SolarPV_Thermography_AI" -OutputFile "%RESOLVED_PATH_FILE%"
 if errorlevel 1 goto :folderfail
 if not exist "%RESOLVED_PATH_FILE%" goto :folderfail
 set /p "INSTALL_DIR="<"%RESOLVED_PATH_FILE%"
@@ -135,7 +135,7 @@ exit /b 0
 echo.
 echo ERROR: Could not resolve or create the permanent application folder.
 echo Check the path resolver log under: %STATE_DIR%\path_resolution.log
-echo Preferred location: D:\Sharath(DONT DELETE)\Solar PV Thermography Detection\Files
+echo Preferred location: %LOCALAPPDATA%\SolarPV_Thermography_AI
 echo If unavailable, the installer uses a sibling SolarPV_Thermography_AI folder beside the extracted ZIP folder.
 pause
 exit /b 1
