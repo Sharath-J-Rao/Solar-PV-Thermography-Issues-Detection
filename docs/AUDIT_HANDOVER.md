@@ -192,3 +192,6 @@ M-05.9 restart recovery/cancellation follow-up: retained-worker reaper now retir
 
 
 M-05.9 restart-recovery correction: list_active_worker_jobs previously filtered out every job with dispatch_owner, which meant the API restart reaper could never observe independently claimed inference workers despite the reaper's owner-aware retirement branch. It now includes claimed workers and exposes dispatch_owner in the lightweight record; the reaper can therefore retain a matching live process or call interrupt_worker_claim only after process identity loss. Commit: 9b5401c41901d2998ede56ce0215d3f63b958b2e. No tests run or edited.
+
+
+M-05.9 correction: fixed a malformed literal backslash-n sequence in the owner-aware _job_update callback in inference_job_runner.py; it is now a valid multiline Python lambda expression. Also exposed claimed inference jobs in list_active_worker_jobs so the API restart reaper can observe and retire them after process identity loss. Commits: 9b5401c41901d2998ede56ce0215d3f63b958b2e and d0b275b01092ac91d32a218b4afa1765fd7c691e. Tests remain unexecuted and unmodified.
