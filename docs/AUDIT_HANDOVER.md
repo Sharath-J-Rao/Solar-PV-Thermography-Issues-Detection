@@ -237,3 +237,6 @@ F-03 closure follow-up: native dialog close event (including Escape) now invokes
 
 
 F-01 download follow-up: remove direct unauthenticated anchor fallback from downloadProtected so fresh hosted sessions prompt/retry via fetchWithHostedAuth. Desktop downloads now also buffer the response as a Blob, which increases memory use for large ZIPs; streaming download design remains pending. Commit d549ff0db3963a0d96514df354bc01622d35a56c. CI validation pending; no test files modified.
+
+
+F-01/F-02/F-03 adjacent verification: authenticated fetch previously converted AbortError to server connectivity failure and could retry after cancellation during token entry. Preserve cancellation errors and check signal before authentication retry. Shared token prompt itself is not cancelled. Commit 08a981df8dec1b0279849ebbb796b7808413bb67. CI pending; no test files modified.
