@@ -3,6 +3,7 @@ import csv
 import io
 import hashlib
 import secrets
+import re
 import threading
 import time
 from typing import Any, Callable
@@ -20,7 +21,7 @@ def build_router(*, settings: SettingsStore,
                  resolve_configured_runs_dir: Callable[[str | None], Any]) -> APIRouter:
     """Build read-only training metrics routes over existing application state."""
     router = APIRouter()
-    shares: dict[str, tuple[Path, float]] = {}
+    shares: dict[str, tuple[Path, float, tuple[int, int]]] = {}
     share_lock = threading.Lock()
 
     def resolve_run(run_name: str):
@@ -40,14 +41,15 @@ def build_router(*, settings: SettingsStore,
         candidate = resolve_run(run_name)
         token = secrets.token_urlsafe(32)
         digest = hashlib.sha256(token.encode()).hexdigest()
-        now = time.time()
+        identity = candidate.stat()
+        now = time.monotonic()
         with share_lock:
-            for key, (_, expiry) in list(shares.items()):
+            for key, (_, expiry, _) in list(shares.items()):
                 if expiry <= now:
                     shares.pop(key, None)
             if len(shares) >= 128:
                 raise HTTPException(status_code=429, detail='Too many active metrics links')
-            shares[digest] = (candidate, now + 3600)
+            shares[digest] = (candidate, now + 3600, (identity.st_dev, identity.st_ino))
         return {'path': '/shared-metrics/' + token, 'share_id': digest, 'expires_in': 3600}
 
     @router.delete('/api/v1/train/metrics/share/{share_id}')
@@ -59,21 +61,26 @@ def build_router(*, settings: SettingsStore,
     @router.get('/shared-metrics/{token}', include_in_schema=False)
     def shared_metrics(token: str, format: str = Query('json', pattern='^(json|csv)$')):
         from ..training import TrainingDataError, read_run_metrics
-        if len(token) != 43:
+        if not re.fullmatch(r'[A-Za-z0-9_-]{43}', token):
             raise HTTPException(status_code=404, detail='Metrics link unavailable')
         digest = hashlib.sha256(token.encode()).hexdigest()
         with share_lock:
             entry = shares.get(digest)
-            if not entry or entry[1] <= time.time():
+            if not entry or entry[1] <= time.monotonic():
                 shares.pop(digest, None)
                 raise HTTPException(status_code=404, detail='Metrics link unavailable')
         try:
             candidate = resolve_run(entry[0].name)
-            if candidate != entry[0]:
+            identity = candidate.stat()
+            if candidate != entry[0] or (identity.st_dev, identity.st_ino) != entry[2]:
                 raise HTTPException(status_code=404, detail='Metrics link unavailable')
             metrics = read_run_metrics(candidate)
         except (TrainingDataError, OSError, HTTPException) as exc:
             raise HTTPException(status_code=404, detail='Metrics unavailable') from exc
+        # Recheck revocation and expiry after potentially slow disk reads.
+        with share_lock:
+            if shares.get(digest) != entry or entry[1] <= time.monotonic():
+                raise HTTPException(status_code=404, detail='Metrics link unavailable')
         snapshot = get_training_snapshot()
         status = snapshot.get('status') if snapshot.get('run_dir') and Path(snapshot['run_dir']).resolve() == entry[0] else None
         # Explicit allowlist: never export metadata, filesystem paths or job controls.
@@ -85,7 +92,7 @@ def build_router(*, settings: SettingsStore,
             writer = csv.writer(buffer)
             columns = payload['columns']
             # Guard spreadsheet formula injection from externally edited CSV headers.
-            writer.writerow(["'" + key if key.startswith(('=', '+', '-', '@', '\t', '\r')) else key for key in columns])
+            writer.writerow(["'" + key if (key.lstrip().startswith(('=', '+', '-', '@')) or key.startswith(('\t', '\r', '\n'))) else key for key in columns])
             writer.writerows([row.get(key) for key in columns] for row in payload['rows'])
             headers['Content-Disposition'] = 'attachment; filename="training_metrics.csv"'
             return Response(buffer.getvalue(), media_type='text/csv', headers=headers)
