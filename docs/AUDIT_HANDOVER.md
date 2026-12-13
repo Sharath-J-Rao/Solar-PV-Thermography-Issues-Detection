@@ -387,3 +387,6 @@ F-04 Detect & Review OBB rotation added: ±5° controls rotate model detections 
 F-06 connected geometry guards: review canvas skips malformed polygons, OBB handles render only for four-corner geometry, invalid selection/initial zoom is guarded, and visible-page snapshots no longer throw while copying malformed polygon records. Commits 9d40e74e8a924dec0c8e7c1b9bdd80a0c34592ea, 8875a068a0736d2a390cbe04dfab725f43cfcdf6 and e745553572349f297ee75cd3735fbc31ce04d4eb. No tests or browser runtime executed.
 
 Testing checkpoint: 11/50 since the F-04 history-selector baseline (was 8/50). Do not run or modify tests before 50. F-02 raw-folder browser upload/grouping remains pending; CSV/TXT/XML/XMP calibration sidecar upload is implemented. Runtime acceptance remains distinct from source implementation.
+
+
+F-05 Co-Pilot start_detection approval now switches to Detect & Review, monitors durable SSE events on desktop with authenticated status-poll fallback for hosted/disconnected sessions, then reopens the completed result through the existing historical-run selector workflow. Non-completed terminal states are reported; no existing unsaved review is overwritten. Commit 8563c3edeb420997bdf35dc6f7663910df4723ae. No browser runtime or tests executed. Testing checkpoint: 12/50.
