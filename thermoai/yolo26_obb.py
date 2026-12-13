@@ -502,6 +502,11 @@ class YOLO26OBBAdapter:
             target = Path(output_path)
             if target.exists() or target.is_symlink():
                 raise FileExistsError(f"Refusing to overwrite existing ONNX export: {target}")
+        # Reject existing destinations before invoking the upstream exporter.
+        if output_path is not None:
+            requested = Path(output_path)
+            if requested.exists() or requested.is_symlink():
+                raise FileExistsError(f"Refusing to overwrite existing ONNX export: {requested}")
         exported = Path(
             self.model.export(
                 format="onnx",
