@@ -36,7 +36,62 @@ if (-not (Test-Path -LiteralPath $source -PathType Container)) { throw "Source r
 if (-not (Test-Path -LiteralPath $appHomePath -PathType Container)) { throw "Permanent application folder does not exist: $appHomePath" }
 Assert-RealDirectory $source 'ZIP source folder'
 Assert-RealDirectory $appHomePath 'Permanent application folder'
-if ($AppVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$') { throw "Invalid application version: $AppVersion" }
+if ($AppVersion -notmatch '^[0-9]+(?:\.[0-9]+){3,4} { throw "Invalid application version: $AppVersion" }
+$appParent = Join-Path $appHomePath 'app'
+if (-not (Test-Path -LiteralPath $appParent)) { New-Item -ItemType Directory -Path $appParent -Force | Out-Null }
+Assert-RealDirectory $appParent 'Permanent application source parent'
+$destination = Join-Path $appParent $AppVersion
+if (Test-Path -LiteralPath $destination) {
+    Assert-RealDirectory $destination 'Existing versioned application source'
+}
+$marker = Join-Path $destination 'SOURCE_INSTALL_VERSION.txt'
+if ((Test-Path -LiteralPath $marker -PathType Leaf) -and
+    ((Get-Item -LiteralPath $marker -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0 -and
+    ([System.IO.File]::ReadAllText($marker).Trim() -eq $AppVersion) -and
+    (Test-Path -LiteralPath (Join-Path $destination 'pyproject.toml') -PathType Leaf) -and
+    (Test-Path -LiteralPath (Join-Path $destination 'run_api.py') -PathType Leaf)) {
+    $resolved = $destination
+} else {
+    $token = [Guid]::NewGuid().ToString('N')
+    $staging = Join-Path $appParent (".stage-" + $AppVersion + "-" + $token)
+    $backup = Join-Path $appParent (".old-" + $AppVersion + "-" + $token)
+    $excludedDirectories = @(
+        '.git', '.venv', 'venv', '__pycache__', '.pytest_cache', '.mypy_cache',
+        '.ruff_cache', 'node_modules', 'app', 'data', 'datasets', 'models', 'runs',
+        'logs', 'cache', 'temp', 'tmp', 'output', 'outputs', 'test-results'
+    )
+    try {
+        Copy-SourceTree -From $source -To $staging
+        foreach ($required in @('pyproject.toml', 'run_api.py', 'deployment_preflight.py', 'thermoai')) {
+            if (-not (Test-Path -LiteralPath (Join-Path $staging $required))) {
+                throw "The staged application source is incomplete; missing $required."
+            }
+        }
+        [System.IO.File]::WriteAllText((Join-Path $staging 'SOURCE_INSTALL_VERSION.txt'),
+            $AppVersion + [Environment]::NewLine, [System.Text.UTF8Encoding]::new($false))
+        if (Test-Path -LiteralPath $destination) {
+            Assert-RealDirectory $destination 'Existing versioned application source'
+            Move-Item -LiteralPath $destination -Destination $backup
+        }
+        try { Move-Item -LiteralPath $staging -Destination $destination }
+        catch {
+            if (Test-Path -LiteralPath $backup) { Move-Item -LiteralPath $backup -Destination $destination }
+            throw
+        }
+        if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Recurse -Force }
+        $resolved = $destination
+    } catch {
+        if (Test-Path -LiteralPath $staging) { Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue }
+        throw
+    }
+}
+$outputParent = Split-Path -Parent $OutputFile
+if ($outputParent -and -not (Test-Path -LiteralPath $outputParent -PathType Container)) {
+    New-Item -ItemType Directory -Path $outputParent -Force | Out-Null
+}
+[System.IO.File]::WriteAllText($OutputFile, $resolved + [Environment]::NewLine, [System.Text.UTF8Encoding]::new($false))
+Write-Host "Permanent application source: $resolved"
+) { throw "Invalid application version: $AppVersion" }
 $appParent = Join-Path $appHomePath 'app'
 if (-not (Test-Path -LiteralPath $appParent)) { New-Item -ItemType Directory -Path $appParent -Force | Out-Null }
 Assert-RealDirectory $appParent 'Permanent application source parent'
