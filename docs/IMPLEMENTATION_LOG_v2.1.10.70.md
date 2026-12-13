@@ -250,3 +250,6 @@ Section 7.3.6: extracted ONNX export endpoint into routes/onnx_export.py (6435e4
 
 
 Section 7.3.7: extracted live training metrics, training-run listing and historical run metrics endpoints into routes/training_metrics.py (a011952, d384511). Injected existing settings, training snapshot and configured-runs resolver; retained path containment checks and existing response/error contracts. Inspected training live-metrics, installation persistence, API modularization and request-injection tests. Runtime tests and exhaustive frontend caller verification pending.
+
+
+Section 7.3.8: extracted image preview and native-pixel raster tile endpoints into routes/raster_preview.py (57795a8, 111cbd8). Preserved run-linked asset checks, symlink rejection, raster cache ownership, palette nearest-neighbor resampling, tile bounds, response headers and existing route URLs. Inspected API workflow native-tile tests and palette/display parity tests; runtime tests and exhaustive frontend caller verification pending.
