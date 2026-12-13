@@ -240,6 +240,7 @@ class YOLO26OBBAdapter:
                 "the installer to finish successfully, then restart the app."
             ) from exc
 
+        self._legacy_unused_index = False
         if weights is not None:
             w_path = Path(weights)
             if not w_path.is_file():
@@ -259,7 +260,7 @@ class YOLO26OBBAdapter:
             # This release intentionally does not load the retired four-class model profile.
             checkpoint_names = self.class_names
             compatible_legacy = False
-            if allow_legacy_finetune and checkpoint_names != self.class_names_expected:
+            if checkpoint_names != self.class_names_expected:
                 legacy = load_class_map(DEFAULT_CLASSES_PATH.with_name("classes_v1.json"))
                 legacy_names = [legacy.model_by_index[i]["name"] for i in range(len(legacy.model_by_index))]
                 compatible_legacy = (
@@ -267,6 +268,7 @@ class YOLO26OBBAdapter:
                     and self.class_map.hash == load_class_map(DEFAULT_CLASSES_PATH).hash
                     and self.class_map.profile == "solar_pv_qc_full_taxonomy_v2"
                 )
+            self._legacy_unused_index = compatible_legacy
             if checkpoint_names != self.class_names_expected and not compatible_legacy:
                 self.model = None
                 raise YOLO26OBBError(
@@ -350,6 +352,9 @@ class YOLO26OBBAdapter:
             clss = obb.cls.detach().cpu().numpy().astype(int)
             detections: list[OBBDetection] = []
             for (cx, cy, w, h, angle_rad), score, cls_id in zip(xywhr, confs, clss):
+                # The archived taxonomy's unused slot must never become a CB prediction.
+                if getattr(self, "_legacy_unused_index", False) and int(cls_id) == 33:
+                    continue
                 polygon = xywha_to_polygon(float(cx), float(cy), float(w), float(h), float(angle_rad))
                 detections.append(OBBDetection(
                     polygon=tuple((float(x), float(y)) for x, y in polygon),
@@ -399,6 +404,8 @@ class YOLO26OBBAdapter:
             raise YOLO26OBBError(f"Prepared training data failed supervision validation: {exc}") from exc
         if self.model is None:
             self.build_model()
+        if getattr(self, '_legacy_unused_index', False) and overrides.get('resume'):
+            raise YOLO26OBBError('Legacy taxonomy requires fine-tuning, not optimizer resume.')
         kwargs: dict[str, Any] = dict(
             data=str(data_yaml),
             epochs=epochs,
