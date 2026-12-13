@@ -3366,7 +3366,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                                  descriptor: dict[str, Any] | None = None,
                                  error: str | None = None) -> dict[str, Any]:
         """Persist reviewed-ZIP lifecycle without changing the inference job's terminal status."""
-        current = store.get_job_summary(job_id)
+        current = store.get_raw_job_result(job_id)
         if current is None or current.get("kind") != "inference":
             raise StoreError("Inference job disappeared while refreshing its reviewed image ZIP.")
         result = dict(current.get("result") or {})
@@ -3389,7 +3389,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         from .config import load_class_map
         from .export import ExportError, create_image_detection_zip
 
-        job = store.get_job_summary(job_id)
+        job = store.get_raw_job_result(job_id)
         if job is None or job.get("kind") != "inference":
             raise StoreError("Inference job not found.")
         if job.get("status") != "completed" or not isinstance(job.get("result"), dict):
@@ -3487,7 +3487,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             "file_size_bytes": archive_result["file_size_bytes"],
             "reviewed": True, "excluded_detection_count": excluded_count,
         }
-        latest = store.get_job_summary(job_id)
+        latest = store.get_raw_job_result(job_id)
         if latest is None:
             raise StoreError("Inference job disappeared before reviewed ZIP completion could be recorded.")
         latest_result = dict(latest.get("result") or {})
@@ -3520,7 +3520,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
     @app.post("/api/v1/detect/{job_id}/refresh-image-zip", status_code=202)
     def refresh_reviewed_image_detection_zip(job_id: str) -> dict[str, Any]:
         """Queue an updated reviewed-image ZIP and return immediately."""
-        job = store.get_job_summary(job_id)
+        job = store.get_raw_job_result(job_id)
         if job is None or job.get("kind") != "inference":
             raise HTTPException(status_code=404, detail="Inference job not found.")
         if job.get("status") != "completed" or not isinstance(job.get("result"), dict):

@@ -1602,6 +1602,26 @@ class SQLiteStore:
             "ended_at": row["ended_at"],
         }
 
+    def get_raw_job_result(self, job_id: str) -> dict[str, Any] | None:
+        """Load stored job metadata without sanitizing server-only inference fields.
+
+        Unlike get_job(), this does not hydrate potentially thousands of detection
+        rows. Internal export workflows use it to preserve their source evidence.
+        """
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT id,run_id,project_id,kind,status,progress_json,result_json "
+                "FROM jobs WHERE id=?", (job_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "job_id": row["id"], "run_id": row["run_id"],
+            "project_id": row["project_id"], "kind": row["kind"],
+            "status": row["status"], "progress": _load(row["progress_json"], {}),
+            "result": _load(row["result_json"]),
+        }
+
     def get_job_summary(self, job_id: str) -> dict[str, Any] | None:
         """Return a browser-safe job summary without hydrating detection geometry arrays."""
         with self.connect() as conn:

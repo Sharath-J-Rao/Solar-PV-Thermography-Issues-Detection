@@ -40,3 +40,10 @@ This log is maintained in the repository and the key entries are also reported i
 - **B-02:** Pre-existing fix verified in `thermoai/inference.py` (lines 742–793): reader handle cleanup is in the outer `finally` after the `ThreadPoolExecutor` context exits. Do **not** repeat this fix. The separate 0.5-second producer join cancellation behavior remains a review item.
 - **B-03:** Pre-existing fix verified in `thermoai/defect_stitching.py`: `_can_stitch` computes major-axis lateral offset and rejects cross-track offsets above 0.35 of the minimum short side. Do **not** repeat.
 - **No implementation increment** for pre-existing fixes; next unresolved audited defect is B-04.
+
+## 2026-12-13 — B-04 reviewed image-ZIP refresh (new implementation 2)
+- **Defect:** Browser-safe `get_job_summary` strips `image_zip_source_root` and `image_detection_assets`, so refresh always rejects with HTTP 409 and status updates can destructively replace full job results.
+- **Fix:** Added `SQLiteStore.get_raw_job_result` selecting only internal job metadata and result JSON, without detection-table hydration or browser sanitization. Switched all four reviewed-ZIP internal job reads to the raw accessor; existing API summary remains sanitized.
+- **Files:** `thermoai/store.py`, `thermoai/api.py`.
+- **Checks:** Static code inspection, no test suite edits or executions under the 10/30 policy.
+- **Next:** B-05 incomplete model-detection rehydration after manual missed issue.
