@@ -142,6 +142,11 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
     deploy_mode = str(os.environ.get("SOLARPV_DEPLOY_MODE", "desktop")).strip().casefold()
     if deploy_mode not in {"desktop", "hosted"}:
         raise RuntimeError("SOLARPV_DEPLOY_MODE must be 'desktop' or 'hosted'.")
+    # Desktop retains its existing Co-Pilot behavior; hosted defaults to opt-in.
+    ai_flag = os.environ.get("SOLARPV_ENABLE_AI_COPILOT", "1" if deploy_mode == "desktop" else "0").strip().lower()
+    if ai_flag not in {"0", "1", "true", "false", "yes", "no", "on", "off"}:
+        raise RuntimeError("SOLARPV_ENABLE_AI_COPILOT must be a boolean (0/1/true/false).")
+    ai_copilot_enabled = ai_flag in {"1", "true", "yes", "on"}
     hosted_data_root = None
     hosted_token = ""
     hosted_allowed_hosts: set[str] = set()
@@ -287,6 +292,11 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                             status_code=400, media_type="application/json")
 
         path = request.url.path
+        # Guard registered AI endpoints as well as attachment upload routes.
+        # A disabled deployment must not execute provider calls or AI actions.
+        if not ai_copilot_enabled and path.startswith("/api/v1/train/ai/"):
+            return Response(content='{"detail":"AI Co-Pilot is disabled for this deployment."}',
+                            status_code=404, media_type="application/json")
         public_health = path in {"/api/v1/health", "/api/v1/healthz", "/api/v1/readyz"}
         if deploy_mode == "hosted" and path.startswith("/api/v1/") and not public_health:
             import hmac
@@ -484,6 +494,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
     app.state.home_dir = app_home
     app.state.database_path = database_path
     app.state.deploy_mode = deploy_mode
+    app.state.ai_copilot_enabled = ai_copilot_enabled
     app.state.data_root = hosted_data_root
     app.state.backup_lock = threading.RLock()
     app.state.inference_processes = {}
@@ -714,7 +725,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
     @app.get("/", response_class=HTMLResponse)
     def index() -> str:
         from .ui import render_ui_html
-        return render_ui_html()
+        return render_ui_html(ai_copilot_enabled=ai_copilot_enabled)
 
     from .routes.maintenance import build_router as build_maintenance_router
     app.include_router(build_maintenance_router(
@@ -778,10 +789,11 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
     from .routes.negative_samples import build_router as build_negative_samples_router
     app.include_router(build_negative_samples_router(negative_sample_store=negative_sample_store))
 
-    from .routes.copilot_support import build_router as build_copilot_support_router
-    app.include_router(build_copilot_support_router(
-        app_home=app_home, sweep_copilot_attachments=sweep_copilot_attachments,
-    ))
+    if ai_copilot_enabled:
+        from .routes.copilot_support import build_router as build_copilot_support_router
+        app.include_router(build_copilot_support_router(
+            app_home=app_home, sweep_copilot_attachments=sweep_copilot_attachments,
+        ))
 
     def build_effective_copilot_ui_context(raw_context: dict[str, str]) -> dict[str, str]:
         """Merge live browser UI selections on top of saved ui_state and settings defaults per key."""
