@@ -30,9 +30,9 @@ def _plain_numbers(value: Any) -> list[float]:
         try:
             number = float(item)
         except (TypeError, ValueError, OverflowError):
+            output.append(float('nan'))
             continue
-        if math.isfinite(number):
-            output.append(number)
+        output.append(number)
     return output
 
 
@@ -41,7 +41,7 @@ def _named_values(names: Any, values: Any, prefix: str) -> dict[str, float]:
     labels = list(names) if isinstance(names, (list, tuple)) else []
     return {
         (str(labels[index]) if index < len(labels) and str(labels[index]).strip() else f"{prefix}_{index + 1}"): number
-        for index, number in enumerate(numbers)
+        for index, number in enumerate(numbers) if math.isfinite(number)
     }
 
 
