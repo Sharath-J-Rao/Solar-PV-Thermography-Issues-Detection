@@ -3295,7 +3295,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         dispatch_owner = uuid.uuid4().hex
         try:
             if not store.claim_worker_job(job_id, dispatch_owner, kind="inference"):
-                raise StoreError("Could not atomically claim this inference job; another accelerator job may be active.")
+                raise HTTPException(status_code=409, detail="Could not atomically claim this inference job; another accelerator job may be active.")
             process = channel.dispatch(job_id, dispatch_owner=dispatch_owner)
             app.state.inference_worker_process = process
         except (OSError, BrokenPipeError) as exc:
@@ -3363,7 +3363,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 try:
                     latest = store.get_job_status(job_id)
                     if latest and latest.get("status") in {"queued", "running"}:
-                        store.update_job(job_id, status="failed", phase="worker_supervision_failed",
+                        store.update_job(job_id, dispatch_owner=dispatch_owner,
+                                         status="failed", phase="worker_supervision_failed",
                                          message="Inference worker supervision failed.",
                                          error={"type": "worker_supervision_failed",
                                                 "log_path": str(worker_log_path)})
