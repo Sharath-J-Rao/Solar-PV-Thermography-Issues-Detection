@@ -4328,7 +4328,12 @@ async function sendVLMChat() {
     showResult(first);
     const candidates = chooseVLMComparisonCandidates(first.tool_results || []);
     let final = first;
-    if (candidates.selected.length) {
+    // Never launch an automatic second analysis after an analysis attempt or proposed action.
+    const analysisAttempted = (first.tool_results || []).some(item => item.tool === 'analyze_detection_patterns');
+    const hasPendingActions = (first.pending_actions || []).length > 0;
+    // The first response may be a clarification or a list-only answer; respect it.
+    // Further visual comparison is initiated by the operator through the same chat.
+    if (candidates.selected.length && !analysisAttempted && !hasPendingActions && first.requires_visual_followup === true) {
       $('vlmStatus').textContent = 'Comparing ' + candidates.selected.length + ' representative crops across issue classes (maximum 100 per pass)…';
       const patterns = (first.tool_results || []).find(item => item.tool === 'list_visual_patterns' && item.result);
       const patternSummary = patterns && patterns.result && Array.isArray(patterns.result.patterns)
