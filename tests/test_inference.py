@@ -148,3 +148,49 @@ def test_pose_view_weight_is_imported_for_hybrid_raw_frame_registration():
     polygon = [[40, 40], [60, 40], [60, 60], [40, 60]]
     assert pose_view_weight(0.0, polygon, 100, 100) == 1.0
     assert pose_view_weight(None, polygon, 100, 100) is None
+
+
+def test_anomaly_output_copies_to_run_directory_for_sibling_and_managed_modes(tmp_path: Path) -> None:
+    raw_root = tmp_path / "source"
+    raw_root.mkdir()
+    image_path = raw_root / "frame.tif"
+    _write_rgb_geotiff(image_path, width=64, height=64)
+    polygon = tuple((float(x), float(y)) for x, y in xywha_to_polygon(32, 32, 12, 12, 0))
+    pipeline = InferencePipeline(lambda _image: [OBBDetection(polygon=polygon, confidence=0.9, class_index=0)])
+
+    sibling = tmp_path / "images detected with anomaly"
+    result, report = pipeline.run_standalone_batch(
+        [image_path], batch_id="sibling", source_root=raw_root, anomaly_output_folder=sibling
+    )
+    assert report["anomaly_image_count"] == 1
+    assert result[0].anomaly_copy_error is None
+    assert Path(result[0].anomaly_copy_path).read_bytes() == image_path.read_bytes()
+    assert Path(result[0].anomaly_copy_path).parent.parent == sibling
+
+    managed = tmp_path / "application" / "images detected with anomaly"
+    result, report = pipeline.run_standalone_batch(
+        [image_path], batch_id="managed", source_root=raw_root,
+        anomaly_output_folder=managed, allowed_anomaly_output_root=managed
+    )
+    assert report["anomaly_image_count"] == 1
+    assert Path(result[0].anomaly_copy_path).read_bytes() == image_path.read_bytes()
+    assert Path(result[0].anomaly_copy_path).parent.parent == managed
+
+
+def test_unapproved_anomaly_copy_destination_is_rejected(tmp_path: Path) -> None:
+    from thermoai.inference import InferenceError
+
+    root = tmp_path / "source"
+    root.mkdir()
+    path = root / "frame.tif"
+    _write_rgb_geotiff(path, width=64, height=64)
+    other = tmp_path / "unapproved" / "images detected with anomaly"
+    pipeline = InferencePipeline(lambda _image: [])
+    try:
+        pipeline.run_standalone_batch(
+            [path], batch_id="deny", source_root=root, anomaly_output_folder=other
+        )
+    except InferenceError:
+        pass
+    else:
+        raise AssertionError("Unapproved anomaly output folder must be rejected")
