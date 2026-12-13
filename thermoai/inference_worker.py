@@ -41,7 +41,7 @@ def _cleanup_cancel_path(cancel_path: Path) -> None:
         logging.warning("Could not remove inference cancellation marker %s", cancel_path, exc_info=True)
 
 
-def execute_one_job(runtime: Any, job_id: str) -> int:
+def execute_one_job(runtime: Any, job_id: str, dispatch_owner: str | None = None) -> int:
     """Execute one persisted job and leave the runtime/model cache available for reuse."""
     if not _JOB_ID_RE.fullmatch(str(job_id)):
         logging.error("Ignoring invalid inference job id received by worker: %r", job_id)
@@ -51,15 +51,19 @@ def execute_one_job(runtime: Any, job_id: str) -> int:
     store = runtime.state.store
     try:
         item = store.get_job(job_id)
-        if item and (item.get("progress") or {}).get("dispatch_owner"):
-            logging.error("Legacy worker cannot execute independently claimed job %s", job_id)
+        persisted_owner = str((item or {}).get("progress", {}).get("dispatch_owner") or "")
+        if persisted_owner and (not dispatch_owner or dispatch_owner != persisted_owner):
+            logging.error("Worker does not own independently claimed job %s", job_id)
+            return 2
+        if dispatch_owner and dispatch_owner != persisted_owner:
+            logging.error("Dispatch owner does not match job %s", job_id)
             return 2
         cancel_path = _get_cancel_path(runtime, job_id)
         executor = getattr(runtime.state, "execute_persisted_inference_job", None)
         if not callable(executor):
             raise RuntimeError("The headless runtime did not expose the inference execution handler.")
         logging.info("Starting persisted inference job %s (pid=%s)", job_id, os.getpid())
-        executor(job_id)
+        executor(job_id, dispatch_owner=dispatch_owner) if dispatch_owner else executor(job_id)
         latest = store.get_job_status(job_id)
         if latest and latest.get("status") in {"queued", "running"}:
             # A successful Python return without a terminal DB state is not a
@@ -72,6 +76,7 @@ def execute_one_job(runtime: Any, job_id: str) -> int:
                 message=("Inference worker stopped after a cancellation request." if cancelling else
                          "Inference execution returned without recording a terminal job state."),
                 error=None if cancelling else {"type": "WorkerIncomplete", "pid": os.getpid()},
+                **({"dispatch_owner": dispatch_owner} if dispatch_owner else {}),
             )
             latest = store.get_job_status(job_id)
         status = str((latest or {}).get("status", "unknown"))
@@ -87,8 +92,8 @@ def execute_one_job(runtime: Any, job_id: str) -> int:
             from .inference import InferenceCancelled
 
             item = store.get_job(job_id)
-            if (item and not (item.get("progress") or {}).get("dispatch_owner")
-                    and item.get("status") in {"queued", "running", "cancelling"}):
+            if (item and item.get("status") in {"queued", "running", "cancelling"}
+                    and str((item.get("progress") or {}).get("dispatch_owner") or "") == str(dispatch_owner or "")):
                 cancel_requested = bool(cancel_path and cancel_path.is_file())
                 cancelled = cancel_requested and isinstance(exc, (KeyboardInterrupt, InferenceCancelled))
                 store.update_job(
@@ -99,6 +104,7 @@ def execute_one_job(runtime: Any, job_id: str) -> int:
                              "Inference worker terminated this job unexpectedly."),
                     error={"type": "cancelled" if cancelled else type(exc).__name__,
                            "message": str(exc), "pid": os.getpid()},
+                    **({"dispatch_owner": dispatch_owner} if dispatch_owner else {}),
                 )
         except Exception:
             logging.exception("Could not persist inference worker failure for job %s", job_id)
@@ -151,12 +157,14 @@ def serve(runtime: Any, input_stream=None) -> int:
     logging.info("Persistent headless inference worker ready (pid=%s)", os.getpid())
     try:
         for line in stream:
-            job_id = line.strip()
-            if not job_id:
+            command = line.strip()
+            if not command:
                 continue
-            if job_id == "__stop__":
+            if command == "__stop__":
                 break
-            execute_one_job(runtime, job_id)
+            parts = command.split(None, 1)
+            job_id, owner = parts[0], (parts[1] if len(parts) == 2 else None)
+            execute_one_job(runtime, job_id, dispatch_owner=owner)
         logging.info("Persistent inference worker received EOF/stop; shutting down (pid=%s)", os.getpid())
         return 0
     except Exception:
@@ -171,7 +179,8 @@ def main() -> int:
     parser.add_argument("--database", required=True)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--job-id", help="Execute one persisted job and exit (compatibility mode)")
-    mode.add_argument("--serve", action="store_true", help="Read job ids from stdin and reuse the runtime")
+    mode.add_argument("--serve", action="store_true", help="Read job ids and optional owner tokens from stdin")
+    parser.add_argument("--dispatch-owner", help="Exact persisted dispatch owner for a claimed single job")
     args = parser.parse_args()
 
     from .worker_runtime import create_inference_runtime
@@ -180,7 +189,7 @@ def main() -> int:
     if args.serve:
         return serve(runtime)
     try:
-        return execute_one_job(runtime, args.job_id)
+        return execute_one_job(runtime, args.job_id, dispatch_owner=args.dispatch_owner)
     finally:
         _shutdown_runtime(runtime)
 
