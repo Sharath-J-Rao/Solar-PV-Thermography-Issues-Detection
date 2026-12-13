@@ -442,12 +442,8 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
     manifest = _validate_archive(archive_file)
     evidence_members = [name for name in manifest["files"] if _EVIDENCE_MEMBER.fullmatch(name)]
     includes_vlm_memory = VLM_DB_NAME in manifest["files"]
-    managed_relative_names = [DB_NAME, *CONFIG_NAMES, *([VLM_DB_NAME] if includes_vlm_memory else []), *evidence_members]
-    managed_paths = [
-        Path(store.path), *(home / name for name in CONFIG_NAMES),
-        *([home / VLM_DB_NAME] if includes_vlm_memory else []),
-        *(home / name for name in evidence_members),
-    ]
+    managed_relative_names = [*CONFIG_NAMES, *([VLM_DB_NAME] if includes_vlm_memory else []), *evidence_members]
+    managed_paths = [Path(store.path), *(home / name for name in managed_relative_names)]
     for managed_path in managed_paths:
         try:
             managed_path.absolute().relative_to(home)
