@@ -542,6 +542,15 @@ def execute_training_job(
             )
         epochs = request.epochs or int(over.get("epochs", saved["Epochs"]))
         batch = request.batch or int(over.get("batch", saved["Batch"]))
+        # Auto workers must fit at least one queued batch per worker in host RAM.
+        # Reserve half the input budget for validation and other loader buffers.
+        if saved.get("AutoWorkers", True) and effective_workers > 0:
+            from .training_performance import available_host_memory_bytes
+            available_ram = available_host_memory_bytes()
+            if available_ram is not None:
+                queue_budget = min(1024**3, max(0, available_ram // 20))
+                batch_bytes = max(1, batch * request.imgsz_h * request.imgsz_w * 6)
+                effective_workers = min(effective_workers, queue_budget // batch_bytes)
         over.pop("epochs", None)
         over.pop("batch", None)
 
