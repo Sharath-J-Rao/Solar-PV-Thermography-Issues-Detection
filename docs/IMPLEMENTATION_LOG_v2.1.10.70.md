@@ -194,3 +194,6 @@ M-04 (4/50): Make Dataset UI now exposes optional grayscale mirror for single an
 
 
 M-04 (5/50): grayscale mirror checks destination volume capacity before staging, estimates re-encoded image size from dimensions, includes overhead and 64 MiB reserve, rechecks free space per file. Existing unchanged mirrors skip budgeting; staging cleanup retained. Estimate conservative, not a disk reservation; existing dataset builder rolls back newly created original if requested mirror fails. No tests run or edited.
+
+
+B-16 (6/50): annotated JPEG renderer now rejects dimensions above libjpeg's 65,500-pixel per-axis limit before full raster read and embedded metadata extraction. No resizing or coordinate changes; oversized source export fails explicitly. Large pixel-count memory budgeting and tiled JPEG export remain separate. No tests run or edited.

@@ -421,10 +421,18 @@ def _render_annotated_image(
     except ImportError as exc:
         raise ExportError("Pillow and the image-ingestion dependencies are required for annotated image export.") from exc
 
-    source_metadata = _read_embedded_image_metadata(source_path)
     info = inspect_asset(source_path, calculate_hash=False)
     if info.width <= 0 or info.height <= 0:
         raise ExportError(f"Cannot annotate an image with invalid dimensions: {source_path.name}.")
+    # libjpeg limits each dimension to 65,500 pixels. Reject before allocating
+    # a full raster or reading embedded metadata; never silently resize OBBs.
+    if max(info.width, info.height) > 65_500:
+        raise ExportError(
+            f"Cannot export {source_path.name} as a full-resolution annotated JPEG "
+            f"({info.width} x {info.height} pixels): JPEG supports at most 65,500 "
+            "pixels per dimension. Use smaller source images; the original is unchanged."
+        )
+    source_metadata = _read_embedded_image_metadata(source_path)
 
     # Use the same asset-wide range and palette conversion as inference; do not
     # stretch each annotation image or tile independently.
