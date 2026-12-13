@@ -210,7 +210,7 @@ def _apply_raster_display_scaling(
 @lru_cache(maxsize=32)
 def _cached_raster_display_profile(
     asset_value: str, mtime_ns: int, ctime_ns: int, size_bytes: int, device_id: int, inode: int,
-    small_file_fingerprint: str,
+    small_file_fingerprint: str, contrast_profile: str,
 ):
     """Cache stable display bands, palette and asset-wide stretch by file identity."""
     try:
@@ -294,14 +294,14 @@ def _cached_raster_display_profile(
                 valid &= (ds.dataset_mask(out_shape=(sample_h, sample_w)) > 0)[None, :, :]
                 if np.any(valid):
                     from .thermal_contrast import estimate_value_range
-                    measured = estimate_value_range(values[valid])
-                    value_range = (float(measured[0]), float(measured[1]))
+                    measured = estimate_value_range(values[valid], contrast_profile)
+                    value_range = measured
                     # Independent stretches are opt-in: thermal colour ratios stay intact.
                     if ds.tags().get("SOLARPV_NORMALIZATION", "").strip().casefold() == "per_band" and len(indexes) == 3:
                         ranges = []
                         for band_values, band_valid in zip(values, valid):
-                            measured = estimate_value_range(band_values[band_valid]) if np.any(band_valid) else (0.0, 0.0)
-                            ranges.append(tuple(float(v) for v in measured))
+                            measured = estimate_value_range(band_values[band_valid], contrast_profile)
+                            ranges.append(measured or (0.0, 0.0))
                         value_range = tuple(ranges)
             except Exception:
                 logging.warning("Could not calculate a raster-wide display range for %s; using local scaling", asset, exc_info=True)
@@ -330,10 +330,11 @@ def get_raster_display_profile(asset: str | Path):
     """Return a cached asset-wide display profile shared by inference, annotation and XYZ tiles."""
     path = Path(asset).expanduser().resolve(strict=True)
     stat = path.stat()
+    from .thermal_contrast import active_profile_name
     fingerprint = _small_raster_profile_fingerprint(path, int(stat.st_size))
     return _cached_raster_display_profile(
         str(path), stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size,
-        int(getattr(stat, "st_dev", 0)), int(getattr(stat, "st_ino", 0)), fingerprint,
+        int(getattr(stat, "st_dev", 0)), int(getattr(stat, "st_ino", 0)), fingerprint, active_profile_name(),
     )
 
 
