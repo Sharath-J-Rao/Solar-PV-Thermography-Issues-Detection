@@ -1,19 +1,13 @@
-# Current status — Solar PV Thermography Detection App 2.1.10.69.4
+# Current status — Solar PV Thermography Detection App 2.1.10.71
 
-## Current baseline
+## Source baseline
 
-- The package baseline is version **2.1.10.69.4**.
-- The uploaded source snapshot is commit `b9cf0c95d846eb4147b23acd98308cfeeddff3d2`.
-- The application retains the current 41-class thermal inference contract, YOLO26-OBB workflow, orthomosaic tiling, raw-image-primary Option 2 workflow, training workflow and Detect & Review persistence.
-- ONNX Runtime provider selection supports automatic CUDA/DirectML/CPU selection; runtime availability does not itself prove accelerator performance or numerical parity.
-- TensorRT is not a standard or optional dependency in the current installer profiles.
+The active code on `main` declares version **2.1.10.71**. It preserves the 41-class thermal taxonomy, four protected masks and their training algorithms, YOLO26-OBB workflows, saved thermal preprocessing defaults, and desktop behavior. M-01 and M-02 are explicitly excluded; P12 and P13 were skipped at user direction.
 
-## Validation boundaries
+Recently committed source work covers F-06 tile-profile preselection, H-01 Docker disk-backed temporary storage, H-02 default automatic ONNX provider selection, H-05 anomaly copy output and conservative retention, P15 bounded resumable upload concurrency, the hosted AI Co-Pilot flag, and historical PDF archiving. Full Windows/Linux/Docker/accelerator acceptance is **not yet certified** on the current head. Do not interpret individual successful commits or earlier CI runs as release acceptance.
 
-Do not interpret historical validation notes as a fresh acceptance run. Real-site precision/recall, Windows clean-machine installation, target GPU throughput, camera-specific metadata handling, hosted concurrent-user load and external MCP interoperability require their respective environments and representative inputs.
-
-The current production audit follow-up is being applied directly to `main`. The active implementation log and validation record are in `docs/IMPLEMENTATION_LOG_v2.1.10.69.4.md` and `docs/VALIDATION_v2.1.10.69.4.md`.
+Current handover: `docs/AUDIT_HANDOVER.md`. Active implementation log: `docs/IMPLEMENTATION_LOG_v2.1.10.70.md`. Active validation must be checked against GitHub Actions at the exact target commit before distributing a ZIP.
 
 ## Historical records
 
-Versioned audit, implementation, gap, progress, roadmap, release-note and validation files are retained under `docs/history/release-logs/`. Archived PDFs are in `docs/history/reference/`. These are retained for provenance, not treated as active instructions.
+Historical release notes and audits remain in `docs/history/release-logs/`. Three bulky audit reference PDFs were preserved in Git branch [archive/audit-pdf-references-2026-12](https://github.com/Sharath-J-Rao/Solar-PV-Thermography-Issues-Detection/tree/archive/audit-pdf-references-2026-12/docs/history/reference) and removed from the active release tree. They remain reference material, not implementation evidence.
