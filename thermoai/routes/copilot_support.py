@@ -9,6 +9,7 @@ from urllib.parse import unquote
 from typing import Any, Callable
 
 from fastapi import APIRouter, HTTPException, Request
+from starlette.requests import ClientDisconnect
 
 from ..filesystem import PathBoundaryError, is_link_or_reparse_point, reject_linked_path_components
 
@@ -40,8 +41,11 @@ def build_router(*, app_home: Path,
         metadata = upload_root / f"{attachment_id}.json"
         total = 0
         maximum = 512 * 1024 * 1024
+        completed = False
+        owned = False
         try:
             with target.open("xb") as stream:
+                owned = True
                 async for chunk in request.stream():
                     total += len(chunk)
                     if total > maximum:
@@ -54,14 +58,19 @@ def build_router(*, app_home: Path,
             metadata.write_text(json.dumps({"id": attachment_id, "name": safe_name,
                                             "suffix": suffix, "size": total,
                                             "created_at": datetime.now(timezone.utc).isoformat()}), encoding="utf-8")
+            completed = True
             return {"attachment_id": attachment_id, "name": safe_name, "size": total, "suffix": suffix}
-        except HTTPException:
-            target.unlink(missing_ok=True)
-            raise
+        except ClientDisconnect as exc:
+            raise HTTPException(status_code=400, detail="Attachment upload disconnected.") from exc
         except OSError as exc:
-            target.unlink(missing_ok=True)
-            metadata.unlink(missing_ok=True)
-            raise HTTPException(status_code=507, detail=f"Could not save this Co-Pilot attachment: {exc}") from exc
+            raise HTTPException(status_code=507, detail="Could not save this Co-Pilot attachment.") from exc
+        finally:
+            if owned and not completed:
+                for partial in (target, metadata):
+                    try:
+                        partial.unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
     @router.delete("/api/v1/train/ai/attachments/{attachment_id}")
     def delete_copilot_attachment(attachment_id: str) -> dict[str, Any]:
