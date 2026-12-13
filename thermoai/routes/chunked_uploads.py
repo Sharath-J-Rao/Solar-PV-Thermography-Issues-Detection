@@ -844,9 +844,9 @@ def build_router(upload_root: str | Path) -> APIRouter:
             reject_linked_path_components(staging, session, label="Upload completion session")
             reject_linked_path_components(root, complete, label="Upload completion directory")
             filename = _safe_filename(str(manifest["filename"]))
-            final_name = f"{upload_id}_{filename}"
-            relative_parent = PurePosixPath(str(manifest.get("relative_path") or "")).parent
-            parent_parts = () if str(relative_parent) == "." else relative_parent.parts
+            relative_value = str(manifest.get("relative_path") or "")
+            relative_parts = PurePosixPath(relative_value).parts if relative_value else ()
+            parent_parts = relative_parts[:-1]
             destination_parent = complete
             for part in parent_parts:
                 destination_parent = destination_parent / part
@@ -856,7 +856,12 @@ def build_router(upload_root: str | Path) -> APIRouter:
                     raise HTTPException(status_code=409, detail="Folder upload destination collides with a non-directory entry.")
                 destination_parent.mkdir(exist_ok=True)
                 reject_linked_path_components(complete, destination_parent, label="Folder upload destination")
+            # Preserve original relative names for folder uploads so image/POS/calibration
+            # basename matching still works. Single-file uploads retain collision-proof IDs.
+            final_name = relative_parts[-1] if relative_parts else f"{upload_id}_{filename}"
             destination = destination_parent / final_name
+            if is_link_or_reparse_point(destination) or destination.exists():
+                raise HTTPException(status_code=409, detail="An uploaded file already exists at this relative folder path; no file was overwritten.")
             temporary = destination_parent / f".{upload_id}.{uuid.uuid4().hex}.partial"
             digest = hashlib.sha256()
             total = 0
