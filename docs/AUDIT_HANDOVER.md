@@ -295,3 +295,6 @@ H-05 follow-up: reject linked ancestors for dataset, Co-Pilot, evidence and revi
 
 ### Manual PDF re-audit follow-up
 B-02 reader cleanup verified after executor shutdown; bounded producer join still needs lifecycle review. B-03 cross-track and component guards present. B-04 four raw-result accessor calls present; B-05 authoritative detection rehydration present, export trace pending. H-03 malformed JSON handling f7304d4 and regression tests 5649dfc; B-01/H-03 headerless JSON guard 427149c and regression c5faa95 preserve explicit raw streaming routes. Runtime results pending. Relative path consumers still require inspection. M-01/M-02 enhancements remain excluded by user direction.
+
+
+Section 7 cleanup: removed unused ONNXRuntimeOBBAdapter.close output-name cache assignment; actual detector-owned cache initialization, reads and cleanup remain intact. Commit 011aeeba19395287d147a9d23dd4e283b0f76769. Static inspection only; tests not executed. Remaining Section 7 items pending reconciliation.
