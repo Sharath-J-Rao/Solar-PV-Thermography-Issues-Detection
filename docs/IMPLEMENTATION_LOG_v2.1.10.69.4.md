@@ -35,3 +35,8 @@ This log is maintained in the repository and the key entries are also reported i
 - **Modified:** `thermoai/api.py`.
 - **Validation:** Static inspection only; per user policy no test suite execution before implementation 10 and no test suite edits before implementation 30.
 - **Next:** Audit B-02 (verify source and existing remediation before coding).
+
+## 2026-12-13 — Audit B-02 and B-03 baseline reconciliation
+- **B-02:** Pre-existing fix verified in `thermoai/inference.py` (lines 742–793): reader handle cleanup is in the outer `finally` after the `ThreadPoolExecutor` context exits. Do **not** repeat this fix. The separate 0.5-second producer join cancellation behavior remains a review item.
+- **B-03:** Pre-existing fix verified in `thermoai/defect_stitching.py`: `_can_stitch` computes major-axis lateral offset and rejects cross-track offsets above 0.35 of the minimum short side. Do **not** repeat.
+- **No implementation increment** for pre-existing fixes; next unresolved audited defect is B-04.

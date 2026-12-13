@@ -13,7 +13,11 @@ Audit: `SolarPV_Complete_Code_Audit_v2.1.10.69.4.pdf` (37 findings; user ChatGPT
 1. B-01: hosted path containment in `thermoai/api.py`. Absolute paths must remain within SOLARPV_DATA_ROOT using existing `resolve_within_root`; reject relative paths in hosted requests; desktop unchanged.
 
 ## Counts
-Completed: 1 / 37. Test runs during this audit sequence: 0. Test-suite modifications: 0.
+New implementations: 1. Audit findings addressed or already fixed: B-01, B-02, B-03. Test runs during this audit sequence: 0. Test-suite modifications: 0.
+
+## Baseline already fixed (do not redo)
+- B-02: raster reader handles are closed after the executor exits in `inference.py`. Cancellation's 0.5s join needs separate consideration.
+- B-03: cross-track collinearity threshold already implemented in `defect_stitching.py`.
 
 ## Next
-B-02: read the audit's exact finding, compare against current source, implement only if still needed; then commit and update this file. Continue at 2/37. Review the latest GitHub head before future edits.
+B-04: read and fix reviewed image-ZIP refresh via raw persisted job results without rehydrating detection rows. Review latest GitHub head first.

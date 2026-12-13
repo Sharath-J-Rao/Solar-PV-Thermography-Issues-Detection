@@ -355,14 +355,18 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 candidate = Path(raw).expanduser()
                 if windows_path.is_absolute() and not candidate.is_absolute():
                     raise ValueError("Windows drive/UNC paths are not accepted by hosted mode.")
-                # Hosted routes resolve relative paths inconsistently. Require
-                # canonical absolute paths to prevent CWD-relative traversal.
-                if not candidate.is_absolute() or windows_path.drive or "\\\\" in raw:
-                    raise ValueError("Hosted filesystem paths must be absolute paths inside SOLARPV_DATA_ROOT.")
-                try:
-                    resolve_within_root(hosted_data_root, candidate, label="Hosted filesystem path")
-                except PathBoundaryError as exc:
-                    raise ValueError("Requested file path is outside SOLARPV_DATA_ROOT.") from exc
+                # Label Inspector treats `root` as a standalone filesystem root,
+                # unlike child paths such as `image` that are resolved beneath it.
+                # Reject relative roots in hosted mode so values like `../../etc`
+                # cannot be resolved against the server process working directory.
+                if key == "root" and not candidate.is_absolute():
+                    raise ValueError("Hosted label/dataset roots must be absolute paths inside SOLARPV_DATA_ROOT.")
+                if candidate.is_absolute():
+                    resolved = candidate.resolve(strict=False)
+                    try:
+                        resolved.relative_to(hosted_data_root)
+                    except ValueError as exc:
+                        raise ValueError("Requested file path is outside SOLARPV_DATA_ROOT.") from exc
 
             def _walk_paths(value: Any, key: str = "") -> None:
                 if isinstance(value, dict):
