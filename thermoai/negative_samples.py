@@ -77,7 +77,8 @@ def _raster_preview(path: Path, max_side: int = 1600) -> tuple[str, int, int, bo
             if high <= low:
                 return np.zeros(values.shape, dtype=np.uint8)
             return np.clip((values - low) * (255.0 / (high - low)), 0, 255).astype(np.uint8)
-        if band_count == 1:
+        if band_count < 3:
+            # Match inference: fewer than three bands use the first as grayscale.
             gray = scale_band(data[0])
             rgb = np.repeat(gray[:, :, None], 3, axis=2)
         else:
@@ -94,7 +95,7 @@ def preview_negative_source(path_value: str) -> dict[str, Any]:
     source = Path(path_value).expanduser().resolve(strict=True)
     if not source.is_file() or source.suffix.lower() not in IMAGE_EXTENSIONS:
         raise ValueError(f"Unsupported or missing image: {source}")
-    if source.suffix.lower() in {".tif", ".tiff"}:
+    if source.suffix.lower() in {".tif", ".tiff", ".btf"}:
         try:
             data_uri, width, height, is_georeferenced = _raster_preview(source)
             return {"preview": data_uri, "width": width, "height": height,
@@ -258,7 +259,7 @@ class NegativeSampleStore:
         saved: list[dict[str, Any]] = []
         georeferenced = False
 
-        if source.suffix.lower() in {".tif", ".tiff"}:
+        if source.suffix.lower() in {".tif", ".tiff", ".btf"}:
             # Raster negatives must use the same global display normalization as
             # positive PNG tiles; raw uint16/float32 TIFFs create a training shortcut.
             from PIL import Image
@@ -324,7 +325,7 @@ class NegativeSampleStore:
             "tiled": len(saved) > 1 or bool(tile_orthomosaic or georeferenced),
             "tile_size": {"width": tile_width, "height": tile_height}, "overlap": float(overlap),
             "georeferenced_source": georeferenced, "saved_images": saved,
-            "source_normalization": "shared_asset_percentile_rgb_uint8" if source.suffix.lower() in {".tif", ".tiff"} else "decoded_rgb_png",
+            "source_normalization": "shared_asset_percentile_rgb_uint8" if source.suffix.lower() in {".tif", ".tiff", ".btf"} else "decoded_rgb_png",
             "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
         manifest_path = self.path.parent / "clipped_samples.json"
