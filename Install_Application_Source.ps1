@@ -31,13 +31,13 @@ function Copy-SourceTree([string]$From, [string]$To) {
     }
 }
 $source = Get-CanonicalPath $SourceRoot
-$home = Get-CanonicalPath $AppHome
+$appHomePath = Get-CanonicalPath $AppHome
 if (-not (Test-Path -LiteralPath $source -PathType Container)) { throw "Source root does not exist: $source" }
-if (-not (Test-Path -LiteralPath $home -PathType Container)) { throw "Permanent application folder does not exist: $home" }
+if (-not (Test-Path -LiteralPath $appHomePath -PathType Container)) { throw "Permanent application folder does not exist: $appHomePath" }
 Assert-RealDirectory $source 'ZIP source folder'
-Assert-RealDirectory $home 'Permanent application folder'
+Assert-RealDirectory $appHomePath 'Permanent application folder'
 if ($AppVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$') { throw "Invalid application version: $AppVersion" }
-$appParent = Join-Path $home 'app'
+$appParent = Join-Path $appHomePath 'app'
 if (-not (Test-Path -LiteralPath $appParent)) { New-Item -ItemType Directory -Path $appParent -Force | Out-Null }
 Assert-RealDirectory $appParent 'Permanent application source parent'
 $destination = Join-Path $appParent $AppVersion
