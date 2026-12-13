@@ -582,7 +582,7 @@ class ONNXRuntimeOBBAdapter:
             raise DetectorError("ONNX image dimensions must be positive.")
         if channels == 3:
             if array.dtype != np.uint8:
-                raise DetectorError("Legacy RGB ONNX input must be normalized uint8 RGB.")
+                raise DetectorError("Legacy RGB ONNX input must be normalized to uint8 RGB.")
         elif (array.dtype != np.float32 or not np.isfinite(array).all()
               or np.any(array < 0.0) or np.any(array > 1.0)):
             raise DetectorError("Multiband ONNX input must be finite float32 data normalized to [0,1].")
