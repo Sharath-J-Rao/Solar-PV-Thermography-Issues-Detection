@@ -81,16 +81,14 @@ def _posix_available_memory_bytes() -> int | None:
 
 def available_host_memory_bytes() -> int | None:
     """Return available RAM, respecting cgroup limits and avoiding required extras."""
-    if os.name != "nt":
-        cgroup_available = _cgroup_available_memory_bytes()
-        if cgroup_available is not None:
-            return cgroup_available
-
+    cgroup_available = _cgroup_available_memory_bytes() if os.name != "nt" else None
     native_available = (
         _windows_available_memory_bytes() if os.name == "nt" else _posix_available_memory_bytes()
     )
-    if native_available is not None:
-        return native_available
+    # Both the container limit and actual host headroom constrain allocations.
+    available = [value for value in (cgroup_available, native_available) if value is not None]
+    if available:
+        return min(available)
 
     # Optional fallback for unusual platforms; psutil is not a required dependency.
     try:
