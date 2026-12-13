@@ -670,7 +670,7 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
 <!-- ================= DETECT & REVIEW ================= -->
 <section id="tab-detection" class="ws" role="tabpanel">
   <div class="toolbar" role="toolbar" aria-label="Detection tools">
-    <div class="grp"><button class="btn primary" id="btnDetect" onclick="runDetection()" title="Run the detector on the selected asset"><svg class="ic"><use href="#i-play"/></svg>Run detection</button><button class="btn danger" id="btnCancelDetection" onclick="cancelDetection()" disabled title="Request a safe stop between inference batches">Cancel detection safely</button><button class="btn" id="btnReopenDetection" onclick="reopenDetection()">Open previous run</button></div>
+    <div class="grp"><button class="btn primary" id="btnDetect" onclick="runDetection()" title="Run the detector on the selected asset"><svg class="ic"><use href="#i-play"/></svg>Run detection</button><button class="btn danger" id="btnCancelDetection" onclick="cancelDetection()" disabled title="Request a safe stop between inference batches">Cancel detection safely</button><select id="previousDetectionJob" aria-label="Previous inference run"><option value="">Select completed run</option></select><button class="btn" onclick="refreshPreviousDetectionJobs()">Refresh runs</button><button class="btn" id="btnReopenDetection" onclick="reopenDetection()">Open previous run</button></div>
     <i class="sep"></i>
     <div class="grp" aria-label="Navigate detections"><button class="btn icon" onclick="stepDet(-1)" title="Previous detection (K / ↑)" aria-label="Previous detection"><svg class="ic"><use href="#i-prev"/></svg></button><button class="btn icon" onclick="stepDet(1)" title="Next detection (J / ↓)" aria-label="Next detection"><svg class="ic"><use href="#i-next"/></svg></button><button class="btn icon" onclick="zoomToSel()" title="Zoom to selected detection (Z)" aria-label="Zoom to selection"><svg class="ic"><use href="#i-target"/></svg></button></div>
     <i class="sep"></i>
@@ -2898,10 +2898,24 @@ async function loadCompletedDetection(job, fallbackRunId = null) {
     await selectDetectionAsset(initialAsset, true);
     return res;
 }
+async function refreshPreviousDetectionJobs() {
+  const select = $('previousDetectionJob');
+  try {
+    if (!aiIntegrationStatus) await loadIntegrationStatus();
+    const project = aiIntegrationStatus?.ai_chat?.default_project_id;
+    if (!project) throw new Error('Default project unavailable.');
+    const jobs = await api('/api/v1/projects/' + encodeURIComponent(project) + '/jobs');
+    const options = (jobs || []).filter(j => ['inference','detection','detect'].includes(j.kind) && j.status === 'completed' && j.id);
+    select.replaceChildren(new Option('Select completed run', ''));
+    options.forEach(j => select.add(new Option(j.id + ' · ' + (j.message || 'Completed inference'), j.id)));
+    if (!options.length) toast('No completed inference jobs found.', 'info');
+  } catch (error) { toast(error.message, 'err'); }
+}
 async function reopenDetection() {
   if (D.running || D.pageBusy) return;
   if (hasPendingDetectionEdits()) { toast('Save pending review edits before opening another run.', 'warn'); return; }
-  const id = window.prompt('Enter the completed inference job ID');
+  const id = $('previousDetectionJob').value.trim();
+  if (!id) { toast('Select a completed inference run first.', 'warn'); return; }
   if (!id || !id.trim()) return;
   D.running = true; $('btnDetect').disabled = true; $('btnReopenDetection').disabled = true;
   try {
