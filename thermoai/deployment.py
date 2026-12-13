@@ -52,7 +52,8 @@ def run_preflight(app_root: str | Path, app_home: str | Path, *, create_director
     required_files = ["run_api.py", "run_training_worker.py", "deployment_preflight.py",
                       "thermoai/api.py", "thermoai/inference_worker.py", "thermoai/training_worker_runtime.py",
                       "thermoai/training_worker_service.py", "thermoai/routes/chunked_uploads.py",
-                      "thermoai/backup.py", "thermoai/diagnostics.py", "config/classes.json", "config/classes_v1.json",
+                      "thermoai/backup.py", "thermoai/diagnostics.py", "thermoai/runtime_acceptance.py",
+                      "config/classes.json", "config/classes_v1.json",
                       "Check_Real_Directory.ps1",
                       "Launch_Solar_PV_Thermography_Detection_App.bat",
                       "Install_Training_Components.bat", "Install_Advanced_Localization_Components.bat",
@@ -212,12 +213,37 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--app-root", default=str(Path(__file__).resolve().parents[1]))
     parser.add_argument("--app-home", default=os.environ.get("DRONETHERMO_DATA") or os.environ.get("SOLARPV_HOME") or str(Path.home() / "SolarPV_Thermography_AI"))
     parser.add_argument("--json", action="store_true", help="Print the machine-readable JSON report")
+    parser.add_argument("--runtime", action="store_true",
+                        help="Construct the hosted FastAPI app and exercise route-table, ASGI and folder-upload smoke checks")
+    parser.add_argument("--docker", action="store_true",
+                        help="Also build/run Docker, verify non-root /data writes and named-volume persistence (implies --runtime)")
     args = parser.parse_args(argv)
     report = run_preflight(args.app_root, args.app_home)
+    if args.runtime or args.docker:
+        from .runtime_acceptance import run_runtime_acceptance
+        runtime = run_runtime_acceptance(args.app_root, args.app_home, docker=args.docker)
+        report["runtime_acceptance"] = runtime
+        if runtime["status"] == "failed":
+            report["status"] = "failed"
+            report["required_failures"] += int(runtime.get("required_failures", 0))
+        elif runtime["status"] == "partial" and report["status"] == "passed":
+            report["status"] = "partial"
     output = json.dumps(report, indent=2, ensure_ascii=False)
-    print(output if args.json else f"Solar PV deployment preflight: {report['status'].upper()}\n" + "\n".join(
-        f"[{item['status'].upper()}] {item['name']}: {item['detail']}" for item in report["checks"]
-    ))
+    if args.json:
+        print(output)
+    else:
+        lines = [f"Solar PV deployment preflight: {report['status'].upper()}"]
+        lines.extend(
+            f"[{item['status'].upper()}] {item['name']}: {item['detail']}"
+            for item in report["checks"]
+        )
+        if "runtime_acceptance" in report:
+            lines.append("Runtime acceptance:")
+            lines.extend(
+                f"[{item['status'].upper()}] {item['name']}: {item['detail']}"
+                for item in report["runtime_acceptance"]["checks"]
+            )
+        print("\\n".join(lines))
     try:
         raw_home = Path(args.app_home).expanduser().absolute()
         if is_link_or_reparse_point(raw_home) or not is_real_directory(raw_home):
