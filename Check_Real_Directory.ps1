@@ -50,8 +50,7 @@ public static class SolarPVReparseTagReader {
 "@ -ErrorAction Stop
         }
         $tag = [SolarPVReparseTagReader]::GetTag($Path)
-        $linkTags = @([uint32]0xA0000003, [uint32]0xA000000C, [uint32]0xA000001D)
-        if ($linkTags -contains [uint32]$tag) {
+        if (($tag -band [uint32]4294905855) -ne [uint32]2415919130) {
             Write-Error "Application directory cannot be a symbolic link or junction: $Path"
             exit 3
         }

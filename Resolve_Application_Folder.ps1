@@ -8,6 +8,46 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+function Test-SafeSourceEntry([string]$Path) {
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0) { return $true }
+        # FILE_ATTRIBUTE_REPARSE_POINT is also used by OneDrive cloud placeholders.
+        # Inspect the tag and reject only path-redirection tags (symlink/junction).
+        if (-not ('SolarPVReparseTagReader' -as [type])) {
+            Add-Type -TypeDefinition @"
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+public static class SolarPVReparseTagReader {
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FILE_ATTRIBUTE_TAG_INFO { public uint FileAttributes; public uint ReparseTag; }
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security,
+        uint creation, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetFileInformationByHandleEx(SafeFileHandle handle, int infoClass,
+        out FILE_ATTRIBUTE_TAG_INFO info, uint size);
+    public static uint GetTag(string path) {
+        const uint OPEN_EXISTING = 3, FILE_FLAG_BACKUP_SEMANTICS = 0x02000000,
+                   FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
+        using (SafeFileHandle handle = CreateFileW(path, 0, 7, IntPtr.Zero, OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero)) {
+            if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+            FILE_ATTRIBUTE_TAG_INFO info;
+            if (!GetFileInformationByHandleEx(handle, 9, out info, (uint)Marshal.SizeOf(typeof(FILE_ATTRIBUTE_TAG_INFO))))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            return info.ReparseTag;
+        }
+    }
+}
+"@ -ErrorAction Stop
+        }
+        $tag = [SolarPVReparseTagReader]::GetTag($Path)
+    # Allow only documented Cloud Files tags (CLOUD and CLOUD_1 through CLOUD_F).
+    return (($tag -band [uint32]4294905855) -eq [uint32]2415919130)
+}
 
 function ConvertTo-AbsoluteWindowsPath([string]$Value) {
     if ([string]::IsNullOrWhiteSpace($Value)) { return $null }
@@ -39,7 +79,7 @@ foreach ($candidate in $candidates) {
         $resolved = ConvertTo-AbsoluteWindowsPath $raw
         if ($resolved -and (Test-Path -LiteralPath $resolved -PathType Container)) {
             $item = Get-Item -LiteralPath $resolved -Force -ErrorAction Stop
-            if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            if (-not (Test-SafeSourceEntry $item.FullName)) {
                 Add-Content -LiteralPath $logPath -Encoding UTF8 -Value ("{0:u} Rejected linked saved folder in {1}: {2}" -f (Get-Date), $candidate.Name, $resolved)
                 continue
             }
@@ -58,7 +98,7 @@ if (-not $selectedPath) {
     $preferred = ConvertTo-AbsoluteWindowsPath $DefaultPath
     if ($preferred -and (Test-Path -LiteralPath $preferred -PathType Container)) {
         $preferredItem = Get-Item -LiteralPath $preferred -Force -ErrorAction Stop
-        if (($preferredItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0) {
+        if (Test-SafeSourceEntry $preferredItem.FullName) {
             $selectedPath = $preferred
             $selectedFrom = 'preferred application folder'
         }
@@ -69,7 +109,7 @@ if (-not $selectedPath) {
         if (Test-Path -LiteralPath $selectedPath) {
             if (-not (Test-Path -LiteralPath $selectedPath -PathType Container)) { throw "ZIP-adjacent fallback exists but is not a folder: $selectedPath" }
             $fallbackItem = Get-Item -LiteralPath $selectedPath -Force -ErrorAction Stop
-            if (($fallbackItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { throw "ZIP-adjacent fallback cannot be a link or junction: $selectedPath" }
+            if (-not (Test-SafeSourceEntry $fallbackItem.FullName)) { throw "ZIP-adjacent fallback cannot be a link or junction: $selectedPath" }
         }
         $selectedFrom = 'ZIP-adjacent fallback'
     }
