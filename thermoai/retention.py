@@ -89,7 +89,15 @@ def cleanup_managed_artifacts(
     exports = _all_project_records(store, "exports")
 
     copilot_inputs_root = home / "cache" / "ai_detection_inputs"
-    has_copilot_inputs_dir = copilot_inputs_root.exists()
+    def safe_root(candidate: Path) -> bool:
+        """Reject linked ancestors before any managed cleanup traversal."""
+        try:
+            reject_linked_path_components(home, candidate, label="Retention root")
+            return is_real_directory(candidate)
+        except (OSError, RuntimeError, ValueError, PathBoundaryError):
+            return False
+
+    has_copilot_inputs_dir = safe_root(copilot_inputs_root)
     referenced_copilot_inputs: set[Path] = set()
     if has_copilot_inputs_dir:
         if hasattr(store, "list_copilot_detection_input_references"):
@@ -160,7 +168,7 @@ def cleanup_managed_artifacts(
 
     cache_root = home / "cache" / "datasets"
     if cache_root.exists():
-        if not is_real_directory(cache_root):
+        if not safe_root(cache_root):
             result["errors"].append("Dataset cache root is not a real directory; cleanup skipped.")
         else:
             try:
@@ -200,7 +208,7 @@ def cleanup_managed_artifacts(
     evidence_cutoff = current_ts - evidence_retention_days * 86400
     evidence_roots = [home / "projects", home / "cache" / "inference_evidence"]
     for evidence_root in evidence_roots:
-        if is_link_or_reparse_point(evidence_root) or not is_real_directory(evidence_root):
+        if not safe_root(evidence_root):
             if evidence_root.exists():
                 result["errors"].append(f"Evidence root is not a real directory; cleanup skipped: {evidence_root}")
             continue
@@ -238,6 +246,8 @@ def cleanup_managed_artifacts(
         if export_path.suffix.casefold() != ".zip" or "_reviewed_" not in export_path.name.casefold():
             continue
         project_root = home / "projects" / project_id / "exports"
+        if not safe_root(project_root):
+            continue
         managed = _managed_direct_child(project_root, export_path, "")
         if managed is None or not managed.name.casefold().endswith(".zip"):
             continue
