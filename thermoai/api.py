@@ -2003,49 +2003,11 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         except (TrainingDataError, OSError, ValueError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    @app.get("/api/v1/train/live-metrics")
-    def live_training_metrics() -> dict[str, Any]:
-        """Return the current run state and latest results.csv rows while Ultralytics is training."""
-        from .training import TrainingDataError, read_run_metrics
-
-        snapshot = get_training_snapshot()
-        run_dir = snapshot.get("run_dir")
-        if not run_dir:
-            return snapshot
-        try:
-            metrics = read_run_metrics(run_dir)
-        except (TrainingDataError, OSError):
-            metrics = {"run_name": snapshot.get("run_name"), "run_dir": run_dir,
-                       "columns": [], "rows": [], "final": {}, "metadata": {}, "metrics_available": False}
-        return {**snapshot, "metrics": metrics}
-
-    @app.get("/api/v1/train/runs")
-    def training_runs() -> list[dict[str, Any]]:
-        from .training import list_training_runs
-
-        saved = settings.get()["TRAINING"]
-        try:
-            runs_dir = resolve_configured_runs_dir(saved.get("RunsDir"))
-        except SettingsError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        return list_training_runs(runs_dir)
-
-    @app.get("/api/v1/train/metrics")
-    def training_metrics(run_name: str = Query(..., min_length=1, max_length=160)) -> dict[str, Any]:
-        from .training import TrainingDataError, read_run_metrics
-
-        saved = settings.get()["TRAINING"]
-        try:
-            runs_dir = resolve_configured_runs_dir(saved.get("RunsDir"))
-        except SettingsError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        candidate = resolve_within_root(runs_dir, run_name, label="Training run path", must_exist=False)
-        if candidate.parent != runs_dir or not candidate.is_dir():
-            raise HTTPException(status_code=404, detail="Training run was not found")
-        try:
-            return read_run_metrics(candidate)
-        except TrainingDataError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
+    from .routes.training_metrics import build_router as build_training_metrics_router
+    app.include_router(build_training_metrics_router(
+        settings=settings, get_training_snapshot=get_training_snapshot,
+        resolve_configured_runs_dir=resolve_configured_runs_dir,
+    ))
 
     def normalize_legacy_virtual_dataset_request(request: TrainRequest) -> TrainRequest:
         """Replace legacy temporary virtual-merge YAML paths with their durable source parent.
