@@ -103,7 +103,7 @@ def _write_dataset(folder: Path, names: list[str], source_tag: str, count: int =
 
 def test_dataset_class_map_keeps_full_qc_class_ids_and_yaml_order() -> None:
     taxonomy = load_annotation_classes()
-    names = [item["name"] for item in sorted(taxonomy["classes"], key=lambda item: item["class_id"])]
+    names = [item["name"] for item in sorted(taxonomy["classes"], key=lambda item: item["model_index"])]
     class_map = class_map_from_names(names)
 
     assert len(names) == 41
@@ -117,7 +117,7 @@ def test_dataset_class_map_keeps_full_qc_class_ids_and_yaml_order() -> None:
 
 def test_virtual_merge_uses_all_classes_and_stratifies_each_source(tmp_path: Path) -> None:
     taxonomy = load_annotation_classes()
-    names = [item["name"] for item in sorted(taxonomy["classes"], key=lambda item: item["class_id"])]
+    names = [item["name"] for item in sorted(taxonomy["classes"], key=lambda item: item["model_index"])]
     parent = tmp_path / "datasets"
     _write_dataset(parent / "site_a", names, "a")
     _write_dataset(parent / "site_b", names, "b")
@@ -136,7 +136,7 @@ def test_virtual_merge_uses_all_classes_and_stratifies_each_source(tmp_path: Pat
 
 def test_poly_and_thin_film_sources_receive_distinct_supervision_masks(tmp_path: Path) -> None:
     taxonomy = load_annotation_classes()
-    names = [item["name"] for item in sorted(taxonomy["classes"], key=lambda item: item["class_id"])]
+    names = [item["name"] for item in sorted(taxonomy["classes"], key=lambda item: item["model_index"])]
     parent = tmp_path / "Training Data" / "Datasets"
     _write_dataset(parent / "poly" / "poly_site", names, "poly")
     _write_dataset(parent / "thin_film" / "thin_site", names, "thin")
@@ -162,7 +162,7 @@ def test_virtual_merge_accepts_grayscale_and_paletted_png_sources(tmp_path: Path
     from PIL import Image
 
     taxonomy = load_annotation_classes()
-    names = [item["name"] for item in sorted(taxonomy["classes"], key=lambda item: item["class_id"])]
+    names = [item["name"] for item in sorted(taxonomy["classes"], key=lambda item: item["model_index"])]
     parent = tmp_path / "datasets"
     gray_folder = parent / "gray_site"
     palette_folder = parent / "palette_site"
@@ -200,7 +200,7 @@ def test_virtual_merge_accepts_grayscale_and_paletted_png_sources(tmp_path: Path
 
 def test_virtual_training_manifest_aggregates_verified_source_gsd(tmp_path: Path) -> None:
     taxonomy = load_annotation_classes()
-    names = [item["name"] for item in sorted(taxonomy["classes"], key=lambda item: item["class_id"])]
+    names = [item["name"] for item in sorted(taxonomy["classes"], key=lambda item: item["model_index"])]
     parent = tmp_path / "datasets"
     for folder, tag, gsd in (("site_a", "a", 0.04), ("site_b", "b", 0.08)):
         dataset = parent / folder
@@ -223,7 +223,7 @@ def test_virtual_training_manifest_aggregates_verified_source_gsd(tmp_path: Path
 
 def test_virtual_merge_rejects_full_taxonomy_in_different_order(tmp_path: Path) -> None:
     taxonomy = load_annotation_classes()
-    names = [item["name"] for item in sorted(taxonomy["classes"], key=lambda item: item["class_id"])]
+    names = [item["name"] for item in sorted(taxonomy["classes"], key=lambda item: item["model_index"])]
     reordered = names.copy()
     reordered[1], reordered[2] = reordered[2], reordered[1]
     parent = tmp_path / "datasets"
@@ -356,7 +356,7 @@ def test_virtual_dataset_disk_preflight_rejects_before_creating_cache(tmp_path: 
     from thermoai.storage_guard import InsufficientDiskSpace
 
     taxonomy = load_annotation_classes()
-    names = [item["name"] for item in sorted(taxonomy["classes"], key=lambda item: item["class_id"])]
+    names = [item["name"] for item in sorted(taxonomy["classes"], key=lambda item: item["model_index"])]
     parent = tmp_path / "datasets"
     _write_dataset(parent / "site_a", names, "a", count=4)
     negative = tmp_path / "negative.png"
