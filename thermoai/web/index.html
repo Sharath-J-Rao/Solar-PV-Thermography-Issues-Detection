@@ -1151,21 +1151,25 @@ async function fetchWithHostedAuth(path, opts = {}, allowPrompt = true) {
 // Protected browser images cannot attach bearer headers through img.src.
 // Always use the authenticated fetch path: the first hosted page load may not
 // have a token in sessionStorage yet, and fetchWithHostedAuth prompts/retries on 401.
-async function loadProtectedImage(image, path) {
+async function loadProtectedImage(image, path, signal) {
   try {
-    const response = await fetchWithHostedAuth(path);
+    const response = await fetchWithHostedAuth(path, {signal});
     if (!response.ok) throw new Error('Image request failed (' + response.status + ')');
-    const url = URL.createObjectURL(await response.blob());
+    const blob = await response.blob();
+    if (signal?.aborted) return;
+    const url = URL.createObjectURL(blob);
     const release = () => {
       URL.revokeObjectURL(url);
       image.removeEventListener('load', release);
       image.removeEventListener('error', release);
+      signal?.removeEventListener('abort', release);
     };
+    signal?.addEventListener('abort', release, {once:true});
     image.addEventListener('load', release, {once:true});
     image.addEventListener('error', release, {once:true});
     image.src = url;
   } catch (_error) {
-    image.dispatchEvent(new Event('error'));
+    if (!signal?.aborted) image.dispatchEvent(new Event('error'));
   }
 }
 async function downloadProtected(path, filename) {
@@ -3510,12 +3514,16 @@ function ntDraw() {
     if (cached) { NT.cache.delete(key); NT.cache.set(key, cached); }
     if (cached && cached.image && cached.loaded) ntContext.drawImage(cached.image, sx, sy, size, size);
     else if (!cached) {
-      const image = new Image(), entry = {image, loaded: false};
+      const image = new Image(), entry = {image, loaded: false, controller: new AbortController()};
       NT.cache.set(key, entry);
-      while (NT.cache.size > 384) NT.cache.delete(NT.cache.keys().next().value);
+      while (NT.cache.size > 384) {
+        const oldest = NT.cache.keys().next().value;
+        ntReleaseTile(NT.cache.get(oldest));
+        NT.cache.delete(oldest);
+      }
       image.onload = () => { if (!NT.open || NT.cache.get(key) !== entry) return; entry.loaded = true; ntQueueDraw(); };
       image.onerror = () => { if (NT.open && NT.cache.get(key) === entry) { entry.image = null; entry.failed = true; } };
-      loadProtectedImage(image, '/api/v1/runs/' + encodeURIComponent(D.runId) + '/tiles/' + encodeURIComponent(info.asset_id) + '/' + z + '/' + x + '/' + y + '.png');
+      loadProtectedImage(image, '/api/v1/runs/' + encodeURIComponent(D.runId) + '/tiles/' + encodeURIComponent(info.asset_id) + '/' + z + '/' + x + '/' + y + '.png', entry.controller.signal);
       queued += 1;
     }
   }
@@ -3534,15 +3542,17 @@ function ntDraw() {
   $('nativeTileStatus').textContent = info.width + '×' + info.height + ' native pixels · zoom ' + z + '/' + info.max_zoom + ' · overlays ' + D.list.length + ' (current review page)';
   $('btnNativeOverlayNext').disabled = !(D.page && D.page.has_more) || D.pageBusy;
 }
+function ntReleaseTile(entry) {
+  if (!entry) return;
+  entry.controller?.abort();
+  if (!entry.image) return;
+  entry.image.onload = null;
+  entry.image.onerror = null;
+  entry.image.removeAttribute('src');
+  entry.image = null;
+}
 function ntClearTileCache() {
-  // Abort outstanding tile image loads and release decoded bitmap references.
-  for (const entry of NT.cache.values()) {
-    if (!entry || !entry.image) continue;
-    entry.image.onload = null;
-    entry.image.onerror = null;
-    entry.image.src = '';
-    entry.image = null;
-  }
+  for (const entry of NT.cache.values()) ntReleaseTile(entry);
   NT.cache.clear();
 }
 async function openNativeTileViewer() {
