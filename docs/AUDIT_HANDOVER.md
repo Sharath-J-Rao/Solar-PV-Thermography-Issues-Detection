@@ -416,3 +416,7 @@ F-05 cancellation follow-up: Co-Pilot monitoring now sets the active inference j
 
 ### Demo installer correction
 Same-version source refresh now stages and replaces the versioned application source instead of trusting the version marker alone (commit 1116c03d902c51a1d802df318b559bb37ef4f1f8). Persistent data and dependency installation behavior are unchanged. Windows execution remains to be verified.
+
+
+### Connected-component regression follow-up
+Windows restore: maintenance route connections now explicitly close (06fbfef); WAL checkpoint precedes rollback snapshot (83bd771). Docker acceptance rediscovers the published port after restart (22fece6). Cryptography constraint updated (94a04a2). Latest full run before these fixes still failed Windows restore, Docker acceptance and dependency audits. New run unverified. Remaining Section 7 consolidation and Torch/Pillow/filelock compatibility are open.
