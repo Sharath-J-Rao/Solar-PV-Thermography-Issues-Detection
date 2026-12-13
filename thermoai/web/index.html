@@ -1149,17 +1149,24 @@ async function fetchWithHostedAuth(path, opts = {}, allowPrompt = true) {
   return response;
 }
 // Protected browser images cannot attach bearer headers through img.src.
+// Always use the authenticated fetch path: the first hosted page load may not
+// have a token in sessionStorage yet, and fetchWithHostedAuth prompts/retries on 401.
 async function loadProtectedImage(image, path) {
-  if (!hostedApiToken) { image.src = path; return; }
   try {
     const response = await fetchWithHostedAuth(path);
     if (!response.ok) throw new Error('Image request failed (' + response.status + ')');
     const url = URL.createObjectURL(await response.blob());
-    const release = () => { URL.revokeObjectURL(url); image.removeEventListener('load', release); image.removeEventListener('error', release); };
-    image.addEventListener('load', release);
-    image.addEventListener('error', release);
+    const release = () => {
+      URL.revokeObjectURL(url);
+      image.removeEventListener('load', release);
+      image.removeEventListener('error', release);
+    };
+    image.addEventListener('load', release, {once:true});
+    image.addEventListener('error', release, {once:true});
     image.src = url;
-  } catch (error) { image.dispatchEvent(new Event('error')); }
+  } catch (_error) {
+    image.dispatchEvent(new Event('error'));
+  }
 }
 async function downloadProtected(path, filename) {
   if (!hostedApiToken) {
