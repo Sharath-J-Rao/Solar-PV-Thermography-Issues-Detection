@@ -134,3 +134,5 @@ M-01 export API: sidecar class entries and registry profile/hash now use release
 M-01 inference registration: API no longer asserts current taxonomy before model validation; new artifacts register unverified, existing exact artifact registrations retain their profile/hash. Worker promotion to verified taxonomy still pending, including transition of unverified rows to verified on export. No tests run.
 
 M-01 registry promotion: allow existing unverified artifact with no class hash to acquire explicit verified profile/hash on subsequent registration; preserve conflict checks for established profiles. Worker invocation still pending. No tests run.
+
+M-01 worker integration: after adapter load/cache retrieval, register verified v1/v2 taxonomy and link run to verified artifact before detections. Existing profile/hash conflicts fail safely. Additional model checksum read per job; packaging and stale historical registry conflicts still need attention. No tests run.

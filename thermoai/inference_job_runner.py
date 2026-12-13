@@ -310,6 +310,21 @@ class InferenceJobRunner:
                 adapter, backend_label = self.adapter_cache.get_or_create(
                     adapter_key, create_model_adapter
                 )
+                # Record the validated checkpoint identity before any detections are persisted.
+                from .config import DEFAULT_CLASSES_PATH
+                verified_map = (
+                    load_class_map(DEFAULT_CLASSES_PATH.with_name("classes_v1.json"))
+                    if getattr(adapter, "_legacy_unused_index", False) else cmap
+                )
+                verified_model_id = store.register_model_version(
+                    project_id, model_path.stem, model_path,
+                    framework=("onnxruntime-yolo26-obb" if model_path.suffix.lower() == ".onnx"
+                               else "ultralytics-yolo26-obb"),
+                    taxonomy_profile=verified_map.profile, class_map_sha256=verified_map.hash,
+                    metadata={"taxonomy_validation": "verified", "taxonomy_profile": verified_map.profile,
+                              "class_map_sha256": verified_map.hash},
+                )
+                store.link_run_model(run_id, verified_model_id)
                 if str(model_path.suffix.lower()) == ".onnx":
                     selection = getattr(adapter, "provider_selection", None)
                     if selection is not None:
