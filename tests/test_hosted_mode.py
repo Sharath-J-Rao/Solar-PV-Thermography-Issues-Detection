@@ -56,3 +56,33 @@ def test_hosted_mode_requires_all_security_environment_values(tmp_path, monkeypa
     import pytest
     with pytest.raises(RuntimeError, match="Hosted mode requires"):
         create_app(tmp_path / "app" / "solar.sqlite3")
+
+def test_hosted_ai_copilot_is_disabled_by_default_without_affecting_training(tmp_path, monkeypatch):
+    app, _data_root = _hosted_app(tmp_path, monkeypatch)
+    headers = {"Authorization": "Bearer " + "t" * 48}
+    with TestClient(app) as client:
+        assert client.post("/api/v1/train/ai/chat", json={}, headers=headers).status_code == 404
+        assert client.post("/api/v1/train/ai/attachments", headers=headers).status_code == 404
+        assert client.get("/", headers=headers).status_code == 200
+        html = client.get("/").text
+        assert 'data-tab="ai" title="AI Co-Pilot and MCP connector" hidden' in html
+        assert "x.id !== 'AI_COPILOT'" in html
+
+
+def test_hosted_ai_copilot_flag_enables_routes_and_existing_ui(tmp_path, monkeypatch):
+    monkeypatch.setenv("SOLARPV_ENABLE_AI_COPILOT", "true")
+    app, _data_root = _hosted_app(tmp_path, monkeypatch)
+    headers = {"Authorization": "Bearer " + "t" * 48}
+    with TestClient(app) as client:
+        assert client.post("/api/v1/train/ai/chat", json={}, headers=headers).status_code == 422
+        assert client.post("/api/v1/train/ai/attachments", headers=headers).status_code == 415
+        html = client.get("/").text
+        assert 'data-tab="ai" title="AI Co-Pilot and MCP connector" hidden' not in html
+
+
+def test_invalid_ai_feature_flag_fails_closed(tmp_path, monkeypatch):
+    import pytest
+
+    monkeypatch.setenv("SOLARPV_ENABLE_AI_COPILOT", "ambiguous")
+    with pytest.raises(RuntimeError, match="SOLARPV_ENABLE_AI_COPILOT"):
+        _hosted_app(tmp_path, monkeypatch)
