@@ -578,6 +578,7 @@ def decode_yolo26_obb_onnx_output(
     conf_thresh: float = 0.25,
     iou_thresh: float = 0.45,
     class_map_validated: bool = False,
+    nms_free: bool | None = None,
 ) -> list[OBBDetection]:
     """Decode either raw one-to-many (NMS) or end-to-end one-to-one YOLO26 OBB output.
 
@@ -596,14 +597,22 @@ def decode_yolo26_obb_onnx_output(
 
     expected_c = 4 + nc + 1
     end2end = False
-    if arr.shape[1] == expected_c:
+    if nms_free is True and arr.shape[2] == 7:
+        preds = arr[0]
+        end2end = True
+    elif nms_free is True and arr.shape[1] == 7:
+        preds = arr[0].T
+        end2end = True
+    elif nms_free is True:
+        raise YOLO26OBBError(f"Expected NMS-free OBB output, got {arr.shape}")
+    elif arr.shape[1] == expected_c:
         preds = arr[0].T
     elif arr.shape[2] == expected_c:
         preds = arr[0]
-    elif arr.shape[2] == 7:
+    elif nms_free is not False and arr.shape[2] == 7:
         preds = arr[0]
         end2end = True
-    elif arr.shape[1] == 7:
+    elif nms_free is not False and arr.shape[1] == 7:
         preds = arr[0].T
         end2end = True
     else:
