@@ -280,7 +280,7 @@ def _read_tiff_metadata_with_tifffile(path: Path) -> dict[str, Any]:
     try:
         import numpy as np
         import tifffile
-        from PIL import ExifTags, Image
+        from PIL import ExifTags, Image, TiffImagePlugin
     except ImportError as exc:
         raise ExportError("tifffile and Pillow are required to inspect BigTIFF camera metadata.") from exc
 
@@ -320,6 +320,8 @@ def _read_tiff_metadata_with_tifffile(path: Path) -> dict[str, Any]:
         def pillow_value(value: Any) -> Any:
             if isinstance(value, np.generic):
                 return value.item()
+            if hasattr(value, "numerator") and hasattr(value, "denominator"):
+                return TiffImagePlugin.IFDRational(int(value.numerator), int(value.denominator))
             if isinstance(value, np.ndarray):
                 return tuple(pillow_value(item) for item in value.tolist())
             if isinstance(value, (tuple, list)):
@@ -368,11 +370,15 @@ def _read_tiff_metadata_with_tifffile(path: Path) -> dict[str, Any]:
 
         normalized_main = dict(normalized.items())
         normalized_exif = dict(normalized.get_ifd(34665) or {}) if exif_ifd else {}
-        normalized_interop = dict(normalized_exif.get(40965) or {}) if interop_ifd else {}
-        normalized_gps = dict(normalized.get_ifd(34853) or {}) if gps_ifd else {}
-        if 40965 in normalized_exif and not isinstance(normalized_exif[40965], dict):
-            normalized_interop = dict(normalized.get_ifd(40965) or {})
+        normalized_interop = {}
+        if interop_ifd:
+            interop_value = normalized_exif.get(40965)
+            normalized_interop = (
+                dict(interop_value) if isinstance(interop_value, dict)
+                else dict(normalized.get_ifd(40965) or {})
+            )
             normalized_exif.pop(40965, None)
+        normalized_gps = dict(normalized.get_ifd(34853) or {}) if gps_ifd else {}
 
         icc_value = tags.get(34675).value if tags.get(34675) is not None else b""
         if isinstance(icc_value, np.ndarray):
