@@ -1385,6 +1385,31 @@ class SQLiteStore:
                                    "Independent worker claimed job.", {"dispatch_owner": owner}, created_at=now)
             return True
 
+    def cancel_queued_inference_job(self, job_id: str) -> bool:
+        """Atomically cancel an unclaimed inference job without racing its worker."""
+        now = _now()
+        with self.transaction() as conn:
+            row = conn.execute(
+                "SELECT id,run_id FROM jobs WHERE id=? AND kind='inference' "
+                "AND status='queued' AND phase='queued'", (job_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            message = "Inference cancelled before an independent worker claimed it."
+            changed = conn.execute(
+                "UPDATE jobs SET status='cancelled',phase='cancelled',message=?,"
+                "updated_at=?,ended_at=? WHERE id=? AND status='queued' AND phase='queued'",
+                (message, now, now, job_id),
+            )
+            if changed.rowcount != 1:
+                return False
+            if row["run_id"]:
+                conn.execute("UPDATE runs SET status='cancelled',updated_at=? WHERE id=?",
+                             (now, row["run_id"]))
+            self._append_job_event(conn, job_id, "status_changed", "cancelled",
+                                   "cancelled", message, {"cancelled_before_claim": True}, created_at=now)
+            return True
+
     def claim_queued_worker_job(self, kind: str, owner: str) -> str | None:
         """Atomically claim one queued job for an independent worker.
 
@@ -1968,15 +1993,18 @@ class SQLiteStore:
                 return True
             return False
 
-    def recover_interrupted_jobs(self) -> int:
-        """Mark abandoned in-process jobs interrupted, but retain live child workers."""
+    def recover_interrupted_jobs(self, *, preserve_queued_inference: bool = False) -> int:
+        """Recover abandoned local jobs, retaining external inference queues when requested."""
         now = _now()
         interrupted = []
         with self.transaction() as conn:
             rows = conn.execute(
-                "SELECT id,run_id,progress_json FROM jobs WHERE status IN ('queued','running')"
+                "SELECT id,run_id,kind,status,progress_json FROM jobs WHERE status IN ('queued','running')"
             ).fetchall()
             for row in rows:
+                if (preserve_queued_inference and row["kind"] == "inference"
+                        and row["status"] == "queued"):
+                    continue
                 progress = _load(row["progress_json"], {})
                 # Independent workers may live in another PID namespace.
                 # Only their supervisor may retire a durable dispatch claim.
