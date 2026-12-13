@@ -84,3 +84,5 @@ S-03 partial: saved Python executable path now UTF-8 without BOM, Program Files 
 S-03 follow-up: CUDA and DirectML switchers pre-download target wheel before uninstalling existing providers, then install from staged wheel directory. Download failure preserves existing environment. Post-uninstall installation failure rollback remains pending; no runtime tests.
 
 S-03 follow-up: ONNX switchers stage exact installed provider versions before uninstall, and attempt restoration if replacement installation, pip check or provider verification fails. Rollback is best effort; Windows runtime tests pending.
+
+S-03 follow-up: pin LightGlue upstream commit 5a650c444718caffc2669dc0094cde908f42dd73 (verified upstream main SHA at selection), align localization PyTorch requirement with training 2.9.1 and use existing hardware-aware installer for missing/incompatible torch in recovery script. Hosted localization extra shares the same torch pin. Compatibility not runtime-tested. Shared bootstrap remains pending.

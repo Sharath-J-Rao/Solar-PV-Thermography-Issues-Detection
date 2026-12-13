@@ -41,14 +41,14 @@ cd /d "%APP_DIR%"
 echo Installing optional LightGlue/ALIKED and PyCOLMAP localization support.
 echo Existing base inference remains available; SIFT is still the first registration engine.
 echo The installer preserves an existing PyTorch installation when present.
-"%PYTHON%" -c "import torch; print('Using existing PyTorch',torch.__version__)" >nul 2>nul
+"%PYTHON%" -c "import torch; assert torch.__version__.split('+')[0]=='2.9.1'; print('Using existing PyTorch',torch.__version__)" >nul 2>nul
 if errorlevel 1 goto :install_torch
 
 goto :install_pycolmap
 
 :install_torch
-echo PyTorch is not installed. Installing the standard PyPI build; install the matching CUDA wheel manually for GPU acceleration if required.
-"%PYTHON%" -m pip install "torch>=2.2" --disable-pip-version-check --no-input --progress-bar on --log "%INSTALL_DIR%\logs\localization_dependencies_install.log"
+echo Installing the pinned hardware-compatible PyTorch build.
+"%PYTHON%" "%APP_DIR%\install_torch.py" --log "%INSTALL_DIR%\logs\localization_dependencies_install.log"
 if errorlevel 1 goto :installfail
 
 :install_pycolmap
@@ -56,7 +56,7 @@ where git >nul 2>nul
 if errorlevel 1 goto :gitmissing
 "%PYTHON%" -m pip install --upgrade "%APP_DIR%[localization]" --disable-pip-version-check --no-input --progress-bar on --log "%INSTALL_DIR%\logs\localization_dependencies_install.log"
 if errorlevel 1 goto :installfail
-"%PYTHON%" -m pip install "git+https://github.com/cvg/LightGlue.git" --disable-pip-version-check --no-input --progress-bar on --log "%INSTALL_DIR%\logs\localization_dependencies_install.log"
+"%PYTHON%" -m pip install "git+https://github.com/cvg/LightGlue.git@5a650c444718caffc2669dc0094cde908f42dd73" --disable-pip-version-check --no-input --progress-bar on --log "%INSTALL_DIR%\logs\localization_dependencies_install.log"
 if errorlevel 1 goto :installfail
 "%PYTHON%" -m pip check
 if errorlevel 1 goto :installfail

@@ -147,7 +147,7 @@ if errorlevel 1 echo WARNING: PyCOLMAP installation failed; see localization_dep
 if not errorlevel 1 goto :auto_components_done
 where git >nul 2>nul
 if errorlevel 1 goto :auto_lightglue_warn
-"%PYTHON%" -m pip install "git+https://github.com/cvg/LightGlue.git" --disable-pip-version-check --no-input --progress-bar on --log "%INSTALL_DIR%\logs\localization_dependencies_install.log"
+"%PYTHON%" -m pip install "git+https://github.com/cvg/LightGlue.git@5a650c444718caffc2669dc0094cde908f42dd73" --disable-pip-version-check --no-input --progress-bar on --log "%INSTALL_DIR%\logs\localization_dependencies_install.log"
 if not errorlevel 1 goto :auto_components_done
 :auto_lightglue_warn
 echo WARNING: LightGlue unavailable; Git or compatible dependencies may be missing.
