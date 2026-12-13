@@ -376,8 +376,8 @@ def export_excluded_detection_crops(
 ) -> dict[str, Any]:
     """Export only reviewer-excluded detections as technology-separated hard negatives.
 
-    Pixel-space crops use the stored source image; georeferenced polygons are converted
-    through the stored affine transform before a bounded source-raster window is read.
+    All persisted detection polygons use source-pixel coordinates, including those
+    associated with georeferenced rasters. The affine is retained as provenance.
     Unsupported or unsafe records are skipped rather than assigned guessed coordinates.
     """
     import math
@@ -420,7 +420,7 @@ def export_excluded_detection_crops(
             source_crs = None
             source_transform = None
             crop_window_px = None
-            if asset.suffix.lower() in {".tif", ".tiff"}:
+            if asset.suffix.lower() in {".tif", ".tiff", ".btf"}:
                 from PIL import Image
                 from .ingest import inspect_asset
                 from .inference import _open_asset_window_reader, _to_rgb_uint8
@@ -468,7 +468,7 @@ def export_excluded_detection_crops(
                 "review_status": record.get("review_status"), "notes": record.get("notes", ""),
                 "coordinate_space": coordinate_space, "crop_window_px": crop_window_px,
                 "source_crs": source_crs, "source_transform": source_transform,
-                "normalization": "shared_asset_percentile_rgb_uint8" if source_crs is not None or asset.suffix.lower() in {".tif", ".tiff"} else "decoded_rgb_png",
+                "normalization": "shared_asset_percentile_rgb_uint8" if source_crs is not None or asset.suffix.lower() in {".tif", ".tiff", ".btf"} else "decoded_rgb_png",
             })
         except Exception as exc:
             skipped.append({"detection_id": detection_id, "reason": f"{type(exc).__name__}: {exc}"})
