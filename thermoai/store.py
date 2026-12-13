@@ -1935,6 +1935,10 @@ class SQLiteStore:
             ).fetchall()
             for row in rows:
                 progress = _load(row["progress_json"], {})
+                # Independent workers may live in another PID namespace.
+                # Only their supervisor may retire a durable dispatch claim.
+                if isinstance(progress, dict) and progress.get("dispatch_owner"):
+                    continue
                 worker_type = str(progress.get("worker_type", "")) if isinstance(progress, dict) else ""
                 worker_pid = progress.get("worker_pid") if isinstance(progress, dict) else None
                 worker_identity = progress.get("worker_identity") if isinstance(progress, dict) else None
