@@ -3299,9 +3299,11 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             def attach_before_dispatch(worker_process: Any) -> None:
                 # Persist the PID and creation identity before the command reaches
                 # the warm worker, closing the API-crash window between dispatch and attach.
+                worker_identity = process_identity_for_pid(worker_process.pid)
+                if not worker_identity:
+                    raise RuntimeError("Could not verify the inference worker process identity before dispatch.")
                 store.attach_worker_process(
-                    job_id, "inference_process", worker_process.pid,
-                    process_identity_for_pid(worker_process.pid),
+                    job_id, "inference_process", worker_process.pid, worker_identity,
                     metadata={"worker_log": str(worker_log_path), "worker_mode": "persistent_headless",
                               "cancel_file": str(app_home / "cache" / "inference_workers" / f"{job_id}.cancel")},
                     dispatch_owner=dispatch_owner,
@@ -3791,6 +3793,14 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                     for worker in active_workers:
                         pid = worker.get("worker_pid")
                         expected_identity = worker.get("worker_identity")
+                        # Claimed inference commands are not sent until PID identity
+                        # has been durably attached; no PID therefore means a safe
+                        # pre-dispatch claim abandoned by an API restart.
+                        if worker.get("kind") == "inference" and worker.get("dispatch_owner") and not pid:
+                            if store.interrupt_worker_claim(worker["job_id"], str(worker["dispatch_owner"])):
+                                logging.warning("Retired inference claim abandoned before command dispatch: job=%s",
+                                                worker["job_id"])
+                            continue
                         if not isinstance(expected_identity, str) or not expected_identity:
                             continue
                         current_identity = process_identity_for_pid(pid)
