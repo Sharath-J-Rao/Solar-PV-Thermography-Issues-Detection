@@ -20,6 +20,6 @@ class TrainRequest(BaseModel):
     variant: str | None = None
     epochs: int | None = Field(default=None, ge=1, le=2000)
     batch: int | None = Field(default=None, ge=1, le=512)
-    imgsz_h: int = Field(default=512, ge=64)
-    imgsz_w: int = Field(default=640, ge=64)
+    imgsz_h: int | None = Field(default=None, ge=64)
+    imgsz_w: int | None = Field(default=None, ge=64)
     params: dict[str, Any] | None = None

@@ -310,6 +310,20 @@ def execute_training_job(
 
         all_saved_settings = settings.get()
         saved = all_saved_settings["TRAINING"]
+        # Resolve omitted dimensions from the same width×height profile as inference.
+        if request.imgsz_h is None or request.imgsz_w is None:
+            profile = str(all_saved_settings.get("GENERAL", {}).get("TileProfile", "1024x1024"))
+            try:
+                profile_width, profile_height = (int(value) for value in profile.split("x", 1))
+                if min(profile_width, profile_height) < 64:
+                    raise ValueError("Tile dimensions must be at least 64 pixels")
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Invalid saved tile profile: {profile!r}") from exc
+            request = request.model_copy(update={
+                "imgsz_h": request.imgsz_h if request.imgsz_h is not None else profile_height,
+                "imgsz_w": request.imgsz_w if request.imgsz_w is not None else profile_width,
+            })
+
         auto_clear_dataset_cache = bool(
             all_saved_settings.get("PATHS", {}).get("AutoClearDatasetCacheAfterRun", True)
         )

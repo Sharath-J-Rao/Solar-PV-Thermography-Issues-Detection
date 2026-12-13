@@ -73,3 +73,6 @@ This log is maintained in the repository and the key entries are also reported i
 
 ## B-11 — Training device and metadata
 - Pass resolved device to YOLO26OBBConfig (including checkpoint resume); preserve initial metadata in completed run metadata. Static review only.
+
+## B-12 — Training resolution defaults
+- Replace hardcoded 512×640 request defaults with optional dimensions; worker resolves omissions from GENERAL.TileProfile (width×height). Explicit dimensions retained. Static review only; inspect other schema consumers at scheduled validation.
