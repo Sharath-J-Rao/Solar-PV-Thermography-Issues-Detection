@@ -56,3 +56,17 @@ def test_class_map_loader_reuses_cached_parse_and_invalidates_on_file_change(tmp
     third = load_class_map(target)
     assert third.schema_version == "3.1.1"
     assert third is not first
+
+
+def test_canonical_cache_revalidates_when_archived_taxonomy_changes(tmp_path):
+    source = ROOT / "config"
+    target = tmp_path / "classes.json"
+    archive = tmp_path / "classes_v1.json"
+    target.write_bytes((source / "classes.json").read_bytes())
+    archive.write_bytes((source / "classes_v1.json").read_bytes())
+    load_class_map(target)
+    data = json.loads(archive.read_text(encoding="utf-8"))
+    data["classes"][0]["display_name"] += " changed"
+    archive.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ConfigError, match="preserve all legacy"):
+        load_class_map(target)
