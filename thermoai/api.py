@@ -3035,9 +3035,15 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 adapter.build_model(weights=staged_weights)
                 release = adapter.export_onnx(output_path=target, opset=request.opset, dynamic=request.dynamic)
                 created_target = target.is_file()
+            from .config import DEFAULT_CLASSES_PATH
+            class_map = load_class_map()
+            if release.class_map_hash != class_map.hash:
+                class_map = load_class_map(DEFAULT_CLASSES_PATH.with_name("classes_v1.json"))
+                if release.class_map_hash != class_map.hash:
+                    raise ValueError("Exported checkpoint taxonomy is not recognized.")
             try:
                 project = store.ensure_default_project()
-                cmap = __import__("thermoai.config", fromlist=["load_class_map"]).load_class_map()
+                cmap = class_map
                 onnx_model_id = store.register_model_version(
                     project["id"], target.stem, target, framework="onnx-export",
                     variant=variant, taxonomy_profile=cmap.profile, class_map_sha256=cmap.hash,
@@ -3049,7 +3055,6 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 logging.exception("ONNX export succeeded but model registry update failed")
                 onnx_model_id = None
 
-            class_map = load_class_map()
             payload = asdict(release)
             payload.update({
                 "source_checkpoint": str(source),
