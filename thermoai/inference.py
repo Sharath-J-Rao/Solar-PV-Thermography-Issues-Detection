@@ -1062,7 +1062,7 @@ class InferencePipeline:
             logging.warning("Could not remove the previous anomaly manifest %s", manifest_path, exc_info=True)
 
     @staticmethod
-    def _copy_anomaly_image(source: Path, source_root: Path, output_folder: Path) -> Path:
+    def _copy_anomaly_image(source: Path, source_root: Path, output_folder: Path, *, anomaly_root: Path | None = None) -> Path:
         """Copy a detected raw image without following source/output symlinks."""
         import shutil
 
@@ -1075,8 +1075,14 @@ class InferencePipeline:
         except ValueError as exc:
             raise InferenceError(f"Raw image is outside the selected source folder: {source}") from exc
         destination_root = output_folder.resolve(strict=True)
-        if destination_root.parent != root_resolved.parent or destination_root.name != "images detected with anomaly":
-            raise InferenceError("The anomaly output must be the sibling folder 'images detected with anomaly'.")
+        # Batch output is inside a unique run-* directory. The previous sibling-only
+        # check accidentally rejected every such run directory and prevented copies.
+        expected_root = (anomaly_root if anomaly_root is not None
+                         else root_resolved.parent / "images detected with anomaly").resolve(strict=True)
+        if destination_root != expected_root and (
+            destination_root.parent != expected_root or not destination_root.name.startswith("run-")
+        ):
+            raise InferenceError("Anomaly copies must stay inside the approved output root.")
         destination = destination_root / relative
         parent = destination_root
         for part in relative.parts[:-1]:
@@ -1235,6 +1241,7 @@ class InferencePipeline:
         batch_id: str,
         source_root: str | Path | None = None,
         anomaly_output_folder: str | Path | None = None,
+        allowed_anomaly_output_root: str | Path | None = None,
     ) -> tuple[list[AssetInferenceResult], dict[str, Any]]:
         """Process full raw frames with overlapped CPU prefetch and one bounded GPU model batch."""
         import json
@@ -1253,8 +1260,13 @@ class InferencePipeline:
                 raise InferenceError("A source folder is required when copying anomalous raw images.")
             if raw_output.is_symlink():
                 raise InferenceError("The anomaly output folder cannot be a symbolic link.")
-            if raw_output.name != "images detected with anomaly" or raw_output.parent.resolve() != root.parent:
-                raise InferenceError("Anomaly output must be a sibling folder named 'images detected with anomaly'.")
+            sibling_root = root.parent / "images detected with anomaly"
+            allowed_root = Path(allowed_anomaly_output_root).expanduser() if allowed_anomaly_output_root is not None else None
+            if raw_output.name != "images detected with anomaly" or (
+                raw_output.resolve(strict=False) != sibling_root.resolve(strict=False)
+                and (allowed_root is None or raw_output.resolve(strict=False) != allowed_root.resolve(strict=False))
+            ):
+                raise InferenceError("Anomaly output must be the sibling folder or an explicitly approved managed directory.")
             if raw_output.exists() and not raw_output.is_dir():
                 raise InferenceError("The anomaly output path exists but is not a directory.")
             raw_output.mkdir(parents=True, exist_ok=True)
@@ -1395,7 +1407,7 @@ class InferencePipeline:
 
                     if result.detections and output is not None and root is not None:
                         try:
-                            copied = self._copy_anomaly_image(Path(result.asset_path), root, output)
+                            copied = self._copy_anomaly_image(Path(result.asset_path), root, output, anomaly_root=raw_output)
                             copied_relative.append(copied.relative_to(output).as_posix())
                             result = replace(result, anomaly_copy_path=str(copied))
                         except Exception as exc:
@@ -1569,6 +1581,7 @@ class InferencePipeline:
         orthomosaic_error: str | None = None,
         raw_source_root: str | Path | None = None,
         anomaly_output_folder: str | Path | None = None,
+        allowed_anomaly_output_root: str | Path | None = None,
         calibration_path: str | Path | None = None,
         calibration_crs: str | None = None,
     ) -> dict[str, Any]:
@@ -1609,6 +1622,7 @@ class InferencePipeline:
         raw_results, manifest = self.run_standalone_batch(
             raw_image_paths, batch_id=batch_id, source_root=raw_source_root,
             anomaly_output_folder=anomaly_output_folder,
+            allowed_anomaly_output_root=allowed_anomaly_output_root,
         )
         raw_results = [replace(result, source_type="raw_image") for result in raw_results]
 
