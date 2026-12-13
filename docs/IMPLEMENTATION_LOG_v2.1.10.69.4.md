@@ -79,3 +79,5 @@ This log is maintained in the repository and the key entries are also reported i
 
 ## B-13 — Read-only inspector
 - Opening datasets no longer invokes destructive cleanup. Existing invalid-label flags remain. Normalize high-bit-depth grayscale previews using shared contrast range. Explicit save behavior unchanged. Test milestone due.
+
+M-05 partial: added transactional SQLite claim_queued_worker_job for independent worker ownership, preserving the shared accelerator slot and skipping cancelling jobs. Not wired into dispatch yet; existing desktop and hosted behavior unchanged. Lease renewal, fenced completion, restart recovery and independent worker integration remain pending. No tests run or edited.

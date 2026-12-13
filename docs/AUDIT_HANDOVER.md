@@ -156,3 +156,5 @@ M-04 partial: wire existing InferenceConfig.class_agnostic_nms into orthomosaic 
 M-04 grayscale duplication: single and folder Make Dataset requests now default create_grayscale_mirror=false; explicit API opt-in preserves prior mirror generation. Existing datasets untouched. UI opt-in and disk budgeting for explicitly requested mirrors pending. No tests run.
 
 M-04 ONNX safety: RGB letterbox accepts actual HWC single-channel grayscale, rejects empty images and extra channels rather than silently discarding spectral data. Existing RGB model contract unchanged. Direct RGBA callers must explicitly convert to RGB. Full multispectral tensor preprocessing and modality-aware model support pending; no tests run.
+
+M-05 partial: added transactional SQLite claim_queued_worker_job for independent worker ownership, preserving the shared accelerator slot and skipping cancelling jobs. Not wired into dispatch yet; existing desktop and hosted behavior unchanged. Lease renewal, fenced completion, restart recovery and independent worker integration remain pending. No tests run or edited.

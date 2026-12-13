@@ -1351,6 +1351,48 @@ class SQLiteStore:
             self._append_job_event(conn, job_id, "created", "queued", "queued", "Inference worker queued…", {"kind": "inference", "mode": mode}, created_at=now)
         return run_id
 
+    def claim_queued_worker_job(self, kind: str, owner: str) -> str | None:
+        """Atomically claim one queued job for an independent worker.
+
+        This is a durable ownership primitive, not an automatic retry policy.
+        A claimed job is never reassigned solely because a timeout elapsed.
+        """
+        if kind not in {"inference", "training"}:
+            raise ValueError("Unsupported worker kind")
+        if not isinstance(owner, str) or not owner.strip() or len(owner) > 128:
+            raise ValueError("Worker owner must contain 1..128 characters")
+        now = _now()
+        with self.transaction() as conn:
+            # Preserve the existing shared accelerator reservation.
+            if conn.execute(
+                "SELECT 1 FROM jobs WHERE kind IN ('inference','training') AND status='running' LIMIT 1"
+            ).fetchone():
+                return None
+            row = conn.execute(
+                "SELECT id,run_id,progress_json FROM jobs WHERE kind=? AND status='queued' "
+                "AND phase='queued' ORDER BY created_at,id LIMIT 1", (kind,),
+            ).fetchone()
+            if row is None:
+                return None
+            progress = _load(row["progress_json"], {})
+            if not isinstance(progress, dict):
+                raise StoreError("Invalid queued job progress")
+            if progress.get("cancel_requested"):
+                return None
+            progress.update({"dispatch_owner": owner, "dispatch_claimed_utc": now})
+            conn.execute(
+                "UPDATE jobs SET status='running',phase='worker_starting',message=?,"
+                "progress_json=?,updated_at=?,started_at=COALESCE(started_at,?) WHERE id=?",
+                ("Independent worker claimed job.", _json(progress), now, now, row["id"]),
+            )
+            if row["run_id"]:
+                conn.execute("UPDATE runs SET status='running',updated_at=? WHERE id=?",
+                             (now, row["run_id"]))
+            self._append_job_event(conn, row["id"], "worker_claimed", "running",
+                                   "worker_starting", "Independent worker claimed job.",
+                                   {"dispatch_owner": owner}, created_at=now)
+            return str(row["id"])
+
     def attach_worker_process(self, job_id: str, worker_type: str, pid: int,
                               identity: str | None, *, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
         """Persist child-process identity without overwriting a fast worker's state.
