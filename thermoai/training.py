@@ -8,6 +8,7 @@ active source dataset and backed up, rather than converted to background samples
 from __future__ import annotations
 
 import csv
+from functools import lru_cache
 import hashlib
 import json
 import math
@@ -20,7 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
-from .filesystem import normalized_path_key as _path_key
+from .filesystem import normalized_path_key as _path_key, open_regular_file_verified, is_regular_nonsymlink_file
 from .module_types import MODULE_TYPE_EXCLUDED_CLASS_NAMES, module_type_folder_name, normalize_module_type
 
 
@@ -1291,25 +1292,43 @@ def _numeric_row(row: dict[str, str]) -> dict[str, float | int | None]:
     return output
 
 
+@lru_cache(maxsize=16)
+def _read_epoch_csv(path: str, device: int, inode: int, size: int, modified: int, changed: int):
+    """Cache bounded epoch histories by file identity and modification state."""
+    if size > 8 * 1024 * 1024:
+        raise TrainingDataError("Training metrics CSV exceeds 8 MiB.")
+    import io
+    with open_regular_file_verified(path) as raw:
+        before = os.fstat(raw.fileno())
+        if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (device, inode, size, modified, changed):
+            raise OSError("Metrics CSV changed before reading; retry on the next refresh.")
+        data = raw.read(size)
+    reader = csv.DictReader(io.StringIO(data.decode("utf-8-sig"), newline=""), skipinitialspace=True)
+    columns = tuple(str(column).strip() for column in (reader.fieldnames or []))
+    rows = tuple(_numeric_row(row) for row in reader if None not in row and all(value is not None for value in row.values()))
+    return columns, rows
+
+
 def read_run_metrics(run_dir: str | Path) -> dict[str, Any]:
     """Read Ultralytics results.csv and run metadata for the Metrics sub-tab."""
     folder = Path(run_dir)
     csv_path = folder / "results.csv"
     rows: list[dict[str, float | int | None]] = []
     columns: list[str] = []
-    if csv_path.is_file():
+    if is_regular_nonsymlink_file(csv_path):
         try:
-            with csv_path.open("r", encoding="utf-8-sig", newline="") as handle:
-                reader = csv.DictReader(handle, skipinitialspace=True)
-                columns = [str(column).strip() for column in (reader.fieldnames or [])]
-                rows = [_numeric_row(row) for row in reader]
-        except OSError as exc:
+            info = csv_path.lstat()
+            cached_columns, cached_rows = _read_epoch_csv(str(csv_path.absolute()), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+            columns = list(cached_columns)
+            rows = [dict(row) for row in cached_rows]
+        except (OSError, UnicodeError, csv.Error) as exc:
             raise TrainingDataError(f"Cannot read training metrics {csv_path}: {exc}") from exc
     live_batch: dict[str, Any] = {}
     live_path = folder / "live_metrics.json"
-    if live_path.is_file() and not live_path.is_symlink():
+    if is_regular_nonsymlink_file(live_path):
         try:
-            raw_live = json.loads(live_path.read_text(encoding="utf-8"))
+            with open_regular_file_verified(live_path) as stream:
+                raw_live = json.loads(stream.read(1024 * 1024 + 1).decode("utf-8"))
             if isinstance(raw_live, dict):
                 raw_losses = raw_live.get("losses") if isinstance(raw_live.get("losses"), dict) else {}
                 raw_rates = raw_live.get("learning_rates") if isinstance(raw_live.get("learning_rates"), dict) else {}
@@ -1318,21 +1337,23 @@ def read_run_metrics(run_dir: str | Path) -> dict[str, Any]:
                     "epochs": int(raw_live.get("epochs", 0) or 0),
                     "batch": int(raw_live.get("batch", 0) or 0),
                     "batches": int(raw_live.get("batches", 0) or 0),
-                    "progress_percent": raw_live.get("progress_percent"),
+                    "progress_percent": (raw_live.get("progress_percent") if isinstance(raw_live.get("progress_percent"), (int, float)) and math.isfinite(raw_live["progress_percent"]) else None),
                     "losses": {str(key)[:80]: float(value) for key, value in raw_losses.items()
                                if isinstance(value, (int, float)) and math.isfinite(float(value))},
                     "learning_rates": {str(key)[:80]: float(value) for key, value in raw_rates.items()
                                         if isinstance(value, (int, float)) and math.isfinite(float(value))},
                     "updated_utc": str(raw_live.get("updated_utc", ""))[:40],
                 }
-        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        except (OSError, ValueError, TypeError, OverflowError):
             live_batch = {}
     metadata_path = folder / "run_metadata.json"
     metadata: dict[str, Any] = {}
-    if metadata_path.is_file():
+    if is_regular_nonsymlink_file(metadata_path):
         try:
-            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            with open_regular_file_verified(metadata_path) as stream:
+                parsed_metadata = json.loads(stream.read(8 * 1024 * 1024 + 1).decode("utf-8"))
+            metadata = parsed_metadata if isinstance(parsed_metadata, dict) else {}
+        except (OSError, ValueError):
             metadata = {}
     return {
         "run_name": folder.name,
