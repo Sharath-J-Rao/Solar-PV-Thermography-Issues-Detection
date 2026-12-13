@@ -1393,6 +1393,29 @@ class SQLiteStore:
                                    {"dispatch_owner": owner}, created_at=now)
             return str(row["id"])
 
+    def heartbeat_worker_claim(self, job_id: str, owner: str) -> bool:
+        """Refresh an active claim without replacing concurrent progress fields.
+
+        False means ownership was lost or the job is no longer running.
+        Heartbeats are diagnostic until fenced recovery is enabled.
+        """
+        if not isinstance(owner, str) or not owner.strip():
+            return False
+        with self.transaction() as conn:
+            row = conn.execute(
+                "SELECT status,progress_json FROM jobs WHERE id=?", (job_id,),
+            ).fetchone()
+            if row is None or row["status"] != "running":
+                return False
+            progress = _load(row["progress_json"], {})
+            if not isinstance(progress, dict) or progress.get("dispatch_owner") != owner:
+                return False
+            progress["dispatch_heartbeat_utc"] = _now()
+            # Do not change phase, cancellation flags or pipeline progress.
+            conn.execute("UPDATE jobs SET progress_json=? WHERE id=?",
+                         (_json(progress), job_id))
+            return True
+
     def attach_worker_process(self, job_id: str, worker_type: str, pid: int,
                               identity: str | None, *, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
         """Persist child-process identity without overwriting a fast worker's state.
