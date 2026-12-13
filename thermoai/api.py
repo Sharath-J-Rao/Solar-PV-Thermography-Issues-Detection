@@ -3858,6 +3858,18 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
 
                         if current_identity == expected_identity:
                             continue
+
+                        # A claimed inference job is retired only after its recorded
+                        # process identity is no longer present; never recover by lease age.
+                        dispatch_owner = str((latest.get("progress") or {}).get("dispatch_owner") or "")
+                        if worker.get("kind") == "inference" and dispatch_owner:
+                            if store.interrupt_worker_claim(worker["job_id"], dispatch_owner):
+                                logging.warning(
+                                    "Retired abandoned inference claim after process identity loss: job=%s pid=%s",
+                                    worker["job_id"], pid,
+                                )
+                            continue
+
                         cancelled = (str(latest.get("phase", "")).casefold() == "cancelling"
                                      or bool(worker.get("cancel_file") and Path(str(worker["cancel_file"])).exists()))
                         message = ("Retained worker exited after a cancellation request."
