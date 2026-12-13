@@ -142,6 +142,12 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
     deploy_mode = str(os.environ.get("SOLARPV_DEPLOY_MODE", "desktop")).strip().casefold()
     if deploy_mode not in {"desktop", "hosted"}:
         raise RuntimeError("SOLARPV_DEPLOY_MODE must be 'desktop' or 'hosted'.")
+    # Hosted deployments can optionally hand persisted inference jobs to a separate worker.
+    inference_dispatch_mode = os.environ.get("SOLARPV_INFERENCE_DISPATCH_MODE", "local").strip().casefold()
+    if inference_dispatch_mode not in {"local", "external"}:
+        raise RuntimeError("SOLARPV_INFERENCE_DISPATCH_MODE must be 'local' or 'external'.")
+    if inference_dispatch_mode == "external" and deploy_mode != "hosted":
+        raise RuntimeError("External inference dispatch requires hosted deployment mode.")
     # Desktop retains its existing Co-Pilot behavior; hosted defaults to opt-in.
     ai_flag = os.environ.get("SOLARPV_ENABLE_AI_COPILOT", "1" if deploy_mode == "desktop" else "0").strip().lower()
     if ai_flag not in {"0", "1", "true", "false", "yes", "no", "on", "off"}:
@@ -228,7 +234,9 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
 
     # In-process daemon jobs cannot be resumed safely after a service restart.
     # Mark them interrupted durably; their completed results remain retrievable.
-    recovered_jobs = store.recover_interrupted_jobs() if recover_jobs else 0
+    recovered_jobs = store.recover_interrupted_jobs(
+        preserve_queued_inference=(inference_dispatch_mode == "external")
+    ) if recover_jobs else 0
     # Temporary compatibility host while worker execution closures are being moved
     # into framework-independent application services. It does not build ASGI routes.
     @asynccontextmanager
@@ -495,6 +503,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
     app.state.home_dir = app_home
     app.state.database_path = database_path
     app.state.deploy_mode = deploy_mode
+    app.state.inference_dispatch_mode = inference_dispatch_mode
     app.state.ai_copilot_enabled = ai_copilot_enabled
     app.state.data_root = hosted_data_root
     app.state.backup_lock = threading.RLock()
@@ -2407,6 +2416,13 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"Could not create persistent inference record: {exc}") from exc
+        if inference_dispatch_mode == "external":
+            # Only the independently deployed worker may claim these queued jobs.
+            # The API must never spawn or reserve another GPU process in this mode.
+            return {"job_id": job_id, "run_id": run_id, "project_id": project["id"],
+                    "model_id": model_id, "worker_pid": None, "status": "queued",
+                    "phase": "queued", "worker_mode": "external_polling",
+                    "gsd_comparison": gsd_comparison}
         import subprocess
         import sys
         worker_log_dir = app_home / "logs" / "inference_workers"
@@ -2960,6 +2976,13 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 try:
                     active_workers = store.list_active_worker_jobs()
                     for worker in active_workers:
+                        # Do not use the API container's PID namespace to retire an
+                        # independent worker's durable claim; operator-verified death
+                        # requires an explicit recovery action, never a heartbeat guess.
+                        if (inference_dispatch_mode == "external"
+                                and worker.get("kind") == "inference"
+                                and worker.get("dispatch_owner")):
+                            continue
                         pid = worker.get("worker_pid")
                         expected_identity = worker.get("worker_identity")
                         # Claimed inference commands are not sent until PID identity
