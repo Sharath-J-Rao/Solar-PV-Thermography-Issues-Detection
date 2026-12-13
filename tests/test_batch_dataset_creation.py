@@ -50,7 +50,7 @@ def test_batch_builder_recursively_creates_one_dataset_per_source_folder(tmp_pat
 
     output_root = tmp_path / "generated datasets"
     result = build_datasets_from_folder(source_root, output_root, tile_width=640, tile_height=512,
-                                        overlap=0.2, geojson_crs="EPSG:32632")
+                                        overlap=0.2, geojson_crs="EPSG:32632", create_grayscale_mirror=True)
 
     assert result["status"] == "completed"
     assert result["discovered_count"] == 2
@@ -85,6 +85,7 @@ def test_single_make_dataset_api_also_creates_grayscale_mirror(tmp_path: Path) -
         "out_dir": str(output_root),
         "tile_width": 640, "tile_height": 512, "overlap": 0.2,
         "geojson_crs": "EPSG:32632", "module_type": "crystalline_silicon",
+        "create_grayscale_mirror": True,
     })
     assert response.status_code == 200, response.text
     result = response.json()
