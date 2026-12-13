@@ -18,7 +18,7 @@ try {
     if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
         # FILE_ATTRIBUTE_REPARSE_POINT is also used by OneDrive cloud placeholders.
         # Inspect the tag and reject only path-redirection tags (symlink/junction).
-        if (-not ('SolarPV.ReparseTagReader' -as [type])) {
+        if (-not ('SolarPVReparseTagReader' -as [type])) {
             Add-Type -TypeDefinition @"
 using System;
 using System.ComponentModel;
