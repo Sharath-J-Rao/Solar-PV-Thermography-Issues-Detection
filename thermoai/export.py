@@ -532,8 +532,7 @@ def _render_annotated_image(
                             if max_x < x_off or min_x >= x_off + tile_width or max_y < y_off or min_y >= y_off + tile_height:
                                 continue
                             local_points = [
-                                (min(x, max(0, tile_width - 1)), min(y, max(0, tile_height - 1)))
-                                for x, y in ((point[0] - x_off, point[1] - y_off) for point in points)
+                                (point[0] - x_off, point[1] - y_off) for point in points
                             ]
                             class_color = record["class_color"]
                             review_color = record["review_color"]
@@ -544,18 +543,19 @@ def _render_annotated_image(
                                     (px - radius, py - radius, px + radius, py + radius),
                                     fill=review_color, outline=(255, 255, 255), width=max(1, stroke // 2),
                                 )
-                            text_box = draw.textbbox((0, 0), record["label"], font=font)
-                            label_width = max(1, text_box[2] - text_box[0])
-                            label_height = max(1, text_box[3] - text_box[1])
-                            anchor_x = max(0, min(int(min(px for px, _ in local_points)), max(0, tile_width - label_width - 12)))
-                            anchor_y = int(min(py for _, py in local_points)) - label_height - 12
-                            if anchor_y < 0:
-                                anchor_y = min(max(0, int(max(py for _, py in local_points)) + 5), max(0, tile_height - label_height - 10))
-                            draw.rounded_rectangle(
-                                (anchor_x, anchor_y, anchor_x + label_width + 12, anchor_y + label_height + 10),
-                                radius=3, fill=class_color, outline=review_color, width=max(1, stroke // 2),
-                            )
-                            draw.text((anchor_x + 6, anchor_y + 4), record["label"], fill=(255, 255, 255), font=font)
+                            if x_off <= min_x < x_off + tile_width and y_off <= min_y < y_off + tile_height:
+                                text_box = draw.textbbox((0, 0), record["label"], font=font)
+                                label_width = max(1, text_box[2] - text_box[0])
+                                label_height = max(1, text_box[3] - text_box[1])
+                                anchor_x = max(0, min(int(min(px for px, _ in local_points)), max(0, tile_width - label_width - 12)))
+                                anchor_y = int(min(py for _, py in local_points)) - label_height - 12
+                                if anchor_y < 0:
+                                    anchor_y = min(max(0, int(max(py for _, py in local_points)) + 5), max(0, tile_height - label_height - 10))
+                                draw.rounded_rectangle(
+                                    (anchor_x, anchor_y, anchor_x + label_width + 12, anchor_y + label_height + 10),
+                                    radius=3, fill=class_color, outline=review_color, width=max(1, stroke // 2),
+                                )
+                                draw.text((anchor_x + 6, anchor_y + 4), record["label"], fill=(255, 255, 255), font=font)
                         destination.write(
                             np.moveaxis(np.asarray(tile, dtype=np.uint8), 2, 0),
                             window=Window(x_off, y_off, tile_width, tile_height),
@@ -572,12 +572,12 @@ def _render_annotated_image(
         def jpeg_segment(marker: int, payload: bytes) -> bytes:
             if len(payload) > 65_533:
                 raise ExportError("Camera metadata is too large for a standard JPEG metadata segment.")
-            return b"\\xff" + bytes((marker,)) + (len(payload) + 2).to_bytes(2, "big") + payload
+            return b"\xff" + bytes((marker,)) + (len(payload) + 2).to_bytes(2, "big") + payload
 
         metadata_segments: list[bytes] = []
         exif_bytes = source_metadata.get("exif_bytes") or b""
         if exif_bytes:
-            metadata_segments.append(jpeg_segment(0xE1, b"Exif\\x00\\x00" + exif_bytes))
+            metadata_segments.append(jpeg_segment(0xE1, b"Exif\x00\x00" + exif_bytes))
         icc_profile = source_metadata.get("icc_profile") or b""
         if icc_profile:
             chunk_size = 65_519
@@ -585,21 +585,21 @@ def _render_annotated_image(
             if len(chunks) > 255:
                 raise ExportError("ICC profile is too large to embed in a JPEG.")
             metadata_segments.extend(
-                jpeg_segment(0xE2, b"ICC_PROFILE\\x00" + bytes((index + 1, len(chunks))) + chunk)
+                jpeg_segment(0xE2, b"ICC_PROFILE\x00" + bytes((index + 1, len(chunks))) + chunk)
                 for index, chunk in enumerate(chunks)
             )
         xmp_bytes = source_metadata.get("xmp_bytes") or b""
         if xmp_bytes:
-            metadata_segments.append(jpeg_segment(0xE1, b"http://ns.adobe.com/xap/1.0/\\x00" + xmp_bytes))
+            metadata_segments.append(jpeg_segment(0xE1, b"http://ns.adobe.com/xap/1.0/\x00" + xmp_bytes))
 
         try:
             with intermediate_jpeg.open("rb") as source, output_path.open("wb") as destination:
-                if source.read(2) != b"\\xff\\xd8":
+                if source.read(2) != b"\xff\xd8":
                     raise ExportError("GDAL produced an invalid JPEG stream.")
-                destination.write(b"\\xff\\xd8")
+                destination.write(b"\xff\xd8")
                 # Keep a leading JFIF APP0 segment in its conventional position.
                 marker = source.read(2)
-                if marker == b"\\xff\\xe0":
+                if marker == b"\xff\xe0":
                     length_bytes = source.read(2)
                     if len(length_bytes) != 2:
                         raise ExportError("GDAL produced a truncated JPEG APP0 segment.")
