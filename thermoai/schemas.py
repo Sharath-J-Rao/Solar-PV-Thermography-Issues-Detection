@@ -138,6 +138,7 @@ class NegativeSampleClipRequest(BaseModel):
 
 
 class MakeDatasetRequest(BaseModel):
+    create_grayscale_mirror: bool = False
     tif_path: str = Field(min_length=1)
     geojson_path: str = Field(min_length=1)
     out_dir: str = Field(min_length=1)
@@ -152,6 +153,7 @@ class MakeDatasetRequest(BaseModel):
 
 
 class MakeDatasetFolderRequest(BaseModel):
+    create_grayscale_mirror: bool = False
     source_root: str = Field(min_length=1, max_length=4096)
     out_dir: str = Field(min_length=1, max_length=4096)
     tile_width: int = Field(default=1024, ge=64, le=8192)

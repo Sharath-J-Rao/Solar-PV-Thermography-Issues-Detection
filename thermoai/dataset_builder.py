@@ -1059,7 +1059,8 @@ def build_datasets_from_folder(source_root: str | Path, out_dir: str | Path, *,
                                overlap: float = 0.2, min_area_px: float = 4.0,
                                geojson_crs: str | None = None,
                                map_selected_classes_to_hotspot: bool = False,
-                               module_type: str | None = None) -> dict[str, Any]:
+                               module_type: str | None = None,
+                               create_grayscale_mirror: bool = False) -> dict[str, Any]:
     """Create independent technology-separated datasets from recursively discovered source pairs.
 
     Expected source layout is ``source_root/poly/site/...`` and/or
@@ -1150,7 +1151,7 @@ def build_datasets_from_folder(source_root: str | Path, out_dir: str | Path, *,
                 map_selected_classes_to_hotspot=map_selected_classes_to_hotspot,
                 dataset_name=dataset_name,
                 module_type=module_type,
-                grayscale_mirror_parent=output_root / "gray scale" / bucket.name,
+                grayscale_mirror_parent=(output_root / "gray scale" / bucket.name if create_grayscale_mirror else None),
             )
             results.append({
                 "status": "completed", "module_type": module_type,
