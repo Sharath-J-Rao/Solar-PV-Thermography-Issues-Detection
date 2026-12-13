@@ -62,7 +62,11 @@ def verify(channel: str) -> bool:
                                 text=True, timeout=120, check=True)
         info = json.loads(result.stdout.strip().splitlines()[-1])
         version = info["version"].split("+", 1)[0]
-    except (OSError, subprocess.SubprocessError, ValueError, IndexError, KeyError) as exc:
+        cuda = info["cuda"]
+        available = info["available"]
+        if not isinstance(available, bool) or (cuda is not None and not isinstance(cuda, str)):
+            raise ValueError("Invalid PyTorch probe response")
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError, KeyError, TypeError, AttributeError) as exc:
         print(f"PyTorch verification failed: {exc}", file=sys.stderr)
         return False
     print(f"PyTorch {info['version']}; CUDA runtime={info['cuda']}; CUDA available={info['available']}")
@@ -70,8 +74,8 @@ def verify(channel: str) -> bool:
         print(f"Expected PyTorch {TORCH_VERSION}, found {version}.", file=sys.stderr)
         return False
     if channel == "cpu":
-        return info["cuda"] is None
-    if info["cuda"] is None or not info["available"]:
+        return cuda is None and not available
+    if cuda is None or not available:
         print("CUDA wheel installed but CUDA is not usable; replacing it with the CPU wheel.", file=sys.stderr)
         return False
     return True
