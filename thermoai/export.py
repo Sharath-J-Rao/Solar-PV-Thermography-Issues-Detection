@@ -129,6 +129,9 @@ def build_inference_geojson(
                 except Exception:
                     # Geometry remains exportable when area is undefined for its CRS.
                     logging.debug("Area omitted for an export geometry that has no supported planar area.", exc_info=True)
+                confidence = float(detection.get("confidence", 0.0))
+                if not math.isfinite(confidence) or not 0.0 <= confidence <= 1.0:
+                    raise ExportError("Detection confidence must be finite and between 0 and 1.")
                 properties = {
                     # Existing consumer fields are retained for backward compatibility.
                     "uid": detection_id,
@@ -143,7 +146,7 @@ def build_inference_geojson(
                     "model_class_name": str(class_info["name"]),
                     "model_index": class_index,
                     "class_display_name": inference_display_name(class_info),
-                    "confidence": float(detection.get("confidence", 0.0)),
+                    "confidence": confidence,
                     "review_status": review_status,
                     "t_max_c": None,
                     "t_ref_c": None,
