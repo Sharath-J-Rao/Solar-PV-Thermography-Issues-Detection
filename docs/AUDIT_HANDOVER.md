@@ -494,3 +494,7 @@ P12 (credential storage) and P13 (worker snapshot persistence) are skipped by ex
 
 ### P14 partial — backup efficiency and recovery
 Commit 8a7c81aeac709b3e2e6b21e0854eace03cd25564 stores already-gzipped evidence without recompression and retains rollback directory if rollback raises. ZIP size may increase slightly. Runtime tests not executed. Snapshot-consistent evidence inventory and redundant database validation review remain open. P12/P13 skipped by user. Release ZIP not verified.
+
+
+### P14 follow-up
+Commit ee8008364a8bf487965ac99d21bc385ed920c1cf streams job result fields from the read-only staged SQLite snapshot instead of querying live project records, and removes redundant pre-snapshot VLM integrity scan while retaining staged validation. Earlier gzip storage and rollback preservation remain. Full checksum verification retained intentionally. External evidence may still disappear concurrently; missing evidence fails backup unless explicitly allowed for safety snapshots. Runtime and connected test acceptance pending. Next P15 after regression review.
