@@ -231,6 +231,11 @@ def _build_dataset_from_geojson_impl(
         props = feature.get("properties") or {}
         class_name = str(props.get("class_name") or "").strip()
         raw_id = props.get("class_id")
+        # Legacy Clip Boundary is a preparation marker, never a detector label.
+        if str(raw_id).strip() == "318" or class_name == "clip_boundary":
+            if class_name not in ("", "clip_boundary") or raw_id not in (None, "", 318, "318"):
+                raise DatasetBuildError(f"Feature {feature_number} has conflicting Clip Boundary class fields")
+            continue
         class_item = None
         if raw_id not in (None, ""):
             try:

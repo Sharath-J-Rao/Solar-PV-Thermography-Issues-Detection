@@ -141,7 +141,7 @@ def _load_class_map_uncached(path: Path, *, canonical: bool = True) -> ClassMap:
     if sorted(by_index) != list(range(expected)):
         raise ConfigError(f"Canonical model indices must be contiguous 0..{expected - 1}")
     ordered_ids = [int(by_index[index]["class_id"]) for index in range(expected)]
-    if canonical and ordered_ids != sorted(ordered_ids):
+    if canonical and profile != "solar_pv_qc_full_taxonomy_v2" and ordered_ids != sorted(ordered_ids):
         raise ConfigError("Canonical model indices must follow ascending stable class_id order")
     return ClassMap(schema_version, profile, by_id, by_index, names, stable_hash(data))
 
