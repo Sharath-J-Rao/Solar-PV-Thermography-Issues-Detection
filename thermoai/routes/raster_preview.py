@@ -56,10 +56,9 @@ def build_router(*, store: Any) -> APIRouter:
                 preview = Image.fromarray(rgb)
             else:
                 with Image.open(asset) as source:
-                    source.load()
-                    preview = source.copy()
-                preview.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
-                preview = preview.convert("RGB")
+                    # Thumbnail before copying; JPEG can use decoder-level downsampling.
+                    source.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+                    preview = source.convert("RGB")
             buf = BytesIO()
             preview.save(buf, format="JPEG", quality=88, optimize=True)
             headers = {
@@ -182,7 +181,7 @@ def build_router(*, store: Any) -> APIRouter:
                 rgba = np.dstack((rgb, alpha))
                 image = Image.fromarray(rgba, mode="RGBA")
                 output = BytesIO()
-                image.save(output, format="PNG", optimize=True)
+                image.save(output, format="PNG", compress_level=3)
                 headers = {
                     "X-Source-Width": str(dataset.width), "X-Source-Height": str(dataset.height),
                     "X-Tile-Source-X": str(col_off), "X-Tile-Source-Y": str(row_off),
