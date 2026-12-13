@@ -74,3 +74,10 @@ def test_hosted_json_guard_rejects_malformed_deep_and_oversized_bodies(tmp_path,
             assert response.status_code == 400, response.text
         response = client.post("/api/v1/uploads/chunked", content=b" " * (16 * 1024 * 1024 + 1), headers=headers)
         assert response.status_code == 413, response.text
+        # FastAPI accepts headerless JSON; the hosted guard must inspect it too.
+        response = client.post(
+            "/api/v1/uploads/chunked",
+            content=b'{"root": "../../outside"}',
+            headers={"Authorization": "Bearer " + "t" * 48},
+        )
+        assert response.status_code == 403, response.text
