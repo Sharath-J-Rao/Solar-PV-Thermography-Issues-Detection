@@ -1,0 +1,419 @@
+"""Oriented bounding-box geometry helpers."""
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+import logging
+import math
+from numbers import Integral
+from typing import Any, Iterable
+import numpy as np
+from shapely.geometry import Polygon, box
+try:
+    from shapely.strtree import STRtree
+except ImportError:  # pragma: no cover - optional on older Shapely builds
+    STRtree = None
+
+
+class OBBError(ValueError):
+    pass
+
+
+MODEL_CLASS_COUNT = 41
+
+
+def _validate_xywha(cx: float, cy: float, width: float, height: float, angle_rad: float) -> None:
+    vals = np.asarray([cx, cy, width, height, angle_rad], dtype=float)
+    if not np.isfinite(vals).all():
+        raise OBBError("OBB values must be finite")
+    if width <= 0 or height <= 0:
+        raise OBBError("OBB width and height must be positive")
+
+
+def xywha_to_polygon(cx: float, cy: float, width: float, height: float, angle_rad: float) -> np.ndarray:
+    """Convert centre/size/radians to ordered corners in image pixel coordinates.
+
+    Positive angle rotates clockwise on screen because image y increases downward.
+    Corner sequence is TL, TR, BR, BL when angle is zero.
+    """
+    _validate_xywha(cx, cy, width, height, angle_rad)
+    local = np.array([
+        [-width / 2, -height / 2],
+        [ width / 2, -height / 2],
+        [ width / 2,  height / 2],
+        [-width / 2,  height / 2],
+    ], dtype=float)
+    c, s = math.cos(angle_rad), math.sin(angle_rad)
+    rot = np.array([[c, -s], [s, c]], dtype=float)
+    return local @ rot.T + np.array([cx, cy], dtype=float)
+
+
+def polygon_to_xywha(points: Iterable[Iterable[float]]) -> tuple[float, float, float, float, float]:
+    """Fit the minimum-area enclosing rectangle to a 4+ vertex polygon."""
+    pts = np.asarray(list(points), dtype=float)
+    if pts.ndim != 2 or pts.shape[1] != 2 or len(pts) < 3 or not np.isfinite(pts).all():
+        raise OBBError("Polygon must contain at least three finite XY vertices")
+    poly = Polygon(pts)
+    if not poly.is_valid or poly.area <= 0:
+        raise OBBError("Polygon is invalid or has zero area")
+    coords = np.asarray(poly.exterior.coords[:-1], dtype=float)
+    best = None
+    best_area = float("inf")
+    for i in range(len(coords)):
+        edge = coords[(i + 1) % len(coords)] - coords[i]
+        norm = np.linalg.norm(edge)
+        if norm <= 1e-12:
+            continue
+        ux, uy = edge / norm
+        vx, vy = -uy, ux
+        u = coords[:, 0] * ux + coords[:, 1] * uy
+        v = coords[:, 0] * vx + coords[:, 1] * vy
+        u0, u1 = float(u.min()), float(u.max())
+        v0, v1 = float(v.min()), float(v.max())
+        w, h = u1 - u0, v1 - v0
+        area = w * h
+        if area < best_area:
+            best_area = area
+            cu, cv = (u0 + u1) / 2, (v0 + v1) / 2
+            cx, cy = cu * ux + cv * vx, cu * uy + cv * vy
+            best = (cx, cy, w, h, math.atan2(uy, ux))
+    if best is None:
+        raise OBBError("Unable to fit rectangle")
+    cx, cy, w, h, ang = best
+    # Canonicalize width >= height and angle to [-pi/2, pi/2).
+    if h > w:
+        w, h = h, w
+        ang += math.pi / 2
+    ang = (ang + math.pi / 2) % math.pi - math.pi / 2
+    return float(cx), float(cy), float(w), float(h), float(ang)
+
+
+def _valid_polygon(points: Iterable[Iterable[float]]) -> Polygon | None:
+    """Build a valid polygon once, returning None for malformed geometry."""
+    try:
+        values = np.asarray(list(points), dtype=float)
+        if values.ndim != 2 or values.shape[1] != 2 or len(values) < 3 or not np.isfinite(values).all():
+            return None
+        polygon = Polygon(values)
+        return polygon if polygon.is_valid and polygon.area > 0 else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _polygon_iou_cached(a: Polygon, b: Polygon) -> float:
+    """Calculate IoU from cached polygons without constructing a union geometry."""
+    ax0, ay0, ax1, ay1 = a.bounds
+    bx0, by0, bx1, by1 = b.bounds
+    if ax1 <= bx0 or bx1 <= ax0 or ay1 <= by0 or by1 <= ay0:
+        return 0.0
+    area_a, area_b = float(a.area), float(b.area)
+    if area_a <= 0.0 or area_b <= 0.0:
+        return 0.0
+    intersection = float(a.intersection(b).area)
+    union = area_a + area_b - intersection
+    return intersection / union if union > 0.0 else 0.0
+
+
+def _spatial_index(polygons: list[Polygon | None]):
+    """Build an STRtree with lookup compatible with Shapely 1.x and 2.x."""
+    valid = [(index, poly) for index, poly in enumerate(polygons) if poly is not None]
+    if not valid or STRtree is None:
+        return None, {}, {}, None
+    geoms = [poly for _, poly in valid]
+    identity_to_indices: dict[int, list[int]] = {}
+    wkb_to_indices: dict[bytes, list[int]] = {}
+    for index, poly in valid:
+        identity_to_indices.setdefault(id(poly), []).append(index)
+        # Shapely 1.x may return cloned geometry wrappers from STRtree.query().
+        wkb_to_indices.setdefault(bytes(poly.wkb), []).append(index)
+    try:
+        return STRtree(geoms), identity_to_indices, wkb_to_indices, [index for index, _ in valid]
+    except Exception:
+        logging.warning("Could not build OBB STRtree; using bounding-box filtering", exc_info=True)
+        return None, {}, {}, None
+
+
+def _spatial_candidates(tree: Any, identity_to_indices: dict[int, list[int]],
+                        wkb_to_indices: dict[bytes, list[int]], tree_indices: list[int] | None,
+                        polygon: Polygon, polygon_count: int) -> set[int]:
+    if tree is None:
+        return set(range(polygon_count))
+    try:
+        found = tree.query(polygon)
+        result: set[int] = set()
+        for item in found:
+            if isinstance(item, (int, np.integer)):
+                local_index = int(item)
+                if tree_indices is not None and 0 <= local_index < len(tree_indices):
+                    result.add(tree_indices[local_index])
+            else:
+                matched = identity_to_indices.get(id(item))
+                if matched is None:
+                    try:
+                        matched = wkb_to_indices.get(bytes(item.wkb), ())
+                    except Exception:
+                        matched = ()
+                result.update(matched)
+        return result
+    except Exception:
+        logging.warning("OBB STRtree query failed; falling back to bounding boxes", exc_info=True)
+        return set(range(polygon_count))
+
+
+def polygon_iou(a: Iterable[Iterable[float]], b: Iterable[Iterable[float]]) -> float:
+    pa, pb = _valid_polygon(a), _valid_polygon(b)
+    if pa is None or pb is None:
+        return 0.0
+    return float(_polygon_iou_cached(pa, pb))
+
+
+def clip_polygon(points: Iterable[Iterable[float]], width: int, height: int) -> np.ndarray:
+    if width <= 0 or height <= 0:
+        raise OBBError("Image dimensions must be positive")
+    poly = Polygon(np.asarray(list(points), dtype=float))
+    if not poly.is_valid or poly.area <= 0:
+        raise OBBError("Input polygon is invalid")
+    clipped = poly.intersection(box(0, 0, width, height))
+    if clipped.is_empty or clipped.geom_type != "Polygon" or clipped.area <= 0:
+        raise OBBError("Polygon does not intersect image bounds as a single polygon")
+    return np.asarray(clipped.exterior.coords[:-1], dtype=float)
+
+
+@dataclass(frozen=True)
+class OBBDetection:
+    polygon: tuple[tuple[float, float], ...]
+    confidence: float
+    class_index: int
+    source_id: str | None = None
+    # Stable identity of one source-frame observation. It remains constant when
+    # that observation is registered into map coordinates or deduplicated.
+    source_detection_id: str | None = None
+    # Additional raw-frame observations represented by one deduplicated map box.
+    source_detection_aliases: tuple[str, ...] = ()
+    # Optional trusted per-view score in [0, 1]; None preserves confidence-only NMS.
+    view_weight: float | None = None
+    # Stable hash of the original raw frame; aliases are merged only across unique frames.
+    source_frame_id: str | None = None
+    source_frame_aliases: tuple[str, ...] = ()
+    # Set only when sub-threshold detections are supported by distinct raw frames.
+    consensus_frame_count: int = 0
+    consensus_promoted: bool = False
+    # Logical identity/provenance for a defect reconstructed from adjacent tiles.
+    logical_defect_id: str | None = None
+    stitched_fragment_count: int = 1
+    stitched_source_ids: tuple[str, ...] = ()
+    stitch_method: str | None = None
+
+    def __post_init__(self) -> None:
+        """Reject class IDs outside the canonical model taxonomy at the boundary.
+
+        This catches malformed detector outputs before tile merging, GeoJSON
+        export, or persistent review storage can assign meaning to an unknown
+        class. NumPy integer scalars are accepted and normalized to ``int``.
+        """
+        value = self.class_index
+        if isinstance(value, bool) or not isinstance(value, Integral):
+            raise OBBError("Detection class_index must be an integer in [0, 40]")
+        if not 0 <= int(value) < MODEL_CLASS_COUNT:
+            raise OBBError("Detection class_index must be an integer in [0, 40]")
+        object.__setattr__(self, "class_index", int(value))
+
+
+def pose_view_weight(
+    off_nadir_angle_deg: float | None,
+    raw_polygon: Iterable[Iterable[float]],
+    image_width: int | None,
+    image_height: int | None,
+) -> float | None:
+    """Compute a conservative view score from an explicit off-nadir angle.
+
+    No yaw/pitch inference is attempted. The outer 10% image margin receives a
+    0.5 centre penalty, following the production roadmap's nadir/centre preference.
+    Missing or invalid camera metadata returns None so legacy NMS is unchanged.
+    """
+    if off_nadir_angle_deg is None or image_width is None or image_height is None:
+        return None
+    try:
+        angle = float(off_nadir_angle_deg)
+        width, height = int(image_width), int(image_height)
+        points = np.asarray(list(raw_polygon), dtype=float)
+        if (not math.isfinite(angle) or not 0.0 <= angle <= 90.0 or width <= 0 or height <= 0
+                or points.ndim != 2 or points.shape[1] != 2 or len(points) < 3
+                or not np.isfinite(points).all()):
+            return None
+        cx, cy = points.mean(axis=0)
+        edge_margin = 0.10
+        at_edge = (cx < width * edge_margin or cx > width * (1.0 - edge_margin)
+                   or cy < height * edge_margin or cy > height * (1.0 - edge_margin))
+        center_weight = 0.5 if at_edge else 1.0
+        return float(max(0.0, min(1.0, math.cos(math.radians(angle)) ** 2 * center_weight)))
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def deduplicate_detections(
+    detections: Iterable[OBBDetection], *, iou_threshold: float = 0.5, class_aware: bool = True
+) -> list[OBBDetection]:
+    """Greedy polygon NMS with cached polygons and spatial candidate lookup."""
+    if not 0 <= iou_threshold <= 1:
+        raise OBBError("iou_threshold must be between 0 and 1")
+    items = list(detections)
+    for det in items:
+        if not math.isfinite(det.confidence) or not 0 <= det.confidence <= 1:
+            raise OBBError("Detection confidence must be in [0,1]")
+    polygons = [_valid_polygon(det.polygon) for det in items]
+    if any(poly is None for poly in polygons):
+        raise OBBError("Detection polygon must be valid and have positive area")
+    tree, identity_map, wkb_map, tree_indices = _spatial_index(polygons)
+    order = sorted(range(len(items)), key=lambda index: (-items[index].confidence, index))
+    kept_indices: list[int] = []
+    kept_index_set: set[int] = set()
+    for candidate_index in order:
+        candidate = items[candidate_index]
+        candidate_poly = polygons[candidate_index]
+        assert candidate_poly is not None
+        nearby = _spatial_candidates(tree, identity_map, wkb_map, tree_indices, candidate_poly, len(items))
+        duplicate = False
+        # STRtree returns only intersecting bounding boxes. Intersect that set
+        # with the retained indices rather than walking every retained polygon.
+        for other_index in sorted(nearby.intersection(kept_index_set)):
+            other = items[other_index]
+            if class_aware and candidate.class_index != other.class_index:
+                continue
+            other_poly = polygons[other_index]
+            assert other_poly is not None
+            if _polygon_iou_cached(candidate_poly, other_poly) > iou_threshold:
+                duplicate = True
+                break
+        if not duplicate:
+            kept_indices.append(candidate_index)
+            kept_index_set.add(candidate_index)
+    return [items[index] for index in kept_indices]
+
+
+def deduplicate_tile_detections(
+    detections: Iterable[OBBDetection],
+    *,
+    iou_threshold: float = 0.45,
+    center_distance_ratio: float = 0.25,
+) -> list[OBBDetection]:
+    """Remove cross-tile repeats without relying on mutable object identities.
+
+    Geometry is cached in parallel arrays and an STRtree limits comparisons to
+    intersecting bounds. Invalid model polygons are logged and skipped instead
+    of aborting the complete orthomosaic run.
+    """
+    if not 0.0 <= iou_threshold <= 1.0:
+        raise OBBError("iou_threshold must be in [0,1]")
+    if not math.isfinite(center_distance_ratio) or center_distance_ratio < 0:
+        raise OBBError("center_distance_ratio must be finite and non-negative")
+
+    valid_items: list[OBBDetection] = []
+    polygons: list[Polygon | None] = []
+    metadata: list[tuple[float, float, float] | None] = []
+    for index, det in enumerate(detections):
+        if not math.isfinite(det.confidence) or not 0 <= det.confidence <= 1:
+            logging.warning("Skipping tile detection %d with invalid confidence", index)
+            continue
+        poly = _valid_polygon(det.polygon)
+        if poly is None:
+            logging.warning("Skipping invalid/zero-area tile detection %d (source=%s)", index, det.source_id)
+            continue
+        centroid = poly.centroid
+        valid_items.append(det)
+        polygons.append(poly)
+        metadata.append((float(centroid.x), float(centroid.y), math.sqrt(float(poly.area))))
+
+    tree, identity_map, wkb_map, tree_indices = _spatial_index(polygons)
+    def priority(index: int) -> tuple[float, int]:
+        detection = valid_items[index]
+        weight = detection.view_weight
+        if weight is None or not math.isfinite(float(weight)) or not 0.0 <= float(weight) <= 1.0:
+            weight = 1.0
+        return (-float(detection.confidence) * float(weight), index)
+
+    order = sorted(range(len(valid_items)), key=priority)
+    kept: list[OBBDetection] = []
+    kept_polygons: list[Polygon] = []
+    kept_metadata: list[tuple[float, float, float]] = []
+    kept_source_indices: list[int] = []
+    kept_position_by_source_index: dict[int, int] = {}
+    for candidate_index in order:
+        candidate = valid_items[candidate_index]
+        candidate_poly = polygons[candidate_index]
+        candidate_meta = metadata[candidate_index]
+        assert candidate_poly is not None and candidate_meta is not None
+        cx, cy, scale = candidate_meta
+        nearby = _spatial_candidates(tree, identity_map, wkb_map, tree_indices, candidate_poly, len(valid_items))
+        duplicate_position = None
+        # Resolve only the STRtree hits that have already been retained.
+        # This avoids an O(N²) retained-list scan on large tile collections.
+        candidate_kept_positions = sorted(
+            kept_position_by_source_index[index]
+            for index in nearby
+            if index in kept_position_by_source_index
+        )
+        for kept_position in candidate_kept_positions:
+            other = kept[kept_position]
+            if candidate.class_index != other.class_index:
+                continue
+            other_poly = kept_polygons[kept_position]
+            overlap_iou = _polygon_iou_cached(candidate_poly, other_poly)
+            same_source = bool(candidate.source_id and candidate.source_id == other.source_id)
+
+            # End-to-end / one-to-one detector heads can still emit duplicate
+            # query slots inside one tile. Apply a stricter, local safety pass
+            # rather than assuming the source tile already performed NMS.
+            if same_source:
+                # YOLO one-to-one heads may still emit duplicate query slots
+                # inside the same tile; retain a high-IoU local safety pass.
+                is_duplicate = overlap_iou >= 0.80
+            else:
+                # Use intersection-over-smaller-area before applying any IoU
+                # gate. This catches long string/table repeats even when a
+                # smaller prediction is mostly contained by a much larger one.
+                intersection = float(candidate_poly.intersection(other_poly).area)
+                smaller_area = min(float(candidate_poly.area), float(other_poly.area))
+                containment_ratio = intersection / smaller_area if smaller_area > 0 else 0.0
+                ox, oy, other_scale = kept_metadata[kept_position]
+                close_centres = math.hypot(cx - ox, cy - oy) <= center_distance_ratio * min(scale, other_scale)
+                is_duplicate = containment_ratio >= 0.70 or (
+                    overlap_iou > iou_threshold and close_centres
+                )
+
+            if not is_duplicate:
+                continue
+            duplicate_position = kept_position
+            break
+        if duplicate_position is None:
+            kept_position_by_source_index[candidate_index] = len(kept)
+            kept.append(candidate)
+            kept_polygons.append(candidate_poly)
+            kept_metadata.append(candidate_meta)
+            kept_source_indices.append(candidate_index)
+            continue
+
+        canonical = kept[duplicate_position]
+        aliases = set(canonical.source_detection_aliases)
+        aliases.update(candidate.source_detection_aliases)
+        if candidate.source_detection_id and candidate.source_detection_id != canonical.source_detection_id:
+            aliases.add(candidate.source_detection_id)
+        aliases.discard(canonical.source_detection_id)
+        frame_aliases = set(canonical.source_frame_aliases)
+        frame_aliases.update(candidate.source_frame_aliases)
+        if candidate.source_frame_id and candidate.source_frame_id != canonical.source_frame_id:
+            frame_aliases.add(candidate.source_frame_id)
+        frame_aliases.discard(canonical.source_frame_id)
+        # The canonical geometry is unchanged, so its parallel cached geometry remains valid.
+        kept[duplicate_position] = replace(
+            canonical, source_detection_aliases=tuple(sorted(aliases)),
+            source_frame_aliases=tuple(sorted(frame_aliases)),
+        )
+    return kept
+
+
+def distinct_source_frame_count(detection: OBBDetection) -> int:
+    """Count unique raw survey frames represented by a deduplicated detection."""
+    frames = {str(value).strip() for value in detection.source_frame_aliases if str(value).strip()}
+    if detection.source_frame_id:
+        frames.add(str(detection.source_frame_id).strip())
+    return len(frames)

@@ -1,0 +1,330 @@
+"""Create distinct, YOLO-ready grayscale mirrors of SolarPV datasets.
+
+The mirror lives under ``<datasets root>/gray scale/<technology>/<dataset>_gray``.
+Original datasets are never modified. Image and label stems receive the same
+suffix so mirrored images cannot collide with or be de-duplicated against the
+source dataset. Already-grayscale images are copied byte-for-byte.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import shutil
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from PIL import Image, ImageChops
+
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
+IMAGE_LIST_FILENAMES = {
+    "train.txt", "val.txt", "valid.txt", "test.txt",
+    "autosplit_train.txt", "autosplit_val.txt",
+}
+MARKER_FILENAME = ".grayscale_done.json"
+DEFAULT_SUFFIX = "_gray"
+
+
+class GrayscaleDatasetError(ValueError):
+    """Raised when a grayscale dataset mirror cannot be created safely."""
+
+
+def normalize_suffix(raw_suffix: str | None = DEFAULT_SUFFIX) -> str:
+    suffix = str(raw_suffix or "").strip() or DEFAULT_SUFFIX
+    if not suffix.startswith(("_", "-")):
+        suffix = "_" + suffix
+    if any(char in suffix for char in ("/", "\\", "\0")):
+        raise GrayscaleDatasetError("Grayscale suffix must be a filename suffix, not a path")
+    return suffix
+
+
+def _suffixed_stem(stem: str, suffix: str) -> str:
+    # Always suffix source stems. A legitimate source image/folder may already end
+    # with the text "_gray"; it still needs a second suffix to remain unambiguous.
+    return f"{stem}{suffix}"
+
+
+def map_relative_path(relative: Path, suffix: str) -> Path:
+    """Map image, matching label and georeferencing sidecar names consistently."""
+    name = relative.name
+    lower = name.casefold()
+    if lower.endswith(".aux.xml"):
+        base = name[:-len(".aux.xml")]
+        base_path = Path(base)
+        return relative.with_name(f"{_suffixed_stem(base_path.stem, suffix)}{base_path.suffix}.aux.xml")
+    if relative.suffix.casefold() in IMAGE_EXTENSIONS:
+        return relative.with_name(f"{_suffixed_stem(relative.stem, suffix)}{relative.suffix}")
+    if relative.suffix.casefold() in {".pgw", ".jgw", ".tfw", ".wld", ".prj"}:
+        return relative.with_name(f"{_suffixed_stem(relative.stem, suffix)}{relative.suffix}")
+    if relative.suffix.casefold() == ".txt" and lower not in IMAGE_LIST_FILENAMES:
+        return relative.with_name(f"{_suffixed_stem(relative.stem, suffix)}{relative.suffix}")
+    return relative
+
+
+def _is_grayscale_image(image: Image.Image) -> bool:
+    """Return true for grayscale modes and RGB/paletted images whose used pixels are gray."""
+    if image.mode in {"1", "L", "I", "I;16", "I;16L", "I;16B", "F", "LA"}:
+        return True
+    rgb = image.convert("RGB")
+    red, green, blue = rgb.split()
+    return (
+        ImageChops.difference(red, green).getbbox() is None
+        and ImageChops.difference(green, blue).getbbox() is None
+    )
+
+
+def _save_grayscale(source: Path, destination: Path) -> str:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with Image.open(source) as image:
+            image.load()
+            if _is_grayscale_image(image):
+                shutil.copy2(source, destination)
+                return "copied_already_grayscale"
+            grayscale = image.convert("L")
+            suffix = destination.suffix.casefold()
+            if suffix in {".jpg", ".jpeg"}:
+                grayscale.save(destination, quality=98, subsampling=0)
+            elif suffix == ".png":
+                grayscale.save(destination, compress_level=3)
+            elif suffix == ".webp":
+                grayscale.save(destination, quality=98, method=4)
+            else:
+                grayscale.save(destination)
+            return "converted_to_grayscale"
+    except Exception as exc:
+        raise GrayscaleDatasetError(f"Could not convert image '{source}': {exc}") from exc
+
+
+def _source_signature(source_dir: Path, files: list[Path]) -> str:
+    digest = hashlib.sha256()
+    digest.update(str(source_dir.resolve()).encode("utf-8", "surrogatepass"))
+    for path in files:
+        stat = path.stat()
+        relative = path.relative_to(source_dir).as_posix()
+        digest.update(relative.encode("utf-8", "surrogatepass"))
+        digest.update(f"\0{stat.st_size}\0{stat.st_mtime_ns}\n".encode("ascii"))
+    return digest.hexdigest()
+
+
+def _collect_files(source_dir: Path) -> list[Path]:
+    files: list[Path] = []
+    for path in sorted(source_dir.rglob("*"), key=lambda item: item.as_posix().casefold()):
+        if path.name == MARKER_FILENAME:
+            continue
+        if path.is_symlink():
+            raise GrayscaleDatasetError(f"Dataset mirrors do not follow symbolic links: {path}")
+        if path.is_file():
+            files.append(path)
+    return files
+
+
+def _rewrite_yaml(source: Path, destination: Path, target_dir: Path) -> None:
+    try:
+        content = source.read_text(encoding="utf-8-sig")
+    except OSError as exc:
+        raise GrayscaleDatasetError(f"Cannot read dataset YAML '{source}': {exc}") from exc
+    path_line = re.compile(r"^(\s*path\s*:\s*)(.*)$", re.IGNORECASE | re.MULTILINE)
+    target = json.dumps(target_dir.resolve().as_posix(), ensure_ascii=False)
+    if path_line.search(content):
+        content = path_line.sub(lambda match: f"{match.group(1)}{target}", content, count=1)
+    else:
+        content = f"path: {target}\n{content}"
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_text(content, encoding="utf-8")
+
+
+def _rewrite_image_list(source: Path, destination: Path, source_dir: Path, target_dir: Path, suffix: str) -> None:
+    try:
+        lines = source.read_text(encoding="utf-8-sig").splitlines()
+    except OSError as exc:
+        raise GrayscaleDatasetError(f"Cannot read image-list file '{source}': {exc}") from exc
+    output: list[str] = []
+    source_root = source_dir.resolve()
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            output.append(line)
+            continue
+        candidate = Path(stripped)
+        relative: Path | None = None
+        if candidate.is_absolute():
+            try:
+                relative = candidate.resolve().relative_to(source_root)
+            except (ValueError, OSError):
+                # Preserve deliberate external entries; dataset-local entries are remapped.
+                output.append(line)
+                continue
+        else:
+            relative = Path(stripped.replace("\\", "/"))
+            while relative.parts and relative.parts[0] in {".", "./"}:
+                relative = Path(*relative.parts[1:])
+        mapped = map_relative_path(relative, suffix)
+        output.append((target_dir / mapped).resolve().as_posix() if candidate.is_absolute() else mapped.as_posix())
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_text("\n".join(output) + ("\n" if output else ""), encoding="utf-8")
+
+
+def _rewrite_manifest(source: Path, destination: Path, suffix: str) -> None:
+    """Keep export-manifest image/label relative paths aligned with renamed files."""
+    try:
+        data = json.loads(source.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError):
+        shutil.copy2(source, destination)
+        return
+
+    def visit(value: Any, key: str = "") -> Any:
+        if isinstance(value, dict):
+            return {child_key: visit(child, str(child_key)) for child_key, child in value.items()}
+        if isinstance(value, list):
+            return [visit(child, key) for child in value]
+        if isinstance(value, str) and key.casefold() in {"image", "label"}:
+            raw = Path(value)
+            if not raw.is_absolute():
+                return map_relative_path(raw, suffix).as_posix()
+        return value
+
+    rewritten = visit(data)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_text(json.dumps(rewritten, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def _mirror_complete(source_dir: Path, target_dir: Path, files: list[Path], signature: str, suffix: str) -> bool:
+    marker = target_dir / MARKER_FILENAME
+    if not marker.is_file():
+        return False
+    try:
+        metadata = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if metadata.get("source_signature") != signature or metadata.get("suffix") != suffix:
+        return False
+    for file_path in files:
+        relative = file_path.relative_to(source_dir)
+        mapped = map_relative_path(relative, suffix)
+        if not (target_dir / mapped).is_file():
+            return False
+    return True
+
+
+def create_grayscale_dataset_mirror(
+    source_dataset_dir: str | Path,
+    mirror_parent: str | Path,
+    *,
+    suffix: str = DEFAULT_SUFFIX,
+) -> dict[str, Any]:
+    """Create or repair one grayscale dataset mirror using an atomic directory swap.
+
+    ``mirror_parent`` is the technology directory inside the ``gray scale`` root,
+    e.g. ``Training Datasets/gray scale/poly``. Repeated calls skip a complete,
+    unchanged mirror and rebuild an incomplete or stale one.
+    """
+    raw_source = Path(source_dataset_dir).expanduser()
+    if raw_source.is_symlink():
+        raise GrayscaleDatasetError("Source dataset must not be a symbolic link")
+    source_dir = raw_source.resolve(strict=True)
+    raw_mirror_root = Path(mirror_parent).expanduser()
+    if raw_mirror_root.is_symlink():
+        raise GrayscaleDatasetError("Grayscale mirror folder must not be a symbolic link")
+    mirror_root = raw_mirror_root.resolve()
+    if not source_dir.is_dir():
+        raise GrayscaleDatasetError(f"Source dataset is not a directory: {source_dir}")
+    try:
+        mirror_root.relative_to(source_dir)
+    except ValueError:
+        pass
+    else:
+        raise GrayscaleDatasetError("Grayscale mirror output cannot be inside the source dataset")
+    suffix = normalize_suffix(suffix)
+    target_dir = mirror_root / _suffixed_stem(source_dir.name, suffix)
+    files = _collect_files(source_dir)
+    if not files:
+        raise GrayscaleDatasetError(f"Source dataset contains no files: {source_dir}")
+    signature = _source_signature(source_dir, files)
+    if _mirror_complete(source_dir, target_dir, files, signature, suffix):
+        marker_data = json.loads((target_dir / MARKER_FILENAME).read_text(encoding="utf-8"))
+        return {
+            "status": "skipped", "reason": "complete_and_unchanged", "dataset_dir": str(target_dir),
+            "images_total": int(marker_data.get("images_total", 0)),
+            "images_converted": int(marker_data.get("images_converted", 0)),
+            "images_copied_already_grayscale": int(marker_data.get("images_copied_already_grayscale", 0)),
+        }
+
+    mirror_root.mkdir(parents=True, exist_ok=True)
+    staging = mirror_root / f".{target_dir.name}.{uuid.uuid4().hex}.building"
+    backup = mirror_root / f".{target_dir.name}.{uuid.uuid4().hex}.old"
+    converted = copied_grayscale = 0
+    target_existed = target_dir.exists()
+    try:
+        staging.mkdir(parents=False, exist_ok=False)
+        for source_file in files:
+            relative = source_file.relative_to(source_dir)
+            mapped = map_relative_path(relative, suffix)
+            destination = staging / mapped
+            lower_name = source_file.name.casefold()
+            if source_file.suffix.casefold() in IMAGE_EXTENSIONS:
+                mode = _save_grayscale(source_file, destination)
+                if mode == "converted_to_grayscale":
+                    converted += 1
+                else:
+                    copied_grayscale += 1
+            elif lower_name in {"data.yaml", "dataset.yaml"}:
+                _rewrite_yaml(source_file, destination, target_dir)
+            elif lower_name in IMAGE_LIST_FILENAMES:
+                _rewrite_image_list(source_file, destination, source_dir, target_dir, suffix)
+            elif lower_name == "export_manifest.json":
+                _rewrite_manifest(source_file, destination, suffix)
+            else:
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source_file, destination)
+        marker = {
+            "schema_version": 1,
+            "source_dataset": str(source_dir),
+            "target_dataset": str(target_dir),
+            "suffix": suffix,
+            "source_signature": signature,
+            "completed_utc": datetime.now(timezone.utc).isoformat(),
+            "images_total": sum(1 for path in files if path.suffix.casefold() in IMAGE_EXTENSIONS),
+            "images_converted": converted,
+            "images_copied_already_grayscale": copied_grayscale,
+            "files_total": len(files),
+        }
+        (staging / MARKER_FILENAME).write_text(json.dumps(marker, indent=2) + "\n", encoding="utf-8")
+
+        # Check that all required mapped outputs were produced before replacing a prior mirror.
+        for source_file in files:
+            mapped = map_relative_path(source_file.relative_to(source_dir), suffix)
+            if not (staging / mapped).is_file():
+                raise GrayscaleDatasetError(f"Grayscale mirror is incomplete; missing {mapped}")
+        if target_dir.exists():
+            target_dir.replace(backup)
+        staging.replace(target_dir)
+        if backup.exists():
+            shutil.rmtree(backup, ignore_errors=True)
+        return {
+            "status": "repaired" if target_existed else "created",
+            "dataset_dir": str(target_dir),
+            "images_total": marker["images_total"],
+            "images_converted": converted,
+            "images_copied_already_grayscale": copied_grayscale,
+            "files_total": len(files),
+        }
+    except Exception:
+        shutil.rmtree(staging, ignore_errors=True)
+        if backup.exists() and not target_dir.exists():
+            try:
+                backup.replace(target_dir)
+            except OSError:
+                pass
+        raise
+
+
+def create_grayscale_mirror_parent(dataset_root: str | Path, technology_folder: str) -> Path:
+    """Return the canonical technology folder inside dataset_root/gray scale."""
+    root = Path(dataset_root).expanduser().resolve()
+    technology = re.sub(r"[^A-Za-z0-9._-]+", "_", str(technology_folder).strip())
+    if not technology or technology in {".", ".."}:
+        raise GrayscaleDatasetError("A valid technology folder name is required for the grayscale mirror")
+    return root / "gray scale" / technology

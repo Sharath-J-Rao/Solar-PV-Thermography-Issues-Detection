@@ -1,0 +1,62 @@
+@echo off
+setlocal EnableExtensions
+title Install Solar PV MCP Co-Pilot Components v2.1.10.68
+for %%I in ("%~dp0.") do set "APP_ROOT=%%~fI"
+cd /d "%APP_ROOT%"
+set "STATE_DIR=%LOCALAPPDATA%\SolarPV_Thermography_AI"
+set "APP_VERSION=2.1.10.68"
+set "VERSION_STATE_DIR=%STATE_DIR%\versions\%APP_VERSION%"
+set "STATE_FILE=%VERSION_STATE_DIR%\installation_path.txt"
+set "LEGACY_STATE_FILE=%STATE_DIR%\installation_path.txt"
+if not exist "%VERSION_STATE_DIR%" mkdir "%VERSION_STATE_DIR%" >nul 2>nul
+set "RESOLVED_PATH_FILE=%TEMP%\solarpv_mcp_path_%RANDOM%_%RANDOM%.txt"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%APP_ROOT%\Resolve_Application_Folder.ps1" -StateDir "%STATE_DIR%" -VersionStateFile "%STATE_FILE%" -LegacyStateFile "%LEGACY_STATE_FILE%" -DefaultPath "D:\Sharath(DONT DELETE)\Solar PV Thermography Detection\Files" -AdjacentPath "%APP_ROOT%\..\SolarPV_Thermography_AI" -OutputFile "%RESOLVED_PATH_FILE%"
+if errorlevel 1 goto :pathfail
+if not exist "%RESOLVED_PATH_FILE%" goto :pathfail
+set /p "INSTALL_DIR="<"%RESOLVED_PATH_FILE%"
+del /q "%RESOLVED_PATH_FILE%" >nul 2>nul
+if not defined INSTALL_DIR goto :pathfail
+powershell -NoProfile -ExecutionPolicy Bypass -File "%APP_ROOT%\Check_Real_Directory.ps1" -Path "%INSTALL_DIR%"
+if errorlevel 1 goto :pathfail
+powershell -NoProfile -ExecutionPolicy Bypass -File "%APP_ROOT%\Ensure_Application_Directories.ps1" -Root "%INSTALL_DIR%"
+if errorlevel 1 goto :pathfail
+if not exist "%INSTALL_DIR%\venv\Scripts\python.exe" goto :venvfail
+set "PYTHON=%INSTALL_DIR%\venv\Scripts\python.exe"
+set "PIP_CACHE_DIR=%INSTALL_DIR%\cache\pip"
+if not exist "%PIP_CACHE_DIR%" mkdir "%PIP_CACHE_DIR%" >nul 2>nul
+if not exist "%PIP_CACHE_DIR%" goto :pathfail
+if not exist "%INSTALL_DIR%\logs" mkdir "%INSTALL_DIR%\logs" >nul 2>nul
+rem Keep the release's shared path record aligned with the main application launcher.
+>"%STATE_FILE%" echo(%INSTALL_DIR%
+>"%STATE_DIR%\last_installation_path.txt" echo(%INSTALL_DIR%
+echo Installing the official MCP SDK into the permanent SolarPV environment:
+echo %INSTALL_DIR%\venv
+echo Pip download cache:
+echo %PIP_CACHE_DIR%
+"%PYTHON%" -m pip install -e "%APP_ROOT%[mcp]" --disable-pip-version-check --no-input --progress-bar on --cache-dir "%PIP_CACHE_DIR%" --log "%INSTALL_DIR%\logs\mcp_dependencies_install.log"
+if errorlevel 1 goto :installfail
+"%PYTHON%" -m pip check
+if errorlevel 1 goto :installfail
+"%PYTHON%" -c "import mcp; print('MCP SDK installed from',mcp.__file__)"
+if errorlevel 1 goto :installfail
+echo.
+echo MCP SDK is installed in the same permanent venv used by SolarPV.
+echo Configure your MCP host using the client configuration shown in the AI Co-Pilot tab.
+echo Restart the external MCP host after saving its configuration.
+echo Log: %INSTALL_DIR%\logs\mcp_dependencies_install.log
+pause
+exit /b 0
+:pathfail
+echo Could not resolve or access the permanent application folder.
+echo Check: %STATE_DIR%\path_resolution.log
+pause
+exit /b 1
+:venvfail
+echo Run Launch_Solar_PV_Thermography_Detection_App.bat first to create the permanent private venv.
+pause
+exit /b 1
+:installfail
+echo MCP SDK installation or verification failed. Review:
+echo %INSTALL_DIR%\logs\mcp_dependencies_install.log
+pause
+exit /b 1

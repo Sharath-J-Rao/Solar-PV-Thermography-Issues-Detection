@@ -1,0 +1,26 @@
+services:
+  solarpv:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        SOLARPV_EXTRAS: ${SOLARPV_EXTRAS:-raster,image,inference}
+    image: solarpv:hosted
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8000}:8000"
+    environment:
+      SOLARPV_DEPLOY_MODE: hosted
+      SOLARPV_HOME: /data
+      SOLARPV_DATA_ROOT: /data
+      PORT: "8000"
+      SOLARPV_API_TOKEN: "${SOLARPV_API_TOKEN:?Set a long random SOLARPV_API_TOKEN in .env}"
+      SOLARPV_ALLOWED_HOSTS: "${SOLARPV_ALLOWED_HOSTS:?Set comma-separated hostnames in .env}"
+    volumes:
+      - ./solarpv-data:/data
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:size=256m,mode=1777
