@@ -435,48 +435,28 @@ def _render_annotated_image(
             f"({info.width} x {info.height} pixels): JPEG supports at most 65,500 "
             "pixels per dimension. Use smaller source images; the original is unchanged."
         )
-    # Full-frame annotation simultaneously holds decoded source pixels, validity
-    # masks, uint8 RGB pixels and a Pillow canvas. Bound this peak allocation before
-    # opening metadata or asking GDAL for the full image; this is an explicit safety
-    # limit, not a lossy resize, and leaves the source/OBB coordinates untouched.
-    try:
-        import numpy as np
-        source_bytes_per_pixel = sum(int(np.dtype(dtype).itemsize) for dtype in info.dtypes)
-    except (ImportError, TypeError, ValueError):
-        source_bytes_per_pixel = max(1, len(info.dtypes)) * 8
-    pixel_count = int(info.width) * int(info.height)
-    # Account for a possible decoded-to-RGB intermediate and per-band validity
-    # masks as well as the final RGB/Pillow buffers.
-    estimated_working_bytes = pixel_count * (
-        (2 * source_bytes_per_pixel) + max(1, len(info.dtypes)) + 3 + 3 + 4
-    )
-    max_working_bytes = 512 * 1024 * 1024
-    if estimated_working_bytes > max_working_bytes:
-        estimated_gib = estimated_working_bytes / (1024 ** 3)
-        raise ExportError(
-            f"Cannot safely render {source_path.name} as one full-resolution annotated JPEG: "
-            f"the estimated working set is {estimated_gib:.2f} GiB, above the 512 MiB "
-            "per-image export budget. Export a smaller source image; the original is unchanged."
-        )
+    # Render through bounded raster windows. The temporary tiled GeoTIFF is then
+    # streamed by GDAL's JPEG CreateCopy driver; no full-frame NumPy/Pillow canvas
+    # is allocated, and source-pixel OBB coordinates remain unchanged.
     source_metadata = _read_embedded_image_metadata(source_path)
+    import numpy as np
+    import rasterio
+    from rasterio.enums import ColorInterp
+    from rasterio.shutil import copy as copy_raster
+    from rasterio.transform import Affine
+    from rasterio.windows import Window
 
-    # Use the same asset-wide range and palette conversion as inference; do not
-    # stretch each annotation image or tile independently.
-    with _open_asset_window_reader(source_path, info) as (read_window, value_range):
-        raw, valid = read_window(0, 0, int(info.width), int(info.height))
-        rgb = _to_rgb_uint8(raw, valid, value_range=value_range, channel_first=(info.kind == "raster"))
-
-    canvas = Image.fromarray(rgb)
-    draw = ImageDraw.Draw(canvas)
-    font_size = max(12, min(28, int(round(min(info.width, info.height) / 70.0))))
+    width, height = int(info.width), int(info.height)
+    tile_size = 1024
+    font_size = max(12, min(28, int(round(min(width, height) / 70.0))))
     try:
         font = ImageFont.load_default(size=font_size)
     except TypeError:
         font = ImageFont.load_default()
-    stroke = max(2, min(10, int(round(min(info.width, info.height) / 450.0))))
+    stroke = max(2, min(10, int(round(min(width, height) / 450.0))))
     radius = max(3, stroke * 2)
-    width, height = canvas.size
     rendered_detection_ids: list[str] = []
+    render_records: list[dict[str, Any]] = []
 
     for detection in detections:
         points_raw = detection.get("polygon_px") or detection.get("polygon") or []
@@ -490,9 +470,6 @@ def _render_annotated_image(
             raise ExportError("Cannot draw a detection with non-finite coordinates.")
         if any(x < 0 or y < 0 or x > width or y > height for x, y in points):
             raise ExportError("Cannot draw an OBB that extends beyond its original image bounds.")
-        # Image-space geometry uses inclusive outer bounds; Pillow uses pixel indices.
-        draw_points = [(min(x, max(0, width - 1)), min(y, max(0, height - 1))) for x, y in points]
-
         class_index = int(detection.get("class_index", -1))
         class_info = class_map.model_class(class_index)
         class_color_value = str(class_info.get("color") or "#f97316").lstrip("#")
@@ -503,57 +480,146 @@ def _render_annotated_image(
         except ValueError:
             hue = (class_index * 0.61803398875) % 1.0
             class_color = tuple(int(value * 255) for value in colorsys.hsv_to_rgb(hue, 0.9, 1.0))
-
         review_status = str(detection.get("review_status") or "needs_review").lower()
-        review_color = _review_overlay_color(review_status)
-        draw.line([*draw_points, draw_points[0]], fill=class_color, width=stroke + 3, joint="curve")
-        draw.line([*draw_points, draw_points[0]], fill=review_color, width=stroke, joint="curve")
-        for x, y in draw_points:
-            draw.ellipse(
-                (x - radius, y - radius, x + radius, y + radius),
-                fill=review_color, outline=(255, 255, 255), width=max(1, stroke // 2),
-            )
-
         confidence = float(detection.get("confidence", 0.0))
         if not math.isfinite(confidence) or not 0.0 <= confidence <= 1.0:
             raise ExportError("Cannot draw a detection with invalid confidence.")
         detection_id = str(detection.get("detection_id") or detection.get("id") or "")
         label = f"{inference_display_name(class_info)}  {confidence:.1%}  [{review_status.upper()}]  {detection_id}"
-        text_box = draw.textbbox((0, 0), label, font=font)
-        label_width = max(1, text_box[2] - text_box[0])
-        label_height = max(1, text_box[3] - text_box[1])
-        anchor_x = max(0, min(int(min(x for x, _ in points)), max(0, width - label_width - 12)))
-        anchor_y = int(min(y for _, y in points)) - label_height - 12
-        if anchor_y < 0:
-            anchor_y = min(max(0, int(max(y for _, y in points)) + 5), max(0, height - label_height - 10))
-        draw.rounded_rectangle(
-            (anchor_x, anchor_y, anchor_x + label_width + 12, anchor_y + label_height + 10),
-            radius=3, fill=class_color, outline=review_color, width=max(1, stroke // 2),
-        )
-        draw.text((anchor_x + 6, anchor_y + 4), label, fill=(255, 255, 255), font=font)
+        render_records.append({
+            "points": points, "class_color": class_color,
+            "review_color": _review_overlay_color(review_status), "label": label,
+        })
         rendered_detection_ids.append(detection_id)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    # Every annotated image is a JPEG, including TIFF sources. Transferable camera
-    # metadata (EXIF/GPS/ICC/XMP) is embedded and verified; TIFF-only storage tags stay
-    # in the original TIFF and the sidecar inventory because JPEG has no TIFF IFD.
-    save_kwargs: dict[str, Any] = {}
-    exif_bytes = source_metadata["exif_bytes"]
-    if exif_bytes:
-        save_kwargs["exif"] = exif_bytes
-    if source_metadata["icc_profile"]:
-        save_kwargs["icc_profile"] = source_metadata["icc_profile"]
-    dpi = source_metadata.get("dpi")
-    if isinstance(dpi, (tuple, list)) and len(dpi) >= 2:
+    with tempfile.TemporaryDirectory(prefix="solarpv-annotated-", dir=str(output_path.parent)) as temporary_directory:
+        temporary_root = Path(temporary_directory)
+        intermediate_tiff = temporary_root / "annotated.tif"
+        intermediate_jpeg = temporary_root / "annotated.jpg"
+        transform = Affine(*info.transform) if info.transform else Affine.identity()
+        profile = {
+            "driver": "GTiff", "width": width, "height": height, "count": 3,
+            "dtype": "uint8", "transform": transform, "tiled": True,
+            "blockxsize": 256, "blockysize": 256, "compress": "DEFLATE",
+            "BIGTIFF": "IF_SAFER",
+        }
+        if info.crs:
+            profile["crs"] = info.crs
+
+        # Read the asset-wide display range once; tile-local stretches would create
+        # visible seams and alter the relative thermal palette.
+        with _open_asset_window_reader(source_path, info) as (read_window, value_range):
+            with rasterio.open(intermediate_tiff, "w", **profile) as destination:
+                destination.colorinterp = (ColorInterp.red, ColorInterp.green, ColorInterp.blue)
+                for y_off in range(0, height, tile_size):
+                    tile_height = min(tile_size, height - y_off)
+                    for x_off in range(0, width, tile_size):
+                        tile_width = min(tile_size, width - x_off)
+                        raw, valid = read_window(x_off, y_off, tile_width, tile_height)
+                        rgb = _to_rgb_uint8(
+                            raw, valid, value_range=value_range,
+                            channel_first=(info.kind == "raster"),
+                        )
+                        tile = Image.fromarray(rgb)
+                        draw = ImageDraw.Draw(tile)
+                        for record in render_records:
+                            points = record["points"]
+                            min_x = min(point[0] for point in points)
+                            max_x = max(point[0] for point in points)
+                            min_y = min(point[1] for point in points)
+                            max_y = max(point[1] for point in points)
+                            if max_x < x_off or min_x >= x_off + tile_width or max_y < y_off or min_y >= y_off + tile_height:
+                                continue
+                            local_points = [
+                                (min(x, max(0, tile_width - 1)), min(y, max(0, tile_height - 1)))
+                                for x, y in ((point[0] - x_off, point[1] - y_off) for point in points)
+                            ]
+                            class_color = record["class_color"]
+                            review_color = record["review_color"]
+                            draw.line([*local_points, local_points[0]], fill=class_color, width=stroke + 3, joint="curve")
+                            draw.line([*local_points, local_points[0]], fill=review_color, width=stroke, joint="curve")
+                            for px, py in local_points:
+                                draw.ellipse(
+                                    (px - radius, py - radius, px + radius, py + radius),
+                                    fill=review_color, outline=(255, 255, 255), width=max(1, stroke // 2),
+                                )
+                            text_box = draw.textbbox((0, 0), record["label"], font=font)
+                            label_width = max(1, text_box[2] - text_box[0])
+                            label_height = max(1, text_box[3] - text_box[1])
+                            anchor_x = max(0, min(int(min(px for px, _ in local_points)), max(0, tile_width - label_width - 12)))
+                            anchor_y = int(min(py for _, py in local_points)) - label_height - 12
+                            if anchor_y < 0:
+                                anchor_y = min(max(0, int(max(py for _, py in local_points)) + 5), max(0, tile_height - label_height - 10))
+                            draw.rounded_rectangle(
+                                (anchor_x, anchor_y, anchor_x + label_width + 12, anchor_y + label_height + 10),
+                                radius=3, fill=class_color, outline=review_color, width=max(1, stroke // 2),
+                            )
+                            draw.text((anchor_x + 6, anchor_y + 4), record["label"], fill=(255, 255, 255), font=font)
+                        destination.write(
+                            np.moveaxis(np.asarray(tile, dtype=np.uint8), 2, 0),
+                            window=Window(x_off, y_off, tile_width, tile_height),
+                        )
+                        tile.close()
+
         try:
-            save_kwargs["dpi"] = (float(dpi[0]), float(dpi[1]))
-        except (TypeError, ValueError):
-            logging.debug("Ignoring invalid source DPI metadata for %s", source_path, exc_info=True)
-    xmp_bytes = source_metadata.get("xmp_bytes") or b""
-    if xmp_bytes:
-        save_kwargs["xmp"] = xmp_bytes
-    output_format = "JPEG"
-    canvas.save(output_path, format=output_format, quality=96, subsampling=0, optimize=True, **save_kwargs)
+            copy_raster(intermediate_tiff, intermediate_jpeg, driver="JPEG", quality=96, progressive="NO")
+        except Exception as exc:
+            raise ExportError(f"GDAL could not stream the tiled annotated image to JPEG: {exc}") from exc
+
+        # JPEG APP markers are inserted as bounded byte segments; this preserves
+        # metadata without decoding the completed JPEG into another full-frame image.
+        def jpeg_segment(marker: int, payload: bytes) -> bytes:
+            if len(payload) > 65_533:
+                raise ExportError("Camera metadata is too large for a standard JPEG metadata segment.")
+            return b"\\xff" + bytes((marker,)) + (len(payload) + 2).to_bytes(2, "big") + payload
+
+        metadata_segments: list[bytes] = []
+        exif_bytes = source_metadata.get("exif_bytes") or b""
+        if exif_bytes:
+            metadata_segments.append(jpeg_segment(0xE1, b"Exif\\x00\\x00" + exif_bytes))
+        icc_profile = source_metadata.get("icc_profile") or b""
+        if icc_profile:
+            chunk_size = 65_519
+            chunks = [icc_profile[offset:offset + chunk_size] for offset in range(0, len(icc_profile), chunk_size)]
+            if len(chunks) > 255:
+                raise ExportError("ICC profile is too large to embed in a JPEG.")
+            metadata_segments.extend(
+                jpeg_segment(0xE2, b"ICC_PROFILE\\x00" + bytes((index + 1, len(chunks))) + chunk)
+                for index, chunk in enumerate(chunks)
+            )
+        xmp_bytes = source_metadata.get("xmp_bytes") or b""
+        if xmp_bytes:
+            metadata_segments.append(jpeg_segment(0xE1, b"http://ns.adobe.com/xap/1.0/\\x00" + xmp_bytes))
+
+        try:
+            with intermediate_jpeg.open("rb") as source, output_path.open("wb") as destination:
+                if source.read(2) != b"\\xff\\xd8":
+                    raise ExportError("GDAL produced an invalid JPEG stream.")
+                destination.write(b"\\xff\\xd8")
+                # Keep a leading JFIF APP0 segment in its conventional position.
+                marker = source.read(2)
+                if marker == b"\\xff\\xe0":
+                    length_bytes = source.read(2)
+                    if len(length_bytes) != 2:
+                        raise ExportError("GDAL produced a truncated JPEG APP0 segment.")
+                    segment_length = int.from_bytes(length_bytes, "big")
+                    if segment_length < 2:
+                        raise ExportError("GDAL produced an invalid JPEG APP0 segment.")
+                    payload = source.read(segment_length - 2)
+                    if len(payload) != segment_length - 2:
+                        raise ExportError("GDAL produced a truncated JPEG APP0 payload.")
+                    destination.write(marker + length_bytes + payload)
+                    marker = source.read(2)
+                destination.writelines(metadata_segments)
+                destination.write(marker)
+                while chunk := source.read(1024 * 1024):
+                    destination.write(chunk)
+                destination.flush()
+                os.fsync(destination.fileno())
+        except Exception:
+            output_path.unlink(missing_ok=True)
+            raise
 
     # Read the rendered result back and compare complete tag/value inventories,
     # not merely tag IDs or the GPS latitude/longitude pair.
