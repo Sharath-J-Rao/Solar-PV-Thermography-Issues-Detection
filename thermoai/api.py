@@ -3315,6 +3315,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 job_id, "inference_process", process.pid, process_identity_for_pid(process.pid),
                 metadata={"worker_log": str(worker_log_path), "worker_mode": "persistent_headless",
                           "cancel_file": str(app_home / "cache" / "inference_workers" / f"{job_id}.cancel")},
+                dispatch_owner=dispatch_owner,
             )
         except Exception as exc:
             # Do not leave a command running when its persistent process cannot be
