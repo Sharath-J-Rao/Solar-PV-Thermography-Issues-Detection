@@ -47,3 +47,24 @@ def test_shared_raster_reader_uses_same_profile_for_dataset_and_inference(tmp_pa
         expected = estimate_value_range(data.reshape(-1), "mad_4")
     assert value_range == expected
     assert active_profile_name() == "mad_4"
+
+
+def test_generator_samples_match_array_samples():
+    values = [10.0, 20.0, 30.0, 40.0]
+    assert estimate_value_range(iter(values), DEFAULT_PROFILE) == estimate_value_range(values, DEFAULT_PROFILE)
+
+
+def test_cached_profile_changes_with_environment(tmp_path, monkeypatch):
+    rasterio = pytest.importorskip("rasterio")
+    from rasterio.transform import from_origin
+    from thermoai.inference import get_raster_display_profile
+
+    path = tmp_path / "profile.tif"
+    data = np.linspace(18, 25, 1024, dtype=np.float32).reshape(32, 32)
+    data[:2] = 1000
+    with rasterio.open(path, "w", driver="GTiff", width=32, height=32, count=1,
+                       dtype="float32", transform=from_origin(0, 32, 1, 1)) as dataset:
+        dataset.write(data, 1)
+    for profile in ("percentile_1_99", "mad_4"):
+        monkeypatch.setenv("SOLARPV_THERMAL_CONTRAST_PROFILE", profile)
+        assert get_raster_display_profile(path)[1] == estimate_value_range(data, profile)
