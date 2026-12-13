@@ -127,21 +127,29 @@ def _prune_backups(backup_dir: Path) -> None:
 
 
 def _referenced_evidence_files(
-    store: SQLiteStore, home: Path, *, allow_missing: bool = False
+    database_copy: Path, home: Path, *, allow_missing: bool = False
 ) -> tuple[dict[str, Path], list[str]]:
     """Collect referenced sidecars; restore safety snapshots may record missing ones."""
     from .inference_evidence import evidence_relative_path, legacy_evidence_relative_path
 
     output: dict[str, Path] = {}
     missing: list[str] = []
-    for project in store.list_projects():
-        project_id = str(project["id"])
-        for job in store.list_project_records(project_id, "jobs"):
-            result = job.get("result") if isinstance(job.get("result"), dict) else {}
+    connection = sqlite3.connect(database_copy.resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        # Stream only the fields needed from the exact database snapshot.
+        for project_id, job_id, raw_result in connection.execute(
+            "SELECT project_id, id, result_json FROM jobs WHERE result_json IS NOT NULL"
+        ):
+            try:
+                result = json.loads(raw_result)
+            except (ValueError, TypeError) as exc:
+                raise BackupError(f"Invalid job result in backup snapshot: {job_id}") from exc
+            if not isinstance(result, dict):
+                continue
             reference = str(result.get("image_detection_evidence_ref") or "").replace("\\", "/")
             if not reference:
                 continue
-            job_id = str(job.get("id") or "")
+            job_id = str(job_id)
             allowed = {evidence_relative_path(project_id, job_id), legacy_evidence_relative_path(project_id, job_id)}
             if reference not in allowed or not _EVIDENCE_MEMBER.fullmatch(reference):
                 raise BackupError(f"Job {job_id} contains an invalid source-image evidence reference.")
@@ -156,6 +164,8 @@ def _referenced_evidence_files(
             if not is_regular_nonsymlink_file(source):
                 raise BackupError(f"Referenced inference evidence is missing or unsafe: {reference}")
             output[reference] = source
+    finally:
+        connection.close()
     return output, missing
 
 
@@ -277,7 +287,6 @@ def create_backup_file(
         vlm_memory_source = home / VLM_DB_NAME
         vlm_memory_copy = work / VLM_DB_NAME
         if vlm_memory_source.exists():
-            _check_vlm_memory_database(vlm_memory_source)
             _backup_sqlite_database(vlm_memory_source, vlm_memory_copy, label="VLM visual-pattern memory")
             _check_vlm_memory_database(vlm_memory_copy)
             staged_files[VLM_DB_NAME] = vlm_memory_copy
@@ -301,7 +310,7 @@ def create_backup_file(
                 files[name] = {"sha256": _sha256_file(staged), "size": staged.stat().st_size}
 
         evidence_files, missing_evidence = _referenced_evidence_files(
-            store, home, allow_missing=allow_missing_evidence
+            database_copy, home, allow_missing=allow_missing_evidence
         )
         for relative, source in evidence_files.items():
             staged = work / relative
