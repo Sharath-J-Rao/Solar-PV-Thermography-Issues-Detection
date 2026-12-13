@@ -8,6 +8,7 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
+from starlette.concurrency import run_in_threadpool
 
 
 def build_router(store: Any) -> APIRouter:
@@ -35,13 +36,13 @@ def build_router(store: Any) -> APIRouter:
         job_id: str, request: Request,
         after_id: str | None = Query(default=None, max_length=128),
     ) -> StreamingResponse:
-        initial = store.get_job_status(job_id)
+        initial = await run_in_threadpool(store.get_job_status, job_id)
         if initial is None:
             raise HTTPException(status_code=404, detail="Job not found.")
         cursor = request.headers.get("last-event-id") or after_id
         if not cursor:
             try:
-                cursor = store.get_latest_job_event_id(job_id)
+                cursor = await run_in_threadpool(store.get_latest_job_event_id, job_id)
             except Exception as exc:
                 raise HTTPException(status_code=404, detail="Job not found.") from exc
 
@@ -61,14 +62,14 @@ def build_router(store: Any) -> APIRouter:
             last_heartbeat = time.monotonic()
             while not await request.is_disconnected():
                 try:
-                    events = store.get_job_events_after(job_id, cursor, limit=250)
+                    events = await run_in_threadpool(store.get_job_events_after, job_id, cursor, limit=250)
                     for event in events:
                         cursor = str(event["id"])
                         payload = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
                         yield f"id: {cursor}\nevent: job\ndata: {payload}\n\n"
                         if event.get("status") in terminal:
                             return
-                    current = store.get_job_status(job_id)
+                    current = await run_in_threadpool(store.get_job_status, job_id)
                     if current is None or current.get("status") in terminal:
                         return
                 except Exception:
