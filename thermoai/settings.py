@@ -131,7 +131,7 @@ SCHEMA: list[dict[str, Any]] = [
                 F("MaxDetections", "Max detections / tile", "int", 1000, "Upper bound per tile", min=1, max=10000, wired=True),
             ]},
             {"title": "Detection options", "fields": [
-                F("Provider", "ONNX execution provider", "select", "CPUExecutionProvider",
+                F("Provider", "ONNX execution provider", "select", "auto",
                   "Used for .onnx inference. Auto tries CUDA, then DirectML, then CPU. An explicitly selected CUDA or DirectML provider falls back only to CPU if it is unavailable or cannot initialize. Actual selection and fallback are recorded on each inference job.",
                   options=["CPUExecutionProvider", "CUDAExecutionProvider", "DmlExecutionProvider", "auto"], wired=True),
                 F("Device", "YOLO inference device", "select", "auto", "Auto selects CUDA when PyTorch reports an available NVIDIA GPU; choose CPU to force CPU inference.", options=_DEVICES, wired=True),
