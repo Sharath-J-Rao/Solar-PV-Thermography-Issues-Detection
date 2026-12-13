@@ -603,11 +603,19 @@ def execute_training_job(
         if weights is not None:
             checkpoint_names = adapter.class_names
             if checkpoint_names != dataset_class_names:
-                raise YOLO26OBBError(
-                    "Selected checkpoint does not match the complete configured QC taxonomy in exact order. "
-                    "Legacy four-class checkpoints and reordered/custom checkpoints are unsupported; "
-                    "train a new model with the v2.1.1 dataset YAML."
-                )
+                from .config import DEFAULT_CLASSES_PATH, load_class_map, canonical_class_entries
+                legacy_map = load_class_map(DEFAULT_CLASSES_PATH.with_name("classes_v1.json"))
+                legacy_names = [legacy_map.model_by_index[i]["name"] for i in range(len(legacy_map.model_by_index))]
+                current_names = [item["name"] for item in canonical_class_entries()]
+                if list(checkpoint_names) != legacy_names or list(dataset_class_names) != current_names:
+                    raise YOLO26OBBError("Selected checkpoint has an incompatible class mapping.")
+                if resume_dir is not None:
+                    raise YOLO26OBBError(
+                        "This checkpoint uses the previous Clip Boundary taxonomy. "
+                        "Select FineTune with these weights instead of ResumeFromLast to train Combiner Box Offline."
+                    )
+                # Same 41 output indices: transfer weights into a fresh training run.
+                # Ultralytics assigns dataset names when constructing the training model.
         over.pop("rect", None)
         over.pop("seed", None)
         over.pop("amp", None)

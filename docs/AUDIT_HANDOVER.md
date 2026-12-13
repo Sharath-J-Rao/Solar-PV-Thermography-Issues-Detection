@@ -116,3 +116,5 @@ M-01 user-directed taxonomy change: v2 reserves index 33 for class ID 112 combin
 M-01 compatibility partial: registry defaults to thermal v2; exact archived v1 checksum selects v1 profile for legacy registrations. Existing rows unchanged. Legacy checkpoints without taxonomy checksum, dataset migration and inference dispatch remain pending. No tests run.
 
 M-01 legacy dataset compatibility: exact v1 ordered names accepted in virtual training preparation if no index-33 rows exist. Legacy index-33 supervision removed; in-memory names upgraded to v2, original YAML/labels unchanged. Legacy datasets containing index-33 labels fail explicitly rather than silently relabel. Other training/API validation paths and checkpoint migration remain pending. No tests run.
+
+M-01 checkpoint compatibility: training job runner accepts exact archived v1 checkpoint names for fine-tuning against exact current v2 dataset names. Rejects cross-taxonomy optimizer resume and all other mismatches. User confirmed index 33 was unused placeholder, not an actual defect. Adapter-level validation and inference gates still need inspection; runtime untested.
