@@ -174,3 +174,6 @@ M-05 follow-up: API restart recovery no longer interrupts independently claimed 
 M-05 follow-up: exclude independently claimed jobs from the legacy API PID reaper's active-worker listing, preventing cross-container PID checks or cancellation termination from affecting external workers. Independent supervisor still pending; no tests run or edited.
 
 Section 7.1: removed redundant second evidence-root validation in retention sweep; retained first guard, linked-component checks and missing-root behavior. Desktop and hosted paths unchanged. No tests run or edited. M-05 remains paused at .8 per user priority.
+
+
+M-05.9.1 partial: legacy inference service and stdin worker reject independently claimed jobs; exception handler avoids updating claimed jobs. Commits 9df92deb5eee47ee4fc6d6bdae1494ab0854a29f and ecb85bb87588b55c2c2206b219f88c9d2b27c1bf. These checks are not transactional fencing; independent dispatch remains disabled. Next propagate explicit owner through service, runner and worker writes. No tests run or edited; scheduled test run remains overdue.
