@@ -29,6 +29,8 @@ class PersistentWorkerChannel:
         """Send one validated job id, restarting the process if it already exited."""
         if not _JOB_ID_RE.fullmatch(str(job_id)):
             raise WorkerDispatchError("Inference job id contains unsupported characters.")
+        if dispatch_owner is not None and (not dispatch_owner or any(ch.isspace() for ch in dispatch_owner)):
+            raise WorkerDispatchError("Inference dispatch owner contains unsupported characters.")
         with self.lock:
             process = self.process
             if process is not None and process.poll() is not None:
@@ -59,7 +61,7 @@ class PersistentWorkerChannel:
                 process.stdin.write(f"{command}\n")
                 process.stdin.flush()
                 self._dispatched_job_ids.add(job_id)
-            except (OSError, ValueError, BrokenPipeError, AttributeError) as exc:
+            except (OSError, ValueError, AttributeError) as exc:
                 # Clear the cache before stopping the unusable child so the next
                 # dispatch cannot accidentally reuse a broken command pipe.
                 if self.process is process:
@@ -129,6 +131,7 @@ class PersistentWorkerChannel:
             return {"stopped": True, "already_stopped": True, "pid": None}
         pid = getattr(process, "pid", None)
         if process.poll() is not None:
+            self._close_stdin(process)
             return {"stopped": True, "already_stopped": True, "pid": pid, "returncode": process.returncode}
         try:
             if process.stdin is not None and not process.stdin.closed:
