@@ -49,7 +49,7 @@ def is_real_directory(path: str | Path) -> bool:
     """Return True only for an actual directory, not a symlink or junction."""
     try:
         info = Path(path).lstat()
-        return stat.S_ISDIR(info.st_mode) and not is_link_or_reparse_point(path)
+        return stat.S_ISDIR(info.st_mode) and not is_link_or_reparse_stat(info)
     except (OSError, RuntimeError):
         return False
 
@@ -81,7 +81,7 @@ def reject_linked_path_components(root: str | Path, candidate: str | Path, *,
             continue
         except OSError as exc:
             raise PathBoundaryError(f"{label} cannot be inspected safely: {exc}") from exc
-        if is_link_or_reparse_point(current):
+        if is_link_or_reparse_stat(info):
             raise PathBoundaryError(f"{label} contains a symbolic link or Windows reparse point: {current.name}")
         if current != candidate_path and not stat.S_ISDIR(info.st_mode):
             raise PathBoundaryError(f"{label} has a non-directory parent component: {current.name}")
@@ -93,7 +93,7 @@ def open_regular_file_verified(path: str | Path):
     file_path = Path(path)
     try:
         before = file_path.lstat()
-        if is_link_or_reparse_point(file_path) or not stat.S_ISREG(before.st_mode):
+        if is_link_or_reparse_stat(before) or not stat.S_ISREG(before.st_mode):
             raise OSError(f"Not a regular, non-linked file: {file_path}")
         flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
         descriptor = os.open(str(file_path), flags)
