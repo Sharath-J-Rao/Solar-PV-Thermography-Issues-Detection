@@ -713,36 +713,10 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         store=store, app_home=app_home, backup_lock=app.state.backup_lock, version=app.version,
     ))
 
-    @app.get("/api/v1/system/onnx-providers")
-    def onnx_provider_status() -> dict[str, Any]:
-        """Report ONNX Runtime providers detected in this installation."""
-        configured = str(settings.get().get("DETECTION", {}).get("Provider", "CPUExecutionProvider"))
-        try:
-            import onnxruntime as ort
-            available = list(ort.get_available_providers())
-            auto_order = [name for name in ("CUDAExecutionProvider", "DmlExecutionProvider", "CPUExecutionProvider")
-                          if name in available]
-            auto_candidate = auto_order[0] if auto_order else None
-            configured_available = (configured == "auto" and bool(auto_order)) or configured in available
-            return {
-                "runtime_installed": True, "runtime_version": getattr(ort, "__version__", None),
-                "available_providers": available, "configured_provider": configured,
-                "configured_provider_available": configured_available,
-                "auto_provider_order": auto_order, "auto_first_candidate": auto_candidate,
-                "directml_available": "DmlExecutionProvider" in available,
-                "cuda_available": "CUDAExecutionProvider" in available,
-                "cpu_available": "CPUExecutionProvider" in available,
-                "note": ("Auto tries CUDA, then DirectML, then CPU. Explicit CUDA/DirectML requests fall back only to CPU. "
-                         "Availability does not prove that an accelerator initialized or achieved numerical parity; "
-                         "the selected provider and fallback reason are recorded on each ONNX inference job."),
-            }
-        except ImportError:
-            return {"runtime_installed": False, "runtime_version": None,
-                    "available_providers": [], "configured_provider": configured,
-                    "configured_provider_available": False, "directml_available": False,
-                    "cpu_available": False, "cuda_available": False, "auto_provider_order": [],
-                    "auto_first_candidate": None,
-                    "note": "Install the ONNX inference runtime before selecting an ONNX provider."}
+    from .routes.system_integrations import build_router as build_system_integrations_router
+    app.include_router(build_system_integrations_router(
+        settings=settings, store=store, app_home=app_home, deploy_mode=deploy_mode,
+    ))
 
     @app.post("/api/v1/detections/{detection_id}/review")
     def review_detection(detection_id: str, request: ReviewDecisionRequest) -> dict[str, Any]:
@@ -980,89 +954,6 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                     "image_count": sum(item["image_count"] for item in sources)}
         except ValueError as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
-
-    @app.get("/api/v1/system/integrations")
-    @_bind_fastapi_request_type
-    def integration_status(request: Request) -> dict[str, Any]:
-        """Expose safe local setup information for the AI advisor and external MCP host."""
-        import importlib.util
-
-        from .ai_provider import configured_providers
-        ai_providers = configured_providers()
-        ai_configured = bool(ai_providers)
-        try:
-            ai_max_rpm = max(1, min(60, int(os.environ.get("SOLARPV_AI_MAX_RPM", "3") or 3)))
-        except (TypeError, ValueError):
-            ai_max_rpm = 3
-        default_project = store.ensure_default_project()
-        result: dict[str, Any] = {
-            "ai_chat": {"configured": ai_configured,
-                        "model": ai_providers[0].model if ai_configured else None,
-                        "providers": [item.name for item in ai_providers],
-                        "max_rpm": ai_max_rpm,
-                        "default_project_id": default_project["id"]},
-            "mcp": {"available": False, "external_client_required": True},
-        }
-        if deploy_mode == "desktop":
-            try:
-                sdk_installed = importlib.util.find_spec("mcp") is not None
-            except (ImportError, ValueError):
-                sdk_installed = False
-            base_url = str(request.base_url).rstrip("/")
-            package_root = Path(__file__).resolve().parents[1]
-            mcp_installer = package_root / "Install_MCP_Components.bat"
-            pip_cache_dir = app_home / "cache" / "pip"
-            install_command = (
-                f'cmd.exe /c ""{mcp_installer}""'
-                if os.name == "nt" and mcp_installer.is_file()
-                else f'"{sys.executable}" -m pip install -e "{package_root}[mcp]" --cache-dir "{pip_cache_dir}"'
-            )
-            result["mcp"] = {
-                "available": sdk_installed,
-                "external_client_required": True,
-                "python": sys.executable,
-                "app_home": str(app_home),
-                "api_url": base_url,
-                "pip_cache_dir": str(pip_cache_dir),
-                "install_command": install_command,
-            }
-        else:
-            result["mcp"]["reason"] = "MCP setup details are available only in local desktop mode."
-        return result
-
-    @app.get("/api/v1/system/mcp/status")
-    def mcp_connection_status() -> dict[str, Any]:
-        """Report live MCP stdio server processes launched by configured local MCP hosts."""
-        if deploy_mode != "desktop":
-            return {"available": False, "connected": False, "active_sessions": 0,
-                    "message": "MCP host-session status is available in local desktop mode."}
-        session_dir = app_home / "mcp_sessions"
-        if not session_dir.exists():
-            return {"available": True, "connected": False, "active_sessions": 0,
-                    "message": "No MCP host session is currently detected."}
-        try:
-            reject_linked_path_components(app_home, session_dir, label="MCP session directory")
-            if not is_real_directory(session_dir):
-                raise PathBoundaryError("MCP session directory is not a real directory.")
-            sessions: list[dict[str, str]] = []
-            for marker in list(session_dir.iterdir())[:64]:
-                if not re.fullmatch(r"[0-9]{1,10}-[0-9a-f]{32}\.json", marker.name):
-                    continue
-                try:
-                    with open_regular_file_verified(marker) as stream:
-                        record = json.loads(stream.read(4096).decode("utf-8"))
-                    pid = int(record.get("pid", 0))
-                    identity = str(record.get("process_identity", ""))
-                    if pid > 0 and identity and process_identity_for_pid(pid) == identity:
-                        sessions.append({"started_at": str(record.get("started_at", ""))[:40]})
-                except (OSError, ValueError, TypeError, UnicodeDecodeError, json.JSONDecodeError):
-                    continue
-        except (OSError, PathBoundaryError) as exc:
-            raise HTTPException(status_code=503, detail=f"MCP session status is unavailable: {exc}") from exc
-        return {"available": True, "connected": bool(sessions), "active_sessions": len(sessions),
-                "started_at": max((item["started_at"] for item in sessions), default=None),
-                "message": ("MCP server process detected; protocol connection is managed by the external host."
-                            if sessions else "No MCP host session is currently detected.")}
 
     @app.post("/api/v1/train/ai/attachments")
     @_bind_fastapi_request_type
