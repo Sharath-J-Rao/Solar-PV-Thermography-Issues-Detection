@@ -6,6 +6,8 @@ only temporary application data and never modifies the user's production databas
 from __future__ import annotations
 
 import hashlib
+import logging
+from contextlib import ExitStack
 import json
 import os
 import secrets
@@ -27,6 +29,21 @@ def _check(checks: list[dict[str, Any]], name: str, passed: bool | None, detail:
     checks.append({"name": name, "status": status, "detail": detail})
 
 
+def _close_temporary_app_logs(temporary_root: Path) -> None:
+    """Close app-owned log handles before Windows removes temporary acceptance data."""
+    logger = logging.getLogger()
+    for handler in list(logger.handlers):
+        filename = getattr(handler, "_solarpv_log_path", None)
+        if filename is None:
+            continue
+        try:
+            Path(filename).relative_to(temporary_root)
+        except ValueError:
+            continue
+        logger.removeHandler(handler)
+        handler.close()
+
+
 def _hosted_asgi_acceptance(app_root: Path, app_home: Path) -> list[dict[str, Any]]:
     """Construct the real hosted FastAPI app and exercise its HTTP middleware/routes."""
     checks: list[dict[str, Any]] = []
@@ -40,8 +57,10 @@ def _hosted_asgi_acceptance(app_root: Path, app_home: Path) -> list[dict[str, An
         return checks
 
     try:
-        with tempfile.TemporaryDirectory(prefix="solarpv-runtime-", dir=str(app_home)) as temporary:
+        with tempfile.TemporaryDirectory(prefix="solarpv-runtime-", dir=str(app_home)) as temporary, ExitStack() as cleanup:
             temporary_root = Path(temporary)
+            # ExitStack closes the process-global file handlers before TemporaryDirectory cleanup.
+            cleanup.callback(_close_temporary_app_logs, temporary_root)
             test_home = temporary_root / "home"
             data_root = temporary_root / "data"
             (test_home / "data").mkdir(parents=True)
