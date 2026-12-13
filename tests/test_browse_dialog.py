@@ -41,7 +41,7 @@ def test_detection_classes_endpoint_returns_full_qc_taxonomy(tmp_path):
 
     r = TestClient(create_app(tmp_path / "a.sqlite3")).get("/api/v1/detection/classes").json()
     taxonomy = load_annotation_classes()
-    expected = sorted(taxonomy["classes"], key=lambda item: item["class_id"])
+    expected = sorted(taxonomy["classes"], key=lambda item: item["model_index"])
 
     assert len(r["classes"]) == len(expected) == 41
     assert [item["index"] for item in r["classes"]] == list(range(41))
