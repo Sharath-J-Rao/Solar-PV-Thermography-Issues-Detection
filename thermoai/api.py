@@ -3743,6 +3743,9 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 if not detection_payload["excluded"]:
                     submitted_detections.append(detection_payload)
             export_assets.append({
+                "run_id": job.get("run_id") or stored.get("run_id"),
+                "measurement_state": stored.get("measurement_state"),
+                "source_type": stored.get("source_type"),
                 "asset_id": asset_id,
                 "asset_path": stored.get("asset_path"),
                 "asset_name": stored.get("asset_name"),
