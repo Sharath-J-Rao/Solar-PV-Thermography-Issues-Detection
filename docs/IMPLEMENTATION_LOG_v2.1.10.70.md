@@ -164,3 +164,6 @@ F-01 download follow-up: remove direct unauthenticated anchor fallback from down
 
 
 F-01/F-02/F-03 adjacent verification: authenticated fetch previously converted AbortError to server connectivity failure and could retry after cancellation during token entry. Preserve cancellation errors and check signal before authentication retry. Shared token prompt itself is not cancelled. Commit 08a981df8dec1b0279849ebbb796b7808413bb67. CI pending; no test files modified.
+
+
+F-02 follow-up: verified chunk cancellation already exists but incremental SHA-256 hashing continued after picker closure. Pass existing AbortSignal into hashing and check before/after each 4 MiB read and before padding; suppress detached dialog error updates. Current read/block may finish; server finalization unchanged. Commit fcb8dede83b3dc677162b627a9d6329835598b2a. CI pending; no test files modified.
