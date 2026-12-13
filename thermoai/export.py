@@ -274,6 +274,149 @@ def _gps_decimal(gps_ifd: dict[str, Any]) -> dict[str, float] | None:
         return None
 
 
+
+def _read_tiff_metadata_with_tifffile(path: Path) -> dict[str, Any]:
+    """Read classic TIFF/BigTIFF camera IFDs when Pillow cannot decode the container."""
+    try:
+        import numpy as np
+        import tifffile
+        from PIL import ExifTags, Image
+    except ImportError as exc:
+        raise ExportError("tifffile and Pillow are required to inspect BigTIFF camera metadata.") from exc
+
+    with tifffile.TiffFile(path) as tif:
+        if not tif.pages:
+            raise ExportError("TIFF container has no image pages.")
+        page = tif.pages[0]
+        tags = page.tags
+
+        def read_ifd(offset: Any) -> dict[int, Any]:
+            if isinstance(offset, (tuple, list)):
+                offset = offset[0] if offset else 0
+            if isinstance(offset, np.generic):
+                offset = offset.item()
+            if isinstance(offset, bool) or not isinstance(offset, int) or offset <= 0:
+                return {}
+            tiff = tif.tiff
+            stream = tif.filehandle
+            original_position = stream.tell()
+            try:
+                stream.seek(offset)
+                count_bytes = stream.read(tiff.offsetsize)
+                if len(count_bytes) != tiff.offsetsize:
+                    raise ExportError("Embedded TIFF metadata IFD is truncated.")
+                count = int.from_bytes(count_bytes, "little" if tiff.byteorder == "<" else "big")
+                if count > 4096:
+                    raise ExportError("Embedded TIFF metadata IFD exceeds the safe tag-count limit.")
+                output: dict[int, Any] = {}
+                first_tag = offset + tiff.offsetsize
+                for index in range(count):
+                    tag = tifffile.TiffTag.fromfile(tif, offset=first_tag + index * tiff.tagsize)
+                    output[int(tag.code)] = tag.value
+                return output
+            finally:
+                stream.seek(original_position)
+
+        def pillow_value(value: Any) -> Any:
+            if isinstance(value, np.generic):
+                return value.item()
+            if isinstance(value, np.ndarray):
+                return tuple(pillow_value(item) for item in value.tolist())
+            if isinstance(value, (tuple, list)):
+                return tuple(pillow_value(item) for item in value)
+            if isinstance(value, (str, bytes, int, float, bool)):
+                return value
+            return str(value)
+
+        main_ifd = {int(tag.code): tag.value for tag in tags.values()}
+        exif_pointer = main_ifd.get(34665)
+        gps_pointer = main_ifd.get(34853)
+        exif_ifd = read_ifd(exif_pointer)
+        interop_ifd = read_ifd(exif_ifd.get(40965))
+        gps_ifd = read_ifd(gps_pointer)
+
+        # Pillow's Exif writer emits standard nested Exif/GPS IFDs. Round-trip
+        # through it once so source and rendered inventories use the same value
+        # normalization (especially rational values and nested GPS fields).
+        exif = Image.Exif()
+        for tag_id, value in main_ifd.items():
+            if tag_id not in {34665, 34853}:
+                exif[tag_id] = pillow_value(value)
+        nested_exif = {
+            tag_id: pillow_value(value) for tag_id, value in exif_ifd.items() if tag_id != 40965
+        }
+        if interop_ifd:
+            nested_exif[40965] = {tag_id: pillow_value(value) for tag_id, value in interop_ifd.items()}
+        if nested_exif:
+            exif[34665] = nested_exif
+        if gps_ifd:
+            exif[34853] = {tag_id: pillow_value(value) for tag_id, value in gps_ifd.items()}
+        try:
+            exif_bytes = exif.tobytes() if exif else b""
+            normalized = Image.Exif()
+            if exif_bytes:
+                normalized.load(exif_bytes)
+        except Exception as exc:
+            raise ExportError(f"BigTIFF camera metadata cannot be serialized safely: {exc}") from exc
+
+        def inventory(values: dict[int, Any], names: dict[int, str]) -> list[dict[str, Any]]:
+            return [
+                {"tag_id": int(tag_id), "tag_name": names.get(int(tag_id), f"Unknown_{tag_id}"),
+                 "value": _metadata_json_value(value)}
+                for tag_id, value in sorted(values.items(), key=lambda item: int(item[0]))
+            ]
+
+        normalized_main = dict(normalized.items())
+        normalized_exif = dict(normalized.get_ifd(34665) or {}) if exif_ifd else {}
+        normalized_interop = dict(normalized_exif.get(40965) or {}) if interop_ifd else {}
+        normalized_gps = dict(normalized.get_ifd(34853) or {}) if gps_ifd else {}
+        if 40965 in normalized_exif and not isinstance(normalized_exif[40965], dict):
+            normalized_interop = dict(normalized.get_ifd(40965) or {})
+            normalized_exif.pop(40965, None)
+
+        icc_value = tags.get(34675).value if tags.get(34675) is not None else b""
+        if isinstance(icc_value, np.ndarray):
+            icc_value = icc_value.tobytes()
+        elif isinstance(icc_value, str):
+            icc_value = icc_value.encode("utf-8")
+        if not isinstance(icc_value, bytes):
+            icc_value = b""
+        xmp_value = tags.get(700).value if tags.get(700) is not None else b""
+        if isinstance(xmp_value, str):
+            xmp_bytes = xmp_value.encode("utf-8")
+        elif isinstance(xmp_value, np.ndarray):
+            xmp_bytes = xmp_value.tobytes()
+        elif isinstance(xmp_value, bytes):
+            xmp_bytes = xmp_value
+        else:
+            xmp_bytes = b""
+        xres = tags.get(282).value if tags.get(282) is not None else None
+        yres = tags.get(283).value if tags.get(283) is not None else None
+        unit = int(tags.get(296).value) if tags.get(296) is not None else 2
+        dpi = None
+        if xres is not None and yres is not None and unit in {2, 3}:
+            factor = 1.0 if unit == 2 else 2.54
+            x_value, y_value = _rational_float(xres), _rational_float(yres)
+            if x_value and y_value:
+                dpi = (x_value * factor, y_value * factor)
+        orientation_value = normalized.get(274)
+        tag_inventory = inventory(normalized_main, ExifTags.TAGS)
+        return {
+            "format": "TIFF", "mode": str(page.dtype), "width": int(page.imagewidth),
+            "height": int(page.imagelength), "exif_bytes": exif_bytes,
+            "exif_tags": tag_inventory,
+            "exif_ifd_tags": inventory(normalized_exif, ExifTags.TAGS),
+            "interop_tags": inventory(normalized_interop, ExifTags.TAGS),
+            "gps_tags": inventory(normalized_gps, ExifTags.GPSTAGS),
+            "gps_decimal": _gps_decimal(normalized_gps) if normalized_gps else None,
+            "orientation": int(orientation_value) if orientation_value is not None else None,
+            "icc_profile": icc_value, "xmp_bytes": xmp_bytes, "dpi": dpi,
+            "tiff_tags": inventory(main_ifd, ExifTags.TAGS),
+            "container_info": {"bigtiff": bool(tif.is_bigtiff), "metadata_reader": "tifffile"},
+        }
+
+
+
 def _read_embedded_image_metadata(path: Path) -> dict[str, Any]:
     """Read camera metadata, with a GDAL fallback for unsupported TIFF containers."""
     try:
@@ -281,22 +424,26 @@ def _read_embedded_image_metadata(path: Path) -> dict[str, Any]:
     except Exception as exc:
         if path.suffix.lower() not in {".tif", ".tiff", ".btf", ".bigtiff"}:
             raise
-        import rasterio
-        with rasterio.open(path) as dataset:
-            domains = {"default": dataset.tags()}
-            for namespace in dataset.tag_namespaces():
-                domains[namespace] = dataset.tags(ns=namespace)
-            return {
-                "format": "TIFF", "mode": str(dataset.dtypes[0]),
-                "width": dataset.width, "height": dataset.height,
-                "exif_bytes": b"", "exif_tags": [], "exif_ifd_tags": [],
-                "interop_tags": [], "gps_tags": [], "gps_decimal": None,
-                "orientation": None, "icc_profile": b"", "xmp_bytes": b"",
-                "dpi": None, "tiff_tags": [],
-                "container_info": {"gdal_metadata_domains": domains,
-                                   "metadata_fallback": str(exc),
-                                   "embedded_camera_metadata_verified": False},
-            }
+        try:
+            return _read_tiff_metadata_with_tifffile(path)
+        except Exception as tifffile_exc:
+            import rasterio
+            with rasterio.open(path) as dataset:
+                domains = {"default": dataset.tags()}
+                for namespace in dataset.tag_namespaces():
+                    domains[namespace] = dataset.tags(ns=namespace)
+                return {
+                    "format": "TIFF", "mode": str(dataset.dtypes[0]),
+                    "width": dataset.width, "height": dataset.height,
+                    "exif_bytes": b"", "exif_tags": [], "exif_ifd_tags": [],
+                    "interop_tags": [], "gps_tags": [], "gps_decimal": None,
+                    "orientation": None, "icc_profile": b"", "xmp_bytes": b"",
+                    "dpi": None, "tiff_tags": [],
+                    "container_info": {"gdal_metadata_domains": domains,
+                                       "metadata_fallback": str(exc),
+                                       "tifffile_fallback": str(tifffile_exc),
+                                       "embedded_camera_metadata_verified": False},
+                }
 
 
 def _read_pillow_metadata(path: Path) -> dict[str, Any]:
