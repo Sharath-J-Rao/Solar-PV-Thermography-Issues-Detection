@@ -44,3 +44,7 @@ Verify the volume contents and retain the original backup before removing the ol
 - Use TLS and reverse-proxy timeouts suitable for large chunk transfers.
 - The local SQLite/job and lock model is single-host oriented; distributed broker/database/object-store semantics remain future work.
 - Do not scale this service horizontally against independent or network filesystems without a storage-native lease/transaction layer.
+
+## Temporary storage for large rasters
+
+The Compose service deliberately does **not** mount `/tmp` as a 256 MiB tmpfs. The container's normal writable filesystem provides disk-backed temporary files; it is ephemeral and must not be used for application persistence. Managed upload staging and durable application state remain under the `/data` named volume. Monitor host Docker storage capacity when processing large orthomosaics and configure Docker storage on a sufficiently large disk. Large temporary processing files can exhaust the host if the host disk is undersized.
