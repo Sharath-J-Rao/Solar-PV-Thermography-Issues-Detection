@@ -426,6 +426,10 @@ def _load_source(yaml_path: Path) -> dict[str, Any]:
     from .gsd import load_dataset_gsd
     source_gsd = load_dataset_gsd(yaml_path, config)
     names = _class_names(config, yaml_path)
+    from .config import DEFAULT_CLASSES_PATH, load_class_map, canonical_class_entries
+    legacy_map = load_class_map(DEFAULT_CLASSES_PATH.with_name("classes_v1.json"))
+    legacy_names = [legacy_map.model_by_index[i]["name"] for i in range(len(legacy_map.model_by_index))]
+    legacy_taxonomy = names == legacy_names
     module_type = _source_module_type(config, yaml_path)
     root = _dataset_root(config, yaml_path)
     paths = _expand_image_entry(config.get("train"), root) + _expand_image_entry(config.get("val"), root)
@@ -493,6 +497,11 @@ def _load_source(yaml_path: Path) -> dict[str, Any]:
             fields = line.split()
             if fields and not fields[0].startswith("#"):
                 classes_present.add(int(fields[0]))
+    if legacy_taxonomy and 33 in classes_present:
+        raise TrainingDataError(
+            f"Legacy dataset {yaml_path} contains Clip Boundary labels at index 33. "
+            "Remove those preparation-marker labels before training; they are not Combiner Box Offline."
+        )
     known_absent = set(_known_absent_indices(config, names, yaml_path))
     index_by_name = {name: index for index, name in enumerate(names)}
     technology_absent_names = MODULE_TYPE_EXCLUDED_CLASS_NAMES[module_type]
@@ -517,6 +526,11 @@ def _load_source(yaml_path: Path) -> dict[str, Any]:
         for index in raw_active
     ):
         raise TrainingDataError(f"Invalid known_active_classes model indices in {yaml_path}")
+    if legacy_taxonomy:
+        # Legacy review status for Clip Boundary says nothing about CB Offline.
+        known_absent.discard(33)
+        raw_active = [index for index in raw_active if index != 33]
+        names = [item["name"] for item in canonical_class_entries()]
     folder_known_classes = sorted(classes_present | known_absent | set(raw_active))
     if not folder_known_classes:
         raise TrainingDataError(f"No supervised classes could be derived from labelled data in {yaml_path}")
