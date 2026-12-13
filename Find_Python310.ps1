@@ -119,6 +119,8 @@ $commonPaths = @(
     (Join-Path $env:LOCALAPPDATA 'Programs\Python\Python313\python.exe'),
     (Join-Path $env:ProgramFiles 'Python310\python.exe'),
     (Join-Path $env:ProgramFiles 'Python311\python.exe'),
+    (Join-Path $env:ProgramFiles 'Python312\python.exe'),
+    (Join-Path $env:ProgramFiles 'Python313\python.exe'),
     'C:\Python310\python.exe',
     'C:\Python311\python.exe',
     'D:\Python310\python.exe',
@@ -167,7 +169,7 @@ if ($selectedPython) {
         if (-not (Test-Path -LiteralPath $parentDirectory)) {
             New-Item -ItemType Directory -Path $parentDirectory -Force | Out-Null
         }
-        Set-Content -LiteralPath $SavedPathFile -Value $selectedPython -Encoding ASCII
+        [System.IO.File]::WriteAllText($SavedPathFile, $selectedPython + [Environment]::NewLine, [System.Text.UTF8Encoding]::new($false))
     } catch {}
     [Console]::Out.WriteLine($selectedPython)
     exit 0

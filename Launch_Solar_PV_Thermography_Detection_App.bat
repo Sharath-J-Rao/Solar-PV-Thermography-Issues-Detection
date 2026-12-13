@@ -167,6 +167,9 @@ echo       Saved data folder: %INSTALL_DIR%
 echo       Application log: %INSTALL_DIR%\logs\application.log
 echo       The browser will open after the web server reports healthy startup.
 echo       Keep this window open while the app is running.
+rem Rotate the previous application log before launching, retaining one backup.
+"%PYTHON%" -c "from pathlib import Path; import sys; p=Path(sys.argv[1]); p.replace(p.with_suffix('.log.1')) if p.is_file() and not p.is_symlink() and p.stat().st_size >= 10485760 else None" "%INSTALL_DIR%\logs\application.log"
+if errorlevel 1 echo WARNING: Application log rotation failed.
 "%PYTHON%" "%APP_DIR%\run_api.py" >> "%INSTALL_DIR%\logs\application.log" 2>&1
 if errorlevel 1 goto :fail
 exit /b 0

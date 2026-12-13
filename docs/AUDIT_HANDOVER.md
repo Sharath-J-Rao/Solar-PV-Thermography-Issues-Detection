@@ -78,3 +78,5 @@ Simultaneous local/hosted requirement: one backend, shared jobs/database/GPU, au
 Hosted/desktop data continuity: hosted run_api now prioritizes DRONETHERMO_DATA just as desktop startup does, avoiding a second database at SOLARPV_HOME when both variables are set by the Windows launcher. Existing Docker default /data remains unchanged. Existing divergent databases are not automatically merged; live hosting toggle and runtime validation pending.
 
 S-02: Windows directory and source-copy checks now permit documented Cloud Files reparse tags only, reject other reparse tags, and apply consistent checks to saved/preferred/fallback directories. Source marker reuse remains conservative. Windows runtime validation pending; hosted root restrictions unchanged. Next S-03.
+
+S-03 partial: saved Python executable path now UTF-8 without BOM, Program Files discovery includes Python 3.12/3.13, launcher rotates application.log at startup above 10 MiB retaining one backup. CMD Unicode decoding and continuous log rotation remain unverified; ONNX transactional switching and LightGlue pin pending. No tests run.
