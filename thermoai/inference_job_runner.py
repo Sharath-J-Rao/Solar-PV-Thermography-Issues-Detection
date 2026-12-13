@@ -262,7 +262,7 @@ class InferenceJobRunner:
                 raw_batch_size = int(detection_settings.get("RawBatchSize", 8))
                 raw_workers = int(detection_settings.get("RawLoadWorkers", 4))
                 tile_batch_size = int(detection_settings.get("TileBatchSize", 8))
-                onnx_provider = str(detection_settings.get("Provider", "CPUExecutionProvider"))
+                onnx_provider = str(detection_settings.get("Provider", "auto"))
                 if max_det < 1:
                     raise ValueError("Maximum detections per tile must be at least 1")
                 if not 1 <= raw_batch_size <= 32:
