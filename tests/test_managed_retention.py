@@ -120,3 +120,60 @@ def test_retention_preserves_referenced_evidence_and_removes_only_old_orphan(tmp
     assert not orphan.exists()
     assert report["evidence_preserved"] == [referenced.relative_to(home).as_posix()]
     assert report["evidence_removed"] == [orphan.relative_to(home).as_posix()]
+
+
+def test_retention_cleans_only_old_unreferenced_completed_uploads_and_keeps_two_backups(tmp_path):
+    home = tmp_path / "app"
+    store = SQLiteStore(home / "solar.sqlite")
+    project = store.ensure_default_project()
+    completed = home / "uploads" / "complete"
+    completed.mkdir(parents=True)
+    orphan = completed / ("a" * 32 + "_orphan.png")
+    kept = completed / ("b" * 32 + "_referenced.png")
+    unrecognized = completed / "user-provided.txt"
+    for path in (orphan, kept, unrecognized):
+        path.write_bytes(b"file")
+        _old(path, 120)
+    group = completed / "orphan_folder"
+    group.mkdir()
+    group_file = group / "frame.jpg"
+    group_file.write_bytes(b"image")
+    _old(group_file, 120)
+    _old(group, 120)
+    store.create_job("retained", project["id"], None, "inference", {})
+    store.update_job("retained", status="completed", phase="completed", result={"asset_path": str(kept)})
+
+    backups = home / "backups"
+    backups.mkdir()
+    for index in range(4):
+        path = backups / f"application-backup-{index}.zip"
+        path.write_bytes(b"backup")
+        _old(path, 120 - index)
+
+    report = cleanup_managed_artifacts(
+        home, store, completed_upload_retention_days=90, backup_retention_days=90
+    )
+    assert not orphan.exists()
+    assert not group.exists()
+    assert kept.is_file()
+    assert unrecognized.is_file()
+    assert set(report["completed_uploads_removed"]) == {str(orphan), str(group)}
+    assert str(kept) in report["completed_uploads_preserved"]
+    assert len(report["backups_removed"]) == 2
+    assert len(report["backups_preserved"]) == 2
+
+
+def test_retention_preserves_completed_uploads_during_active_jobs(tmp_path):
+    home = tmp_path / "app"
+    store = SQLiteStore(home / "solar.sqlite")
+    project = store.ensure_default_project()
+    completed = home / "uploads" / "complete"
+    completed.mkdir(parents=True)
+    stale = completed / ("c" * 32 + "_input.png")
+    stale.write_bytes(b"file")
+    _old(stale, 120)
+    store.create_job("active", project["id"], None, "inference", {})
+    store.update_job("active", status="running", phase="processing")
+    report = cleanup_managed_artifacts(home, store, completed_upload_retention_days=90)
+    assert stale.is_file()
+    assert str(stale) in report["completed_uploads_preserved"]
