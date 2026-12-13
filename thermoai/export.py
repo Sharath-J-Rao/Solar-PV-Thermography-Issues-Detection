@@ -338,7 +338,8 @@ def _read_tiff_metadata_with_tifffile(path: Path) -> dict[str, Any]:
                         else TiffImagePlugin.IFDRational(item)
                         for item in value
                     )
-            if hasattr(value, "numerator") and hasattr(value, "denominator"):
+            if (not isinstance(value, (int, float, bool))
+                    and hasattr(value, "numerator") and hasattr(value, "denominator")):
                 return TiffImagePlugin.IFDRational(int(value.numerator), int(value.denominator))
             if isinstance(value, np.ndarray):
                 return tuple(pillow_value(item) for item in value.tolist())
