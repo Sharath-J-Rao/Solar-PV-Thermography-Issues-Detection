@@ -482,10 +482,13 @@ class YOLO26OBBAdapter:
                 self.model.add_callback(event, callback)
             return self.model.train(trainer=get_folder_supervision_trainer(), **kwargs)
         finally:
-            for event, callback in callbacks:
-                registered = self.model.callbacks.get(event, [])
-                if callback in registered:
-                    registered.remove(callback)
+            callback_registry = getattr(self.model, "callbacks", None)
+            if isinstance(callback_registry, dict):
+                for event, callback in callbacks:
+                    registered = callback_registry.get(event)
+                    if isinstance(registered, list):
+                        while callback in registered:
+                            registered.remove(callback)
 
     def export_onnx(
         self,
