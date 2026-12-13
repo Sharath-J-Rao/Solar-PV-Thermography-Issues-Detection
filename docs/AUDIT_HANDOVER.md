@@ -62,3 +62,5 @@ F-02 follow-up: removed browser 256 MiB cap using incremental SHA-256 in 4 MiB s
 F-02 follow-up: chunked upload supports JPEG/PNG, GeoJSON and ONNX with format-specific completion checks; TIFF-only COG conversion retained. PT uploads deliberately not enabled because untrusted PyTorch checkpoints can execute code when loaded; ONNX validation requires installed onnx package. Folder grouping and calibration sidecars remain pending. No runtime tests executed.
 
 F-03 implemented: native tile viewer 384-entry LRU cache, stale callback identity guards, cache release on modal close. Runtime tests not run. F-02 and B-16 remain partial; next easy item F-06.
+
+F-06 partial: restored missing layers/lock SVG symbols and responsive grid/check CSS. Remaining stale copy and polygon guards require targeted inspection. Retain 640x512 default. No runtime tests run.

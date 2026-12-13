@@ -317,6 +317,10 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
 #nativeTileCanvas.dragging{cursor:grabbing}
 .native-tile-help{position:absolute;left:12px;bottom:10px;max-width:calc(100% - 24px);padding:5px 9px;border-radius:6px;background:#101827dd;color:#fff;font-size:12px;pointer-events:none}
 @media(max-width:700px){.native-tile-header{align-items:flex-start;flex-direction:column}.native-tile-dialog{width:100vw;height:100vh;border-radius:0}}
+.grid2 {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.grid3 {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.check {display:flex;align-items:center;gap:6px}
+@media(max-width:600px){.grid2,.grid3{grid-template-columns:1fr}}
 </style>
 </head>
 <body>
@@ -359,6 +363,8 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
 <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></symbol>
 <symbol id="i-flag" viewBox="0 0 24 24"><path d="M5 21V4M5 4h11l-2 4 2 4H5"/></symbol>
 <symbol id="i-target" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></symbol>
+<symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></symbol>
+<symbol id="i-lock" viewBox="0 0 24 24"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></symbol>
 <symbol id="i-file" viewBox="0 0 24 24"><path d="M6 3h8l5 5v13H6z"/><path d="M14 3v5h5"/></symbol>
 </defs></svg>
 <header class="titlebar">
