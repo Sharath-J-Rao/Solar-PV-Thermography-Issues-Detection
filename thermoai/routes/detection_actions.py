@@ -93,7 +93,7 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
     def add_reviewed_missed_issue(job_id: str, request: ReviewedMissedIssueRequest) -> dict[str, Any]:
         """Save an existing manually drawn OBB as a separate training-only sample."""
         from ..config import canonical_class_entries, canonical_class_taxonomy
-        from ..annotation import AnnotationError as ReviewDatasetError, export_reviewed_missed_issue, list_review_dataset_yamls
+        from ..annotation import AnnotationError as ReviewDatasetError, export_reviewed_missed_issue
 
         try:
             # Only IDs created by the existing Detect & Review Draw Box tool are accepted.
