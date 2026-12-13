@@ -32,6 +32,9 @@ class InferenceExecutionService:
         item = self.store.get_job(job_id)
         if item is None or item.get("kind") != "inference":
             raise RuntimeError(f"Inference job {job_id} was not found in the database.")
+        # Legacy stdin dispatch must never execute a job reserved by an independent worker.
+        if (item.get("progress") or {}).get("dispatch_owner"):
+            raise RuntimeError(f"Inference job {job_id} is reserved by an independent worker.")
         request = self.request_model.model_validate(item.get("request") or {})
         mode = self.mode_type(request.mode)
         raw_paths = self.raw_image_paths(request.raw_folder_path) if request.raw_folder_path else []
