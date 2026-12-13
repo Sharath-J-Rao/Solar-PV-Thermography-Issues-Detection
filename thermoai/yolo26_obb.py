@@ -478,8 +478,12 @@ class YOLO26OBBAdapter:
         callbacks.append(("on_train_epoch_end", request_safe_stop))
         # Remove only callbacks installed by this invocation, even on failure.
         try:
-            for event, callback in callbacks:
-                self.model.add_callback(event, callback)
+            register_callback = getattr(self.model, "add_callback", None)
+            if callable(register_callback):
+                for event, callback in callbacks:
+                    register_callback(event, callback)
+            elif cancel_path is not None or pause_path is not None or on_pause_state is not None:
+                raise YOLO26OBBError("Training model does not support control callbacks")
             return self.model.train(trainer=get_folder_supervision_trainer(), **kwargs)
         finally:
             callback_registry = getattr(self.model, "callbacks", None)
