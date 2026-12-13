@@ -1490,7 +1490,18 @@ class SQLiteStore:
             fields: dict[str, Any] = {"updated_at": now}
             for key, value in updates.items():
                 if key == "progress":
-                    fields["progress_json"] = _json(value or {})
+                    progress = value or {}
+                    previous = _load(current["progress_json"], {})
+                    if isinstance(previous, dict) and previous.get("dispatch_owner"):
+                        if not isinstance(progress, dict):
+                            raise StoreError("Claimed job progress must be an object")
+                        progress = dict(progress)
+                        # Dispatch metadata belongs to the claim/heartbeat methods.
+                        for field in ("dispatch_owner", "dispatch_claimed_utc", "dispatch_heartbeat_utc"):
+                            progress.pop(field, None)
+                            if field in previous:
+                                progress[field] = previous[field]
+                    fields["progress_json"] = _json(progress)
                 elif key == "result":
                     fields["result_json"] = _json(value) if value is not None else None
                 elif key == "error":
