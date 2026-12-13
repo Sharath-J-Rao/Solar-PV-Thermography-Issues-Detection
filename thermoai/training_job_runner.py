@@ -574,6 +574,7 @@ def execute_training_job(
             weights = saved["BaseModel"]
 
         cfg = YOLO26OBBConfig(
+            device=training_device,
             variant=variant,
             imgsz=(request.imgsz_h, request.imgsz_w),
             rect=bool(saved["Rect"]),
@@ -781,6 +782,7 @@ def execute_training_job(
             shutil.copy2(best_weights, model_target)
             model_copy = str(model_target.resolve())
         metadata = {
+            **initial_metadata,
             "run_name": run_name,
             "variant": variant,
             "started_utc": started_utc,

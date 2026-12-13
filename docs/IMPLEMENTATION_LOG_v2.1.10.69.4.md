@@ -70,3 +70,6 @@ This log is maintained in the repository and the key entries are also reported i
 
 ## B-09 — Boundary-safe four-corner OBB
 - Existing four-corner normalization verified. If its rotated envelope extends outside the raster, use the clipped geometry's in-bounds axis-aligned envelope. Edge-only orientation tradeoff; static review, tests deferred.
+
+## B-11 — Training device and metadata
+- Pass resolved device to YOLO26OBBConfig (including checkpoint resume); preserve initial metadata in completed run metadata. Static review only.

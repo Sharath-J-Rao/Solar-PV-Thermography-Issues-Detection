@@ -25,8 +25,10 @@ Audit: `SolarPV_Complete_Code_Audit_v2.1.10.69.4.pdf` (37 findings; user ChatGPT
 
 7. B-09 follow-up: keep canonical four-corner mapped OBBs within raster bounds; use clipped axis-aligned envelope only when rotated envelope crosses boundary.
 
+8. B-11: pass resolved training device into adapter for fresh and resumed runs; preserve initial hardware and GSD metadata on completion.
+
 ## Counts
-New implementations: 7. Audit findings addressed or already fixed: B-01 through B-10 (10/37). Test runs during this audit sequence: 0. Test-suite modifications: 0.
+New implementations: 8. Audit findings addressed or already fixed: B-01 through B-11 (11/37). Test runs during this audit sequence: 0. Test-suite modifications: 0.
 
 ## Baseline already fixed (do not redo)
 - B-02: raster reader handles are closed after the executor exits in `inference.py`. Cancellation's 0.5s join needs separate consideration.
@@ -36,4 +38,4 @@ New implementations: 7. Audit findings addressed or already fixed: B-01 through 
 - B-10: existing worker_progress preserves worker PID, process identity, start time and module metadata during model initialization; no duplicate code change required.
 
 ## Next
-B-11: GPU training resume and hardware metadata preservation.
+B-12: verify training resolution defaults against configured tile profile and MCP launch behavior.
