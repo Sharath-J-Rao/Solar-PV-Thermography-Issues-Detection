@@ -414,9 +414,9 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                         except (UnicodeDecodeError, json.JSONDecodeError):
                             payload = None
                         _walk_paths(payload)
-                        async def _receive_body():
-                            return {"type": "http.request", "body": body, "more_body": False}
-                        request._receive = _receive_body
+                    # BaseHTTPMiddleware replays the cached body once and then
+                    # delegates disconnect handling to the original ASGI receive.
+                    # Replacing receive with an endless body replay breaks that contract.
             except ValueError as exc:
                 return Response(content=json.dumps({"detail": str(exc)}), status_code=403,
                                 media_type="application/json")
