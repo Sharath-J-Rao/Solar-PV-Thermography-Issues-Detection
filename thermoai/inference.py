@@ -339,7 +339,7 @@ def get_raster_display_profile(asset: str | Path):
 
 
 @contextmanager
-def _open_asset_window_reader(asset: Path, info):
+def _open_asset_window_reader(asset: Path, info, *, model_profile=None):
     """Open an asset once and serve all tile windows with a consistent display profile."""
     if info.kind == "raster":
         try:
@@ -347,8 +347,16 @@ def _open_asset_window_reader(asset: Path, info):
             from rasterio.windows import Window
         except ImportError as exc:
             raise InferenceError("rasterio is required for GeoTIFF inference") from exc
-        indexes, value_range, palette_values = get_raster_display_profile(asset)
+        if model_profile is None:
+            indexes, value_range, palette_values = get_raster_display_profile(asset)
+        else:
+            indexes, value_range = model_profile
+            palette_values = None
         with rasterio.open(asset) as ds:
+            if model_profile is not None and (
+                not indexes or any(index < 1 or index > ds.count for index in indexes)
+            ):
+                raise InferenceError("Raster does not contain the ONNX model's declared input bands.")
             def read_window(x_off: int, y_off: int, width: int, height: int):
                 win = Window(x_off, y_off, width, height)
                 dataset_valid = ds.dataset_mask(window=win) > 0
@@ -372,6 +380,8 @@ def _open_asset_window_reader(asset: Path, info):
             yield read_window, value_range
         return
 
+    if model_profile is not None:
+        raise InferenceError("Multiband ONNX models require raster input with the declared bands.")
     try:
         from PIL import Image
     except ImportError as exc:
@@ -491,6 +501,31 @@ def _palette_index_valid_mask(indexes: np.ndarray, palette_size: int) -> np.ndar
         return integral & (values >= 0) & (values < palette_size)
     except (TypeError, ValueError) as exc:
         raise InferenceError("Palette indices must be finite numeric values") from exc
+
+
+def _to_multiband_float(
+    arr: np.ndarray, valid_mask: np.ndarray | None,
+    ranges: tuple[tuple[float, float], ...],
+) -> np.ndarray:
+    """Normalize declared raster input bands to finite HWC float32 [0,1]."""
+    source = np.asarray(arr)
+    if source.ndim != 3 or source.shape[0] != len(ranges):
+        raise InferenceError("Raster input bands do not match the ONNX model's explicit profile.")
+    values = np.moveaxis(source.astype(np.float32, copy=False), 0, -1)
+    bounds = np.asarray(ranges, dtype=np.float32)
+    if not np.isfinite(bounds).all() or np.any(bounds[:, 1] <= bounds[:, 0]):
+        raise InferenceError("ONNX band normalization ranges are invalid.")
+    valid = np.isfinite(values)
+    if valid_mask is not None:
+        mask = np.asarray(valid_mask, dtype=bool)
+        if mask.shape != source.shape:
+            raise InferenceError("Multiband raster validity mask has a mismatched shape.")
+        valid &= np.moveaxis(mask, 0, -1)
+    values = np.where(valid, values, bounds[:, 0])
+    normalized = (values - bounds[:, 0]) / (bounds[:, 1] - bounds[:, 0])
+    np.clip(normalized, 0.0, 1.0, out=normalized)
+    normalized[~valid] = 0.0
+    return np.ascontiguousarray(normalized, dtype=np.float32)
 
 
 def raster_window_to_rgb(
@@ -622,6 +657,7 @@ class InferencePipeline:
         batch_detector_fn: Callable[[list[np.ndarray]], list[list[OBBDetection]]] | None = None,
         cancel_check: Callable[[], bool] | None = None,
         raw_batch_detector_fn: Callable[[list[np.ndarray], float], list[list[OBBDetection]]] | None = None,
+        multiband_profile: tuple[tuple[int, ...], tuple[tuple[float, float], ...]] | None = None,
     ):
         self.detector_fn = detector_fn
         self.batch_detector_fn = batch_detector_fn
@@ -631,6 +667,7 @@ class InferencePipeline:
         self.cancel_check = cancel_check
         self._adaptive_raw_batch_size = self.config.raw_batch_size
         self._adaptive_tile_batch_size = self.config.tile_batch_size
+        self.multiband_profile = multiband_profile
 
     def _check_cancelled(self) -> None:
         if self.cancel_check is not None and self.cancel_check():
@@ -753,7 +790,7 @@ class InferencePipeline:
 
             def initialize_reader() -> None:
                 """Open one independent dataset handle for each persistent pool thread."""
-                context = _open_asset_window_reader(asset, info)
+                context = _open_asset_window_reader(asset, info, model_profile=self.multiband_profile)
                 reader = context.__enter__()
                 reader_local.context = context
                 reader_local.reader = reader
