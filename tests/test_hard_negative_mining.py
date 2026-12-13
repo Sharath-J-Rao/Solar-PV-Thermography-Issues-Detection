@@ -42,7 +42,7 @@ def test_unexcluded_detection_is_not_mined(tmp_path: Path):
     assert "not explicitly excluded" in result["skipped"][0]["reason"]
 
 
-def test_georeferenced_geotiff_crop_inverts_saved_affine(tmp_path: Path):
+def test_georeferenced_geotiff_crop_uses_persisted_source_pixels(tmp_path: Path):
     rasterio = pytest.importorskip("rasterio")
     from rasterio.transform import from_origin
     source = tmp_path / "ortho.tif"
@@ -50,10 +50,8 @@ def test_georeferenced_geotiff_crop_inverts_saved_affine(tmp_path: Path):
     with rasterio.open(source, "w", driver="GTiff", width=100, height=100, count=1,
                        dtype="uint16", transform=transform, crs="EPSG:32643") as dataset:
         dataset.write(np.arange(10000, dtype=np.uint16).reshape(100, 100), 1)
-    # Pixel points (30..60, 30..60) mapped through the same affine.
-    world = [transform * (x, y) for x, y in ((30, 30), (60, 30), (60, 60), (30, 60))]
+    # Persisted review polygons remain in source pixels even for georeferenced rasters.
     record = _record(source, coordinate_space="georeferenced", transform=list(transform)[:6])
-    record["geometry"]["polygon"] = [[x, y] for x, y in world]
     result = export_excluded_detection_crops(
         [record], tmp_path / "hard_negatives", run_id="run-1", module_type="thin-film"
     )
@@ -66,7 +64,7 @@ def test_georeferenced_geotiff_crop_inverts_saved_affine(tmp_path: Path):
         assert image.mode == "RGB"
     assert crop.suffix == ".png"
     assert crop_record["source_crs"] == "EPSG:32643"
-    assert crop_record["crop_window_px"][2] >= 30
+    assert crop_record["crop_window_px"] == [22, 22, 46, 46]
     assert crop_record["normalization"] == "shared_asset_percentile_rgb_uint8"
 
 
