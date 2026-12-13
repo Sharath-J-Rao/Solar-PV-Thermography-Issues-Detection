@@ -314,8 +314,11 @@ def _safe_relative_path(value: str, filename: str) -> str:
     if path.is_absolute() or not parts or any(part in {"", ".", ".."} for part in parts):
         raise HTTPException(status_code=422, detail="Folder upload path must be a normalized relative path.")
     reserved = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
-    if any(part.endswith((" ", ".")) or part.upper().split(".", 1)[0] in reserved for part in parts):
-        raise HTTPException(status_code=422, detail="Folder upload path contains a reserved filesystem name.")
+    if any(
+        len(part) > 255 or part.endswith((" ", ".")) or part.upper().split(".", 1)[0] in reserved
+        for part in parts
+    ):
+        raise HTTPException(status_code=422, detail="Folder upload path contains an invalid or reserved filesystem name.")
     if parts[-1] != filename:
         raise HTTPException(status_code=422, detail="Folder upload path must end with the uploaded filename.")
     return "/".join(parts)
@@ -849,6 +852,8 @@ def build_router(upload_root: str | Path) -> APIRouter:
                 destination_parent = destination_parent / part
                 if is_link_or_reparse_point(destination_parent):
                     raise HTTPException(status_code=409, detail="Folder upload destination contains a linked directory.")
+                if destination_parent.exists() and not is_real_directory(destination_parent):
+                    raise HTTPException(status_code=409, detail="Folder upload destination collides with a non-directory entry.")
                 destination_parent.mkdir(exist_ok=True)
                 reject_linked_path_components(complete, destination_parent, label="Folder upload destination")
             destination = destination_parent / final_name
