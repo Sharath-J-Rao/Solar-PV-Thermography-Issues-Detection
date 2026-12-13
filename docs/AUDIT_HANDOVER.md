@@ -195,3 +195,6 @@ M-05.9 restart-recovery correction: list_active_worker_jobs previously filtered 
 
 
 M-05.9 correction: fixed a malformed literal backslash-n sequence in the owner-aware _job_update callback in inference_job_runner.py; it is now a valid multiline Python lambda expression. Also exposed claimed inference jobs in list_active_worker_jobs so the API restart reaper can observe and retire them after process identity loss. Commits: 9b5401c41901d2998ede56ce0215d3f63b958b2e and d0b275b01092ac91d32a218b4afa1765fd7c691e. Tests remain unexecuted and unmodified.
+
+
+M-05.9 follow-up: worker-process attachment is now transactionally owner-fenced. SQLiteStore.attach_worker_process rejects a mismatched/missing owner for claimed jobs, rejects an owner when the claim has changed, and requires claimed jobs to remain running before attaching PID/process identity metadata. The inference API passes its exact dispatch_owner into attachment. Commits: 15f1d7694ec3e66aaad3a54257227a0dfd1ab461 and c8b077446a8ab63332a3528252ee5ba3f42af126. No tests run or edited.
