@@ -497,6 +497,11 @@ class YOLO26OBBAdapter:
         """Export FP32 ONNX model and return release metadata with SHA-256."""
         if self.model is None:
             raise YOLO26OBBError("Call build_model() before export_onnx()")
+        # Reject existing destinations before invoking the exporter, which may write there.
+        if output_path is not None:
+            target = Path(output_path)
+            if target.exists() or target.is_symlink():
+                raise FileExistsError(f"Refusing to overwrite existing ONNX export: {target}")
         exported = Path(
             self.model.export(
                 format="onnx",
@@ -517,8 +522,8 @@ class YOLO26OBBAdapter:
 
             target = Path(output_path)
             target.parent.mkdir(parents=True, exist_ok=True)
-            if target.exists() or target.is_symlink():
-                raise FileExistsError(f"Refusing to overwrite existing ONNX export: {target}")
+            if target.is_symlink():
+                raise FileExistsError(f"Refusing linked ONNX export: {target}")
             if exported.resolve() != target.resolve():
                 created_target = False
                 try:
