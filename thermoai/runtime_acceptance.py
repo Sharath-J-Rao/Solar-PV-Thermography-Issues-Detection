@@ -308,7 +308,8 @@ def _docker_acceptance(app_root: Path) -> dict[str, Any]:
             return {"status": "failed", "detail": "Non-root container cannot write to the mounted /data volume: " + writable.stderr[-2000:]}
         restarted = run([docker, "restart", container], timeout=60)
         if restarted.returncode or not wait_healthy():
-            return {"status": "failed", "detail": "Container did not recover after restart with its named data volume."}
+            logs = run([docker, "logs", container], timeout=30)
+            return {"status": "failed", "detail": "Container did not recover after restart: " + restarted.stderr[-2000:] + logs.stdout[-4000:] + logs.stderr[-2000:]}
         persisted = run([docker, "exec", container, "test", "-f", f"/data/{marker}"], timeout=30)
         if persisted.returncode:
             return {"status": "failed", "detail": "Named /data volume did not preserve the write across container restart."}
