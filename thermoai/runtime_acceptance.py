@@ -278,16 +278,18 @@ def _docker_acceptance(app_root: Path) -> dict[str, Any]:
         ], timeout=120)
         if started.returncode:
             return {"status": "failed", "detail": "Docker container failed to start: " + started.stderr[-3000:]}
-        port_result = run([docker, "port", container, "8000/tcp"], timeout=30)
-        if port_result.returncode or not port_result.stdout.strip():
-            return {"status": "failed", "detail": "Docker did not publish the hosted API port."}
-        port = int(port_result.stdout.strip().splitlines()[0].rsplit(":", 1)[-1])
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
         def wait_healthy() -> bool:
             deadline = time.monotonic() + 120
             while time.monotonic() < deadline:
                 try:
+                    # Docker may allocate a different ephemeral host port after restart.
+                    port_result = run([docker, "port", container, "8000/tcp"], timeout=30)
+                    if port_result.returncode or not port_result.stdout.strip():
+                        time.sleep(2)
+                        continue
+                    port = int(port_result.stdout.strip().splitlines()[0].rsplit(":", 1)[-1])
                     with opener.open(f"http://127.0.0.1:{port}/api/v1/healthz", timeout=3) as response:
                         if response.status == 200 and json.loads(response.read().decode("utf-8")).get("status") == "ok":
                             return True
