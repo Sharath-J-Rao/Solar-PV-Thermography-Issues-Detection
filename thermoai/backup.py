@@ -341,10 +341,8 @@ def create_backup_file(
                     archive.write(staged, name)
             if temporary_output.stat().st_size > MAX_ARCHIVE_BYTES:
                 raise BackupError("Created backup exceeds the configured archive size limit.")
-            with zipfile.ZipFile(temporary_output, "r") as archive:
-                bad_member = archive.testzip()
-                if bad_member:
-                    raise BackupError(f"Created backup failed ZIP verification at {bad_member}.")
+            # Apply the same integrity and size rules used during restore.
+            _validate_archive(temporary_output)
             os.replace(temporary_output, output)
         finally:
             temporary_output.unlink(missing_ok=True)
