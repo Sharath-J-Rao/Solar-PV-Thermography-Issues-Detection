@@ -412,7 +412,16 @@ class InferenceJobRunner:
                 results = []
                 image_source_results = []
                 raw_source_root = Path(request.raw_folder_path).expanduser().resolve() if request.raw_folder_path else None
+                anomaly_mode = str(detection_settings.get("AnomalyOutputMode", "sibling"))
+                if anomaly_mode not in {"sibling", "application"}:
+                    raise ValueError("Invalid anomaly output mode in saved settings.")
                 anomaly_output_folder = (raw_source_root.parent / "images detected with anomaly") if raw_source_root else None
+                managed_anomaly_root = None
+                if raw_source_root and anomaly_mode == "application":
+                    from .filesystem import reject_linked_path_components
+                    managed_anomaly_root = app_home / "projects" / project_id / "anomaly_images" / "images detected with anomaly"
+                    reject_linked_path_components(app_home, managed_anomaly_root, label="Managed anomaly output")
+                    anomaly_output_folder = managed_anomaly_root
                 raw_manifest = None
                 if mode == InferenceMode.ORTHOMOSAIC_ONLY:
                     # Preflight above has already confirmed raster, CRS and affine transform.
@@ -424,6 +433,7 @@ class InferenceJobRunner:
                         orthomosaic_error=orthomosaic_error,
                         raw_source_root=raw_source_root,
                         anomaly_output_folder=anomaly_output_folder,
+                        allowed_anomaly_output_root=managed_anomaly_root,
                         calibration_path=request.calibration_path,
                         calibration_crs=request.calibration_crs,
                     )
@@ -442,6 +452,7 @@ class InferenceJobRunner:
                         raw_paths, batch_id=uuid.uuid4().hex[:12],
                         source_root=raw_source_root,
                         anomaly_output_folder=anomaly_output_folder,
+                        allowed_anomaly_output_root=managed_anomaly_root,
                     )
                     image_source_results = list(results)
                 else:
