@@ -763,62 +763,10 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
     from .routes.negative_samples import build_router as build_negative_samples_router
     app.include_router(build_negative_samples_router(negative_sample_store=negative_sample_store))
 
-    @app.post("/api/v1/train/ai/attachments")
-    @_bind_fastapi_request_type
-    async def upload_copilot_attachment(request: Request) -> dict[str, Any]:
-        """Stream one image/raster into a private temporary folder for AI review and detection."""
-        filename = __import__("urllib.parse", fromlist=["unquote"]).unquote(request.headers.get("x-filename", "")).strip()
-        safe_name = Path(filename).name
-        suffix = Path(safe_name).suffix.casefold()
-        if not safe_name or safe_name != filename or suffix not in {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".btf"}:
-            raise HTTPException(status_code=415, detail="Choose supported image files: JPG, PNG, BMP, WebP or GeoTIFF.")
-        upload_root = app_home / "cache" / "ai_attachments"
-        if is_link_or_reparse_point(app_home / "cache") or is_link_or_reparse_point(upload_root):
-            raise HTTPException(status_code=409, detail="Co-Pilot attachment folder is unsafe.")
-        upload_root.mkdir(parents=True, exist_ok=True)
-        try:
-            reject_linked_path_components(app_home, upload_root, label="Co-Pilot attachment folder")
-        except PathBoundaryError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        sweep_copilot_attachments()
-        attachment_id = uuid.uuid4().hex
-        target = upload_root / f"{attachment_id}{suffix}"
-        metadata = upload_root / f"{attachment_id}.json"
-        total = 0
-        maximum = 512 * 1024 * 1024
-        try:
-            with target.open("xb") as stream:
-                async for chunk in request.stream():
-                    total += len(chunk)
-                    if total > maximum:
-                        raise HTTPException(status_code=413, detail="Each Co-Pilot attachment must be 512 MiB or smaller.")
-                    stream.write(chunk)
-                stream.flush()
-                os.fsync(stream.fileno())
-            if total == 0:
-                raise HTTPException(status_code=400, detail="The selected file is empty.")
-            metadata.write_text(json.dumps({"id": attachment_id, "name": safe_name,
-                                            "suffix": suffix, "size": total,
-                                            "created_at": datetime.now(timezone.utc).isoformat()}), encoding="utf-8")
-            return {"attachment_id": attachment_id, "name": safe_name, "size": total, "suffix": suffix}
-        except HTTPException:
-            target.unlink(missing_ok=True)
-            raise
-        except OSError as exc:
-            target.unlink(missing_ok=True)
-            metadata.unlink(missing_ok=True)
-            raise HTTPException(status_code=507, detail=f"Could not save this Co-Pilot attachment: {exc}") from exc
-
-    @app.delete("/api/v1/train/ai/attachments/{attachment_id}")
-    def delete_copilot_attachment(attachment_id: str) -> dict[str, Any]:
-        """Remove one chat attachment (used when the operator removes it from the chat)."""
-        from .ai_attachments import delete_attachment
-        if not re.fullmatch(r"[0-9a-f]{32}", attachment_id):
-            raise HTTPException(status_code=422, detail="Invalid Co-Pilot attachment ID.")
-        root = app_home / "cache" / "ai_attachments"
-        if is_link_or_reparse_point(app_home / "cache") or is_link_or_reparse_point(root):
-            raise HTTPException(status_code=409, detail="Co-Pilot attachment folder is unsafe.")
-        return {"deleted_files": delete_attachment(root, attachment_id)}
+    from .routes.copilot_support import build_router as build_copilot_support_router
+    app.include_router(build_copilot_support_router(
+        app_home=app_home, store=store, sweep_copilot_attachments=sweep_copilot_attachments,
+    ))
 
     def build_effective_copilot_ui_context(raw_context: dict[str, str]) -> dict[str, str]:
         """Merge live browser UI selections on top of saved ui_state and settings defaults per key."""
