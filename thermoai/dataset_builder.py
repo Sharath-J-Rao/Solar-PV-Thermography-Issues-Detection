@@ -492,7 +492,8 @@ def _build_dataset_from_geojson_impl(
             rgb = _pad_tile(_to_rgb_uint8(raw, valid, value_range=value_range, channel_first=(info.kind == "raster")), window)
             image_name = f"{stem}_{window.tile_id}.png"
             image_path = images_dir / image_name
-            Image.fromarray(rgb).save(image_path, format="PNG", optimize=True)
+            # Moderate lossless compression avoids expensive PNG optimization for training tiles.
+            Image.fromarray(rgb).save(image_path, format="PNG", compress_level=3)
             georef = write_png_georeference(image_path, source_transform, info.crs, window.x_off, window.y_off)
             label_path = labels_dir / f"{stem}_{window.tile_id}.txt"
             label_path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
