@@ -136,3 +136,5 @@ M-01 inference registration: API no longer asserts current taxonomy before model
 M-01 registry promotion: allow existing unverified artifact with no class hash to acquire explicit verified profile/hash on subsequent registration; preserve conflict checks for established profiles. Worker invocation still pending. No tests run.
 
 M-01 worker integration: after adapter load/cache retrieval, register verified v1/v2 taxonomy and link run to verified artifact before detections. Existing profile/hash conflicts fail safely. Additional model checksum read per job; packaging and stale historical registry conflicts still need attention. No tests run.
+
+M-01 deployment preflight: require archived config/classes_v1.json and verify 41-class maps differ only at index 33 (318 to 112). Docker source-copy already includes both files. Standalone wheel config packaging remains a separate limitation. No tests run.

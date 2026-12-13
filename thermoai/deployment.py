@@ -52,7 +52,7 @@ def run_preflight(app_root: str | Path, app_home: str | Path, *, create_director
     required_files = ["run_api.py", "run_training_worker.py", "deployment_preflight.py",
                       "thermoai/api.py", "thermoai/inference_worker.py", "thermoai/training_worker_runtime.py",
                       "thermoai/training_worker_service.py", "thermoai/routes/chunked_uploads.py",
-                      "thermoai/backup.py", "thermoai/diagnostics.py", "config/classes.json",
+                      "thermoai/backup.py", "thermoai/diagnostics.py", "config/classes.json", "config/classes_v1.json",
                       "Check_Real_Directory.ps1",
                       "Launch_Solar_PV_Thermography_Detection_App.bat",
                       "Install_Training_Components.bat", "Install_Advanced_Localization_Components.bat",
@@ -172,6 +172,18 @@ def run_preflight(app_root: str | Path, app_home: str | Path, *, create_director
         from .config import load_class_map
         class_map = load_class_map(root / "config" / "classes.json")
         add("class_taxonomy", len(class_map.model_by_index) == 41, f"Configured model classes: {len(class_map.model_by_index)}")
+        legacy_map = load_class_map(root / "config" / "classes_v1.json")
+        unchanged = all(
+            legacy_map.model_by_index.get(index) == entry
+            for index, entry in class_map.model_by_index.items() if index != 33
+        )
+        compatible = (
+            len(legacy_map.model_by_index) == len(class_map.model_by_index) == 41
+            and unchanged
+            and legacy_map.model_by_index[33]["class_id"] == 318
+            and class_map.model_by_index[33]["class_id"] == 112
+        )
+        add("legacy_taxonomy", compatible, "Legacy and current thermal mappings must differ only at index 33.")
     except Exception as exc:
         add("class_taxonomy", False, f"{type(exc).__name__}: {exc}")
 
