@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from .config import inference_display_name
 
-from contextlib import contextmanager
+from contextlib import contextmanager, closing
 from pathlib import Path
 import hashlib
 import base64
@@ -286,7 +286,7 @@ class SQLiteStore:
         """Create legacy tables if needed and apply forward-only migrations."""
         v1_checksum = hashlib.sha256(_SCHEMA_V1.encode("utf-8")).hexdigest()
         v2_checksum = hashlib.sha256(_MIGRATION_V2.encode("utf-8")).hexdigest()
-        with self.connect() as conn:
+        with closing(self.connect()) as conn, conn:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(_SCHEMA_V1)
             applied_v1 = conn.execute("SELECT checksum FROM schema_migrations WHERE id=1").fetchone()
@@ -577,7 +577,7 @@ class SQLiteStore:
         return self.get_ai_training_recommendation(recommendation_id) or {}
 
     def get_ai_training_recommendation(self, recommendation_id: str) -> dict[str, Any] | None:
-        with self.connect() as conn:
+        with closing(self.connect()) as conn, conn:
             row = conn.execute("SELECT * FROM ai_training_recommendations WHERE id=?", (recommendation_id,)).fetchone()
         if row is None:
             return None
@@ -1006,7 +1006,7 @@ class SQLiteStore:
                     "settings": _load(row["settings_json"], {}), "created_at": row["created_at"], "updated_at": row["updated_at"]}
 
     def list_projects(self) -> list[dict[str, Any]]:
-        with self.connect() as conn:
+        with closing(self.connect()) as conn, conn:
             rows = conn.execute("SELECT * FROM projects ORDER BY created_at DESC").fetchall()
         return [{"id": r["id"], "name": r["name"], "profile": r["profile"],
                  "settings": _load(r["settings_json"], {}), "created_at": r["created_at"],
@@ -1218,7 +1218,7 @@ class SQLiteStore:
         """Return only run/asset path strings referencing ``ai_detection_inputs`` without decoding full tables."""
         needle = "%ai_detection_inputs%"
         refs: list[str] = []
-        with self.connect() as conn:
+        with closing(self.connect()) as conn, conn:
             for row in conn.execute("SELECT path FROM assets WHERE path LIKE ?", (needle,)).fetchall():
                 if row["path"]:
                     refs.append(str(row["path"]))
@@ -1244,7 +1244,7 @@ class SQLiteStore:
         if record_type not in table_columns:
             raise ValueError(f"Unsupported project record type: {record_type}")
         table, json_column = table_columns[record_type]
-        with self.connect() as conn:
+        with closing(self.connect()) as conn, conn:
             if conn.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone() is None:
                 raise StoreError(f"Unknown project: {project_id}")
             if record_type == "run_datasets":
@@ -1626,7 +1626,7 @@ class SQLiteStore:
 
     def get_latest_job_event_id(self, job_id: str) -> str | None:
         """Return the newest event cursor for a known job."""
-        with self.connect() as conn:
+        with closing(self.connect()) as conn, conn:
             if conn.execute("SELECT 1 FROM jobs WHERE id=?", (job_id,)).fetchone() is None:
                 raise StoreError(f"Unknown job: {job_id}")
             row = conn.execute(
@@ -1643,7 +1643,7 @@ class SQLiteStore:
         reconnecting clients can recover without losing the latest progress state.
         """
         bounded_limit = max(1, min(int(limit), 1000))
-        with self.connect() as conn:
+        with closing(self.connect()) as conn, conn:
             if conn.execute("SELECT 1 FROM jobs WHERE id=?", (job_id,)).fetchone() is None:
                 raise StoreError(f"Unknown job: {job_id}")
             if after_event_id:
@@ -1682,7 +1682,7 @@ class SQLiteStore:
     def get_job_events(self, job_id: str, *, limit: int = 1000) -> list[dict[str, Any]]:
         """Return the bounded chronological lifecycle/progress history for one job."""
         bounded_limit = max(1, min(int(limit), 5000))
-        with self.connect() as conn:
+        with closing(self.connect()) as conn, conn:
             if conn.execute("SELECT 1 FROM jobs WHERE id=?", (job_id,)).fetchone() is None:
                 raise StoreError(f"Unknown job: {job_id}")
             rows = conn.execute(
@@ -1697,7 +1697,7 @@ class SQLiteStore:
         return list(reversed(events))
 
     def get_run(self, run_id: str) -> dict[str, Any] | None:
-        with self.connect() as conn:
+        with closing(self.connect()) as conn, conn:
             row = conn.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
         if row is None:
             return None
@@ -1708,7 +1708,7 @@ class SQLiteStore:
                 "updated_at": row["updated_at"]}
 
     def get_model_version(self, model_id: str) -> dict[str, Any] | None:
-        with self.connect() as conn:
+        with closing(self.connect()) as conn, conn:
             row = conn.execute("SELECT * FROM model_versions WHERE id=?", (model_id,)).fetchone()
         if row is None:
             return None
@@ -1718,7 +1718,7 @@ class SQLiteStore:
 
     def get_run_lineage(self, run_id: str) -> dict[str, Any] | None:
         """Return the persistent run, dataset, model, job and export relationships."""
-        with self.connect() as conn:
+        with closing(self.connect()) as conn, conn:
             run = conn.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
             if run is None:
                 return None
@@ -1777,7 +1777,7 @@ class SQLiteStore:
         inference result payloads are loaded only by get_job() when a terminal
         result is actually needed.
         """
-        with self.connect() as conn:
+        with closing(self.connect()) as conn, conn:
             row = conn.execute(
                 "SELECT id,run_id,project_id,kind,status,phase,message,progress_json,error_json,"
                 "created_at,updated_at,started_at,ended_at FROM jobs WHERE id=?",
@@ -1807,7 +1807,7 @@ class SQLiteStore:
         Unlike get_job(), this does not hydrate potentially thousands of detection
         rows. Internal export workflows use it to preserve their source evidence.
         """
-        with self.connect() as conn:
+        with closing(self.connect()) as conn, conn:
             row = conn.execute(
                 "SELECT id,run_id,project_id,kind,status,progress_json,result_json "
                 "FROM jobs WHERE id=?", (job_id,),
@@ -1823,7 +1823,7 @@ class SQLiteStore:
 
     def get_job_summary(self, job_id: str) -> dict[str, Any] | None:
         """Return a browser-safe job summary without hydrating detection geometry arrays."""
-        with self.connect() as conn:
+        with closing(self.connect()) as conn, conn:
             row = conn.execute(
                 "SELECT id,run_id,project_id,kind,status,phase,message,progress_json,request_json,result_json,"
                 "error_json,created_at,updated_at,started_at,ended_at FROM jobs WHERE id=?",
@@ -1858,7 +1858,7 @@ class SQLiteStore:
         }
 
     def get_job(self, job_id: str) -> dict[str, Any] | None:
-        with self.connect() as conn:
+        with closing(self.connect()) as conn, conn:
             row = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
         if row is None:
             return None
@@ -1866,7 +1866,7 @@ class SQLiteStore:
         # Detection rows are authoritative. Rehydrate compacted asset detections only
         # for legacy/internal consumers that explicitly load the full job document.
         if isinstance(result, dict) and row["run_id"]:
-            with self.connect() as conn:
+            with closing(self.connect()) as conn, conn:
                 review_rows = conn.execute(
                     "SELECT d.*,a.path AS asset_path FROM detections d "
                     "LEFT JOIN assets a ON a.id=d.asset_id WHERE d.run_id=? AND d.retired_at IS NULL "
@@ -2017,7 +2017,7 @@ class SQLiteStore:
 
     def list_active_worker_jobs(self) -> list[dict[str, Any]]:
         """Return lightweight active child-worker identities for the API reaper."""
-        with self.connect() as conn:
+        with closing(self.connect()) as conn, conn:
             rows = conn.execute(
                 "SELECT id,run_id,kind,status,phase,message,progress_json "
                 "FROM jobs WHERE kind IN ('training','inference') "
@@ -2043,7 +2043,7 @@ class SQLiteStore:
 
     def get_latest_active_job_status(self, kind: str) -> dict[str, Any] | None:
         """Return only the lightweight status of the newest active job."""
-        with self.connect() as conn:
+        with closing(self.connect()) as conn, conn:
             row = conn.execute(
                 "SELECT id FROM jobs WHERE kind=? AND status IN ('queued','running') "
                 "ORDER BY created_at DESC LIMIT 1",
@@ -2053,7 +2053,7 @@ class SQLiteStore:
 
     def get_latest_active_job(self, kind: str) -> dict[str, Any] | None:
         """Return the newest queued/running job of the requested worker kind."""
-        with self.connect() as conn:
+        with closing(self.connect()) as conn, conn:
             row = conn.execute(
                 "SELECT id FROM jobs WHERE kind=? AND status IN ('queued','running') ORDER BY created_at DESC LIMIT 1",
                 (str(kind),),
@@ -2366,7 +2366,7 @@ class SQLiteStore:
         if job.get("status") != "completed" or not job.get("run_id"):
             raise StoreError("Missed-issue annotations can only be saved after inference has completed")
         target = Path(asset_path).expanduser().resolve(strict=True)
-        with self.connect() as conn:
+        with closing(self.connect()) as conn, conn:
             rows = conn.execute(
                 "SELECT a.id AS asset_id,a.path,ra.role FROM run_assets ra "
                 "JOIN assets a ON a.id=ra.asset_id WHERE ra.run_id=? AND ra.retired_at IS NULL",
@@ -3072,7 +3072,7 @@ class SQLiteStore:
 
     def get_detection_inference_context(self, detection_id: str) -> dict[str, Any] | None:
         """Find the inference job and source asset that own a persisted detection."""
-        with self.connect() as conn:
+        with closing(self.connect()) as conn, conn:
             row = conn.execute(
                 "SELECT d.run_id,a.path AS asset_path FROM detections d "
                 "LEFT JOIN assets a ON a.id=d.asset_id WHERE d.id=?",
@@ -3200,7 +3200,7 @@ class SQLiteStore:
             normalized = str(Path(asset_path).expanduser().resolve(strict=False))
         except (OSError, RuntimeError, TypeError, ValueError) as exc:
             raise StoreError("Asset path is invalid.") from exc
-        with self.connect() as conn:
+        with closing(self.connect()) as conn, conn:
             row = conn.execute(
                 "SELECT a.id,a.path,a.kind,a.metadata_json FROM run_assets ra "
                 "JOIN assets a ON a.id=ra.asset_id WHERE ra.run_id=? AND a.path=? "
@@ -3214,7 +3214,7 @@ class SQLiteStore:
 
     def get_run_asset(self, run_id: str, asset_id: str) -> dict[str, Any] | None:
         """Resolve an asset ID only through its active link to the requested run."""
-        with self.connect() as conn:
+        with closing(self.connect()) as conn, conn:
             row = conn.execute(
                 "SELECT a.id,a.path,a.kind,a.metadata_json FROM run_assets ra "
                 "JOIN assets a ON a.id=ra.asset_id WHERE ra.run_id=? AND ra.asset_id=? "
@@ -3237,7 +3237,7 @@ class SQLiteStore:
         if not include_excluded:
             conditions.append("d.excluded_at IS NULL")
         where = " AND ".join(conditions)
-        with self.connect() as conn:
+        with closing(self.connect()) as conn, conn:
             rows = conn.execute(
                 f"SELECT d.*,a.id AS asset_id,a.path AS asset_path FROM detections d "
                 f"LEFT JOIN assets a ON a.id=d.asset_id WHERE {where} "
@@ -3252,7 +3252,7 @@ class SQLiteStore:
         if not values or len(values) > 250 or len(values) != len(detection_ids):
             raise StoreError("Detection selection must contain 1–250 unique non-empty IDs")
         placeholders = ",".join("?" for _ in values)
-        with self.connect() as conn:
+        with closing(self.connect()) as conn, conn:
             rows = conn.execute(
                 f"SELECT d.*,a.id AS asset_id,a.path AS asset_path FROM detections d "
                 f"LEFT JOIN assets a ON a.id=d.asset_id WHERE d.run_id=? AND d.retired_at IS NULL "
@@ -3296,7 +3296,7 @@ class SQLiteStore:
             conditions.append("a.path=?")
             params.append(normalized_asset_path)
         where = " AND ".join(conditions)
-        with self.connect() as conn:
+        with closing(self.connect()) as conn, conn:
             totals = conn.execute(
                 "SELECT COUNT(*) AS total_count, "
                 "SUM(CASE WHEN d.excluded_at IS NULL THEN 1 ELSE 0 END) AS active_count, "
@@ -3378,7 +3378,7 @@ class SQLiteStore:
             base_conditions.append("d.review_status=?")
             base_params.append(str(review_status))
         base_where = " AND ".join(base_conditions)
-        with self.connect() as conn:
+        with closing(self.connect()) as conn, conn:
             total_row = conn.execute(
                 "SELECT COUNT(*) AS total FROM detections d LEFT JOIN assets a ON a.id=d.asset_id WHERE "
                 + base_where, base_params
