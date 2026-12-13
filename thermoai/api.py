@@ -35,12 +35,6 @@ from .worker_host import HeadlessWorkerHost
 from .training_models import TrainRequest
 
 
-@contextmanager
-def _borrow_raster(dataset):
-    """Borrow a thread-local Rasterio handle without closing its cache entry."""
-    yield dataset
-
-
 from .schemas import (
     AICopilotActionRequest, AICopilotDeclineRequest, AITrainingChatRequest, AITrainingExperimentCompareRequest, AITrainingExperimentPlanRequest, AITrainingRecommendationRequest, AITrainingStartRequest,
     BrowseRequest, ChangeFolderRequest, CreateProjectRequest, CreateRunRequest,
