@@ -2529,7 +2529,9 @@ function downloadTrainingMetricsCsv() {
   }
   const columns = currentMetrics.columns || [];
   const quote = value => '"' + String(value ?? '').replace(/"/g, '""') + '"';
-  const csv = [columns, ...currentMetrics.rows.map(row => columns.map(key => row[key]))]
+  // Neutralize spreadsheet formulas in externally supplied metric headers.
+  const safeHeaders = columns.map(key => /^[\s]*[=+\-@]|^[\t\r\n]/.test(String(key)) ? "'" + key : key);
+  const csv = [safeHeaders, ...currentMetrics.rows.map(row => columns.map(key => row[key]))]
     .map(row => row.map(quote).join(',')).join('\r\n') + '\r\n';
   const url = URL.createObjectURL(new Blob([csv], {type: 'text/csv;charset=utf-8'}));
   const link = document.createElement('a');
