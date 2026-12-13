@@ -296,6 +296,13 @@ def _cached_raster_display_profile(
                     from .thermal_contrast import estimate_value_range
                     measured = estimate_value_range(values[valid])
                     value_range = (float(measured[0]), float(measured[1]))
+                    # Independent stretches are opt-in: thermal colour ratios stay intact.
+                    if ds.tags().get("SOLARPV_NORMALIZATION", "").strip().casefold() == "per_band" and len(indexes) == 3:
+                        ranges = []
+                        for band_values, band_valid in zip(values, valid):
+                            measured = estimate_value_range(band_values[band_valid]) if np.any(band_valid) else (0.0, 0.0)
+                            ranges.append(tuple(float(v) for v in measured))
+                        value_range = tuple(ranges)
             except Exception:
                 logging.warning("Could not calculate a raster-wide display range for %s; using local scaling", asset, exc_info=True)
         return indexes, value_range, palette_values
@@ -392,7 +399,7 @@ def _open_asset_window_reader(asset: Path, info):
 def _to_rgb_uint8(
     arr: np.ndarray,
     valid_mask: np.ndarray | None = None,
-    value_range: tuple[float, float] | None = None,
+    value_range: tuple[float, float] | tuple[tuple[float, float], ...] | None = None,
     *,
     channel_first: bool | None = None,
 ) -> np.ndarray:
@@ -452,6 +459,15 @@ def _to_rgb_uint8(
     valid_values = a[channel_valid]
     if valid_values.size == 0:
         return np.zeros(a.shape, dtype=np.uint8)
+    if value_range is not None and np.asarray(value_range).shape == (3, 2):
+        ranges = np.asarray(value_range, dtype=np.float32)
+        lo, hi = ranges[:, 0], ranges[:, 1]
+        usable = np.isfinite(lo) & np.isfinite(hi) & (hi > lo)
+        denominator = np.where(usable, hi - lo, 1.0)
+        scaled = np.clip((a.astype(np.float32) - np.where(usable, lo, 0.0)) / denominator * 255.0, 0.0, 255.0)
+        result = np.nan_to_num(scaled, nan=0.0, posinf=0.0, neginf=0.0).astype(np.uint8)
+        result[~channel_valid | ~usable] = 0
+        return result
     lo, hi = value_range if value_range is not None else (float(np.min(valid_values)), float(np.max(valid_values)))
     if not np.isfinite(lo) or not np.isfinite(hi) or hi <= lo:
         return np.zeros(a.shape, dtype=np.uint8)
@@ -479,7 +495,7 @@ def _palette_index_valid_mask(indexes: np.ndarray, palette_size: int) -> np.ndar
 def raster_window_to_rgb(
     arr: np.ndarray,
     valid_mask: np.ndarray | None,
-    value_range: tuple[float, float] | None,
+    value_range: tuple[float, float] | tuple[tuple[float, float], ...] | None,
     palette_values: tuple[tuple[int, int, int], ...] | None = None,
     *,
     channel_first: bool = True,
