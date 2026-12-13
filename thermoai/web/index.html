@@ -1387,10 +1387,14 @@ async function hostedBrowse(kind, title) {
         if (!file.size) throw new Error('Empty files cannot be uploaded.');
         const digest = await hashUploadFile(file, percent => {status.textContent = 'Calculating SHA-256 ' + percent + '%';}, uploadAbort.signal);
         if (finished) return;
-        const base = '/api/v1/uploads/chunked', key = 'solarpv.upload.' + digest;
+        const base = '/api/v1/uploads/chunked', key = 'solarpv.upload.' + digest + '.' + encodeURIComponent(file.name);
         let session = null;
         try {const id = localStorage.getItem(key); if (id) session = await api(base + '/' + encodeURIComponent(id) + '/status');} catch (_) {}
-        if (!session) {session = await post(base,{filename:file.name,total_size:file.size,sha256:digest,chunk_size:4*1024*1024,convert_to_cog:false}); localStorage.setItem(key,session.upload_id);}
+        if (finished) return;
+        // A resumed session must describe the selected file, not just its content digest.
+        if (session && (session.filename !== file.name || session.total_size !== file.size)) session = null;
+        if (!session) {session = await post(base,{filename:file.name,total_size:file.size,sha256:digest,chunk_size:4*1024*1024,convert_to_cog:false}); try {localStorage.setItem(key,session.upload_id);} catch (_) {}}
+        if (finished) return;
         const endpoint = base + '/' + encodeURIComponent(session.upload_id);
         const received = new Set();
         let offset = 0;
@@ -1401,7 +1405,7 @@ async function hostedBrowse(kind, title) {
           status.textContent = 'Uploading ' + Math.round((i+1)*100/session.chunk_count) + '%';
         }
         if (finished) return;
-        const result = await post(endpoint + '/complete',{}); localStorage.removeItem(key); finish(result.path);
+        const result = await post(endpoint + '/complete',{}); try {localStorage.removeItem(key);} catch (_) {} finish(result.path);
       } catch(error) {if (!finished) {status.textContent = error.message; upload.disabled = false;}}
     };
     dialog.showModal(); show();
