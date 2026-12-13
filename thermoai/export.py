@@ -790,7 +790,8 @@ def _render_annotated_image(
         metadata_segments: list[bytes] = []
         exif_bytes = source_metadata.get("exif_bytes") or b""
         if exif_bytes:
-            metadata_segments.append(jpeg_segment(0xE1, b"Exif\x00\x00" + exif_bytes))
+            exif_payload = exif_bytes if exif_bytes.startswith(b"Exif\x00\x00") else b"Exif\x00\x00" + exif_bytes
+            metadata_segments.append(jpeg_segment(0xE1, exif_payload))
         icc_profile = source_metadata.get("icc_profile") or b""
         if icc_profile:
             chunk_size = 65_519
