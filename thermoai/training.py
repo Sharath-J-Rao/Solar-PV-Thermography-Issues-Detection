@@ -1309,23 +1309,25 @@ def _read_epoch_csv(path: str, device: int, inode: int, size: int, modified: int
     return columns, rows
 
 
-def read_run_metrics(run_dir: str | Path) -> dict[str, Any]:
+def read_run_metrics(run_dir: str | Path, *, summary_only: bool = False) -> dict[str, Any]:
     """Read Ultralytics results.csv and run metadata for the Metrics sub-tab."""
     folder = Path(run_dir)
     csv_path = folder / "results.csv"
     rows: list[dict[str, float | int | None]] = []
     columns: list[str] = []
+    epoch_count = 0
     if is_regular_nonsymlink_file(csv_path):
         try:
             info = csv_path.lstat()
             cached_columns, cached_rows = _read_epoch_csv(str(csv_path.absolute()), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
             columns = list(cached_columns)
-            rows = [dict(row) for row in cached_rows]
+            epoch_count = len(cached_rows)
+            rows = [dict(cached_rows[-1])] if summary_only and cached_rows else [dict(row) for row in cached_rows]
         except (OSError, UnicodeError, csv.Error) as exc:
             raise TrainingDataError(f"Cannot read training metrics {csv_path}: {exc}") from exc
     live_batch: dict[str, Any] = {}
     live_path = folder / "live_metrics.json"
-    if is_regular_nonsymlink_file(live_path):
+    if not summary_only and is_regular_nonsymlink_file(live_path):
         try:
             with open_regular_file_verified(live_path) as stream:
                 raw_live = json.loads(stream.read(1024 * 1024 + 1).decode("utf-8"))
@@ -1359,7 +1361,8 @@ def read_run_metrics(run_dir: str | Path) -> dict[str, Any]:
         "run_name": folder.name,
         "run_dir": str(folder.resolve()),
         "columns": columns,
-        "rows": rows,
+        "rows": [] if summary_only else rows,
+        "epochs_recorded": epoch_count,
         "final": rows[-1] if rows else {},
         "metadata": metadata,
         "metrics_available": bool(rows or live_batch),
@@ -1375,11 +1378,11 @@ def list_training_runs(runs_root: str | Path, limit: int = 30) -> list[dict[str,
     folders.sort(key=lambda p: p.stat().st_mtime, reverse=True)
     result = []
     for folder in folders[: max(1, min(int(limit), 100))]:
-        metrics = read_run_metrics(folder)
+        metrics = read_run_metrics(folder, summary_only=True)
         result.append({
             "run_name": metrics["run_name"],
             "run_dir": metrics["run_dir"],
-            "epochs_recorded": len(metrics["rows"]),
+            "epochs_recorded": metrics["epochs_recorded"],
             "final": metrics["final"],
             "metadata": metrics["metadata"],
         })
