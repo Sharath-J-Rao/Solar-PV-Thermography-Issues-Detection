@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -55,8 +56,7 @@ def write_live_batch_metrics(trainer: Any, run_dir: str | Path | None = None) ->
         raise OSError("Training run directory cannot be a link or reparse point.")
     folder.mkdir(parents=True, exist_ok=True)
     target = folder / "live_metrics.json"
-    temporary = folder / "live_metrics.json.tmp"
-    if is_link_or_reparse_point(target) or is_link_or_reparse_point(temporary):
+    if is_link_or_reparse_point(target):
         raise OSError("Live training metrics file cannot be a link or reparse point.")
 
     epoch = max(1, int(getattr(trainer, "epoch", 0) or 0) + 1)
@@ -82,8 +82,8 @@ def write_live_batch_metrics(trainer: Any, run_dir: str | Path | None = None) ->
         "updated_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
     encoded = json.dumps(payload, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    descriptor = os.open(str(temporary), flags, 0o600)
+    descriptor, temporary_name = tempfile.mkstemp(prefix=".live_metrics-", suffix=".tmp", dir=folder)
+    temporary = Path(temporary_name)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
             descriptor = -1
