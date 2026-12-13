@@ -347,3 +347,7 @@ Windows restore: maintenance route connections now explicitly close (06fbfef); W
 
 ### v2.1.10.71 — Section 7 targeted reduction and connected-component checks
 Removed four proven unwired settings schema entries (DETECTION.TileOverlap, UseCache, SaveDetectionInput; PATHS.ReviewExportFolder) with schema regression assertions. Kept active GENERAL.TileOverlapPct, TRAINING.TrainDevice and other non-dead functionality. Manually compared current source with stale PDF claims: worker_host is real, ONNX output name cache remains consumed, retention cleanup remains reachable and TrainDevice overrides Device. Avoided destructive removal. Fixed duplicate Python 3.11 discovery entries. Pending migration-dependent Section 7 changes and full source-by-source audit remain recorded in AUDIT_HANDOVER.md, not hidden or bypassed. New full CI/security acceptance required.
+
+
+### P14 partial — backup efficiency and recovery
+Commit 8a7c81aeac709b3e2e6b21e0854eace03cd25564 stores already-gzipped evidence without recompression and retains rollback directory if rollback raises. ZIP size may increase slightly. Runtime tests not executed. Snapshot-consistent evidence inventory and redundant database validation review remain open. P12/P13 skipped by user. Release ZIP not verified.
