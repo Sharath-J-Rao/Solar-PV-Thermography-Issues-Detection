@@ -138,8 +138,17 @@ def test_retention_cleans_only_old_unreferenced_completed_uploads_and_keeps_two_
     group.mkdir()
     group_file = group / "frame.jpg"
     group_file.write_bytes(b"image")
+    marker = group / ".solarpv-completed-upload"
+    marker.write_bytes(b"SolarPV completed browser-folder upload v1\\n")
     _old(group_file, 120)
+    _old(marker, 120)
     _old(group, 120)
+    # Arbitrary user folders without the upload ownership marker are preserved.
+    unmarked = completed / "manual_folder"
+    unmarked.mkdir()
+    (unmarked / "keep.txt").write_text("user data", encoding="utf-8")
+    _old(unmarked / "keep.txt", 120)
+    _old(unmarked, 120)
     store.create_job("retained", project["id"], None, "inference", {})
     store.update_job("retained", status="completed", phase="completed", result={"asset_path": str(kept)})
 
@@ -157,6 +166,7 @@ def test_retention_cleans_only_old_unreferenced_completed_uploads_and_keeps_two_
     assert not group.exists()
     assert kept.is_file()
     assert unrecognized.is_file()
+    assert unmarked.is_dir()
     assert set(report["completed_uploads_removed"]) == {str(orphan), str(group)}
     assert str(kept) in report["completed_uploads_preserved"]
     assert len(report["backups_removed"]) == 2
