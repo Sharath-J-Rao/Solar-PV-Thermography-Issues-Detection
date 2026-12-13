@@ -1,4 +1,5 @@
 """Backup, restore and support-bundle HTTP endpoints."""
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -38,7 +39,7 @@ def build_router(*, store: SQLiteStore, app_home: Path, backup_lock: Any, versio
     async def restore_application_backup(request: Request) -> dict[str, Any]:
         """Restore a raw ZIP request body after checksum/schema/job-state validation."""
         # A restore while workers are active could replace their durable job database.
-        with store.connect() as connection:
+        with closing(store.connect()) as connection, connection:
             active_jobs = connection.execute(
                 "SELECT COUNT(*) FROM jobs WHERE status IN ('queued','running','cancelling') OR CASE WHEN json_valid(progress_json) THEN json_extract(progress_json, '$.phase') = 'cancelling' ELSE 0 END"
             ).fetchone()[0]
@@ -71,7 +72,7 @@ def build_router(*, store: SQLiteStore, app_home: Path, backup_lock: Any, versio
             with backup_lock, store.maintenance_lock:
                 # Hold the same lock used by all in-process database transactions from the
                 # final active-job check until restore finishes; this closes the queue/restore race.
-                with store.connect() as connection:
+                with closing(store.connect()) as connection, connection:
                     active_jobs = connection.execute(
                         "SELECT COUNT(*) FROM jobs WHERE status IN ('queued','running','cancelling') OR CASE WHEN json_valid(progress_json) THEN json_extract(progress_json, '$.phase') = 'cancelling' ELSE 0 END"
                     ).fetchone()[0]
