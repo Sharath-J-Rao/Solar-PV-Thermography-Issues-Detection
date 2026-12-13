@@ -58,3 +58,8 @@ This log is maintained in the repository and the key entries are also reported i
 ## B-06 — Raster display scaling
 - Apply existing per-band scale/offset helper before RGB conversion in API preview, XYZ tiles and annotation overview; retain raw palette indices and nearest-neighbor palette preview resampling.
 - Static inspection only; runtime tests deferred to scheduled checkpoint.
+
+## B-07 — Hard-negative crops and review UI
+- Use persisted pixel polygons directly for georeferenced crops; validate raster crop bounds before reads.
+- Add selected excluded model detection export button to Detect & Review, using the active run technology and existing endpoint; report export path or failure. No automatic training registration.
+- Static review only; scheduled tests unchanged.

@@ -18,12 +18,14 @@ Audit: `SolarPV_Complete_Code_Audit_v2.1.10.69.4.pdf` (37 findings; user ChatGPT
 
 4. B-06: apply raster scale/offset to preview, XYZ tiles and annotation overview; preserve palette indices.
 
+5. B-07: correct pixel-space hard-negative crop coordinates, validate raster bounds, expose selected excluded detection export in review UI.
+
 ## Counts
-New implementations: 4. Audit findings addressed or already fixed: B-01 through B-06 (6/37). Test runs during this audit sequence: 0. Test-suite modifications: 0.
+New implementations: 5. Audit findings addressed or already fixed: B-01 through B-07 (7/37). Test runs during this audit sequence: 0. Test-suite modifications: 0.
 
 ## Baseline already fixed (do not redo)
 - B-02: raster reader handles are closed after the executor exits in `inference.py`. Cancellation's 0.5s join needs separate consideration.
 - B-03: cross-track collinearity threshold already implemented in `defect_stitching.py`.
 
 ## Next
-B-07: verify audit finding against current source.
+B-08: filter sub-threshold detections on unregistered raw frames.

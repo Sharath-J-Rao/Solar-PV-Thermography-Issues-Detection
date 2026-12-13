@@ -265,6 +265,7 @@ class NegativeSampleStore:
             from .ingest import inspect_asset
             from .inference import _open_asset_window_reader, _to_rgb_uint8
             info = inspect_asset(source, calculate_hash=False)
+            x, y, width, height = _validate_crop_bounds(x, y, width, height, info.width, info.height)
             georeferenced = bool(info.crs)
             do_tile = bool(tile_orthomosaic or georeferenced)
             offsets_x = _tile_offsets(width, tile_width, overlap) if do_tile else [0]
@@ -420,23 +421,15 @@ def export_excluded_detection_crops(
             source_transform = None
             crop_window_px = None
             if asset.suffix.lower() in {".tif", ".tiff"}:
-                from affine import Affine
                 from PIL import Image
                 from .ingest import inspect_asset
                 from .inference import _open_asset_window_reader, _to_rgb_uint8
                 info = inspect_asset(asset, calculate_hash=False)
                 source_crs, source_transform = info.crs, list(info.transform)
-                if coordinate_space == "georeferenced":
-                    transform_values = geometry.get("transform")
-                    if not isinstance(transform_values, (list, tuple)) or len(transform_values) < 6:
-                        raise ValueError("Georeferenced detection has no usable affine transform")
-                    affine = Affine(*[float(value) for value in transform_values[:6]])
-                    pixel_points = [(~affine) * (x, y) for x, y in points]
-                    px, py = [p[0] for p in pixel_points], [p[1] for p in pixel_points]
-                elif coordinate_space == "image_pixels":
-                    px, py = xs, ys
-                else:
+                # Persisted OBB polygons use source pixels even for georeferenced assets.
+                if coordinate_space not in {"georeferenced", "image_pixels"}:
                     raise ValueError("Unsupported coordinate space; refusing to guess crop coordinates")
+                px, py = xs, ys
                 pad_x = max(8, int((max(px) - min(px)) * padding_fraction))
                 pad_y = max(8, int((max(py) - min(py)) * padding_fraction))
                 left = max(0, int(math.floor(min(px) - pad_x)))
