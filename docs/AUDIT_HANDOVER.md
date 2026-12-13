@@ -323,3 +323,6 @@ Section 7.3.4: extracted canonical class metadata and defect guidance endpoints 
 
 
 Section 7.3.5: extracted dataset make/make-folder endpoints into routes/dataset_build.py (1dbe218, 59afd6b); preserved all builder arguments, technology folder and optional grayscale mirror behavior. Removed unused exception imports. Inspected batch dataset, grayscale and API workflow tests. Runtime and exhaustive frontend verification pending.
+
+
+Section 7.3.6: extracted ONNX export endpoint into routes/onnx_export.py (6435e43, 9facf72). Injected existing app state, store, settings, app home and training snapshot; preserved shared locks, model registry, taxonomy and rollback behavior. Inspected ONNX provider and API workflow test references. Runtime tests and exhaustive consumer verification pending.
