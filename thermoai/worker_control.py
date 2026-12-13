@@ -67,6 +67,14 @@ class PersistentWorkerChannel:
                     self._dispatched_job_ids.clear()
                 self._discard_locked(process)
                 raise WorkerDispatchError(f"Could not dispatch inference job to warm worker: {exc}") from exc
+            except Exception as exc:
+                # A pre-send persistence callback failure means no job command was
+                # accepted; discard this process and surface one dispatch error.
+                if self.process is process:
+                    self.process = None
+                    self._dispatched_job_ids.clear()
+                self._discard_locked(process)
+                raise WorkerDispatchError(f"Could not persist inference worker identity before dispatch: {exc}") from exc
             return process
 
     def clear_if_exited(self, process: Any) -> bool:
