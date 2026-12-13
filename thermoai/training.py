@@ -1274,12 +1274,17 @@ def prepare_virtual_dataset(
 def _numeric_row(row: dict[str, str]) -> dict[str, float | int | None]:
     output: dict[str, float | int | None] = {}
     for key, value in row.items():
+        if key is None:
+            continue  # Ignore surplus fields in an incomplete or malformed CSV row.
         clean = (value or "").strip()
         if not clean:
             output[key.strip()] = None
             continue
         try:
             number = float(clean)
+            if not math.isfinite(number):
+                output[key.strip()] = None
+                continue
             output[key.strip()] = int(number) if key.strip().lower() == "epoch" and number.is_integer() else number
         except ValueError:
             output[key.strip()] = None
