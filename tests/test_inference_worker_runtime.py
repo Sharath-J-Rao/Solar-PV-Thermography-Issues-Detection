@@ -227,3 +227,36 @@ def test_asset_result_payload_helper_is_callable_by_the_detection_worker():
     assert payload["asset_id"] == "asset-001"
     assert payload["asset_name"] == "ortho.tif"
     assert payload["detection_count"] == 0
+
+
+def test_independent_worker_poll_claims_job_and_stops_without_api(monkeypatch):
+    import threading
+
+    stop = threading.Event()
+    calls = []
+
+    class QueueStore:
+        def __init__(self):
+            self.queued = ["queued-one"]
+
+        def claim_queued_worker_job(self, kind, owner):
+            assert kind == "inference" and len(owner) == 32
+            return self.queued.pop(0) if self.queued else None
+
+    runtime = SimpleNamespace(state=SimpleNamespace(store=QueueStore()))
+
+    def execute(worker_runtime, job_id, dispatch_owner):
+        calls.append((worker_runtime, job_id, dispatch_owner))
+        stop.set()
+        return 0
+
+    monkeypatch.setattr(inference_worker, "execute_one_job", execute)
+    monkeypatch.setattr(inference_worker, "_shutdown_runtime", lambda _runtime: None)
+    assert inference_worker.poll_persisted_jobs(runtime, stop_event=stop, poll_seconds=0.2) == 0
+    assert len(calls) == 1
+    assert calls[0][0] is runtime and calls[0][1] == "queued-one"
+
+
+def test_independent_worker_poll_rejects_busy_loop_interval():
+    with pytest.raises(ValueError, match="polling interval"):
+        inference_worker.poll_persisted_jobs(object(), poll_seconds=0)
