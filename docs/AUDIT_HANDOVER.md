@@ -486,3 +486,7 @@ Inspected thermoai/secret_store.py. P12 is confirmed open; no implementation or 
 - Existing exclusive temporary creation, fsync, verified regular-file reads and best-effort POSIX 0600 permissions should be preserved. Windows relies on application-directory ACLs. A colocated encryption key does not protect against full directory compromise.
 - Proposed, not implemented: a single atomically published credential record with backward-compatible migration, bounded reads and cross-process serialization of set/clear/migration. Inspect all callers, tests, backup/restore and support-bundle exclusions first. Preserve existing credentials on migration failure; do not silently fall back to stale credentials after clear or rotation. Verify crash recovery and concurrent writers, including Windows. Do not introduce a new storage format until compatibility and exclusions are checked.
 - Resume P12 implementation rather than repeating status-only responses. Then continue the outstanding register and connected-component audit. P10/P11 runtime checks, separate implementation log synchronization, latest CI verification and validated release ZIP remain open. Preserve all four protected masks, taxonomy and thermal defaults; M01/M02 excluded.
+
+
+### User-directed deferrals
+P12 (credential storage) and P13 (worker snapshot persistence) are skipped by explicit user instruction; neither is resolved or runtime accepted. Resume P14 backup I/O efficiency, then P15–P20 and remaining applicable Section 7 checks. Release acceptance remains pending.
