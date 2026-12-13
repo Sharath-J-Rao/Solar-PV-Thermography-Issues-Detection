@@ -1,6 +1,7 @@
 """Image preview and native-pixel raster tile endpoints."""
 from contextlib import contextmanager
 from io import BytesIO
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
