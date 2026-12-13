@@ -20,7 +20,7 @@ def render_ui_html(*, ai_copilot_enabled: bool = True) -> str:
             )
             html = html.replace('<section id="tab-ai" class="ws page" role="tabpanel">', '<section id="tab-ai" class="ws page" role="tabpanel" hidden>')
             # Mark the AI settings section as feature-disabled without modifying saved values.
-            html = html.replace("renderSettingsUI(); applyDerived();", "renderSettingsUI(); document.querySelectorAll('[data-section=\"AI_COPILOT\"]').forEach(el => el.hidden = true); applyDerived();")
+            html = html.replace("SCH.sections.filter(x => x.page === 'settings')", "SCH.sections.filter(x => x.page === 'settings' && x.id !== 'AI_COPILOT')")
         return html
     except OSError as exc:
         raise RuntimeError(f"SolarPV web UI asset is missing or unreadable: {asset}") from exc
