@@ -504,6 +504,11 @@ def build_router(upload_root: str | Path) -> APIRouter:
         reject_linked_path_components(root, directory, label="GeoTIFF upload storage")
         if not is_real_directory(directory):
             raise RuntimeError("Upload staging and complete folders must be real directories.")
+    # Atomic spool promotion and completed-file publication require one filesystem.
+    # Fail at startup instead of accepting uploads that cannot be finalized.
+    storage_devices = {directory.stat().st_dev for directory in (root, staging, complete, spool_root)}
+    if len(storage_devices) != 1:
+        raise RuntimeError("Upload staging, complete and spool folders must share one filesystem.")
     max_active_uploads, max_staging_bytes = _quota_limits()
     chunk_stream_slots = asyncio.Semaphore(_concurrent_chunk_stream_limit())
     router = APIRouter(prefix="/api/v1/uploads", tags=["uploads"])
