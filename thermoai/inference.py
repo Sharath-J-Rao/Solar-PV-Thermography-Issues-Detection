@@ -814,10 +814,13 @@ class InferencePipeline:
                             if valid_fraction < self.config.nodata_skip_fraction:
                                 prepared.append((win, None, None, True))
                                 continue
-                        tile_rgb = _pad_tile(
+                        tile_data = (
                             _to_rgb_uint8(raw_win, valid_mask, value_range=value_range,
-                                          channel_first=(info.kind == "raster")), win
+                                          channel_first=(info.kind == "raster"))
+                            if self.multiband_profile is None else
+                            _to_multiband_float(raw_win, valid_mask, self.multiband_profile[1])
                         )
+                        tile_rgb = _pad_tile(tile_data, win)
                         prepared.append((win, tile_rgb, None, False))
                     except Exception as read_exc:
                         prepared.append((win, None, f"{win.tile_id}: tile read/preparation failed: {read_exc}", False))
@@ -998,14 +1001,16 @@ class InferencePipeline:
             message=f"Reading full raw image {asset.name} ({info.width}×{info.height}); no tiling.",
         )
         try:
-            with _open_asset_window_reader(asset, info) as reader:
+            with _open_asset_window_reader(asset, info, model_profile=self.multiband_profile) as reader:
                 read_window, value_range = reader
                 # Read the complete source image as one array. There is deliberately
                 # no call to make_tile_windows() in this raw-image code path.
                 image_array, valid_mask = read_window(0, 0, info.width, info.height)
-                image_rgb = _to_rgb_uint8(
-                    image_array, valid_mask, value_range=value_range,
-                    channel_first=(info.kind == "raster"),
+                image_rgb = (
+                    _to_rgb_uint8(image_array, valid_mask, value_range=value_range,
+                                  channel_first=(info.kind == "raster"))
+                    if self.multiband_profile is None else
+                    _to_multiband_float(image_array, valid_mask, self.multiband_profile[1])
                 )
                 self._progress(
                     phase="detecting_full_image", asset_path=str(asset), asset_current=1,
@@ -1145,19 +1150,21 @@ class InferencePipeline:
         return self.run_asset(ortho_path, coordinate_space="georeferenced", inspection=inspection)
 
     @staticmethod
-    def _prepare_full_image(path: str | Path) -> tuple[Path, Any, np.ndarray | None, str | None]:
+    def _prepare_full_image(path: str | Path, multiband_profile=None) -> tuple[Path, Any, np.ndarray | None, str | None]:
         """Decode and normalize one complete raw image; this runs in a CPU worker."""
         asset = Path(path)
         try:
             info = inspect_asset(asset, calculate_hash=False)
             if info.width <= 0 or info.height <= 0:
                 raise InferenceError("The raw image has invalid dimensions.")
-            with _open_asset_window_reader(asset, info) as reader:
+            with _open_asset_window_reader(asset, info, model_profile=multiband_profile) as reader:
                 read_window, value_range = reader
                 image_array, valid_mask = read_window(0, 0, info.width, info.height)
-                image_rgb = _to_rgb_uint8(
-                    image_array, valid_mask, value_range=value_range,
-                    channel_first=(info.kind == "raster"),
+                image_rgb = (
+                    _to_rgb_uint8(image_array, valid_mask, value_range=value_range,
+                                  channel_first=(info.kind == "raster"))
+                    if multiband_profile is None else
+                    _to_multiband_float(image_array, valid_mask, multiband_profile[1])
                 )
             return asset, info, image_rgb, None
         except Exception as exc:
@@ -1339,7 +1346,9 @@ class InferencePipeline:
 
         def schedule(paths: list[str | Path]):
             stable_paths = list(paths)
-            return prefetch_pool.submit(lambda: list(loader_pool.map(self._prepare_full_image, stable_paths)))
+            return prefetch_pool.submit(lambda: list(loader_pool.map(
+                lambda path: self._prepare_full_image(path, self.multiband_profile), stable_paths
+            )))
 
         def await_prepared(future):
             from concurrent.futures import TimeoutError as FutureTimeoutError
