@@ -1630,7 +1630,7 @@ class InferencePipeline:
                                 )
                                 if mapped is not None:
                                     mapped_here.append(mapped)
-                                elif float(detection.confidence) >= self.config.conf_thresh:
+                                elif np.isfinite(float(detection.confidence)) and float(detection.confidence) >= self.config.conf_thresh:
                                     unmapped_here.append(detection)
                             mapped_image_detections.extend(mapped_here)
                         else:
@@ -1709,7 +1709,7 @@ class InferencePipeline:
                     message = registrar_error or "A georeferenced orthomosaic is not available for image registration."
                     accepted_detections = tuple(
                         item for item in result.detections
-                        if float(item.confidence) >= self.config.conf_thresh
+                        if np.isfinite(float(item.confidence)) and float(item.confidence) >= self.config.conf_thresh
                     )
                     raw_results[result_index] = replace(
                         result, detections=accepted_detections,
@@ -1786,8 +1786,10 @@ class InferencePipeline:
         raw_image_results = [
             replace(result, detections=tuple(
                 detection for detection in result.detections
-                if float(detection.confidence) >= self.config.conf_thresh
-                or (detection.source_detection_id and detection.source_detection_id in accepted_source_ids)
+                if np.isfinite(float(detection.confidence)) and (
+                    float(detection.confidence) >= self.config.conf_thresh
+                    or (detection.source_detection_id and detection.source_detection_id in accepted_source_ids)
+                )
             ))
             for result in raw_results
         ]

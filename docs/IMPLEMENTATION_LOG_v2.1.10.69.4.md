@@ -63,3 +63,7 @@ This log is maintained in the repository and the key entries are also reported i
 - Use persisted pixel polygons directly for georeferenced crops; validate raster crop bounds before reads.
 - Add selected excluded model detection export button to Detect & Review, using the active run technology and existing endpoint; report export path or failure. No automatic training registration.
 - Static review only; scheduled tests unchanged.
+
+## B-08 — Confidence filtering follow-up
+- Existing unregistered-frame threshold filter verified; reject non-finite scores in remaining raw fallback and evidence archive paths.
+- Static inspection only; tests deferred.

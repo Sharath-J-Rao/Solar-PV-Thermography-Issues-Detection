@@ -20,12 +20,14 @@ Audit: `SolarPV_Complete_Code_Audit_v2.1.10.69.4.pdf` (37 findings; user ChatGPT
 
 5. B-07: correct pixel-space hard-negative crop coordinates, validate raster bounds, expose selected excluded detection export in review UI.
 
+6. B-08 follow-up: reject non-finite confidence consistently in raw fallback and image evidence export.
+
 ## Counts
-New implementations: 5. Audit findings addressed or already fixed: B-01 through B-07 (7/37). Test runs during this audit sequence: 0. Test-suite modifications: 0.
+New implementations: 6. Audit findings addressed or already fixed: B-01 through B-08 (8/37). Test runs during this audit sequence: 0. Test-suite modifications: 0.
 
 ## Baseline already fixed (do not redo)
 - B-02: raster reader handles are closed after the executor exits in `inference.py`. Cancellation's 0.5s join needs separate consideration.
 - B-03: cross-track collinearity threshold already implemented in `defect_stitching.py`.
 
 ## Next
-B-08: filter sub-threshold detections on unregistered raw frames.
+B-09: existing four-corner normalization verified; check raster-boundary containment before marking resolved.
