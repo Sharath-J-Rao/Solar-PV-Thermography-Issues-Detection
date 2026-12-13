@@ -3805,7 +3805,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                         # worker reach its next safe batch/epoch boundary. If the API
                         # restarted, this same persisted deadline is enforced by the
                         # reaper even though the original supervisor thread is gone.
-                        if (worker.get("kind") == "training"
+                        if (worker.get("kind") in {"training", "inference"}
                                 and str(latest.get("phase", "")).casefold() == "cancelling"
                                 and current_identity == expected_identity):
                             cancel_requested = worker.get("cancel_requested_utc")
@@ -3838,9 +3838,12 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                                                 "cancel_timeout_seconds": grace,
                                                 "worker_termination": termination,
                                             })
+                                            dispatch_owner = str((latest_after_stop.get("progress") or {}).get("dispatch_owner") or "")
                                             store.update_job(
-                                                worker["job_id"], status="cancelled", phase="cancelled_timeout",
-                                                message="Training worker exceeded its cancellation grace period; its process tree was terminated.",
+                                                worker["job_id"],
+                                                **({"dispatch_owner": dispatch_owner} if worker.get("kind") == "inference" and dispatch_owner else {}),
+                                                status="cancelled", phase="cancelled_timeout",
+                                                message=f"{str(worker.get('kind')).capitalize()} worker exceeded its cancellation grace period; its process tree was terminated.",
                                                 progress=progress, error=None,
                                             )
                                             logging.warning(
