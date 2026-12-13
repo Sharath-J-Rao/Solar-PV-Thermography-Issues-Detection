@@ -70,7 +70,7 @@ def reject_linked_path_components(root: str | Path, candidate: str | Path, *,
         relative = candidate_path.relative_to(root_path)
     except ValueError as exc:
         raise PathBoundaryError(f"{label} is outside the selected application directory.") from exc
-    if is_link_or_reparse_point(root_path) or not is_real_directory(root_path):
+    if not is_real_directory(root_path):
         raise PathBoundaryError(f"{label} root must be a real directory, not a link or reparse point.")
     current = root_path
     for part in relative.parts:
@@ -91,23 +91,20 @@ def reject_linked_path_components(root: str | Path, candidate: str | Path, *,
 def open_regular_file_verified(path: str | Path):
     """Open a regular file without following links and verify opened file identity."""
     file_path = Path(path)
+    before = file_path.lstat()
+    if is_link_or_reparse_stat(before) or not stat.S_ISREG(before.st_mode):
+        raise OSError(f"Not a regular, non-linked file: {file_path}")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(str(file_path), flags)
     try:
-        before = file_path.lstat()
-        if is_link_or_reparse_stat(before) or not stat.S_ISREG(before.st_mode):
-            raise OSError(f"Not a regular, non-linked file: {file_path}")
-        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-        descriptor = os.open(str(file_path), flags)
-        try:
-            opened = os.fstat(descriptor)
-            opened_reparse = is_link_or_reparse_stat(opened)
-            if (not stat.S_ISREG(opened.st_mode) or opened_reparse
-                    or not os.path.samestat(before, opened)):
-                raise OSError(f"File identity changed while opening: {file_path}")
-            return os.fdopen(descriptor, "rb")
-        except Exception:
-            os.close(descriptor)
-            raise
-    except (OSError, RuntimeError):
+        opened = os.fstat(descriptor)
+        opened_reparse = is_link_or_reparse_stat(opened)
+        if (not stat.S_ISREG(opened.st_mode) or opened_reparse
+                or not os.path.samestat(before, opened)):
+            raise OSError(f"File identity changed while opening: {file_path}")
+        return os.fdopen(descriptor, "rb")
+    except Exception:
+        os.close(descriptor)
         raise
 
 
@@ -179,6 +176,6 @@ def is_regular_nonsymlink_file(path: str | Path) -> bool:
     """Return True only for an existing regular file, without following symlinks."""
     try:
         info = Path(path).lstat()
-        return stat.S_ISREG(info.st_mode) and not is_link_or_reparse_point(path)
+        return stat.S_ISREG(info.st_mode) and not is_link_or_reparse_stat(info)
     except (OSError, RuntimeError):
         return False
