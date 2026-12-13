@@ -106,3 +106,5 @@ H-04 follow-up: deployment preflight no longer requires Windows BAT/PS1 files or
 H-05 partial: standalone raw-image anomaly copies and manifest now live in a unique run directory beneath the existing sibling anomaly folder; no previous-run deletion. Existing per-image output paths preserved in results. Retention of these user-adjacent copies intentionally conservative; managed temporary artifact TTL review pending. No runtime tests.
 
 H-05 retention follow-up: existing TTL sweep already covers managed datasets, reviewed ZIPs, evidence and Co-Pilot inputs. Hardened direct-child and evidence directory checks against linked path components, removed duplicate evidence root check. User-adjacent anomaly copies are not automatically deleted. Runtime validation pending; next M-01.
+
+M-01 partial: introduced explicit model-specific taxonomy loader with variable positive class count, unique stable IDs/names and contiguous model indices; canonical 41-class loader and training validation unchanged. No runtime callers switched yet; model/run persistence, database migration, decoder/UI/export integration remain pending. No tests run.

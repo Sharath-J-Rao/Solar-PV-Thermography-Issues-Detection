@@ -96,7 +96,7 @@ class ClassMap:
             raise ConfigError(f"Unknown Solar PV pattern class ID: {class_id}") from exc
 
 
-def _load_class_map_uncached(path: Path) -> ClassMap:
+def _load_class_map_uncached(path: Path, *, canonical: bool = True) -> ClassMap:
     """Parse and validate the canonical taxonomy from disk."""
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
@@ -109,8 +109,8 @@ def _load_class_map_uncached(path: Path) -> ClassMap:
         profile = str(data["profile"])
     except (KeyError, TypeError, ValueError) as exc:
         raise ConfigError("Canonical class taxonomy is missing required fields") from exc
-    if not isinstance(classes, list) or len(classes) != expected or expected != 41:
-        raise ConfigError(f"Expected 41 canonical taxonomy classes; found {len(classes) if isinstance(classes, list) else 'non-list'}")
+    if not isinstance(classes, list) or expected < 1 or len(classes) != expected or (canonical and expected != 41):
+        raise ConfigError(f"Invalid taxonomy class count: expected {41 if canonical else expected}; found {len(classes) if isinstance(classes, list) else 'non-list'}")
 
     by_id: dict[int, dict[str, Any]] = {}
     by_index: dict[int, dict[str, Any]] = {}
@@ -141,7 +141,7 @@ def _load_class_map_uncached(path: Path) -> ClassMap:
     if sorted(by_index) != list(range(expected)):
         raise ConfigError(f"Canonical model indices must be contiguous 0..{expected - 1}")
     ordered_ids = [int(by_index[index]["class_id"]) for index in range(expected)]
-    if ordered_ids != sorted(ordered_ids):
+    if canonical and ordered_ids != sorted(ordered_ids):
         raise ConfigError("Canonical model indices must follow ascending stable class_id order")
     return ClassMap(schema_version, profile, by_id, by_index, names, stable_hash(data))
 
@@ -161,6 +161,15 @@ def load_class_map(path: str | Path = DEFAULT_CLASSES_PATH) -> ClassMap:
     except OSError as exc:
         raise ConfigError(f"Cannot read canonical class taxonomy {requested}: {exc}") from exc
     return _load_class_map_cached(str(resolved), stat.st_mtime_ns, stat.st_size)
+
+
+def load_model_class_map(path: str | Path) -> ClassMap:
+    """Load an explicit model taxonomy without changing the canonical thermal map.
+
+    Model indices must remain contiguous and stable IDs unique. Callers must
+    persist the returned hash with model/run metadata before using this map.
+    """
+    return _load_class_map_uncached(Path(path).expanduser(), canonical=False)
 
 
 def load_json_config(path: str | Path) -> dict[str, Any]:
