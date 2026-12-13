@@ -78,17 +78,6 @@ def _polygon_parts(geometry: Any) -> list[Any]:
     return []
 
 
-# These annotations describe conditions that commonly span multiple adjacent tiles.
-# Keep their visible portions in each tile instead of dropping every intersecting tile.
-# Other issue classes retain the strict complete-object crop guard below.
-_TILE_SPANNING_ISSUE_CLASSES = frozenset({
-    "tracker_malfunction",     # Tracker Malfunction
-    "string_failure",          # String Hot
-    "string_reverse_polarity", # String Short Circuit
-    "table_disorientation",    # Table Disorientation
-})
-
-
 def _components_for_tile(
     polygon: Any,
     source_class_name: str,
@@ -98,35 +87,72 @@ def _components_for_tile(
     source_width: int,
     source_height: int,
 ) -> tuple[list[Any], bool]:
-    """Return labelable polygon components and whether an unsafe partial remains.
+    """Return valid issue fragments for this tile, clipping at tile and raster edges.
 
-    Tracker/string-level annotations may legitimately cross an internal tile seam.
-    For those classes only, intersect the issue geometry with each tile and label the
-    visible polygon fragment. An issue clipped by the outer orthomosaic boundary is
-    still rejected because the source image itself does not contain the full evidence.
+    Clipping is geometry-driven and applies to every canonical issue class. The input
+    feature remains associated with its source GeoJSON ID and class; only the portion
+    visible in the current tile is labelled. A clipped fragment needs at least one
+    square source pixel to be useful at this raster resolution. If a real, non-zero
+    fragment is smaller than that, the tile is marked unsafe rather than silently
+    converting a visible issue into background.
 
-    The boolean result is true when a partial issue cannot safely be represented and
-    therefore the whole tile must remain omitted to avoid an unlabelled defect fragment.
+    The second return value means that a visible fragment could not be represented
+    safely and the containing tile should be omitted. It is not set merely because
+    the source feature crosses a tile edge or the orthomosaic boundary.
     """
-    if tile_extent.covers(polygon):
-        return [part for part in _polygon_parts(polygon) if part.area >= min_area_px], False
-
-    if source_class_name not in _TILE_SPANNING_ISSUE_CLASSES:
-        return [], True
-
-    min_x, min_y, max_x, max_y = polygon.bounds
-    eps = 1e-7
-    if min_x < -eps or min_y < -eps or max_x > source_width + eps or max_y > source_height + eps:
-        return [], True
-
+    raster_extent = box(0.0, 0.0, float(source_width), float(source_height))
     try:
-        clipped = polygon.intersection(tile_extent)
+        usable_extent = tile_extent.intersection(raster_extent)
+        if usable_extent.is_empty:
+            return [], False
+        candidate = polygon if polygon.is_valid else make_valid(polygon)
+        clipped = candidate.intersection(usable_extent)
+        if not clipped.is_valid:
+            clipped = make_valid(clipped)
     except Exception:
         return [], True
-    components = [part for part in _polygon_parts(clipped) if part.area >= min_area_px]
-    if not components:
-        return [], True
+
+    parts = _polygon_parts(clipped)
+    if not parts:
+        # A boundary-only touch has no visible polygon area in this tile.
+        return [], False
+
+    is_partial = not tile_extent.covers(polygon) or not raster_extent.covers(polygon)
+    if is_partial:
+        # Keep useful fragments of every defect class, including ordinary module-level
+        # defects at the four ortho corners. A lower fragment threshold avoids rejecting
+        # otherwise useful edge tiles solely because a polygon was clipped.
+        fragment_min_area = max(1.0, min(float(min_area_px), 4.0) * 0.25)
+        components = [part for part in parts if part.area >= fragment_min_area]
+        if not components:
+            return [], True
+        return components, False
+
+    components = [part for part in parts if part.area >= float(min_area_px)]
     return components, False
+
+
+def _component_obb_corners(component: Any, tile_extent: Any) -> tuple[list[tuple[float, float]] | None, bool]:
+    """Return an in-bounds OBB, falling back to the clipped fragment's axis-aligned box.
+
+    A minimum rotated rectangle around a polygon clipped at an image boundary can
+    protrude outside that boundary. Such an OBB cannot be encoded safely in YOLO's
+    normalized tile coordinates. The axis-aligned bounds of the already-clipped
+    polygon are guaranteed to stay within the tile and preserve the visible issue.
+    """
+    rectangle = component.minimum_rotated_rectangle
+    if rectangle.geom_type == "Polygon" and tile_extent.covers(rectangle):
+        corners = [(float(x), float(y)) for x, y in list(rectangle.exterior.coords)[:4]]
+        if len(corners) == 4 and all(math.isfinite(x) and math.isfinite(y) for x, y in corners):
+            return corners, False
+
+    fallback = box(*component.bounds)
+    if fallback.is_empty or fallback.area <= 0 or not tile_extent.covers(fallback):
+        return None, True
+    corners = [(float(x), float(y)) for x, y in list(fallback.exterior.coords)[:4]]
+    if len(corners) != 4 or not all(math.isfinite(x) and math.isfinite(y) for x, y in corners):
+        return None, True
+    return corners, True
 
 
 def _build_dataset_from_geojson_impl(
@@ -395,6 +421,7 @@ def _build_dataset_from_geojson_impl(
     saved_tiles = saved_labels = negative_tiles = 0
     skipped_partial_tile_labels = 0
     clipped_partial_tile_labels = 0
+    axis_aligned_obb_fallbacks = 0
     partial_tile_ids: set[str] = set()
     assigned_feature_ids: set[str] = set()
     all_feature_ids = {item[3] for item in feature_polygons}
@@ -432,24 +459,14 @@ def _build_dataset_from_geojson_impl(
                     clipped_partial_feature_ids.add(feature_id)
                     clipped_partial_source_classes.add(source_class_name)
                 for component in components:
-                    minimum_rectangle = component.minimum_rotated_rectangle
-                    if minimum_rectangle.geom_type != "Polygon":
-                        continue
-                    corners = list(minimum_rectangle.exterior.coords)[:4]
-                    if len(corners) != 4:
-                        continue
-                    # The minimum rotated rectangle can protrude beyond a tile even when
-                    # the original polygon is contained. Reject it rather than clamp and
-                    # create a truncated, misleading label at the image boundary.
-                    eps = 1e-7
-                    if any(
-                        px < window.x_off - eps or px > window.x_off + window.width + eps
-                        or py < window.y_off - eps or py > window.y_off + window.height + eps
-                        for px, py in corners
-                    ):
+                    corners, used_axis_aligned_fallback = _component_obb_corners(component, tile_extent)
+                    if corners is None:
                         skipped_partial_tile_labels += 1
                         partial_issue_in_tile = True
                         continue
+                    if used_axis_aligned_fallback:
+                        axis_aligned_obb_fallbacks += 1
+                    eps = 1e-7
                     normalized = []
                     for px, py in corners:
                         nx = (px - window.x_off) / window.tile_width
@@ -473,6 +490,7 @@ def _build_dataset_from_geojson_impl(
                         "training_class_name": names[class_index],
                         "fragment_index": len(defect_fragments),
                         "clipped_at_tile_seam": feature_id in clipped_partial_feature_ids,
+                        "obb_axis_aligned_fallback": used_axis_aligned_fallback,
                         "polygon_tile_norm": [float(value) for value in normalized],
                     })
 
@@ -523,7 +541,7 @@ def _build_dataset_from_geojson_impl(
     yaml_names = "\n".join(f"  {item['model_index']}: {json.dumps(item['name'], ensure_ascii=False)}" for item in mapping)
     data_yaml_path = dataset_dir / "data.yaml"
     data_yaml_path.write_text(
-        "# Generated by Solar PV Thermography Detection App v2.1.10.69. All 41 configured QC classes are retained.\n"
+        "# Generated by Solar PV Thermography Detection App v2.1.10.69.1. All 41 configured QC classes are retained.\n"
         "# Training/validation are prepared by the Train workspace; do not use this single-folder YAML directly for final metrics.\n"
         f"path: {json.dumps(dataset_dir.resolve().as_posix(), ensure_ascii=False)}\n"
         f"module_type: {json.dumps(module_type)}\n"
@@ -593,14 +611,19 @@ def _build_dataset_from_geojson_impl(
         "tiles_omitted_due_to_partial_issues": len(partial_tile_ids),
         "partial_tile_ids": sorted(partial_tile_ids),
         "clipped_partial_tile_labels": clipped_partial_tile_labels,
-        "tile_spanning_issue_classes_clipped_at_internal_seams": sorted(_TILE_SPANNING_ISSUE_CLASSES),
         "partial_issue_policy": (
-            "Tracker Malfunction, String Hot, String Short Circuit and Table Disorientation "
-            "geometries are clipped to internal tile boundaries and labelled per tile. These "
-            "classes do not cause a tile to be omitted merely because the issue crosses a tile "
-            "seam. Source-orthomosaic-edge truncation and partial fragments of other classes "
-            "continue to block the affected tile to avoid unlabelled defects."
+            "All canonical issue classes are clipped to the valid tile and source-raster extent. "
+            "Useful visible fragments at internal tile seams and all four orthomosaic edges/corners "
+            "are labelled independently while retaining their parent defect ID and source class. "
+            "Partial fragments below one square pixel are not used as labels; an affected tile is "
+            "omitted only when a non-zero issue fragment cannot be represented safely."
         ),
+        "obb_boundary_policy": (
+            "Use the clipped component's minimum rotated rectangle when it fits inside the valid "
+            "tile. If that rectangle protrudes beyond the tile, use the component's in-bounds "
+            "axis-aligned bounding rectangle instead of discarding the tile."
+        ),
+        "axis_aligned_obb_fallbacks": axis_aligned_obb_fallbacks,
         "features_without_any_complete_tile": sorted(all_feature_ids - assigned_feature_ids),
         "features_with_complete_tile": sorted(assigned_feature_ids),
         "positive_label_instances": saved_labels,
@@ -650,6 +673,7 @@ def _build_dataset_from_geojson_impl(
         "skipped_non_polygon_features": skipped_non_polygon,
         "skipped_partial_tile_labels": skipped_partial_tile_labels,
         "clipped_partial_tile_labels": clipped_partial_tile_labels,
+        "axis_aligned_obb_fallbacks": axis_aligned_obb_fallbacks,
     }
 
 def _validate_staged_dataset(dataset_dir: Path, result: dict[str, Any]) -> dict[str, Any]:

@@ -20,38 +20,59 @@ ROOT = Path(__file__).parents[1]
 
 @pytest.mark.parametrize(
     "class_name",
-    [
-        "tracker_malfunction",
-        "string_failure",
-        "string_reverse_polarity",
-        "table_disorientation",
-    ],
+    ["hotspot", "dirt", "shadow", "junction_box_hot", "tracker_malfunction", "string_failure"],
 )
-def test_seam_spanning_operational_classes_are_clipped_and_retained(class_name: str) -> None:
+def test_all_issue_classes_are_clipped_and_retained_across_tile_seams(class_name: str) -> None:
     from shapely.geometry import box as make_box
     from thermoai.dataset_builder import _components_for_tile
 
-    # The issue crosses an internal tile edge at x=100, but remains wholly inside
-    # the original raster (width=200). The visible half must be labelled in this tile.
     polygon = make_box(90, 20, 110, 40)
+    tile = make_box(0, 0, 100, 100)
     components, unsafe_partial = _components_for_tile(
-        polygon, class_name, make_box(0, 0, 100, 100),
+        polygon, class_name, tile,
         min_area_px=4.0, source_width=200, source_height=100,
     )
 
     assert unsafe_partial is False
     assert len(components) == 1
     assert components[0].area == pytest.approx(200.0)
-    assert make_box(0, 0, 100, 100).covers(components[0])
+    assert tile.covers(components[0])
 
 
-def test_non_spanning_issue_class_still_blocks_unsafe_partial_tile() -> None:
+@pytest.mark.parametrize(
+    "bounds,expected_area",
+    [
+        ((-10, -10, 20, 20), 400.0),   # top-left
+        ((80, -10, 110, 20), 400.0),   # top-right
+        ((-10, 80, 20, 110), 400.0),   # bottom-left
+        ((80, 80, 110, 110), 400.0),   # bottom-right
+    ],
+)
+def test_module_level_issue_fragments_at_all_ortho_corners_are_kept(bounds, expected_area) -> None:
     from shapely.geometry import box as make_box
     from thermoai.dataset_builder import _components_for_tile
 
-    polygon = make_box(90, 20, 110, 40)
+    tile = make_box(0, 0, 100, 100)
+    polygon = make_box(*bounds)
     components, unsafe_partial = _components_for_tile(
-        polygon, "hotspot", make_box(0, 0, 100, 100),
+        polygon, "hotspot", tile,
+        min_area_px=4.0, source_width=100, source_height=100,
+    )
+
+    assert unsafe_partial is False
+    assert len(components) == 1
+    assert components[0].area == pytest.approx(expected_area)
+    assert tile.covers(components[0])
+
+
+def test_subpixel_partial_fragment_is_reported_unsafe_not_silently_labelled() -> None:
+    from shapely.geometry import box as make_box
+    from thermoai.dataset_builder import _components_for_tile
+
+    tile = make_box(0, 0, 100, 100)
+    polygon = make_box(99.98, 20, 101, 40)
+    components, unsafe_partial = _components_for_tile(
+        polygon, "hotspot", tile,
         min_area_px=4.0, source_width=200, source_height=100,
     )
 
@@ -59,27 +80,26 @@ def test_non_spanning_issue_class_still_blocks_unsafe_partial_tile() -> None:
     assert unsafe_partial is True
 
 
-@pytest.mark.parametrize(
-    "class_name",
-    [
-        "tracker_malfunction",
-        "string_failure",
-        "string_reverse_polarity",
-        "table_disorientation",
-    ],
-)
-def test_seam_spanning_classes_are_not_clipped_beyond_source_raster_edge(class_name: str) -> None:
-    from shapely.geometry import box as make_box
-    from thermoai.dataset_builder import _components_for_tile
+def test_clipped_rotated_issue_gets_in_bounds_obb_fallback() -> None:
+    from shapely.geometry import Polygon, box as make_box
+    from thermoai.dataset_builder import _component_obb_corners
 
-    polygon = make_box(90, 20, 110, 40)
-    components, unsafe_partial = _components_for_tile(
-        polygon, class_name, make_box(0, 0, 100, 100),
-        min_area_px=4.0, source_width=100, source_height=100,
-    )
+    tile = make_box(0, 0, 100, 100)
+    # This clipped oblique polygon has a minimum rotated rectangle extending
+    # beyond x=0. The AABB of the clipped polygon must be used instead.
+    polygon = Polygon([
+        (9.086586, 61.464615), (-20.990857, 80.972748),
+        (-27.038084, 71.649194), (3.039359, 52.141061),
+        (9.086586, 61.464615),
+    ])
+    clipped = polygon.intersection(tile)
+    corners, used_fallback = _component_obb_corners(clipped, tile)
 
-    assert components == []
-    assert unsafe_partial is True
+    assert corners is not None
+    assert len(corners) == 4
+    assert used_fallback is True
+    assert all(0 <= x <= 100 and 0 <= y <= 100 for x, y in corners)
+
 
 
 def _write_dataset(folder: Path, names: list[str], source_tag: str, count: int = 4) -> None:
@@ -293,6 +313,53 @@ def test_make_dataset_preserves_adjacent_classified_features_and_valid_obb_rows(
     with rasterio.open(image_path) as tile_ds:
         assert tile_ds.crs.to_epsg() == 32632
         assert tile_ds.transform == transform
+
+
+def test_make_dataset_retains_all_four_corner_tiles_for_module_level_issues(tmp_path: Path) -> None:
+    raster_path = tmp_path / "corner_orthomosaic.tif"
+    geojson_path = tmp_path / "corner_issues.geojson"
+    transform = Affine(1, 0, 500000, 0, -1, 1000)
+    with rasterio.open(
+        raster_path, "w", driver="GTiff", width=640, height=512,
+        count=3, dtype="uint8", crs="EPSG:32632", transform=transform,
+    ) as dataset:
+        dataset.write(__import__("numpy").zeros((3, 512, 640), dtype="uint8"))
+
+    # Each issue extends slightly beyond a different source corner. The visible
+    # part is still substantial (900 px²) and must remain a positive training label.
+    corner_features = [
+        ("corner-tl", "hotspot", box(499990, 970, 500030, 1010)),
+        ("corner-tr", "dirt", box(500610, 970, 500650, 1010)),
+        ("corner-bl", "shadow", box(499990, 478, 500030, 518)),
+        ("corner-br", "junction_box_hot", box(500610, 478, 500650, 518)),
+    ]
+    geojson_path.write_text(json.dumps({
+        "type": "FeatureCollection",
+        "features": [{
+            "type": "Feature", "id": feature_id,
+            "properties": {"class_name": class_name},
+            "geometry": mapping(polygon),
+        } for feature_id, class_name, polygon in corner_features],
+    }), encoding="utf-8")
+
+    result = build_dataset_from_geojson(
+        raster_path, geojson_path, tmp_path / "corner_dataset",
+        tile_width=640, tile_height=512, geojson_crs="EPSG:32632",
+    )
+    manifest = json.loads(Path(result["manifest_path"]).read_text(encoding="utf-8"))
+    tile = manifest["tiles"][0]
+    label_path = Path(result["dataset_dir"]) / tile["label"]
+    rows = [line.split() for line in label_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    assert result["tiles_written"] == 1
+    assert result["tiles_omitted_due_to_partial_issues"] == 0
+    assert result["features_without_complete_tile"] == []
+    assert len(rows) == 4
+    assert set(tile["feature_ids"]) == {"corner-tl", "corner-tr", "corner-bl", "corner-br"}
+    assert {int(row[0]) for row in rows} == {1, 8, 18, 35}
+    assert all(len(row) == 9 for row in rows)
+    assert all(0.0 <= float(value) <= 1.0 for row in rows for value in row[1:])
+    assert manifest["partial_issue_policy"].startswith("All canonical issue classes")
 
 
 def test_training_and_make_dataset_features_are_visible_in_ui() -> None:

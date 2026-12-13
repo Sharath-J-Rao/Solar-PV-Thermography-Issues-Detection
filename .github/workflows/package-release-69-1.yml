@@ -1,0 +1,61 @@
+name: Package Solar PV Source ZIP
+
+on:
+  push:
+    branches: ["release/v2.1.10.69.1"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Build source ZIP from the exact commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          archive="dist/SolarPV_v2.1.10.69.1.zip"
+          git archive --format=zip --prefix=SolarPV_v2.1.10.69.1/ "$GITHUB_SHA" > "$archive"
+          python - "$archive" <<'PY'
+          import hashlib
+          import sys
+          import zipfile
+          from pathlib import Path
+
+          archive = Path(sys.argv[1])
+          if not archive.is_file() or archive.stat().st_size < 100_000:
+              raise SystemExit("Release ZIP is missing or unexpectedly small.")
+          with zipfile.ZipFile(archive) as package:
+              bad_member = package.testzip()
+              if bad_member:
+                  raise SystemExit(f"Corrupt ZIP member: {bad_member}")
+              names = package.namelist()
+              required = {
+                  "SolarPV_v2.1.10.69.1/pyproject.toml",
+                  "SolarPV_v2.1.10.69.1/thermoai/dataset_builder.py",
+                  "SolarPV_v2.1.10.69.1/tests/test_full_taxonomy_training.py",
+                  "SolarPV_v2.1.10.69.1/RELEASE_NOTES_v2.1.10.69.1.md",
+              }
+              missing = sorted(required.difference(names))
+              if missing:
+                  raise SystemExit(f"Release ZIP is missing expected files: {missing}")
+          digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+          Path(str(archive) + ".sha256").write_text(f"{digest}  {archive.name}\n", encoding="ascii")
+          print(f"Verified {archive} ({archive.stat().st_size} bytes), SHA-256 {digest}")
+          PY
+      - name: Upload release ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SolarPV_v2.1.10.69.1
+          path: |
+            dist/SolarPV_v2.1.10.69.1.zip
+            dist/SolarPV_v2.1.10.69.1.zip.sha256
+          if-no-files-found: error
+          retention-days: 30
