@@ -860,8 +860,8 @@ def build_router(upload_root: str | Path) -> APIRouter:
             # basename matching still works. Single-file uploads retain collision-proof IDs.
             final_name = relative_parts[-1] if relative_parts else f"{upload_id}_{filename}"
             destination = destination_parent / final_name
-            if is_link_or_reparse_point(destination) or destination.exists():
-                raise HTTPException(status_code=409, detail="An uploaded file already exists at this relative folder path; no file was overwritten.")
+            if is_link_or_reparse_point(destination):
+                raise HTTPException(status_code=409, detail="Folder upload destination cannot be a link or reparse point.")
             temporary = destination_parent / f".{upload_id}.{uuid.uuid4().hex}.partial"
             digest = hashlib.sha256()
             total = 0
@@ -948,7 +948,25 @@ def build_router(upload_root: str | Path) -> APIRouter:
                             f"(about {required_gib:.1f} GiB required). The upload remains resumable."
                         ),
                     )
-                os.replace(temporary, destination)
+                # Hard-link promotion is atomic and refuses to overwrite an existing
+                # folder file. A same-content retry is idempotent; conflicting bytes fail.
+                try:
+                    os.link(temporary, destination, follow_symlinks=False)
+                    temporary.unlink()
+                except FileExistsError:
+                    if (is_link_or_reparse_point(destination)
+                            or not is_regular_nonsymlink_file(destination)
+                            or _sha256_regular_file(destination) != digest.hexdigest()):
+                        raise HTTPException(
+                            status_code=409,
+                            detail="A different file already exists at this folder-relative path; no file was overwritten.",
+                        )
+                    temporary.unlink(missing_ok=True)
+                except OSError as exc:
+                    raise HTTPException(
+                        status_code=507,
+                        detail=f"Filesystem cannot atomically publish this folder upload without overwriting: {exc}",
+                    ) from exc
                 result_path = destination
                 cog_path = None
                 if manifest.get("convert_to_cog"):
