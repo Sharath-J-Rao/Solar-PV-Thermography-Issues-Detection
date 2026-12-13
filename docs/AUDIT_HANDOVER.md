@@ -434,3 +434,11 @@ Windows restore: maintenance route connections now explicitly close (06fbfef); W
 - Re-examined earlier PDF Section 7 candidates against current implementation: worker_host.py is a real headless service-state holder, not fake route decorators; api.py worker_mode dispatch still supports backward-compatible headless runtime. onnx_detector._output_names_cache remains read by inference and must not be deleted. retention.py prior claimed unreachable lines now contain active Co-Pilot cleanup; TRAINING.TrainDevice remains used to override Device. Those claims are superseded by the current source; no corresponding destructive removal.
 - Windows Python discovery had redundant Python311 entries after raising the minimum supported interpreter; duplicate entries removed without eliminating 3.12/3.13 discovery (90d807f).
 - Remaining Section 7 design decisions requiring migration and broader runtime acceptance: consolidation of independent SQLite ledgers and backup scope, redesign of disk-local AI secret encryption, AI Co-Pilot production feature gating, large historical repository asset archiving, and further extracted-router analysis. These are NOT marked completed. New CI/security validation is required; repeated pushes cancel previous runs.
+
+
+### Continued manual audit — 2026-12-14
+- 97504ae: fresh-process Torch verification after reinstall/fallback.
+- 8d8a9e5, 6746e38, 1aa1f75: junction-aware discovery, worker database boundary validation before mkdir, reuse filesystem stat identity.
+- 4ca05b1: verified credential reads and exclusive temporary files.
+- 71ca1bd: raster cache identity and shared cleanup; 53bf058: reject non-regular training signals.
+- These are source-reviewed fixes, not runtime acceptance claims. Full repository duplication review and runtime verification remain open; CI runs independently.
