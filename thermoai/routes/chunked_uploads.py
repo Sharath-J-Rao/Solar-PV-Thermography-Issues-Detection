@@ -33,7 +33,8 @@ from ..filesystem import (
 
 _UPLOAD_ID = re.compile(r"^[0-9a-f]{32}$")
 _CHUNK_NAME = re.compile(r"^chunk-(\d{8})\.part$")
-_ALLOWED_SUFFIXES = {".tif", ".tiff", ".btf"}
+_RASTER_SUFFIXES = {".tif", ".tiff", ".btf"}
+_ALLOWED_SUFFIXES = _RASTER_SUFFIXES | {".jpg", ".jpeg", ".png", ".geojson", ".onnx"}
 _DEFAULT_CHUNK_SIZE = 8 * 1024 * 1024
 _MAX_CHUNK_SIZE = 16 * 1024 * 1024
 _MAX_UPLOAD_BYTES = 100 * 1024 * 1024 * 1024
@@ -281,7 +282,7 @@ def _safe_filename(value: str) -> str:
     if name != value or name in {"", ".", ".."} or any(ch in name for ch in ("/", "\\", "\x00")):
         raise HTTPException(status_code=422, detail="Upload filename must be a plain filename without a path.")
     if Path(name).suffix.casefold() not in _ALLOWED_SUFFIXES:
-        raise HTTPException(status_code=415, detail="Only GeoTIFF (.tif, .tiff, .btf) uploads are supported.")
+        raise HTTPException(status_code=415, detail="Unsupported upload type. Select TIFF, JPEG, PNG, GeoJSON or ONNX.")
     return name
 
 
@@ -467,6 +468,8 @@ def build_router(upload_root: str | Path) -> APIRouter:
         # Reservations are serialized across API processes sharing this storage root.
         # TTL cleanup and quota calculation run inside the same lock as session creation.
         filename = _safe_filename(req.filename)
+        if req.convert_to_cog and Path(filename).suffix.casefold() not in _RASTER_SUFFIXES:
+            raise HTTPException(status_code=400, detail="COG conversion requires a TIFF input.")
         try:
             with _quota_lock(root):
                 _cleanup_upload_storage(staging, complete)
@@ -768,18 +771,40 @@ def build_router(upload_root: str | Path) -> APIRouter:
                     raise HTTPException(status_code=409, detail="Uploaded byte count does not match the declared size.")
                 if digest.hexdigest() != str(manifest["expected_sha256"]).casefold():
                     raise HTTPException(status_code=422, detail="Final SHA-256 does not match the upload declaration.")
-                try:
-                    import rasterio
-                    with rasterio.open(temporary) as raster:
-                        if raster.width <= 0 or raster.height <= 0 or raster.count <= 0:
-                            raise ValueError("invalid raster dimensions or band count")
-                        cog_required = (
-                            _estimate_cog_output_bytes(raster, total)
-                            + max(_ASSEMBLY_SAFETY_MIN_BYTES, int(total * 0.05))
-                            if manifest.get("convert_to_cog") else 0
-                        )
-                except Exception as exc:
-                    raise HTTPException(status_code=415, detail=f"Uploaded file is not a readable GeoTIFF: {exc}") from exc
+                cog_required = 0
+                suffix = Path(filename).suffix.casefold()
+                if suffix in _RASTER_SUFFIXES:
+                    try:
+                        import rasterio
+                        with rasterio.open(temporary) as raster:
+                            if raster.width <= 0 or raster.height <= 0 or raster.count <= 0:
+                                raise ValueError("invalid raster dimensions or band count")
+                            cog_required = (
+                                _estimate_cog_output_bytes(raster, total)
+                                + max(_ASSEMBLY_SAFETY_MIN_BYTES, int(total * 0.05))
+                                if manifest.get("convert_to_cog") else 0
+                            )
+                    except Exception as exc:
+                        raise HTTPException(status_code=415, detail=f"Uploaded file is not a readable GeoTIFF: {exc}") from exc
+                else:
+                    try:
+                        if suffix in {".jpg", ".jpeg", ".png"}:
+                            from PIL import Image
+                            with Image.open(temporary) as image:
+                                if image.format not in {"JPEG", "PNG"}:
+                                    raise ValueError("Unexpected image format")
+                                image.verify()
+                        elif suffix == ".geojson":
+                            import json
+                            with temporary.open("r", encoding="utf-8") as source:
+                                vector = json.load(source)
+                            if not isinstance(vector, dict) or vector.get("type") not in {"FeatureCollection", "Feature"}:
+                                raise ValueError("Expected GeoJSON features")
+                        elif suffix == ".onnx":
+                            import onnx
+                            onnx.checker.check_model(str(temporary), full_check=False)
+                    except Exception as exc:
+                        raise HTTPException(status_code=415, detail=f"Invalid uploaded asset: {exc}") from exc
                 if cog_required and shutil.disk_usage(root).free < cog_required:
                     required_gib = cog_required / (1024 ** 3)
                     raise HTTPException(

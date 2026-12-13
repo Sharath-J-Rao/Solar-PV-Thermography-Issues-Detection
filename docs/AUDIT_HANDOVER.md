@@ -58,3 +58,5 @@ Solar PV Codebase Deep Audit Report (1).pdf, audited v2.1.10.69.4, pages 6–7: 
 F-02 partial implementation: hosted root-confined server picker and resumable GeoTIFF upload UI committed. Browser SHA-256 currently limited to 256 MiB to avoid unbounded memory; large-file incremental hashing, raw folders and non-TIFF upload support remain pending. No tests run. Next finish F-02 before F-03.
 
 F-02 follow-up: removed browser 256 MiB cap using incremental SHA-256 in 4 MiB slices; server quotas still apply. No new dependency. Hash correctness and large-file throughput not runtime-tested. Non-TIFF and raw-folder uploads remain pending.
+
+F-02 follow-up: chunked upload supports JPEG/PNG, GeoJSON and ONNX with format-specific completion checks; TIFF-only COG conversion retained. PT uploads deliberately not enabled because untrusted PyTorch checkpoints can execute code when loaded; ONNX validation requires installed onnx package. Folder grouping and calibration sidecars remain pending. No runtime tests executed.
