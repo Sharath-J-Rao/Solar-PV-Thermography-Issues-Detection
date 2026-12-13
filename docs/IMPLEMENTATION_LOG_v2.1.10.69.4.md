@@ -95,3 +95,5 @@ M-05 follow-up: added interrupt_worker_claim for supervisor-confirmed worker ter
 M-05 follow-up: API restart recovery no longer interrupts independently claimed jobs based on local PID visibility. Independent supervisors must confirm termination and retire claims; abandoned claims remain reserved until that integration exists. Legacy child-process recovery unchanged. No tests run or edited.
 
 M-05 follow-up: exclude independently claimed jobs from the legacy API PID reaper's active-worker listing, preventing cross-container PID checks or cancellation termination from affecting external workers. Independent supervisor still pending; no tests run or edited.
+
+Section 7.1: removed redundant second evidence-root validation in retention sweep; retained first guard, linked-component checks and missing-root behavior. Desktop and hosted paths unchanged. No tests run or edited. M-05 remains paused at .8 per user priority.

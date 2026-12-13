@@ -204,9 +204,6 @@ def cleanup_managed_artifacts(
             if evidence_root.exists():
                 result["errors"].append(f"Evidence root is not a real directory; cleanup skipped: {evidence_root}")
             continue
-        if is_link_or_reparse_point(evidence_root) or not is_real_directory(evidence_root):
-            result["errors"].append(f"Evidence root is not a real directory; cleanup skipped: {evidence_root}")
-            continue
         try:
             for project_dir in evidence_root.iterdir():
                 if is_link_or_reparse_point(project_dir) or not is_real_directory(project_dir):
