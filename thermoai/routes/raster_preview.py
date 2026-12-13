@@ -76,7 +76,6 @@ def build_router(*, store: Any) -> APIRouter:
     @router.get("/api/v1/runs/{run_id}/tiles/info")
     def get_native_tile_info(run_id: str, asset_path: str = Query(..., min_length=1, max_length=4096)) -> dict[str, Any]:
         """Return a native-pixel XYZ tile pyramid descriptor for a run-linked raster."""
-        import math
         try:
             import rasterio
         except ImportError as exc:
@@ -113,7 +112,6 @@ def build_router(*, store: Any) -> APIRouter:
     @router.get("/api/v1/runs/{run_id}/tiles/{asset_id}/{z}/{x}/{y}.png")
     def get_native_raster_tile(run_id: str, asset_id: str, z: int, x: int, y: int) -> Response:
         """Render one bounded 256px tile from the run-linked raster at native-pixel XYZ coordinates."""
-        from io import BytesIO
         try:
             import numpy as np
             import rasterio
@@ -179,7 +177,8 @@ def build_router(*, store: Any) -> APIRouter:
                 rgb = raster_window_to_rgb(
                     values, valid, value_range, palette_values, channel_first=True
                 )
-                alpha = dataset_valid.astype(np.uint8) * 255
+                # Pixels with no valid selected band must remain transparent.
+                alpha = (dataset_valid & np.any(valid, axis=0)).astype(np.uint8) * 255
                 rgba = np.dstack((rgb, alpha))
                 image = Image.fromarray(rgba, mode="RGBA")
                 output = BytesIO()
