@@ -14,12 +14,14 @@ Audit: `SolarPV_Complete_Code_Audit_v2.1.10.69.4.pdf` (37 findings; user ChatGPT
 
 2. B-04: raw internal job result accessor used for all four reviewed ZIP reads; removes 409 rejection and preserves source-root/evidence metadata.
 
+3. B-05: compacted inference results no longer embed a partial manual detection list; count derives from authoritative detections table.
+
 ## Counts
-New implementations: 2. Audit findings addressed or already fixed: B-01, B-02, B-03. Test runs during this audit sequence: 0. Test-suite modifications: 0.
+New implementations: 3. Audit findings addressed or already fixed: B-01, B-02, B-03. Test runs during this audit sequence: 0. Test-suite modifications: 0.
 
 ## Baseline already fixed (do not redo)
 - B-02: raster reader handles are closed after the executor exits in `inference.py`. Cancellation's 0.5s join needs separate consideration.
 - B-03: cross-track collinearity threshold already implemented in `defect_stitching.py`.
 
 ## Next
-B-05: protect compacted inference results from embedding a partial manual detection list and suppressing model-detection rehydration. Inspect source first; then implement and commit.
+B-06: audit scale/offset handling in preview and XYZ raster routes, implement missing conversions only.

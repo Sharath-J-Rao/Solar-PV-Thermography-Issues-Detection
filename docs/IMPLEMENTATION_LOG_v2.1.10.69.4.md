@@ -47,3 +47,10 @@ This log is maintained in the repository and the key entries are also reported i
 - **Files:** `thermoai/store.py`, `thermoai/api.py`.
 - **Checks:** Static code inspection, no test suite edits or executions under the 10/30 policy.
 - **Next:** B-05 incomplete model-detection rehydration after manual missed issue.
+
+## 2026-12-13 — B-05 retain model detections after manual missed issue (new implementation 3)
+- **Defect:** Adding one missed-issue box inserted a partial `assets[].detections` array into a compacted inference result; `get_job()` then suppressed the authoritative SQLite detection rehydration, hiding original model detections and GeoJSON exports.
+- **Fix:** For compacted results keep `assets[].detections` absent, persist manual box in canonical detections table, and refresh `detection_count` using an SQL count scoped to run and asset. Preserve legacy non-compacted behavior.
+- **File:** `thermoai/store.py` plus implementation log and handover.
+- **Checks:** Static inspection only; tests not modified or executed per policy.
+- **Next:** B-06 scale/offset GeoTIFF display consistency.

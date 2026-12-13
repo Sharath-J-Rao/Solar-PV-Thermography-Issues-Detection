@@ -2307,14 +2307,24 @@ class SQLiteStore:
                 "notes": str(notes or ""), "detection_source": "reviewer_manual",
                 "source_image": Path(target_path).name, "manual": True, "saved_to_training": True,
             }
-            detections = target_asset.setdefault("detections", [])
-            previous_index = next((i for i, item in enumerate(detections)
-                                   if str(item.get("id")) == annotation_id), None)
-            if previous_index is None:
-                detections.append(detection_payload)
+            if result.get("detections_compacted") is True:
+                # The detections table already holds the manual box. Never embed
+                # a partial list that would suppress model-detection rehydration.
+                target_asset.pop("detections", None)
+                count = conn.execute(
+                    "SELECT COUNT(*) FROM detections WHERE run_id=? AND asset_id=? AND retired_at IS NULL",
+                    (run_id, asset_id),
+                ).fetchone()[0]
+                target_asset["detection_count"] = int(count)
             else:
-                detections[previous_index] = detection_payload
-            target_asset["detection_count"] = len(detections)
+                detections = target_asset.setdefault("detections", [])
+                previous_index = next((i for i, item in enumerate(detections)
+                                       if str(item.get("id")) == annotation_id), None)
+                if previous_index is None:
+                    detections.append(detection_payload)
+                else:
+                    detections[previous_index] = detection_payload
+                target_asset["detection_count"] = len(detections)
             conn.execute("UPDATE jobs SET result_json=?,updated_at=? WHERE id=?",
                          (_json(result), now, job_id))
 
