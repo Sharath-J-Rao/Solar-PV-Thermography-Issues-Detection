@@ -1383,9 +1383,13 @@ async function hostedBrowse(kind, title) {
   const list = document.createElement('div'); list.style.cssText = 'max-height:50vh;overflow:auto;display:grid;gap:5px';
   const status = document.createElement('p');
   const select = document.createElement('button'); select.textContent = 'Select this folder'; select.hidden = kind !== 'dir';
-  const upload = document.createElement('input'); upload.type = 'file'; upload.accept = '.tif,.tiff,.btf,.jpg,.jpeg,.png,.geojson,.onnx,.csv,.txt,.xml,.xmp'; upload.hidden = kind === 'dir';
+  const upload = document.createElement('input'); upload.type = 'file'; upload.accept = '.tif,.tiff,.btf,.jpg,.jpeg,.png,.geojson,.onnx,.csv,.txt,.xml,.xmp'; upload.multiple = true; upload.hidden = kind === 'dir';
+  const folderUpload = document.createElement('input'); folderUpload.type = 'file'; folderUpload.multiple = true; folderUpload.hidden = kind !== 'dir';
+  folderUpload.setAttribute('webkitdirectory', ''); folderUpload.setAttribute('directory', '');
+  const folderLabel = document.createElement('label'); folderLabel.textContent = 'Upload a folder from this computer (preserves subfolders)';
+  folderLabel.hidden = kind !== 'dir'; folderLabel.appendChild(folderUpload);
   const cancel = document.createElement('button'); cancel.textContent = 'Cancel';
-  dialog.append(heading,status,list,select,upload,cancel); document.body.append(dialog);
+  dialog.append(heading,status,list,select,upload,folderLabel,cancel); document.body.append(dialog);
   return new Promise(resolve => {
     let current = '', finished = false;
     const uploadAbort = new AbortController();
@@ -1403,34 +1407,62 @@ async function hostedBrowse(kind, title) {
         }
       } catch(error) {status.textContent = error.message;}
     }
-    upload.onchange = async () => {
-      const file = upload.files[0]; if (!file) return;
-      upload.disabled = true;
+    async function uploadFiles(fileList, preserveFolders) {
+      const files = Array.from(fileList || []);
+      if (!files.length) return;
+      const allowed = new Set(['.tif','.tiff','.btf','.jpg','.jpeg','.png','.geojson','.onnx','.csv','.txt','.xml','.xmp']);
+      const selected = files.filter(file => allowed.has('.' + String(file.name).split('.').pop().toLowerCase()));
+      const skipped = files.length - selected.length;
+      if (!selected.length) { status.textContent = 'No supported files were found in the selection.'; return; }
+      const rootNames = new Set(selected.map(file => String(file.webkitRelativePath || file.name).split('/')[0]));
+      if (preserveFolders && rootNames.size !== 1) { status.textContent = 'Select one folder at a time so its folder structure remains unambiguous.'; return; }
+      upload.disabled = true; folderUpload.disabled = true;
+      const completed = [];
       try {
-        if (!file.size) throw new Error('Empty files cannot be uploaded.');
-        const digest = await hashUploadFile(file, percent => {status.textContent = 'Calculating SHA-256 ' + percent + '%';}, uploadAbort.signal);
-        if (finished) return;
-        const base = '/api/v1/uploads/chunked', key = 'solarpv.upload.' + digest + '.' + encodeURIComponent(file.name);
-        let session = null;
-        try {const id = localStorage.getItem(key); if (id) session = await api(base + '/' + encodeURIComponent(id) + '/status');} catch (_) {}
-        if (finished) return;
-        // A resumed session must describe the selected file, not just its content digest.
-        if (session && (session.filename !== file.name || session.total_size !== file.size)) session = null;
-        if (!session) {session = await post(base,{filename:file.name,total_size:file.size,sha256:digest,chunk_size:4*1024*1024,convert_to_cog:false}); try {localStorage.setItem(key,session.upload_id);} catch (_) {}}
-        if (finished) return;
-        const endpoint = base + '/' + encodeURIComponent(session.upload_id);
-        const received = new Set();
-        let offset = 0;
-        do {const page = await api(endpoint + '/status?' + qs({offset})); for (const index of page.received_chunks || []) received.add(index); offset = page.next_offset;} while (offset != null);
-        for (let i=0;i<session.chunk_count;i++) {
+        for (let index = 0; index < selected.length; index++) {
+          const file = selected[index], relativePath = preserveFolders ? String(file.webkitRelativePath || file.name) : file.name;
+          if (!file.size) { skipped++; continue; }
+          status.textContent = 'Preparing ' + (index + 1) + '/' + selected.length + ': ' + relativePath;
+          const digest = await hashUploadFile(file, percent => {status.textContent = 'Hashing ' + relativePath + ' · ' + percent + '%';}, uploadAbort.signal);
           if (finished) return;
-          if (!received.has(i)) await api(endpoint + '/' + i,{method:'PUT',body:file.slice(i*session.chunk_size,(i+1)*session.chunk_size),signal:uploadAbort.signal});
-          status.textContent = 'Uploading ' + Math.round((i+1)*100/session.chunk_count) + '%';
+          const base = '/api/v1/uploads/chunked', key = 'solarpv.upload.' + digest + '.' + encodeURIComponent(relativePath);
+          let session = null;
+          try {const id = localStorage.getItem(key); if (id) session = await api(base + '/' + encodeURIComponent(id) + '/status');} catch (_) {}
+          if (finished) return;
+          if (session && (session.filename !== file.name || session.total_size !== file.size || (session.relative_path || session.filename) !== relativePath)) session = null;
+          if (!session) {
+            session = await post(base,{filename:file.name,relative_path:relativePath,total_size:file.size,sha256:digest,chunk_size:4*1024*1024,convert_to_cog:false});
+            try {localStorage.setItem(key,session.upload_id);} catch (_) {}
+          }
+          if (finished) return;
+          const endpoint = base + '/' + encodeURIComponent(session.upload_id), received = new Set();
+          let offset = 0;
+          do {const page = await api(endpoint + '/status?' + qs({offset})); for (const chunk of page.received_chunks || []) received.add(chunk); offset = page.next_offset;} while (offset != null);
+          for (let chunk = 0; chunk < session.chunk_count; chunk++) {
+            if (finished) return;
+            if (!received.has(chunk)) await api(endpoint + '/' + chunk,{method:'PUT',body:file.slice(chunk*session.chunk_size,(chunk+1)*session.chunk_size),signal:uploadAbort.signal});
+            status.textContent = 'Uploading ' + (index + 1) + '/' + selected.length + ' · ' + relativePath + ' · ' + Math.round((chunk+1)*100/session.chunk_count) + '%';
+          }
+          if (finished) return;
+          const result = await post(endpoint + '/complete',{});
+          try {localStorage.removeItem(key);} catch (_) {}
+          completed.push(result);
         }
-        if (finished) return;
-        const result = await post(endpoint + '/complete',{}); try {localStorage.removeItem(key);} catch (_) {} finish(result.path);
-      } catch(error) {if (!finished) {status.textContent = error.message; upload.disabled = false;}}
-    };
+        if (!completed.length) throw new Error('No non-empty supported files were uploaded.');
+        const folderRoot = completed[0].folder_path || completed[0].path;
+        status.textContent = 'Uploaded ' + completed.length + ' file(s)' + (skipped ? '; skipped ' + skipped + ' unsupported/empty file(s).' : '.') +
+          (preserveFolders ? ' Folder structure preserved at ' + folderRoot : '');
+        if (preserveFolders) finish(folderRoot);
+        else if (completed.length === 1) finish(completed[0].path);
+        else { current = completed[0].path; await show(current.substring(0, current.lastIndexOf('/'))); }
+      } catch(error) {
+        if (!finished) status.textContent = error.message + ' Completed files remain available on the server; retry the remaining files.';
+      } finally {
+        upload.disabled = false; folderUpload.disabled = false;
+      }
+    }
+    upload.onchange = async () => { await uploadFiles(upload.files, false); upload.value = ''; };
+    folderUpload.onchange = async () => { await uploadFiles(folderUpload.files, true); folderUpload.value = ''; };
     dialog.showModal(); show();
   });
 }
