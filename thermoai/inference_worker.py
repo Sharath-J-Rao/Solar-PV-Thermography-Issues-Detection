@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import argparse
+import signal
+import threading
+import uuid
 import logging
 import os
 import re
@@ -174,12 +177,45 @@ def serve(runtime: Any, input_stream=None) -> int:
         _shutdown_runtime(runtime)
 
 
+def poll_persisted_jobs(runtime: Any, *, poll_seconds: float = 1.0,
+                        stop_event: threading.Event | None = None) -> int:
+    """Run claimed inference jobs independently of the ASGI/desktop process.
+
+    The deployment must share one *local* SQLite/application-data volume with
+    the API. This is not a multi-host remote-queue implementation.
+    """
+    if not 0.2 <= poll_seconds <= 60.0:
+        raise ValueError("Inference worker polling interval must be between 0.2 and 60 seconds.")
+    stop = stop_event if stop_event is not None else threading.Event()
+    store = runtime.state.store
+    owner = uuid.uuid4().hex
+    logging.info("Independent inference worker ready (pid=%s)", os.getpid())
+    try:
+        while not stop.is_set():
+            try:
+                job_id = store.claim_queued_worker_job("inference", owner)
+            except Exception:
+                logging.exception("Could not poll persisted inference queue")
+                stop.wait(poll_seconds)
+                continue
+            if job_id is None:
+                stop.wait(poll_seconds)
+                continue
+            # Failures are persisted by execute_one_job; no automatic replay.
+            execute_one_job(runtime, job_id, dispatch_owner=owner)
+        return 0
+    finally:
+        _shutdown_runtime(runtime)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Headless Solar PV inference worker")
     parser.add_argument("--database", required=True)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--job-id", help="Execute one persisted job and exit (compatibility mode)")
     mode.add_argument("--serve", action="store_true", help="Read job ids and optional owner tokens from stdin")
+    mode.add_argument("--poll-queue", action="store_true", help="Claim persisted jobs as an independent service")
+    parser.add_argument("--poll-seconds", type=float, default=1.0, help="Queue polling interval, 0.2–60 seconds")
     parser.add_argument("--dispatch-owner", help="Exact persisted dispatch owner for a claimed single job")
     args = parser.parse_args()
 
@@ -188,6 +224,14 @@ def main() -> int:
     runtime = create_inference_runtime(args.database)
     if args.serve:
         return serve(runtime)
+    if args.poll_queue:
+        stop = threading.Event()
+        # SIGTERM requests exit *after* the current job. Configure container
+        # stop_grace_period longer than the expected inference run.
+        if threading.current_thread() is threading.main_thread():
+            signal.signal(signal.SIGTERM, lambda _signum, _frame: stop.set())
+            signal.signal(signal.SIGINT, lambda _signum, _frame: stop.set())
+        return poll_persisted_jobs(runtime, poll_seconds=args.poll_seconds, stop_event=stop)
     try:
         return execute_one_job(runtime, args.job_id, dispatch_owner=args.dispatch_owner)
     finally:
