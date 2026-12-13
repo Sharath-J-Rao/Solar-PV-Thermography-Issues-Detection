@@ -3389,8 +3389,12 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
 
         threading.Thread(target=supervise_inference_worker, daemon=True,
                          name=f"inference-supervisor-{job_id[:8]}").start()
+        # The worker may claim, start, or even finish before this HTTP response
+        # is assembled; report the durable state rather than a stale queued default.
+        latest_job = store.get_job_status(job_id) or {}
         return {"job_id": job_id, "run_id": run_id, "project_id": project["id"], "model_id": model_id,
-                "worker_pid": process.pid, "status": "queued", "worker_mode": "persistent_headless",
+                "worker_pid": process.pid, "status": latest_job.get("status", "running"),
+                "phase": latest_job.get("phase"), "worker_mode": "persistent_headless",
                 "gsd_comparison": gsd_comparison}
 
     @app.get("/api/v1/detect/{job_id}/summary")
