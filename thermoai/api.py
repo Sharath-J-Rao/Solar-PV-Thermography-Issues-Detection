@@ -3292,8 +3292,11 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                                               lock=app.state.inference_worker_lock)
             app.state.inference_worker_channel = channel
 
+        dispatch_owner = uuid.uuid4().hex
         try:
-            process = channel.dispatch(job_id)
+            if not store.claim_worker_job(job_id, dispatch_owner, kind="inference"):
+                raise StoreError("Could not atomically claim this inference job; another accelerator job may be active.")
+            process = channel.dispatch(job_id, dispatch_owner=dispatch_owner)
             app.state.inference_worker_process = process
         except (OSError, BrokenPipeError) as exc:
             # A broken warm process is discarded. The active job is not silently
@@ -3302,7 +3305,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             if failed_worker is not None:
                 channel.discard(failed_worker)
             app.state.inference_worker_process = None
-            store.update_job(job_id, status="failed", phase="worker_start_failed",
+            store.update_job(job_id, dispatch_owner=dispatch_owner, status="failed", phase="worker_start_failed",
                              message="Could not dispatch the job to the persistent inference worker.",
                              error={"type": type(exc).__name__, "message": str(exc)})
             raise HTTPException(status_code=500, detail=f"Could not start/dispatch inference worker: {exc}") from exc
@@ -3320,7 +3323,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             channel.discard(process)
             app.state.inference_worker_process = None
             try:
-                store.update_job(job_id, status="failed", phase="worker_attach_failed",
+                store.update_job(job_id, dispatch_owner=dispatch_owner, status="failed", phase="worker_attach_failed",
                                  message="Could not attach the inference worker to its persistent job record.",
                                  error={"type": type(exc).__name__, "message": str(exc)})
             except Exception:
@@ -3331,7 +3334,13 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
 
         def supervise_inference_worker() -> None:
             try:
+                last_heartbeat = time.monotonic()
                 while True:
+                    if time.monotonic() - last_heartbeat >= 3.0:
+                        if not store.heartbeat_worker_claim(job_id, dispatch_owner):
+                            logging.warning("Inference worker claim was lost for job %s; supervisor stopped writing.", job_id)
+                            break
+                        last_heartbeat = time.monotonic()
                     latest = store.get_job_status(job_id)
                     if latest is None or latest.get("status") not in {"queued", "running"}:
                         break
@@ -3339,7 +3348,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                     if exit_code is not None:
                         cancelling = latest.get("phase") == "cancelling"
                         store.update_job(
-                            job_id, status="cancelled" if cancelling else "failed",
+                            job_id, dispatch_owner=dispatch_owner,
+                            status="cancelled" if cancelling else "failed",
                             phase="cancelled" if cancelling else "worker_exit",
                             message=("Inference worker exited after a cancellation request." if cancelling else
                                      f"Persistent inference worker exited unexpectedly with code {exit_code}."),
