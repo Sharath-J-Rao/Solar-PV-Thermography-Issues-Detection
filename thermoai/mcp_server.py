@@ -335,7 +335,8 @@ class SolarPVApiClient:
         )
 
     def request(self, method: str, path: str, *, payload: dict[str, Any] | None = None,
-                tool: str, resource_id: str | None = None, sensitive: bool = False) -> Any:
+                tool: str, resource_id: str | None = None, sensitive: bool = False,
+                metrics_run_name: str | None = None) -> Any:
         method = str(method or "").upper()
         if method not in {"GET", "POST", "DELETE"}:
             raise ValueError("Unsupported SolarPV API method.")
@@ -351,6 +352,10 @@ class SolarPVApiClient:
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
         url = self.base_url + path
+        if metrics_run_name is not None:
+            if method != 'GET' or path != '/api/v1/train/metrics':
+                raise ValueError('Metrics query is restricted to the historical metrics endpoint.')
+            url += '?' + urllib.parse.urlencode({'run_name': _safe_metrics_run_name(metrics_run_name)})
         request = urllib.request.Request(url, data=data, headers=headers, method=method.upper())
         if sensitive:
             self.audit.write(tool, "started", resource_id=resource_id)
@@ -398,6 +403,39 @@ def _select(value: Any, keys: tuple[str, ...]) -> dict[str, Any]:
     return result
 
 
+def _safe_metrics_run_name(value: str) -> str:
+    name = _bounded_text(value, "run_name", 160)
+    if name in {".", ".."} or any(char in name for char in '/\\:'):
+        raise ValueError("run_name must be a single training directory name.")
+    return name
+
+
+def _metric_numbers(value: Any) -> dict[str, Any]:
+    import math
+    if not isinstance(value, dict):
+        return {}
+    return {str(key)[:160]: number for key, number in list(value.items())[:128]
+            if isinstance(number, (int, float)) and not isinstance(number, bool)
+            and (not isinstance(number, float) or math.isfinite(number))}
+
+
+def _metrics_summary(value: Any, max_epochs: int = 100) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        return {}
+    result = _select(value, ("run_name", "epochs_recorded", "metrics_available"))
+    rows = value.get("rows")
+    if isinstance(rows, list):
+        result["rows"] = [_metric_numbers(row) for row in rows[-max_epochs:]]
+        result["rows_truncated"] = len(rows) > max_epochs
+    result["final"] = _metric_numbers(value.get("final"))
+    live = value.get("live_batch")
+    if isinstance(live, dict):
+        result["live_batch"] = _metric_numbers(live)
+        for key in ("losses", "learning_rates"):
+            result["live_batch"][key] = _metric_numbers(live.get(key))
+    return result
+
+
 class SolarPVMCPService:
     """Allowlisted MCP operations for the current SolarPV API contract."""
 
@@ -407,6 +445,28 @@ class SolarPVMCPService:
     def health(self) -> dict[str, Any]:
         payload = self.client.request("GET", "/api/v1/healthz", tool="health")
         return _select(payload, ("status", "version", "profile", "class_count", "storage"))
+
+    def list_training_runs(self) -> list[dict[str, Any]]:
+        payload = self.client.request("GET", "/api/v1/train/runs", tool="list_training_runs")
+        if not isinstance(payload, list):
+            raise MCPServiceError("SolarPV API returned an invalid training run list.")
+        return [_metrics_summary(item) for item in payload[:_MAX_LIST_ITEMS]]
+
+    def get_live_training_metrics(self) -> dict[str, Any]:
+        payload = self.client.request("GET", "/api/v1/train/live-metrics", tool="get_live_training_metrics")
+        if not isinstance(payload, dict):
+            raise MCPServiceError("SolarPV API returned invalid live metrics.")
+        result = _select(payload, ("status", "run_name", "progress_percent"))
+        result["metrics"] = _metrics_summary(payload.get("metrics"))
+        return result
+
+    def get_training_metrics(self, run_name: str, max_epochs: int = 100) -> dict[str, Any]:
+        name = _safe_metrics_run_name(run_name)
+        if not 1 <= max_epochs <= 100:
+            raise ValueError("max_epochs must be between 1 and 100.")
+        payload = self.client.request("GET", "/api/v1/train/metrics", tool="get_training_metrics",
+                                      metrics_run_name=name)
+        return _metrics_summary(payload, max_epochs)
 
     def list_projects(self) -> list[dict[str, Any]]:
         payload = self.client.request("GET", "/api/v1/projects", tool="list_projects")
@@ -694,6 +754,21 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
     def solarpv_health() -> dict[str, Any]:
         """Read the health/version contract of the configured SolarPV API."""
         return service.health()
+
+    @server.tool()
+    def solarpv_list_training_runs() -> list[dict[str, Any]]:
+        """List training runs and numeric final metrics without filesystem paths."""
+        return service.list_training_runs()
+
+    @server.tool()
+    def solarpv_get_live_training_metrics() -> dict[str, Any]:
+        """Read current training telemetry without changing the job."""
+        return service.get_live_training_metrics()
+
+    @server.tool()
+    def solarpv_get_training_metrics(run_name: str, max_epochs: int = 100) -> dict[str, Any]:
+        """Read up to 100 latest epochs from a selected training run."""
+        return service.get_training_metrics(run_name, max_epochs)
 
     @server.tool()
     def solarpv_list_projects() -> list[dict[str, Any]]:
