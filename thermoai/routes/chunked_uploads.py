@@ -722,6 +722,7 @@ def build_router(upload_root: str | Path) -> APIRouter:
         return {
             "upload_id": upload_id,
             "filename": manifest["filename"],
+            "relative_path": str(manifest.get("relative_path") or manifest["filename"]),
             "total_size": int(manifest["total_size"]),
             "chunk_size": int(manifest["chunk_size"]),
             "chunk_count": chunk_count,
@@ -943,7 +944,7 @@ def build_router(upload_root: str | Path) -> APIRouter:
                 if manifest.get("convert_to_cog"):
                     from ..cog import create_cloud_optimized_geotiff
                     cog_path = create_cloud_optimized_geotiff(
-                        destination, complete / f"{upload_id}_{Path(filename).stem}.cog.tif"
+                        destination, destination_parent / f"{upload_id}_{Path(filename).stem}.cog.tif"
                     )
                     result_path = cog_path
                 manifest["completed"] = True
