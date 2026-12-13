@@ -507,9 +507,15 @@ class ONNXRuntimeOBBAdapter:
         array = np.asarray(image)
         if array.ndim == 2:
             array = np.repeat(array[:, :, None], 3, axis=2)
-        if array.ndim != 3 or array.shape[2] < 3:
-            raise DetectorError(f"Expected an RGB image with 1 or 3 channels; got {array.shape}.")
-        array = array[:, :, :3]
+        elif array.ndim == 3 and array.shape[2] == 1:
+            array = np.repeat(array, 3, axis=2)
+        if array.ndim != 3 or array.shape[2] != 3:
+            raise DetectorError(
+                f"RGB model requires exactly three channels (or a grayscale input); got {array.shape}. "
+                "Multispectral inputs require an explicit model preprocessing profile."
+            )
+        if min(array.shape[:2]) <= 0:
+            raise DetectorError("ONNX image dimensions must be positive.")
         if array.dtype != np.uint8:
             raise DetectorError(
                 f"ONNX image input must already be normalized to uint8 RGB; got {array.dtype}. "

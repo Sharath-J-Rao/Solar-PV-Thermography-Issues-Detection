@@ -154,3 +154,5 @@ M-02 opt-in per-band normalization: high-bit-depth three-band rasters tagged SOL
 M-04 partial: wire existing InferenceConfig.class_agnostic_nms into orthomosaic deduplication. Default remains class-aware; opt-in cross-class suppression uses IoU only and never merges cross-class evidence. Raw-frame consensus unchanged. API/UI exposure and remaining M-04 channel/grayscale work pending. No tests run.
 
 M-04 grayscale duplication: single and folder Make Dataset requests now default create_grayscale_mirror=false; explicit API opt-in preserves prior mirror generation. Existing datasets untouched. UI opt-in and disk budgeting for explicitly requested mirrors pending. No tests run.
+
+M-04 ONNX safety: RGB letterbox accepts actual HWC single-channel grayscale, rejects empty images and extra channels rather than silently discarding spectral data. Existing RGB model contract unchanged. Direct RGBA callers must explicitly convert to RGB. Full multispectral tensor preprocessing and modality-aware model support pending; no tests run.
