@@ -2185,9 +2185,9 @@ async function monitorTrainingJob(jobId, opts = {}) {
             option.textContent = liveState.run_name + ' · live';
             select.add(option);
           }
-          select.value = liveState.run_name;
+          if (!select.value) select.value = liveState.run_name;
         }
-        if (liveState.metrics) {
+        if (liveState.metrics && $('metricsRunSelect').value === liveState.run_name) {
           const sig = metricsSignature(liveState.metrics, liveState);
           if (forceRender || sig !== lastMetricsSig) {
             lastMetricsSig = sig;
@@ -2249,7 +2249,7 @@ async function monitorTrainingJob(jobId, opts = {}) {
     if (res.status === 'cancelled') {
       tlog('Training cancelled safely. Partial checkpoint remains in the run folder; it was not promoted as a model release.', 'warn');
       trainState('Cancelled', 's-warn'); toast('Training cancelled safely', 'warn');
-      if (res.partial_metrics) renderTrainingMetrics(res.partial_metrics, {status: 'cancelled', run_dir: res.run_dir});
+      if (res.partial_metrics && $('metricsRunSelect').value === res.partial_metrics.run_name) renderTrainingMetrics(res.partial_metrics, {status: 'cancelled', run_dir: res.run_dir});
       await loadTrainingRuns();
       return;
     }
@@ -2263,7 +2263,7 @@ async function monitorTrainingJob(jobId, opts = {}) {
     } else if (res.cache_cleanup && res.cache_cleanup.enabled && res.cache_cleanup.reason) {
       toast('Temporary dataset cache cleanup could not finish: ' + res.cache_cleanup.reason, 'warn', 9000);
     }
-    if (res.metrics) renderTrainingMetrics(res.metrics, {status: 'completed', run_dir: res.run});
+    if (res.metrics && $('metricsRunSelect').value === res.metrics.run_name) renderTrainingMetrics(res.metrics, {status: 'completed', run_dir: res.run});
     await loadTrainingRuns();
   } catch (e) {
     let latestMetricsSummary = '';
@@ -2271,7 +2271,7 @@ async function monitorTrainingJob(jobId, opts = {}) {
       const last = await api('/api/v1/train/live-metrics');
       if (!startMessageWritten && last.started_utc) { tlog('Training started.'); startMessageWritten = true; }
       if (last.metrics) {
-        renderTrainingMetrics(last.metrics, last);
+        if ($('metricsRunSelect').value === last.run_name) renderTrainingMetrics(last.metrics, last);
         const latest = formatFinalTrainingMetrics(last.metrics.final || {});
         if (latest !== 'final validation metrics were not recorded') latestMetricsSummary = ' · latest recorded ' + latest;
       }
