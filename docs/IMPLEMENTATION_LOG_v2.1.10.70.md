@@ -336,3 +336,10 @@ Same-version source refresh now stages and replaces the versioned application so
 
 ### Connected-component regression follow-up
 Windows restore: maintenance route connections now explicitly close (06fbfef); WAL checkpoint precedes rollback snapshot (83bd771). Docker acceptance rediscovers the published port after restart (22fece6). Cryptography constraint updated (94a04a2). Latest full run before these fixes still failed Windows restore, Docker acceptance and dependency audits. New run unverified. Remaining Section 7 consolidation and Torch/Pillow/filelock compatibility are open.
+
+
+## 2026-12-14 — v2.1.10.71 security, Windows cleanup, and CI source-archive fixes
+- Fixed Windows ASGI harness application logging handle lifetime: temporary process-specific handlers are closed before Windows removes test application data (59c55ae).
+- Updated package requirements to patched Pillow 13+, filelock 4.3+ and PyTorch 2.14.1, with minimum Python 3.11; PyTorch official CPU/cu126/cu130 indexes are retained and unavailable cu128 selection removed.
+- Windows launch and training/localization/ONNX/MCP/vector installers now use 2.1.10.71 and PyTorch 2.14.1 checks, with a bumped runtime-install marker and Python discovery requiring 3.11+. Existing data/model directories are unchanged; existing Python 3.10 private venvs require manual replacement rather than destructive automatic migration.
+- Security and CI workflows use Python 3.11+, with package artifact SolarPV_v2.1.10.71.zip contingent on required test, Docker and quality jobs. Pending: verify actual latest CI results, installer/DirectML availability, BigTIFF metadata and complete Section 7 source audit. No suppressed or bypassed security results.
