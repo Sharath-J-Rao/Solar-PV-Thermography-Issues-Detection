@@ -23,8 +23,8 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    tmpfs:
-      - /tmp:size=256m,mode=1777
+    # Leave /tmp on the container filesystem (disk-backed), not a 256 MiB RAM tmpfs.
+    # Upload staging and persistent application data are stored separately in /data.
 
 volumes:
   solarpv_data:
