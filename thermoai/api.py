@@ -3296,7 +3296,19 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         try:
             if not store.claim_worker_job(job_id, dispatch_owner, kind="inference"):
                 raise HTTPException(status_code=409, detail="Could not atomically claim this inference job; another accelerator job may be active.")
-            process = channel.dispatch(job_id, dispatch_owner=dispatch_owner)
+            def attach_before_dispatch(worker_process: Any) -> None:
+                # Persist the PID and creation identity before the command reaches
+                # the warm worker, closing the API-crash window between dispatch and attach.
+                store.attach_worker_process(
+                    job_id, "inference_process", worker_process.pid,
+                    process_identity_for_pid(worker_process.pid),
+                    metadata={"worker_log": str(worker_log_path), "worker_mode": "persistent_headless",
+                              "cancel_file": str(app_home / "cache" / "inference_workers" / f"{job_id}.cancel")},
+                    dispatch_owner=dispatch_owner,
+                )
+
+            process = channel.dispatch(job_id, dispatch_owner=dispatch_owner,
+                                       before_send=attach_before_dispatch)
             app.state.inference_worker_process = process
         except (OSError, BrokenPipeError, WorkerDispatchError) as exc:
             # A broken warm process is discarded. The active job is not silently
@@ -3310,26 +3322,6 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                              error={"type": type(exc).__name__, "message": str(exc)})
             raise HTTPException(status_code=500, detail=f"Could not start/dispatch inference worker: {exc}") from exc
 
-        try:
-            store.attach_worker_process(
-                job_id, "inference_process", process.pid, process_identity_for_pid(process.pid),
-                metadata={"worker_log": str(worker_log_path), "worker_mode": "persistent_headless",
-                          "cancel_file": str(app_home / "cache" / "inference_workers" / f"{job_id}.cancel")},
-                dispatch_owner=dispatch_owner,
-            )
-        except Exception as exc:
-            # Do not leave a command running when its persistent process cannot be
-            # durably identified in SQLite; terminate and let the next request start
-            # a fresh worker after this job is marked failed.
-            channel.discard(process)
-            app.state.inference_worker_process = None
-            try:
-                store.update_job(job_id, dispatch_owner=dispatch_owner, status="failed", phase="worker_attach_failed",
-                                 message="Could not attach the inference worker to its persistent job record.",
-                                 error={"type": type(exc).__name__, "message": str(exc)})
-            except Exception:
-                logging.exception("Could not persist inference worker attachment failure for %s", job_id)
-            raise HTTPException(status_code=500, detail="Could not attach the inference worker to its job record.") from exc
         with app.state.inference_processes_lock:
             app.state.inference_processes[job_id] = process
 
