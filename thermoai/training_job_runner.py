@@ -894,7 +894,7 @@ def execute_training_job(
             logging.exception("Could not persist failed training job %s", training_job_id)
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     finally:
-        if getattr(app.state, "active_training_job_id", None) == training_job_id:
+        if services.active_training_job_id == training_job_id:
             services.active_training_job_id = None
         if services.training_run_lock.locked():
             services.training_run_lock.release()
