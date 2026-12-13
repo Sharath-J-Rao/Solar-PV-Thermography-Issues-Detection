@@ -8,8 +8,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-TORCH_VERSION = "2.9.1"
-CUDA_INDEXES = ((13, 0, "cu130"), (12, 8, "cu128"), (12, 6, "cu126"))
+TORCH_VERSION = "2.14.1"
+CUDA_INDEXES = ((13, 0, "cu130"), (12, 6, "cu126"))
 
 
 def choose_index(nvidia_smi_output: str | None) -> tuple[str, str]:
