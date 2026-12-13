@@ -1,6 +1,7 @@
 """Write geospatial sidecars for training PNG tiles without changing their pixels."""
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any
 from xml.etree import ElementTree as ET
@@ -30,16 +31,22 @@ def write_png_georeference(image_path: str | Path, source_transform: Any, crs: s
             tile_transform.c + 0.5 * tile_transform.a + 0.5 * tile_transform.b,
             tile_transform.f + 0.5 * tile_transform.d + 0.5 * tile_transform.e,
         )
-        image = Path(image_path)
-        image.with_suffix('.pgw').write_text(''.join(f'{v:.15g}\n' for v in values), encoding='ascii')
+        # Validate all metadata before creating any sidecar.
+        if not all(math.isfinite(v) for v in values) or tile_transform.determinant == 0:
+            raise ValueError('Invalid or singular tile affine transform')
         parsed = CRS.from_user_input(crs)
         wkt = parsed.to_wkt()
+        image = Path(image_path)
+        image.with_suffix('.pgw').write_text(''.join(f'{v:.15g}\n' for v in values), encoding='ascii')
         image.with_suffix('.prj').write_text(wkt, encoding='utf-8')
 
         # PAM is the GDAL-standard metadata sidecar for raster formats such as PNG that
         # do not store georeferencing internally. GDAL GeoTransform order is c, a, b, f, d, e.
         pam = ET.Element('PAMDataset')
-        srs = ET.SubElement(pam, 'SRS', {'dataAxisToSRSAxisMapping': '1,2'})
+        axes = parsed.axis_info
+        # Raster coordinates use x/y order even for latitude-first geographic CRS.
+        mapping = '2,1' if len(axes) >= 2 and axes[0].direction.lower() in {'north', 'south'} and axes[1].direction.lower() in {'east', 'west'} else '1,2'
+        srs = ET.SubElement(pam, 'SRS', {'dataAxisToSRSAxisMapping': mapping})
         srs.text = wkt
         geotransform = ET.SubElement(pam, 'GeoTransform')
         geotransform.text = ','.join(f'{value:.15g}' for value in (
