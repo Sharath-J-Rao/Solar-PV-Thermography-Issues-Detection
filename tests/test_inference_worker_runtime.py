@@ -11,16 +11,15 @@ from thermoai.worker_runtime import create_inference_runtime
 from thermoai.worker_host import HeadlessWorkerHost
 
 
-def test_framework_free_worker_host_accepts_route_decorators_without_registering_routes():
+def test_framework_free_worker_host_exposes_state_without_http_methods():
     host = HeadlessWorkerHost("test")
-
-    @host.get("/ignored")
-    def handler():
-        return "ok"
+    host.state.example = "ok"
 
     assert host.version == "test"
-    assert handler() == "ok"
-    assert host.include_router(object()) is None
+    assert host.state.example == "ok"
+    for name in ("get", "post", "put", "patch", "delete", "options", "head",
+                 "middleware", "on_event", "include_router"):
+        assert not hasattr(host, name)
 
 
 def test_headless_worker_runtime_does_not_construct_fastapi_or_routes(tmp_path):
