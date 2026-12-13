@@ -3490,11 +3490,14 @@ function ntDraw() {
     const sx = ntCanvas.width / 2 + (x * span - NT.centerX) * NT.scale;
     const sy = ntCanvas.height / 2 + (y * span - NT.centerY) * NT.scale;
     const size = span * NT.scale, cached = NT.cache.get(key);
+    if (cached) { NT.cache.delete(key); NT.cache.set(key, cached); }
     if (cached && cached.image && cached.loaded) ntContext.drawImage(cached.image, sx, sy, size, size);
     else if (!cached) {
-      const image = new Image(); NT.cache.set(key, {image, loaded: false});
-      image.onload = () => { const item = NT.cache.get(key); if (item) item.loaded = true; ntQueueDraw(); };
-      image.onerror = () => { NT.cache.set(key, {image: null, loaded: false, failed: true}); };
+      const image = new Image(), entry = {image, loaded: false};
+      NT.cache.set(key, entry);
+      while (NT.cache.size > 384) NT.cache.delete(NT.cache.keys().next().value);
+      image.onload = () => { if (!NT.open || NT.cache.get(key) !== entry) return; entry.loaded = true; ntQueueDraw(); };
+      image.onerror = () => { if (NT.open && NT.cache.get(key) === entry) { entry.image = null; entry.failed = true; } };
       loadProtectedImage(image, '/api/v1/runs/' + encodeURIComponent(D.runId) + '/tiles/' + encodeURIComponent(info.asset_id) + '/' + z + '/' + x + '/' + y + '.png');
       queued += 1;
     }
@@ -3586,7 +3589,7 @@ async function ntEndPointer() {
 }
 ntCanvas.addEventListener('pointerup', ntEndPointer);
 ntCanvas.addEventListener('pointercancel', ntEndPointer);
-$('nativeTileDialog').addEventListener('close', () => { NT.open = false; NT.pointer = null; });
+$('nativeTileDialog').addEventListener('close', () => { NT.open = false; NT.pointer = null; NT.cache.clear(); NT.info = null; });
 window.addEventListener('resize', ntResize);
 
 function drawDetect() {

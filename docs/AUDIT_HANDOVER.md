@@ -60,3 +60,5 @@ F-02 partial implementation: hosted root-confined server picker and resumable Ge
 F-02 follow-up: removed browser 256 MiB cap using incremental SHA-256 in 4 MiB slices; server quotas still apply. No new dependency. Hash correctness and large-file throughput not runtime-tested. Non-TIFF and raw-folder uploads remain pending.
 
 F-02 follow-up: chunked upload supports JPEG/PNG, GeoJSON and ONNX with format-specific completion checks; TIFF-only COG conversion retained. PT uploads deliberately not enabled because untrusted PyTorch checkpoints can execute code when loaded; ONNX validation requires installed onnx package. Folder grouping and calibration sidecars remain pending. No runtime tests executed.
+
+F-03 implemented: native tile viewer 384-entry LRU cache, stale callback identity guards, cache release on modal close. Runtime tests not run. F-02 and B-16 remain partial; next easy item F-06.
