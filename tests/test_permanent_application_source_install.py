@@ -30,7 +30,13 @@ def test_optional_installers_share_permanent_non_editable_application_source() -
         content = (ROOT / filename).read_text(encoding="utf-8")
         assert "Install_Application_Source.ps1" in content, filename
         assert 'pip install -e "%APP_ROOT%[' not in content, filename
-        assert 'pip install --upgrade "%APP_DIR%[' in content, filename
+        if filename.startswith("Install_ONNX_"):
+            assert 'pip install "%APP_DIR%[' in content, filename
+            assert 'pip download --only-binary=:all:' in content, filename
+            assert content.index("pip download") < content.index("pip uninstall"), filename
+            assert "ORT_ROLLBACK_DIR" in content, filename
+        else:
+            assert 'pip install --upgrade "%APP_DIR%[' in content, filename
         assert 'set "PYTHONPATH=%APP_DIR%"' in content, filename
 
 
