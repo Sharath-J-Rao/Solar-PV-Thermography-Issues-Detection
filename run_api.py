@@ -183,6 +183,10 @@ def main() -> None:
         from thermoai.api import create_app
         app = create_app(data_root / "app.sqlite3")
         server_socket = _bind_hosted_socket(port)
+        # Local browser and remote clients share the same authenticated backend.
+        if os.environ.get("SOLARPV_OPEN_LOCAL_UI", "").strip().casefold() in {"1", "true", "yes"}:
+            threading.Thread(target=_open_browser_after_health, args=(port,),
+                             name="hosted-local-ui-opener", daemon=True).start()
         try:
             server = uvicorn.Server(uvicorn.Config(
                 app, host="0.0.0.0", port=port, log_level="info",

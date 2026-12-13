@@ -316,7 +316,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             if request_host not in allowed_hosts:
                 return Response(content='{"detail":"This application accepts local requests only."}',
                                 status_code=400, media_type="application/json")
-        elif request_host not in hosted_allowed_hosts:
+        elif request_host not in hosted_allowed_hosts and request_host not in {"127.0.0.1", "localhost", "::1"}:
             return Response(content='{"detail":"Host is not allowed by hosted deployment configuration."}',
                             status_code=400, media_type="application/json")
 
