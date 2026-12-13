@@ -50,6 +50,10 @@ def execute_one_job(runtime: Any, job_id: str) -> int:
     cancel_path: Path | None = None
     store = runtime.state.store
     try:
+        item = store.get_job(job_id)
+        if item and (item.get("progress") or {}).get("dispatch_owner"):
+            logging.error("Legacy worker cannot execute independently claimed job %s", job_id)
+            return 2
         cancel_path = _get_cancel_path(runtime, job_id)
         executor = getattr(runtime.state, "execute_persisted_inference_job", None)
         if not callable(executor):
@@ -83,7 +87,8 @@ def execute_one_job(runtime: Any, job_id: str) -> int:
             from .inference import InferenceCancelled
 
             item = store.get_job(job_id)
-            if item and item.get("status") in {"queued", "running", "cancelling"}:
+            if (item and not (item.get("progress") or {}).get("dispatch_owner")
+                    and item.get("status") in {"queued", "running", "cancelling"}):
                 cancel_requested = bool(cancel_path and cancel_path.is_file())
                 cancelled = cancel_requested and isinstance(exc, (KeyboardInterrupt, InferenceCancelled))
                 store.update_job(
