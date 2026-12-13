@@ -1,10 +1,10 @@
 @echo off
 setlocal EnableExtensions
-title Install Solar PV Thermography Advanced Localization Components v2.1.10.70
+title Install Solar PV Thermography Advanced Localization Components v2.1.10.71
 for %%I in ("%~dp0.") do set "APP_ROOT=%%~fI"
 cd /d "%APP_ROOT%"
 set "STATE_DIR=%LOCALAPPDATA%\SolarPV_Thermography_AI"
-set "APP_VERSION=2.1.10.70"
+set "APP_VERSION=2.1.10.71"
 set "VERSION_STATE_DIR=%STATE_DIR%\versions\%APP_VERSION%"
 set "STATE_FILE=%VERSION_STATE_DIR%\installation_path.txt"
 set "LEGACY_STATE_FILE=%STATE_DIR%\installation_path.txt"
@@ -41,7 +41,7 @@ cd /d "%APP_DIR%"
 echo Installing optional LightGlue/ALIKED and PyCOLMAP localization support.
 echo Existing base inference remains available; SIFT is still the first registration engine.
 echo The installer preserves an existing PyTorch installation when present.
-"%PYTHON%" -c "import torch; assert torch.__version__.split('+')[0]=='2.9.1'; print('Using existing PyTorch',torch.__version__)" >nul 2>nul
+"%PYTHON%" -c "import torch; assert torch.__version__.split('+')[0]=='2.14.1'; print('Using existing PyTorch',torch.__version__)" >nul 2>nul
 if errorlevel 1 goto :install_torch
 
 goto :install_pycolmap
