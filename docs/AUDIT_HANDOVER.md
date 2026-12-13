@@ -120,3 +120,5 @@ M-01 legacy dataset compatibility: exact v1 ordered names accepted in virtual tr
 M-01 checkpoint compatibility: training job runner accepts exact archived v1 checkpoint names for fine-tuning against exact current v2 dataset names. Rejects cross-taxonomy optimizer resume and all other mismatches. User confirmed index 33 was unused placeholder, not an actual defect. Adapter-level validation and inference gates still need inspection; runtime untested.
 
 M-01 adapter compatibility: explicit allow_legacy_finetune keyword permits exact v1 checkpoint mapping only against canonical v2; training runner enables it only for FineTune, never ResumeFromLast or inference. Existing strict default retained. No tests run; next inspect inference/export and API validation.
+
+M-01 ONNX safety: sidecar presence alone no longer authorizes inference without embedded names; requires validated sidecar class map or matching taxonomy checksum. Prevents unknown legacy index 33 from being interpreted as CB Offline. Legacy inference dispatch remains pending. No tests run.

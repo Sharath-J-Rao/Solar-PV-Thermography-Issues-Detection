@@ -424,8 +424,11 @@ class ONNXRuntimeOBBAdapter:
             expected = [self.class_map.model_by_index[i]["name"] for i in sorted(self.class_map.model_by_index)]
             if ordered != expected:
                 raise DetectorError("ONNX embedded class names/order do not match the configured class taxonomy.")
-        elif not sidecar:
-            raise DetectorError("ONNX model has neither embedded class names nor an application metadata sidecar.")
+        elif not sidecar.get("class_map") and sidecar.get("class_map_hash") != self.class_map.hash:
+            raise DetectorError(
+                "ONNX model lacks verified class mapping metadata. Re-export the checkpoint "
+                "with its class names or matching taxonomy checksum."
+            )
         size_value = sidecar.get("input_size_hw") or internal.get("imgsz")
         if size_value is not None:
             size_value = self._literal(size_value, "imgsz")
