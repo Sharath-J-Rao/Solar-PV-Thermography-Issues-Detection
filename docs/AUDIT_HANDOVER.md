@@ -124,3 +124,5 @@ M-01 adapter compatibility: explicit allow_legacy_finetune keyword permits exact
 M-01 ONNX safety: sidecar presence alone no longer authorizes inference without embedded names; requires validated sidecar class map or matching taxonomy checksum. Prevents unknown legacy index 33 from being interpreted as CB Offline. Legacy inference dispatch remains pending. No tests run.
 
 M-01 legacy PT inference partial: exact v1 checkpoint names accepted against canonical v2 only; suppress unused index 33 in predict_batch; other indices unchanged. Direct adapter training rejects legacy optimizer resume. Existing runner fine-tune check retained. Export and model registry callers must still preserve actual checkpoint taxonomy; ONNX compatibility pending. No tests run.
+
+M-01 ONNX legacy inference: recognize exact archived names/hash, reject conflicting embedded/sidecar taxonomy, suppress legacy index 33 before returning detections. Current models unchanged. Export metadata and registry lineage remain pending. No tests run.

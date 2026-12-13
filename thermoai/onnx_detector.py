@@ -373,10 +373,17 @@ class ONNXRuntimeOBBAdapter:
             if sidecar_map:
                 sidecar_names = [str(item.get("name", "")) for item in sorted(sidecar_map, key=lambda item: int(item.get("index", -1)))]
                 expected_names = [self.class_map.model_by_index[i]["name"] for i in sorted(self.class_map.model_by_index)]
-                if sidecar_names != expected_names:
+                legacy_names = [self._legacy_map.model_by_index[i]["name"] for i in range(len(self._legacy_map.model_by_index))]
+                if sidecar_names == legacy_names:
+                    self._legacy_unused_index = True
+                elif sidecar_names != expected_names:
                     raise DetectorError("ONNX sidecar class names/order do not match the configured 41-class taxonomy.")
             expected_map_hash = str(sidecar.get("class_map_hash") or "").strip()
-            if expected_map_hash and expected_map_hash != self.class_map.hash:
+            if expected_map_hash == self._legacy_map.hash:
+                if sidecar_map and not self._legacy_unused_index:
+                    raise DetectorError("ONNX sidecar taxonomy names and hash conflict.")
+                self._legacy_unused_index = True
+            elif expected_map_hash and (expected_map_hash != self.class_map.hash or self._legacy_unused_index):
                 raise DetectorError("ONNX sidecar class-map hash does not match the configured 41-class taxonomy.")
             class_count = len(self.class_map.model_by_index)
             for field in ("class_count", "num_classes"):
@@ -386,7 +393,9 @@ class ONNXRuntimeOBBAdapter:
         return {**internal, **sidecar, "_internal": internal, "_sidecar": sidecar}
 
     def load(self) -> ProviderSelection:
-        from .config import validate_class_names
+        from .config import validate_class_names, load_class_map, DEFAULT_CLASSES_PATH
+        self._legacy_unused_index = False
+        self._legacy_map = load_class_map(DEFAULT_CLASSES_PATH.with_name('classes_v1.json'))
         validate_class_names(
             [self.class_map.model_by_index[i]["name"] for i in sorted(self.class_map.model_by_index)],
             source="ONNX adapter class map",
@@ -422,9 +431,14 @@ class ONNXRuntimeOBBAdapter:
             else:
                 raise DetectorError("ONNX metadata 'names' must be a list or index mapping matching the configured taxonomy.")
             expected = [self.class_map.model_by_index[i]["name"] for i in sorted(self.class_map.model_by_index)]
-            if ordered != expected:
+            legacy_names = [self._legacy_map.model_by_index[i]["name"] for i in range(len(self._legacy_map.model_by_index))]
+            if ordered == legacy_names:
+                if sidecar.get("class_map_hash") == self.class_map.hash or (sidecar.get("class_map") and not self._legacy_unused_index):
+                    raise DetectorError("ONNX embedded and sidecar taxonomy conflict.")
+                self._legacy_unused_index = True
+            elif ordered != expected or self._legacy_unused_index:
                 raise DetectorError("ONNX embedded class names/order do not match the configured class taxonomy.")
-        elif not sidecar.get("class_map") and sidecar.get("class_map_hash") != self.class_map.hash:
+        elif not sidecar.get("class_map") and sidecar.get("class_map_hash") not in (self.class_map.hash, self._legacy_map.hash):
             raise DetectorError(
                 "ONNX model lacks verified class mapping metadata. Re-export the checkpoint "
                 "with its class names or matching taxonomy checksum."
@@ -577,7 +591,7 @@ class ONNXRuntimeOBBAdapter:
                             polygon=polygon, confidence=float(detection.confidence),
                             class_index=int(detection.class_index),
                         ))
-                detections = restored
+                detections = [d for d in restored if not self._legacy_unused_index or int(d.class_index) != 33]
                 if len(detections) > self.max_det:
                     detections = sorted(detections, key=lambda item: item.confidence, reverse=True)[:self.max_det]
                 results.append(detections)
