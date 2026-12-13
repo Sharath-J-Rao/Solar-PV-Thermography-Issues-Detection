@@ -435,6 +435,25 @@ def _render_annotated_image(
             f"({info.width} x {info.height} pixels): JPEG supports at most 65,500 "
             "pixels per dimension. Use smaller source images; the original is unchanged."
         )
+    # Full-frame annotation simultaneously holds decoded source pixels, validity
+    # masks, uint8 RGB pixels and a Pillow canvas. Bound this peak allocation before
+    # opening metadata or asking GDAL for the full image; this is an explicit safety
+    # limit, not a lossy resize, and leaves the source/OBB coordinates untouched.
+    try:
+        import numpy as np
+        source_bytes_per_pixel = sum(int(np.dtype(dtype).itemsize) for dtype in info.dtypes)
+    except (ImportError, TypeError, ValueError):
+        source_bytes_per_pixel = max(1, len(info.dtypes)) * 8
+    pixel_count = int(info.width) * int(info.height)
+    estimated_working_bytes = pixel_count * (source_bytes_per_pixel + 1 + 3 + 3 + 4)
+    max_working_bytes = 512 * 1024 * 1024
+    if estimated_working_bytes > max_working_bytes:
+        estimated_gib = estimated_working_bytes / (1024 ** 3)
+        raise ExportError(
+            f"Cannot safely render {source_path.name} as one full-resolution annotated JPEG: "
+            f"the estimated working set is {estimated_gib:.2f} GiB, above the 512 MiB "
+            "per-image export budget. Export a smaller source image; the original is unchanged."
+        )
     source_metadata = _read_embedded_image_metadata(source_path)
 
     # Use the same asset-wide range and palette conversion as inference; do not
