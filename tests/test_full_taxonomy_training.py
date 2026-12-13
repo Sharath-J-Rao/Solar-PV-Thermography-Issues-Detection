@@ -353,7 +353,7 @@ def test_make_dataset_retains_all_four_corner_tiles_for_module_level_issues(tmp_
 
     assert result["tiles_written"] == 1
     assert result["tiles_omitted_due_to_partial_issues"] == 0
-    assert result["features_without_complete_tile"] == []
+    assert result["features_without_any_complete_tile"] == []
     assert len(rows) == 4
     assert set(tile["feature_ids"]) == {"corner-tl", "corner-tr", "corner-bl", "corner-br"}
     assert {int(row[0]) for row in rows} == {1, 8, 18, 35}
