@@ -1355,7 +1355,8 @@ async function hostedBrowse(kind, title) {
   dialog.append(heading,status,list,select,upload,cancel); document.body.append(dialog);
   return new Promise(resolve => {
     let current = '', finished = false;
-    const finish = path => { if (finished) return; finished = true; dialog.close(); dialog.remove(); resolve({path}); };
+    const uploadAbort = new AbortController();
+    const finish = path => { if (finished) return; finished = true; uploadAbort.abort(); dialog.close(); dialog.remove(); resolve({path}); };
     cancel.onclick = () => finish(''); dialog.oncancel = event => {event.preventDefault(); finish('');};
     select.onclick = () => finish(current);
     async function show(path = '') {
@@ -1375,6 +1376,7 @@ async function hostedBrowse(kind, title) {
       try {
         if (!file.size) throw new Error('Empty files cannot be uploaded.');
         const digest = await hashUploadFile(file, percent => {status.textContent = 'Calculating SHA-256 ' + percent + '%';});
+        if (finished) return;
         const base = '/api/v1/uploads/chunked', key = 'solarpv.upload.' + digest;
         let session = null;
         try {const id = localStorage.getItem(key); if (id) session = await api(base + '/' + encodeURIComponent(id) + '/status');} catch (_) {}
@@ -1384,9 +1386,11 @@ async function hostedBrowse(kind, title) {
         let offset = 0;
         do {const page = await api(endpoint + '/status?' + qs({offset})); for (const index of page.received_chunks || []) received.add(index); offset = page.next_offset;} while (offset != null);
         for (let i=0;i<session.chunk_count;i++) {
-          if (!received.has(i)) await api(endpoint + '/' + i,{method:'PUT',body:file.slice(i*session.chunk_size,(i+1)*session.chunk_size)});
+          if (finished) return;
+          if (!received.has(i)) await api(endpoint + '/' + i,{method:'PUT',body:file.slice(i*session.chunk_size,(i+1)*session.chunk_size),signal:uploadAbort.signal});
           status.textContent = 'Uploading ' + Math.round((i+1)*100/session.chunk_count) + '%';
         }
+        if (finished) return;
         const result = await post(endpoint + '/complete',{}); localStorage.removeItem(key); finish(result.path);
       } catch(error) {status.textContent = error.message; upload.disabled = false;}
     };
