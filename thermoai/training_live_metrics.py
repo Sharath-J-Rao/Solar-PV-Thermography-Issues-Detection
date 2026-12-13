@@ -13,7 +13,7 @@ from .filesystem import is_link_or_reparse_point
 
 
 def _plain_numbers(value: Any) -> list[float]:
-    """Convert tensor/list/scalar values into finite JSON-safe floats."""
+    """Convert tensor/list/scalar values while preserving invalid-value positions."""
     if hasattr(value, "detach"):
         value = value.detach()
     if hasattr(value, "cpu"):
@@ -60,8 +60,11 @@ def write_live_batch_metrics(trainer: Any, run_dir: str | Path | None = None) ->
         raise OSError("Live training metrics file cannot be a link or reparse point.")
 
     epoch = max(1, int(getattr(trainer, "epoch", 0) or 0) + 1)
-    batch = max(0, int(getattr(trainer, "batch_i", -1) or 0) + 1)
+    batch_index = getattr(trainer, "batch_i", None)
+    batch = max(0, int(batch_index) + 1) if batch_index is not None else 0
     batches = max(0, int(getattr(trainer, "nb", 0) or 0))
+    if batches:
+        batch = min(batch, batches)
     epochs = max(0, int(getattr(trainer, "epochs", 0) or 0))
     losses = _named_values(getattr(trainer, "loss_names", None), getattr(trainer, "tloss", None), "loss")
     if not losses:
@@ -76,7 +79,7 @@ def write_live_batch_metrics(trainer: Any, run_dir: str | Path | None = None) ->
         "epochs": epochs,
         "batch": batch,
         "batches": batches,
-        "progress_percent": round((batch / batches) * 100.0, 2) if batches else None,
+        "progress_percent": round((batch / batches) * 100.0, 2) if batches and batch else None,
         "losses": losses,
         "learning_rates": learning_rates,
         "updated_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
