@@ -2604,6 +2604,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
 
     @app.post("/api/v1/browse")
     def browse_path(request: BrowseRequest) -> dict[str, str]:
+        if deploy_mode == "hosted":
+            raise HTTPException(status_code=403, detail="Native file dialogs are disabled in hosted mode.")
         start = request.initial_dir if request.initial_dir and Path(request.initial_dir).is_dir() else ""
         try:
             return {"path": run_native_dialog(request.kind, request.title, start)}
@@ -2626,6 +2628,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
     @app.post("/api/v1/system/folder-path")
     def change_application_folder_path(request: ChangeFolderRequest) -> dict[str, Any]:
         """Save a manually entered data/environment path for the next launch."""
+        if deploy_mode == "hosted":
+            raise HTTPException(status_code=403, detail="Application folder changes are disabled in hosted mode.")
         selected = request.path.strip()
         if not selected:
             raise HTTPException(status_code=422, detail="Enter an application folder path")
@@ -3672,6 +3676,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         try:
             request_record = job.get("request") or {}
             module_dimension_metadata = {
+                "runtime_provider": (job.get("progress") or {}).get("runtime_provider", "unknown"),
                 "module_dimensions_enabled": bool(request_record.get("use_module_dimensions", False)),
                 "multiple_module_dimensions": bool(request_record.get("multiple_module_dimensions", False)),
                 "module_dimensions": request_record.get("module_dimensions", []) or [],

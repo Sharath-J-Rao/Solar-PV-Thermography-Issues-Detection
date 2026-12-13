@@ -29,11 +29,7 @@
       "items": {
         "type": "object",
         "required": [
-          "source_path",
-          "source_sha256",
-          "status",
-          "measurement_state",
-          "warnings"
+          "status"
         ],
         "properties": {
           "source_path": {
@@ -49,7 +45,8 @@
               "clean",
               "needs_review",
               "decode_error",
-              "inference_error"
+              "inference_error",
+              "partial_error"
             ]
           },
           "measurement_state": {
@@ -84,9 +81,24 @@
             "items": {
               "type": "string"
             }
+          },
+          "asset_path": {
+            "type": "string"
           }
         },
-        "additionalProperties": true
+        "additionalProperties": true,
+        "anyOf": [
+          {
+            "required": [
+              "source_path"
+            ]
+          },
+          {
+            "required": [
+              "asset_path"
+            ]
+          }
+        ]
       }
     },
     "class_count": {
@@ -97,5 +109,5 @@
       "pattern": "^[a-fA-F0-9]{64}$"
     }
   },
-  "additionalProperties": false
+  "additionalProperties": true
 }

@@ -571,7 +571,7 @@ def _sift_correspondences(raw_rgb: np.ndarray, ortho_rgb: np.ndarray,
 
 
 _LIGHTGLUE_CACHE: dict[str, tuple[Any, Any]] = {}
-_LIGHTGLUE_LOCK = None
+_LIGHTGLUE_LOCK = threading.Lock()
 
 
 def clear_lightglue_cache() -> None:
@@ -615,8 +615,6 @@ def _lightglue_correspondences(raw_rgb: np.ndarray, ortho_rgb: np.ndarray
             "matches": 0,
         }
 
-    if _LIGHTGLUE_LOCK is None:
-        _LIGHTGLUE_LOCK = threading.Lock()
     device = "cuda" if torch.cuda.is_available() else "cpu"
     with _LIGHTGLUE_LOCK:
         try:

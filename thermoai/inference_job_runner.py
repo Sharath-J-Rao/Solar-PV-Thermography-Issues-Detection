@@ -323,6 +323,7 @@ class InferenceJobRunner:
                 # before model construction; replacing this with {} breaks orphan
                 # recovery and safe process-tree cancellation during model startup.
                 worker_progress = dict(worker_progress)
+                worker_progress["runtime_provider"] = backend_label
                 phase_telemetry = PhaseTelemetry()
                 if provider_report is not None:
                     worker_progress["onnx_provider"] = provider_report

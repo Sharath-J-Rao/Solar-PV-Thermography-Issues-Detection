@@ -195,7 +195,7 @@ def build_inference_geojson(
         "crs": "EPSG:4326",
         "model_hash": None,
         "class_map_hash": cmap.hash,
-        "runtime_provider": "Ultralytics/PyTorch",
+        "runtime_provider": "unknown",
         "measurement_policy": "Temperature fields remain null unless a validated sensor calibration adapter supplies calibrated measurements.",
     }
     metadata_payload.update(metadata or {})
@@ -403,7 +403,7 @@ def _render_annotated_image(
     # stretch each annotation image or tile independently.
     with _open_asset_window_reader(source_path, info) as (read_window, value_range):
         raw, valid = read_window(0, 0, int(info.width), int(info.height))
-        rgb = _to_rgb_uint8(raw, valid, value_range=value_range)
+        rgb = _to_rgb_uint8(raw, valid, value_range=value_range, channel_first=(info.kind == "raster"))
 
     canvas = Image.fromarray(rgb)
     draw = ImageDraw.Draw(canvas)
@@ -500,7 +500,7 @@ def _render_annotated_image(
     # TIFF IFDs include physical storage offsets that cannot retain their numeric
     # values when the pixels are encoded into JPEG. Keep those original values in
     # the source inventory, while comparing every transferable camera/EXIF tag.
-    tiff_offset_tags = {273, 324, 330, 513, 514}
+    tiff_offset_tags = {256, 257, 258, 259, 262, 266, 273, 277, 278, 279, 284, 317, 320, 322, 323, 324, 325, 330, 338, 339, 513, 514}
     source_exif_tags = source_metadata["exif_tags"]
     rendered_exif_tags = rendered_metadata["exif_tags"]
     if str(source_metadata.get("format") or "").upper() in {"TIFF", "TIF"}:
