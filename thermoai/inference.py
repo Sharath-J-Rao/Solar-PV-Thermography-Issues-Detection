@@ -1207,10 +1207,12 @@ class InferencePipeline:
             if raw_output.exists() and not raw_output.is_dir():
                 raise InferenceError("The anomaly output path exists but is not a directory.")
             raw_output.mkdir(parents=True, exist_ok=True)
-        output = raw_output.resolve(strict=True) if raw_output is not None else None
+        output = None
         copied_relative: list[str] = []
-        if output is not None:
-            self._clear_previous_anomaly_copies(output)
+        if raw_output is not None:
+            # Each execution owns a unique directory; never clear another run's copies.
+            import tempfile
+            output = Path(tempfile.mkdtemp(prefix="run-", dir=raw_output.resolve(strict=True)))
 
         total_images = len(image_paths)
         if total_images == 0:

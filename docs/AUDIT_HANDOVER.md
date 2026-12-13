@@ -102,3 +102,5 @@ H-03 partial: all synchronous SQLite reads in async SSE route offloaded to Starl
 H-03 follow-up: hosted JSON POST/PUT/PATCH path validation now caps declared and actual streamed bodies at 16 MiB, returning 413 before unbounded buffering; malformed lengths return 400. Binary chunk uploads and desktop behavior unchanged. Starlette replay compatibility and large legitimate JSON requests require runtime validation. No tests run.
 
 H-04 follow-up: deployment preflight no longer requires Windows BAT/PS1 files or duplicate launcher checks on Linux; uses DRONETHERMO_DATA precedence consistent with hosted startup; report publication uses unique temporary files. Windows checks retained. Docker build/runtime validation pending. No tests run. Next H-05.
+
+H-05 partial: standalone raw-image anomaly copies and manifest now live in a unique run directory beneath the existing sibling anomaly folder; no previous-run deletion. Existing per-image output paths preserved in results. Retention of these user-adjacent copies intentionally conservative; managed temporary artifact TTL review pending. No runtime tests.
