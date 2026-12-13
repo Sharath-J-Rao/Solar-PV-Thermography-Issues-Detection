@@ -796,12 +796,20 @@ def execute_training_job(
             else str(over.get("optimizer", saved.get("Optimizer", "auto")))
         )
         best_weights = run_dir / "weights" / "best.pt"
+        last_weights = run_dir / "weights" / "last.pt"
+        # A successful run must produce a nonempty checkpoint.
+        def usable_checkpoint(path: Path) -> bool:
+            return path.is_file() and not path.is_symlink() and path.stat().st_size > 0
+
+        selected_weights = next((p for p in (best_weights, last_weights) if usable_checkpoint(p)), None)
+        if selected_weights is None:
+            raise RuntimeError("Training returned without a nonempty best.pt or last.pt checkpoint.")
         model_copy = None
-        if best_weights.is_file():
+        if selected_weights is not None:
             models_dir = app_home / "models"
             models_dir.mkdir(parents=True, exist_ok=True)
-            model_target = models_dir / f"{run_name}_best.pt"
-            shutil.copy2(best_weights, model_target)
+            model_target = models_dir / f"{run_name}_{selected_weights.stem}.pt"
+            shutil.copy2(selected_weights, model_target)
             model_copy = str(model_target.resolve())
         metadata = {
             **initial_metadata,
