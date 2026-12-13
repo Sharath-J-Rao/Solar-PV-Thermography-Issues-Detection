@@ -25,7 +25,9 @@ def estimate_value_range(values: Iterable[float] | np.ndarray, profile: str | No
     selected = profile or active_profile_name()
     if selected not in SUPPORTED_PROFILES:
         raise ValueError(f"Unsupported thermal contrast profile: {selected}")
-    sample = np.asarray(values, dtype=np.float32).reshape(-1)
+    sample = (np.asarray(values, dtype=np.float32).reshape(-1)
+              if isinstance(values, (np.ndarray, list, tuple))
+              else np.fromiter(values, dtype=np.float32))
     sample = sample[np.isfinite(sample)]
     if sample.size < 2:
         return None
