@@ -19,7 +19,10 @@ from __future__ import annotations
 import logging
 import os
 import threading
+import tempfile
 from pathlib import Path
+
+from .filesystem import is_regular_nonsymlink_file, open_regular_file_verified
 
 log = logging.getLogger(__name__)
 
@@ -60,17 +63,18 @@ class SecretStore:
     def has_value(self) -> bool:
         """True if an encrypted secret is currently stored (without decrypting it)."""
         with self._lock:
-            return self.enc_path.exists() and self.key_path.exists()
+            return is_regular_nonsymlink_file(self.enc_path) and is_regular_nonsymlink_file(self.key_path)
 
     def get(self) -> str | None:
         """Return the decrypted secret, or None if nothing is stored or it can't be read."""
         with self._lock:
-            if not (self.enc_path.exists() and self.key_path.exists()):
+            if not (is_regular_nonsymlink_file(self.enc_path) and is_regular_nonsymlink_file(self.key_path)):
                 return None
             Fernet, InvalidToken = _fernet_module()
             try:
-                key = self.key_path.read_bytes()
-                token = self.enc_path.read_bytes()
+                with open_regular_file_verified(self.key_path) as key_file, open_regular_file_verified(self.enc_path) as token_file:
+                    key = key_file.read()
+                    token = token_file.read()
                 return Fernet(key).decrypt(token).decode("utf-8")
             except (InvalidToken, ValueError, OSError) as exc:
                 log.warning("Could not decrypt the stored AI API key; treating it as unset: %s", exc)
@@ -100,16 +104,22 @@ class SecretStore:
                     log.warning("Could not remove %s", path, exc_info=True)
 
     def _atomic_write(self, path: Path, data: bytes) -> None:
-        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        tmp: Path | None = None
         try:
-            tmp.write_bytes(data)
-            self._restrict(tmp)
+            # Exclusive creation prevents predictable temporary-file link attacks.
+            with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as stream:
+                tmp = Path(stream.name)
+                self._restrict(tmp)
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
             os.replace(tmp, path)
             self._restrict(path)
         except OSError as exc:
             raise SecretStoreError(f"Could not save encrypted secret to {path}: {exc}") from exc
         finally:
-            try:
-                tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
