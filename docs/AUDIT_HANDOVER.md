@@ -7,7 +7,7 @@ Audit: `SolarPV_Complete_Code_Audit_v2.1.10.69.4.pdf` (37 findings; user ChatGPT
 - Automatically proceed through all applicable audit and roadmap implementations in sequence without waiting for user responses or per-item approval. Commit and log each item, then immediately start the next within the available execution session. If execution must stop, persist the exact checkpoint; resume from it in the next session without repeating work. Do not claim unattended execution when no execution session is active.
 - One applicable finding per implementation; commit to GitHub after each.
 - Update test suite only after every 30 completed implementations; run tests at most once per 10 completed implementations (first at 10).
-- Keep this handover and `docs/IMPLEMENTATION_LOG_v2.1.10.69.4.md` current, avoid redoing commits.
+- Keep this handover and `docs/IMPLEMENTATION_LOG_v2.1.10.70.md` current, avoid redoing commits.
 - Do not confuse static verification with executed tests.
 
 ## Completed
@@ -219,3 +219,6 @@ Updated PDF audit continuation (Phase 1 / F-03): verified the native XYZ viewer 
 
 
 F-01 hosted image authentication follow-up: source inspection confirmed all five protected image call sites (annotation overview, annotation tiles, Detect & Review preview, native XYZ tiles, and Label Inspector images) route through loadProtectedImage(), but that helper bypassed fetchWithHostedAuth() whenever no token was already cached and assigned the protected API URL directly to img.src. A fresh hosted browser session therefore received HTTP 401 without opening the token prompt. The helper now always uses fetchWithHostedAuth(), which prompts and retries on the first 401; it then loads a Blob URL and revokes it on image load/error. Desktop mode remains compatible because the same fetch path works without bearer auth there. Connected call sites were checked; no separate unauthenticated image loader remains among these five paths. Commit: c417d4794dbf3eb630b4d28b314dc154c789dd49. No tests run or edited.
+
+
+Release v2.1.10.70: version rollover; original audit baseline remains unchanged.
