@@ -82,7 +82,10 @@ def cleanup_managed_artifacts(
     if current.tzinfo is None:
         current = current.replace(tzinfo=timezone.utc)
     current_ts = current.timestamp()
-    home = Path(app_home).expanduser().resolve(strict=True)
+    home_input = Path(app_home).expanduser().absolute()
+    if is_link_or_reparse_point(home_input) or not is_real_directory(home_input):
+        raise ValueError("Application retention root must be a real, non-linked directory.")
+    home = home_input.resolve(strict=True)
 
     # Read required database references before touching the filesystem (fail closed).
     jobs = _all_project_records(store, "jobs")
