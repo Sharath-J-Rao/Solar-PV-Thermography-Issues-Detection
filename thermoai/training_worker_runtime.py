@@ -43,17 +43,18 @@ def _resolve_worker_paths(context: TrainingWorkerContext) -> tuple[Path, Path]:
         raise RuntimeError("The application data path must be a real directory.")
     app_home = app_home_input.resolve(strict=True)
     try:
-        database_input.parent.absolute().relative_to(app_home_input)
+        relative_database = database_input.relative_to(app_home_input)
     except ValueError as exc:
         raise RuntimeError("The training worker database must remain inside the selected application data directory.") from exc
     if is_link_or_reparse_point(database_input):
         raise RuntimeError("The training worker database cannot be a symbolic link or Windows reparse point.")
     if database_input.exists() and not is_regular_nonsymlink_file(database_input):
         raise RuntimeError("The training worker database must be a regular file.")
+    database_input = app_home / relative_database
     try:
         reject_linked_path_components(app_home, database_input.parent, label="Training worker database directory")
         database_input.parent.mkdir(parents=True, exist_ok=True)
-        reject_linked_path_components(app_home, database_input.parent, label="Training worker database directory")
+        reject_linked_path_components(app_home, database_input, label="Training worker database")
         if is_link_or_reparse_point(database_input):
             raise RuntimeError("The training worker database cannot be a symbolic link or Windows reparse point.")
         if database_input.exists() and not is_regular_nonsymlink_file(database_input):
