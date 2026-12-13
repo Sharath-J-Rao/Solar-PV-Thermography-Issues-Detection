@@ -116,14 +116,29 @@ def copy_regular_file_verified(source: str | Path, destination: str | Path, *,
         raise OSError(f"Refusing to overwrite a linked destination: {target}")
     target.parent.mkdir(parents=True, exist_ok=True)
     copied = 0
-    with open_regular_file_verified(source) as reader, target.open("xb") as writer:
-        while chunk := reader.read(1024 * 1024):
-            copied += len(chunk)
-            if max_bytes is not None and copied > max_bytes:
-                raise OSError(f"File exceeds the allowed size of {max_bytes} bytes: {source}")
-            writer.write(chunk)
-        writer.flush()
-        os.fsync(writer.fileno())
+    with open_regular_file_verified(source) as reader:
+        # Exclusive creation must succeed before we own any destination file.
+        writer = target.open("xb")
+        identity = None
+        try:
+            with writer:
+                identity = os.fstat(writer.fileno())
+                while chunk := reader.read(1024 * 1024):
+                    copied += len(chunk)
+                    if max_bytes is not None and copied > max_bytes:
+                        raise OSError(f"File exceeds the allowed size of {max_bytes} bytes: {source}")
+                    writer.write(chunk)
+                writer.flush()
+                os.fsync(writer.fileno())
+        except BaseException:
+            # Never remove a pre-existing or subsequently replaced destination.
+            try:
+                current = target.lstat()
+                if identity is not None and os.path.samestat(identity, current):
+                    target.unlink()
+            except OSError:
+                pass
+            raise
     return copied
 
 
