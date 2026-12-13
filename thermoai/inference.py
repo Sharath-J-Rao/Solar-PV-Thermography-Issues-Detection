@@ -790,7 +790,8 @@ class InferencePipeline:
 
             def initialize_reader() -> None:
                 """Open one independent dataset handle for each persistent pool thread."""
-                context = _open_asset_window_reader(asset, info, model_profile=self.multiband_profile)
+                context = (_open_asset_window_reader(asset, info) if self.multiband_profile is None
+                           else _open_asset_window_reader(asset, info, model_profile=self.multiband_profile))
                 reader = context.__enter__()
                 reader_local.context = context
                 reader_local.reader = reader
@@ -1001,7 +1002,8 @@ class InferencePipeline:
             message=f"Reading full raw image {asset.name} ({info.width}×{info.height}); no tiling.",
         )
         try:
-            with _open_asset_window_reader(asset, info, model_profile=self.multiband_profile) as reader:
+            with (_open_asset_window_reader(asset, info) if self.multiband_profile is None
+                  else _open_asset_window_reader(asset, info, model_profile=self.multiband_profile)) as reader:
                 read_window, value_range = reader
                 # Read the complete source image as one array. There is deliberately
                 # no call to make_tile_windows() in this raw-image code path.
@@ -1157,7 +1159,8 @@ class InferencePipeline:
             info = inspect_asset(asset, calculate_hash=False)
             if info.width <= 0 or info.height <= 0:
                 raise InferenceError("The raw image has invalid dimensions.")
-            with _open_asset_window_reader(asset, info, model_profile=multiband_profile) as reader:
+            with (_open_asset_window_reader(asset, info) if multiband_profile is None
+                  else _open_asset_window_reader(asset, info, model_profile=multiband_profile)) as reader:
                 read_window, value_range = reader
                 image_array, valid_mask = read_window(0, 0, info.width, info.height)
                 image_rgb = (
