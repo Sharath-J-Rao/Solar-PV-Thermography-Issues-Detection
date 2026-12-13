@@ -253,7 +253,14 @@ def _cached_raster_display_profile(
                 raise InferenceError(f"Could not read the embedded palette from {asset.name}: {exc}") from exc
 
         value_range = None
-        if not is_palette and any(str(ds.dtypes[i - 1]).lower() not in {"uint8", "int8"} for i in indexes):
+        # Explicit physical units, not band count or pixel magnitude, identify reflectance.
+        reflectance = not is_palette and all(
+            str(ds.units[i - 1] or "").strip().casefold() in {"reflectance", "unitless reflectance"}
+            for i in indexes
+        )
+        if reflectance:
+            value_range = (0.0, 1.0)
+        if not reflectance and not is_palette and any(str(ds.dtypes[i - 1]).lower() not in {"uint8", "int8"} for i in indexes):
             try:
                 # Sample the entire footprint with bounded memory, including interior rows.
                 sample_h, sample_w = min(1024, ds.height), min(1024, ds.width)
@@ -416,7 +423,7 @@ def _to_rgb_uint8(
             raise InferenceError(f"Unsupported validity mask shape: {mask.shape}")
         channel_valid &= mask
 
-    if a.dtype == np.uint8:
+    if a.dtype == np.uint8 and value_range is None:
         result = a.copy()
         result[~channel_valid] = 0
         return result

@@ -144,3 +144,5 @@ M-01 canonical safeguard: v2 loader checks archived v1 profile and exact equalit
 M-02 partial: shared raster display profile honors explicit unique GDAL red/green/blue roles, then exact band descriptions, instead of unconditional first-three order. Existing single-band/palette and unlabelled legacy behavior retained. Wavelength metadata, explicit modality, fixed physical scaling and per-band normalization pending. No tests run.
 
 M-03: replace perimeter window sampling with bounded 1024x1024 decimated full-footprint sampling, retaining scale/offset, band masks and dataset mask. Existing range estimator retained. Actual I/O speed depends on source overviews; no benchmarks or tests run. M-02 normalization remains pending.
+
+M-02 partial: explicitly tagged reflectance bands (GDAL units reflectance/unitless reflectance) use fixed physical [0,1] display range after existing scale/offset conversion, avoiding scene-dependent stretching. Explicit ranges now honored even for uint8. No guessed calibration for untagged rasters. Wavelength metadata, per-band profiles and model-specific preprocessing still pending; no tests run.
