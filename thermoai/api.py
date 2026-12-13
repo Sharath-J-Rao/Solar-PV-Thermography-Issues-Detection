@@ -382,7 +382,19 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 for key, value in request.query_params.multi_items():
                     _validate_user_path(key.casefold(), value)
                 content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().casefold()
-                is_json_body = content_type == "application/json" or content_type.endswith("+json")
+                # FastAPI also parses JSON when Content-Type is absent. Preserve
+                # headerless streaming only for the explicitly raw-body endpoints.
+                route_path = request.url.path.rstrip("/")
+                raw_body_route = (
+                    route_path in {"/api/v1/backup/restore", "/api/v1/train/ai/attachments"}
+                    or (request.method.upper() == "PUT"
+                        and route_path.startswith("/api/v1/uploads/chunked/")
+                        and len(route_path.split("/")) == 7)
+                )
+                is_json_body = (
+                    content_type == "application/json" or content_type.endswith("+json")
+                    or (not content_type and not raw_body_route)
+                )
                 # Only buffer JSON bodies for hosted path validation. Binary uploads
                 # (GeoTIFF chunks, raw image attachments, etc.) must flow through
                 # Request.stream() to their bounded disk spool; reading them here
