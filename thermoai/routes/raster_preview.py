@@ -23,7 +23,6 @@ def build_router(*, store: Any) -> APIRouter:
     @router.get("/api/v1/image")
     def preview_image(path: str = Query(..., min_length=1), max_edge: int = Query(default=4096, ge=256, le=8192)) -> Response:
         """Return a full-extent thumbnail and source dimensions in response headers."""
-        from io import BytesIO
         import numpy as np
         from PIL import Image
         from ..ingest import inspect_asset
