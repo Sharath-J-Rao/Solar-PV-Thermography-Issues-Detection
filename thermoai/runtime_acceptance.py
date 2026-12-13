@@ -36,7 +36,7 @@ def _hosted_asgi_acceptance(app_root: Path, app_home: Path) -> list[dict[str, An
         from fastapi.testclient import TestClient
         from .api import create_app
     except Exception as exc:
-        _check(checks, "asgi_test_dependencies", None, f"Install the optional test extra (httpx): {type(exc).__name__}: {exc}")
+        _check(checks, "asgi_test_dependencies", False, f"Install the required runtime acceptance dependency (httpx): {type(exc).__name__}: {exc}")
         return checks
 
     try:
