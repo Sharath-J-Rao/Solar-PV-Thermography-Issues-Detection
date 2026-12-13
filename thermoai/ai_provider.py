@@ -7,6 +7,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit, urlunsplit
 from dataclasses import dataclass
 from typing import Any
 
@@ -28,6 +29,40 @@ _DEFAULTS = {
     "gemini": "https://generativelanguage.googleapis.com/v1beta/openai",
     "anthropic": "https://api.anthropic.com/v1",
 }
+
+
+def _validated_provider_base_url(value: str) -> str | None:
+    """Validate configured provider origins before attaching API credentials."""
+    raw = str(value or "").strip()
+    if "\\" in raw or any(ord(char) < 33 for char in raw):
+        return None
+    try:
+        parsed = urlsplit(raw)
+        port = parsed.port
+    except ValueError:
+        return None
+    host = (parsed.hostname or "").casefold()
+    loopback = host in {"localhost", "127.0.0.1", "::1"}
+    if (parsed.scheme not in {"https", "http"} or not host or parsed.username or parsed.password
+            or parsed.query or parsed.fragment or (port is not None and not 1 <= port <= 65535)
+            or (parsed.scheme == "http" and not loopback)):
+        return None
+    path = parsed.path.rstrip("/")
+    if any(part in {".", ".."} for part in path.split("/")) or "\\" in path:
+        return None
+    return urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
+
+
+class _RejectProviderRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Do not forward provider API keys to redirect targets."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D401
+        return None
+
+
+def _open_provider_request(request: urllib.request.Request, *, timeout: float):
+    opener = urllib.request.build_opener(_RejectProviderRedirectHandler())
+    return opener.open(request, timeout=timeout)
 _RATE_LOCK = threading.Lock()
 _NEXT_ALLOWED: dict[str, float] = {}
 _COOLDOWN_UNTIL: dict[str, float] = {}
@@ -131,8 +166,8 @@ def configured_providers() -> list[Provider]:
         base_url = os.environ.get(prefix + "_BASE_URL", "").strip()
         if name == primary:
             base_url = base_url or os.environ.get("SOLARPV_AI_BASE_URL", "").strip()
-        base_url = (base_url or _DEFAULTS[name]).rstrip("/")
-        if not base_url.startswith("https://") and not base_url.startswith("http://127.0.0.1"):
+        base_url = _validated_provider_base_url(base_url or _DEFAULTS[name])
+        if not base_url:
             continue
         providers.append(Provider(name, key, model, base_url))
     return providers
@@ -181,7 +216,7 @@ def _request_json(provider: Provider, payload: dict[str, Any]) -> dict[str, Any]
         headers = {"Authorization": "Bearer " + provider.api_key}
     headers["Content-Type"] = "application/json"
     request = urllib.request.Request(url, data=json.dumps(request_payload).encode("utf-8"), headers=headers, method="POST")
-    with urllib.request.urlopen(request, timeout=60) as response:
+    with _open_provider_request(request, timeout=60) as response:
         raw = response.read(2 * 1024 * 1024 + 1)
     if len(raw) > 2 * 1024 * 1024:
         raise AIProviderError("AI provider response exceeded the response size limit.")

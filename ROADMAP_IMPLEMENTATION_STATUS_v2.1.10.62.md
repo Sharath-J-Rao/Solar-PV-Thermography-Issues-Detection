@@ -1,26 +1,21 @@
-# SolarPV implementation roadmap — v2.1.10.62
+# Roadmap implementation status — v2.1.10.62
 
-Audit date: 13 December 2026. Source baseline: v2.1.10.62. Status reflects source changes and focused checks, not production certification.
+## Main release
 
-| Priority | Area | Status in v2.1.10.62 | Remaining work |
-|---|---|---|---|
-| P1 | Training telemetry and CUDA input defaults | Implemented at source level | RTX 4090 measured acceptance remains mandatory. |
-| P1 | Training pause/resume | Cooperative implementation present | Validate on supported GPU under pause/resume/cancel/crash/shutdown. |
-| P1 | Co-Pilot UI context, attachments, history | Core implementation present | Live provider/tool approval, interrupted upload, cleanup and recovery tests. |
-| P1 | Detection add/reclassify/exclude | API/tool wiring present | Full UI approval, audit and integration validation. |
-| P1 | MCP tools and permissions | Partial | External client handshake and permission-aware elicitation. |
-| P1 | API modularization and worker services | Partial | Separate lifecycle composition, health checks, crash recovery and restart-safe cancellation. |
-| P2 | Hosted GeoTIFF uploads | Quotas, staging safeguards and paginated resume status implemented | Multi-process contention tests, full interrupted-transfer recovery, object storage and multi-node semantics. |
-| P2 | Filesystem/path jail | Partial | Windows reparse-point and multi-tenant boundary audit. |
-| P2 | Raster concurrency/multiband | Partial | Process/thread safety, memory and large-raster acceptance. |
-| P2 | Geospatial edge/tile correctness | Partial | Rotated/aligned reference raster and known-site acceptance. |
-| P2 | Directory indexing, Geo-NMS, multi-view, hard negatives | Partial | Scale tests and representative precision/recall evaluation. |
-| P2 | Thermal normalization, GSD and accuracy | Partial | Dataset, metrics, sensor normalization and acceptance thresholds. |
-| P2 | Detection review/map/reporting | Partial | Synchronized filters, history comparison and downloadable reports. |
-| P3 | Durable broker, object storage, OIDC/RBAC/multi-tenancy | Pending | Production service topology and audited tenancy. |
-| P3 | Hosted monitoring/operations | Partial | Tracing, alerting, disaster recovery and rollback. |
-| P1 acceptance | Windows/Linux/CUDA/GPU/large-site | Not certified | Run target-machine install/restart, RTX 4090 benchmark, live MCP and representative-site accuracy acceptance. |
+v2.1.10.62 completes Batch 4 AI and automation source implementation.
 
-## Test policy followed
+### Completed in this release
 
-No test files were changed. Only focused existing upload regression cases, a manual resume flow and Python syntax checks were run.
+- MCP Co-Pilot chat bridges to the persisted desktop/API Co-Pilot.
+- MCP hosts receive conversation IDs for multi-turn continuity.
+- Every state-changing action is presented to the host for an individual approval; unsupported/declined actions fail closed.
+- AI training recommendation and separately approved start are exposed as MCP tools.
+- SQLite single-use claims prevent concurrent starts of the same recommendation.
+- Provider base URL validation and no-redirect credential behavior are covered by regression tests.
+- MCP SDK v1 is installed by the CI test matrix; protocol tests are no longer configured to be skipped in CI.
+
+### Not accepted yet
+
+Actual external MCP host handshake/elicitation on Windows, hosted account identity/RBAC/tenant isolation, RTX 4090 throughput, real-site detection quality, production multi-node storage and production disaster recovery remain unverified.
+
+See `IMPLEMENTATION_GAPS_v2.1.10.62.md` for the remaining work and acceptance criteria.

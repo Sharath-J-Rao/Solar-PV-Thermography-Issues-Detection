@@ -16,7 +16,7 @@ import urllib.request
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 
 from .filesystem import (is_link_or_reparse_point, is_regular_nonsymlink_file,
                          reject_linked_path_components)
@@ -80,6 +80,121 @@ def _bounded_text(value: str, label: str, maximum: int = 4096) -> str:
     if not text or len(text) > maximum or any(ord(char) < 32 for char in text):
         raise ValueError(f"{label} is empty, too long, or contains control characters.")
     return text
+
+
+def _conversation_id(value: str | None) -> str:
+    if value is None or not str(value).strip():
+        return str(uuid.uuid4())
+    try:
+        return str(uuid.UUID(str(value)))
+    except (TypeError, ValueError, AttributeError) as exc:
+        raise ValueError("conversation_id must be a valid UUID returned by SolarPV Co-Pilot.") from exc
+
+
+_EMBEDDED_LOCAL_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:[A-Za-z]:[\\/][^\"'<>|,;)\]}\r\n]+|"
+    r"\\\\[^\"'<>|,;)\]}\r\n]+|/(?:home|Users|mnt|tmp|var|opt|workspace|data|root)/[^\"'<>|,;)\]}\r\n]+)"
+)
+_EMBEDDED_SECRET_RE = re.compile(
+    r"(?i)\b(?:api[_-]?key|authorization|bearer|access[_-]?token|password|secret)\s*[:=]\s*[^\s,;]+|"
+    r"\b(?:sk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}|AIza[A-Za-z0-9_-]{20,})\b"
+)
+
+
+def _sanitize_mcp_value(value: Any, *, depth: int = 0) -> Any:
+    """Bound Co-Pilot tool output and prevent local paths or secrets reaching the MCP model."""
+    if depth > 8:
+        return None
+    if isinstance(value, dict):
+        clean: dict[str, Any] = {}
+        for raw_key, item in list(value.items())[:100]:
+            key = str(raw_key)[:80]
+            normalized = key.casefold()
+            if (normalized in {"token", "action_token", "authorization", "api_key", "password", "secret",
+                               "traceback", "asset_path", "raw_folder_path", "data_yaml", "dataset_yaml",
+                               "weights_path", "calibration_path", "module_footprints_path", "dataset_path"}
+                    or normalized.endswith("_path") or normalized.endswith("_token")):
+                continue
+            clean[key] = _sanitize_mcp_value(item, depth=depth + 1)
+        return clean
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_mcp_value(item, depth=depth + 1) for item in list(value)[:100]]
+    if isinstance(value, str):
+        text = value[:_MAX_FIELD_CHARS]
+        text = _EMBEDDED_LOCAL_PATH_RE.sub("<local path omitted>", text)
+        text = _EMBEDDED_SECRET_RE.sub("<credential omitted>", text)
+        return text
+    if isinstance(value, bool) or value is None or isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return value if value == value and abs(value) != float("inf") else None
+    return str(value)[:_MAX_FIELD_CHARS]
+
+
+def _approval_text(value: Any, maximum: int = 120) -> str:
+    """Collapse control/whitespace runs before showing model-proposed text to a human approver."""
+    text = str(value if value is not None else "")
+    text = re.sub(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]", " ", text)
+    text = " ".join(text.split())
+    return text[:maximum]
+
+
+def _display_basename(value: Any, *, fallback: str = "current selection") -> str:
+    raw = _approval_text(value, 1024).replace("\\", "/").rstrip("/")
+    if not raw:
+        return fallback
+    return _approval_text(raw.rsplit("/", 1)[-1], 100) or fallback
+
+
+def _copilot_approval_message(action: dict[str, Any]) -> str:
+    """Describe the exact proposed operation without exposing full local paths."""
+    name = str(action.get("tool") or "unknown")[:80]
+    args = action.get("arguments") if isinstance(action.get("arguments"), dict) else {}
+    if name == "change_setting":
+        section = str(args.get("section", ""))[:40]
+        key = str(args.get("key", ""))[:80]
+        value = args.get("value", "(unspecified)")
+        folded_key = key.casefold()
+        if any(part in folded_key for part in ("path", "folder", "directory")):
+            shown_value = _display_basename(value, fallback="(empty)")
+        elif any(part in folded_key for part in ("secret", "token", "password", "api_key", "apikey")):
+            shown_value = "<redacted>"
+        else:
+            shown_value = _approval_text(value, 120)
+        summary = f"Change setting {section}.{key} to {shown_value}"
+    elif name == "start_training":
+        dataset = _display_basename(args.get("data_yaml") or args.get("dataset_parent"))
+        summary = (f"Start training on {dataset} (variant={_approval_text(args.get('variant') or 'current/default', 40)}, "
+                   f"epochs={_approval_text(args.get('epochs', 'current/default'), 16)}, "
+                   f"batch={_approval_text(args.get('batch', 'current/default'), 16)})")
+    elif name == "start_detection":
+        source = _display_basename(args.get("asset_path") or args.get("raw_folder_path"),
+                                   fallback="current chat attachment/Detect-page selection")
+        summary = (f"Start detection on {source} (mode={_approval_text(args.get('mode', 'current/default'), 60)}, "
+                   f"module={_approval_text(args.get('module_type', 'current/default'), 40)})")
+    elif name in {"cancel_job", "pause_job", "resume_job"}:
+        summary = f"{name.replace('_', ' ').title()} for job {str(args.get('job_id', ''))[:128]}"
+    elif name == "reclassify_detection":
+        summary = (f"Reclassify detection {str(args.get('detection_id', ''))[:128]} in job "
+                   f"{str(args.get('job_id', ''))[:128]} to class index {args.get('class_index', 'unspecified')}")
+    elif name == "remove_detection":
+        summary = (f"Exclude detection {str(args.get('detection_id', ''))[:128]} from job "
+                   f"{str(args.get('job_id', ''))[:128]} (audit history is retained)")
+    elif name == "add_detection":
+        asset = _display_basename(args.get("asset_path"))
+        polygon = args.get("polygon")
+        polygon_text = _approval_text(json.dumps(polygon, separators=(",", ":")), 240) if isinstance(polygon, list) else "not supplied"
+        summary = (f"Add a manually reviewed detection to job {str(args.get('job_id', ''))[:128]} "
+                   f"on {asset}, class index {args.get('class_index', 'unspecified')}, polygon {polygon_text}")
+    else:
+        summary = f"Run SolarPV action {name}"
+    return summary[:700] + ". Approve only if this exact operation is intended."
+
+
+COPILOT_ACTIONS = {
+    "change_setting", "start_training", "start_detection", "cancel_job", "pause_job",
+    "resume_job", "reclassify_detection", "remove_detection", "add_detection",
+}
 
 
 class JSONLAuditLog:
@@ -311,6 +426,96 @@ class SolarPVMCPService:
             result["summary"] = _select(summary, ("detection_count", "asset_count", "class_counts", "review_counts"))
         return result
 
+    def copilot_chat(self, message: str, *, conversation_id: str | None = None) -> dict[str, Any]:
+        """Send one user turn to the API Co-Pilot; all mutations remain staged for approval."""
+        message = _bounded_text(message, "message", 2000)
+        conversation = _conversation_id(conversation_id)
+        payload = self.client.request(
+            "POST", "/api/v1/train/ai/chat",
+            payload={"conversation_id": conversation, "messages": [{"role": "user", "content": message}],
+                     "attachment_ids": [], "ui_context": {}},
+            tool="copilot_chat", resource_id=conversation, sensitive=True,
+        )
+        if not isinstance(payload, dict):
+            raise MCPServiceError("SolarPV Co-Pilot returned an invalid response.")
+        response_conversation = _conversation_id(str(payload.get("conversation_id") or conversation))
+        results = payload.get("tool_results") if isinstance(payload.get("tool_results"), list) else []
+        actions = payload.get("pending_actions") if isinstance(payload.get("pending_actions"), list) else []
+        return {"conversation_id": response_conversation, "reply": str(payload.get("reply") or "")[:2000],
+                "tool_results": results[:20], "pending_actions": actions[:5],
+                "provider": str(payload.get("provider") or "")[:40],
+                "fallback_used": bool(payload.get("fallback_used"))}
+
+    def execute_copilot_action(self, action_token: str, conversation_id: str, *, action_name: str) -> Any:
+        if not re.fullmatch(r"[0-9a-f]{32}", str(action_token)):
+            raise ValueError("Invalid Co-Pilot action token.")
+        conversation = _conversation_id(conversation_id)
+        if action_name not in COPILOT_ACTIONS:
+            raise ValueError("Unsupported Co-Pilot action.")
+        return self.client.request(
+            "POST", "/api/v1/train/ai/actions/execute",
+            payload={"action_token": action_token, "conversation_id": conversation, "confirmed": True},
+            tool="copilot_action_execute", resource_id=action_name, sensitive=True,
+        )
+
+    def decline_copilot_action(self, action_token: str, conversation_id: str, *, action_name: str) -> Any:
+        if not re.fullmatch(r"[0-9a-f]{32}", str(action_token)):
+            raise ValueError("Invalid Co-Pilot action token.")
+        conversation = _conversation_id(conversation_id)
+        # Decline may be used for a stale/newer action that this MCP version does
+        # not expose. It cannot execute a mutation, so any bounded audit label is safe.
+        action_name = _safe_id(action_name, "action_name")
+        return self.client.request(
+            "POST", "/api/v1/train/ai/actions/decline",
+            payload={"action_token": action_token, "conversation_id": conversation},
+            tool="copilot_action_decline", resource_id=action_name, sensitive=True,
+        )
+
+    def create_ai_training_recommendation(self, *, project_id: str, data_yaml: str,
+                                          current_config: dict[str, Any] | None = None) -> dict[str, Any]:
+        project_id = _safe_id(project_id, "project_id")
+        data_yaml = _bounded_text(data_yaml, "data_yaml")
+        raw_config = current_config if isinstance(current_config, dict) else {}
+        allowed = {"epochs", "batch", "imgsz_h", "imgsz_w"}
+        config: dict[str, int] = {}
+        for key in allowed:
+            value = raw_config.get(key)
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError(f"{key} must be an integer.")
+            config[key] = value
+        payload = self.client.request(
+            "POST", "/api/v1/train/ai/recommendations",
+            payload={"project_id": project_id, "data_yaml": data_yaml, "current_config": config},
+            tool="ai_training_recommendation", resource_id=project_id, sensitive=True,
+        )
+        if not isinstance(payload, dict) or not isinstance(payload.get("recommendation_id"), str):
+            raise MCPServiceError("SolarPV AI advisor returned an invalid recommendation.")
+        result = _select(payload, ("recommendation_id", "status", "requires_confirmation"))
+        summary = payload.get("dataset_summary")
+        recommendation = payload.get("recommendation")
+        if isinstance(summary, dict):
+            result["dataset_summary"] = _select(summary, ("class_count", "class_names", "train_image_count",
+                "validation_image_count", "class_instance_counts", "missing_label_file_count",
+                "empty_label_file_count", "malformed_label_row_count"))
+        if isinstance(recommendation, dict):
+            result["recommendation"] = _select(recommendation, ("epochs", "batch", "imgsz_h", "imgsz_w",
+                "rationale", "quality_warnings"))
+        return result
+
+    def start_ai_recommended_training(self, recommendation_id: str, *, confirmed: bool) -> dict[str, Any]:
+        recommendation_id = _safe_id(recommendation_id, "recommendation_id")
+        if confirmed is not True:
+            raise PermissionError("Starting AI-recommended training requires explicit user approval.")
+        payload = self.client.request(
+            "POST", "/api/v1/train/ai/start",
+            payload={"recommendation_id": recommendation_id, "confirmed": True},
+            tool="start_ai_recommended_training", resource_id=recommendation_id, sensitive=True,
+        )
+        return _select(payload, ("job_id", "run_id", "project_id", "status", "message",
+                                  "recommendation_id", "ai_recommendation_status"))
+
     def start_training(self, *, confirmed: bool, data_yaml: str | None = None,
                        dataset_parent: str | None = None, variant: str | None = None,
                        epochs: int | None = None, batch: int | None = None,
@@ -390,6 +595,56 @@ def _job_summary(value: Any) -> dict[str, Any]:
     if isinstance(progress, dict):
         summary["progress"] = _select(progress, ("percent", "current", "total", "stage", "completed", "processed", "skipped", "pause_state"))
     return summary
+
+
+async def run_copilot_chat(
+    service: SolarPVMCPService, message: str, conversation_id: str | None,
+    request_approval: Callable[[str], Awaitable[bool]],
+) -> dict[str, Any]:
+    """Run one Co-Pilot turn and resolve every staged mutation through host elicitation."""
+    response = service.copilot_chat(message, conversation_id=conversation_id)
+    conversation = str(response["conversation_id"])
+    action_results: list[dict[str, Any]] = []
+    for action in response.get("pending_actions", [])[:5]:
+        if not isinstance(action, dict):
+            continue
+        name = str(action.get("tool") or "")
+        token = str(action.get("token") or "")
+        if not re.fullmatch(r"[0-9a-f]{32}", token):
+            action_results.append({"tool": name[:80], "status": "rejected",
+                                   "message": "SolarPV returned an invalid action token; no action was executed."})
+            continue
+        if name not in COPILOT_ACTIONS:
+            try:
+                service.decline_copilot_action(token, conversation, action_name="unsupported_action")
+            except (MCPServiceError, ValueError, PermissionError):
+                pass
+            action_results.append({"tool": name[:80], "status": "rejected",
+                                   "message": "This MCP version does not support the proposed action; it was declined."})
+            continue
+        approved = False
+        approval_error = False
+        try:
+            approved = await request_approval(_copilot_approval_message(action)) is True
+        except Exception:  # An unavailable host elicitation is a fail-closed decline.
+            approval_error = True
+        try:
+            if approved:
+                result = service.execute_copilot_action(token, conversation, action_name=name)
+                action_results.append({"tool": name, "status": "executed",
+                                       "result": _sanitize_mcp_value(result)})
+            else:
+                service.decline_copilot_action(token, conversation, action_name=name)
+                action_results.append({"tool": name,
+                    "status": "approval_unavailable" if approval_error else "declined",
+                    "message": "The MCP host did not provide an affirmative user approval; no action was executed."})
+        except (MCPServiceError, ValueError, PermissionError) as exc:
+            action_results.append({"tool": name, "status": "failed",
+                                   "message": _sanitize_mcp_value(str(exc))})
+    safe_tool_results = _sanitize_mcp_value(response.get("tool_results", []))
+    return {"conversation_id": conversation, "reply": _sanitize_mcp_value(response.get("reply", "")),
+            "tool_results": safe_tool_results, "action_results": action_results,
+            "provider": response.get("provider"), "fallback_used": response.get("fallback_used", False)}
 
 
 def create_mcp_server(service: SolarPVMCPService | None = None):
@@ -502,6 +757,37 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
             _record_declined("resume_job", safe_job_id)
             return {"status": "cancelled", "message": "User did not approve training resume."}
         return service.resume_job(safe_job_id, confirmed=True)
+
+    @server.tool()
+    async def solarpv_copilot_chat(ctx: Context, message: str, conversation_id: str | None = None) -> dict[str, Any]:
+        """Chat with SolarPV Co-Pilot. Read tools run immediately; every proposed mutation is individually approved by the host user."""
+        return await run_copilot_chat(service, message, conversation_id,
+                                      lambda prompt: _approved(ctx, prompt))
+
+    @server.tool()
+    async def solarpv_ai_training_recommendation(
+        ctx: Context, project_id: str, data_yaml: str, epochs: int | None = None,
+        batch: int | None = None, imgsz_h: int | None = None, imgsz_w: int | None = None,
+    ) -> dict[str, Any]:
+        """Ask the configured AI advisor for bounded training settings. The host asks the user before sending aggregate dataset statistics to the provider; no images or raw labels are sent."""
+        safe_project_id = _safe_id(project_id, "project_id")
+        dataset_name = _display_basename(_bounded_text(data_yaml, "data_yaml"), fallback="selected dataset")[:120]
+        if not await _approved(ctx, f"Use dataset YAML {dataset_name} on the configured SolarPV API for local inspection, then send aggregate image/class/label statistics to the configured AI training advisor? Images and raw label contents are not sent to the AI provider."):
+            _record_declined("ai_training_recommendation", safe_project_id)
+            return {"status": "cancelled", "message": "User did not approve sending aggregate dataset statistics to the AI provider."}
+        config = {key: value for key, value in {"epochs": epochs, "batch": batch,
+                  "imgsz_h": imgsz_h, "imgsz_w": imgsz_w}.items() if value is not None}
+        return service.create_ai_training_recommendation(project_id=safe_project_id,
+                                                         data_yaml=data_yaml, current_config=config)
+
+    @server.tool()
+    async def solarpv_start_ai_recommended_training(ctx: Context, recommendation_id: str) -> dict[str, Any]:
+        """Start a previously reviewed AI training recommendation only after explicit host-user approval."""
+        safe_recommendation_id = _safe_id(recommendation_id, "recommendation_id")
+        if not await _approved(ctx, f"Start SolarPV training using saved AI recommendation {safe_recommendation_id}? The API will re-check dataset fingerprint and single-use status."):
+            _record_declined("start_ai_recommended_training", safe_recommendation_id)
+            return {"status": "cancelled", "message": "User did not approve AI-recommended training."}
+        return service.start_ai_recommended_training(safe_recommendation_id, confirmed=True)
 
     return server
 

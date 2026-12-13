@@ -1,25 +1,37 @@
-# Implementation gaps — v2.1.10.62
+# Remaining implementation gaps — v2.1.10.62
 
-## Closed or improved in this release
+## Batch 4 implementation status
 
-- **Hosted upload resume visibility:** Added paginated chunk-status recovery for interrupted chunked GeoTIFF uploads.
-- **Persisted manifest validation:** Session metadata used by upload endpoints is validated before using the filename, declared size, chunk geometry, checksum, or conversion flag.
-- **Chunk file reporting:** Only regular non-linked chunk files with the exact expected length are counted as received; malformed entries are reported separately.
-- **Existing quota protections retained:** Active-session and staging-byte limits, cross-process reservation lock, disk headroom check, and TTL cleanup remain in place.
+**Complete in source:** The following AI/automation capabilities are implemented in this release:
 
-## Still pending or partially validated
+- MCP Co-Pilot chat bridged to the persisted SolarPV Co-Pilot API.
+- Conversation continuity through the returned conversation UUID.
+- Read-only Co-Pilot tool execution plus individually elicited approval for each mutating proposal.
+- Settings, training/detection start, cancel/pause/resume and detection review mutations through the shared API action ledger.
+- Fail-closed behavior when MCP elicitation is unavailable or declined.
+- AI training recommendation tool with aggregate-only provider data and explicit data-transfer consent.
+- Separate explicit approval to start a saved AI training recommendation.
+- Dataset fingerprint revalidation and transaction-protected single-use recommendation claim.
+- Provider base-URL validation and no-redirect credential protection.
+- MCP protocol tests are included in the CI dependency matrix.
 
-- **RTX 4090 performance acceptance:** Source-level bottlenecks have been corrected, but a real benchmark on target hardware remains mandatory.
-- Upload integrity at final assembly is protected by whole-file SHA-256; status scans do not rehash all chunk contents. Object storage and multi-node distributed upload coordination remain pending.
-- Upload interruption/concurrency, Windows reparse-point behavior, and large (multi-GB) staging acceptance need target-deployment tests.
-- Autonomous application source-code editing remains intentionally unsupported; changes use a reviewed development workflow.
-- Detection add/reclassify/exclude and other state-changing Co-Pilot actions need broader live-provider, UI-approval, audit, and end-to-end tests.
-- MCP initialize/capabilities/tools/call and permission-aware host workflows need testing with installed SDKs and supported real clients.
-- Full API modularization and independent API/inference/training lifecycles remain incomplete; health checks, crash recovery, deadlines, and restart-safe cancellation remain.
-- Production queue/broker, distributed job/result persistence, cloud object storage, OIDC/RBAC/multi-tenant isolation, and hosted monitoring remain incomplete.
-- Raster concurrency/multiband qualification, geospatial edge/tile acceptance, directory-index scale testing, Geo-NMS/camera-pose validation, multi-view consensus, hard-negative retraining evaluation, thermal/radiometric normalization, representative accuracy benchmarks, and review/map/report completion remain partial.
-- Windows installation/restart, external MCP host, CUDA/GPU, large-site, and real-dataset accuracy acceptance remain target-environment work.
+## Remaining acceptance and product work
 
-## Test-suite restriction
+1. **MCP external-host acceptance:** connect from supported Windows desktop MCP hosts, verify initialize/capabilities/tool discovery/elicitation, host restart/reconnect, host cancellation and multi-turn conversation continuity. The optional SDK protocol tests are skipped in this offline local runtime; CI installs the SDK and runs them.
+2. **Co-Pilot identity/security:** account/session authentication, CSRF/session binding, multi-user hosted authorization, RBAC and tenant isolation. Conversation UUID binding is not authentication.
+3. **Live Co-Pilot mutation acceptance:** test real provider tool-call behavior end-to-end for add/reclassify/exclude detection, settings, training/detection start, pause/resume/cancel and audit/event history with representative user data.
+4. **AI advisor acceptance:** compare recommendations against expert-defined training protocols and labelled validation results; verify cost/performance trade-offs on supported hardware. The advisor remains conservative and bounded to four parameters.
+5. **RTX 4090 training benchmark:** measure steady-state images/sec, step time, DataLoader wait, GPU utilization, VRAM, host RAM, CPU load and validation quality with AMP/deterministic/worker settings on the actual 4090.
+6. **Windows/CUDA worker acceptance:** pause/resume/cancel, crash/restart, API restart/reattachment, process-tree cleanup and orphan recovery.
+7. **Profiler-guided training optimization:** inspect real image decode, augmentation, cache, pin-memory, prefetch, CPU thread contention and storage throughput before further tuning.
+8. **Distributed uploads:** production object-storage leases, multi-node coordination, node failure and large-upload throughput. Current per-session lock coordination targets processes sharing a local filesystem.
+9. **Windows filesystem and tenant review:** broader ACL/reparse behavior across import/export/backup and hosted tenant boundaries.
+10. **Thermal/vision accuracy:** held-out precision/recall, thermal calibration, normalization, Geo-NMS, multi-view consensus, hard negatives, boundary/tile validation and cross-site generalization on labelled orthomosaics.
+11. **Large geospatial acceptance:** multiband/nodata/rotated rasters, outer-edge tolerance, per-tile class validation, directory indexing, large COGs and vector alignment on production-sized orthomosaics.
+12. **Production operations:** monitoring, alerting, distributed queues, object storage, backups, restore drills, rollback and disaster recovery.
+13. **Windows and hosted deployment acceptance:** clean install/update/uninstall, dependency resolution, CUDA provider parity, real MCP host configuration and sustained-volume operation.
+14. **Photogrammetry integration:** PIX4Dmapper/PIX4Dmatic and Agisoft Metashape calibrated camera metadata, intrinsics/pose handling, ray-to-DSM projection and image-to-ground coordinate transformation remain deferred.
 
-No test-suite files were modified. Only three existing upload regression cases, one manual TestClient resume exercise, and a Python syntax check were used for this increment; the broad test suite was not run.
+## Validation boundary
+
+No RTX 4090, target Windows desktop, labelled production solar-site dataset, real external MCP host, multi-node object storage or 100 GiB test orthomosaic was available. Do not mark these acceptance items complete based on CPU-side tests, mocked provider calls or small synthetic rasters.

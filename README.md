@@ -1,8 +1,8 @@
-# Solar PV Thermography Detection App v2.1.10.61.1.15 — Audit Progress Build
+# Solar PV Thermography Detection App v2.1.10.62
 
-**Progress snapshot, not a main feature release.** Audit/progress builds use `2.1.10.61.1.x`; main implementation numbering resumes at `2.1.10.62`.
+**Main implementation release.** This release completes the Batch 4 AI and automation scope: MCP Co-Pilot workflows, host-mediated approvals, external MCP protocol tooling, and AI-assisted training recommendation/start controls.
 
-## Included progress to date
+## Included implementation and audit work
 
 - Training live-metrics synchronization and CUDA DataLoader worker-selection efficiency improvements.
 - New-install training defaults avoid forcing deterministic CUDA kernels; existing saved settings are preserved and surfaced in logs/metadata.
@@ -28,9 +28,9 @@
 3. Run `Install_Training_Components.bat` for training components.
 4. Run `Install_MCP_Components.bat` only when MCP integration is required.
 
-## Audit records
+## Release records
 
-See `PROGRESS_SNAPSHOT_v2.1.10.61.1.15.md`, `EXPERT_AUDIT_v2.1.10.61.1.15.md`, `VALIDATION_v2.1.10.61.1.15.md`, `IMPLEMENTATION_GAPS_v2.1.10.61.1.15.md` and `TRAINING_PERFORMANCE_DIAGNOSTICS.md`. Older milestone documents are retained as history.
+See `IMPLEMENTATION_LOG_v2.1.10.62.md`, `EXPERT_AUDIT_v2.1.10.62.md`, `VALIDATION_v2.1.10.62.md`, `IMPLEMENTATION_GAPS_v2.1.10.62.md`, `ROADMAP_IMPLEMENTATION_STATUS_v2.1.10.62.md`, `docs/MCP_COPILOT.md`, `docs/AI_TRAINING_ADVISOR.md` and `TRAINING_PERFORMANCE_DIAGNOSTICS.md`. Earlier milestone documents are retained as history.
 
 ## Acceptance still open
 

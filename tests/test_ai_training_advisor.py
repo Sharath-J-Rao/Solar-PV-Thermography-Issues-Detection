@@ -78,7 +78,7 @@ def test_api_persists_recommendation_and_requires_confirmation_before_start(tmp_
     monkeypatch.setenv("SOLARPV_AI_API_KEY", "test-key")
     monkeypatch.setenv("SOLARPV_AI_MODEL", "test-model")
     response = {"choices": [{"message": {"content": json.dumps(_recommendation())}}]}
-    monkeypatch.setattr("urllib.request.urlopen", lambda *_a, **_k: _ProviderResponse(response))
+    monkeypatch.setattr("thermoai.ai_provider._open_provider_request", lambda *_a, **_k: _ProviderResponse(response))
 
     app = create_app(tmp_path / "app.sqlite3")
     client = TestClient(app)
@@ -125,7 +125,7 @@ def test_ai_start_rejects_dataset_changed_after_recommendation(tmp_path, monkeyp
     monkeypatch.setenv("SOLARPV_AI_API_KEY", "test-key")
     monkeypatch.setenv("SOLARPV_AI_MODEL", "test-model")
     response = {"choices": [{"message": {"content": json.dumps(_recommendation())}}]}
-    monkeypatch.setattr("urllib.request.urlopen", lambda *_a, **_k: _ProviderResponse(response))
+    monkeypatch.setattr("thermoai.ai_provider._open_provider_request", lambda *_a, **_k: _ProviderResponse(response))
     app = create_app(tmp_path / "app.sqlite3")
     client = TestClient(app)
     project = app.state.store.ensure_default_project()
@@ -138,3 +138,86 @@ def test_ai_start_rejects_dataset_changed_after_recommendation(tmp_path, monkeyp
         "recommendation_id": result["recommendation_id"], "confirmed": True,
     })
     assert response.status_code == 409
+
+
+def test_ai_recommendation_concurrent_approval_starts_only_one_job(tmp_path, monkeypatch):
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    monkeypatch.setenv("SOLARPV_AI_API_KEY", "test-key")
+    monkeypatch.setenv("SOLARPV_AI_MODEL", "test-model")
+    response = {"choices": [{"message": {"content": json.dumps(_recommendation())}}]}
+    monkeypatch.setattr("thermoai.ai_provider._open_provider_request", lambda *_a, **_k: _ProviderResponse(response))
+
+    app = create_app(tmp_path / "app.sqlite3")
+    project = app.state.store.ensure_default_project()
+    yaml_path = _dataset(tmp_path / "dataset")
+    with TestClient(app) as client:
+        generated = client.post("/api/v1/train/ai/recommendations", json={
+            "project_id": project["id"], "data_yaml": str(yaml_path),
+        })
+    assert generated.status_code == 201, generated.text
+    recommendation_id = generated.json()["recommendation_id"]
+
+    started = []
+    lock = threading.Lock()
+
+    def fake_start(request):
+        time.sleep(0.1)
+        with lock:
+            job_id = f"ai-job-{len(started) + 1}"
+            started.append(job_id)
+        app.state.store.create_training_run_job_if_idle(job_id, project["id"], request.model_dump())
+        return {"status": "queued", "job_id": job_id}
+
+    app.state.start_training_handler = fake_start
+
+    def approve_once():
+        with TestClient(app) as client:
+            return client.post("/api/v1/train/ai/start", json={
+                "recommendation_id": recommendation_id, "confirmed": True,
+            })
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _index: approve_once(), range(2)))
+
+    assert sorted(item.status_code for item in results) == [202, 409]
+    assert len(started) == 1
+    record = app.state.store.get_ai_training_recommendation(recommendation_id)
+    assert record["status"] == "started"
+    assert record["job_id"] == started[0]
+
+
+def test_ai_training_start_marks_claim_failed_when_launcher_rejects_start(tmp_path, monkeypatch):
+    from fastapi import HTTPException
+
+    monkeypatch.setenv("SOLARPV_AI_API_KEY", "test-key")
+    monkeypatch.setenv("SOLARPV_AI_MODEL", "test-model")
+    response = {"choices": [{"message": {"content": json.dumps(_recommendation())}}]}
+    monkeypatch.setattr("thermoai.ai_provider._open_provider_request", lambda *_a, **_k: _ProviderResponse(response))
+    app = create_app(tmp_path / "app.sqlite3")
+    with TestClient(app) as client:
+        project = app.state.store.ensure_default_project()
+        yaml_path = _dataset(tmp_path / "dataset")
+        generated = client.post("/api/v1/train/ai/recommendations", json={
+            "project_id": project["id"], "data_yaml": str(yaml_path),
+        })
+        recommendation_id = generated.json()["recommendation_id"]
+
+        def reject_start(_request):
+            raise HTTPException(status_code=409, detail="Accelerator is busy")
+
+        app.state.start_training_handler = reject_start
+        failed = client.post("/api/v1/train/ai/start", json={
+            "recommendation_id": recommendation_id, "confirmed": True,
+        })
+        assert failed.status_code == 409
+        record = app.state.store.get_ai_training_recommendation(recommendation_id)
+        assert record["status"] == "rejected"
+        with app.state.store.connect() as conn:
+            claim = conn.execute(
+                "SELECT status FROM ai_training_recommendation_claims WHERE recommendation_id=?",
+                (recommendation_id,),
+            ).fetchone()
+        assert claim["status"] == "failed"

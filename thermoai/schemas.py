@@ -49,7 +49,7 @@ class AIChatMessage(BaseModel):
 
 
 class AITrainingChatRequest(BaseModel):
-    """Short, text-only chat for SolarPV workflow and training help."""
+    """Persisted Co-Pilot chat; read tools may run and mutations require explicit approval."""
     conversation_id: str | None = Field(default=None, max_length=36)
     messages: list[AIChatMessage] = Field(min_length=1, max_length=50)
     attachment_ids: list[str] = Field(default_factory=list, max_length=50)

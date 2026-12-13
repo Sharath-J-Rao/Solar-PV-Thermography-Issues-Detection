@@ -1891,14 +1891,30 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         training_request = TrainRequest(data_yaml=str(data_yaml), **{
             key: config[key] for key in ("epochs", "batch", "imgsz_h", "imgsz_w")
         })
+        if not store.claim_ai_training_recommendation(
+                request.recommendation_id, str(record["project_id"]), str(record["dataset_fingerprint"])):
+            raise HTTPException(status_code=409, detail="This AI recommendation has already been claimed or started.")
         start_handler = getattr(app.state, "start_training_handler", None)
         if not callable(start_handler):
+            store.fail_ai_training_recommendation_claim(request.recommendation_id)
             raise HTTPException(status_code=503, detail="Training handler is unavailable.")
-        result = start_handler(training_request)
-        job_id = str(result.get("job_id") or "")
-        if not job_id:
-            raise HTTPException(status_code=500, detail="Training handler returned no job id; recommendation was not marked started.")
-        store.update_ai_training_recommendation(request.recommendation_id, status="started", job_id=job_id)
+        try:
+            result = start_handler(training_request)
+            job_id = str(result.get("job_id") or "") if isinstance(result, dict) else ""
+            if not job_id:
+                store.fail_ai_training_recommendation_claim(request.recommendation_id)
+                raise HTTPException(status_code=500, detail="Training handler returned no job id; recommendation was marked failed.")
+        except HTTPException:
+            # The claim state lives in the claims table, not the constrained
+            # recommendation.status column. This is safe to call even when an
+            # inner failure path already marked the claim failed.
+            store.fail_ai_training_recommendation_claim(request.recommendation_id)
+            raise
+        except Exception as exc:
+            store.fail_ai_training_recommendation_claim(request.recommendation_id)
+            raise HTTPException(status_code=503, detail=f"Could not start AI-recommended training: {type(exc).__name__}: {exc}") from exc
+        if not store.complete_ai_training_recommendation_claim(request.recommendation_id, job_id):
+            raise HTTPException(status_code=409, detail="AI training recommendation claim was lost before finalization.")
         return {**result, "recommendation_id": request.recommendation_id,
                 "ai_recommendation_status": "started"}
 

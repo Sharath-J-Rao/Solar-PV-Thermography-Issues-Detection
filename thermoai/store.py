@@ -17,7 +17,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Iterator, Any
 
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 CURRENT_TAXONOMY_PROFILE = "solar_pv_qc_full_taxonomy_v1"
 DEFAULT_PROJECT_ID = "00000000-0000-4000-8000-000000000041"
 
@@ -227,6 +227,11 @@ add:bounded_sqlite_backed_ai_copilot_conversation_history
 retain:last_100_messages_per_conversation_and_90_days
 """
 
+_MIGRATION_V13 = """
+add:single_use_claims_for_ai_training_recommendations
+prevent:concurrent_duplicate_training_starts
+"""
+
 
 class StoreError(RuntimeError):
     """Raised when a persisted object is missing or violates a store invariant."""
@@ -377,6 +382,15 @@ class SQLiteStore:
             if not applied_v12:
                 self._apply_v12(conn)
                 conn.execute("INSERT INTO schema_migrations(id,applied_at,checksum) VALUES(12,?,?)", (_now(), v12_checksum))
+                conn.commit()
+
+            v13_checksum = hashlib.sha256(_MIGRATION_V13.encode("utf-8")).hexdigest()
+            applied_v13 = conn.execute("SELECT checksum FROM schema_migrations WHERE id=13").fetchone()
+            if applied_v13 and applied_v13["checksum"] != v13_checksum:
+                raise StoreError("Schema migration v13 checksum mismatch; refusing to change an applied migration")
+            if not applied_v13:
+                self._apply_v13(conn)
+                conn.execute("INSERT INTO schema_migrations(id,applied_at,checksum) VALUES(13,?,?)", (_now(), v13_checksum))
                 conn.commit()
 
     @staticmethod
@@ -562,6 +576,49 @@ class SQLiteStore:
         item["recommendation"] = _load(item.pop("recommendation_json"), {})
         return item
 
+    def claim_ai_training_recommendation(
+        self, recommendation_id: str, project_id: str, dataset_fingerprint: str,
+    ) -> bool:
+        """Atomically claim a proposed recommendation so concurrent approvals cannot start duplicate jobs."""
+        with self.transaction() as conn:
+            cursor = conn.execute(
+                "INSERT OR IGNORE INTO ai_training_recommendation_claims(recommendation_id,claimed_at,status) "
+                "SELECT id,?,'starting' FROM ai_training_recommendations "
+                "WHERE id=? AND project_id=? AND dataset_fingerprint=? AND status='proposed'",
+                (_now(), recommendation_id, project_id, dataset_fingerprint),
+            )
+            return cursor.rowcount == 1
+
+    def complete_ai_training_recommendation_claim(self, recommendation_id: str, job_id: str) -> bool:
+        """Commit the single-use claim and link the queued training job atomically."""
+        now = _now()
+        with self.transaction() as conn:
+            claim = conn.execute(
+                "UPDATE ai_training_recommendation_claims SET status='started' "
+                "WHERE recommendation_id=? AND status='starting'", (recommendation_id,),
+            )
+            if claim.rowcount != 1:
+                return False
+            recommendation = conn.execute(
+                "UPDATE ai_training_recommendations SET status='started',job_id=?,updated_at=? "
+                "WHERE id=? AND status='proposed'", (job_id, now, recommendation_id),
+            )
+            if recommendation.rowcount != 1:
+                raise StoreError("AI training recommendation could not be finalized after starting.")
+            return True
+
+    def fail_ai_training_recommendation_claim(self, recommendation_id: str) -> None:
+        """Mark a claimed recommendation as failed/rejected so it cannot start twice."""
+        with self.transaction() as conn:
+            conn.execute(
+                "UPDATE ai_training_recommendation_claims SET status='failed' "
+                "WHERE recommendation_id=? AND status='starting'", (recommendation_id,),
+            )
+            conn.execute(
+                "UPDATE ai_training_recommendations SET status='rejected',updated_at=? "
+                "WHERE id=? AND status='proposed'", (_now(), recommendation_id),
+            )
+
     def update_ai_training_recommendation(
         self, recommendation_id: str, *, status: str, job_id: str | None = None,
     ) -> dict[str, Any] | None:
@@ -571,6 +628,23 @@ class SQLiteStore:
             conn.execute("UPDATE ai_training_recommendations SET status=?,job_id=COALESCE(?,job_id),updated_at=? WHERE id=?",
                          (status, job_id, _now(), recommendation_id))
         return self.get_ai_training_recommendation(recommendation_id)
+
+    @staticmethod
+    def _apply_v13(conn: sqlite3.Connection) -> None:
+        """Store atomic one-time claims for AI-recommended training starts."""
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS ai_training_recommendation_claims ("
+                "recommendation_id TEXT PRIMARY KEY REFERENCES ai_training_recommendations(id) ON DELETE CASCADE,"
+                "claimed_at TEXT NOT NULL,"
+                "status TEXT NOT NULL CHECK(status IN ('starting','started','failed'))"
+                ")"
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
 
     @staticmethod
     def _apply_v3(conn: sqlite3.Connection) -> None:

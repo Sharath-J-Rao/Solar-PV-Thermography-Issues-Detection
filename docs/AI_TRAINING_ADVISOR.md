@@ -39,9 +39,9 @@ Example request body for step 4:
 {"recommendation_id": "<returned-id>", "confirmed": true}
 ```
 
-The AI Co-Pilot workspace includes text-only chat and a training recommendation panel over this API. Chat messages are sent to the configured provider and cannot invoke tools. AI services are optional and need a valid provider key/model to return recommendations.
+The AI Co-Pilot workspace supports allowlisted tool-assisted chat alongside the training recommendation panel. Read-only tools may inspect live SolarPV state; every state-changing proposal is persisted and requires explicit operator approval before execution. MCP hosts use the same API chat/action contracts and collect approval through MCP elicitation. Provider base URLs are validated, non-loopback HTTP is rejected, and HTTP redirects are not followed so provider credentials cannot be forwarded to a redirect target. AI services are optional and need a valid provider key/model to return recommendations.
 
 
 ### Conversation-bound action approvals
 
-State-changing Co-Pilot proposals are tied to the browser-local conversation UUID that created them. Approve and decline actions must submit that same conversation ID; a cross-thread request is rejected without consuming the real pending token. This prevents accidental cross-conversation token use but is not an authentication or RBAC mechanism.
+State-changing Co-Pilot proposals are tied to the browser-local conversation UUID that created them. Approve and decline actions must submit that same conversation ID; a cross-thread request is rejected without consuming the real pending token. This prevents accidental cross-conversation token use but is not an authentication or RBAC mechanism. The MCP host uses the same conversation ID across turns; MCP action tokens never appear in the final tool response. Each proposed mutation receives its own host-side approval request. AI-recommended training starts also use a persistent SQLite single-use claim so concurrent confirmation calls cannot queue duplicate runs.

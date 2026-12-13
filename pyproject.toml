@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "drone-thermoai-engine"
-version = "2.1.10.61.1.15"
+version = "2.1.10.62"
 description = "Solar PV Thermography Detection App with full QC taxonomy"
 readme = "README.md"
 requires-python = ">=3.10"

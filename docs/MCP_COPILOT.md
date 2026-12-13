@@ -33,9 +33,18 @@ The default URL is `http://127.0.0.1:8765`. HTTP is restricted to loopback. Remo
 
 ## Tools and confirmation
 
-Read tools expose API health, project/dataset/job summaries, job progress, and compact inference summaries. Lists are capped at 100 entries; MCP request payloads are capped at 1 MiB and API responses at 2 MiB. The HTTP client disables environment proxies and never follows redirects, so a configured bearer token is never forwarded to a redirected origin. Returned summaries omit local file paths, raw detections, and unrecognized fields.
+The server exposes bounded, path-minimized read tools for API health, projects, datasets, jobs, job status and inference summaries. It also exposes the following operator workflows:
 
-The only mutating tools currently exposed are training start, inference start, and job cancellation. Each uses MCP elicitation to request an explicit user approval from the host. The tool schema has no model-controlled `confirmed` switch. If the MCP client lacks elicitation support, the request fails closed; do not enable mutations in clients that cannot display and collect the approval. No review mutation is exposed because the current API has no sufficiently established review write contract for this bridge.
+- `solarpv_copilot_chat`: continues a Co-Pilot conversation. Pass back the `conversation_id` returned by the previous call to keep the same conversation and its persisted history. Read-only Co-Pilot tools execute against the live API; state-changing proposals are handled one by one through MCP elicitation.
+- `solarpv_ai_training_recommendation`: requests a constrained training recommendation. The host first asks the operator to consent to sending aggregate image/class/label statistics to the configured AI provider. The images and raw label files are not uploaded. The dataset YAML path is sent only to the configured SolarPV API so it can inspect the dataset in the API host environment; the provider receives aggregate statistics, not the path, imagery or raw label contents.
+- `solarpv_start_ai_recommended_training`: starts a previously saved recommendation after a separate explicit host-user approval. The API revalidates the dataset fingerprint, allowlisted parameters and single-use recommendation claim before dispatching the normal training worker.
+- `solarpv_start_training`, `solarpv_start_inference`, `solarpv_cancel_job`, `solarpv_pause_job` and `solarpv_resume_job`: direct, bounded lifecycle tools. Each requires an MCP elicitation approval; a model cannot set a `confirmed` argument.
+
+Co-Pilot chat may also stage `change_setting`, `start_training`, `start_detection`, `cancel_job`, `pause_job`, `resume_job`, `reclassify_detection`, `remove_detection` and `add_detection` actions. Each pending action is separately shown to the operator. The approval prompt describes the target and important parameter changes while omitting absolute local paths. A missing/declined elicitation fails closed; the staged action is declined rather than executed. MCP responses remove action tokens, credential-like strings and local filesystem paths.
+
+The HTTP client disables environment proxies and never follows redirects, so a configured bearer token is not forwarded to a redirected origin. MCP payloads are capped at 1 MiB and API responses at 2 MiB. Returned summaries are allowlisted and bounded.
+
+The official MCP SDK is an optional dependency (`pip install -e ".[mcp]"`). The project CI test installation includes this extra so the official in-memory MCP protocol tests run rather than being skipped. An external desktop host still needs a real connection/elicitation acceptance test on the target Windows installation; that is not inferred from the in-memory protocol test.
 
 The bridge forwards requested input paths to the configured SolarPV API, which remains responsible for its existing validation and data-root checks. Use only a trusted local API or a properly secured hosted endpoint.
 

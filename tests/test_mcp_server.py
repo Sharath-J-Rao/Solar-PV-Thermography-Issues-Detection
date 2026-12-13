@@ -11,6 +11,11 @@ from thermoai.mcp_server import (
     MCPServiceError,
     SolarPVApiClient,
     SolarPVMCPService,
+    _copilot_approval_message,
+    _display_basename,
+    _sanitize_mcp_value,
+    COPILOT_ACTIONS,
+    run_copilot_chat,
 )
 
 
@@ -167,6 +172,113 @@ def test_api_response_size_is_bounded(tmp_path):
         service.health()
 
 
+
+
+def test_copilot_chat_uses_conversation_bound_api_actions_and_never_returns_tokens(tmp_path):
+    import uuid
+
+    conversation = str(uuid.uuid4())
+    action_token = "a" * 32
+    opener = _Opener([
+        {"conversation_id": conversation, "reply": "I can pause this run.",
+         "tool_results": [{"tool": "get_job", "result": {"job_id": "job-1", "status": "running"}}],
+         "pending_actions": [{"token": action_token, "tool": "pause_job",
+                              "arguments": {"job_id": "job-1"}, "summary": "Pause job-1"}]},
+        {"tool": "pause_job", "result": {"job_id": "job-1", "status": "pause_requested"}},
+        {"declined": True},
+    ])
+    service, client = _service(tmp_path, opener=opener)
+    chat = service.copilot_chat("Pause the training run", conversation_id=conversation)
+    assert chat["conversation_id"] == conversation
+    assert chat["pending_actions"][0]["token"] == action_token  # internal hand-off only
+    service.execute_copilot_action(action_token, conversation, action_name="pause_job")
+    service.decline_copilot_action(action_token, conversation, action_name="pause_job")
+    assert [request.full_url for request, _ in opener.requests] == [
+        "http://127.0.0.1:8765/api/v1/train/ai/chat",
+        "http://127.0.0.1:8765/api/v1/train/ai/actions/execute",
+        "http://127.0.0.1:8765/api/v1/train/ai/actions/decline",
+    ]
+    chat_body = json.loads(opener.requests[0][0].data)
+    assert chat_body["conversation_id"] == conversation
+    assert chat_body["messages"] == [{"role": "user", "content": "Pause the training run"}]
+    assert json.loads(opener.requests[1][0].data) == {
+        "action_token": action_token, "conversation_id": conversation, "confirmed": True}
+    assert action_token not in (tmp_path / "logs" / "mcp_audit.jsonl").read_text(encoding="utf-8")
+
+
+def test_copilot_chat_orchestrator_executes_only_explicitly_approved_actions():
+    import asyncio
+    import uuid
+
+    class _Service:
+        def __init__(self):
+            self.executed = []
+            self.declined = []
+
+        def copilot_chat(self, _message, *, conversation_id=None):
+            conversation = conversation_id or str(uuid.uuid4())
+            return {"conversation_id": conversation, "reply": "Review the action.",
+                    "tool_results": [{"tool": "get_job", "result": {"job_id": "job-1", "status": "running",
+                                                                            "asset_path": "C:/private/a.tif"}}],
+                    "pending_actions": [
+                        {"token": "b" * 32, "tool": "pause_job", "arguments": {"job_id": "job-1"}},
+                        {"token": "c" * 32, "tool": "start_training", "arguments": {"dataset_parent": "C:/private/ds"}},
+                    ]}
+
+        def execute_copilot_action(self, token, conversation, *, action_name):
+            self.executed.append((token, conversation, action_name))
+            return {"job_id": "job-1", "status": "pause_requested", "asset_path": "C:/private/a.tif"}
+
+        def decline_copilot_action(self, token, conversation, *, action_name):
+            self.declined.append((token, conversation, action_name))
+            return {"declined": True}
+
+    async def scenario():
+        service = _Service()
+        prompts = []
+
+        async def approve_first_only(prompt):
+            prompts.append(prompt)
+            return len(prompts) == 1
+
+        result = await run_copilot_chat(service, "Pause the active job", None, approve_first_only)
+        assert len(service.executed) == 1
+        assert len(service.declined) == 1
+        assert result["action_results"][0]["status"] == "executed"
+        assert result["action_results"][1]["status"] == "declined"
+        assert "C:/private" not in json.dumps(result)
+        assert "C:/private" not in " ".join(prompts)
+
+        async def unavailable(_prompt):
+            raise RuntimeError("elicitation not supported")
+
+        result2 = await run_copilot_chat(service, "Pause it", result["conversation_id"], unavailable)
+        assert result2["action_results"][0]["status"] == "approval_unavailable"
+
+    asyncio.run(scenario())
+
+
+def test_ai_training_recommendation_is_bounded_and_start_requires_confirmation(tmp_path):
+    opener = _Opener([
+        {"recommendation_id": "rec-1", "status": "proposed", "requires_confirmation": True,
+         "dataset_summary": {"train_image_count": 10, "data_yaml": "C:/private/data.yaml"},
+         "recommendation": {"epochs": 80, "batch": 4, "rationale": "Balanced run", "learning_rate": 0.2}},
+        {"job_id": "job-ai", "status": "queued", "ai_recommendation_status": "started"},
+    ])
+    service, _ = _service(tmp_path, opener=opener)
+    result = service.create_ai_training_recommendation(
+        project_id="project-1", data_yaml="C:/private/data.yaml",
+        current_config={"epochs": 100, "batch": 8, "learning_rate": 0.4},
+    )
+    assert result["recommendation_id"] == "rec-1"
+    assert result["recommendation"] == {"epochs": 80, "batch": 4, "rationale": "Balanced run"}
+    assert "data_yaml" not in json.dumps(result)
+    with pytest.raises(PermissionError, match="explicit user approval"):
+        service.start_ai_recommended_training("rec-1", confirmed=False)
+    started = service.start_ai_recommended_training("rec-1", confirmed=True)
+    assert started == {"job_id": "job-ai", "status": "queued", "ai_recommendation_status": "started"}
+    assert json.loads(opener.requests[0][0].data)["current_config"] == {"epochs": 100, "batch": 8}
+
 @pytest.mark.anyio
 async def test_official_mcp_protocol_lists_and_calls_allowlisted_tools(tmp_path):
     pytest.importorskip("mcp")
@@ -213,6 +325,18 @@ async def test_official_mcp_protocol_lists_and_calls_allowlisted_tools(tmp_path)
             assert confirmed is True
             return {"job_id": "j1", "status": "running"}
 
+        def copilot_chat(self, message, *, conversation_id=None):
+            import uuid
+            return {"conversation_id": conversation_id or str(uuid.uuid4()), "reply": "Hello",
+                    "tool_results": [], "pending_actions": []}
+
+        def create_ai_training_recommendation(self, **_kwargs):
+            return {"recommendation_id": "rec-1", "requires_confirmation": True}
+
+        def start_ai_recommended_training(self, recommendation_id, *, confirmed):
+            assert confirmed is True
+            return {"job_id": "j4", "recommendation_id": recommendation_id, "status": "queued"}
+
     server = create_mcp_server(StubService())
     async def approve(_context, _params):
         return ElicitResult(action="accept", content={"approve": True})
@@ -226,6 +350,8 @@ async def test_official_mcp_protocol_lists_and_calls_allowlisted_tools(tmp_path)
             "solarpv_health", "solarpv_list_projects", "solarpv_list_datasets", "solarpv_list_jobs",
             "solarpv_get_job_status", "solarpv_get_inference_summary", "solarpv_start_training",
             "solarpv_start_inference", "solarpv_cancel_job", "solarpv_pause_job", "solarpv_resume_job",
+            "solarpv_copilot_chat", "solarpv_ai_training_recommendation",
+            "solarpv_start_ai_recommended_training",
         }
         training_tool = next(tool for tool in tools.tools if tool.name == "solarpv_start_training")
         assert "confirmed" not in training_tool.inputSchema["properties"]
@@ -239,6 +365,13 @@ async def test_official_mcp_protocol_lists_and_calls_allowlisted_tools(tmp_path)
         assert paused.structuredContent == {"job_id": "j1", "status": "pause_requested"}
         resumed = await session.call_tool("solarpv_resume_job", {"job_id": "j1"})
         assert resumed.structuredContent == {"job_id": "j1", "status": "running"}
+        chat = await session.call_tool("solarpv_copilot_chat", {"message": "Show current jobs"})
+        assert chat.structuredContent["reply"] == "Hello"
+        recommendation = await session.call_tool("solarpv_ai_training_recommendation", {
+            "project_id": "p1", "data_yaml": "C:/datasets/data.yaml"})
+        assert recommendation.structuredContent["recommendation_id"] == "rec-1"
+        ai_started = await session.call_tool("solarpv_start_ai_recommended_training", {"recommendation_id": "rec-1"})
+        assert ai_started.structuredContent["job_id"] == "j4"
 
 
 @pytest.mark.anyio
@@ -267,3 +400,82 @@ async def test_protocol_mutations_fail_closed_when_user_declines(tmp_path):
         result = await session.call_tool("solarpv_start_training", {"data_yaml": "dataset.yaml"})
         assert result.structuredContent["status"] == "cancelled"
         assert not service.called
+
+
+def test_mcp_copilot_redacts_paths_and_credentials_embedded_in_free_text():
+    value = _sanitize_mcp_value({
+        "reply": "Dataset C:/private/Solar PV/site data.yaml uses /home/user/Solar PV/data.yaml; API_KEY=sk-live-secret; key sk-proj-abcdefghijklmnop123456",
+        "details": {"asset_path": "C:/private/site/data.tif", "job_id": "job-1"},
+    })
+    rendered = json.dumps(value)
+    assert "C:/private" not in rendered
+    assert "/home/user" not in rendered
+    assert "sk-live-secret" not in rendered
+    assert "sk-proj-abcdefghijklmnop123456" not in rendered
+    assert value["details"] == {"job_id": "job-1"}
+
+
+def test_copilot_approval_prompt_identifies_target_and_semantic_change_without_full_path():
+    train = _copilot_approval_message({"tool": "start_training", "arguments": {
+        "data_yaml": "C:/private/site-a/data.yaml", "epochs": 120, "batch": 8, "variant": "yolo26-obb"}})
+    assert "data.yaml" in train and "120" in train and "batch=8" in train
+    assert "C:/private" not in train
+
+    reclassify = _copilot_approval_message({"tool": "reclassify_detection", "arguments": {
+        "job_id": "job-1", "detection_id": "det-2", "class_index": 4}})
+    assert "det-2" in reclassify and "class index 4" in reclassify
+
+    detection = _copilot_approval_message({"tool": "start_detection", "arguments": {
+        "asset_path": "D:/private/site/ortho.tif", "mode": "orthomosaic_only",
+        "module_type": "crystalline_silicon"}})
+    assert "ortho.tif" in detection and "D:/private" not in detection
+
+    secret_change = _copilot_approval_message({"tool": "change_setting", "arguments": {
+        "section": "AI_COPILOT", "key": "Api_Key", "value": "do-not-display-this"}})
+    assert "<redacted>" in secret_change and "do-not-display-this" not in secret_change
+
+
+def test_mcp_copilot_action_allowlist_stays_in_sync_with_desktop_copilot_tools():
+    from thermoai.ai_copilot import READ_ONLY_TOOLS, TOOLS
+
+    desktop_tool_names = {item["function"]["name"] for item in TOOLS}
+    desktop_mutations = desktop_tool_names - READ_ONLY_TOOLS
+    assert desktop_mutations == COPILOT_ACTIONS
+
+
+def test_mcp_declines_actions_unknown_to_older_mcp_builds():
+    import asyncio
+
+    class _Service:
+        def __init__(self):
+            self.declined = []
+            self.executed = []
+
+        def copilot_chat(self, _message, *, conversation_id=None):
+            return {"conversation_id": conversation_id or "f221a0a8-d2f8-44e9-8a91-e12ca7d3d449",
+                    "reply": "A newer action was proposed.", "tool_results": [],
+                    "pending_actions": [{"token": "d" * 32, "tool": "future_action", "arguments": {}}]}
+
+        def decline_copilot_action(self, token, conversation, *, action_name):
+            self.declined.append((token, conversation, action_name))
+            return {"declined": True}
+
+        def execute_copilot_action(self, *args, **kwargs):
+            self.executed.append((args, kwargs))
+            raise AssertionError("Unsupported action must never execute")
+
+    service = _Service()
+
+    async def approve(_prompt):
+        raise AssertionError("Unsupported actions should be declined without requesting approval")
+
+    result = asyncio.run(run_copilot_chat(service, "Do a future action", None, approve))
+    assert result["action_results"][0]["status"] == "rejected"
+    assert service.declined == [(
+        "d" * 32, "f221a0a8-d2f8-44e9-8a91-e12ca7d3d449", "unsupported_action")]
+    assert service.executed == []
+
+
+def test_mcp_display_basename_handles_windows_and_posix_paths_without_disclosure():
+    assert _display_basename("C:\\Solar PV\\Site A\\data.yaml") == "data.yaml"
+    assert _display_basename("/srv/solar/Site A/data.yaml") == "data.yaml"
