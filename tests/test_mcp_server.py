@@ -350,6 +350,8 @@ async def test_official_mcp_protocol_lists_and_calls_allowlisted_tools(tmp_path)
             "solarpv_health", "solarpv_list_projects", "solarpv_list_datasets", "solarpv_list_jobs",
             "solarpv_get_job_status", "solarpv_get_inference_summary", "solarpv_start_training",
             "solarpv_start_inference", "solarpv_cancel_job", "solarpv_pause_job", "solarpv_resume_job",
+            "solarpv_list_training_runs", "solarpv_get_live_training_metrics",
+            "solarpv_get_training_metrics",
             "solarpv_copilot_chat", "solarpv_ai_training_recommendation",
             "solarpv_start_ai_recommended_training",
         }
