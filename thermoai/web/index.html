@@ -1436,7 +1436,19 @@ async function hostedBrowse(kind, title) {
 }
 async function choosePath(request) {
   if (hostedApiToken) return hostedBrowse(request.kind, request.title);
-  return post('/api/v1/browse', request);
+  // A fresh hosted session has no token in sessionStorage yet. Probe the hosted
+  // picker through the authenticated fetch path so it prompts for a token before
+  // deciding whether the server is desktop or hosted; never call the desktop
+  // tkinter browse route on a hosted deployment.
+  try {
+    await api('/api/v1/hosted/files');
+    return hostedBrowse(request.kind, request.title);
+  } catch (error) {
+    if (String(error.message || '').includes('Hosted picker is unavailable')) {
+      return post('/api/v1/browse', request);
+    }
+    throw error;
+  }
 }
 async function browseInto(inputId, kind, title) {
   try { const res = await choosePath({kind, title, initial_dir: browseStart(inputId)}); if (res.path) { $(inputId).value = res.path; store('p.' + inputId, res.path); updatePipeline(); $(inputId).dispatchEvent(new Event('change')); } }
