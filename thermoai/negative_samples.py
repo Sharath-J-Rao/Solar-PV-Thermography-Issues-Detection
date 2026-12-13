@@ -60,31 +60,23 @@ def _raster_preview(path: Path, max_side: int = 1600) -> tuple[str, int, int, bo
         scale = min(1.0, float(max_side) / max(width, height))
         out_width = max(1, int(round(width * scale)))
         out_height = max(1, int(round(height * scale)))
-        band_count = min(3, int(dataset.count))
-        if band_count < 1:
-            raise ValueError("The raster has no readable bands")
-        data = dataset.read(
-            indexes=list(range(1, band_count + 1)),
-            out_shape=(band_count, out_height, out_width),
-            resampling=Resampling.bilinear,
+        from .inference import (
+            get_raster_display_profile, _apply_raster_display_scaling, raster_window_to_rgb,
         )
-        def scale_band(band):
-            values = band.astype(np.float32, copy=False)
-            finite = np.isfinite(values)
-            if not finite.any():
-                return np.zeros(values.shape, dtype=np.uint8)
-            low, high = np.percentile(values[finite], (2, 98))
-            if high <= low:
-                low, high = float(np.min(values[finite])), float(np.max(values[finite]))
-            if high <= low:
-                return np.zeros(values.shape, dtype=np.uint8)
-            return np.clip((values - low) * (255.0 / (high - low)), 0, 255).astype(np.uint8)
-        if band_count < 3:
-            # Match inference: fewer than three bands use the first as grayscale.
-            gray = scale_band(data[0])
-            rgb = np.repeat(gray[:, :, None], 3, axis=2)
-        else:
-            rgb = np.stack([scale_band(data[index]) for index in range(3)], axis=2)
+        indexes, value_range, palette_values = get_raster_display_profile(path)
+        data = dataset.read(
+            indexes=list(indexes), out_shape=(len(indexes), out_height, out_width),
+            resampling=Resampling.nearest if palette_values is not None else Resampling.bilinear,
+            masked=True,
+        )
+        valid = ~np.ma.getmaskarray(data)
+        valid &= (dataset.dataset_mask(out_shape=(out_height, out_width),
+                                       resampling=Resampling.nearest) > 0)[None, :, :]
+        values = np.asarray(data.data)
+        if palette_values is None:
+            values = _apply_raster_display_scaling(values, indexes, dataset.scales, dataset.offsets)
+            valid &= np.isfinite(values)
+        rgb = raster_window_to_rgb(values, valid, value_range, palette_values, channel_first=True)
         from PIL import Image
         output = io.BytesIO()
         Image.fromarray(rgb, mode="RGB").save(output, format="JPEG", quality=88, optimize=True)
