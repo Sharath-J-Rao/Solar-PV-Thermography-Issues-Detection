@@ -291,3 +291,7 @@ H-series follow-up: H-01 same-filesystem startup guard (4163311), existing Windo
 
 
 H-05 follow-up: reject linked ancestors for dataset, Co-Pilot, evidence and reviewed ZIP retention roots (35d0157). No original imagery deletion authorized. H-01–H-05 source follow-ups committed; runtime validation remains pending. M-01 and M-02 excluded by user.
+
+
+### Manual PDF re-audit follow-up
+B-02 reader cleanup verified after executor shutdown; bounded producer join still needs lifecycle review. B-03 cross-track and component guards present. B-04 four raw-result accessor calls present; B-05 authoritative detection rehydration present, export trace pending. H-03 malformed JSON handling f7304d4 and regression tests 5649dfc; B-01/H-03 headerless JSON guard 427149c and regression c5faa95 preserve explicit raw streaming routes. Runtime results pending. Relative path consumers still require inspection. M-01/M-02 enhancements remain excluded by user direction.
