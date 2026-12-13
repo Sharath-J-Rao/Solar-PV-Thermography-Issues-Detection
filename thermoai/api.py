@@ -717,8 +717,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         settings=settings, store=store, app_home=app_home, deploy_mode=deploy_mode,
     ))
 
-    from .routes.detection_review import build_router as build_detection_review_router
-    app.include_router(build_detection_review_router(
+    from .routes.detection_actions import build_actions_router
+    app.include_router(build_actions_router(
         store=store, app_home=app_home,
         refresh_detection_module_association=refresh_detection_module_association,
     ))
