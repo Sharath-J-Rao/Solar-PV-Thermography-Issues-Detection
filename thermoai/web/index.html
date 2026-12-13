@@ -1284,6 +1284,53 @@ function updatePipeline() {
 
 const BROWSE_START = {mdSourceRoot: 'DetectInputFolder', negativeCropSource: 'DetectInputFolder', negativeFolder: 'TrainingInputFolder', rawFolderPath: 'DetectInputFolder', calibrationPath: 'DetectInputFolder', moduleFootprintsPath: 'DetectInputFolder', datasetParent: 'TrainingInputFolder', mdRaster: 'DetectInputFolder', mdGeojson: 'DetectInputFolder', mdOut: 'ExportDatasetFolder', assetPath: 'DetectInputFolder', annotPath: 'DetectInputFolder', weightsPath: 'WeightsFolder', inspRoot: 'ExportDatasetFolder', onnxWeightsPath: 'WeightsFolder', onnxOutputFolder: 'WeightsFolder'};
 const browseStart = id => ((typeof SET !== 'undefined' && SET.PATHS) ? SET.PATHS[BROWSE_START[id]] : '') || '';
+// Incremental SHA-256: bounded memory even for multi-gigabyte local files.
+async function hashUploadFile(file, progress) {
+  const K = new Uint32Array(64), H = new Uint32Array(8);
+  let n = 2, count = 0;
+  while (count < 64) {
+    let prime = true;
+    for (let d=2; d*d<=n; d++) if (n%d===0) {prime=false; break;}
+    if (prime) {
+      if (count<8) H[count] = (Math.sqrt(n)%1)*4294967296;
+      K[count++] = (Math.cbrt(n)%1)*4294967296;
+    }
+    n++;
+  }
+  const W = new Uint32Array(64), rotate = (v,s) => (v>>>s)|(v<<(32-s));
+  function block(view, offset) {
+    for(let i=0;i<16;i++) W[i]=view.getUint32(offset+i*4);
+    for(let i=16;i<64;i++) {
+      const x=W[i-15], y=W[i-2];
+      W[i]=W[i-16]+(rotate(x,7)^rotate(x,18)^(x>>>3))+W[i-7]+(rotate(y,17)^rotate(y,19)^(y>>>10));
+    }
+    let [a,b,c,d,e,f,g,h]=H;
+    for(let i=0;i<64;i++) {
+      const t1=(h+(rotate(e,6)^rotate(e,11)^rotate(e,25))+((e&f)^(~e&g))+K[i]+W[i])|0;
+      const t2=((rotate(a,2)^rotate(a,13)^rotate(a,22))+((a&b)^(a&c)^(b&c)))|0;
+      h=g;g=f;f=e;e=(d+t1)|0;d=c;c=b;b=a;a=(t1+t2)|0;
+    }
+    H[0]+=a;H[1]+=b;H[2]+=c;H[3]+=d;H[4]+=e;H[5]+=f;H[6]+=g;H[7]+=h;
+  }
+  const stride=4*1024*1024;
+  let tail=new Uint8Array(0);
+  for(let offset=0;offset<file.size;offset+=stride) {
+    const bytes=new Uint8Array(await file.slice(offset,offset+stride).arrayBuffer());
+    const view=new DataView(bytes.buffer);
+    const full=bytes.length-bytes.length%64;
+    for(let i=0;i<full;i+=64) block(view,i);
+    tail=bytes.slice(full);
+    progress(Math.min(100,Math.round((offset+bytes.length)*100/file.size)));
+    await new Promise(resolve=>setTimeout(resolve,0));
+  }
+  const pad=new Uint8Array(tail.length<56?64:128);
+  pad.set(tail);pad[tail.length]=128;
+  const view=new DataView(pad.buffer);
+  view.setUint32(pad.length-8,Math.floor(file.size/536870912));
+  view.setUint32(pad.length-4,(file.size*8)>>>0);
+  for(let i=0;i<pad.length;i+=64) block(view,i);
+  return Array.from(H,v=>v.toString(16).padStart(8,'0')).join('');
+}
 async function hostedBrowse(kind, title) {
   const dialog = document.createElement('dialog');
   const heading = document.createElement('h3'); heading.textContent = title || 'Select server path';
@@ -1313,9 +1360,8 @@ async function hostedBrowse(kind, title) {
       const file = upload.files[0]; if (!file) return;
       upload.disabled = true;
       try {
-        if (file.size > 256 * 1024 * 1024) throw new Error('Browser hashing currently supports TIFFs up to 256 MiB; use a server-staged file for larger rasters.');
-        status.textContent = 'Calculating SHA-256…';
-        const digest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', await file.arrayBuffer())), n => n.toString(16).padStart(2,'0')).join('');
+        if (!file.size) throw new Error('Empty files cannot be uploaded.');
+        const digest = await hashUploadFile(file, percent => {status.textContent = 'Calculating SHA-256 ' + percent + '%';});
         const base = '/api/v1/uploads/chunked', key = 'solarpv.upload.' + digest;
         let session = null;
         try {const id = localStorage.getItem(key); if (id) session = await api(base + '/' + encodeURIComponent(id) + '/status');} catch (_) {}
