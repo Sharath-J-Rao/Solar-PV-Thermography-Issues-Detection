@@ -295,8 +295,12 @@ def _write_manifest_atomic(session: Path, manifest: dict[str, Any]) -> None:
 
 def _safe_filename(value: str) -> str:
     name = Path(str(value)).name
-    if name != value or name in {"", ".", ".."} or any(ch in name for ch in ("/", "\\", "\x00")):
-        raise HTTPException(status_code=422, detail="Upload filename must be a plain filename without a path.")
+    reserved = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+    if (
+        name != value or name in {"", ".", ".."} or any(ch in name for ch in ("/", "\\", "\x00", ":"))
+        or name.endswith((" ", ".")) or name.upper().split(".", 1)[0] in reserved
+    ):
+        raise HTTPException(status_code=422, detail="Upload filename must be a safe plain filename without a path or reserved filesystem name.")
     if Path(name).suffix.casefold() not in _ALLOWED_SUFFIXES:
         raise HTTPException(status_code=415, detail="Unsupported upload type. Select TIFF, JPEG, PNG, GeoJSON, ONNX or a supported calibration sidecar (CSV, TXT, XML, XMP or POS).")
     return name
