@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import sys
+import json
 from pathlib import Path
 
 TORCH_VERSION = "2.14.1"
@@ -50,17 +51,27 @@ def install(channel: str, log_path: Path) -> int:
 
 
 def verify(channel: str) -> bool:
+    # Probe in a fresh interpreter: a failed CUDA import or CPU fallback must
+    # never reuse torch modules or native libraries loaded before reinstalling.
+    probe = (
+        "import json, torch; print(json.dumps({'version': torch.__version__, "
+        "'cuda': torch.version.cuda, 'available': torch.cuda.is_available()}))"
+    )
     try:
-        import torch
-    except Exception as exc:
-        print(f"PyTorch import failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        result = subprocess.run([sys.executable, "-c", probe], capture_output=True,
+                                text=True, timeout=120, check=True)
+        info = json.loads(result.stdout.strip().splitlines()[-1])
+        version = info["version"].split("+", 1)[0]
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError, KeyError) as exc:
+        print(f"PyTorch verification failed: {exc}", file=sys.stderr)
         return False
-    version = torch.__version__.split("+", 1)[0]
-    print(f"PyTorch {torch.__version__}; CUDA runtime={torch.version.cuda}; CUDA available={torch.cuda.is_available()}")
+    print(f"PyTorch {info['version']}; CUDA runtime={info['cuda']}; CUDA available={info['available']}")
     if version != TORCH_VERSION:
         print(f"Expected PyTorch {TORCH_VERSION}, found {version}.", file=sys.stderr)
         return False
-    if channel != "cpu" and (torch.version.cuda is None or not torch.cuda.is_available()):
+    if channel == "cpu":
+        return info["cuda"] is None
+    if info["cuda"] is None or not info["available"]:
         print("CUDA wheel installed but CUDA is not usable; replacing it with the CPU wheel.", file=sys.stderr)
         return False
     return True
