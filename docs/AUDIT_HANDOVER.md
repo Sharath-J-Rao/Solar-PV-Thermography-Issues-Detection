@@ -90,3 +90,5 @@ S-03 follow-up: pin LightGlue upstream commit 5a650c444718caffc2669dc0094cde908f
 H-01 partial: upload chunk spools now use root/.spool on persistent upload storage instead of system /tmp; validate directory and free space; batch writes at 1 MiB to reduce threadpool hops. Existing chunk hash/size checks and session locks preserved. Atomic promotion, lock eviction and retention policy remain pending. No runtime tests.
 
 H-01 follow-up: in-memory upload locks now reference-count holders and waiters and evict only after the final reference exits, preserving cross-process file locking. On-disk lock files deliberately retained to avoid inode races. Atomic spool promotion and source retention remain pending. No runtime tests.
+
+H-01 follow-up: named spool file is flushed/fsynced and closed before atomic promotion into chunk target (Windows-compatible close-before-rename); duplicate and failure paths remove spool file. No second chunk copy. Crash-orphan spool cleanup and cross-device mount handling remain pending; raw TIFF retained. No runtime tests.

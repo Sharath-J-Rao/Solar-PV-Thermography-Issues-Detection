@@ -698,8 +698,13 @@ def build_router(upload_root: str | Path) -> APIRouter:
                     status_code=507,
                     detail="Insufficient free storage in the upload spool directory to receive this chunk.",
                 )
-            with tempfile.TemporaryFile(mode="w+b", dir=temp_root) as spool:
-                received, digest = await _receive_chunk_to_spool(request, expected, spool)
+            spool_path = None
+            try:
+                with tempfile.NamedTemporaryFile(mode="w+b", dir=temp_root, prefix="chunk-", delete=False) as spool:
+                    spool_path = Path(spool.name)
+                    received, digest = await _receive_chunk_to_spool(request, expected, spool)
+                    await run_in_threadpool(spool.flush)
+                    await run_in_threadpool(os.fsync, spool.fileno())
                 target = session / f"chunk-{chunk_index:08d}.part"
                 with _session_lock(session, upload_id):
                     session, manifest = get_manifest(upload_id)
@@ -732,19 +737,18 @@ def build_router(upload_root: str | Path) -> APIRouter:
                             detail="A different payload already exists for this chunk index.",
                         )
 
-                    # A unique name makes retries safe even if an earlier process died
-                    # while publishing another temporary chunk. The final rename is atomic.
-                    temporary = session / f".chunk-{chunk_index:08d}.{uuid.uuid4().hex}.tmp"
+                    reject_linked_path_components(root, spool_path, label="Upload spool file")
+                    if not is_regular_nonsymlink_file(spool_path):
+                        raise HTTPException(status_code=409, detail="Upload spool file is unsafe.")
+                    os.replace(spool_path, target)
+                    manifest["last_activity_utc"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                    _write_manifest_atomic(session, manifest)
+            finally:
+                if spool_path is not None:
                     try:
-                        await run_in_threadpool(_publish_spooled_chunk, spool, temporary)
-                        os.replace(temporary, target)
-                        manifest["last_activity_utc"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
-                        _write_manifest_atomic(session, manifest)
-                    finally:
-                        try:
-                            temporary.unlink(missing_ok=True)
-                        except OSError:
-                            pass
+                        spool_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
             return {
                 "upload_id": upload_id, "chunk_index": chunk_index,
                 "received": True, "chunk_sha256": digest,
