@@ -1,0 +1,148 @@
+# On-screen implementation log — v2.1.10.70
+
+This log is maintained in the repository and the key entries are also reported in the live conversation.
+
+## 2026-12-13 — Detection runtime and Windows regression pass
+
+### 1. Detection `project_id` UnboundLocalError
+- **Observed:** `local variable 'project_id' referenced before assignment` during Detect & Review.
+- **Root cause:** `InferenceJobRunner.run_detection_job` assigned `project_id` and `run_id` only inside the optional raw-image image-ZIP block, but the completion/evidence-compaction path uses `project_id` unconditionally. Orthomosaic-only jobs do not enter the ZIP block.
+- **Fix:** added `_persisted_inference_job_identity`; load and validate project/run identity from the persisted inference job immediately after it is retrieved, before optional image-ZIP logic. The ZIP path now reuses the validated variables.
+- **Regression coverage:** added valid orthomosaic/no-raw-image identity coverage and missing project/run/wrong-kind cases.
+- **Commit:** `3e600bf57cbccb8ac57fbab7f414ba2b679a5ed2`.
+
+### 2. Windows MCP integration-command assertion
+- **Observed:** Windows test expected the pip cache path to be embedded in a `cmd.exe` command that actually invokes the dedicated MCP installer.
+- **Root cause:** test encoded the non-Windows direct-pip command contract for the Windows installer path.
+- **Fix:** assert the Windows command invokes `Install_MCP_Components.bat`; separately verify that the installer configures `%INSTALL_DIR%\\cache\\pip` and passes it to pip. Non-Windows still asserts `--cache-dir` in the direct command.
+
+### 3. Windows raster-display cache invalidation
+- **Observed:** test changed a small GeoTIFF in place, restored mtime and expected ctime/inode change. Windows does not guarantee that ctime behaves like POSIX change-time.
+- **Fix:** include a BLAKE2b content fingerprint for small raster assets (up to 8 MiB) in the display-profile cache key. Large orthomosaics remain stat-keyed to avoid full-file hashing during map tile requests.
+- **Regression coverage:** existing same-size/same-mtime content-change test now validates the new fingerprint path.
+
+### 4. CUDA DataLoader worker test
+- **Observed:** Windows expected 6 workers while the code intentionally caps CUDA auto-workers at 4 on Windows.
+- **Fix:** split expectations by explicit platform; Linux check expects 6 from 12 CPUs, Windows check expects the documented 4-worker cap.
+
+### Validation state
+- Latest run before these changes: Linux Python 3.10/3.12, pinned YOLO26-OBB runtime and Ruff/mypy passed; Windows suite failed with the above 3 assertions. Security dependency audits found vulnerable locked/transitive versions and remain open. New CI is required to validate the current commits.
+
+## 2026-12-13 — Audit B-01: hosted path containment (implementation 1/37)
+- **Baseline:** e211854c50aef4cc5b32b833e9360cb01cc47dcc.
+- **Issue:** Hosted API middleware trusted relative client-supplied paths beyond the special 'root' field, enabling traversal via route-dependent resolution.
+- **Change:** Require absolute client filesystem paths in hosted mode; reject Windows drive or backslash-based path syntax where incompatible; use the existing `resolve_within_root` containment helper for canonical symlink-aware verification. Absolute paths outside `SOLARPV_DATA_ROOT` return 403. Remote http/https/s3/gs URLs retain existing behavior. Desktop mode is unchanged.
+- **Modified:** `thermoai/api.py`.
+- **Validation:** Static inspection only; per user policy no test suite execution before implementation 10 and no test suite edits before implementation 30.
+- **Next:** Audit B-02 (verify source and existing remediation before coding).
+
+## 2026-12-13 — Audit B-02 and B-03 baseline reconciliation
+- **B-02:** Pre-existing fix verified in `thermoai/inference.py` (lines 742–793): reader handle cleanup is in the outer `finally` after the `ThreadPoolExecutor` context exits. Do **not** repeat this fix. The separate 0.5-second producer join cancellation behavior remains a review item.
+- **B-03:** Pre-existing fix verified in `thermoai/defect_stitching.py`: `_can_stitch` computes major-axis lateral offset and rejects cross-track offsets above 0.35 of the minimum short side. Do **not** repeat.
+- **No implementation increment** for pre-existing fixes; next unresolved audited defect is B-04.
+
+## 2026-12-13 — B-04 reviewed image-ZIP refresh (new implementation 2)
+- **Defect:** Browser-safe `get_job_summary` strips `image_zip_source_root` and `image_detection_assets`, so refresh always rejects with HTTP 409 and status updates can destructively replace full job results.
+- **Fix:** Added `SQLiteStore.get_raw_job_result` selecting only internal job metadata and result JSON, without detection-table hydration or browser sanitization. Switched all four reviewed-ZIP internal job reads to the raw accessor; existing API summary remains sanitized.
+- **Files:** `thermoai/store.py`, `thermoai/api.py`.
+- **Checks:** Static code inspection, no test suite edits or executions under the 10/30 policy.
+- **Next:** B-05 incomplete model-detection rehydration after manual missed issue.
+
+## 2026-12-13 — B-05 retain model detections after manual missed issue (new implementation 3)
+- **Defect:** Adding one missed-issue box inserted a partial `assets[].detections` array into a compacted inference result; `get_job()` then suppressed the authoritative SQLite detection rehydration, hiding original model detections and GeoJSON exports.
+- **Fix:** For compacted results keep `assets[].detections` absent, persist manual box in canonical detections table, and refresh `detection_count` using an SQL count scoped to run and asset. Preserve legacy non-compacted behavior.
+- **File:** `thermoai/store.py` plus implementation log and handover.
+- **Checks:** Static inspection only; tests not modified or executed per policy.
+- **Next:** B-06 scale/offset GeoTIFF display consistency.
+
+## B-06 — Raster display scaling
+- Apply existing per-band scale/offset helper before RGB conversion in API preview, XYZ tiles and annotation overview; retain raw palette indices and nearest-neighbor palette preview resampling.
+- Static inspection only; runtime tests deferred to scheduled checkpoint.
+
+## B-07 — Hard-negative crops and review UI
+- Use persisted pixel polygons directly for georeferenced crops; validate raster crop bounds before reads.
+- Add selected excluded model detection export button to Detect & Review, using the active run technology and existing endpoint; report export path or failure. No automatic training registration.
+- Static review only; scheduled tests unchanged.
+
+## B-08 — Confidence filtering follow-up
+- Existing unregistered-frame threshold filter verified; reject non-finite scores in remaining raw fallback and evidence archive paths.
+- Static inspection only; tests deferred.
+
+## B-09 — Boundary-safe four-corner OBB
+- Existing four-corner normalization verified. If its rotated envelope extends outside the raster, use the clipped geometry's in-bounds axis-aligned envelope. Edge-only orientation tradeoff; static review, tests deferred.
+
+## B-11 — Training device and metadata
+- Pass resolved device to YOLO26OBBConfig (including checkpoint resume); preserve initial metadata in completed run metadata. Static review only.
+
+## B-12 — Training resolution defaults
+- Replace hardcoded 512×640 request defaults with optional dimensions; worker resolves omissions from GENERAL.TileProfile (width×height). Explicit dimensions retained. Static review only; inspect other schema consumers at scheduled validation.
+
+## B-13 — Read-only inspector
+- Opening datasets no longer invokes destructive cleanup. Existing invalid-label flags remain. Normalize high-bit-depth grayscale previews using shared contrast range. Explicit save behavior unchanged. Test milestone due.
+
+M-05 partial: added transactional SQLite claim_queued_worker_job for independent worker ownership, preserving the shared accelerator slot and skipping cancelling jobs. Not wired into dispatch yet; existing desktop and hosted behavior unchanged. Lease renewal, fenced completion, restart recovery and independent worker integration remain pending. No tests run or edited.
+
+M-05 follow-up: added ownership-checked heartbeat_worker_claim with transactional progress merge and no phase/status changes. Heartbeats are diagnostic only; automatic expiry/reassignment deliberately disabled until fenced writes and recovery are implemented. No runtime caller switched, no tests run or edited. Next preserve claim fields in update_job and integrate fenced execution/recovery.
+
+M-05 follow-up: update_job preserves authoritative dispatch ownership, claim timestamp and heartbeat across progress replacements for claimed jobs. Legacy unclaimed jobs unchanged. Fenced execution and recovery remain pending; no tests run or edited.
+
+M-05 follow-up: update_job accepts optional dispatch_owner and verifies active ownership within the same write transaction before any status/progress/result mutation. Legacy administrative callers unchanged; independent worker callers and detection-table writes are not yet fenced, so automatic reassignment remains disabled. No tests run or edited.
+
+M-05 follow-up: inference detection snapshot persistence now supports transactional dispatch-owner fencing before asset/detection writes. Legacy callers unchanged; independent worker integration and recovery still pending. No tests run or edited.
+
+M-05 follow-up: added interrupt_worker_claim for supervisor-confirmed worker termination, with atomic owner verification, terminal job/run transitions and lifecycle event. No automatic timeout-based retry or reassignment; supervisor integration remains pending. No tests run or edited.
+
+M-05 follow-up: API restart recovery no longer interrupts independently claimed jobs based on local PID visibility. Independent supervisors must confirm termination and retire claims; abandoned claims remain reserved until that integration exists. Legacy child-process recovery unchanged. No tests run or edited.
+
+M-05 follow-up: exclude independently claimed jobs from the legacy API PID reaper's active-worker listing, preventing cross-container PID checks or cancellation termination from affecting external workers. Independent supervisor still pending; no tests run or edited.
+
+Section 7.1: removed redundant second evidence-root validation in retention sweep; retained first guard, linked-component checks and missing-root behavior. Desktop and hosted paths unchanged. No tests run or edited. M-05 remains paused at .8 per user priority.
+
+
+M-05.9.1 partial: legacy inference service and stdin worker reject independently claimed jobs; exception handler avoids updating claimed jobs. Commits 9df92deb5eee47ee4fc6d6bdae1494ab0854a29f and ecb85bb87588b55c2c2206b219f88c9d2b27c1bf. These checks are not transactional fencing; independent dispatch remains disabled. Next propagate explicit owner through service, runner and worker writes. No tests run or edited; scheduled test run remains overdue.
+
+
+M-05.9.2 partial: InferenceExecutionService now accepts an explicit dispatch_owner, verifies it against the persisted claim, and passes it into InferenceJobRunner. Runner verifies the owner before entering execution, fences job progress/status writes through SQLiteStore.update_job(dispatch_owner=...), and fences final detection persistence through persist_inference_result(dispatch_owner=...). Persistent inference worker supports an owner token for single-job and newline-delimited serve commands; legacy unowned commands remain compatible and cannot run claimed jobs. Commits: 23c2f224b43e338d6fbc63cd1d33bda69cc982d3, 6d16f02583c1af04ba3f4339ccb06fd14090b8a0, 872f9ecf73f0b9fad9afe142ac3970b052735384, 257f2a5b76206bbaddf89ec6eb4626f3e3057942. Not yet wired to an independent supervisor/claim loop; lease heartbeat, fenced worker terminal handling and restart recovery remain. No tests run or edited.
+
+
+M-05.9.3 partial: added SQLiteStore.claim_worker_job(job_id, owner) to atomically claim the specific inference request without consuming an older queued job; it preserves the global inference/training accelerator reservation and records claim event/progress. PersistentWorkerChannel.dispatch now transmits the owner token. API inference submission creates an owner token, claims the exact job before dispatch, sends it to the worker, heartbeats the claim every 3 seconds, and fences supervisor failure/exit writes with dispatch_owner. If heartbeat ownership is lost, supervisor stops writing rather than touching another owner's job. Commits: 475d8ebd5773a20767822c5087d3724b1b4d3552, 40e477b6d8957173dc1546cda23872db01a512d2, 31d709a7af856c6b6d6c31d004396d3e6df46bc9. Still pending: runtime validation of startup/claim/heartbeat and failure paths; explicit cancellation confirmation integration and safe restart recovery; no tests run or edited.
+
+
+M-05.9.3 follow-up: API claim conflict now returns HTTP 409 without attempting a fenced write under an owner that was never acquired. The supervisor's unexpected-exception failure transition now also supplies dispatch_owner, closing an unfenced terminal-write path. Commit: 6d13416e5285bd0e2b505d23437bc72426165d3b. No tests run or edited.
+
+
+M-05.9 restart recovery/cancellation follow-up: retained-worker reaper now retires an inference dispatch claim only after the persisted worker PID identity no longer matches, using interrupt_worker_claim(job_id, owner); heartbeat age alone never triggers reassignment. Cancellation grace enforcement now covers inference as well as training and writes terminal cancellation with dispatch_owner fencing only after process-tree termination reports verified+terminated. Commits: 4d2a59fecb7cd571c875c8bfb745de59fda032e2, 6c9d6df7fbf1f067242c8c9bf750a6aaf7830920. No tests run or edited.
+
+
+M-05.9 restart-recovery correction: list_active_worker_jobs previously filtered out every job with dispatch_owner, which meant the API restart reaper could never observe independently claimed inference workers despite the reaper's owner-aware retirement branch. It now includes claimed workers and exposes dispatch_owner in the lightweight record; the reaper can therefore retain a matching live process or call interrupt_worker_claim only after process identity loss. Commit: 9b5401c41901d2998ede56ce0215d3f63b958b2e. No tests run or edited.
+
+
+M-05.9 correction: fixed a malformed literal backslash-n sequence in the owner-aware _job_update callback in inference_job_runner.py; it is now a valid multiline Python lambda expression. Also exposed claimed inference jobs in list_active_worker_jobs so the API restart reaper can observe and retire them after process identity loss. Commits: 9b5401c41901d2998ede56ce0215d3f63b958b2e and d0b275b01092ac91d32a218b4afa1765fd7c691e. Tests remain unexecuted and unmodified.
+
+
+M-05.9 follow-up: worker-process attachment is now transactionally owner-fenced. SQLiteStore.attach_worker_process rejects a mismatched/missing owner for claimed jobs, rejects an owner when the claim has changed, and requires claimed jobs to remain running before attaching PID/process identity metadata. The inference API passes its exact dispatch_owner into attachment. Commits: 15f1d7694ec3e66aaad3a54257227a0dfd1ab461 and c8b077446a8ab63332a3528252ee5ba3f42af126. No tests run or edited.
+
+
+M-05.9 dispatch-start failure correction: PersistentWorkerChannel wraps child startup/pipe failures in WorkerDispatchError (a WorkerDispatchError is not an OSError), but the API only caught OSError/BrokenPipeError. It now catches WorkerDispatchError too and records the owner-fenced worker_start_failed terminal state instead of leaving a running claim with no attached PID for the restart reaper to recover. Commit: decb38849d771313c9b7f1145d268933e865e174. No tests run or edited.
+
+
+M-05.9 fast-worker race correction: owner-fenced attach_worker_process no longer rejects a matching claim solely because the worker already reached a terminal state before the API parent persisted its PID metadata. It still rejects missing/mismatched owners and only merges process metadata, never changing a terminal status back to running. This preserves the documented fast-worker race behavior while retaining ownership fencing. Commit: 05aa28c45b95c3da0b4092f171280de1b7aea30f. No tests run or edited.
+
+
+M-05.9 API response consistency: inference submission now reads the durable job record after worker attachment/supervisor startup and returns the actual status and phase, rather than always reporting 'queued' after the job has already been atomically claimed as running (or potentially completed by a fast worker). Commit: d8fee49b134676baecd99260249d2b6376c60d1. No tests run or edited.
+
+
+M-05.9 restart crash-window closure: PersistentWorkerChannel.dispatch accepts a before_send callback and fails closed if PID/identity persistence fails; API inference submission now transactionally attaches a verified PID + process identity before writing the executable job command to the warm worker. The API restart reaper can now safely interrupt an inference claim with no persisted PID, because the command is not sent until after attachment; it still requires exact process identity loss before retiring claims with a PID. This closes the previously unsafe claim→spawn→send→attach window without age-based recovery. Commits: 308b703e71fa5b150fdbd8c64637407a8f701f13, c84a82b1942af42a67ef94a8b951ad7736e3929b, abfb68e10d491eb4f8fb95f1939f0d692d789a61, 7b664650df950572f179a811803401622e01787. No tests run or edited.
+
+
+Connected-component geometry audit (M-05 continuation): reviewed thermoai/defect_stitching.py union-find grouping. Pairwise _can_stitch() checks alone allowed transitive A-B and B-C matches to accumulate lateral drift across a component, potentially bridging neighbouring PV rows even though no individual edge exceeded the 0.35×short-side gate. Union now validates the entire proposed component against a stable reference major axis: every member must remain within the class angle tolerance and the 0.35×minimum-short-side cross-track corridor; source-tile uniqueness remains enforced. This preserves long along-axis multi-tile defects while rejecting sideways chain drift. Commit: c8d697c4775807329432c8b4a021755ab000f830. No tests run or edited.
+
+
+Updated PDF audit continuation (Phase 1 / F-03): verified the native XYZ viewer already uses a bounded 384-entry LRU tile cache (within the audit's 300–512 target), but closing the dialog did not release decoded image objects or cancel in-flight tile loads. Added ntClearTileCache() to detach load/error callbacks, clear image src references, null image handles, and clear the Map; invoke it before replacing viewer content, on load failure, and when closing the viewer; close also clears NT.info and pointer state. This closes the viewer-lifecycle leak without changing tile rendering or cache capacity. Commit: fd853a1a0480a7434a21f54cb40df376a1be53e6. No tests run or edited.
+
+
+F-01 hosted image authentication follow-up: source inspection confirmed all five protected image call sites (annotation overview, annotation tiles, Detect & Review preview, native XYZ tiles, and Label Inspector images) route through loadProtectedImage(), but that helper bypassed fetchWithHostedAuth() whenever no token was already cached and assigned the protected API URL directly to img.src. A fresh hosted browser session therefore received HTTP 401 without opening the token prompt. The helper now always uses fetchWithHostedAuth(), which prompts and retries on the first 401; it then loads a Blob URL and revokes it on image load/error. Desktop mode remains compatible because the same fetch path works without bearer auth there. Connected call sites were checked; no separate unauthenticated image loader remains among these five paths. Commit: c417d4794dbf3eb630b4d28b314dc154c789dd49. No tests run or edited.
+
+
+## v2.1.10.70
+Version rollover; no tests executed for this release.
