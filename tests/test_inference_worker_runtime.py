@@ -59,7 +59,7 @@ def test_worker_marks_nonterminal_executor_return_as_failed(monkeypatch, tmp_pat
             self.updates = []
 
         def get_job(self, _job_id):
-            return {"status": "running", "progress": {}}
+            return {"kind": "inference", "status": "running", "progress": {}}
 
         def get_job_status(self, _job_id):
             return {"status": "running", "phase": "inference"}
