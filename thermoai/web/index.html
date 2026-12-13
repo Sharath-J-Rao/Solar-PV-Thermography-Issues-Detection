@@ -676,7 +676,7 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
     <i class="sep"></i>
     <div class="grp" aria-label="Navigate detections"><button class="btn icon" onclick="stepDet(-1)" title="Previous detection (K / ↑)" aria-label="Previous detection"><svg class="ic"><use href="#i-prev"/></svg></button><button class="btn icon" onclick="stepDet(1)" title="Next detection (J / ↓)" aria-label="Next detection"><svg class="ic"><use href="#i-next"/></svg></button><button class="btn icon" onclick="zoomToSel()" title="Zoom to selected detection (Z)" aria-label="Zoom to selection"><svg class="ic"><use href="#i-target"/></svg></button></div>
     <i class="sep"></i>
-    <div class="grp" aria-label="Review decision"><button class="btn success" onclick="quickStatus('confirmed')" title="Confirm (C)"><svg class="ic"><use href="#i-check"/></svg>Confirm</button><button class="btn danger" onclick="quickStatus('rejected')" title="Reject (X)"><svg class="ic"><use href="#i-x"/></svg>Reject</button><button class="btn warn" onclick="quickStatus('needs_review')" title="Needs review (N)"><svg class="ic"><use href="#i-help"/></svg>Needs review</button><button class="btn danger" id="btnExcludeDetection" onclick="excludeSelectedDetection()" title="Exclude this false detection from downstream exports"><svg class="ic"><use href="#i-eye"/></svg>Exclude</button><button class="btn" id="btnExportHardNegative" disabled onclick="exportSelectedHardNegative()" title="Export the selected excluded false positive as a technology-separated training crop">Export hard negative</button><button class="btn" id="btnUndoReviewAction" onclick="undoSelectedDetectionAction()" title="Undo latest saved action"><svg class="ic"><use href="#i-undo"/></svg>Undo action</button><button class="btn" id="btnSaveDetectionEdits" onclick="saveDetectionEdits()" title="Persist class and OBB edits"><svg class="ic"><use href="#i-save"/></svg>Save edits</button><button class="btn primary" onclick="submitReview(true)" title="Save and go to the next detection (Enter)"><svg class="ic"><use href="#i-save"/></svg>Save &amp; next</button></div>
+    <div class="grp" aria-label="Review decision"><button class="btn success" onclick="quickStatus('confirmed')" title="Confirm (C)"><svg class="ic"><use href="#i-check"/></svg>Confirm</button><button class="btn danger" onclick="quickStatus('rejected')" title="Reject (X)"><svg class="ic"><use href="#i-x"/></svg>Reject</button><button class="btn warn" onclick="quickStatus('needs_review')" title="Needs review (N)"><svg class="ic"><use href="#i-help"/></svg>Needs review</button><button class="btn danger" id="btnExcludeDetection" onclick="excludeSelectedDetection()" title="Exclude this false detection from downstream exports"><svg class="ic"><use href="#i-eye"/></svg>Exclude</button><button class="btn" id="btnExportHardNegative" disabled onclick="exportSelectedHardNegative()" title="Export the selected excluded false positive as a technology-separated training crop">Export hard negative</button><button class="btn" id="btnUndoReviewAction" onclick="undoSelectedDetectionAction()" title="Undo latest saved action"><svg class="ic"><use href="#i-undo"/></svg>Undo action</button><button class="btn" id="btnRotateDetectionLeft" onclick="rotateSelectedDetection(-5)" title="Rotate selected OBB counter-clockwise by 5°" disabled>↶ 5°</button><button class="btn" id="btnRotateDetectionRight" onclick="rotateSelectedDetection(5)" title="Rotate selected OBB clockwise by 5°" disabled>↷ 5°</button><button class="btn" id="btnSaveDetectionEdits" onclick="saveDetectionEdits()" title="Persist class and OBB edits"><svg class="ic"><use href="#i-save"/></svg>Save edits</button><button class="btn primary" onclick="submitReview(true)" title="Save and go to the next detection (Enter)"><svg class="ic"><use href="#i-save"/></svg>Save &amp; next</button></div>
     <i class="sep"></i>
     <div class="grp" aria-label="Edit boxes"><button class="btn icon" onclick="ED.undo()" title="Undo box edit (Ctrl+Z)" aria-label="Undo"><svg class="ic"><use href="#i-undo"/></svg></button><button class="btn icon" onclick="ED.copy()" title="Copy selected box (Ctrl+C)" aria-label="Copy box"><svg class="ic"><use href="#i-copy"/></svg></button><button class="btn icon" onclick="ED.paste()" title="Paste box (Ctrl+V)" aria-label="Paste box"><svg class="ic"><use href="#i-paste"/></svg></button><button class="btn icon" onclick="ED.remove()" title="Delete selected box" aria-label="Delete box"><svg class="ic"><use href="#i-trash"/></svg></button><select id="detClass" style="width:150px" title="Class for new boxes / the selected box" aria-label="Box class" onchange="detSetClass()"></select></div>
     <i class="sep"></i>
@@ -3093,6 +3093,34 @@ async function runDetection() {
 
 const selDet = () => D.list.find(d => d.id === D.sel);
 const polyBox = p => bbox(p);
+function rotateSelectedDetection(degrees) {
+  const detection = selDet();
+  if (!detection || detection.manual || !Array.isArray(detection.polygon) || detection.polygon.length !== 4) {
+    toast('Select a model OBB with four corners before rotating.', 'warn');
+    return;
+  }
+  const sx = Number(D.scaleX) || 1, sy = Number(D.scaleY) || 1;
+  const source = detection.polygon.map(point => [Number(point[0]) / sx, Number(point[1]) / sy]);
+  if (!source.flat().every(Number.isFinite)) { toast('The selected OBB has invalid coordinates.', 'err'); return; }
+  const cx = source.reduce((sum, point) => sum + point[0], 0) / 4;
+  const cy = source.reduce((sum, point) => sum + point[1], 0) / 4;
+  const radians = Number(degrees) * Math.PI / 180, cosine = Math.cos(radians), sine = Math.sin(radians);
+  const rotated = source.map(([x, y]) => {
+    const dx = x - cx, dy = y - cy;
+    return [cx + dx * cosine - dy * sine, cy + dx * sine + dy * cosine];
+  });
+  const width = Number(D.sourceWidth), height = Number(D.sourceHeight);
+  if (!(width > 0 && height > 0) || rotated.some(([x, y]) => x < 0 || y < 0 || x > width || y > height)) {
+    toast('Rotation would move the OBB outside the source image; no edit was applied.', 'warn');
+    return;
+  }
+  detection.polygon = rotated.map(([x, y]) => [x * sx, y * sy]);
+  detection.local_edited = true;
+  D.dirty = true;
+  snapshotActiveDetectionAsset();
+  drawDetect();
+  renderDetectTable();
+}
 function visibleDets() {
   let values = D.list.filter(d => (D.showExcluded || !d.excluded) && (!$('fStatus').value || d.review_status === $('fStatus').value));
   if ($('fSort').value === 'conf') values = [...values].sort((a, b) => b.confidence - a.confidence);
@@ -3180,7 +3208,7 @@ async function refreshDefectGuidance(d) {
     if (requestId === defectGuidanceRequest) panel.textContent = 'Field guidance is unavailable: ' + error.message;
   }
 }
-function fillForm() { const d = selDet(); $('detId').value = d ? d.id : ''; if (d) { setStatusUI(d.review_status); $('reviewNotes').value = d.notes || ''; } else { setStatusUI(''); $('reviewNotes').value = ''; } refreshDefectGuidance(d); const association = d && d.module_association ? d.module_association : {}; const associationState = association.state || (d && d.module_id ? 'matched' : 'not_configured'); const associationLabel = associationState === 'not_configured' ? 'not configured' : (d && d.module_id ? d.module_id : associationState); $('detModuleInfo').textContent = d ? ('Module: ' + associationLabel + (association.overlap_ratio != null ? ' · overlap ' + (Number(association.overlap_ratio) * 100).toFixed(1) + '%' : '') + (association.reason ? ' · ' + association.reason : '')) : 'Module association: —'; const excludeButton = $('btnExcludeDetection'); if (excludeButton) { excludeButton.disabled = !d || !!d.excluded || !!d.manual; excludeButton.textContent = d && d.excluded ? 'Excluded' : 'Exclude'; } const hardNegative = $('btnExportHardNegative'); if (hardNegative) hardNegative.disabled = !(d && d.excluded && !d.manual && D.runId && D.moduleType); const undoButton = $('btnUndoReviewAction'); if (undoButton) undoButton.disabled = !d; const missed = $('btnSaveMissedIssue'); if (missed) { const eligible = !!(d && d.manual && String(d.id).startsWith('man-') && D.jobId && D.currentAssetPath && !d.saved_to_training); missed.disabled = !eligible; missed.textContent = d && d.saved_to_training ? 'Already added to Reviewed Missed Issues' : 'Add existing drawn box to Reviewed Missed Issues'; } }
+function fillForm() { const d = selDet(); $('detId').value = d ? d.id : ''; if (d) { setStatusUI(d.review_status); $('reviewNotes').value = d.notes || ''; } else { setStatusUI(''); $('reviewNotes').value = ''; } refreshDefectGuidance(d); const association = d && d.module_association ? d.module_association : {}; const associationState = association.state || (d && d.module_id ? 'matched' : 'not_configured'); const associationLabel = associationState === 'not_configured' ? 'not configured' : (d && d.module_id ? d.module_id : associationState); $('detModuleInfo').textContent = d ? ('Module: ' + associationLabel + (association.overlap_ratio != null ? ' · overlap ' + (Number(association.overlap_ratio) * 100).toFixed(1) + '%' : '') + (association.reason ? ' · ' + association.reason : '')) : 'Module association: —'; const excludeButton = $('btnExcludeDetection'); if (excludeButton) { excludeButton.disabled = !d || !!d.excluded || !!d.manual; excludeButton.textContent = d && d.excluded ? 'Excluded' : 'Exclude'; } const hardNegative = $('btnExportHardNegative'); if (hardNegative) hardNegative.disabled = !(d && d.excluded && !d.manual && D.runId && D.moduleType); const undoButton = $('btnUndoReviewAction'); if (undoButton) undoButton.disabled = !d; const missed = $('btnSaveMissedIssue'); if (missed) { const eligible = !!(d && d.manual && String(d.id).startsWith('man-') && D.jobId && D.currentAssetPath && !d.saved_to_training); missed.disabled = !eligible; missed.textContent = d && d.saved_to_training ? 'Already added to Reviewed Missed Issues' : 'Add existing drawn box to Reviewed Missed Issues'; } const canRotate = !!(d && !d.manual && Array.isArray(d.polygon) && d.polygon.length === 4); ['btnRotateDetectionLeft','btnRotateDetectionRight'].forEach(id => { const button = $(id); if (button) button.disabled = !canRotate; }); }
 function selectDetection(id, fromList) {
   // A selection is always a member of the currently loaded server page.
   const selected = D.list.find(item => item.id === id);
