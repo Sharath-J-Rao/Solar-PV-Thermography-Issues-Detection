@@ -185,3 +185,6 @@ F-04 history selector: completed default-project inference jobs can be selected 
 
 
 F-01: authenticated ZIP downloads stream response.body directly into a user-selected file via File System Access API where supported; unsupported/permission-restricted browsers retain authenticated Blob fallback. Picker cancellation stops before network request; writable creation failure cancels response body. Commit b0b3d0f9d110143b3fb37bb8f9c9b885d30e41b5. Testing deferred, count 2/50. Runtime validation pending.
+
+
+M-04 (3/50): expose opt-in class-agnostic orthomosaic deduplication through DetectRequest, worker configuration and Detect & Review checkbox. Default remains class-aware; raw-frame consensus and AI action defaults unchanged. No tests run or edited.

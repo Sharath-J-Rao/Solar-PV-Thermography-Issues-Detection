@@ -224,6 +224,7 @@ class DetectRequest(BaseModel):
     module_type: str | None = Field(default=None, max_length=40)
     conf: float = Field(default=0.25, ge=0.01, le=1.0)
     iou: float = Field(default=0.45, ge=0.05, le=1.0)
+    class_agnostic_nms: bool = False
 
 
 class GeoJSONDetectionInput(BaseModel):

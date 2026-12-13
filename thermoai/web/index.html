@@ -743,6 +743,7 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
         </div>
         <label for="confThresh">Confidence threshold: <b id="confVal" class="mono">0.25</b></label>
         <input id="confThresh" type="range" min="0.05" max="0.95" step="0.05" value="0.25" oninput="$('confVal').textContent=Number(this.value).toFixed(2)" />
+        <label title="Suppress overlapping detections across different classes during orthomosaic deduplication; may remove distinct overlapping defects."><input type="checkbox" id="classAgnosticNms"> Cross-class overlap suppression (optional)</label>
         <button class="btn primary block" style="margin-top:12px" onclick="runDetection()"><svg class="ic"><use href="#i-play"/></svg>Run detection</button>
         <div class="hint">The preview shows the full image extent. Orthomosaic inference runs on overlapping 640×512 (or configured profile) windows. Review coordinates are restored to source pixels.</div>
       </div></details>
@@ -2989,7 +2990,7 @@ async function runDetection() {
       calibration_path: mode === 'orthomosaic_with_raw_fallback' && calibration_path ? calibration_path : null,
       calibration_crs: mode === 'orthomosaic_with_raw_fallback' && calibration_crs ? calibration_crs : null,
       module_footprints_path: module_footprints_path || null,
-      weights_path, ...moduleDimensionConfig, conf, iou: (SET.DETECTION && SET.DETECTION.NMS_IOU) || 0.45});
+      weights_path, ...moduleDimensionConfig, conf, class_agnostic_nms: $('classAgnosticNms').checked, iou: (SET.DETECTION && SET.DETECTION.NMS_IOU) || 0.45});
     D.jobId = started.job_id; $('btnCancelDetection').disabled = false;
     if (started.gsd_comparison && started.gsd_comparison.status === 'warning') {
       toast(started.gsd_comparison.warning, 'warn', 12000);
