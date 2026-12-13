@@ -27,3 +27,11 @@ This log is maintained in the repository and the key entries are also reported i
 
 ### Validation state
 - Latest run before these changes: Linux Python 3.10/3.12, pinned YOLO26-OBB runtime and Ruff/mypy passed; Windows suite failed with the above 3 assertions. Security dependency audits found vulnerable locked/transitive versions and remain open. New CI is required to validate the current commits.
+
+## 2026-12-13 — Audit B-01: hosted path containment (implementation 1/37)
+- **Baseline:** e211854c50aef4cc5b32b833e9360cb01cc47dcc.
+- **Issue:** Hosted API middleware trusted relative client-supplied paths beyond the special 'root' field, enabling traversal via route-dependent resolution.
+- **Change:** Require absolute client filesystem paths in hosted mode; reject Windows drive or backslash-based path syntax where incompatible; use the existing `resolve_within_root` containment helper for canonical symlink-aware verification. Absolute paths outside `SOLARPV_DATA_ROOT` return 403. Remote http/https/s3/gs URLs retain existing behavior. Desktop mode is unchanged.
+- **Modified:** `thermoai/api.py`.
+- **Validation:** Static inspection only; per user policy no test suite execution before implementation 10 and no test suite edits before implementation 30.
+- **Next:** Audit B-02 (verify source and existing remediation before coding).
