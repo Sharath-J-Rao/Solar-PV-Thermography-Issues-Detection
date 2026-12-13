@@ -2393,11 +2393,14 @@ function formatFinalTrainingMetrics(final) {
   }
   return parts.length ? parts.join(' · ') : 'final validation metrics were not recorded';
 }
+let lastEpochRenderKey = null;
 function renderTrainingMetrics(metrics, state = {}) {
-  currentMetrics = metrics || null;
+  currentMetrics = metrics || {};
   const columns = currentMetrics.columns || [], rows = currentMetrics.rows || [], final = rows.length ? rows[rows.length - 1] : (currentMetrics.final || {});
   const loss = columns.filter(k => /loss/i.test(k) && !/^epoch$/i.test(k));
   const quality = columns.filter(k => /precision|recall|map50/i.test(k));
+  const epochRenderKey = JSON.stringify([currentMetrics.run_dir, columns, rows]);
+  if (epochRenderKey !== lastEpochRenderKey) {
   drawMetricChart($('lossChart'), rows, loss, 'Loss');
   drawMetricChart($('qualityChart'), rows, quality, 'Validation metrics');
   const head = $('metricsTableHead'), body = $('metricsTableBody');
@@ -2409,6 +2412,8 @@ function renderTrainingMetrics(metrics, state = {}) {
     const visibleRows = rows.slice(-100);
     body.innerHTML = visibleRows.map((row, index) => '<tr' + (index === visibleRows.length - 1 ? ' class="selected"' : '') + '>'
       + columns.map(key => '<td class="mono">' + esc(formatMetricCell(row[key], key)) + '</td>').join('') + '</tr>').join('');
+  }
+  lastEpochRenderKey = epochRenderKey;
   }
   const meta = currentMetrics.metadata || {};
   const epoch = final.epoch || rows.length || 0;
@@ -2470,14 +2475,14 @@ async function loadTrainingRuns() {
       options.unshift({run_name: live.run_name, epochs_recorded: live.metrics && live.metrics.rows ? live.metrics.rows.length : 0});
     }
     select.innerHTML = options.length ? options.map(run => '<option value="' + esc(run.run_name) + '">' + esc(run.run_name) + ' · ' + run.epochs_recorded + ' epochs</option>').join('') : '<option value="">No completed runs</option>';
-    if (live && ['queued', 'preparing', 'running', 'paused', 'cancelling'].includes(live.status) && live.run_name) select.value = live.run_name;
+    if (options.some(run => run.run_name === old)) select.value = old;
+    else if (live && ['queued', 'preparing', 'running', 'paused', 'cancelling'].includes(live.status) && live.run_name) select.value = live.run_name;
     if (!trainBusy && live && live.job_id && ['queued', 'preparing', 'running', 'paused', 'cancelling'].includes(live.status)) {
       monitorTrainingJob(live.job_id).catch(() => {});
     }
-    else if (options.some(run => run.run_name === old)) select.value = old;
     if (live && live.run_name === select.value && live.metrics) renderTrainingMetrics(live.metrics, live);
     else if (options.length) await loadSelectedMetrics();
-    else { currentMetrics = null; $('metricsRunInfo').textContent = 'No training runs with recorded metrics were found in the selected installation folder.'; $('metricsTableHead').innerHTML = '<tr><th>Epoch</th><th>Metrics</th></tr>'; $('metricsTableBody').innerHTML = '<tr><td colspan="2" class="empty">No metrics loaded.</td></tr>'; drawMetricChart($('lossChart'), [], [], 'No metrics'); drawMetricChart($('qualityChart'), [], [], 'No metrics'); }
+    else { currentMetrics = null; lastEpochRenderKey = null; $('metricsRunInfo').textContent = 'No training runs with recorded metrics were found in the selected installation folder.'; $('metricsTableHead').innerHTML = '<tr><th>Epoch</th><th>Metrics</th></tr>'; $('metricsTableBody').innerHTML = '<tr><td colspan="2" class="empty">No metrics loaded.</td></tr>'; drawMetricChart($('lossChart'), [], [], 'No metrics'); drawMetricChart($('qualityChart'), [], [], 'No metrics'); }
   } catch (e) { $('metricsRunInfo').textContent = 'Could not load training runs: ' + e.message; }
 }
 let metricsShareId = null;
@@ -2536,11 +2541,13 @@ async function loadSelectedMetrics() {
   const run_name = $('metricsRunSelect').value; if (!run_name) return;
   try {
     const live = await api('/api/v1/train/live-metrics');
+    if ($('metricsRunSelect').value !== run_name) return;
     if (live.run_name === run_name && live.metrics) {
       currentMetrics = live.metrics; renderTrainingMetrics(currentMetrics, live); return;
     }
-    currentMetrics = await api('/api/v1/train/metrics?run_name=' + encodeURIComponent(run_name));
-    renderTrainingMetrics(currentMetrics, {status: 'completed'});
+    const metrics = await api('/api/v1/train/metrics?run_name=' + encodeURIComponent(run_name));
+    if ($('metricsRunSelect').value !== run_name) return;
+    renderTrainingMetrics(metrics, {status: 'completed'});
   } catch (e) { $('metricsRunInfo').textContent = 'Could not load metrics: ' + e.message; }
 }
 
