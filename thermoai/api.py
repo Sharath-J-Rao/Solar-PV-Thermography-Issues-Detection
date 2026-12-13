@@ -765,7 +765,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
 
     from .routes.copilot_support import build_router as build_copilot_support_router
     app.include_router(build_copilot_support_router(
-        app_home=app_home, store=store, sweep_copilot_attachments=sweep_copilot_attachments,
+        app_home=app_home, sweep_copilot_attachments=sweep_copilot_attachments,
     ))
 
     def build_effective_copilot_ui_context(raw_context: dict[str, str]) -> dict[str, str]:
