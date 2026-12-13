@@ -2,7 +2,7 @@
 
 **Incremental training-dataset boundary-clipping fix on top of v2.1.10.69.**
 
-This build retains valid issue-labelled Make Dataset tiles at internal seams and all four orthomosaic edges/corners. Clipped issue fragments remain labelled under their original class; out-of-bounds rotated OBBs use an in-bounds axis-aligned fallback rather than causing the whole tile to be discarded.
+This build retains valid issue-labelled Make Dataset tiles at orthomosaic corners without creating half-object labels at internal tile seams. Complete issue polygons are retained whenever they fit inside the raster and the tile; clipping is limited to true orthomosaic-edge truncation. Out-of-bounds rotated OBBs use an in-bounds axis-aligned fallback rather than causing the whole tile to be discarded.
 
 **Main implementation release.** This release completes the Batch 4 AI and automation scope: MCP Co-Pilot workflows, host-mediated approvals, external MCP protocol tooling, and AI-assisted training recommendation/start controls.
 

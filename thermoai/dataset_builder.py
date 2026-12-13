@@ -87,48 +87,61 @@ def _components_for_tile(
     source_width: int,
     source_height: int,
 ) -> tuple[list[Any], bool]:
-    """Return valid issue fragments for this tile, clipping at tile and raster edges.
+    """Return complete tile-contained issues, clipping only at the true raster edge.
 
-    Clipping is geometry-driven and applies to every canonical issue class. The input
-    feature remains associated with its source GeoJSON ID and class; only the portion
-    visible in the current tile is labelled. A clipped fragment needs at least one
-    square source pixel to be useful at this raster resolution. If a real, non-zero
-    fragment is smaller than that, the tile is marked unsafe rather than silently
-    converting a visible issue into background.
+    If an issue polygon is wholly present in the source orthomosaic, a tile must
+    contain the complete polygon to receive its label. We do not turn an internal
+    tile seam into a half-object training label. The overlapping tile grid normally
+    provides another window that contains the complete issue. A tile that sees only
+    an interior fragment is unsafe because that visible fragment would otherwise
+    become an unlabelled false-negative region.
 
-    The second return value means that a visible fragment could not be represented
-    safely and the containing tile should be omitted. It is not set merely because
-    the source feature crosses a tile edge or the orthomosaic boundary.
+    If the actual orthomosaic boundary cuts through the source issue polygon, only
+    the visible source pixels can be labelled. That edge truncation is clipped to
+    the raster extent (and then to the tile where needed). Fragments smaller than
+    one square pixel are rejected as unsafe.
     """
     raster_extent = box(0.0, 0.0, float(source_width), float(source_height))
     try:
-        usable_extent = tile_extent.intersection(raster_extent)
-        if usable_extent.is_empty:
-            return [], False
         candidate = polygon if polygon.is_valid else make_valid(polygon)
-        clipped = candidate.intersection(usable_extent)
-        if not clipped.is_valid:
-            clipped = make_valid(clipped)
+        raster_clipped = candidate.intersection(raster_extent)
+        if not raster_clipped.is_valid:
+            raster_clipped = make_valid(raster_clipped)
     except Exception:
         return [], True
 
-    parts = _polygon_parts(clipped)
-    if not parts:
-        # A boundary-only touch has no visible polygon area in this tile.
+    raster_parts = _polygon_parts(raster_clipped)
+    if not raster_parts:
+        # Geometry touches the raster only along a line or point.
         return [], False
 
-    is_partial = not tile_extent.covers(polygon) or not raster_extent.covers(polygon)
-    if is_partial:
-        # Keep useful fragments of every defect class, including ordinary module-level
-        # defects at the four ortho corners. A lower fragment threshold avoids rejecting
-        # otherwise useful edge tiles solely because a polygon was clipped.
-        fragment_min_area = max(1.0, min(float(min_area_px), 4.0) * 0.25)
-        components = [part for part in parts if part.area >= fragment_min_area]
-        if not components:
+    clipped_at_source_edge = not raster_extent.covers(candidate)
+    if not clipped_at_source_edge:
+        # STRtree intersects also returns edge-only touches. A zero-area boundary
+        # contact is not an issue fragment in this tile and must not block it.
+        try:
+            tile_intersection = candidate.intersection(tile_extent)
+        except Exception:
             return [], True
-        return components, False
+        if tile_intersection.is_empty or float(getattr(tile_intersection, "area", 0.0)) <= 0.0:
+            return [], False
+        # Preserve the complete issue polygon. Do not split a module-level issue
+        # across internal tile seams merely to increase the number of exported tiles.
+        if not tile_extent.covers(candidate):
+            return [], True
+        return [part for part in raster_parts if part.area >= float(min_area_px)], False
 
-    components = [part for part in parts if part.area >= float(min_area_px)]
+    try:
+        tile_clipped = raster_clipped.intersection(tile_extent)
+        if not tile_clipped.is_valid:
+            tile_clipped = make_valid(tile_clipped)
+    except Exception:
+        return [], True
+    components = [part for part in _polygon_parts(tile_clipped) if part.area >= 1.0]
+    if not components:
+        # Do not silently write a tile as clean where a visible sliver of an issue
+        # exists below the raster's representable one-pixel area threshold.
+        return [], True
     return components, False
 
 
@@ -489,7 +502,7 @@ def _build_dataset_from_geojson_impl(
                         "source_class_name": source_class_name,
                         "training_class_name": names[class_index],
                         "fragment_index": len(defect_fragments),
-                        "clipped_at_tile_seam": feature_id in clipped_partial_feature_ids,
+                        "clipped_at_orthomosaic_edge": not box(0.0, 0.0, float(width), float(height)).covers(polygon),
                         "obb_axis_aligned_fallback": used_axis_aligned_fallback,
                         "polygon_tile_norm": [float(value) for value in normalized],
                     })
@@ -612,11 +625,11 @@ def _build_dataset_from_geojson_impl(
         "partial_tile_ids": sorted(partial_tile_ids),
         "clipped_partial_tile_labels": clipped_partial_tile_labels,
         "partial_issue_policy": (
-            "All canonical issue classes are clipped to the valid tile and source-raster extent. "
-            "Useful visible fragments at internal tile seams and all four orthomosaic edges/corners "
-            "are labelled independently while retaining their parent defect ID and source class. "
-            "Partial fragments below one square pixel are not used as labels; an affected tile is "
-            "omitted only when a non-zero issue fragment cannot be represented safely."
+            "All canonical issue classes preserve complete issue polygons whenever the issue is "
+            "fully present in the orthomosaic; an internal tile seam never creates a half-object "
+            "label. The overlapping tile grid is used to find a tile containing the complete issue. "
+            "When the true orthomosaic edge truncates an issue, only the visible source-raster portion "
+            "is labelled. Fragments below one square pixel are not used as labels."
         ),
         "obb_boundary_policy": (
             "Use the clipped component's minimum rotated rectangle when it fits inside the valid "

@@ -22,10 +22,11 @@ ROOT = Path(__file__).parents[1]
     "class_name",
     ["hotspot", "dirt", "shadow", "junction_box_hot", "tracker_malfunction", "string_failure"],
 )
-def test_all_issue_classes_are_clipped_and_retained_across_tile_seams(class_name: str) -> None:
+def test_internal_tile_seam_never_creates_a_partial_module_issue_label(class_name: str) -> None:
     from shapely.geometry import box as make_box
     from thermoai.dataset_builder import _components_for_tile
 
+    # The issue is fully present in the source raster but crosses this tile's seam.
     polygon = make_box(90, 20, 110, 40)
     tile = make_box(0, 0, 100, 100)
     components, unsafe_partial = _components_for_tile(
@@ -33,21 +34,11 @@ def test_all_issue_classes_are_clipped_and_retained_across_tile_seams(class_name
         min_area_px=4.0, source_width=200, source_height=100,
     )
 
-    assert unsafe_partial is False
-    assert len(components) == 1
-    assert components[0].area == pytest.approx(200.0)
-    assert tile.covers(components[0])
+    assert components == []
+    assert unsafe_partial is True
 
 
-@pytest.mark.parametrize(
-    "bounds,expected_area",
-    [
-        ((-10, -10, 20, 20), 400.0),   # top-left
-        ((80, -10, 110, 20), 400.0),   # top-right
-        ((-10, 80, 20, 110), 400.0),   # bottom-left
-        ((80, 80, 110, 110), 400.0),   # bottom-right
-    ],
-)
+
 def test_module_level_issue_fragments_at_all_ortho_corners_are_kept(bounds, expected_area) -> None:
     from shapely.geometry import box as make_box
     from thermoai.dataset_builder import _components_for_tile
@@ -63,6 +54,43 @@ def test_module_level_issue_fragments_at_all_ortho_corners_are_kept(bounds, expe
     assert len(components) == 1
     assert components[0].area == pytest.approx(expected_area)
     assert tile.covers(components[0])
+
+
+def test_edge_only_tile_contact_does_not_mark_tile_unsafe() -> None:
+    from shapely.geometry import box as make_box
+    from thermoai.dataset_builder import _components_for_tile
+
+    tile = make_box(0, 0, 100, 100)
+    # The feature begins exactly at the adjacent tile's left boundary. This tile
+    # sees no source pixels of that issue and must not be discarded for it.
+    polygon = make_box(100, 20, 120, 40)
+    components, unsafe_partial = _components_for_tile(
+        polygon, "hotspot", tile,
+        min_area_px=4.0, source_width=200, source_height=100,
+    )
+
+    assert components == []
+    assert unsafe_partial is False
+
+
+
+def test_issue_near_raster_corner_is_not_cut_when_full_polygon_fits_tile() -> None:
+    from shapely.geometry import box as make_box
+    from thermoai.dataset_builder import _components_for_tile
+
+    # One-table-inward issue: fully in the source image and fully covered by the
+    # corner tile. The complete 24x24 issue, not an edge fragment, must be returned.
+    tile = make_box(0, 0, 100, 100)
+    polygon = make_box(12, 12, 36, 36)
+    components, unsafe_partial = _components_for_tile(
+        polygon, "hotspot", tile,
+        min_area_px=4.0, source_width=100, source_height=100,
+    )
+
+    assert unsafe_partial is False
+    assert len(components) == 1
+    assert components[0].area == pytest.approx(576.0)
+    assert components[0].equals(polygon)
 
 
 def test_subpixel_partial_fragment_is_reported_unsafe_not_silently_labelled() -> None:
