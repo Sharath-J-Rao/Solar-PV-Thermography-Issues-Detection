@@ -292,9 +292,22 @@ def _read_tiff_metadata_with_tifffile(path: Path) -> dict[str, Any]:
 
         ifd_tag_maps: dict[int, dict[int, Any]] = {}
 
+        def pointer_offset(tag: Any) -> int:
+            if tag is None:
+                return 0
+            tiff = tif.tiff
+            stream = tif.filehandle
+            original_position = stream.tell()
+            try:
+                stream.seek(int(tag.valueoffset))
+                pointer_bytes = stream.read(tiff.offsetsize)
+                if len(pointer_bytes) != tiff.offsetsize:
+                    raise ExportError("Embedded TIFF metadata IFD pointer is truncated.")
+                return int.from_bytes(pointer_bytes, "little" if tiff.byteorder == "<" else "big")
+            finally:
+                stream.seek(original_position)
+
         def read_ifd(offset: Any) -> dict[int, Any]:
-            if isinstance(offset, (tuple, list)):
-                offset = offset[0] if offset else 0
             if isinstance(offset, np.generic):
                 offset = offset.item()
             if isinstance(offset, bool) or not isinstance(offset, int) or offset <= 0:
@@ -360,10 +373,12 @@ def _read_tiff_metadata_with_tifffile(path: Path) -> dict[str, Any]:
             273, 279, 288, 289, 324, 325, 330, 513, 514,
         }
         exif_source_ifd = {key: value for key, value in main_ifd.items() if key not in storage_offset_tags}
-        exif_pointer = main_ifd.get(34665)
-        gps_pointer = main_ifd.get(34853)
+        exif_pointer = pointer_offset(main_tag_map.get(34665))
+        gps_pointer = pointer_offset(main_tag_map.get(34853))
         exif_ifd = read_ifd(exif_pointer)
-        interop_ifd = read_ifd(exif_ifd.get(40965))
+        exif_tag_map = ifd_tag_maps.get(exif_pointer, {})
+        interop_pointer = pointer_offset(exif_tag_map.get(40965))
+        interop_ifd = read_ifd(interop_pointer)
         gps_ifd = read_ifd(gps_pointer)
 
         # Pillow's Exif writer emits standard nested Exif/GPS IFDs. Round-trip
@@ -373,10 +388,8 @@ def _read_tiff_metadata_with_tifffile(path: Path) -> dict[str, Any]:
         for tag_id, value in exif_source_ifd.items():
             if tag_id not in {34665, 34853}:
                 exif[tag_id] = pillow_value(value, main_tag_map.get(tag_id))
-        exif_tag_map = ifd_tag_maps.get(int(exif_pointer or 0), {})
-        gps_tag_map = ifd_tag_maps.get(int(gps_pointer or 0), {})
-        interop_pointer = exif_ifd.get(40965)
-        interop_tag_map = ifd_tag_maps.get(int(interop_pointer or 0), {})
+        gps_tag_map = ifd_tag_maps.get(gps_pointer, {})
+        interop_tag_map = ifd_tag_maps.get(interop_pointer, {})
         nested_exif = {
             tag_id: pillow_value(value, exif_tag_map.get(tag_id))
             for tag_id, value in exif_ifd.items() if tag_id != 40965
