@@ -197,3 +197,6 @@ M-04 (5/50): grayscale mirror checks destination volume capacity before staging,
 
 
 B-16 (6/50): annotated JPEG renderer now rejects dimensions above libjpeg's 65,500-pixel per-axis limit before full raster read and embedded metadata extraction. No resizing or coordinate changes; oversized source export fails explicitly. Large pixel-count memory budgeting and tiled JPEG export remain separate. No tests run or edited.
+
+
+Regression reconciliation (user authorized test updates): addressed all 17 reported Ubuntu Python 3.12 failures by source inspection and committed corrections. Taxonomy test ordering 4035bc5/cad4094; grayscale opt-in 8e434e8; config fixtures ef0e1f9; worker ownership fixtures 417ed0d; persisted pixel crop fixture 6a74ced; transactional installer assertions c72f4c8; single-pass VLM assertions 186c2ba. Actual release marker mismatch fixed in dataset_builder.py 6874b43 and seven Windows launchers/installers ccb5c9d, d3cf95d, 62468af, b498b73, 5da630b, 03befd2, 5d30a0e. No independent runtime execution performed; passing status not established. Full source audit, dedicated YOLO runtime and dependency vulnerability remediation remain pending. M-02 deferred; taxonomy unchanged. User requested independent source audit rather than reliance on CI.
