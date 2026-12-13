@@ -3,11 +3,13 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from pathlib import Path
+import json
+import re
 import shutil
 from typing import Any
 
 from .ai_attachments import DEFAULT_DETECTION_INPUT_RETENTION_DAYS, sweep_unreferenced_detection_inputs
-from .filesystem import is_link_or_reparse_point, is_real_directory, is_regular_nonsymlink_file, reject_linked_path_components, PathBoundaryError
+from .filesystem import is_link_or_reparse_point, is_real_directory, is_regular_nonsymlink_file, open_regular_file_verified, reject_linked_path_components, PathBoundaryError
 
 _ACTIVE_STATUSES = {"queued", "running", "cancelling", "interrupted"}
 
@@ -68,6 +70,8 @@ def cleanup_managed_artifacts(
     reviewed_zip_retention_days: int = 30,
     evidence_retention_days: int = 90,
     copilot_input_retention_days: int = DEFAULT_DETECTION_INPUT_RETENTION_DAYS,
+    completed_upload_retention_days: int = 90,
+    backup_retention_days: int = 90,
 ) -> dict[str, Any]:
     """Delete only old, unreferenced generated artifacts under application-owned roots.
 
@@ -76,7 +80,8 @@ def cleanup_managed_artifacts(
     inputs and current reviewed ZIPs are always retained.
     """
     if min(virtual_merge_retention_days, reviewed_zip_retention_days,
-           evidence_retention_days, copilot_input_retention_days) < 1:
+           evidence_retention_days, copilot_input_retention_days,
+           completed_upload_retention_days, backup_retention_days) < 1:
         raise ValueError("Artifact retention periods must be at least one day.")
     current = now or datetime.now(timezone.utc)
     if current.tzinfo is None:
@@ -90,6 +95,23 @@ def cleanup_managed_artifacts(
     # Read required database references before touching the filesystem (fail closed).
     jobs = _all_project_records(store, "jobs")
     exports = _all_project_records(store, "exports")
+    completed_root = home / "uploads" / "complete"
+    upload_records = [row for _project, row in jobs + exports]
+    if completed_root.exists():
+        # Inspect every persisted path class before deleting anything; an unreadable
+        # record must prevent deletion instead of making a referenced upload look orphaned.
+        for record_type in ("assets", "datasets", "models", "runs", "run_datasets"):
+            upload_records.extend(row for _project, row in _all_project_records(store, record_type))
+        for filename in ("user_settings.json", "ui_state.json"):
+            state_file = home / filename
+            if not state_file.exists():
+                continue
+            if not is_regular_nonsymlink_file(state_file):
+                raise ValueError("Persisted application state is unsafe; completed upload retention aborted.")
+            with open_regular_file_verified(state_file) as state_stream:
+                state_data = json.load(state_stream)
+            upload_records.append(state_data)
+
 
     copilot_inputs_root = home / "cache" / "ai_detection_inputs"
     def safe_root(candidate: Path) -> bool:
@@ -166,6 +188,8 @@ def cleanup_managed_artifacts(
         "virtual_merge_removed": [], "virtual_merge_preserved": [], "reviewed_zip_removed": [],
         "reviewed_zip_preserved": [], "evidence_removed": [], "evidence_preserved": [],
         "copilot_inputs_removed": [], "copilot_inputs_preserved": [],
+        "completed_uploads_removed": [], "completed_uploads_preserved": [],
+        "backups_removed": [], "backups_preserved": [],
         "errors": [], "aborted": False,
     }
 
@@ -270,12 +294,139 @@ def cleanup_managed_artifacts(
         except OSError as exc:
             result["errors"].append(f"{managed.name}: {exc}")
 
+
+    # Completed browser uploads live in a dedicated application-owned directory.
+    # Protect every referenced top-level file/folder, including paths embedded
+    # in job results and browser state. If a job is active, defer the entire
+    # completed-upload sweep so a newly selected input cannot be deleted.
+    if completed_root.exists():
+        if not safe_root(completed_root):
+            result["errors"].append("Completed upload root is unsafe; cleanup skipped.")
+        else:
+            completed_resolved = completed_root.resolve(strict=True)
+            referenced_names: set[str] = set()
+            preserve_all_uploads = any(
+                str(job.get("status") or "").casefold() in _ACTIVE_STATUSES
+                for _project, job in jobs
+            )
+
+            def inspect_upload_refs(value: Any, depth: int = 0) -> None:
+                nonlocal preserve_all_uploads
+                if depth > 12:
+                    preserve_all_uploads = True
+                    return
+                if isinstance(value, dict):
+                    for key, item in value.items():
+                        if key in {"detections", "polygon", "metrics", "epoch_history"}:
+                            continue
+                        inspect_upload_refs(item, depth + 1)
+                elif isinstance(value, (list, tuple)):
+                    for item in value:
+                        inspect_upload_refs(item, depth + 1)
+                elif isinstance(value, str) and 0 < len(value) <= 4096:
+                    try:
+                        candidate = Path(value).expanduser()
+                        if not candidate.is_absolute():
+                            candidate = home / candidate
+                        resolved = candidate.resolve(strict=False)
+                        if resolved == completed_resolved:
+                            preserve_all_uploads = True
+                        else:
+                            relative = resolved.relative_to(completed_resolved)
+                            if relative.parts:
+                                referenced_names.add(relative.parts[0])
+                    except (OSError, ValueError, RuntimeError):
+                        pass
+
+            for record in upload_records:
+                inspect_upload_refs(record)
+
+            cutoff_upload = current_ts - completed_upload_retention_days * 86400
+            for candidate in completed_resolved.iterdir():
+                managed = _managed_direct_child(completed_resolved, candidate, "")
+                if managed is None or candidate.name.startswith("."):
+                    continue
+                # Single-file uploads are named by the 32-character upload ID.
+                # Folder uploads are the only directories directly under this root.
+                if is_regular_nonsymlink_file(managed):
+                    if not re.match(r"^[0-9a-f]{32}_", managed.name):
+                        continue
+                    try:
+                        last_modified = managed.stat().st_mtime
+                    except OSError:
+                        continue
+                elif is_real_directory(managed) and not is_link_or_reparse_point(managed):
+                    # Refuse to remove huge trees or anything with linked entries.
+                    # Check all descendant mtimes, not just the top-level folder.
+                    last_modified = managed.stat().st_mtime
+                    count = 0
+                    unsafe = False
+                    try:
+                        for directory, directories, files in __import__("os").walk(managed, followlinks=False):
+                            for name in directories + files:
+                                count += 1
+                                member = Path(directory) / name
+                                if count > 4096 or is_link_or_reparse_point(member):
+                                    unsafe = True
+                                    break
+                                last_modified = max(last_modified, member.stat().st_mtime)
+                            if unsafe:
+                                break
+                    except OSError:
+                        unsafe = True
+                    if unsafe:
+                        result["completed_uploads_preserved"].append(str(managed))
+                        continue
+                else:
+                    continue
+                if last_modified >= cutoff_upload:
+                    continue
+                if preserve_all_uploads or managed.name in referenced_names:
+                    result["completed_uploads_preserved"].append(str(managed))
+                    continue
+                try:
+                    if is_real_directory(managed):
+                        shutil.rmtree(managed)
+                    else:
+                        managed.unlink()
+                    result["completed_uploads_removed"].append(str(managed))
+                except OSError as exc:
+                    result["errors"].append(f"Completed upload {managed.name}: {exc}")
+
+    # Retain at least two most recent managed application backups regardless of
+    # age. Never touch user-named ZIPs, linked entries, or backups outside /backups.
+    backup_root = home / "backups"
+    if backup_root.exists():
+        if not safe_root(backup_root):
+            result["errors"].append("Backup retention root is unsafe; cleanup skipped.")
+        else:
+            candidates = []
+            for candidate in backup_root.glob("application-backup-*.zip"):
+                try:
+                    if is_regular_nonsymlink_file(candidate):
+                        candidates.append((candidate.stat().st_mtime, candidate))
+                except OSError:
+                    continue
+            candidates.sort(key=lambda item: item[0], reverse=True)
+            cutoff_backup = current_ts - backup_retention_days * 86400
+            for index, (mtime, candidate) in enumerate(candidates):
+                if index < 2 or mtime >= cutoff_backup:
+                    result["backups_preserved"].append(str(candidate))
+                    continue
+                try:
+                    candidate.unlink()
+                    result["backups_removed"].append(str(candidate))
+                except OSError as exc:
+                    result["errors"].append(f"Backup {candidate.name}: {exc}")
+
     result["removed_count"] = (
         len(result["virtual_merge_removed"]) + len(result["reviewed_zip_removed"])
         + len(result["evidence_removed"]) + len(result["copilot_inputs_removed"])
+        + len(result["completed_uploads_removed"]) + len(result["backups_removed"])
     )
     result["preserved_count"] = (
         len(result["virtual_merge_preserved"]) + len(result["reviewed_zip_preserved"])
         + len(result["evidence_preserved"]) + len(result["copilot_inputs_preserved"])
+        + len(result["completed_uploads_preserved"]) + len(result["backups_preserved"])
     )
     return result
