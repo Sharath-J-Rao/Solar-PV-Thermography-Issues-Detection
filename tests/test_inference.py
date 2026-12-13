@@ -246,3 +246,64 @@ def test_option2_keeps_raw_primary_when_registrar_errors_mid_start(tmp_path, mon
     assert len(answer["raw_batch"]["results"][0].detections) == 1
     assert answer["raw_batch"]["results"][0].registration_status == "unavailable"
     assert "registrar unavailable" in answer["registration"]["registration_warning"]
+
+
+def test_option2_registered_raw_is_primary_ortho_only_fills_gaps(tmp_path, monkeypatch):
+    """Mapped raw wins, matching ortho is suppressed, unmatched ortho fills gap."""
+    from thermoai.inference import AssetInferenceResult
+    from thermoai.photo_registration import ImageRegistration
+    from thermoai import photo_registration
+
+    ortho = tmp_path / "survey.tif"
+    raw = tmp_path / "frame.tif"
+    raw_polygon = tuple((float(x), float(y)) for x, y in xywha_to_polygon(28, 28, 14, 14, 0))
+    gap_polygon = tuple((float(x), float(y)) for x, y in xywha_to_polygon(90, 90, 14, 14, 0))
+    raw_detection = OBBDetection(raw_polygon, .95, 0,
+                                 source_detection_id="raw-frame-1", source_frame_id="frame-1")
+    overlapping_ortho = OBBDetection(raw_polygon, .80, 0)
+    gap_detection = OBBDetection(gap_polygon, .90, 0)
+    pipeline = InferencePipeline(lambda _image: [], InferenceConfig(tile_width=64, tile_height=64))
+    ortho_result = AssetInferenceResult(
+        asset_path=str(ortho), coordinate_space="georeferenced", status="needs_review",
+        detections=(overlapping_ortho, gap_detection), width=128, height=128,
+        crs="EPSG:32632", transform=(.05, 0, 500000, 0, -.05, 5000000),
+    )
+    raw_result = AssetInferenceResult(
+        asset_path=str(raw), coordinate_space="image_pixels", status="needs_review",
+        detections=(raw_detection,), width=128, height=128,
+    )
+    monkeypatch.setattr(pipeline, "run_orthomosaic", lambda *_a, **_kw: ortho_result)
+    monkeypatch.setattr(pipeline, "run_standalone_batch",
+                        lambda *_a, **_kw: ([raw_result], {"items": []}))
+
+    class Registrar:
+        pose_summary = {}
+        def __init__(self, *_a, **_kw):
+            pass
+        def __enter__(self):
+            return self
+        def __exit__(self, *_a):
+            return False
+        def register(self, _path):
+            return ImageRegistration(
+                "registered", method="identity-test",
+                homography=((1., 0., 0.), (0., 1., 0.), (0., 0., 1.)),
+                inliers=30, matches=35, inlier_ratio=.85, absolute_anchor_verified=True,
+            )
+        def camera_pose_for(self, _path):
+            return None
+
+    monkeypatch.setattr(photo_registration, "OrthomosaicRegistrar", Registrar)
+    outcome = pipeline.run_orthomosaic_with_raw_fallback(
+        ortho, [raw], batch_id="registered", raw_source_root=tmp_path,
+    )
+    assert outcome["raw_images_always_processed"] is True
+    assert outcome["mapped_raw_detection_count"] == 1
+    assert outcome["orthomosaic_duplicates_suppressed"] == 1
+    assert outcome["orthomosaic_gap_fill_count"] == 1
+    primary = outcome["primary_map"]
+    assert primary is not None and len(primary.detections) == 2
+    assert {d.source_id for d in primary.detections} == {"raw:frame.tif", "orthomosaic_gap_fill"}
+    assert outcome["raw_batch"]["results"] == []  # Mapped raw findings are not double editable.
+    assert len(outcome["raw_batch"]["image_results"]) == 1
+    assert outcome["raw_batch"]["image_results"][0].detections[0].source_detection_id == "raw-frame-1"
