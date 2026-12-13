@@ -293,19 +293,12 @@ def _read_tiff_metadata_with_tifffile(path: Path) -> dict[str, Any]:
         ifd_tag_maps: dict[int, dict[int, Any]] = {}
 
         def pointer_offset(tag: Any) -> int:
+            # tifffile resolves recognized Exif/GPS IFD pointer tags and exposes
+            # the target IFD offset as valueoffset (not the inline pointer field).
             if tag is None:
                 return 0
-            tiff = tif.tiff
-            stream = tif.filehandle
-            original_position = stream.tell()
-            try:
-                stream.seek(int(tag.valueoffset))
-                pointer_bytes = stream.read(tiff.offsetsize)
-                if len(pointer_bytes) != tiff.offsetsize:
-                    raise ExportError("Embedded TIFF metadata IFD pointer is truncated.")
-                return int.from_bytes(pointer_bytes, "little" if tiff.byteorder == "<" else "big")
-            finally:
-                stream.seek(original_position)
+            return int(tag.valueoffset)
+
 
         def read_ifd(offset: Any) -> dict[int, Any]:
             if isinstance(offset, np.generic):
