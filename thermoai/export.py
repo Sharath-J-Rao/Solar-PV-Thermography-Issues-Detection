@@ -377,7 +377,6 @@ def _read_tiff_metadata_with_tifffile(path: Path) -> dict[str, Any]:
                 dict(interop_value) if isinstance(interop_value, dict)
                 else dict(normalized.get_ifd(40965) or {})
             )
-            normalized_exif.pop(40965, None)
         normalized_gps = dict(normalized.get_ifd(34853) or {}) if gps_ifd else {}
 
         icc_value = tags.get(34675).value if tags.get(34675) is not None else b""
@@ -762,6 +761,14 @@ def _render_annotated_image(
                     payload = source.read(segment_length - 2)
                     if len(payload) != segment_length - 2:
                         raise ExportError("GDAL produced a truncated JPEG APP0 payload.")
+                    dpi = source_metadata.get("dpi")
+                    if marker == b"\\xff\\xe0" and payload.startswith(b"JFIF\\x00") and isinstance(dpi, (tuple, list)) and len(dpi) >= 2 and len(payload) >= 12:
+                        try:
+                            x_dpi = max(1, min(65_535, int(round(float(dpi[0])))))
+                            y_dpi = max(1, min(65_535, int(round(float(dpi[1])))))
+                            payload = payload[:7] + b"\\x01" + x_dpi.to_bytes(2, "big") + y_dpi.to_bytes(2, "big") + payload[12:]
+                        except (TypeError, ValueError, OverflowError):
+                            pass
                     destination.write(marker + length_bytes + payload)
                     marker = source.read(2)
                 destination.writelines(metadata_segments)
