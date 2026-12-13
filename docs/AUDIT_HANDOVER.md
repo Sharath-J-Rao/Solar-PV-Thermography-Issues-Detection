@@ -258,3 +258,6 @@ F-04 historical reopening: added Open previous run by completed inference job ID
 
 
 F-04 history selector: completed default-project inference jobs can be selected and refreshed, replacing manual ID entry (eb45b5870a70e4adff480b5cc19c9733c70c9da5). User revised testing schedule: defer tests and test-suite updates until 50 completed implementations from the history-selector checkpoint; count 1/50. Runtime validation pending.
+
+
+F-01: authenticated ZIP downloads stream response.body directly into a user-selected file via File System Access API where supported; unsupported/permission-restricted browsers retain authenticated Blob fallback. Picker cancellation stops before network request; writable creation failure cancels response body. Commit b0b3d0f9d110143b3fb37bb8f9c9b885d30e41b5. Testing deferred, count 2/50. Runtime validation pending.
