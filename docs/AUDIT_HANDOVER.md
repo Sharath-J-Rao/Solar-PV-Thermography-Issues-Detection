@@ -204,3 +204,6 @@ M-05.9 dispatch-start failure correction: PersistentWorkerChannel wraps child st
 
 
 M-05.9 fast-worker race correction: owner-fenced attach_worker_process no longer rejects a matching claim solely because the worker already reached a terminal state before the API parent persisted its PID metadata. It still rejects missing/mismatched owners and only merges process metadata, never changing a terminal status back to running. This preserves the documented fast-worker race behavior while retaining ownership fencing. Commit: 05aa28c45b95c3da0b4092f171280de1b7aea30f. No tests run or edited.
+
+
+M-05.9 API response consistency: inference submission now reads the durable job record after worker attachment/supervisor startup and returns the actual status and phase, rather than always reporting 'queued' after the job has already been atomically claimed as running (or potentially completed by a fast worker). Commit: d8fee49b134676baecd99260249d2b6376c60d1. No tests run or edited.
