@@ -20,7 +20,7 @@ from typing import Iterator, Any
 
 
 SCHEMA_VERSION = 13
-CURRENT_TAXONOMY_PROFILE = "solar_pv_qc_full_taxonomy_v1"
+CURRENT_TAXONOMY_PROFILE = "solar_pv_qc_full_taxonomy_v2"
 DEFAULT_PROJECT_ID = "00000000-0000-4000-8000-000000000041"
 
 
@@ -1104,6 +1104,12 @@ class SQLiteStore:
         if supplied_digest and computed_digest and supplied_digest != computed_digest:
             raise StoreError("Model checkpoint checksum does not match the file on disk")
         digest = computed_digest or supplied_digest
+        # Recognize the archived thermal taxonomy by its exact checksum.
+        from .config import DEFAULT_CLASSES_PATH, load_class_map
+        if class_map_sha256 and taxonomy_path is None:
+            legacy_map = load_class_map(DEFAULT_CLASSES_PATH.with_name("classes_v1.json"))
+            if class_map_sha256 == legacy_map.hash:
+                taxonomy_profile = legacy_map.profile
         new_metadata = dict(metadata or {})
         # Only validated taxonomy snapshots may enter the reserved metadata field.
         if "model_taxonomy" in new_metadata:
