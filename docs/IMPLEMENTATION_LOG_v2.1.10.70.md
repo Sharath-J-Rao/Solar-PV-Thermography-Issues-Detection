@@ -176,3 +176,6 @@ F-04 partial: Label Inspector frontend now validates dataset-specific nonnegativ
 
 
 F-04 OBB rotation: added undoable ±5 degree toolbar controls in Label Inspector, rotating about centroid in pixel coordinates and rejecting out-of-bounds results without clipping. Existing label serialization and save API reused. Commit e0da4ce3b451c5f0640363662473d64d050b3774. Runtime tests not executed; historical run reopening remains pending. Scheduled test run overdue.
+
+
+F-04 historical reopening: added Open previous run by completed inference job ID, using shared result bootstrap and existing authenticated paginated review endpoints. Pending edits block reopening. Commit 189a36c3f13bbaef5ddedaa6a547e50ce95968b8. Job ID entry is manual; history selector and runtime validation remain pending. No tests executed; scheduled tests overdue.
