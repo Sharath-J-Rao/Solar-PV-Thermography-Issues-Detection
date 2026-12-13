@@ -310,3 +310,6 @@ Section 7.3.1: extracted backup/restore/support endpoints into routes/maintenanc
 
 
 Section 7.3.2: extracted ONNX provider, AI integration and MCP status endpoints into routes/system_integrations.py (df3a96b, 8548958). Adjusted package-root depth for installer discovery; retained desktop restrictions and request typing. Inspected MCP, ONNX provider, AI provider security and API workflow tests; no affected patch targets found in those files. Runtime tests and exhaustive caller inspection pending. Next: additional API extraction.
+
+
+Section 7.3.3: extracted five negative-sample management endpoints (cc6d75c, 043c23d). Verified shared store factory remains available to four training/dataset consumers; inspected hard-negative mining, normalization and API workflow tests, with no affected references found. Runtime tests and exhaustive caller inspection pending. Next: further API modularization.
