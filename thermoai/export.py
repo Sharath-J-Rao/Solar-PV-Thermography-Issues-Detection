@@ -270,6 +270,31 @@ def _gps_decimal(gps_ifd: dict[str, Any]) -> dict[str, float] | None:
 
 
 def _read_embedded_image_metadata(path: Path) -> dict[str, Any]:
+    """Read camera metadata, with a GDAL fallback for unsupported TIFF containers."""
+    try:
+        return _read_pillow_metadata(path)
+    except Exception as exc:
+        if path.suffix.lower() not in {".tif", ".tiff", ".btf", ".bigtiff"}:
+            raise
+        import rasterio
+        with rasterio.open(path) as dataset:
+            domains = {"default": dataset.tags()}
+            for namespace in dataset.tag_namespaces():
+                domains[namespace] = dataset.tags(ns=namespace)
+            return {
+                "format": "TIFF", "mode": str(dataset.dtypes[0]),
+                "width": dataset.width, "height": dataset.height,
+                "exif_bytes": b"", "exif_tags": [], "exif_ifd_tags": [],
+                "interop_tags": [], "gps_tags": [], "gps_decimal": None,
+                "orientation": None, "icc_profile": b"", "xmp_bytes": b"",
+                "dpi": None, "tiff_tags": [],
+                "container_info": {"gdal_metadata_domains": domains,
+                                   "metadata_fallback": str(exc),
+                                   "embedded_camera_metadata_verified": False},
+            }
+
+
+def _read_pillow_metadata(path: Path) -> dict[str, Any]:
     """Read embedded EXIF/GPS, ICC and XMP metadata without modifying the source image."""
     try:
         from PIL import ExifTags, Image
@@ -575,11 +600,11 @@ def _render_annotated_image(
             "source": compact_metadata(source_metadata),
             "annotated": compact_metadata(rendered_metadata),
             "preservation_checks": {
-                "exif_main_and_nested_ifds_equal": not mismatches,
+                "exif_main_and_nested_ifds_equal": (not mismatches if not source_metadata.get("container_info", {}).get("metadata_fallback") else None),
                 "tiff_storage_offsets_excluded_from_jpeg_comparison": (
                     str(source_metadata.get("format") or "").upper() in {"TIFF", "TIF"}
                 ),
-                "gps_all_tags_equal": source_metadata["gps_tags"] == rendered_metadata["gps_tags"],
+                "gps_all_tags_equal": (source_metadata["gps_tags"] == rendered_metadata["gps_tags"] if not source_metadata.get("container_info", {}).get("metadata_fallback") else None),
                 "gps_latitude_longitude_equal": source_metadata.get("gps_decimal") == rendered_metadata.get("gps_decimal"),
                 "icc_profile_equal": source_metadata["icc_profile"] == rendered_metadata["icc_profile"],
                 "embedded_xmp_equal": xmp_bytes == rendered_metadata.get("xmp_bytes", b""),

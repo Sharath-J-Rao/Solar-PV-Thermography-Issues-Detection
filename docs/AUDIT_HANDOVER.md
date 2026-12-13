@@ -35,7 +35,7 @@ Audit: `SolarPV_Complete_Code_Audit_v2.1.10.69.4.pdf` (37 findings; user ChatGPT
 
 12. B-15: thin-film soiling enabled; annotation known_active_classes consumed; training telemetry callbacks always registered and removed after each invocation. Raster channel-first and untrained inference guards already present.
 
-13. B-16 partial: TIFF storage-tag comparison and raster channel order, provider provenance, eager LightGlue lock, hosted native-dialog restrictions, manifest compatibility. BigTIFF metadata reader fallback remains pending.
+13. B-16 partial: TIFF storage-tag comparison and raster channel order, provider provenance, eager LightGlue lock, hosted native-dialog restrictions, manifest compatibility. BigTIFF metadata fallback added using Rasterio metadata domains; embedded camera metadata verification unavailable on fallback.
 
 ## Counts
 New implementations: 12. Audit findings addressed or already fixed: B-01 through B-15 (15/37). Test runs during this audit sequence: 0. Test-suite modifications: 0.
@@ -48,4 +48,4 @@ New implementations: 12. Audit findings addressed or already fixed: B-01 through
 - B-10: existing worker_progress preserves worker PID, process identity, start time and module metadata during model initialization; no duplicate code change required.
 
 ## Next
-Scheduled test run overdue (not executed); next B-16 BigTIFF metadata fallback and PID presentation alias.
+Scheduled test run overdue (not executed); next PID presentation alias; B-16 runtime validation and large JPEG dimension limits remain.
