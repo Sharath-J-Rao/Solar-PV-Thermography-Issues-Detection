@@ -246,3 +246,6 @@ F-02 follow-up: verified chunk cancellation already exists but incremental SHA-2
 
 
 F-02 connected-component review: inspected browser resume flow and chunked_uploads.py status/manifest/finalization contract. Resume key previously used only content digest, permitting identical content with different filenames to reuse the wrong destination. Key now includes filename, validates status filename/size, checks cancellation before session creation and tolerates blocked localStorage writes. Old digest-only resume keys are not migrated; abandoned staging follows existing retention. Commit 48de3cbe7cf7a0a7e753276f3f141dd62c3f9640. CI pending; no test files modified.
+
+
+F-04 partial: Label Inspector frontend now validates dataset-specific nonnegative integer class indices and matching display-name coverage rather than requiring exactly 41 classes. Existing canonical datasets remain supported; training/inference taxonomy restrictions unchanged. OBB rotation and historical run reopening remain separate. Commit: fa5df188660a885e6d2ed46b1c0fe3ffb5132ed3. Runtime tests pending.
