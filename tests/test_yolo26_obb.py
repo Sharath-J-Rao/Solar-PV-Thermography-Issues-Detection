@@ -260,3 +260,33 @@ def test_ultralytics_compatibility_requires_obb_and_end_to_end_capabilities():
             "8.4.231", yolo_cls=marker, obb_model_cls=None,
             e2e_loss_cls=marker, check_yaml=marker,
         )
+
+
+def test_export_accepts_upstream_created_destination_and_rejects_existing(tmp_path):
+    from types import SimpleNamespace
+    from thermoai.config import load_class_map
+    from thermoai.yolo26_obb import DEFAULT_CLASSES_PATH
+
+    adapter = object.__new__(YOLO26OBBAdapter)
+    adapter.config = YOLO26OBBConfig()
+    adapter.class_map = load_class_map(DEFAULT_CLASSES_PATH)
+    adapter.class_names_expected = [entry["name"] for _, entry in sorted(adapter.class_map.model_by_index.items())]
+    adapter.predict_imgsz = adapter.config.imgsz
+    adapter.ultralytics_version = PINNED_ULTRALYTICS_VERSION
+    adapter.yaml_path = tmp_path / "model.yaml"
+    adapter.yaml_sha256 = "0" * 64
+    target = tmp_path / "model.onnx"
+    calls = []
+
+    def export(**kwargs):
+        calls.append(kwargs)
+        target.write_bytes(b"exported model")
+        return str(target)
+
+    adapter.model = SimpleNamespace(export=export, names=dict(enumerate(adapter.class_names_expected)))
+    result = adapter.export_onnx(target)
+    assert result.onnx_path == str(target)
+    assert target.read_bytes() == b"exported model"
+    with pytest.raises(FileExistsError):
+        adapter.export_onnx(target)
+    assert len(calls) == 1
