@@ -23,7 +23,7 @@ from typing import Any
 
 def _check(checks: list[dict[str, Any]], name: str, passed: bool | None, detail: str) -> None:
     """Append a stable machine-readable acceptance result."""
-    status = "passed" if passed is True else "failed" if passed is False else "warning"
+    status = "passed" if passed is True else "failed" if passed is False else "skipped"
     checks.append({"name": name, "status": status, "detail": detail})
 
 
