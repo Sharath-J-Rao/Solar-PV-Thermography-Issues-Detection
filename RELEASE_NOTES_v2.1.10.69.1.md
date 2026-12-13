@@ -19,4 +19,4 @@ This patch fixes Make Dataset rejecting issue-labelled tiles when a source GeoJS
 
 ## Verification
 
-The release candidate includes targeted regression tests for class-agnostic seam clipping, all four raster corners, sub-pixel fragments, in-bounds OBB fallback, and an end-to-end Make Dataset corner build. See `VALIDATION_v2.1.10.69.1.md` for CI results.
+The release candidate includes targeted regression tests for class-agnostic seam clipping, all four raster corners, sub-pixel fragments, in-bounds OBB fallback, and an end-to-end Make Dataset corner build. See `VALIDATION_v2.1.10.69.1.md` for the platform-by-platform CI results and known baseline failures.
