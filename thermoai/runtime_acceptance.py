@@ -63,6 +63,10 @@ def _hosted_asgi_acceptance(app_root: Path, app_home: Path) -> list[dict[str, An
                     """Echo a JSON body after the production security middleware reads it."""
                     return await request.json()
 
+                # Request is imported lazily inside this function to keep the
+                # worker/headless import path free of FastAPI and Starlette.
+                # Resolve the postponed annotation before FastAPI inspects it.
+                echo_json.__annotations__["request"] = Request
                 app.add_api_route("/api/v1/__runtime_acceptance/echo", echo_json, methods=["POST"])
                 seen: dict[tuple[str, str], str] = {}
                 duplicates: list[str] = []
