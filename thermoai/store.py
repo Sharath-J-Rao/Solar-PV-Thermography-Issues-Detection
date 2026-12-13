@@ -1984,6 +1984,9 @@ class SQLiteStore:
         for row in rows:
             progress = _load(row["progress_json"], {})
             progress = progress if isinstance(progress, dict) else {}
+            # The local PID reaper must never manage independent container workers.
+            if progress.get("dispatch_owner"):
+                continue
             output.append({
                 "job_id": str(row["id"]), "run_id": row["run_id"],
                 "kind": str(row["kind"]), "status": str(row["status"]),
