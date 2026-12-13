@@ -141,3 +141,10 @@ def test_orthomosaic_inference_stitches_adjacent_string_hot_tile_fragments(tmp_p
     assert detection.stitched_fragment_count == 2
     assert detection.logical_defect_id and detection.logical_defect_id.startswith("ld-")
     assert set(detection.stitched_source_ids) == {"r0000_c0000", "r0000_c0001"}
+
+def test_pose_view_weight_is_imported_for_hybrid_raw_frame_registration():
+    from thermoai.inference import pose_view_weight
+
+    polygon = [[40, 40], [60, 40], [60, 60], [40, 60]]
+    assert pose_view_weight(0.0, polygon, 100, 100) == 1.0
+    assert pose_view_weight(None, polygon, 100, 100) is None

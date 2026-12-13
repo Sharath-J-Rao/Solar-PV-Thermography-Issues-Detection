@@ -88,3 +88,28 @@ def test_geojson_export_preserves_logical_stitch_metadata():
     assert properties["stitched_fragment_count"] == 3
     assert len(properties["stitched_source_ids"]) == 3
     assert properties["stitch_method"] == "class_aware_tile_seam"
+
+def test_annotated_image_export_reports_the_jpeg_format_it_writes(tmp_path: Path) -> None:
+    from PIL import Image
+
+    from thermoai.config import load_class_map
+    from thermoai.export import _render_annotated_image
+
+    source = tmp_path / "thermal.png"
+    Image.new("RGB", (160, 120), (110, 90, 70)).save(source, format="PNG")
+    output = tmp_path / "annotated.jpg"
+    detections = [{
+        "id": "det-export-1",
+        "class_index": 0,
+        "confidence": 0.95,
+        "review_status": "needs_review",
+        "polygon": [[30, 30], [100, 30], [100, 80], [30, 80]],
+    }]
+
+    metadata = _render_annotated_image(source, detections, load_class_map(), output)
+
+    assert output.is_file()
+    with Image.open(output) as rendered:
+        assert rendered.format == "JPEG"
+    assert metadata["annotated_format"] == "JPEG"
+    assert metadata["rendered_detection_ids"] == ["det-export-1"]

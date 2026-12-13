@@ -24,6 +24,7 @@ from .obb import (
     _valid_polygon,
     deduplicate_tile_detections,
     distinct_source_frame_count,
+    pose_view_weight,
 )
 from .tiling import TileWindow, make_tile_windows
 from .module_types import MODULE_TYPE_EXCLUDED_CLASS_NAMES, normalize_module_type

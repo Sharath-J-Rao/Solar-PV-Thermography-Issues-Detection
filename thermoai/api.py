@@ -100,6 +100,23 @@ def run_native_dialog(kind: str, title: str, initial_dir: str = "", timeout: flo
     raise DialogUnavailable("dialog returned no result")
 
 
+def _execute_copilot_job_lifecycle_action(
+    store: Any, app_home: str | Path, name: str, arguments: dict[str, Any],
+) -> dict[str, Any]:
+    """Dispatch an approved Co-Pilot job-control action through the shared lifecycle service."""
+    from .job_lifecycle import JobLifecycleService
+
+    job_id = str(arguments.get("job_id") or "")
+    service = JobLifecycleService(store=store, app_home=app_home)
+    if name == "cancel_job":
+        return service.cancel(job_id)
+    if name == "pause_job":
+        return service.pause(job_id)
+    if name == "resume_job":
+        return service.resume(job_id)
+    raise ValueError(f"Unsupported Co-Pilot job lifecycle action: {name}")
+
+
 def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                worker_mode: bool = False) -> FastAPI | HeadlessWorkerHost:
     # The isolated inference worker composes execution handlers from this module,
@@ -1626,12 +1643,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             has_secret = bool(ai_secret is not None and ai_secret.has_value())
             return {"section": section, "key": key, "value": updated.get(section, {}).get(key),
                     "section_settings": sanitize_settings_section_values(section, updated.get(section, {}), has_secret_key=has_secret)}
-        if name == "cancel_job":
-            return cancel_persisted_job(str(arguments.get("job_id", "")))
-        if name == "pause_job":
-            return pause_training_job(str(arguments.get("job_id", "")))
-        if name == "resume_job":
-            return resume_training_job(str(arguments.get("job_id", "")))
+        if name in {"cancel_job", "pause_job", "resume_job"}:
+            return _execute_copilot_job_lifecycle_action(store, app_home, name, arguments)
         if name == "start_training":
             from .training_models import TrainRequest as CopilotTrainRequest
             request_value = CopilotTrainRequest(dataset_parent=str(arguments.get("dataset_parent", "")),

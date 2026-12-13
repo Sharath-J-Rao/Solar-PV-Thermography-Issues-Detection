@@ -209,3 +209,19 @@ def test_inference_runner_resolves_project_before_optional_image_zip_export():
     assert identity_position < optional_zip_position
     assert identity_position < compaction_position
 
+def test_asset_result_payload_helper_is_callable_by_the_detection_worker():
+    from thermoai.inference import AssetInferenceResult
+    from thermoai.inference_job_runner import _asset_result_payload
+
+    result = AssetInferenceResult(
+        asset_path="ortho.tif",
+        coordinate_space="georeferenced",
+        status="clean",
+        detections=(),
+        tile_count=1,
+    )
+    payload = _asset_result_payload(1, result, [], "job-runtime-check")
+
+    assert payload["asset_id"] == "asset-001"
+    assert payload["asset_name"] == "ortho.tif"
+    assert payload["detection_count"] == 0

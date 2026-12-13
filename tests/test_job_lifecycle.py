@@ -91,3 +91,30 @@ def test_lifecycle_service_rejects_pause_for_non_training_job(tmp_path):
         service.pause("infer-1")
 
     assert exc.value.status_code == 409
+
+@pytest.mark.parametrize(
+    ("action", "kind", "status", "expected"),
+    [
+        ("cancel_job", "inference", "queued", "cancelling"),
+        ("pause_job", "training", "running", "pause_requested"),
+        ("resume_job", "training", "running", "running"),
+    ],
+)
+def test_copilot_job_controls_dispatch_through_shared_lifecycle_service(
+    tmp_path, action, kind, status, expected,
+):
+    from thermoai.api import _execute_copilot_job_lifecycle_action
+
+    store = FakeStore({
+        "job_id": "copilot-job-1",
+        "kind": kind,
+        "status": status,
+        "phase": "training" if kind == "training" else "queued",
+        "progress": {"pause_state": "paused"} if action == "resume_job" else {},
+    })
+    result = _execute_copilot_job_lifecycle_action(
+        store, tmp_path, action, {"job_id": "copilot-job-1"},
+    )
+
+    assert result["status"] == expected
+    assert store.updates

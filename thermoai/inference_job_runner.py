@@ -188,7 +188,7 @@ class InferenceJobRunner:
         store = self.store
         settings = self.settings
         _job_update = self._job_update
-        _asset_result_payload = asset_result_payload
+        # Call the module-level _asset_result_payload helper directly.
         get_module_catalog = self.get_module_catalog
         from .module_types import module_type_warning, normalize_module_type
         module_type = normalize_module_type(request.module_type)

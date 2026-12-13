@@ -491,7 +491,8 @@ def _render_annotated_image(
     xmp_bytes = source_metadata.get("xmp_bytes") or b""
     if xmp_bytes:
         save_kwargs["xmp"] = xmp_bytes
-    canvas.save(output_path, format="JPEG", quality=96, subsampling=0, optimize=True, **save_kwargs)
+    output_format = "JPEG"
+    canvas.save(output_path, format=output_format, quality=96, subsampling=0, optimize=True, **save_kwargs)
 
     # Read the rendered result back and compare complete tag/value inventories,
     # not merely tag IDs or the GPS latitude/longitude pair.
