@@ -3523,22 +3523,39 @@ function ntDraw() {
   $('nativeTileStatus').textContent = info.width + '×' + info.height + ' native pixels · zoom ' + z + '/' + info.max_zoom + ' · overlays ' + D.list.length + ' (current review page)';
   $('btnNativeOverlayNext').disabled = !(D.page && D.page.has_more) || D.pageBusy;
 }
+function ntClearTileCache() {
+  // Abort outstanding tile image loads and release decoded bitmap references.
+  for (const entry of NT.cache.values()) {
+    if (!entry || !entry.image) continue;
+    entry.image.onload = null;
+    entry.image.onerror = null;
+    entry.image.src = '';
+    entry.image = null;
+  }
+  NT.cache.clear();
+}
 async function openNativeTileViewer() {
   if (!D.runId || !D.currentAssetPath || !D.sourceWidth || !D.sourceHeight) { toast('Select an orthomosaic result first.', 'warn'); return; }
   const saved = await saveDetectionEdits({quiet: true});
   if (!saved) { toast('Save pending edits and add drawn boxes to Reviewed Missed Issues before opening the native viewer.', 'warn', 6500); return; }
   try {
     const info = await api('/api/v1/runs/' + encodeURIComponent(D.runId) + '/tiles/info?' + qs({asset_path: D.currentAssetPath}));
-    NT.info = info; NT.cache.clear(); NT.scale = 1; NT.centerX = Number(info.width) / 2; NT.centerY = Number(info.height) / 2; NT.open = true;
+    ntClearTileCache(); NT.info = info; NT.scale = 1; NT.centerX = Number(info.width) / 2; NT.centerY = Number(info.height) / 2; NT.open = true;
     $('nativeTileDialog').showModal();
     requestAnimationFrame(() => {
       ntResize();
       const fit = Math.min(ntCanvas.width / Math.max(1, info.width), ntCanvas.height / Math.max(1, info.height));
       NT.scale = Math.max(0.01, fit); NT.centerX = Number(info.width) / 2; NT.centerY = Number(info.height) / 2; ntDraw();
     });
-  } catch (error) { NT.open = false; toast('Native-resolution viewer unavailable: ' + error.message, 'err', 7000); }
+  } catch (error) { NT.open = false; ntClearTileCache(); toast('Native-resolution viewer unavailable: ' + error.message, 'err', 7000); }
 }
-function closeNativeTileViewer() { NT.open = false; $('nativeTileDialog').close(); }
+function closeNativeTileViewer() {
+  NT.open = false;
+  ntClearTileCache();
+  NT.info = null;
+  NT.pointer = null;
+  $('nativeTileDialog').close();
+}
 async function loadNextNativeOverlayPage() { await changeDetectionPage(1); ntQueueDraw(); }
 ntCanvas.addEventListener('wheel', event => {
   if (!NT.open || !NT.info) return;
