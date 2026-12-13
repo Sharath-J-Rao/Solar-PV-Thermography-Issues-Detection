@@ -489,7 +489,7 @@ def _build_dataset_from_geojson_impl(
             if not lines:
                 continue
             raw, valid = read_window(window.x_off, window.y_off, window.width, window.height)
-            rgb = _pad_tile(_to_rgb_uint8(raw, valid, value_range=value_range), window)
+            rgb = _pad_tile(_to_rgb_uint8(raw, valid, value_range=value_range, channel_first=(info.kind == "raster")), window)
             image_name = f"{stem}_{window.tile_id}.png"
             image_path = images_dir / image_name
             Image.fromarray(rgb).save(image_path, format="PNG", optimize=True)
