@@ -317,3 +317,6 @@ Section 7.3.3: extracted five negative-sample management endpoints (cc6d75c, 043
 
 ### Mandatory implementation workflow
 For every remaining audit implementation, inspect connected backend/frontend consumers, imports, shared state, security boundaries and affected tests before and after editing. Resolve discovered regressions and update affected components in the same implementation cycle; do not defer known issues. Preserve desktop/hosted compatibility and existing taxonomy. Record actual validation results and any unresolved limitations; never equate source inspection with passing runtime tests.
+
+
+Section 7.3.4: extracted canonical class metadata and defect guidance endpoints into routes/detection_metadata.py (c6a5be5, a859118). Preserved query constraints, class map, response fields and errors; no taxonomy changes. Inspected related defect reference/taxonomy tests and API workflow/UI entry files. Runtime tests and exhaustive frontend caller inspection pending.
