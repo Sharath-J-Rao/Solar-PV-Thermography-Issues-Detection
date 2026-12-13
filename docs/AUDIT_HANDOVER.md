@@ -243,3 +243,6 @@ F-01/F-02/F-03 adjacent verification: authenticated fetch previously converted A
 
 
 F-02 follow-up: verified chunk cancellation already exists but incremental SHA-256 hashing continued after picker closure. Pass existing AbortSignal into hashing and check before/after each 4 MiB read and before padding; suppress detached dialog error updates. Current read/block may finish; server finalization unchanged. Commit fcb8dede83b3dc677162b627a9d6329835598b2a. CI pending; no test files modified.
+
+
+F-02 connected-component review: inspected browser resume flow and chunked_uploads.py status/manifest/finalization contract. Resume key previously used only content digest, permitting identical content with different filenames to reuse the wrong destination. Key now includes filename, validates status filename/size, checks cancellation before session creation and tolerates blocked localStorage writes. Old digest-only resume keys are not migrated; abandoned staging follows existing retention. Commit 48de3cbe7cf7a0a7e753276f3f141dd62c3f9640. CI pending; no test files modified.
