@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from pathlib import Path
 import json
+import os
 import re
 import shutil
 from typing import Any
@@ -356,13 +357,24 @@ def cleanup_managed_artifacts(
                     except OSError:
                         continue
                 elif is_real_directory(managed) and not is_link_or_reparse_point(managed):
+                    # Only the upload service's ownership marker permits folder cleanup.
+                    # A user-created directory under /complete is never an inferred upload.
+                    ownership_marker = managed / ".solarpv-completed-upload"
+                    if not is_regular_nonsymlink_file(ownership_marker):
+                        continue
+                    try:
+                        with open_regular_file_verified(ownership_marker) as marker_stream:
+                            if marker_stream.read(80) != b"SolarPV completed browser-folder upload v1\\n":
+                                continue
+                    except OSError:
+                        continue
                     # Refuse to remove huge trees or anything with linked entries.
                     # Check all descendant mtimes, not just the top-level folder.
                     last_modified = managed.stat().st_mtime
                     count = 0
                     unsafe = False
                     try:
-                        for directory, directories, files in __import__("os").walk(managed, followlinks=False):
+                        for directory, directories, files in os.walk(managed, followlinks=False):
                             for name in directories + files:
                                 count += 1
                                 member = Path(directory) / name
