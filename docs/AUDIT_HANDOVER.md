@@ -201,3 +201,6 @@ M-05.9 follow-up: worker-process attachment is now transactionally owner-fenced.
 
 
 M-05.9 dispatch-start failure correction: PersistentWorkerChannel wraps child startup/pipe failures in WorkerDispatchError (a WorkerDispatchError is not an OSError), but the API only caught OSError/BrokenPipeError. It now catches WorkerDispatchError too and records the owner-fenced worker_start_failed terminal state instead of leaving a running claim with no attached PID for the restart reaper to recover. Commit: decb38849d771313c9b7f1145d268933e865e174. No tests run or edited.
+
+
+M-05.9 fast-worker race correction: owner-fenced attach_worker_process no longer rejects a matching claim solely because the worker already reached a terminal state before the API parent persisted its PID metadata. It still rejects missing/mismatched owners and only merges process metadata, never changing a terminal status back to running. This preserves the documented fast-worker race behavior while retaining ownership fencing. Commit: 05aa28c45b95c3da0b4092f171280de1b7aea30f. No tests run or edited.
