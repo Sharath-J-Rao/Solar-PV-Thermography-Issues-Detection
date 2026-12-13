@@ -445,7 +445,11 @@ def _render_annotated_image(
     except (ImportError, TypeError, ValueError):
         source_bytes_per_pixel = max(1, len(info.dtypes)) * 8
     pixel_count = int(info.width) * int(info.height)
-    estimated_working_bytes = pixel_count * (source_bytes_per_pixel + 1 + 3 + 3 + 4)
+    # Account for a possible decoded-to-RGB intermediate and per-band validity
+    # masks as well as the final RGB/Pillow buffers.
+    estimated_working_bytes = pixel_count * (
+        (2 * source_bytes_per_pixel) + max(1, len(info.dtypes)) + 3 + 3 + 4
+    )
     max_working_bytes = 512 * 1024 * 1024
     if estimated_working_bytes > max_working_bytes:
         estimated_gib = estimated_working_bytes / (1024 ** 3)
