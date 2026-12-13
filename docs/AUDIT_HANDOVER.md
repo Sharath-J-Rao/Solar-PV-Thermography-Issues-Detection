@@ -142,3 +142,5 @@ M-01 deployment preflight: require archived config/classes_v1.json and verify 41
 M-01 canonical safeguard: v2 loader checks archived v1 profile and exact equality of all 40 unaffected entries, plus approved ID/name at index 33. Explicit model-specific loader remains independent. Archive must accompany canonical v2 config; cached v2 map refresh follows current file stat, not archive stat. No tests run.
 
 M-02 partial: shared raster display profile honors explicit unique GDAL red/green/blue roles, then exact band descriptions, instead of unconditional first-three order. Existing single-band/palette and unlabelled legacy behavior retained. Wavelength metadata, explicit modality, fixed physical scaling and per-band normalization pending. No tests run.
+
+M-03: replace perimeter window sampling with bounded 1024x1024 decimated full-footprint sampling, retaining scale/offset, band masks and dataset mask. Existing range estimator retained. Actual I/O speed depends on source overviews; no benchmarks or tests run. M-02 normalization remains pending.

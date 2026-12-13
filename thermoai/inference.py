@@ -255,25 +255,18 @@ def _cached_raster_display_profile(
         value_range = None
         if not is_palette and any(str(ds.dtypes[i - 1]).lower() not in {"uint8", "int8"} for i in indexes):
             try:
-                sample_h, sample_w = min(256, ds.height), min(256, ds.width)
-                row_offsets = sorted({int(round((ds.height - sample_h) * step / 3)) for step in range(4)})
-                col_offsets = sorted({int(round((ds.width - sample_w) * step / 3)) for step in range(4)})
-                sampled_values: list[np.ndarray] = []
-                for y_offset in row_offsets:
-                    for x_offset in col_offsets:
-                        window = Window(x_offset, y_offset, sample_w, sample_h)
-                        sample = ds.read(indexes=list(indexes), window=window, masked=True)
-                        values = _apply_raster_display_scaling(
-                            np.asarray(sample.data), indexes, ds.scales, ds.offsets
-                        ).astype(np.float32, copy=False)
-                        valid = ~np.ma.getmaskarray(sample) & np.isfinite(values)
-                        dataset_valid = ds.dataset_mask(window=window) > 0
-                        valid &= dataset_valid[None, :, :]
-                        if np.any(valid):
-                            sampled_values.append(values[valid])
-                if sampled_values:
+                # Sample the entire footprint with bounded memory, including interior rows.
+                sample_h, sample_w = min(1024, ds.height), min(1024, ds.width)
+                sample = ds.read(indexes=list(indexes),
+                                 out_shape=(len(indexes), sample_h, sample_w), masked=True)
+                values = _apply_raster_display_scaling(
+                    np.asarray(sample.data), indexes, ds.scales, ds.offsets
+                ).astype(np.float32, copy=False)
+                valid = ~np.ma.getmaskarray(sample) & np.isfinite(values)
+                valid &= (ds.dataset_mask(out_shape=(sample_h, sample_w)) > 0)[None, :, :]
+                if np.any(valid):
                     from .thermal_contrast import estimate_value_range
-                    measured = estimate_value_range(np.concatenate(sampled_values))
+                    measured = estimate_value_range(values[valid])
                     value_range = (float(measured[0]), float(measured[1]))
             except Exception:
                 logging.warning("Could not calculate a raster-wide display range for %s; using local scaling", asset, exc_info=True)
