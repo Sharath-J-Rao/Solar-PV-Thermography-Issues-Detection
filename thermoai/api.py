@@ -31,7 +31,7 @@ from .diagnostics import build_support_bundle, configure_app_logging
 from .secret_store import SecretStore
 from .settings import FIELDS, SettingsError, SettingsStore, training_overrides, resolve_training_workers
 from .ui_state import UIStateStore
-from .worker_control import PersistentWorkerChannel
+from .worker_control import PersistentWorkerChannel, WorkerDispatchError
 from .worker_host import HeadlessWorkerHost
 from .training_models import TrainRequest
 
@@ -3298,7 +3298,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 raise HTTPException(status_code=409, detail="Could not atomically claim this inference job; another accelerator job may be active.")
             process = channel.dispatch(job_id, dispatch_owner=dispatch_owner)
             app.state.inference_worker_process = process
-        except (OSError, BrokenPipeError) as exc:
+        except (OSError, BrokenPipeError, WorkerDispatchError) as exc:
             # A broken warm process is discarded. The active job is not silently
             # retried: the supervisor will persist a clear start/dispatch failure.
             failed_worker = channel.process
