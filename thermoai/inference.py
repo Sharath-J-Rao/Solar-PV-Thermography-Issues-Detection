@@ -1652,6 +1652,9 @@ class InferencePipeline:
         else:
             try:
                 ortho_res = self.run_orthomosaic(ortho_path, inspection=orthomosaic_inspection)
+            except InferenceCancelled:
+                # Cancellation is a deliberate terminal request, not a fallback trigger.
+                raise
             except Exception as exc:
                 # A tile-read or orthomosaic-inference error must not prevent the
                 # raw-image primary pass from running. Preserve valid raster
@@ -1674,6 +1677,9 @@ class InferencePipeline:
             allowed_anomaly_output_root=allowed_anomaly_output_root,
         )
         raw_results = [replace(result, source_type="raw_image") for result in raw_results]
+        # Keep the original raw detections if a mid-registration failure invalidates
+        # part of the geographic mapping; never hide them in a missing map layer.
+        original_raw_results = list(raw_results)
 
         registration_rows: list[dict[str, Any]] = []
         unmapped_raw_assets: list[AssetInferenceResult] = []
@@ -1710,6 +1716,8 @@ class InferencePipeline:
                                 completed += 1
                                 try:
                                     registrations_by_index[result_index] = future.result()
+                                except InferenceCancelled:
+                                    raise
                                 except Exception as exc:
                                     # A single frame registration failure must not discard
                                     # valid results from other frames in the same survey.
@@ -1822,8 +1830,18 @@ class InferencePipeline:
                             "message": registration.error,
                         })
                     pose_summary = dict(registrar.pose_summary)
+            except InferenceCancelled:
+                # A cancelled inspection must never be reported as successful.
+                raise
             except Exception as exc:
-                registrar_error = f"Image registration could not be initialized: {type(exc).__name__}: {exc}"
+                registrar_error = f"Image registration failed safely: {type(exc).__name__}: {exc}"
+                # Discard partial mapping if registration fails mid-execution.
+                registrations_available = False
+                mapped_image_detections.clear()
+                unmapped_raw_assets.clear()
+                registration_rows.clear()
+                pose_summary = None
+                raw_results = original_raw_results
 
         if not registrations_available:
             for result_index, result in enumerate(raw_results):
