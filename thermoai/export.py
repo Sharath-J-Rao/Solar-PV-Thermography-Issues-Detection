@@ -304,15 +304,18 @@ def _read_tiff_metadata_with_tifffile(path: Path) -> dict[str, Any]:
             original_position = stream.tell()
             try:
                 stream.seek(offset)
-                count_bytes = stream.read(tiff.offsetsize)
-                if len(count_bytes) != tiff.offsetsize:
+                # Classic TIFF stores the IFD entry count in 16 bits; BigTIFF
+                # stores it in 64 bits. Offset width alone is not the count width.
+                count_size = 8 if tiff.offsetsize == 8 else 2
+                count_bytes = stream.read(count_size)
+                if len(count_bytes) != count_size:
                     raise ExportError("Embedded TIFF metadata IFD is truncated.")
                 count = int.from_bytes(count_bytes, "little" if tiff.byteorder == "<" else "big")
                 if count > 4096:
                     raise ExportError("Embedded TIFF metadata IFD exceeds the safe tag-count limit.")
                 output: dict[int, Any] = {}
                 tag_map: dict[int, Any] = {}
-                first_tag = offset + tiff.offsetsize
+                first_tag = offset + count_size
                 for index in range(count):
                     tag = tifffile.TiffTag.fromfile(tif, offset=first_tag + index * tiff.tagsize)
                     output[int(tag.code)] = tag.value
