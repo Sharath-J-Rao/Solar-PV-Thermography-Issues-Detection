@@ -332,3 +332,6 @@ Section 7.3.7: extracted live training metrics, training-run listing and histori
 
 
 Section 7.3.8: extracted image preview and native-pixel raster tile endpoints into routes/raster_preview.py (57795a8, 111cbd8). Preserved run-linked asset checks, symlink rejection, raster cache ownership, palette nearest-neighbor resampling, tile bounds, response headers and existing route URLs. Inspected API workflow native-tile tests and palette/display parity tests; runtime tests and exhaustive frontend caller verification pending.
+
+
+Section 7.3.9: extracted detection review, exclude, undo, geometry/class editing, run lineage and manually reviewed missed-issue dataset endpoints into routes/detection_actions.py (782b8d1, 88a3ef0). Connected-component inspection found an existing routes/detection_review.py module with a different build_router signature; avoided collision by using a distinct actions module and corrected API registration before proceeding. Existing review endpoint workflow tests remain on unchanged URLs. Runtime tests and exhaustive frontend caller checks pending.
