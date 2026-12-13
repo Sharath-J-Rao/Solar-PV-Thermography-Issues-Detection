@@ -229,7 +229,7 @@ class YOLO26OBBAdapter:
         # project fallback (1024x1024 for this release) rather than tile size.
         return tuple(int(v) for v in self.config.imgsz)
 
-    def build_model(self, weights: str | Path | None = None) -> Any:
+    def build_model(self, weights: str | Path | None = None, *, allow_legacy_finetune: bool = False) -> Any:
         """Construct the official YOLO26 OBB model with the configured or checkpoint taxonomy."""
         try:
             from ultralytics import YOLO
@@ -258,7 +258,16 @@ class YOLO26OBBAdapter:
                 )
             # This release intentionally does not load the retired four-class model profile.
             checkpoint_names = self.class_names
-            if checkpoint_names != self.class_names_expected:
+            compatible_legacy = False
+            if allow_legacy_finetune and checkpoint_names != self.class_names_expected:
+                legacy = load_class_map(DEFAULT_CLASSES_PATH.with_name("classes_v1.json"))
+                legacy_names = [legacy.model_by_index[i]["name"] for i in range(len(legacy.model_by_index))]
+                compatible_legacy = (
+                    checkpoint_names == legacy_names
+                    and self.class_map.hash == load_class_map(DEFAULT_CLASSES_PATH).hash
+                    and self.class_map.profile == "solar_pv_qc_full_taxonomy_v2"
+                )
+            if checkpoint_names != self.class_names_expected and not compatible_legacy:
                 self.model = None
                 raise YOLO26OBBError(
                     "Checkpoint class mapping does not match the complete configured QC taxonomy. "

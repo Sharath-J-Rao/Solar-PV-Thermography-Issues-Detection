@@ -118,3 +118,5 @@ M-01 compatibility partial: registry defaults to thermal v2; exact archived v1 c
 M-01 legacy dataset compatibility: exact v1 ordered names accepted in virtual training preparation if no index-33 rows exist. Legacy index-33 supervision removed; in-memory names upgraded to v2, original YAML/labels unchanged. Legacy datasets containing index-33 labels fail explicitly rather than silently relabel. Other training/API validation paths and checkpoint migration remain pending. No tests run.
 
 M-01 checkpoint compatibility: training job runner accepts exact archived v1 checkpoint names for fine-tuning against exact current v2 dataset names. Rejects cross-taxonomy optimizer resume and all other mismatches. User confirmed index 33 was unused placeholder, not an actual defect. Adapter-level validation and inference gates still need inspection; runtime untested.
+
+M-01 adapter compatibility: explicit allow_legacy_finetune keyword permits exact v1 checkpoint mapping only against canonical v2; training runner enables it only for FineTune, never ResumeFromLast or inference. Existing strict default retained. No tests run; next inspect inference/export and API validation.
