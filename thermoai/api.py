@@ -388,7 +388,26 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 # Request.stream() to their bounded disk spool; reading them here
                 # would silently reintroduce whole-chunk RAM buffering in hosted mode.
                 if request.method.upper() in {"POST", "PUT", "PATCH"} and is_json_body:
-                    body = await request.body()
+                    # Bound both declared and streamed sizes, including chunked HTTP bodies.
+                    max_json_bytes = 16 * 1024 * 1024
+                    declared = request.headers.get("content-length")
+                    if declared is not None:
+                        if not declared.isascii() or not declared.isdecimal() or len(declared) > 20:
+                            return Response(content='{"detail":"Invalid Content-Length."}',
+                                            status_code=400, media_type="application/json")
+                        if int(declared) > max_json_bytes:
+                            return Response(content='{"detail":"JSON request exceeds 16 MiB."}',
+                                            status_code=413, media_type="application/json")
+                    buffered = bytearray()
+                    async for chunk in request.stream():
+                        if len(buffered) + len(chunk) > max_json_bytes:
+                            return Response(content='{"detail":"JSON request exceeds 16 MiB."}',
+                                            status_code=413, media_type="application/json")
+                        buffered.extend(chunk)
+                    body = bytes(buffered)
+                    del buffered
+                    # Starlette's cached request must replay the consumed stream.
+                    request._body = body
                     if body:
                         try:
                             payload = json.loads(body.decode("utf-8"))

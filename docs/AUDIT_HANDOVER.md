@@ -98,3 +98,5 @@ H-01 follow-up: new spool names include creator PID; startup cleanup removes exp
 H-02: automatic CUDA/DirectML/CPU selection already exists in ONNX detector; added Linux affinity and common cgroup v1/v2 quota-aware default intra-op thread count. Explicit thread settings and Windows defaults unchanged. Nested nonstandard cgroup mount layouts and runtime benchmarks remain unverified. No tests run.
 
 H-03 partial: all synchronous SQLite reads in async SSE route offloaded to Starlette worker pool; synchronous status/event routes unchanged. JSON body cap pending. No runtime tests.
+
+H-03 follow-up: hosted JSON POST/PUT/PATCH path validation now caps declared and actual streamed bodies at 16 MiB, returning 413 before unbounded buffering; malformed lengths return 400. Binary chunk uploads and desktop behavior unchanged. Starlette replay compatibility and large legitimate JSON requests require runtime validation. No tests run.
