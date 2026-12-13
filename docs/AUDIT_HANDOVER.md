@@ -397,3 +397,6 @@ Testing checkpoint: 11/50 since the F-04 history-selector baseline (was 8/50). D
 
 
 F-05 Co-Pilot start_detection approval now switches to Detect & Review, monitors durable SSE events on desktop with authenticated status-poll fallback for hosted/disconnected sessions, then reopens the completed result through the existing historical-run selector workflow. Non-completed terminal states are reported; no existing unsaved review is overwritten. Commit 8563c3edeb420997bdf35dc6f7663910df4723ae. No browser runtime or tests executed. Testing checkpoint: 12/50.
+
+
+F-05 cancellation follow-up: Co-Pilot monitoring now sets the active inference job ID and enables the existing safe-cancel control while the job is running; the button is disabled/reset when monitoring exits. Commit 4079551ee423b0f793cf66af254862a3b8d0b6f1. No browser runtime or tests executed; checkpoint remains 12/50.
