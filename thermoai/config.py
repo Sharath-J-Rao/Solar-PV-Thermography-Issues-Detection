@@ -157,7 +157,8 @@ def _load_class_map_uncached(path: Path, *, canonical: bool = True) -> ClassMap:
 
 
 @lru_cache(maxsize=4)
-def _load_class_map_cached(path_value: str, mtime_ns: int, size_bytes: int) -> ClassMap:
+def _load_class_map_cached(path_value: str, mtime_ns: int, size_bytes: int,
+                           legacy_signature: tuple[int, int] | None = None) -> ClassMap:
     """Cache parsed taxonomies while invalidating automatically when the file changes."""
     return _load_class_map_uncached(Path(path_value))
 
@@ -170,7 +171,17 @@ def load_class_map(path: str | Path = DEFAULT_CLASSES_PATH) -> ClassMap:
         stat = resolved.stat()
     except OSError as exc:
         raise ConfigError(f"Cannot read canonical class taxonomy {requested}: {exc}") from exc
-    return _load_class_map_cached(str(resolved), stat.st_mtime_ns, stat.st_size)
+    # The v2 validation also depends on its archived v1 taxonomy.
+    legacy_signature = None
+    if resolved.name != 'classes_v1.json':
+        try:
+            legacy_stat = resolved.with_name('classes_v1.json').stat()
+            legacy_signature = (legacy_stat.st_mtime_ns, legacy_stat.st_size)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise ConfigError(f'Cannot inspect archived taxonomy: {exc}') from exc
+    return _load_class_map_cached(str(resolved), stat.st_mtime_ns, stat.st_size, legacy_signature)
 
 
 def load_model_class_map(path: str | Path) -> ClassMap:
