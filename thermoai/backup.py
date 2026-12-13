@@ -208,12 +208,14 @@ def _backup_sqlite_database(source: Path, destination: Path, *, label: str) -> N
     before = source.lstat()
     try:
         read_connection = sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True, timeout=10)
-        write_connection = sqlite3.connect(destination, timeout=10)
         try:
-            read_connection.backup(write_connection, pages=256, sleep=0.05)
-            write_connection.commit()
+            write_connection = sqlite3.connect(destination, timeout=10)
+            try:
+                read_connection.backup(write_connection, pages=256, sleep=0.05)
+                write_connection.commit()
+            finally:
+                write_connection.close()
         finally:
-            write_connection.close()
             read_connection.close()
         after = source.lstat()
         if is_link_or_reparse_point(source) or not os.path.samestat(before, after):
@@ -482,9 +484,11 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
                     size = 0
                     with archive.open(name, "r") as source, target.open("xb") as destination:
                         while chunk := source.read(1024 * 1024):
+                            size += len(chunk)
+                            if size > int(member_metadata["size"]):
+                                raise BackupError(f"Backup member exceeds validated size: {name}")
                             destination.write(chunk)
                             digest.update(chunk)
-                            size += len(chunk)
                     if size != int(member_metadata.get("size", -1)) or digest.hexdigest() != member_metadata.get("sha256"):
                         raise BackupError(f"Backup member changed after validation: {name}")
                     if name == DB_NAME:
