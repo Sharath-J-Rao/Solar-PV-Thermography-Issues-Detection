@@ -189,7 +189,9 @@ class InferenceJobRunner:
         app_home = self.app_home
         store = self.store
         settings = self.settings
-        _job_update = lambda target_job_id, **updates: self._job_update(\n            target_job_id, dispatch_owner=dispatch_owner, **updates\n        )
+        _job_update = lambda target_job_id, **updates: self._job_update(
+            target_job_id, dispatch_owner=dispatch_owner, **updates
+        )
         # Call the module-level _asset_result_payload helper directly.
         get_module_catalog = self.get_module_catalog
         from .module_types import module_type_warning, normalize_module_type
