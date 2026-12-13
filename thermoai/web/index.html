@@ -1173,9 +1173,7 @@ async function loadProtectedImage(image, path, signal) {
   }
 }
 async function downloadProtected(path, filename) {
-  if (!hostedApiToken) {
-    const link = document.createElement('a'); link.href = path; link.download = filename || ''; link.click(); return;
-  }
+  // Authenticate even on the first download in a fresh hosted session.
   try {
     const response = await fetchWithHostedAuth(path);
     if (!response.ok) throw new Error('Download failed (' + response.status + ')');
