@@ -13,7 +13,7 @@ from fastapi import APIRouter, HTTPException, Request
 from ..filesystem import PathBoundaryError, is_link_or_reparse_point, reject_linked_path_components
 
 
-def build_router(*, app_home: Path, store: Any,
+def build_router(*, app_home: Path,
                  sweep_copilot_attachments: Callable[..., Any]) -> APIRouter:
     """Use the app's attachment retention policy and shared conversation store."""
     router = APIRouter()
