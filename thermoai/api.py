@@ -40,7 +40,7 @@ def _borrow_raster(dataset):
 
 
 from .schemas import (
-    AICopilotActionRequest, AICopilotDeclineRequest, AITrainingChatRequest, AITrainingRecommendationRequest, AITrainingStartRequest,
+    AICopilotActionRequest, AICopilotDeclineRequest, AITrainingChatRequest, AITrainingExperimentCompareRequest, AITrainingExperimentPlanRequest, AITrainingRecommendationRequest, AITrainingStartRequest,
     BrowseRequest, ChangeFolderRequest, CreateProjectRequest, CreateRunRequest,
     DetectRequest, DetectionEditRequest, ExportExcludedHardNegativesRequest,
     ExportONNXRequest, GeoJSONAssetInput, GeoJSONDetectionInput, GeoJSONExportRequest,
@@ -199,6 +199,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
     store = SQLiteStore(database_path)
     from .ai_copilot import PendingActionLedger
     ai_action_ledger = PendingActionLedger(app_home / "ai_pending_actions.sqlite3")
+    from .vlm_review import VLMReviewLedger
+    vlm_review_ledger = VLMReviewLedger(app_home / "vlm_review_proposals.sqlite3")
     # Cache validated footprint catalogs across inference and later reviewer edits.
     # File size/mtime fingerprints invalidate changed GeoJSON and Shapefile sidecars.
     module_catalog_cache: dict[tuple[Any, ...], Any] = {}
@@ -1309,7 +1311,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 "or results. Valid settings sections are TRAINING, DETECTION, AI_COPILOT, GENERAL, PATHS, and UI; "
                 "use list_settings or get_setting with section only (omit key) to inspect all settings in a section "
                 "(e.g. TRAINING keys include Variant, BaseModel, RunName, Epochs, Batch, LR0, Patience, Optimizer, Device). "
-                "For image changes, inspect detections first, identify the exact box and class, then propose a specific edit. "
+                "For image changes, inspect detections first, identify exact boxes and classes, then propose specific edits. For visual pattern work, first call list_visual_patterns for the current job to retrieve saved, operator-approved patterns belonging to the same project/site. These persist across orthomosaics in that project; never use another project's pattern memory. Use list_detections with its next_cursor to page through relevant detection candidates, then call analyze_detection_patterns on at most 16 exact IDs per request. It sends only 20%-padded crops; never send a full orthomosaic or whole tile. When comparing a saved pattern, pass its exact pattern_id. Save a new pattern with save_visual_pattern only when the operator explicitly asks to remember it; the action requires explicit approval. Only use high-confidence, non-uncertain VLM suggested_changes to stage batch_reclassify_detections, carrying forward the exact proposal_id, source class and target class from the tool result. Never infer that every detection of a source class shares the same visual pattern. Never invent detection IDs or proposal IDs. Do not automatically start pattern analysis or save memory without the operator's instruction. "
                 "Explain that adding a detection also records it as reviewed training feedback. "
                 "Attached image previews are user-provided; local attachment IDs may be used by start_detection. "
                 "Training jobs can be paused or resumed cooperatively at safe batch boundaries after explicit operator approval; you cannot edit application code. "
@@ -1339,10 +1341,55 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                     arguments = {"section": sec, "key": key, "value": arguments.get("value")}
                 if name in READ_ONLY_TOOLS:
                     value = execute_copilot_read(name, arguments)
+                    if name == "analyze_detection_patterns" and conversation_id:
+                        proposal_id = vlm_review_ledger.create(
+                            conversation_id=conversation_id, job_id=str(arguments.get("job_id") or ""),
+                            changes=value.get("suggested_changes") or [],
+                        )
+                        value["proposal_id"] = proposal_id
+                        # Persist the actual VLM result so a later conversational approval can
+                        # reference the exact detection IDs and proposal, without relying on UI state.
+                        compact_findings = [
+                            {
+                                "detection_id": item.get("detection_id"),
+                                "current_class_index": item.get("current_class_index"),
+                                "current_class_name": item.get("current_class_name"),
+                                "suggested_class": item.get("suggested_class"),
+                                "confidence": item.get("confidence"),
+                                "uncertain": item.get("uncertain"),
+                                "pattern": str(item.get("pattern") or "")[:120],
+                                "explanation": str(item.get("explanation") or "")[:160],
+                            }
+                            for item in (value.get("findings") or [])
+                            if isinstance(item, dict)
+                        ]
+                        compact_context = {
+                            "job_id": value.get("job_id"), "proposal_id": proposal_id,
+                            "analysed_count": value.get("analysed_count"),
+                            "matches_count": value.get("matches_count"),
+                            "uncertain_count": value.get("uncertain_count"),
+                            "suggested_changes": value.get("suggested_changes") or [],
+                            "findings": compact_findings[:80],
+                        }
+                        store.append_ai_chat_message(
+                            conversation_id, "assistant",
+                            "VLM_PATTERN_ANALYSIS_RESULT: " + json.dumps(compact_context, ensure_ascii=False),
+                        )
                     results.append({"tool": name, "result": value})
                 else:
                     if conversation_id is None:
                         raise ValueError("State-changing actions require a saved Co-Pilot conversation. Start a conversation and retry.")
+                    if name == "batch_reclassify_detections":
+                        from .vlm_review import VLMReviewError
+                        try:
+                            vlm_review_ledger.validate(
+                                str(arguments.get("proposal_id") or ""),
+                                conversation_id=conversation_id,
+                                job_id=str(arguments.get("job_id") or ""),
+                                changes=arguments.get("changes") or [],
+                            )
+                        except VLMReviewError as exc:
+                            raise ValueError(str(exc)) from exc
                     inherited_fields = list(arguments.pop("_inherited", []) or [])
                     token = create_pending_action(name, arguments, ledger=ai_action_ledger,
                                                   conversation_id=conversation_id)
@@ -1395,6 +1442,21 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 lines.append(f"Job {res.get('job_id')} ({res.get('kind')}): {res.get('status')} — {res.get('message') or res.get('phase')}")
             elif tool == "list_detections" and isinstance(res, list):
                 lines.append(f"Retrieved {len(res)} detection(s).")
+            elif tool == "list_detections" and isinstance(res, dict):
+                items = res.get("items") if isinstance(res.get("items"), list) else []
+                lines.append(
+                    f"Retrieved {len(items)} detection candidate(s) from {int(res.get('total_count') or len(items))} total."
+                    + (" More pages remain." if res.get("has_more") else "")
+                )
+            elif tool == "list_visual_patterns" and isinstance(res, dict):
+                patterns = res.get("patterns") if isinstance(res.get("patterns"), list) else []
+                lines.append(f"Found {len(patterns)} saved project pattern(s).")
+            elif tool == "analyze_detection_patterns" and isinstance(res, dict):
+                lines.append(
+                    f"VLM compared {int(res.get('analysed_count') or 0)} crops, found "
+                    f"{int(res.get('matches_count') or 0)} high-confidence matches and "
+                    f"{int(res.get('uncertain_count') or 0)} uncertain cases."
+                )
         return "\n".join(lines) if lines else "Here is the requested SolarPV data."
 
     def execute_copilot_read(name: str, arguments: dict[str, Any]) -> Any:
@@ -1453,23 +1515,109 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             job = store.get_job(str(arguments.get("job_id", "")))
             if not job or job.get("kind") != "inference" or not job.get("run_id"):
                 raise ValueError("Completed inference job not found.")
-            limit = min(100, max(1, int(arguments.get("limit", 50))))
-            return [{"id": item.get("id"), "asset_path": item.get("asset_path"),
-                     "class_index": item.get("class_index"), "class_name": item.get("class_name"),
-                     "confidence": item.get("confidence"), "polygon": item.get("polygon"),
-                     "excluded": bool(item.get("excluded")), "review_status": item.get("review_status")}
-                    for item in store.list_detections(job["run_id"], limit=limit, include_excluded=True)]
+            limit = min(100, max(1, int(arguments.get("limit", 100))))
+            cursor = arguments.get("cursor")
+            if cursor is not None and not isinstance(cursor, str):
+                raise ValueError("Detection pagination cursor must be text.")
+            model_index = arguments.get("model_index")
+            if model_index is not None and (
+                isinstance(model_index, bool) or not isinstance(model_index, int) or not 0 <= model_index <= 40
+            ):
+                raise ValueError("Detection model index must be between 0 and 40.")
+            page = store.list_detections_page(
+                job["run_id"], limit=limit, cursor=cursor, include_excluded=False,
+                model_index=model_index,
+            )
+            return {
+                "job_id": str(arguments.get("job_id") or ""),
+                "total_count": int(page.get("total_count") or 0),
+                "items": [
+                    {"id": item.get("id"), "class_index": item.get("class_index"),
+                     "class_name": item.get("class_name"), "confidence": item.get("confidence"),
+                     "polygon": (item.get("geometry") or {}).get("polygon"),
+                     "review_status": item.get("review_status")}
+                    for item in page.get("items") or []
+                ],
+                "next_cursor": page.get("next_cursor"), "has_more": bool(page.get("has_more")),
+            }
+        if name == "list_visual_patterns":
+            from .vlm_review import VLMReviewError
+            job_id = str(arguments.get("job_id") or "").strip()
+            job = store.get_job(job_id)
+            if not job or job.get("kind") != "inference" or job.get("status") != "completed":
+                raise ValueError("Project pattern memory requires a completed inference job.")
+            try:
+                return {"job_id": job_id, "project_id": job.get("project_id"),
+                        "patterns": vlm_review_ledger.list_patterns(
+                            str(job.get("project_id") or ""), limit=arguments.get("limit", 50))}
+            except VLMReviewError as exc:
+                raise ValueError(str(exc)) from exc
+        if name == "analyze_detection_patterns":
+            from .vlm_review import VLMReviewError, analyze_detection_patterns
+            from .config import canonical_class_entries
+
+            job_id = str(arguments.get("job_id") or "").strip()
+            job = store.get_job(job_id)
+            if not job or job.get("kind") != "inference" or job.get("status") != "completed" or not job.get("run_id"):
+                raise ValueError("VLM pattern analysis requires a completed inference job.")
+            detection_ids = arguments.get("detection_ids")
+            instruction = str(arguments.get("instruction") or "").strip()
+            pattern_id = str(arguments.get("pattern_id") or "").strip() or None
+            if (not isinstance(detection_ids, list) or not 1 <= len(detection_ids) <= 100
+                    or any(not isinstance(value, str) or not value.strip() for value in detection_ids)
+                    or len(set(detection_ids)) != len(detection_ids)):
+                raise ValueError("Select 1–100 unique detection IDs from the completed inference run; provider image requests are chunked to 16 crops.")
+            selected = store.list_detections_by_ids(job["run_id"], detection_ids)
+            if len(selected) != len(detection_ids):
+                raise ValueError("One or more selected detections are not active in this inference run.")
+            if any(item.get("excluded") for item in selected):
+                raise ValueError("Excluded detections cannot be sent for VLM pattern analysis.")
+            taxonomy = [
+                {"model_index": int(item["model_index"]), "class_id": int(item["class_id"]),
+                 "name": str(item["name"]), "display_name": str(item["display_name"])}
+                for item in canonical_class_entries()
+            ]
+            pattern_memory = None
+            if pattern_id:
+                pattern_memory = vlm_review_ledger.get_pattern(str(job.get("project_id") or ""), pattern_id)
+                if pattern_memory is None:
+                    raise ValueError("Saved visual pattern was not found in this project. Patterns cannot be borrowed across projects.")
+            try:
+                return analyze_detection_patterns(
+                    job_id=job_id, detections=selected, instruction=instruction,
+                    class_taxonomy=taxonomy, pattern_memory=pattern_memory,
+                )
+            except VLMReviewError as exc:
+                raise ValueError(str(exc)) from exc
         raise ValueError("This read tool is not available.")
 
     def copilot_action_summary(name: str, arguments: dict[str, Any], inherited_fields: list[str] | None = None) -> str:
         labels = {"change_setting": "Change application setting", "start_training": "Start training",
                   "start_detection": "Start detection", "cancel_job": "Stop job", "reclassify_detection": "Reclassify detection",
+                  "batch_reclassify_detections": "Batch reclassify matching detections",
+                  "save_visual_pattern": "Save visual pattern to this project's memory",
                   "remove_detection": "Exclude detection", "add_detection": "Add detection and training sample",
                   }
+        if name == "batch_reclassify_detections":
+            changes = arguments.get("changes") or []
+            class_counts: dict[int, int] = {}
+            for change in changes:
+                try:
+                    class_index = int(change.get("class_index"))
+                except (TypeError, ValueError):
+                    continue
+                class_counts[class_index] = class_counts.get(class_index, 0) + 1
+            targets = ", ".join(f"class {key}: {count}" for key, count in sorted(class_counts.items()))
+            return f"Batch reclassify {len(changes)} matching detection(s) in this run; {targets}. Source-class checks and approval required."
+        if name == "save_visual_pattern":
+            pattern_name = str(arguments.get("name") or "Unnamed visual pattern")[:100]
+            example_count = len(arguments.get("detection_ids") or [])
+            return (f"Save visual pattern '{pattern_name}' with {example_count} reference crop(s) "
+                    f"to the project memory for job {str(arguments.get('job_id') or '')[:128]}. Approval required.")
         suffix = f" (inherited from UI: {', '.join(inherited_fields)})" if inherited_fields else ""
         return labels.get(name, "Approve SolarPV action") + suffix + ": " + json.dumps(arguments, ensure_ascii=False)[:1200]
 
-    def execute_copilot_action(name: str, arguments: dict[str, Any]) -> Any:
+    def execute_copilot_action(name: str, arguments: dict[str, Any], *, conversation_id: str | None = None) -> Any:
         from .ai_copilot import resolve_setting_key, resolve_setting_section, sanitize_settings_section_values
         if name == "change_setting":
             section = resolve_setting_section(arguments.get("section", ""))
@@ -1577,6 +1725,82 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             return edit_detection(job_id, detection_id, DetectionEditRequest(
                 asset_path=str(item["asset_path"]), class_index=int(arguments["class_index"]),
                 polygon=poly))
+        if name == "save_visual_pattern":
+            from .config import load_class_map
+            from .vlm_review import VLMReviewError
+
+            job_id = str(arguments.get("job_id") or "").strip()
+            job = store.get_job(job_id)
+            if not job or job.get("kind") != "inference" or job.get("status") != "completed" or not job.get("run_id"):
+                raise ValueError("Saving a visual pattern requires a completed inference job.")
+            raw_ids = arguments.get("detection_ids")
+            if not isinstance(raw_ids, list) or not 1 <= len(raw_ids) <= 8:
+                raise ValueError("Select 1–8 representative detections to save as a visual pattern.")
+            if any(not isinstance(value, str) or not value.strip() for value in raw_ids) or len(set(raw_ids)) != len(raw_ids):
+                raise ValueError("Pattern reference detection IDs must be unique and non-empty.")
+            selected = store.list_detections_by_ids(job["run_id"], raw_ids)
+            if len(selected) != len(raw_ids) or any(item.get("excluded") for item in selected):
+                raise ValueError("Every reference detection must be active in this inference run.")
+            raw_target = arguments.get("target_class_index")
+            target_entry = None
+            if raw_target is not None:
+                try:
+                    target_entry = load_class_map().model_by_index[int(raw_target)]
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise ValueError("Pattern target class is outside the canonical taxonomy.") from exc
+            try:
+                return vlm_review_ledger.save_pattern(
+                    project_id=str(job.get("project_id") or ""), job_id=job_id,
+                    name=str(arguments.get("name") or ""),
+                    description=str(arguments.get("description") or ""),
+                    target_class_index=int(target_entry["model_index"]) if target_entry else None,
+                    target_class_name=str(target_entry["display_name"]) if target_entry else None,
+                    detections=selected,
+                )
+            except VLMReviewError as exc:
+                raise ValueError(str(exc)) from exc
+        if name == "batch_reclassify_detections":
+            from .config import load_class_map
+            from .vlm_review import VLMReviewError
+
+            job_id = str(arguments.get("job_id") or "").strip()
+            job = store.get_job(job_id)
+            if not job or job.get("kind") != "inference" or job.get("status") != "completed" or not job.get("run_id"):
+                raise ValueError("Batch reclassification requires a completed inference job.")
+            if not conversation_id:
+                raise ValueError("The approved batch action is not bound to a saved conversation.")
+            changes = arguments.get("changes")
+            if not isinstance(changes, list) or not 1 <= len(changes) <= 250:
+                raise ValueError("Batch reclassification must contain 1–250 changes.")
+            try:
+                vlm_review_ledger.validate(
+                    str(arguments.get("proposal_id") or ""), conversation_id=conversation_id,
+                    job_id=job_id, changes=changes, consume=True,
+                )
+            except VLMReviewError as exc:
+                raise ValueError(str(exc)) from exc
+            class_map = load_class_map()
+            normalized = []
+            for raw in changes:
+                try:
+                    detection_id = str(raw["detection_id"])
+                    class_index = int(raw["class_index"])
+                    expected_class_index = int(raw["expected_class_index"])
+                    class_entry = class_map.model_by_index[class_index]
+                    if not 0 <= expected_class_index <= 40:
+                        raise ValueError("The expected source class is outside the canonical taxonomy.")
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise ValueError("A batch entry contains an invalid detection or canonical class.") from exc
+                normalized.append({
+                    "detection_id": detection_id, "class_index": class_index,
+                    "expected_class_index": expected_class_index,
+                    "class_id": int(class_entry["class_id"]), "class_name": str(class_entry["name"]),
+                    "class_display_name": str(class_entry["display_name"]),
+                })
+            return store.batch_reclassify_detections(
+                job_id, normalized, rationale=str(arguments.get("rationale") or
+                    "Operator-approved VLM pattern reclassification"),
+            )
         if name == "remove_detection":
             job = store.get_job(str(arguments.get("job_id", "")))
             detection_id = str(arguments.get("detection_id", ""))
@@ -1615,7 +1839,10 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             raise HTTPException(status_code=404, detail="Action expired or was already used. Ask the Co-Pilot again.")
         name, arguments = pending
         try:
-            return {"tool": name, "result": execute_copilot_action(name, arguments)}
+            result = execute_copilot_action(name, arguments, conversation_id=request.conversation_id)
+            store.append_ai_chat_message(request.conversation_id, "assistant",
+                "Approved action result: " + name + " — " + json.dumps(result, ensure_ascii=False)[:6000])
+            return {"tool": name, "result": result}
         except HTTPException:
             raise
         except Exception as exc:
@@ -1629,6 +1856,207 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         if declined:
             sweep_copilot_attachments(force=True)
         return {"declined": declined}
+
+    @app.post("/api/v1/train/ai/experiments/plan", status_code=201)
+    def request_ai_training_experiment_plan(request: AITrainingExperimentPlanRequest) -> dict[str, Any]:
+        """Persist a bounded plan for the stable source dataset; no training starts here."""
+        from .ai_training import AITrainingError, request_experiment_plan, summarize_dataset, summarize_training_sources
+
+        default_project = store.ensure_default_project()
+        if request.project_id != default_project["id"]:
+            raise HTTPException(status_code=422, detail="AI experiment planning currently supports the default training project only.")
+        if bool(request.data_yaml) == bool(request.dataset_parent):
+            raise HTTPException(status_code=422, detail="Provide exactly one source data.yaml or dataset parent folder.")
+        if request.include_reviewed_missed_issues:
+            raise HTTPException(
+                status_code=422,
+                detail="AI experiment planning does not yet fingerprint the separate Reviewed Missed Issues supplement. Disable that option for the experiment plan.",
+            )
+        try:
+            saved_source: dict[str, Any]
+            if request.dataset_parent:
+                parent = Path(request.dataset_parent).expanduser().resolve(strict=True)
+                negative_samples = negative_sample_store().collect_images()
+                summary = summarize_training_sources(
+                    parent, allowed_root=hosted_data_root,
+                    validation_fraction=request.validation_fraction,
+                    split_strategy=request.split_strategy, split_seed=request.split_seed,
+                    negative_samples=negative_samples,
+                )
+                saved_source = {
+                    "dataset_parent": str(parent),
+                    "validation_fraction": request.validation_fraction,
+                    "split_seed": request.split_seed,
+                    "split_strategy": request.split_strategy,
+                    "include_reviewed_missed_issues": False,
+                }
+            else:
+                data_yaml = Path(str(request.data_yaml)).expanduser().resolve(strict=True)
+                summary = summarize_dataset(data_yaml, allowed_root=hosted_data_root)
+                saved_source = {"data_yaml": str(data_yaml)}
+            prior = request.previous_comparison if isinstance(request.previous_comparison, dict) else None
+            previous_comparison = None
+            if prior:
+                raw_ranking = prior.get("ranking") if isinstance(prior.get("ranking"), list) else []
+                previous_comparison = {
+                    "ranking": [
+                        {
+                            "job_id": str(item.get("job_id") or "")[:128],
+                            "metrics": {
+                                key: item.get("metrics", {}).get(key)
+                                for key in ("map50_95", "map50", "precision", "recall")
+                                if isinstance(item.get("metrics"), dict)
+                            },
+                        }
+                        for item in raw_ranking[:12] if isinstance(item, dict)
+                    ],
+                    "selection_policy": str(prior.get("selection_policy") or "")[:500],
+                }
+            plan = request_experiment_plan(
+                summary, request.current_config, previous_comparison=previous_comparison,
+            )
+            group_id = uuid.uuid4().hex
+            candidates = []
+            for candidate in plan["experiments"]:
+                configuration = dict(candidate["configuration"])
+                recommendation = {
+                    **saved_source, "configuration": configuration, "dataset_summary": summary,
+                    "experiment_group_id": group_id, "experiment_name": candidate["name"],
+                    "experiment_index": candidate["index"],
+                    "experiment_rationale": candidate["rationale"], "plan_rationale": plan["rationale"],
+                }
+                record = store.create_ai_training_recommendation(
+                    uuid.uuid4().hex, default_project["id"], summary["dataset_fingerprint"],
+                    "openai-compatible", os.environ.get("SOLARPV_AI_MODEL", ""), recommendation,
+                )
+                candidates.append({
+                    "recommendation_id": record["id"], "status": record["status"],
+                    "name": candidate["name"], "index": candidate["index"],
+                    "configuration": configuration, "rationale": candidate["rationale"],
+                })
+        except AITrainingError as exc:
+            status = 503 if "provider failed" in str(exc) else 422
+            raise HTTPException(status_code=status, detail=str(exc)) from exc
+        except StoreError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {
+            "experiment_group_id": group_id, "dataset_fingerprint": summary["dataset_fingerprint"],
+            "dataset_summary": summary, "rationale": plan["rationale"],
+            "experiments": candidates, "requires_confirmation_per_experiment": True,
+        }
+
+    @app.post("/api/v1/train/ai/experiments/compare", status_code=200)
+    def compare_ai_training_experiments(request: AITrainingExperimentCompareRequest) -> dict[str, Any]:
+        """Compare planned runs on the same training-time fingerprint, validation set and verified weights."""
+        import hashlib
+        from .ai_training import AITrainingError, compare_validation_runs, summarize_dataset, summarize_training_sources
+        from .filesystem import is_link_or_reparse_point, is_regular_nonsymlink_file
+
+        candidates = []
+        comparison_fingerprint: str | None = None
+        comparison_project_id: str | None = None
+        if len(set(request.job_ids)) != len(request.job_ids):
+            raise HTTPException(status_code=422, detail="Experiment comparison job IDs must be unique.")
+        try:
+            for job_id in request.job_ids:
+                if not job_id or len(job_id) > 128:
+                    raise HTTPException(status_code=422, detail="An experiment job ID is invalid.")
+                job = store.get_job(job_id)
+                if not job or job.get("kind") != "training" or job.get("status") != "completed":
+                    raise HTTPException(status_code=422, detail=f"Training job {job_id} is missing or not completed.")
+                # Only jobs launched from a saved AI plan carry a server-created context
+                # bound to the single-use recommendation and its training-time fingerprint.
+                job_request = job.get("request") if isinstance(job.get("request"), dict) else {}
+                prepared = job_request.get("prepared_dataset_summary") if isinstance(job_request.get("prepared_dataset_summary"), dict) else {}
+                context = prepared.get("ai_experiment_context") if isinstance(prepared.get("ai_experiment_context"), dict) else {}
+                recommendation_id = str(context.get("recommendation_id") or "")
+                recommendation = store.get_ai_training_recommendation(recommendation_id) if recommendation_id else None
+                if (not recommendation or recommendation.get("status") != "started"
+                        or str(recommendation.get("job_id") or "") != str(job_id)
+                        or recommendation.get("project_id") != job.get("project_id")
+                        or str(recommendation.get("dataset_fingerprint") or "") != str(context.get("dataset_fingerprint") or "")):
+                    raise HTTPException(status_code=409, detail=f"Training job {job_id} is not linked to a valid AI experiment recommendation.")
+                expected_fingerprint = str(context.get("dataset_fingerprint") or "")
+                saved = recommendation.get("recommendation") if isinstance(recommendation.get("recommendation"), dict) else {}
+                if context.get("source_kind") == "dataset_parent":
+                    parent = Path(str(saved.get("dataset_parent") or "")).expanduser().resolve(strict=True)
+                    negative_samples = negative_sample_store().collect_images()
+                    validated_dataset = summarize_training_sources(
+                        parent, allowed_root=hosted_data_root,
+                        validation_fraction=float(saved.get("validation_fraction", 0.2)),
+                        split_strategy=str(saved.get("split_strategy", "image")),
+                        split_seed=int(saved.get("split_seed", 42)),
+                        negative_samples=negative_samples,
+                    )
+                    expected_parent = str(saved.get("dataset_parent") or "")
+                    actual_parent = str(context.get("dataset_parent") or "")
+                    if not expected_parent or Path(actual_parent).expanduser().resolve(strict=True) != Path(expected_parent).expanduser().resolve(strict=True):
+                        raise HTTPException(status_code=409, detail="Training job dataset parent does not match its approved experiment plan.")
+                elif context.get("source_kind") == "data_yaml":
+                    data_yaml = Path(str(saved.get("data_yaml") or "")).expanduser().resolve(strict=True)
+                    validated_dataset = summarize_dataset(data_yaml, allowed_root=hosted_data_root)
+                else:
+                    raise HTTPException(status_code=422, detail=f"Training job {job_id} has no supported experiment source.")
+                current_fingerprint = str(validated_dataset.get("dataset_fingerprint") or "")
+                if not current_fingerprint or current_fingerprint != expected_fingerprint:
+                    raise HTTPException(status_code=409, detail=f"Dataset for training job {job_id} changed after it was started; it cannot be compared.")
+                if comparison_fingerprint is None:
+                    comparison_fingerprint = current_fingerprint
+                    comparison_project_id = str(job.get("project_id") or "")
+                elif current_fingerprint != comparison_fingerprint:
+                    raise HTTPException(status_code=409, detail="Experiment runs use different dataset fingerprints; compare only runs trained on the same unchanged dataset.")
+                elif str(job.get("project_id") or "") != comparison_project_id:
+                    raise HTTPException(status_code=403, detail="Experiment runs belong to different projects.")
+
+                result = job.get("result") if isinstance(job.get("result"), dict) else {}
+                metrics = result.get("metrics")
+                model_id = str(result.get("model_id") or "")
+                model = store.get_model_version(model_id) if model_id else None
+                if not model or model.get("project_id") != job.get("project_id"):
+                    raise HTTPException(status_code=422, detail=f"Training job {job_id} has no registered model artifact.")
+                model_path = Path(str(model.get("weights_path") or "")).expanduser()
+                if is_link_or_reparse_point(model_path) or not is_regular_nonsymlink_file(model_path):
+                    raise HTTPException(status_code=422, detail=f"Model artifact for job {job_id} is missing or unsafe.")
+                digest = hashlib.sha256()
+                with model_path.open("rb") as stream:
+                    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                        digest.update(chunk)
+                actual_sha = digest.hexdigest()
+                if not model.get("sha256") or actual_sha != str(model["sha256"]).lower():
+                    raise HTTPException(status_code=409, detail=f"Model artifact checksum for job {job_id} does not match the registry.")
+                if not isinstance(metrics, dict) or not isinstance(metrics.get("metadata"), dict):
+                    raise HTTPException(status_code=422, detail=f"Training job {job_id} has no recorded validation metadata.")
+                metric_meta = metrics.get("metadata") or {}
+                dataset_meta = metric_meta.get("dataset") if isinstance(metric_meta.get("dataset"), dict) else {}
+                validation_count = int(dataset_meta.get("validation_image_count", dataset_meta.get("val_images", 0)) or 0)
+                if validation_count < 1:
+                    raise HTTPException(status_code=422, detail=f"Training job {job_id} did not record a held-out validation set.")
+                metrics = dict(metrics)
+                metric_meta = dict(metric_meta)
+                dataset_meta = dict(dataset_meta)
+                dataset_meta["validation_image_count"] = validation_count
+                metric_meta["dataset"] = dataset_meta
+                metrics["metadata"] = metric_meta
+                candidates.append({
+                    "job_id": job_id, "run_id": job.get("run_id"),
+                    "status": job.get("status"), "model_id": model_id,
+                    "model_path": str(model_path.resolve()), "model_sha256": actual_sha,
+                    "dataset_fingerprint": current_fingerprint,
+                    "metrics": metrics,
+                })
+            comparison = compare_validation_runs(candidates)
+        except HTTPException:
+            raise
+        except (AITrainingError, OSError, ValueError, TypeError) as exc:
+            raise HTTPException(status_code=422, detail=f"Experiment comparison could not be validated: {exc}") from exc
+        comparison_id = uuid.uuid4().hex
+        fingerprint = hashlib.sha256("|".join(sorted(request.job_ids)).encode("utf-8")).hexdigest()
+        store.create_ai_training_recommendation(
+            comparison_id, store.ensure_default_project()["id"], fingerprint,
+            "internal-validation-comparator", "validation-only",
+            {"comparison": comparison, "job_ids": request.job_ids},
+        )
+        return {"comparison_id": comparison_id, **comparison}
 
     @app.post("/api/v1/train/ai/recommendations", status_code=201)
     def request_ai_training_recommendation(request: AITrainingRecommendationRequest) -> dict[str, Any]:
@@ -1672,16 +2100,63 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             raise HTTPException(status_code=403, detail="Recommendation belongs to a different training project.")
         saved = record.get("recommendation") or {}
         try:
-            data_yaml = Path(str(saved["data_yaml"])).resolve(strict=True)
-            summary = summarize_dataset(data_yaml, allowed_root=hosted_data_root)
-            if summary["dataset_fingerprint"] != record.get("dataset_fingerprint"):
-                raise HTTPException(status_code=409, detail="Dataset changed since the recommendation was created; request new guidance.")
             config = validate_recommendation(saved["configuration"])
-        except (KeyError, TypeError, AITrainingError) as exc:
+            train_fields = {key: config[key] for key in ("epochs", "batch", "imgsz_h", "imgsz_w")}
+            if saved.get("dataset_parent"):
+                from .ai_training import summarize_training_sources
+                parent = Path(str(saved["dataset_parent"])).expanduser().resolve(strict=True)
+                negative_samples = negative_sample_store().collect_images()
+                summary = summarize_training_sources(
+                    parent, allowed_root=hosted_data_root,
+                    validation_fraction=float(saved.get("validation_fraction", 0.2)),
+                    split_strategy=str(saved.get("split_strategy", "image")),
+                    split_seed=int(saved.get("split_seed", 42)),
+                    negative_samples=negative_samples,
+                )
+                if summary["dataset_fingerprint"] != record.get("dataset_fingerprint"):
+                    raise HTTPException(status_code=409, detail="Source dataset changed since the experiment plan was created; scan and plan again.")
+                training_request = TrainRequest(
+                    dataset_parent=str(parent),
+                    validation_fraction=float(saved.get("validation_fraction", 0.2)),
+                    split_seed=int(saved.get("split_seed", 42)),
+                    split_strategy=str(saved.get("split_strategy", "image")),
+                    include_reviewed_missed_issues=False,
+                    **train_fields,
+                )
+            elif saved.get("data_yaml"):
+                data_yaml = Path(str(saved["data_yaml"])).expanduser().resolve(strict=True)
+                summary = summarize_dataset(data_yaml, allowed_root=hosted_data_root)
+                if summary["dataset_fingerprint"] != record.get("dataset_fingerprint"):
+                    raise HTTPException(status_code=409, detail="Dataset changed since the recommendation was created; request new guidance.")
+                training_request = TrainRequest(
+                    data_yaml=str(data_yaml),
+                    prepared_dataset_summary={"ai_experiment_context": {
+                        "recommendation_id": request.recommendation_id,
+                        "experiment_group_id": saved.get("experiment_group_id"),
+                        "dataset_fingerprint": str(record["dataset_fingerprint"]),
+                        "source_kind": "data_yaml",
+                        "data_yaml": str(data_yaml),
+                    }},
+                    **train_fields,
+                )
+            else:
+                raise AITrainingError("Saved AI recommendation has no supported source dataset.")
+            source_context = {
+                "recommendation_id": request.recommendation_id,
+                "experiment_group_id": saved.get("experiment_group_id"),
+                "dataset_fingerprint": str(record["dataset_fingerprint"]),
+                "source_kind": "dataset_parent" if saved.get("dataset_parent") else "data_yaml",
+                "dataset_parent": saved.get("dataset_parent"),
+                "data_yaml": saved.get("data_yaml"),
+                "validation_fraction": saved.get("validation_fraction", 0.2),
+            }
+            existing_summary = dict(training_request.prepared_dataset_summary or {})
+            existing_summary["ai_experiment_context"] = source_context
+            training_request = training_request.model_copy(update={"prepared_dataset_summary": existing_summary})
+        except HTTPException:
+            raise
+        except (KeyError, TypeError, ValueError, OSError, AITrainingError) as exc:
             raise HTTPException(status_code=422, detail=f"Saved AI recommendation is invalid: {exc}") from exc
-        training_request = TrainRequest(data_yaml=str(data_yaml), **{
-            key: config[key] for key in ("epochs", "batch", "imgsz_h", "imgsz_w")
-        })
         if not store.claim_ai_training_recommendation(
                 request.recommendation_id, str(record["project_id"]), str(record["dataset_fingerprint"])):
             raise HTTPException(status_code=409, detail="This AI recommendation has already been claimed or started.")
@@ -2831,6 +3306,20 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         if persisted is None or persisted.get("kind") != "inference":
             raise HTTPException(status_code=404, detail="Inference job not found.")
         return persisted
+
+    @app.get("/api/v1/detect/{job_id}/vlm-patterns")
+    def list_project_vlm_patterns(job_id: str) -> dict[str, Any]:
+        """Return saved visual reference patterns for this run's project/site."""
+        persisted = store.get_job_summary(job_id)
+        if persisted is None or persisted.get("kind") != "inference" or persisted.get("status") != "completed":
+            raise HTTPException(status_code=404, detail="Completed inference job not found.")
+        try:
+            patterns = vlm_review_ledger.list_patterns(str(persisted.get("project_id") or ""), limit=100)
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"Project visual pattern memory is unavailable: {exc}") from exc
+        return {"job_id": job_id, "project_id": persisted.get("project_id"),
+                "pattern_count": len(patterns), "patterns": patterns}
+
 
     @app.get("/api/v1/detect/{job_id}")
     def get_detection_job(job_id: str) -> dict[str, Any]:

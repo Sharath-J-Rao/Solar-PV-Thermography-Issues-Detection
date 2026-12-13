@@ -1,10 +1,10 @@
 @echo off
 setlocal EnableExtensions
-title Solar PV Thermography Detection App v2.1.10.69
+title Solar PV Thermography Detection App v2.1.10.69.4
 for %%I in ("%~dp0.") do set "APP_ROOT=%%~fI"
 cd /d "%APP_ROOT%"
-set "APP_VERSION=2.1.10.69"
-set "RUNTIME_DEPS_REV=4"
+set "APP_VERSION=2.1.10.69.4"
+set "RUNTIME_DEPS_REV=5"
 set "INSTALL_DIR="
 
 rem Resolve only a valid absolute saved folder; reject stale values such as "ECHO is off".
@@ -38,6 +38,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "%APP_ROOT%\Check_Real_Direc
 if errorlevel 1 goto :folderfail
 >"%STATE_FILE%" echo(%INSTALL_DIR%
 >"%LAST_STATE_FILE%" echo(%INSTALL_DIR%
+rem Copy a versioned source tree into the permanent application folder; never run from ZIP extraction.
+set "APP_SOURCE_OUTPUT=%TEMP%\solarpv_source_%RANDOM%_%RANDOM%.txt"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%APP_ROOT%\Install_Application_Source.ps1" -SourceRoot "%APP_ROOT%" -AppHome "%INSTALL_DIR%" -AppVersion "%APP_VERSION%" -OutputFile "%APP_SOURCE_OUTPUT%"
+if errorlevel 1 goto :folderfail
+if not exist "%APP_SOURCE_OUTPUT%" goto :folderfail
+set /p "APP_DIR="<"%APP_SOURCE_OUTPUT%"
+del /q "%APP_SOURCE_OUTPUT%" >nul 2>nul
+if not defined APP_DIR goto :folderfail
+if not exist "%APP_DIR%\pyproject.toml" goto :folderfail
+set "PYTHONPATH=%APP_DIR%"
 echo [1/6] Using the validated permanent application folder:
 echo       %INSTALL_DIR%
 echo       No startup folder selection is required.
@@ -76,7 +86,7 @@ set "SOLARPV_HOME=%INSTALL_DIR%"
 set "DRONETHERMO_DATA=%INSTALL_DIR%\data"
 set "YOLO_CONFIG_DIR=%INSTALL_DIR%\.ultralytics"
 set "MPLCONFIGDIR=%INSTALL_DIR%\.matplotlib"
-set "PYTHONPATH=%APP_ROOT%"
+set "PYTHONPATH=%APP_DIR%"
 rem Keep pip downloads and build wheels inside the permanent app folder across sessions.
 set "PIP_CACHE_DIR=%INSTALL_DIR%\cache\pip"
 if not exist "%PIP_CACHE_DIR%" mkdir "%PIP_CACHE_DIR%" >nul 2>nul
@@ -97,7 +107,7 @@ goto :dependencies_ready
 :install_runtime
 echo       Installing missing application runtime dependencies now.
 echo       Progress is displayed below; training components remain a separate optional install.
-"%PYTHON%" -m pip install -e "%APP_ROOT%[raster,image,inference]" --disable-pip-version-check --no-input --progress-bar on --log "%INSTALL_DIR%\logs\runtime_dependencies_install.log"
+"%PYTHON%" -m pip install --upgrade "%APP_DIR%[raster,image,inference]" --disable-pip-version-check --no-input --progress-bar on --log "%INSTALL_DIR%\logs\runtime_dependencies_install.log"
 if errorlevel 1 goto :installfail
 "%PYTHON%" -m pip check
 if errorlevel 1 goto :installfail
@@ -106,8 +116,9 @@ if errorlevel 1 goto :installfail
 >"%RUNTIME_MARKER%" echo %RUNTIME_DEPS_REV%
 
 :dependencies_ready
+cd /d "%APP_DIR%"
 echo [5/6] Running clean-install deployment preflight...
-"%PYTHON%" "%APP_ROOT%\deployment_preflight.py" --app-root "%APP_ROOT%" --app-home "%INSTALL_DIR%"
+"%PYTHON%" "%APP_DIR%\deployment_preflight.py" --app-root "%APP_DIR%" --app-home "%INSTALL_DIR%"
 if errorlevel 1 goto :preflightfail
 >"%INSTALL_DIR%\installed_app_version.txt" echo %APP_VERSION%
 echo       Application runtime and deployment preflight are ready.
@@ -116,7 +127,7 @@ echo       Saved data folder: %INSTALL_DIR%
 echo       Application log: %INSTALL_DIR%\logs\application.log
 echo       The browser will open after the web server reports healthy startup.
 echo       Keep this window open while the app is running.
-"%PYTHON%" run_api.py >> "%INSTALL_DIR%\logs\application.log" 2>&1
+"%PYTHON%" "%APP_DIR%\run_api.py" >> "%INSTALL_DIR%\logs\application.log" 2>&1
 if errorlevel 1 goto :fail
 exit /b 0
 
@@ -152,7 +163,7 @@ exit /b 1
 
 :preflightfail
 echo.
-echo ERROR: Deployment preflight failed. Review: %INSTALL_DIR%\logs\deployment_preflight_v2.1.10.69.json
+echo ERROR: Deployment preflight failed. Review: %INSTALL_DIR%\logs\deployment_preflight_v2.1.10.69.4.json
 pause
 exit /b 1
 

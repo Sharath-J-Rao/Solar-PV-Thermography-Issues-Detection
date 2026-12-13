@@ -26,9 +26,13 @@ def test_backup_download_restore_round_trip_includes_database_and_config(tmp_pat
     assert backup.status_code == 200
     assert backup.headers["content-type"].startswith("application/zip")
     with zipfile.ZipFile(io.BytesIO(backup.content)) as archive:
-        assert set(archive.namelist()) == {"manifest.json", "database.sqlite3", "user_settings.json", "ui_state.json"}
+        assert set(archive.namelist()) == {
+            "manifest.json", "database.sqlite3", "user_settings.json", "ui_state.json",
+            "vlm_review_proposals.sqlite3",
+        }
         manifest = json.loads(archive.read("manifest.json"))
         assert manifest["external_references_included"] is False
+        assert manifest["vlm_pattern_memory_included"] is True
 
     second = client.post("/api/v1/projects", json={"name": "Later Project", "settings": {}})
     assert second.status_code == 201
@@ -43,6 +47,50 @@ def test_backup_download_restore_round_trip_includes_database_and_config(tmp_pat
     assert json.loads((tmp_path / "user_settings.json").read_text(encoding="utf-8")) == {"theme": "dark"}
     assert json.loads((tmp_path / "ui_state.json").read_text(encoding="utf-8")) == {"active_tab": "training"}
     assert (tmp_path / "backups" / restored.json()["safety_backup"].split("/")[-1]).is_file()
+
+
+def test_backup_restore_preserves_project_visual_pattern_memory(tmp_path):
+    from PIL import Image
+    from thermoai.vlm_review import VLMReviewLedger
+
+    app, client = _app(tmp_path)
+    project = app.state.store.ensure_default_project()
+    image_path = tmp_path / "pattern-reference.png"
+    Image.new("RGB", (64, 64), (70, 70, 70)).save(image_path)
+    ledger = VLMReviewLedger(tmp_path / "vlm_review_proposals.sqlite3")
+    saved = ledger.save_pattern(
+        project_id=project["id"], job_id="pattern-source-job",
+        name="Persistent edge heating",
+        description="Narrow heating along an outer module edge.",
+        target_class_index=1, target_class_name="Junction Box Hot",
+        detections=[{
+            "id": "reference-detection", "asset_path": str(image_path),
+            "class_index": 0, "class_name": "Hotspot", "confidence": 0.9,
+            "geometry": {"polygon": [[10, 10], [50, 10], [50, 45], [10, 45]]},
+        }],
+    )
+
+    backup = client.get("/api/v1/backup")
+    assert backup.status_code == 200, backup.text
+    with zipfile.ZipFile(io.BytesIO(backup.content)) as archive:
+        assert "vlm_review_proposals.sqlite3" in archive.namelist()
+        manifest = json.loads(archive.read("manifest.json"))
+        assert manifest["vlm_pattern_memory_included"] is True
+
+    # Destroy the current memory DB to prove restore reinstates the saved references.
+    (tmp_path / "vlm_review_proposals.sqlite3").unlink()
+    restored = client.post("/api/v1/backup/restore", content=backup.content,
+                           headers={"Content-Type": "application/zip"})
+    assert restored.status_code == 200, restored.text
+    assert restored.json()["vlm_pattern_memory_restored"] is True
+
+    reopened = VLMReviewLedger(tmp_path / "vlm_review_proposals.sqlite3")
+    patterns = reopened.list_patterns(project["id"])
+    assert len(patterns) == 1
+    assert patterns[0]["pattern_id"] == saved["pattern_id"]
+    assert patterns[0]["name"] == "Persistent edge heating"
+    assert patterns[0]["example_count"] == 1
+    assert reopened.get_pattern(project["id"], saved["pattern_id"]) is not None
 
 
 def test_restore_rejects_tampered_member_checksum(tmp_path):

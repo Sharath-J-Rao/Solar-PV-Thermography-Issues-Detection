@@ -186,6 +186,23 @@ def _copilot_approval_message(action: dict[str, Any]) -> str:
         polygon_text = _approval_text(json.dumps(polygon, separators=(",", ":")), 240) if isinstance(polygon, list) else "not supplied"
         summary = (f"Add a manually reviewed detection to job {str(args.get('job_id', ''))[:128]} "
                    f"on {asset}, class index {args.get('class_index', 'unspecified')}, polygon {polygon_text}")
+    elif name == "batch_reclassify_detections":
+        changes = args.get("changes") if isinstance(args.get("changes"), list) else []
+        grouped: dict[int, int] = {}
+        for item in changes:
+            if isinstance(item, dict):
+                try:
+                    index = int(item.get("class_index"))
+                except (TypeError, ValueError):
+                    continue
+                grouped[index] = grouped.get(index, 0) + 1
+        destinations = ", ".join(f"class {index}: {count}" for index, count in sorted(grouped.items()))
+        summary = (f"Batch reclassify {len(changes)} detections in job {str(args.get('job_id', ''))[:128]} "
+                   f"to {destinations}; each source class will be checked before the atomic update")
+    elif name == "save_visual_pattern":
+        ids = args.get("detection_ids") if isinstance(args.get("detection_ids"), list) else []
+        summary = (f"Save visual pattern '{str(args.get('name', ''))[:100]}' with {len(ids)} reference crop(s) "
+                   f"to this project's persistent pattern memory (job {str(args.get('job_id', ''))[:128]})")
     else:
         summary = f"Run SolarPV action {name}"
     return summary[:700] + ". Approve only if this exact operation is intended."
@@ -193,7 +210,7 @@ def _copilot_approval_message(action: dict[str, Any]) -> str:
 
 COPILOT_ACTIONS = {
     "change_setting", "start_training", "start_detection", "cancel_job", "pause_job",
-    "resume_job", "reclassify_detection", "remove_detection", "add_detection",
+    "resume_job", "reclassify_detection", "batch_reclassify_detections", "save_visual_pattern", "remove_detection", "add_detection",
 }
 
 

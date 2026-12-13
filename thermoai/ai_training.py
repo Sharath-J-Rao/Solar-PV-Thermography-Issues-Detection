@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import urllib.error
 import urllib.request
@@ -241,3 +242,377 @@ def create_training_recommendation(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     summary = summarize_dataset(data_yaml, allowed_root=allowed_root)
     return summary, validate_recommendation(provider(summary, current_config))
+
+
+_EXPERIMENT_PLAN_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["experiments", "rationale"],
+    "properties": {
+        "experiments": {
+            "type": "array", "minItems": 2, "maxItems": 4,
+            "items": {
+                "type": "object", "additionalProperties": False,
+                "required": ["name", "epochs", "batch", "imgsz_h", "imgsz_w", "rationale"],
+                "properties": {
+                    "name": {"type": "string", "minLength": 3, "maxLength": 80},
+                    "epochs": {"type": "integer", "minimum": 1, "maximum": 2000},
+                    "batch": {"type": "integer", "minimum": 1, "maximum": 64},
+                    "imgsz_h": {"type": "integer", "minimum": 64, "maximum": 2048},
+                    "imgsz_w": {"type": "integer", "minimum": 64, "maximum": 2048},
+                    "rationale": {"type": "string", "minLength": 1, "maxLength": 800},
+                },
+            },
+        },
+        "rationale": {"type": "string", "minLength": 1, "maxLength": 1200},
+    },
+}
+
+
+def validate_experiment_plan(value: Any, current_config: dict[str, Any]) -> dict[str, Any]:
+    """Validate a small, bounded set of parameter-only training experiments."""
+    if not isinstance(value, dict) or set(value) != {"experiments", "rationale"}:
+        raise AITrainingError("AI experiment plan must contain exactly experiments and rationale.")
+    raw = value.get("experiments")
+    if not isinstance(raw, list) or not 2 <= len(raw) <= 4:
+        raise AITrainingError("An AI experiment plan must contain 2–4 candidates.")
+    rationale = value.get("rationale")
+    if not isinstance(rationale, str) or not rationale.strip() or len(rationale) > 1200:
+        raise AITrainingError("AI experiment plan rationale is invalid.")
+    candidates = []
+    fingerprints: set[tuple[int, int, int, int]] = set()
+    names: set[str] = set()
+    for index, item in enumerate(raw, start=1):
+        if not isinstance(item, dict) or set(item) != {"name", "epochs", "batch", "imgsz_h", "imgsz_w", "rationale"}:
+            raise AITrainingError(f"Experiment candidate {index} has unsupported fields.")
+        name = item["name"]
+        reason = item["rationale"]
+        if not isinstance(name, str) or not 3 <= len(name.strip()) <= 80:
+            raise AITrainingError(f"Experiment candidate {index} has an invalid name.")
+        if name.casefold() in names:
+            raise AITrainingError("Experiment candidate names must be unique.")
+        names.add(name.casefold())
+        if not isinstance(reason, str) or not reason.strip() or len(reason) > 800:
+            raise AITrainingError(f"Experiment candidate {index} has an invalid rationale.")
+        config = validate_recommendation({
+            "epochs": item["epochs"], "batch": item["batch"],
+            "imgsz_h": item["imgsz_h"], "imgsz_w": item["imgsz_w"],
+            "rationale": reason, "quality_warnings": [],
+        })
+        key = tuple(config[name] for name in ("epochs", "batch", "imgsz_h", "imgsz_w"))
+        if key in fingerprints:
+            raise AITrainingError("Experiment candidates must use distinct parameter combinations.")
+        fingerprints.add(key)
+        candidates.append({
+            "name": name.strip(), "configuration": config,
+            "rationale": reason.strip(), "index": index,
+        })
+    baseline = tuple(
+        int(current_config.get(name, -1))
+        if isinstance(current_config.get(name, -1), int) and not isinstance(current_config.get(name, -1), bool)
+        else -1
+        for name in ("epochs", "batch", "imgsz_h", "imgsz_w")
+    )
+    if all(tuple(item["configuration"][name] for name in ("epochs", "batch", "imgsz_h", "imgsz_w")) == baseline
+           for item in candidates):
+        raise AITrainingError("Experiment plan must explore at least one configuration beyond the current baseline.")
+    return {"experiments": candidates, "rationale": rationale.strip()}
+
+
+def request_experiment_plan(
+    dataset_summary: dict[str, Any], current_config: dict[str, Any],
+    *, provider=None, previous_comparison: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Ask the configured provider for 2–4 conservative parameter-only experiments."""
+    from .ai_provider import AIProviderError, chat
+
+    caller = provider or chat
+    messages = [
+        {"role": "system", "content": (
+            "You are a conservative YOLO oriented-box training experiment planner for solar-PV thermography. "
+            "The only controllable fields are epochs, batch, imgsz_h and imgsz_w. Do not change taxonomy, data, "
+            "labels, optimizer, loss weights, augmentation, directories, or deployment state. Propose 2–4 distinct "
+            "experiments suited to the camera-native tile profile and available dataset. Return JSON only with "
+            "experiments:[{name,epochs,batch,imgsz_h,imgsz_w,rationale}] and rationale."
+        )},
+        {"role": "user", "content": json.dumps({
+            "dataset_summary": dataset_summary,
+            "current_config": {key: current_config.get(key) for key in _PARAMETER_LIMITS},
+            "previous_comparison": previous_comparison if isinstance(previous_comparison, dict) else None,
+        }, separators=(",", ":"))},
+    ]
+    try:
+        response = caller(messages, max_tokens=2000, temperature=0.1)
+        raw = str(response.get("content") or "").strip()
+        if raw.startswith("```"):
+            raw = raw.split("\n", 1)[1].rsplit("```", 1)[0].strip()
+        parsed = json.loads(raw)
+        return validate_experiment_plan(parsed, current_config)
+    except AIProviderError as exc:
+        raise AITrainingError(f"AI experiment planner provider failed: {exc}") from exc
+    except (KeyError, TypeError, json.JSONDecodeError, AITrainingError) as exc:
+        raise AITrainingError(f"AI provider returned an invalid experiment plan: {exc}") from exc
+
+
+def _metric_value(final: dict[str, Any], candidates: tuple[str, ...]) -> float | None:
+    lookup = {str(key).strip().casefold(): value for key, value in final.items()}
+    for candidate in candidates:
+        value = lookup.get(candidate.casefold())
+        if isinstance(value, bool):
+            continue
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if math.isfinite(number) and 0.0 <= number <= 1.0:
+            return number
+    return None
+
+
+def compare_validation_runs(runs: list[dict[str, Any]]) -> dict[str, Any]:
+    """Rank completed training results only when validation metrics and a model artifact exist."""
+    if not isinstance(runs, list) or not 2 <= len(runs) <= 12:
+        raise AITrainingError("Compare between 2 and 12 completed training runs.")
+    candidates = []
+    shared_dataset_fingerprint: str | None = None
+    for item in runs:
+        if not isinstance(item, dict) or item.get("status") != "completed":
+            raise AITrainingError("Only completed training jobs can be compared.")
+        metrics = item.get("metrics")
+        if not isinstance(metrics, dict) or not metrics.get("metrics_available"):
+            raise AITrainingError(f"Training job {item.get('job_id')} has no recorded validation metrics.")
+        final = metrics.get("final") if isinstance(metrics.get("final"), dict) else {}
+        map_score = _metric_value(final, (
+            "metrics/mAP50-95(B)", "metrics/mAP50-95", "mAP50-95(B)", "mAP50-95",
+        ))
+        map50 = _metric_value(final, ("metrics/mAP50(B)", "metrics/mAP50", "mAP50(B)", "mAP50"))
+        precision = _metric_value(final, ("metrics/precision(B)", "metrics/precision", "precision(B)", "precision"))
+        recall = _metric_value(final, ("metrics/recall(B)", "metrics/recall", "recall(B)", "recall"))
+        metadata = metrics.get("metadata") if isinstance(metrics.get("metadata"), dict) else {}
+        dataset = metadata.get("dataset") if isinstance(metadata.get("dataset"), dict) else {}
+        try:
+            validation_count = int(dataset.get("validation_image_count", dataset.get("val_image_count", dataset.get("val_images", 0))) or 0)
+        except (TypeError, ValueError):
+            validation_count = 0
+        dataset_fingerprint = str(item.get("dataset_fingerprint") or "")
+        if not dataset_fingerprint:
+            raise AITrainingError(
+                f"Training job {item.get('job_id')} has no verifiable dataset fingerprint; it cannot be compared."
+            )
+        if shared_dataset_fingerprint is None:
+            shared_dataset_fingerprint = dataset_fingerprint
+        elif dataset_fingerprint != shared_dataset_fingerprint:
+            raise AITrainingError(
+                "Training jobs use different dataset fingerprints. Compare models only when the same dataset and labels were used."
+            )
+        if map_score is None or validation_count < 1:
+            raise AITrainingError(
+                f"Training job {item.get('job_id')} has no verifiable validation mAP50-95 or validation images; it cannot be selected."
+            )
+        if not item.get("model_id") or not item.get("model_path") or not item.get("model_sha256"):
+            raise AITrainingError(
+                f"Training job {item.get('job_id')} has no verified best-checkpoint artifact; it cannot be selected."
+            )
+        candidates.append({
+            "job_id": str(item.get("job_id")), "run_id": item.get("run_id"),
+            "model_id": str(item["model_id"]), "model_path": str(item["model_path"]),
+            "model_sha256": str(item["model_sha256"]),
+            "validation_image_count": validation_count,
+            "dataset_fingerprint": dataset_fingerprint,
+            "metrics": {"map50_95": map_score, "map50": map50, "precision": precision, "recall": recall},
+        })
+    candidates.sort(
+        key=lambda item: (item["metrics"]["map50_95"],
+                          item["metrics"]["map50"] if item["metrics"]["map50"] is not None else -1.0,
+                          item["metrics"]["precision"] if item["metrics"]["precision"] is not None else -1.0,
+                          item["metrics"]["recall"] if item["metrics"]["recall"] is not None else -1.0),
+        reverse=True,
+    )
+    return {
+        "status": "validation_compared",
+        "dataset_fingerprint": shared_dataset_fingerprint,
+        "ranking": candidates,
+        "recommended_candidate": candidates[0],
+        "deployment_allowed": False,
+        "selection_policy": "Validation-metric recommendation only. Deployment/model promotion is a separate, explicit approval workflow.",
+    }
+
+
+def summarize_training_sources(
+    dataset_parent: str | Path, *, allowed_root: str | Path | None = None,
+    include_training_only: bool = False, validation_fraction: float = 0.2,
+    split_strategy: str = "image", split_seed: int = 42,
+    negative_samples: list[dict[str, str]] | None = None,
+    max_images: int = 100_000,
+) -> dict[str, Any]:
+    """Fingerprint every source data.yaml under a training parent without modifying files.
+
+    Unlike a single-YAML advisor summary, this supports the multi-folder parent workflow.
+    Only aggregate counts and a stable fingerprint are returned to the AI provider.
+    """
+    try:
+        validation_fraction = float(validation_fraction)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise AITrainingError("Validation fraction must be between 5% and 50%.") from exc
+    if not 0.05 <= validation_fraction <= 0.5:
+        raise AITrainingError("Validation fraction must be between 5% and 50%.")
+    from .filesystem import is_link_or_reparse_point
+    from .training import _image_label_path, _load_source, discover_dataset_yamls
+    from .config import canonical_class_entries
+
+    parent_input = Path(dataset_parent).expanduser()
+    if is_link_or_reparse_point(parent_input):
+        raise AITrainingError("Dataset parent must not be a symbolic link or Windows reparse point.")
+    try:
+        parent = parent_input.resolve(strict=True)
+    except OSError as exc:
+        raise AITrainingError(f"Dataset parent folder is unavailable: {exc}") from exc
+    if not parent.is_dir():
+        raise AITrainingError("Dataset parent must be a directory.")
+    root_guard = Path(allowed_root).expanduser().resolve(strict=True) if allowed_root else None
+    if root_guard is not None and not parent.is_relative_to(root_guard):
+        raise AITrainingError("Dataset parent is outside the authorized data root.")
+
+    try:
+        yaml_paths = discover_dataset_yamls(parent)
+    except Exception as exc:
+        raise AITrainingError(f"Could not discover source datasets: {exc}") from exc
+    if not yaml_paths:
+        raise AITrainingError("No source data.yaml files were found under the selected dataset parent.")
+    if split_strategy not in {"image", "source_folder"}:
+        raise AITrainingError("Split strategy must be image or source_folder.")
+    if isinstance(split_seed, bool) or not isinstance(split_seed, int) or not 0 <= split_seed <= 2147483647:
+        raise AITrainingError("Split seed is outside the supported range.")
+    if negative_samples is not None and (
+        not isinstance(negative_samples, list) or len(negative_samples) > max_images
+    ):
+        raise AITrainingError("Negative-sample list exceeds the AI planning limit.")
+
+    expected_names = [str(item["name"]) for item in canonical_class_entries()]
+    class_counts = [0] * len(expected_names)
+    digest = hashlib.sha256()
+    seen_images: set[Path] = set()
+    total_images = 0
+    missing_label_files = 0
+    empty_label_files = 0
+    included_sources = 0
+    included_yaml_paths: list[Path] = []
+
+    for yaml_path in yaml_paths:
+        yaml_path = yaml_path.resolve(strict=True)
+        if is_link_or_reparse_point(yaml_path) or (root_guard is not None and not yaml_path.is_relative_to(root_guard)):
+            raise AITrainingError("A source dataset YAML is linked or outside the authorized data root.")
+        try:
+            source = _load_source(yaml_path)
+        except Exception as exc:
+            raise AITrainingError(f"Could not inspect source dataset '{yaml_path.name}': {exc}") from exc
+        if source.get("training_only") and not include_training_only:
+            continue
+        names = [str(value) for value in source.get("names") or []]
+        if names != expected_names:
+            raise AITrainingError(
+                f"Source dataset '{yaml_path.name}' does not use the complete canonical 41-class order."
+            )
+        included_sources += 1
+        included_yaml_paths.append(yaml_path)
+        yaml_bytes = yaml_path.read_bytes()
+        digest.update(b"yaml\0")
+        digest.update(len(yaml_bytes).to_bytes(8, "big"))
+        digest.update(yaml_bytes)
+
+        for image_path in source.get("images") or []:
+            image_path = Path(image_path).resolve(strict=True)
+            if image_path in seen_images:
+                continue
+            seen_images.add(image_path)
+            if is_link_or_reparse_point(image_path) or (root_guard is not None and not image_path.is_relative_to(root_guard)):
+                raise AITrainingError("A source image is linked or outside the authorized data root.")
+            _add_file_identity(digest, image_path)
+            label_path = _image_label_path(image_path)
+            if not label_path.is_file():
+                missing_label_files += 1
+                digest.update(b"missing-label\0")
+                continue
+            if is_link_or_reparse_point(label_path):
+                raise AITrainingError("Dataset label files must not be symbolic links or Windows reparse points.")
+            label_path = label_path.resolve(strict=True)
+            if root_guard is not None and not label_path.is_relative_to(root_guard):
+                raise AITrainingError("A dataset label file is outside the authorized data root.")
+            raw = label_path.read_bytes()
+            digest.update(b"label\0")
+            digest.update(len(raw).to_bytes(8, "big"))
+            digest.update(raw)
+            rows = [line.split() for line in raw.decode("utf-8-sig").splitlines() if line.strip() and not line.lstrip().startswith("#")]
+            if not rows:
+                empty_label_files += 1
+            for row in rows:
+                if len(row) != 9:
+                    raise AITrainingError(f"Source label file '{label_path.name}' contains a malformed OBB row.")
+                class_index = int(row[0])
+                if not 0 <= class_index < len(class_counts):
+                    raise AITrainingError("Source label file contains a class index outside the canonical taxonomy.")
+                class_counts[class_index] += 1
+            total_images += 1
+            if total_images > max_images:
+                raise AITrainingError(f"Dataset has more than {max_images} labeled images; AI planning is bounded.")
+
+    if included_sources == 0 or total_images == 0:
+        raise AITrainingError("No eligible labeled source images were found for AI training planning.")
+    negative_category_counts: dict[str, int] = {}
+    negative_count = 0
+    negative_rows = []
+    for entry in negative_samples or []:
+        if not isinstance(entry, dict):
+            raise AITrainingError("Negative-sample registration contains an invalid entry.")
+        try:
+            image_path = Path(str(entry.get("path") or "")).expanduser().resolve(strict=True)
+            category = str(entry.get("category") or "other").strip().casefold()
+            source_folder = str(entry.get("source") or "")
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise AITrainingError("A registered negative-sample image is unavailable.") from exc
+        if is_link_or_reparse_point(image_path) or not image_path.is_file():
+            raise AITrainingError("Registered negative-sample images must be regular, non-linked files.")
+        stat = image_path.stat()
+        negative_rows.append((str(image_path).casefold(), category, source_folder, image_path, stat.st_size, stat.st_mtime_ns))
+    negative_rows.sort(key=lambda item: item[0])
+    for _key, category, source_folder, image_path, size_bytes, mtime_ns in negative_rows:
+        digest.update(b"negative\\0")
+        digest.update(category.encode("utf-8", errors="replace"))
+        digest.update(b"\\0")
+        digest.update(source_folder.casefold().encode("utf-8", errors="replace"))
+        digest.update(f"\\0{size_bytes}\\0{mtime_ns}\\0".encode("ascii"))
+        negative_category_counts[category] = negative_category_counts.get(category, 0) + 1
+        negative_count += 1
+    identity = {
+        "sources": [str(path.relative_to(parent)) for path in sorted(included_yaml_paths, key=lambda p: str(p).casefold())],
+        "classes": expected_names, "counts": class_counts,
+        "include_training_only": bool(include_training_only),
+        "validation_fraction": validation_fraction,
+        "split_strategy": split_strategy, "split_seed": split_seed,
+        "negative_sample_count": negative_count,
+        "negative_category_counts": negative_category_counts,
+        "content_digest": digest.hexdigest(),
+    }
+    fingerprint = hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+    if total_images + negative_count > max_images:
+        raise AITrainingError(f"Dataset plus registered negative samples exceeds the {max_images}-image AI planning limit.")
+    estimated_validation = max(1, int(round(total_images * float(validation_fraction))))
+    return {
+        "class_count": len(expected_names),
+        "class_names": expected_names,
+        "source_dataset_count": included_sources,
+        "train_image_count": total_images - estimated_validation,
+        "validation_image_count": estimated_validation,
+        "source_image_count": total_images,
+        "class_instance_counts": class_counts,
+        "missing_label_file_count": missing_label_files,
+        "empty_label_file_count": empty_label_files,
+        "dataset_fingerprint": fingerprint,
+        "validation_fraction_requested": float(validation_fraction),
+        "validation_count_is_estimate": True,
+        "training_only_sources_included": bool(include_training_only),
+        "negative_sample_count": negative_count,
+        "negative_category_counts": negative_category_counts,
+        "split_strategy": split_strategy,
+        "split_seed": split_seed,
+    }

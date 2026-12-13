@@ -1,10 +1,10 @@
 @echo off
 setlocal EnableExtensions
-title Install Solar PV ONNX CUDA Runtime v2.1.10.69
+title Install Solar PV ONNX CUDA Runtime v2.1.10.69.4
 for %%I in ("%~dp0.") do set "APP_ROOT=%%~fI"
 cd /d "%APP_ROOT%"
 set "STATE_DIR=%LOCALAPPDATA%\SolarPV_Thermography_AI"
-set "APP_VERSION=2.1.10.69"
+set "APP_VERSION=2.1.10.69.4"
 set "VERSION_STATE_DIR=%STATE_DIR%\versions\%APP_VERSION%"
 set "STATE_FILE=%VERSION_STATE_DIR%\installation_path.txt"
 set "LEGACY_STATE_FILE=%STATE_DIR%\installation_path.txt"
@@ -18,9 +18,22 @@ del /q "%RESOLVED_PATH_FILE%" >nul 2>nul
 if not defined INSTALL_DIR goto :pathfail
 powershell -NoProfile -ExecutionPolicy Bypass -File "%APP_ROOT%\Check_Real_Directory.ps1" -Path "%INSTALL_DIR%"
 if errorlevel 1 goto :pathfail
+>"%STATE_FILE%" echo(%INSTALL_DIR%
+>"%STATE_DIR%\last_installation_path.txt" echo(%INSTALL_DIR%
+rem Copy a versioned source tree into the permanent application folder; never run from ZIP extraction.
+set "APP_SOURCE_OUTPUT=%TEMP%\solarpv_source_%RANDOM%_%RANDOM%.txt"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%APP_ROOT%\Install_Application_Source.ps1" -SourceRoot "%APP_ROOT%" -AppHome "%INSTALL_DIR%" -AppVersion "%APP_VERSION%" -OutputFile "%APP_SOURCE_OUTPUT%"
+if errorlevel 1 goto :pathfail
+if not exist "%APP_SOURCE_OUTPUT%" goto :pathfail
+set /p "APP_DIR="<"%APP_SOURCE_OUTPUT%"
+del /q "%APP_SOURCE_OUTPUT%" >nul 2>nul
+if not defined APP_DIR goto :pathfail
+if not exist "%APP_DIR%\pyproject.toml" goto :pathfail
+set "PYTHONPATH=%APP_DIR%"
 if not exist "%INSTALL_DIR%\venv\Scripts\python.exe" goto :venvfail
 if not exist "%INSTALL_DIR%\logs" mkdir "%INSTALL_DIR%\logs" >nul 2>nul
 set "PYTHON=%INSTALL_DIR%\venv\Scripts\python.exe"
+set "PYTHONPATH=%APP_DIR%"
 set "PIP_CACHE_DIR=%INSTALL_DIR%\cache\pip"
 if not exist "%PIP_CACHE_DIR%" mkdir "%PIP_CACHE_DIR%" >nul 2>nul
 if not exist "%PIP_CACHE_DIR%" goto :pathfail
@@ -31,7 +44,7 @@ choice /C YN /M "Install NVIDIA CUDA ONNX Runtime"
 if errorlevel 2 exit /b 0
 "%PYTHON%" -m pip uninstall -y onnxruntime onnxruntime-gpu onnxruntime-directml
 if errorlevel 1 goto :installfail
-"%PYTHON%" -m pip install -e "%APP_ROOT%[cuda]" --disable-pip-version-check --no-input --progress-bar on --log "%INSTALL_DIR%\logs\cuda_install.log"
+"%PYTHON%" -m pip install --upgrade "%APP_DIR%[cuda]" --disable-pip-version-check --no-input --progress-bar on --log "%INSTALL_DIR%\logs\cuda_install.log"
 if errorlevel 1 goto :installfail
 "%PYTHON%" -m pip check
 if errorlevel 1 goto :installfail

@@ -2574,6 +2574,110 @@ class SQLiteStore:
                 conn.execute("UPDATE jobs SET result_json=?,updated_at=? WHERE id=?",
                              (_json(result), _now(), job["id"]))
 
+    def batch_reclassify_detections(
+        self, job_id: str, changes: list[dict[str, Any]], *, batch_id: str | None = None,
+        rationale: str = "Operator-approved VLM pattern reclassification",
+    ) -> dict[str, Any]:
+        """Atomically reclassify up to 250 detections and append per-detection audit events."""
+        if not isinstance(changes, list) or not 1 <= len(changes) <= 250:
+            raise StoreError("A batch reclassification must contain 1–250 changes")
+        normalized: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for change in changes:
+            if not isinstance(change, dict):
+                raise StoreError("Every batch reclassification entry must be an object")
+            detection_id = str(change.get("detection_id") or "").strip()
+            if not detection_id or detection_id in seen:
+                raise StoreError("Batch reclassification detection IDs must be unique and non-empty")
+            seen.add(detection_id)
+            try:
+                class_index = int(change["class_index"])
+                class_id = int(change["class_id"])
+                expected_class_index = int(change["expected_class_index"])
+            except (KeyError, TypeError, ValueError, OverflowError) as exc:
+                raise StoreError("Every batch entry needs a target and expected source class from its VLM proposal") from exc
+            if not 0 <= class_index <= 40 or not 0 <= expected_class_index <= 40 or class_id < 0:
+                raise StoreError("A batch reclassification class is outside the canonical taxonomy")
+            name = str(change.get("class_name") or "").strip()
+            display = str(change.get("class_display_name") or name).strip()
+            if not name or not display:
+                raise StoreError("Canonical class names are required for batch reclassification")
+            normalized.append({"detection_id": detection_id, "class_index": class_index,
+                               "expected_class_index": expected_class_index,
+                               "class_id": class_id, "class_name": name,
+                               "class_display_name": display})
+        operation_id = str(batch_id or uuid.uuid4().hex)
+        note = str(rationale or "").strip()[:1000]
+        now = _now()
+        updated: list[dict[str, Any]] = []
+        with self.transaction() as conn:
+            job = conn.execute(
+                "SELECT id,run_id,kind,status FROM jobs WHERE id=?", (str(job_id),)
+            ).fetchone()
+            if job is None or job["kind"] != "inference" or job["status"] != "completed" or not job["run_id"]:
+                raise StoreError("Batch reclassification requires a completed inference job")
+            ids = [item["detection_id"] for item in normalized]
+            placeholders = ",".join("?" for _ in ids)
+            rows = conn.execute(
+                f"SELECT d.*,a.path AS asset_path FROM detections d "
+                f"LEFT JOIN assets a ON a.id=d.asset_id WHERE d.run_id=? "
+                f"AND d.id IN ({placeholders})",
+                [job["run_id"], *ids],
+            ).fetchall()
+            by_id = {str(row["id"]): row for row in rows}
+            if len(by_id) != len(ids):
+                raise StoreError("One or more detections are no longer available in this inference run")
+            for item in normalized:
+                row = by_id[item["detection_id"]]
+                if row["retired_at"] is not None:
+                    raise StoreError(f"Retired detection cannot be reclassified: {item['detection_id']}")
+                if int(row["model_index"]) != item["expected_class_index"]:
+                    raise StoreError(
+                        f"Detection {item['detection_id']} changed class after VLM analysis; rerun pattern review."
+                    )
+                if row["excluded_at"] is not None:
+                    raise StoreError(f"Excluded detection cannot be reclassified: {item['detection_id']}")
+                if not row["asset_path"]:
+                    raise StoreError(f"Detection has no registered source image: {item['detection_id']}")
+            for item in normalized:
+                row = by_id[item["detection_id"]]
+                old_index, old_id = int(row["model_index"]), int(row["class_id"])
+                if old_index == item["class_index"] and old_id == item["class_id"]:
+                    updated.append({"detection_id": item["detection_id"], "changed": False,
+                                    "class_index": old_index, "class_id": old_id})
+                    continue
+                old_value = {"class_index": old_index, "class_id": old_id}
+                new_value = {
+                    "class_index": item["class_index"], "class_id": item["class_id"],
+                    "class_name": item["class_name"], "class_display_name": item["class_display_name"],
+                    "batch_id": operation_id, "rationale": note,
+                }
+                conn.execute(
+                    "UPDATE detections SET model_index=?,class_id=? WHERE id=? AND run_id=?",
+                    (item["class_index"], item["class_id"], item["detection_id"], job["run_id"]),
+                )
+                self._sync_job_detection_payload(
+                    conn, str(job["run_id"]), item["detection_id"],
+                    {"class_index": item["class_index"], "class_id": item["class_id"],
+                     "class_name": item["class_name"], "class_display_name": item["class_display_name"],
+                     "edited": True, "vlm_batch_id": operation_id},
+                    source_asset_path=str(row["asset_path"]),
+                )
+                conn.execute(
+                    "INSERT INTO review_events(id,detection_id,action,old_value_json,new_value_json,created_at) "
+                    "VALUES(?,?,?,?,?,?)",
+                    (str(uuid.uuid4()), item["detection_id"], "batch_reclassify",
+                     _json(old_value), _json(new_value), now),
+                )
+                updated.append({"detection_id": item["detection_id"], "changed": True,
+                                "old_class_index": old_index, "class_index": item["class_index"],
+                                "class_name": item["class_name"]})
+        return {"job_id": str(job_id), "batch_id": operation_id,
+                "requested_count": len(normalized),
+                "changed_count": sum(1 for item in updated if item["changed"]),
+                "unchanged_count": sum(1 for item in updated if not item["changed"]),
+                "results": updated, "updated_at": now}
+
     def set_detection_excluded(self, detection_id: str, excluded: bool) -> dict[str, Any]:
         """Soft-exclude a false detection from downstream exports; retain it for review/undo."""
         now = _now()

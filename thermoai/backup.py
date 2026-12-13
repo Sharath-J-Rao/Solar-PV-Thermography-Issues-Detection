@@ -33,8 +33,9 @@ MAX_MEMBER_BYTES = 1024 * 1024 * 1024
 MAX_CONFIG_BYTES = 8 * 1024 * 1024
 MAX_RETAINED_BACKUPS = 10
 DB_NAME = "database.sqlite3"
+VLM_DB_NAME = "vlm_review_proposals.sqlite3"
 CONFIG_NAMES = ("user_settings.json", "ui_state.json")
-ALLOWED_MEMBERS = {"manifest.json", DB_NAME, *CONFIG_NAMES}
+ALLOWED_MEMBERS = {"manifest.json", DB_NAME, VLM_DB_NAME, *CONFIG_NAMES}
 _EVIDENCE_MEMBER = re.compile(
     r"^(?:projects/[A-Za-z0-9_-]{1,128}/evidence/inference|"
     r"cache/inference_evidence/[A-Za-z0-9_-]{1,128})/[A-Za-z0-9_-]{1,128}\.json\.gz$"
@@ -169,6 +170,59 @@ def _validate_evidence_file(path: Path, member_name: str) -> None:
         raise BackupError(f"Inference evidence sidecar has an invalid structure: {member_name}")
 
 
+
+def _check_vlm_memory_database(path: Path) -> None:
+    """Validate the optional site-pattern/proposal SQLite sidecar before backup or restore."""
+    if not is_regular_nonsymlink_file(path):
+        raise BackupError("VLM visual-pattern memory must be a regular, non-linked SQLite file.")
+    try:
+        connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=10)
+        try:
+            integrity = connection.execute("PRAGMA integrity_check").fetchone()[0]
+            if integrity != "ok":
+                raise BackupError(f"VLM pattern-memory SQLite integrity check failed: {integrity}")
+            tables = {
+                str(row[0]) for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            required = {"proposals", "visual_patterns", "visual_pattern_examples"}
+            if not required.issubset(tables):
+                raise BackupError("VLM pattern-memory database is missing required tables.")
+            connection.execute(
+                "SELECT COUNT(*),COALESCE(SUM(length(crop_jpeg)),0) "
+                "FROM visual_pattern_examples"
+            ).fetchone()
+        finally:
+            connection.close()
+    except BackupError:
+        raise
+    except sqlite3.Error as exc:
+        raise BackupError(f"VLM pattern-memory database cannot be read: {exc}") from exc
+
+
+def _backup_sqlite_database(source: Path, destination: Path, *, label: str) -> None:
+    """Take a transactionally consistent SQLite online-backup snapshot."""
+    if is_link_or_reparse_point(source) or not is_regular_nonsymlink_file(source):
+        raise BackupError(f"{label} must be a regular, non-linked SQLite file.")
+    before = source.lstat()
+    try:
+        read_connection = sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True, timeout=10)
+        write_connection = sqlite3.connect(destination, timeout=10)
+        try:
+            read_connection.backup(write_connection, pages=256, sleep=0.05)
+            write_connection.commit()
+        finally:
+            write_connection.close()
+            read_connection.close()
+        after = source.lstat()
+        if is_link_or_reparse_point(source) or not os.path.samestat(before, after):
+            raise BackupError(f"{label} identity changed during backup.")
+    except BackupError:
+        raise
+    except sqlite3.Error as exc:
+        raise BackupError(f"Could not snapshot {label}: {exc}") from exc
+
 def create_backup_file(
     store: SQLiteStore, app_home: str | Path, destination: str | Path, *, allow_missing_evidence: bool = False
 ) -> Path:
@@ -215,6 +269,19 @@ def create_backup_file(
         _check_database(database_copy)
         files = {DB_NAME: {"sha256": _sha256_file(database_copy), "size": database_copy.stat().st_size}}
         staged_files = {DB_NAME: database_copy}
+
+        # Include a consistent snapshot of saved site-pattern examples so VLM
+        # memory survives backup, restore and migration to another host.
+        vlm_memory_source = home / VLM_DB_NAME
+        vlm_memory_copy = work / VLM_DB_NAME
+        if vlm_memory_source.exists():
+            _check_vlm_memory_database(vlm_memory_source)
+            _backup_sqlite_database(vlm_memory_source, vlm_memory_copy, label="VLM visual-pattern memory")
+            _check_vlm_memory_database(vlm_memory_copy)
+            staged_files[VLM_DB_NAME] = vlm_memory_copy
+            files[VLM_DB_NAME] = {
+                "sha256": _sha256_file(vlm_memory_copy), "size": vlm_memory_copy.stat().st_size
+            }
         for name in CONFIG_NAMES:
             source = home / name
             if is_link_or_reparse_point(source):
@@ -253,6 +320,7 @@ def create_backup_file(
             "files": files,
             "external_references_included": False,
             "inference_evidence_included": bool(evidence_files),
+            "vlm_pattern_memory_included": VLM_DB_NAME in staged_files,
             "missing_inference_evidence_references": missing_evidence,
             "external_references_note": (
                 "Referenced compressed inference evidence sidecars are included. Source imagery, original thermal "
@@ -364,8 +432,13 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
     archive_file = archive_input.resolve(strict=True)
     manifest = _validate_archive(archive_file)
     evidence_members = [name for name in manifest["files"] if _EVIDENCE_MEMBER.fullmatch(name)]
-    managed_relative_names = [DB_NAME, *CONFIG_NAMES, *evidence_members]
-    managed_paths = [Path(store.path), *(home / name for name in CONFIG_NAMES), *(home / name for name in evidence_members)]
+    includes_vlm_memory = VLM_DB_NAME in manifest["files"]
+    managed_relative_names = [DB_NAME, *CONFIG_NAMES, *([VLM_DB_NAME] if includes_vlm_memory else []), *evidence_members]
+    managed_paths = [
+        Path(store.path), *(home / name for name in CONFIG_NAMES),
+        *([home / VLM_DB_NAME] if includes_vlm_memory else []),
+        *(home / name for name in evidence_members),
+    ]
     for managed_path in managed_paths:
         try:
             managed_path.absolute().relative_to(home)
@@ -419,6 +492,8 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
                             raise BackupError("Backup manifest schema version does not match the embedded SQLite database.")
                     elif name in CONFIG_NAMES:
                         _validate_config_file(target, name)
+                    elif name == VLM_DB_NAME:
+                        _check_vlm_memory_database(target)
                     elif _EVIDENCE_MEMBER.fullmatch(name):
                         _validate_evidence_file(target, name)
 
@@ -460,6 +535,12 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
                 os.replace(staged, target)
             else:
                 target.unlink(missing_ok=True)
+        if includes_vlm_memory:
+            target = home / VLM_DB_NAME
+            staged = stage_dir / VLM_DB_NAME
+            reject_linked_path_components(home, target, label="Restored VLM pattern memory")
+            _check_vlm_memory_database(staged)
+            os.replace(staged, target)
         for name in evidence_members:
             target = home / name
             staged = stage_dir / name
@@ -477,6 +558,7 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
             "backup_created_utc": manifest.get("created_utc"),
             "safety_backup": str(safety_path),
             "external_references_included": False,
+            "vlm_pattern_memory_restored": includes_vlm_memory,
         }
     except Exception as exc:
         # Close any transient SQLite sidecars before restoring the previous main DB.

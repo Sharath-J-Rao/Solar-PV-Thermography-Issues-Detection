@@ -536,7 +536,7 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
     <select id="mdTileProfile"><option value="1024x1024" selected>1024 × 1024 (default; YOLO26-OBB)</option><option value="640x512">640 × 512 (H20T native profile)</option><option value="1280x1024">1280 × 1024 (H30T native)</option></select>
     <label for="mdOverlap">Tile overlap (%)</label><input id="mdOverlap" type="number" min="0" max="80" step="5" value="20" />
     <label class="check" style="margin-top:12px"><input id="mdMapHotspot" type="checkbox" /> Map selected source classes to Hotspot</label>
-    <div class="hint">Optional label consolidation only; image pixels, geometry, GSD and tile dimensions are unchanged. Maps Suspected Soiling, Dirt, Vegetation, Single Cell Hotspot, Multicell Hotspot, Shadow, Suspected Hotspot, Cracked Modules, Shade Induced Hotspot and Junction Box Hot to the existing Hotspot class. Coldspot is not included.
+    <div class="hint">Optional label consolidation only; image pixels, geometry, GSD and tile dimensions are unchanged. Maps Suspected Soiling, Dirt, Vegetation, Single Cell Hotspot, Multicell Hotspot, Shadow, Suspected Hotspot, Cracked Modules, Shade Induced Hotspot and issue type Hot to the existing Hotspot class. Coldspot is not included.
     </div>
     <p class="hint">Only tiles with fully in-bounds issue labels are exported. Add background images explicitly under Train → Negative Samples.</p>
     <div class="hint">Each feature must use a configured class_name/class_id. All 41 classes are written to data.yaml in stable class-ID order, even when some are absent. Adjacent issues remain separate classified instances. Background negatives are optional to control dataset size.</div>
@@ -610,6 +610,16 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
     <div id="metricsRunInfo" class="hint" style="margin-top:10px">No training run selected.</div>
     <div id="metricsLiveBatch" class="hint" aria-live="polite" style="margin-top:7px">Waiting for the first training batch snapshot…</div>
    </div>
+   <details id="aiExperimentComparePanel" class="cardx" style="margin-bottom:12px">
+    <summary style="cursor:pointer;font-weight:700">Compare completed AI experiments</summary>
+    <p class="hint" style="margin:7px 0">Compare 2–12 runs created from the same unchanged source dataset. Only verified validation metrics and registered best-checkpoint files are eligible. This does not deploy or promote a model.</p>
+    <div class="row" style="gap:8px;align-items:end;flex-wrap:wrap">
+     <div style="flex:1;min-width:240px"><label for="aiExperimentJobSelect" style="margin:0 0 5px">Completed experiment runs</label>
+      <select id="aiExperimentJobSelect" multiple size="4" style="width:100%" aria-label="Select completed experiment runs"></select></div>
+     <button class="btn" id="btnCompareAIExperiments" onclick="compareAIExperiments()" disabled>Compare selected</button>
+    </div>
+    <div id="aiExperimentCompareResult" class="hint" aria-live="polite" style="margin-top:8px">Select at least two completed AI-planned runs.</div>
+   </details>
    <div class="metric-grid">
     <div class="cardx"><h2>Training / validation loss</h2><canvas id="lossChart" class="metric-canvas" width="900" height="360"></canvas></div>
     <div class="cardx"><h2>Validation quality</h2><canvas id="qualityChart" class="metric-canvas" width="900" height="360"></canvas></div>
@@ -669,6 +679,14 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
     <div class="grp"><button class="btn icon ghost" onclick="toggleDock('det','l')" title="Show / hide run settings" aria-label="Toggle settings panel"><svg class="ic"><use href="#i-pl"/></svg></button><button class="btn icon ghost" onclick="toggleDock('det','r')" title="Show / hide detections panel" aria-label="Toggle detections panel"><svg class="ic"><use href="#i-pr"/></svg></button><i class="sep"></i><button class="btn" onclick="exportReview('csv')" title="Export review as CSV"><svg class="ic"><use href="#i-download"/></svg>CSV</button><button class="btn" onclick="exportReview('json')" title="Export review as JSON"><svg class="ic"><use href="#i-download"/></svg>JSON</button><button class="btn" id="btnRefreshReviewedZip" onclick="refreshReviewedImageZip()" hidden>Refresh Images ZIP</button><button class="btn" id="btnImageDetectionZip" onclick="downloadImageDetectionZip()" hidden>Images ZIP <span id="imageDetectionZipCount"></span></button><button class="btn primary" onclick="exportGeoJSON()" title="Export georeferenced detections as WGS84 GeoJSON"><svg class="ic"><use href="#i-download"/></svg>GeoJSON</button></div>
   </div>
   <div class="infobar"><div class="chips" id="detStats"></div><span class="right" id="detectOut"></span></div>
+  <div class="subtabs" role="tablist" aria-label="Detection review views" style="padding:8px 10px 0;margin:0">
+    <button class="subtab" id="detStandardTab" role="tab" aria-selected="true" onclick="showDetectionSubtab('standard')">Detection Review</button>
+    <button class="subtab" id="detVlmTab" role="tab" aria-selected="false" onclick="showDetectionSubtab('vlm')">VLM Review <span id="vlmBadge" class="badge"></span></button>
+  </div>
+  <div id="vlmAutoPrompt" class="banner warn" hidden style="margin:8px 10px" aria-live="polite">
+    <div class="row"><span id="vlmAutoPromptText" style="flex:1">Repeated issue patterns found.</span>
+      <button class="btn primary sm" type="button" onclick="startVLMPatternReview()">Compare issue patterns with VLM</button></div>
+  </div>
   <div class="layout" id="lay-det">
     <aside class="dock l" aria-label="Run settings">
       <details class="pn" open><summary>Run settings</summary><div class="pn-b">
@@ -767,6 +785,19 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
       </div></details>
     </aside>
   </div>
+  <section id="vlmReviewPanel" class="page-in" hidden style="padding:10px;overflow:auto">
+    <div class="cardx" style="max-width:1200px;margin:0 auto">
+      <div class="row"><h2 style="margin:0">VLM Review</h2><span id="vlmJobBadge" class="ai-status">No completed inference run</span><span class="grow"></span>
+        <button class="btn sm" type="button" onclick="showDetectionSubtab('standard')">Back to Detection Review</button></div>
+      <p class="hint">Describe a visual issue pattern in ordinary language. The VLM analyses only selected 20%-padded detection crops from the current inference run. It proposes findings; it cannot change detections without an explicitly approved batch action.</p>
+      <div id="vlmTranscript" class="ai-transcript" role="log" aria-live="polite" aria-label="VLM review conversation" style="min-height:260px;max-height:48vh">
+        <div class="ai-msg assistant">I can compare repeated thermal patterns across selected detections, identify likely misclassifications, and prepare batch corrections for your approval.</div>
+      </div>
+      <div class="ai-compose"><textarea id="vlmChatInput" rows="2" maxlength="1500" placeholder="Describe the pattern to find, or ask me to compare recurring issue patterns…" aria-label="Instructions for VLM review"></textarea>
+        <button class="btn primary" id="btnVlmSend" type="button" onclick="sendVLMChat()">Send to VLM</button></div>
+      <div id="vlmStatus" class="ai-disclosure" aria-live="polite">No VLM review requested yet.</div>
+    </div>
+  </section>
 </section>
 
 
@@ -853,9 +884,16 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
     <section class="cardx">
      <div class="row"><h2 style="margin:0">Training recommendation</h2><span id="aiRecBadge" class="ai-status">No dataset</span></div>
      <p class="hint">Scan a dataset in Train first. The advisor receives aggregate label/image counts, not imagery or raw labels. You review and approve before any training starts.</p>
-     <button class="btn" id="btnAiRecommend" onclick="requestAIRecommendation()" disabled>Recommend training settings</button>
+     <div class="row" style="gap:6px;flex-wrap:wrap">
+      <button class="btn" id="btnAiRecommend" onclick="requestAIRecommendation()" disabled>Recommend settings</button>
+      <button class="btn" id="btnAiPlanExperiments" onclick="planAIExperiments()" disabled>Plan experiments</button>
+     </div>
      <div id="aiRecommendationResult" class="hint" aria-live="polite" style="margin-top:10px">No recommendation requested.</div>
      <button class="btn primary" id="btnAiStartRecommended" onclick="startAIRecommendedTraining()" hidden style="margin-top:10px">Review &amp; start training…</button>
+     <details id="aiExperimentPlanDetails" hidden style="margin-top:10px">
+      <summary class="hint" style="cursor:pointer">Experiment plan · <span id="aiExperimentCount">0</span> candidates</summary>
+      <div id="aiExperimentPlanResult" class="hint" style="margin-top:8px"></div>
+     </details>
     </section>
     <section class="cardx">
      <div class="row"><h2 style="margin:0">MCP connector</h2><span id="mcpStatusBadge" class="ai-status warn">Checking SDK…</span></div>
@@ -899,6 +937,22 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
 
 <footer class="statusbar"><span id="sbL"></span><span id="sbHint"></span><span id="sbR"></span></footer>
 <div id="toasts" role="status" aria-live="polite"></div>
+
+<dialog id="hostedAuthDialog" aria-labelledby="hostedAuthTitle">
+  <div class="dlg-h"><svg class="ic"><use href="#i-lock"/></svg><span id="hostedAuthTitle">Connect to hosted SolarPV</span></div>
+  <form id="hostedAuthForm">
+    <div class="dlg-b">
+      <p class="hint">This SolarPV server requires its deployment access token. It is kept in this browser tab's session only and is not sent to AI providers.</p>
+      <label for="hostedApiTokenInput">Bearer token</label>
+      <input id="hostedApiTokenInput" type="password" autocomplete="off" spellcheck="false" maxlength="512" required placeholder="Paste the deployment access token"/>
+      <div id="hostedAuthError" class="hint" style="color:var(--red)" hidden></div>
+    </div>
+    <div class="dlg-f">
+      <button class="btn" type="button" onclick="$('hostedAuthDialog').close()">Cancel</button>
+      <button class="btn primary" type="submit">Connect</button>
+    </div>
+  </form>
+</dialog>
 
 <dialog id="srcDlg"><div class="dlg-h"><svg class="ic"><use href="#i-folder"/></svg>Open source &amp; tiling<button class="btn icon ghost" onclick="$('srcDlg').close()" aria-label="Close"><svg class="ic"><use href="#i-x"/></svg></button></div>
   <div class="dlg-b">
@@ -1018,9 +1072,77 @@ window.addEventListener('pagehide', () => {
   } catch (e) {}
 });
 function fmtDetail(d) { if (!d) return ''; if (typeof d === 'string') return d; if (Array.isArray(d)) return d.map(x => (x.loc ? x.loc.slice(1).join('.') + ': ' : '') + x.msg).join('; '); return JSON.stringify(d); }
+let hostedApiToken = '';
+let hostedAuthPrompt = null;
+try { hostedApiToken = sessionStorage.getItem('solarpv.hostedApiToken') || ''; } catch (_error) {}
+
+function requestHostedApiToken() {
+  if (hostedApiToken) return Promise.resolve(hostedApiToken);
+  if (hostedAuthPrompt) return hostedAuthPrompt;
+  const dialog = $('hostedAuthDialog'), form = $('hostedAuthForm'), input = $('hostedApiTokenInput');
+  if (!dialog || !form || !input || typeof dialog.showModal !== 'function') {
+    return Promise.reject(new Error('Hosted SolarPV requires a bearer token. Reload in a browser with dialog support.'));
+  }
+  hostedAuthPrompt = new Promise((resolve, reject) => {
+    let settled = false, supplied = '';
+    const finish = value => {
+      if (settled) return;
+      settled = true;
+      form.removeEventListener('submit', submit);
+      dialog.removeEventListener('close', close);
+      hostedAuthPrompt = null;
+      resolve(value);
+    };
+    const submit = event => {
+      event.preventDefault();
+      supplied = input.value.trim();
+      if (supplied.length < 32) {
+        $('hostedAuthError').textContent = 'The deployment token must contain at least 32 characters.';
+        $('hostedAuthError').hidden = false;
+        return;
+      }
+      hostedApiToken = supplied;
+      try { sessionStorage.setItem('solarpv.hostedApiToken', supplied); } catch (_error) {}
+      input.value = '';
+      $('hostedAuthError').hidden = true;
+      dialog.close();
+      finish(supplied);
+    };
+    const close = () => {
+      input.value = '';
+      finish('');
+    };
+    form.addEventListener('submit', submit);
+    dialog.addEventListener('close', close);
+    $('hostedAuthError').hidden = true;
+    dialog.showModal();
+    input.focus();
+  });
+  return hostedAuthPrompt;
+}
+
+async function fetchWithHostedAuth(path, opts = {}, allowPrompt = true) {
+  const headers = new Headers(opts.headers || {});
+  if (hostedApiToken && String(path).startsWith('/api/v1/')) headers.set('Authorization', 'Bearer ' + hostedApiToken);
+  let response;
+  try { response = await fetch(path, {...opts, headers}); }
+  catch (_error) { throw new Error('Cannot reach the SolarPV server. Check the connection and server health.'); }
+  if (response.status === 401 && allowPrompt && String(path).startsWith('/api/v1/')) {
+    const token = await requestHostedApiToken();
+    if (token) {
+      const retry = await fetchWithHostedAuth(path, opts, false);
+      if (retry.status === 401) {
+        hostedApiToken = '';
+        try { sessionStorage.removeItem('solarpv.hostedApiToken'); } catch (_error) {}
+        throw new Error('The hosted SolarPV token was rejected. Re-enter the current deployment token.');
+      }
+      return retry;
+    }
+  }
+  return response;
+}
 async function api(path, opts) {
-  let r;
-  try { r = await fetch(path, opts); } catch (e) { throw new Error('Cannot reach the local server. Is the app still running?'); }
+  const r = await fetchWithHostedAuth(path, opts);
   const ct = r.headers.get('content-type') || '';
   const body = ct.includes('json') ? await r.json().catch(() => null) : null;
   if (!r.ok) throw new Error(fmtDetail(body && body.detail) || 'Request failed (' + r.status + ')');
@@ -1030,6 +1152,7 @@ function waitForJobEvents(jobId, onUpdate) {
   // Prefer durable server-sent events; callers retain the existing status-poll fallback.
   return new Promise((resolve, reject) => {
     if (!window.EventSource) { reject(new Error('This browser does not support EventSource.')); return; }
+    if (hostedApiToken) { reject(new Error('Hosted event streams use authenticated status polling.')); return; }
     const source = new EventSource('/api/v1/jobs/' + encodeURIComponent(jobId) + '/events/stream');
     let watchdog = null, settled = false;
     const terminal = new Set(['completed', 'failed', 'cancelled', 'interrupted']);
@@ -1112,7 +1235,7 @@ function showTab(name) {
   store('tab', name); $('sbHint').textContent = HINTS[name]; sb('', '');
   requestAnimationFrame(() => {
     if (name === 'annotate') { VA.refresh(); drawAnnot(); drawMini(); updateStatus(); }
-    if (name === 'detection') { VD.refresh(); drawDetect(); renderStats(); }
+    if (name === 'detection') { VD.refresh(); drawDetect(); renderStats(); updateVlmPatternPrompt(); }
     if (name === 'inspector') { VI.refresh(); drawInsp(); }
     if (name === 'projects') updatePipeline();
     if (name === 'training') loadTrainingRuns();
@@ -1634,7 +1757,7 @@ function datasetInputMode() {
 function moduleTypeHint() {
   const type = $('moduleType').value;
   const hint = type === 'thin_film'
-    ? 'Thin-film selected: Hotspot, Bypass Diode Active, Suspected Soiling, Shade-Induced Module Short Circuit, Substring Short Circuit, Single/Multicell Hotspot and Junction Box Hot classes are suppressed at prediction time.'
+    ? 'Thin-film selected: Hotspot, Bypass Diode Active, Suspected Soiling, Shade-Induced Module Short Circuit, Substring Short Circuit, Single/Multicell Hotspot and issue type Hot classes are suppressed at prediction time.'
     : type === 'crystalline_silicon'
       ? 'Poly / crystalline silicon selected: Cell Failure and the Full/Partial Interior/Edge Cell Hot classes are suppressed at prediction time.'
       : type === 'mixed'
@@ -2493,6 +2616,7 @@ async function refreshDetectionPage(reset = true) {
       const item = D.list.find(value => value.class_index === index);
       return '<span class="chip"><span class="sw" style="background:' + detCol(item) + '"></span>' + esc(item.class_display_name) + '</span>';
     }).join('');
+    updateVlmPatternPrompt();
     renderDetectTable();
     fillForm();
     drawDetect();
@@ -3456,7 +3580,7 @@ async function restoreApplicationBackup(file) {
     return;
   }
   try {
-    const response = await fetch('/api/v1/backup/restore', {
+    const response = await fetchWithHostedAuth('/api/v1/backup/restore', {
       method: 'POST',
       headers: {'Content-Type': 'application/zip'},
       body: file,
@@ -3664,9 +3788,18 @@ async function loadIntegrationStatus() {
 }
 function updateAIRecommendationState() {
   const ready = !!(preparedDataset && preparedDataset.data_yaml);
+  const sourceParent = String((preparedDataset && preparedDataset.source_parent) || $('datasetParent').value || '').trim();
+  const canPlan = ready && !!sourceParent && !$('includeReviewedMissedIssues').checked;
   const badge = $('aiRecBadge');
   if (badge) { badge.textContent = ready ? 'Dataset prepared' : 'No dataset'; badge.className = 'ai-status ' + (ready ? 'ready' : ''); }
   const button = $('btnAiRecommend'); if (button) button.disabled = !ready;
+  const planButton = $('btnAiPlanExperiments');
+  if (planButton) {
+    planButton.disabled = !canPlan;
+    planButton.title = $('includeReviewedMissedIssues').checked
+      ? 'Experiment planning is unavailable while the separate Reviewed Missed Issues supplement is selected.'
+      : (!sourceParent ? 'Select a source dataset parent folder and scan it first.' : '');
+  }
 }
 function createAIConversationId() {
   // Generate a browser-local UUID without syncing this identifier through shared application UI state.
@@ -3702,9 +3835,10 @@ function startNewAIConversation() {
   addAIChatMessage('assistant', 'New conversation started. I can inspect SolarPV jobs and detections, explain errors, and prepare actions for your approval.');
   $('aiChatInput').focus();
 }
-function addAIChatMessage(role, content, error = false) {
+function addAIChatMessage(role, content, error = false, transcriptId = 'aiTranscript') {
+  const host = $(transcriptId); if (!host) return;
   const node = document.createElement('div'); node.className = 'ai-msg ' + role + (error ? ' error' : ''); node.textContent = content;
-  $('aiTranscript').appendChild(node); $('aiTranscript').scrollTop = $('aiTranscript').scrollHeight;
+  host.appendChild(node); host.scrollTop = host.scrollHeight;
 }
 async function uploadAIAttachments(fileList) {
   const files = Array.from(fileList || []);
@@ -3714,7 +3848,7 @@ async function uploadAIAttachments(fileList) {
   for (const file of files) {
     if (file.size > 512 * 1024 * 1024) { toast(file.name + ' exceeds the 512 MiB per-file limit.', 'warn', 6000); continue; }
     try {
-      const response = await fetch('/api/v1/train/ai/attachments', {method:'POST', headers:{'X-Filename':encodeURIComponent(file.name)}, body:file});
+      const response = await fetchWithHostedAuth('/api/v1/train/ai/attachments', {method:'POST', headers:{'X-Filename':encodeURIComponent(file.name)}, body:file});
       const value = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(value.detail || 'Upload failed');
       aiAttachments.push(value); renderAIAttachments();
@@ -3729,7 +3863,7 @@ function renderAIAttachments() {
     chip.textContent = item.name + ' · ' + Math.ceil(item.size / 1024) + ' KB';
     const remove = document.createElement('button'); remove.type = 'button'; remove.className = 'btn link'; remove.textContent = '×'; remove.setAttribute('aria-label', 'Remove ' + item.name);
     remove.onclick = () => { const [gone] = aiAttachments.splice(index, 1); renderAIAttachments();
-      if (gone && gone.attachment_id) fetch('/api/v1/train/ai/attachments/' + encodeURIComponent(gone.attachment_id), {method:'DELETE'}).catch(() => {}); };
+      if (gone && gone.attachment_id) fetchWithHostedAuth('/api/v1/train/ai/attachments/' + encodeURIComponent(gone.attachment_id), {method:'DELETE'}).catch(() => {}); };
     chip.appendChild(remove); host.appendChild(chip);
   });
 }
@@ -3739,36 +3873,80 @@ aiDropzone.addEventListener('click', event => { if (event.target === aiDropzone 
 aiDropzone.addEventListener('dragover', event => { event.preventDefault(); aiDropzone.classList.add('dragover'); });
 aiDropzone.addEventListener('dragleave', () => aiDropzone.classList.remove('dragover'));
 aiDropzone.addEventListener('drop', event => { event.preventDefault(); aiDropzone.classList.remove('dragover'); uploadAIAttachments(event.dataTransfer.files); });
-function addCopilotAction(action, conversationId) {
+function addCopilotAction(action, conversationId, transcriptId = 'aiTranscript') {
   const actionConversationId = conversationId || aiConversationId;
-  const card = document.createElement('div'); card.className = 'cardx'; card.style.margin = '6px 0';
+  const card = document.createElement('div'); card.className = 'cardx'; card.style.margin = '8px 0';
   const title = document.createElement('b'); title.textContent = action.summary || 'SolarPV action needs approval'; card.appendChild(title);
+  if (action.tool === 'batch_reclassify_detections' && action.arguments) {
+    const changes = Array.isArray(action.arguments.changes) ? action.arguments.changes : [];
+    const counts = new Map();
+    changes.forEach(item => {
+      const klass = (D.classes || []).find(value => Number(value.index) === Number(item.class_index));
+      const name = klass ? String(klass.display_name || klass.name) : ('Class ' + item.class_index);
+      counts.set(name, (counts.get(name) || 0) + 1);
+    });
+    const preview = document.createElement('p'); preview.className = 'hint'; preview.style.margin = '7px 0';
+    preview.textContent = changes.length + ' proposed change(s): ' +
+      Array.from(counts.entries()).map(([name, count]) => name + ' · ' + count).join(' | ');
+    card.appendChild(preview);
+    const details = document.createElement('details');
+    const summary = document.createElement('summary'); summary.textContent = 'Inspect affected detections';
+    const list = document.createElement('ul'); list.style.maxHeight = '160px'; list.style.overflow = 'auto';
+    list.style.margin = '6px 0'; list.style.paddingLeft = '20px';
+    changes.forEach(item => {
+      const klass = (D.classes || []).find(value => Number(value.index) === Number(item.class_index));
+      const li = document.createElement('li');
+      li.textContent = String(item.detection_id) + ' · ' + String(klass ? (klass.display_name || klass.name) : ('Class ' + item.class_index));
+      list.appendChild(li);
+    });
+    details.append(summary, list); card.appendChild(details);
+  } else if (action.tool === 'save_visual_pattern' && action.arguments) {
+    const note = document.createElement('p'); note.className = 'hint'; note.style.margin = '7px 0';
+    note.textContent = 'Save "' + String(action.arguments.name || 'Visual pattern') + '" with ' +
+      (Array.isArray(action.arguments.detection_ids) ? action.arguments.detection_ids.length : 0) +
+      ' reference crop(s) to this project/site for later orthomosaic reviews.';
+    card.appendChild(note);
+  }
   if (Array.isArray(action.inherited_fields) && action.inherited_fields.length) {
     const inherited = document.createElement('div'); inherited.className = 'hint'; inherited.style.marginTop = '4px';
     inherited.textContent = 'Using current UI selections for: ' + action.inherited_fields.join(', ');
     card.appendChild(inherited);
   }
   const controls = document.createElement('div'); controls.className = 'row'; controls.style.marginTop = '8px';
-  const approve = document.createElement('button'); approve.className = 'btn primary sm'; approve.textContent = 'Approve and run';
+  const approve = document.createElement('button'); approve.className = 'btn primary sm';
+  approve.textContent = action.tool === 'save_visual_pattern' ? 'Save pattern' : 'Approve and run';
   const decline = document.createElement('button'); decline.className = 'btn sm'; decline.textContent = 'Decline';
   approve.onclick = async () => {
-    approve.disabled = true; decline.disabled = true; approve.textContent = 'Running…';
+    approve.disabled = true; decline.disabled = true; approve.textContent = 'Applying…';
     try {
-      const result = await post('/api/v1/train/ai/actions/execute', {action_token: action.token, conversation_id: actionConversationId, confirmed: true});
+      const result = await post('/api/v1/train/ai/actions/execute', {
+        action_token: action.token, conversation_id: actionConversationId, confirmed: true
+      });
       if (action.tool === 'change_setting' && typeof loadSettings === 'function') loadSettings().catch(() => {});
-      addAIChatMessage('assistant', action.tool + ' result: ' + JSON.stringify(result.result));
-      aiChatHistory.push({role:'assistant',content:action.tool + ' result: ' + JSON.stringify(result.result)});
+      const textResult = action.tool === 'batch_reclassify_detections'
+        ? 'Batch reclassification applied: ' + Number(result.result.changed_count || 0) +
+          ' changed, ' + Number(result.result.unchanged_count || 0) + ' unchanged.'
+        : action.tool === 'save_visual_pattern'
+          ? 'Visual pattern saved to this project: ' + String(result.result.name || action.arguments.name) + '.'
+          : action.tool + ' completed.';
+      addAIChatMessage('assistant', textResult, false, transcriptId);
+      if (transcriptId === 'aiTranscript') aiChatHistory.push({role:'assistant',content:textResult});
       if (action.tool === 'start_training' && result.result && result.result.job_id && typeof monitorTrainingJob === 'function') {
-        showTab('training');
-        monitorTrainingJob(result.result.job_id).catch(() => {});
+        showTab('training'); monitorTrainingJob(result.result.job_id).catch(() => {});
       }
-    } catch (error) { addAIChatMessage('assistant', error.message, true); approve.disabled = false; decline.disabled = false; approve.textContent = 'Approve and run'; }
+    } catch (error) {
+      addAIChatMessage('assistant', error.message, true, transcriptId);
+      approve.disabled = false; decline.disabled = false;
+      approve.textContent = action.tool === 'save_visual_pattern' ? 'Save pattern' : 'Approve and run';
+    }
   };
   decline.onclick = () => {
-    if (action && action.token) post('/api/v1/train/ai/actions/decline', {action_token: action.token, conversation_id: actionConversationId}).catch(() => {});
-    card.remove(); addAIChatMessage('assistant', 'Action declined; no change was made.');
+    if (action && action.token) post('/api/v1/train/ai/actions/decline', {
+      action_token: action.token, conversation_id: actionConversationId
+    }).catch(() => {});
+    card.remove(); addAIChatMessage('assistant', 'Action declined; no change was made.', false, transcriptId);
   };
-  controls.append(approve, decline); card.appendChild(controls); $('aiTranscript').appendChild(card);
+  controls.append(approve, decline); card.appendChild(controls); $(transcriptId).appendChild(card);
 }
 function collectAIUiContext() {
   // Snapshot of the current Detect/Train selections; the server allowlists, bounds and applies them.
@@ -3806,6 +3984,214 @@ function formatAIToolResult(item) {
   }
   return item.tool + ': ' + JSON.stringify(res);
 }
+
+let vlmConversationId = getVLMConversationId();
+let vlmConversationLoaded = false;
+let vlmConversationLoadPromise = null;
+let vlmChatHistory = [];
+function getVLMConversationId() {
+  try { const value = localStorage.getItem('tpai.vlmConversationId'); if (/^[0-9a-f-]{36}$/i.test(value || '')) return value; } catch (_error) {}
+  const value = (typeof crypto !== 'undefined' && crypto.randomUUID) ? crypto.randomUUID() :
+    'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => { const r = Math.random() * 16 | 0; return (c === 'x' ? r : (r & 3 | 8)).toString(16); });
+  try { localStorage.setItem('tpai.vlmConversationId', value); } catch (_error) {}
+  return value;
+}
+async function loadVLMConversation() {
+  if (vlmConversationLoaded) return;
+  if (vlmConversationLoadPromise) return vlmConversationLoadPromise;
+  vlmConversationLoadPromise = (async () => {
+    try {
+      const saved = await api('/api/v1/train/ai/conversation/' + encodeURIComponent(vlmConversationId));
+      vlmChatHistory = Array.isArray(saved.messages) ? saved.messages.slice(-48) : [];
+      const host = $('vlmTranscript'); host.replaceChildren();
+      if (vlmChatHistory.length) vlmChatHistory.filter(item =>
+        !String(item.content || '').startsWith('VLM_PATTERN_ANALYSIS_RESULT:') &&
+        !String(item.content || '').startsWith('VLM_AUTOFOLLOWUP:')
+      ).forEach(item => addAIChatMessage(item.role, item.content, false, 'vlmTranscript'));
+      else addAIChatMessage('assistant', 'Describe a visual pattern or ask me to compare repeated issue type detections. I will return suggestions, not modify the run.', false, 'vlmTranscript');
+      vlmConversationLoaded = true;
+    } catch (error) {
+      addAIChatMessage('assistant', 'Could not restore the VLM review conversation: ' + error.message, true, 'vlmTranscript');
+    } finally { vlmConversationLoadPromise = null; }
+  })();
+  return vlmConversationLoadPromise;
+}
+function showDetectionSubtab(view) {
+  const vlm = view === 'vlm';
+  $('lay-det').hidden = vlm;
+  $('vlmReviewPanel').hidden = !vlm;
+  $('detStandardTab').setAttribute('aria-selected', String(!vlm));
+  $('detVlmTab').setAttribute('aria-selected', String(vlm));
+  if (vlm) {
+    $('vlmJobBadge').textContent = D.jobId ? 'Job ' + D.jobId : 'No completed inference run';
+    loadVLMConversation();
+    $('vlmChatInput').focus();
+  } else {
+    requestAnimationFrame(() => { VD.refresh(true); drawDetect(); renderStats(); });
+  }
+}
+async function updateVlmPatternPrompt() {
+  const host = $('vlmAutoPrompt');
+  if (!host || !D.jobId || !D.runId || D.running) { if (host) host.hidden = true; return; }
+  try {
+    const [persisted, memory] = await Promise.all([
+      api('/api/v1/detect/' + encodeURIComponent(D.jobId) + '/summary'),
+      api('/api/v1/detect/' + encodeURIComponent(D.jobId) + '/vlm-patterns')
+    ]);
+    const summary = (persisted.result && persisted.result.summary) || persisted.summary || {};
+    const savedPatterns = Array.isArray(memory.patterns) ? memory.patterns : [];
+    const classCounts = Array.isArray(summary.class_counts) ? summary.class_counts : [];
+    const classNames = new Map((D.classes || []).map(item => [Number(item.index), String(item.display_name || item.name || ('Class ' + item.index))]));
+    const repeated = classCounts.filter(item => Number(item.count || 0) > 1)
+      .sort((a, b) => Number(b.count || 0) - Number(a.count || 0));
+    const total = Number(summary.detection_count || summary.total_count ||
+      classCounts.reduce((sum, item) => sum + Number(item.count || 0), 0));
+    if (total > 0) {
+      const summaryText = repeated.slice(0, 5).map(item =>
+        (classNames.get(Number(item.model_index)) || ('Class ' + item.model_index)) + ': ' + Number(item.count || 0))
+        .join(' · ');
+      const memoryText = savedPatterns.length ? '. Saved patterns for this project: ' +
+        savedPatterns.slice(0, 5).map(item => item.name + ' (' + item.example_count + ' reference crops)').join(' · ') : '';
+      $('vlmAutoPromptText').textContent = 'This completed run contains ' + total +
+        ' detection(s)' + (summaryText ? '. Repeated issue classes: ' + summaryText : '') +
+        memoryText + '. Ask the VLM to compare recurring visual patterns and search across the other classes.';
+      $('vlmBadge').textContent = String(total);
+      $('vlmAutoPrompt').hidden = false;
+      $('vlmJobBadge').textContent = 'Job ' + D.jobId;
+    } else {
+      $('vlmBadge').textContent = '';
+      $('vlmAutoPrompt').hidden = true;
+    }
+  } catch (_error) {
+    // A missing summary must not block ordinary detection review.
+  }
+}
+async function startVLMPatternReview() {
+  if (!D.jobId || !D.runId) { toast('Run detection to completion before starting VLM review.', 'warn'); return; }
+  showDetectionSubtab('vlm');
+  $('vlmChatInput').value = 'Review the completed inference job ' + D.jobId +
+    '. First call list_visual_patterns and show the saved, operator-approved patterns for this same project/site. Then identify repeated issue classes and representative detection IDs. Ask me which visual pattern to investigate if none is specified. For any saved or described pattern, search detections across relevant source classes and other potentially misclassified classes using paginated list_detections and analyze_detection_patterns with exact IDs, passing the saved pattern_id when comparing a stored pattern. Use only 20%-padded crops. Return exact matches, proposed canonical class changes, and separate uncertain cases. Do not reclassify anything yet.';
+  await sendVLMChat();
+}
+function formatVLMToolResult(item) {
+  if (item.error) return item.tool + ' error: ' + item.error;
+  const result = item.result || {};
+  if (item.tool === 'list_visual_patterns') {
+    const patterns = Array.isArray(result.patterns) ? result.patterns : [];
+    return patterns.length
+      ? 'This project has ' + patterns.length + ' saved visual pattern(s): ' +
+        patterns.slice(0, 6).map(pattern => pattern.name + ' · ' + pattern.example_count + ' reference(s)').join(' | ')
+      : 'No saved visual patterns yet. An operator-approved pattern can be remembered for later orthomosaics from this project.';
+  }
+  if (item.tool === 'list_detections') {
+    const count = Array.isArray(result.items) ? result.items.length : 0;
+    return 'Loaded ' + count + ' candidate detection(s) from this run (' +
+      Number(result.total_count || count) + ' total in the run).' +
+      (result.has_more ? ' More detections are available on later pages.' : '');
+  }
+  if (item.tool === 'analyze_detection_patterns') {
+    return 'Pattern comparison complete: ' + Number(result.analysed_count || 0) + ' crops analysed; ' +
+      Number(result.matches_count || 0) + ' high-confidence matches; ' +
+      Number(result.uncertain_count || 0) + ' uncertain; ' +
+      Number(result.suggested_change_count || 0) + ' suggested class change(s). ' +
+      (result.suggested_change_count ? 'Review the proposed batch below; nothing has been changed yet.' :
+        'No safe reclassification batch was produced.');
+  }
+  return item.tool + ' completed.';
+}
+function chooseVLMComparisonCandidates(toolResults) {
+  const pages = (toolResults || []).filter(item => item.tool === 'list_detections' && item.result && Array.isArray(item.result.items));
+  const candidates = pages.flatMap(item => item.result.items).filter(item => item && item.id);
+  const unique = new Map();
+  candidates.forEach(item => { if (!unique.has(String(item.id))) unique.set(String(item.id), item); });
+  const groups = new Map();
+  Array.from(unique.values()).forEach(item => {
+    const key = String(item.class_index ?? 'unknown');
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(item);
+  });
+  const selected = [];
+  const cursors = new Map();
+  while (selected.length < 100) {
+    let added = false;
+    for (const [key, items] of groups.entries()) {
+      const index = cursors.get(key) || 0;
+      if (index < items.length && selected.length < 100) {
+        const item = items[index];
+        selected.push({
+          id: String(item.id), class_index: Number(item.class_index),
+          class_name: String(item.class_name || ''), confidence: Number(item.confidence || 0)
+        });
+        cursors.set(key, index + 1); added = true;
+      }
+    }
+    if (!added) break;
+  }
+  return {selected, totalCandidates: unique.size, hasMore: pages.some(item => item.result.has_more)};
+}
+async function sendVLMChat() {
+  const input = $('vlmChatInput'), content = input.value.trim();
+  if (!content) return;
+  if (!D.jobId || !D.runId) { toast('Load a completed inference run before using VLM Review.', 'warn'); return; }
+  const button = $('btnVlmSend'); button.disabled = true; input.value = '';
+  await loadVLMConversation();
+  addAIChatMessage('user', content, false, 'vlmTranscript');
+  $('vlmStatus').textContent = 'Checking the project pattern library and detection candidates…';
+  try {
+    const scopedContent = 'Current completed inference job ID: ' + D.jobId + '. Current run ID: ' + D.runId +
+      '. Use only this run unless I explicitly name another job.\n\n' + content;
+    const first = await post('/api/v1/train/ai/chat', {
+      conversation_id: vlmConversationId, messages: [{role:'user',content:scopedContent}],
+      attachment_ids: [], ui_context: {active_tab:'detection'}
+    });
+    const showResult = (result, labelPrefix = '') => {
+      const reply = result.reply || '';
+      if (reply) addAIChatMessage('assistant', labelPrefix + reply, false, 'vlmTranscript');
+      for (const item of (result.tool_results || [])) {
+        addAIChatMessage('assistant', formatVLMToolResult(item), !!item.error, 'vlmTranscript');
+      }
+      for (const action of (result.pending_actions || [])) addCopilotAction(action, result.conversation_id, 'vlmTranscript');
+    };
+    showResult(first);
+    const candidates = chooseVLMComparisonCandidates(first.tool_results || []);
+    let final = first;
+    if (candidates.selected.length) {
+      $('vlmStatus').textContent = 'Comparing ' + candidates.selected.length + ' representative crops across issue classes (maximum 100 per pass)…';
+      const patterns = (first.tool_results || []).find(item => item.tool === 'list_visual_patterns' && item.result);
+      const patternSummary = patterns && patterns.result && Array.isArray(patterns.result.patterns)
+        ? patterns.result.patterns.map(item => ({
+            pattern_id: item.pattern_id, name: item.name,
+            description: item.description, target_class_index: item.target_class_index
+          })) : [];
+      const followup = 'VLM_AUTOFOLLOWUP: The previous read-only tools returned these candidate detections from the current run. ' +
+        'Choose a visual comparison using these exact IDs and inspect them now. Do not call list_detections again in this follow-up. ' +
+        'Compare across the source classes, and use a saved pattern_id only when it matches my instruction. ' +
+        'Call analyze_detection_patterns with no more than 100 of these exact IDs. Keep uncertain detections separate. ' +
+        'Original operator instruction: ' + content +
+        '\nCandidate records: ' + JSON.stringify(candidates.selected) +
+        '\nSaved project patterns: ' + JSON.stringify(patternSummary) +
+        '\nCandidate page size: ' + candidates.totalCandidates +
+        (candidates.hasMore ? '. More detections exist; do not claim the whole run was searched.' : '.');
+      vlmChatHistory.push({role:'user',content:followup});
+      final = await post('/api/v1/train/ai/chat', {
+        conversation_id: vlmConversationId, messages: [{role:'user',content:followup}],
+        attachment_ids: [], ui_context: {active_tab:'detection'}
+      });
+      showResult(final, '');
+    }
+    $('vlmStatus').textContent = final.fallback_used ?
+      'VLM review completed using fallback provider ' + final.provider + '.' :
+      'VLM review response received from ' + (final.provider || first.provider || 'configured provider') + '.';
+  } catch (error) {
+    addAIChatMessage('assistant', error.message, true, 'vlmTranscript');
+    $('vlmStatus').textContent = 'VLM review failed. No detections were changed.';
+  } finally { button.disabled = false; input.focus(); }
+}
+
+$('vlmChatInput').addEventListener('keydown', event => {
+  if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); sendVLMChat(); }
+});
+
 async function sendAIChat() {
   const input = $('aiChatInput'), content = input.value.trim();
   if (!content) return;
@@ -3849,6 +4235,178 @@ async function requestAIRecommendation() {
   } catch (error) { $('aiRecommendationResult').innerHTML = '<div class="banner warn">'+esc(error.message)+'</div>'; $('btnAiStartRecommended').hidden = true; }
   finally { updateAIRecommendationState(); }
 }
+let aiExperimentPlan = null;
+let aiExperimentCompare = null;
+
+function renderAIExperimentPlan(plan) {
+  const host = $('aiExperimentPlanResult');
+  host.replaceChildren();
+  $('aiExperimentCount').textContent = String((plan.experiments || []).length);
+  const intro = document.createElement('p');
+  intro.textContent = plan.rationale || 'The AI advisor prepared these bounded training candidates.';
+  host.appendChild(intro);
+  (plan.experiments || []).forEach(candidate => {
+    const card = document.createElement('div');
+    card.className = 'cardx';
+    card.style.margin = '7px 0';
+    const title = document.createElement('div');
+    title.className = 'row';
+    const name = document.createElement('b'); name.textContent = candidate.name;
+    const config = candidate.configuration || {};
+    const meta = document.createElement('span');
+    meta.className = 'sp hint';
+    meta.textContent = Number(config.epochs) + ' epochs · batch ' + Number(config.batch) +
+      ' · ' + Number(config.imgsz_h) + ' × ' + Number(config.imgsz_w);
+    title.append(name, meta); card.appendChild(title);
+    const detail = document.createElement('details');
+    const summary = document.createElement('summary'); summary.textContent = 'Why this configuration';
+    const reason = document.createElement('p'); reason.className = 'hint'; reason.textContent = candidate.rationale || '';
+    detail.append(summary, reason); card.appendChild(detail);
+    const action = document.createElement('button');
+    action.className = 'btn primary sm'; action.textContent = 'Review & start this run';
+    action.addEventListener('click', () => startAIExperimentCandidate(candidate, action));
+    card.appendChild(action);
+    host.appendChild(card);
+  });
+  $('aiExperimentPlanDetails').hidden = false;
+  $('aiExperimentPlanDetails').open = true;
+}
+async function planAIExperiments() {
+  const button = $('btnAiPlanExperiments');
+  const parent = String((preparedDataset && preparedDataset.source_parent) || $('datasetParent').value || '').trim();
+  if (!parent || !preparedDataset) { toast('Select and scan the original dataset parent folder first.', 'warn'); return; }
+  if ($('includeReviewedMissedIssues').checked) {
+    toast('Disable Reviewed Missed Issues for this experiment plan; that separate training-only source is not yet included in the plan fingerprint.', 'warn', 8000);
+    return;
+  }
+  button.disabled = true;
+  $('aiExperimentPlanDetails').hidden = true;
+  $('aiRecommendationResult').textContent = 'Preparing a bounded set of training configurations from aggregate dataset information…';
+  try {
+    if (!aiIntegrationStatus) await loadIntegrationStatus();
+    const [height, width] = ($('tileProfile').value || '512x640').split('x').map(Number);
+    const training = SET.TRAINING || {};
+    const response = await post('/api/v1/train/ai/experiments/plan', {
+      project_id: aiIntegrationStatus.ai_chat.default_project_id,
+      dataset_parent: parent,
+      current_config: {
+        epochs: Number(training.Epochs) || 100, batch: Number(training.Batch) || 8,
+        imgsz_h: height, imgsz_w: width
+      },
+      validation_fraction: Number($('valFraction').value) || 0.2,
+      split_seed: Math.max(0, Number(training.Seed) || 42),
+      split_strategy: $('splitStrategy').value || 'image',
+      include_reviewed_missed_issues: false
+    });
+    aiExperimentPlan = response;
+    renderAIExperimentPlan(response);
+    $('aiRecommendationResult').textContent = 'Experiment plan ready. Each candidate requires its own approval before it can start.';
+    toast('AI experiment plan created', 'ok');
+  } catch (error) {
+    $('aiRecommendationResult').textContent = 'Could not prepare an experiment plan: ' + error.message;
+  } finally { updateAIRecommendationState(); }
+}
+async function startAIExperimentCandidate(candidate, button) {
+  const config = candidate.configuration || {};
+  const accepted = confirm(
+    'Start this AI-planned experiment?\n\n' + candidate.name + '\n' +
+    Number(config.epochs) + ' epochs · batch ' + Number(config.batch) + '\n' +
+    Number(config.imgsz_h) + ' × ' + Number(config.imgsz_w) + '\n\n' +
+    'This starts training only. It will not deploy or promote a model.'
+  );
+  if (!accepted) return;
+  button.disabled = true; button.textContent = 'Starting…';
+  try {
+    const result = await post('/api/v1/train/ai/start', {
+      recommendation_id: candidate.recommendation_id, confirmed: true
+    });
+    button.textContent = 'Queued · ' + String(result.job_id || '').slice(0, 8);
+    $('aiRecommendationResult').textContent = 'Training job queued: ' + (result.job_id || 'accepted') + '.';
+    toast('Approved AI experiment queued', 'ok');
+    await loadExperimentJobOptions();
+    showTab('training');
+    if (result.job_id && typeof monitorTrainingJob === 'function') monitorTrainingJob(result.job_id).catch(() => {});
+  } catch (error) {
+    button.disabled = false; button.textContent = 'Review & start this run';
+    $('aiRecommendationResult').textContent = 'The experiment could not start: ' + error.message;
+  }
+}
+async function loadExperimentJobOptions() {
+  const select = $('aiExperimentJobSelect');
+  if (!select) return;
+  try {
+    if (!aiIntegrationStatus) await loadIntegrationStatus();
+    const projectId = aiIntegrationStatus && aiIntegrationStatus.ai_chat && aiIntegrationStatus.ai_chat.default_project_id;
+    if (!projectId) throw new Error('The default project is unavailable.');
+    const jobs = await api('/api/v1/projects/' + encodeURIComponent(projectId) + '/jobs');
+    const eligible = (jobs || []).filter(item =>
+      item.kind === 'training' && item.status === 'completed' &&
+      item.request && item.request.prepared_dataset_summary &&
+      item.request.prepared_dataset_summary.ai_experiment_context
+    );
+    select.replaceChildren();
+    eligible.slice(0, 50).forEach(item => {
+      const option = document.createElement('option');
+      option.value = item.id;
+      option.textContent = (item.id || '').slice(0, 8) + ' · ' + (item.message || 'Completed experiment');
+      select.appendChild(option);
+    });
+    if (!eligible.length) {
+      const option = document.createElement('option');
+      option.disabled = true; option.textContent = 'No completed AI-planned runs yet';
+      select.appendChild(option);
+    }
+    $('btnCompareAIExperiments').disabled = eligible.length < 2;
+  } catch (error) {
+    select.replaceChildren();
+    const option = document.createElement('option'); option.disabled = true; option.textContent = error.message;
+    select.appendChild(option); $('btnCompareAIExperiments').disabled = true;
+  }
+}
+async function compareAIExperiments() {
+  const jobIds = Array.from($('aiExperimentJobSelect').selectedOptions).map(item => item.value);
+  if (jobIds.length < 2 || jobIds.length > 12) {
+    toast('Select between two and twelve completed experiment runs.', 'warn'); return;
+  }
+  const button = $('btnCompareAIExperiments'); button.disabled = true;
+  $('aiExperimentCompareResult').textContent = 'Verifying dataset fingerprints, validation metrics and model checksums…';
+  try {
+    const comparison = await post('/api/v1/train/ai/experiments/compare', {job_ids: jobIds});
+    aiExperimentCompare = comparison;
+    const table = document.createElement('table');
+    const thead = document.createElement('thead'), headRow = document.createElement('tr');
+    ['Run', 'mAP50–95', 'mAP50', 'Precision', 'Recall'].forEach(label => {
+      const cell = document.createElement('th'); cell.textContent = label; headRow.appendChild(cell);
+    });
+    thead.appendChild(headRow); table.appendChild(thead);
+    const tbody = document.createElement('tbody');
+    (comparison.ranking || []).forEach((item, index) => {
+      const row = document.createElement('tr');
+      const values = [
+        (index === 0 ? 'Recommended · ' : '') + String(item.job_id || '').slice(0, 8),
+        item.metrics.map50_95, item.metrics.map50, item.metrics.precision, item.metrics.recall
+      ];
+      values.forEach(value => { const cell = document.createElement('td'); cell.textContent =
+        typeof value === 'number' ? value.toFixed(4) : String(value ?? '—'); row.appendChild(cell); });
+      tbody.appendChild(row);
+    });
+    table.appendChild(tbody);
+    const host = $('aiExperimentCompareResult'); host.replaceChildren(table);
+    const note = document.createElement('p'); note.className = 'hint';
+    note.textContent = 'Validation-based recommendation only. No model was deployed or promoted.';
+    host.appendChild(note);
+  } catch (error) {
+    $('aiExperimentCompareResult').textContent = 'Comparison unavailable: ' + error.message;
+  } finally { button.disabled = false; }
+}
+$('aiExperimentJobSelect').addEventListener('change', () => {
+  const n = $('aiExperimentJobSelect').selectedOptions.length;
+  $('btnCompareAIExperiments').disabled = n < 2 || n > 12;
+});
+$('aiExperimentComparePanel').addEventListener('toggle', () => {
+  if ($('aiExperimentComparePanel').open) loadExperimentJobOptions();
+});
+
 async function startAIRecommendedTraining() {
   if (!aiRecommendation || !confirm('Start training with the AI-suggested settings?\n\nEpochs: '+aiRecommendation.recommendation.epochs+'\nBatch: '+aiRecommendation.recommendation.batch+'\nImage size: '+aiRecommendation.recommendation.imgsz_h+' × '+aiRecommendation.recommendation.imgsz_w)) return;
   try {

@@ -37,6 +37,24 @@ class AITrainingRecommendationRequest(BaseModel):
     current_config: dict[str, Any] = Field(default_factory=dict)
 
 
+class AITrainingExperimentPlanRequest(BaseModel):
+    """Request a bounded set of independently approved training experiments."""
+    project_id: str = Field(min_length=1, max_length=128)
+    data_yaml: str | None = Field(default=None, max_length=4096)
+    dataset_parent: str | None = Field(default=None, max_length=4096)
+    current_config: dict[str, Any] = Field(default_factory=dict)
+    validation_fraction: float = Field(default=0.2, ge=0.05, le=0.5)
+    split_seed: int = Field(default=42, ge=0, le=2147483647)
+    split_strategy: str = Field(default="image", pattern="^(image|source_folder)$")
+    include_reviewed_missed_issues: bool = False
+    previous_comparison: dict[str, Any] | None = None
+
+
+class AITrainingExperimentCompareRequest(BaseModel):
+    """Compare validation evidence from a bounded set of completed training jobs."""
+    job_ids: list[str] = Field(min_length=2, max_length=12)
+
+
 class AITrainingStartRequest(BaseModel):
     """Explicit human approval to start exactly one saved recommendation."""
     recommendation_id: str = Field(min_length=1, max_length=80)

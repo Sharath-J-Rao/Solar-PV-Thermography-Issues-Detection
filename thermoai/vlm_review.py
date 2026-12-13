@@ -1,0 +1,645 @@
+"""Selective VLM review for solar-PV detection crops and approval-bound proposals."""
+from __future__ import annotations
+
+import base64
+import json
+import math
+import os
+import re
+import sqlite3
+import uuid
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from io import BytesIO
+from pathlib import Path
+from typing import Any, Callable
+
+from .filesystem import is_link_or_reparse_point, is_regular_nonsymlink_file
+
+MAX_VLM_DETECTIONS = 100
+MAX_VLM_CROP_BATCH = 16
+MAX_CROP_DIMENSION = 768
+MAX_CROP_BYTES = 450_000
+MAX_VLM_PATTERNS_PER_PROJECT = 100
+MAX_VLM_PATTERN_STORAGE_BYTES = 100 * 1024 * 1024
+
+
+class VLMReviewError(ValueError):
+    """A VLM review request, source image, or provider response is invalid."""
+
+
+@dataclass(frozen=True)
+class CropBounds:
+    left: int
+    top: int
+    right: int
+    bottom: int
+
+    @property
+    def width(self) -> int:
+        return self.right - self.left
+
+    @property
+    def height(self) -> int:
+        return self.bottom - self.top
+
+
+def padded_crop_bounds(
+    polygon: list[list[float]], image_width: int, image_height: int, *,
+    padding_fraction: float = 0.20,
+) -> CropBounds:
+    """Expand an OBB's axis-aligned extent by 20% of width/height on each side."""
+    if image_width < 1 or image_height < 1:
+        raise VLMReviewError("Source image dimensions must be positive.")
+    if not math.isfinite(padding_fraction) or not 0.0 <= padding_fraction <= 1.0:
+        raise VLMReviewError("Crop padding must be between 0 and 100 percent.")
+    points: list[tuple[float, float]] = []
+    for point in polygon:
+        if not isinstance(point, (list, tuple)) or len(point) != 2:
+            raise VLMReviewError("Detection polygon points must contain x and y.")
+        x, y = float(point[0]), float(point[1])
+        if not math.isfinite(x) or not math.isfinite(y):
+            raise VLMReviewError("Detection polygon coordinates must be finite.")
+        points.append((x, y))
+    if len(points) < 3:
+        raise VLMReviewError("Detection polygon must contain at least three points.")
+    min_x, max_x = min(p[0] for p in points), max(p[0] for p in points)
+    min_y, max_y = min(p[1] for p in points), max(p[1] for p in points)
+    width, height = max_x - min_x, max_y - min_y
+    if width <= 0 or height <= 0:
+        raise VLMReviewError("Detection polygon has no measurable area.")
+    pad_x, pad_y = width * padding_fraction, height * padding_fraction
+    bounds = CropBounds(
+        max(0, math.floor(min_x - pad_x)), max(0, math.floor(min_y - pad_y)),
+        min(image_width, math.ceil(max_x + pad_x)), min(image_height, math.ceil(max_y + pad_y)),
+    )
+    if bounds.width < 1 or bounds.height < 1:
+        raise VLMReviewError("Padded detection crop falls outside the source image.")
+    return bounds
+
+
+def _scale_channel(channel: Any) -> Any:
+    import numpy as np
+
+    values = np.asarray(channel, dtype=np.float32)
+    finite = values[np.isfinite(values)]
+    if finite.size == 0:
+        return np.zeros(values.shape, dtype=np.uint8)
+    low, high = np.percentile(finite, [2, 98])
+    if high <= low:
+        low, high = float(finite.min()), float(finite.max())
+    if high <= low:
+        return np.zeros(values.shape, dtype=np.uint8)
+    return np.clip((values - low) * (255.0 / (high - low)), 0, 255).astype(np.uint8)
+
+
+def _read_tiff_crop(path: Path, polygon: list[list[float]]) -> tuple[Any, CropBounds]:
+    try:
+        import numpy as np
+        import rasterio
+        from rasterio.enums import ColorInterp, Resampling
+        from rasterio.windows import Window
+        from PIL import Image
+    except ImportError as exc:
+        raise VLMReviewError("GeoTIFF VLM crops require the raster and image components (rasterio and Pillow).") from exc
+
+    with rasterio.open(path) as dataset:
+        width, height = int(dataset.width), int(dataset.height)
+        bounds = padded_crop_bounds(polygon, width, height)
+        scale = min(1.0, MAX_CROP_DIMENSION / max(bounds.width, bounds.height))
+        out_w, out_h = max(1, round(bounds.width * scale)), max(1, round(bounds.height * scale))
+        window = Window(bounds.left, bounds.top, bounds.width, bounds.height)
+        if dataset.count == 1:
+            band = dataset.read(1, window=window, out_shape=(out_h, out_w), resampling=Resampling.bilinear)
+            try:
+                cmap = dataset.colormap(1)
+            except (ValueError, KeyError):
+                cmap = None
+            if cmap:
+                lut = np.zeros((max(cmap) + 1, 4), dtype=np.uint8)
+                for key, rgba in cmap.items():
+                    if 0 <= int(key) < len(lut):
+                        lut[int(key)] = [int(v) for v in rgba]
+                indexes = np.clip(band.astype(np.int64), 0, len(lut) - 1)
+                rgb = lut[indexes][:, :, :3]
+            else:
+                gray = _scale_channel(band)
+                rgb = np.repeat(gray[:, :, None], 3, axis=2)
+        else:
+            interp = list(dataset.colorinterp)
+            wanted = [ColorInterp.red, ColorInterp.green, ColorInterp.blue]
+            selected = [interp.index(kind) + 1 for kind in wanted if kind in interp]
+            if len(selected) < 3:
+                selected = list(range(1, min(dataset.count, 3) + 1))
+            if len(selected) == 1:
+                band = dataset.read(selected[0], window=window, out_shape=(out_h, out_w),
+                                    resampling=Resampling.bilinear)
+                gray = _scale_channel(band)
+                rgb = np.repeat(gray[:, :, None], 3, axis=2)
+            else:
+                bands = dataset.read(selected[:3], window=window,
+                                     out_shape=(len(selected[:3]), out_h, out_w),
+                                     resampling=Resampling.bilinear)
+                if len(selected) >= 3 and all(dataset.dtypes[index - 1] == "uint8" for index in selected[:3]):
+                    rgb = np.moveaxis(bands, 0, 2).astype(np.uint8)
+                else:
+                    channels = [_scale_channel(channel) for channel in bands]
+                    rgb = np.stack([channels[0], channels[1], channels[2]], axis=2) if len(channels) >= 3 else np.repeat(channels[0][:, :, None], 3, axis=2)
+        return Image.fromarray(rgb, mode="RGB"), bounds
+
+
+def _encode_crop(path: str | Path, geometry: dict[str, Any]) -> tuple[str, CropBounds]:
+    try:
+        from PIL import Image
+    except ImportError as exc:
+        raise VLMReviewError("VLM image crops require Pillow. Install the application's image components.") from exc
+    source = Path(path).expanduser()
+    if is_link_or_reparse_point(source) or not source.is_file():
+        raise VLMReviewError("A selected detection source image is unavailable or is a linked file.")
+    polygon = geometry.get("polygon")
+    if not isinstance(polygon, list):
+        raise VLMReviewError("Detection source geometry does not contain a polygon.")
+    if source.suffix.casefold() in {".tif", ".tiff", ".btf"}:
+        image, bounds = _read_tiff_crop(source, polygon)
+    else:
+        try:
+            with Image.open(source) as original:
+                bounds = padded_crop_bounds(polygon, original.width, original.height)
+                image = original.crop((bounds.left, bounds.top, bounds.right, bounds.bottom))
+                image.thumbnail((MAX_CROP_DIMENSION, MAX_CROP_DIMENSION), Image.Resampling.LANCZOS)
+                image = image.convert("RGB")
+        except (OSError, ValueError, Image.DecompressionBombError) as exc:
+            raise VLMReviewError(f"Could not read a selected detection crop: {exc}") from exc
+    output = BytesIO()
+    image.save(output, format="JPEG", quality=82, optimize=True)
+    payload = output.getvalue()
+    if len(payload) > MAX_CROP_BYTES:
+        output = BytesIO()
+        image.save(output, format="JPEG", quality=68, optimize=True)
+        payload = output.getvalue()
+    if len(payload) > MAX_CROP_BYTES:
+        raise VLMReviewError("A padded detection crop exceeds the VLM image size limit.")
+    uri = "data:image/jpeg;base64," + base64.b64encode(payload).decode("ascii")
+    return uri, bounds
+
+
+def _parse_json_response(raw: str) -> dict[str, Any]:
+    value = str(raw or "").strip()
+    if value.startswith("```"):
+        value = value.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
+    try:
+        parsed = json.loads(value)
+    except json.JSONDecodeError as exc:
+        raise VLMReviewError("VLM returned an invalid structured review response.") from exc
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("items"), list):
+        raise VLMReviewError("VLM response must contain an items array.")
+    return parsed
+
+
+def analyze_detection_patterns(
+    *,
+    job_id: str,
+    detections: list[dict[str, Any]],
+    instruction: str,
+    class_taxonomy: list[dict[str, Any]],
+    provider: Callable[..., dict[str, Any]] | None = None,
+    pattern_memory: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Compare up to 100 selected detections against an optional saved site pattern."""
+    from .ai_provider import chat as default_chat
+
+    prompt = str(instruction or "").strip()
+    if not 1 <= len(prompt) <= 2000:
+        raise VLMReviewError("Describe the visual pattern in 1–2000 characters.")
+    if not isinstance(detections, list) or not 1 <= len(detections) <= MAX_VLM_DETECTIONS:
+        raise VLMReviewError(f"VLM pattern analysis supports 1–{MAX_VLM_DETECTIONS} selected detections per request.")
+    if not isinstance(class_taxonomy, list) or not class_taxonomy:
+        raise VLMReviewError("The canonical issue taxonomy is unavailable.")
+
+    taxonomy_by_name: dict[str, dict[str, Any]] = {}
+    for item in class_taxonomy:
+        if isinstance(item, dict) and item.get("name"):
+            taxonomy_by_name[str(item["name"]).casefold()] = item
+            if item.get("display_name"):
+                taxonomy_by_name[str(item["display_name"]).casefold()] = item
+
+    reference_memory = pattern_memory if isinstance(pattern_memory, dict) else None
+    reference_examples = reference_memory.get("examples", []) if reference_memory else []
+    if not isinstance(reference_examples, list) or len(reference_examples) > 8:
+        raise VLMReviewError("Saved visual pattern reference set is invalid.")
+    reference_examples = [item for item in reference_examples if isinstance(item, dict) and item.get("image_url")]
+    crop_metadata: dict[str, dict[str, Any]] = {}
+    prepared: list[tuple[str, str]] = []
+    for item in detections:
+        detection_id = str(item.get("id") or "").strip()
+        if not detection_id or detection_id in crop_metadata:
+            raise VLMReviewError("Selected detections must have unique IDs.")
+        geometry = item.get("geometry") if isinstance(item.get("geometry"), dict) else {}
+        data_uri, bounds = _encode_crop(item.get("asset_path") or "", geometry)
+        try:
+            current_index = int(item.get("class_index", item.get("model_index", -1)))
+            current_confidence = float(item.get("confidence") or 0.0)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise VLMReviewError("Selected detection metadata contains an invalid class or confidence.") from exc
+        if not math.isfinite(current_confidence):
+            current_confidence = 0.0
+        crop_metadata[detection_id] = {
+            "current_class_index": current_index,
+            "current_class_name": str(item.get("class_name") or ""),
+            "current_confidence": min(1.0, max(0.0, current_confidence)),
+            "crop_bounds": [bounds.left, bounds.top, bounds.right, bounds.bottom],
+        }
+        prepared.append((detection_id, data_uri))
+
+    caller = provider or default_chat
+    raw_findings: list[dict[str, Any]] = []
+    system = {"role": "system", "content": (
+        "You are a careful vision-language reviewer for solar PV thermal inspection. Analyse only the "
+        "provided padded detection crops. Be conservative and do not claim electrical root cause or safety."
+    )}
+    for offset in range(0, len(prepared), MAX_VLM_CROP_BATCH):
+        batch = prepared[offset:offset + MAX_VLM_CROP_BATCH]
+        content: list[dict[str, Any]] = [{
+            "type": "text",
+            "text": (
+                "Compare these solar-PV thermal detection crops against the operator's visual pattern description. "
+                "Each crop has an exact detection ID. Distinguish evidence from inference. Do not invent IDs, "
+                "measurements or classes. A suggested class must exactly match a canonical class name or display name. "
+                "Mark uncertain when evidence is weak. Each crop has 20% padding on every side of the original "
+                "detection box, clipped at image edges. Return ONLY JSON shaped as "
+                "{\"items\":[{\"detection_id\":string,\"matches_pattern\":boolean,"
+                "\"pattern\":string,\"suggested_class\":string|null,\"confidence\":number,"
+                "\"uncertain\":boolean,\"explanation\":string}]}. Return exactly one result per crop. "
+                "Do not suggest a class change just because detections share the same source class. "
+                + ("Compare candidate crops against the saved site pattern shown as REFERENCE examples. "
+                   "Reference pattern name: " + str(reference_memory.get("name")) + ". Description: "
+                   + str(reference_memory.get("description")) + ". If a target class is recorded, use that "
+                   "canonical target class only when the crop visibly matches the reference pattern. "
+                   if reference_memory else "")
+                + f"\nOperator instruction: {prompt}\nInference job: {job_id}"
+                f"\nCanonical issue taxonomy: {json.dumps(class_taxonomy, ensure_ascii=False)}"
+            ),
+        }]
+        for ref_index, example in enumerate(reference_examples, start=1):
+            content.append({"type": "text", "text": (
+                f"REFERENCE PATTERN EXAMPLE {ref_index}: saved class "
+                f"{example.get('source_class_name')}; bounds {example.get('crop_bounds')}."
+            )})
+            content.append({"type": "image_url", "image_url": {"url": str(example["image_url"])}})
+        for detection_id, data_uri in batch:
+            current = crop_metadata[detection_id]
+            content.append({"type": "text", "text": (
+                f"Detection ID: {detection_id}; current class: {current['current_class_name']}; "
+                f"YOLO confidence: {current['current_confidence']:.4f}. Crop follows."
+            )})
+            content.append({"type": "image_url", "image_url": {"url": data_uri}})
+        response = caller(
+            [system, {"role": "user", "content": content}],
+            max_tokens=2400, temperature=0.1,
+        )
+        parsed = _parse_json_response(str(response.get("content") or ""))
+        raw_findings.extend(item for item in parsed["items"] if isinstance(item, dict))
+
+    allowed_ids = set(crop_metadata)
+    seen: set[str] = set()
+    findings: list[dict[str, Any]] = []
+    for raw in raw_findings:
+        detection_id = str(raw.get("detection_id") or "")
+        if detection_id not in allowed_ids or detection_id in seen:
+            continue
+        seen.add(detection_id)
+        try:
+            confidence = float(raw.get("confidence", 0.0))
+        except (TypeError, ValueError):
+            confidence = 0.0
+        confidence = min(1.0, max(0.0, confidence)) if math.isfinite(confidence) else 0.0
+        suggested_name = str(raw.get("suggested_class") or "").strip()
+        suggested = taxonomy_by_name.get(suggested_name.casefold())
+        current = crop_metadata[detection_id]
+        matches = raw.get("matches_pattern") is True
+        uncertain = raw.get("uncertain") is True or confidence < 0.70 or bool(suggested_name and suggested is None)
+        target = None
+        if suggested is not None and matches and not uncertain:
+            target = {
+                "class_index": int(suggested["model_index"]),
+                "class_id": int(suggested["class_id"]),
+                "class_name": str(suggested["name"]),
+                "display_name": str(suggested["display_name"]),
+            }
+        findings.append({
+            "detection_id": detection_id,
+            "current_class_index": current["current_class_index"],
+            "current_class_name": current["current_class_name"],
+            "current_confidence": current["current_confidence"],
+            "matches_pattern": matches, "pattern": str(raw.get("pattern") or "")[:240],
+            "suggested_class": target, "confidence": confidence, "uncertain": uncertain,
+            "explanation": str(raw.get("explanation") or "")[:600],
+            "crop_bounds": current["crop_bounds"],
+        })
+    for detection_id, current in crop_metadata.items():
+        if detection_id not in seen:
+            findings.append({
+                "detection_id": detection_id, "current_class_index": current["current_class_index"],
+                "current_class_name": current["current_class_name"], "current_confidence": current["current_confidence"],
+                "matches_pattern": False, "pattern": "", "suggested_class": None,
+                "confidence": 0.0, "uncertain": True,
+                "explanation": "The VLM did not return an assessment for this crop.",
+                "crop_bounds": current["crop_bounds"],
+            })
+    matches_count = sum(1 for item in findings if item["matches_pattern"] and not item["uncertain"])
+    uncertain_count = sum(1 for item in findings if item["uncertain"])
+    changes = [
+        {
+            "detection_id": item["detection_id"],
+            "class_index": item["suggested_class"]["class_index"],
+            "expected_class_index": item["current_class_index"],
+        }
+        for item in findings
+        if item["matches_pattern"] and not item["uncertain"] and item["suggested_class"]
+        and item["suggested_class"]["class_index"] != item["current_class_index"]
+    ]
+    return {
+        "job_id": job_id, "instruction": prompt, "padding_fraction": 0.20,
+        "pattern_id": reference_memory.get("pattern_id") if reference_memory else None,
+        "pattern_name": reference_memory.get("name") if reference_memory else None,
+        "analysed_count": len(findings), "matches_count": matches_count,
+        "uncertain_count": uncertain_count, "suggested_change_count": len(changes),
+        "provider_batch_count": math.ceil(len(prepared) / MAX_VLM_CROP_BATCH),
+        "findings": findings, "suggested_changes": changes, "read_only": True,
+    }
+
+
+class VLMReviewLedger:
+    """Short-lived, conversation-bound source of truth for VLM-approved candidate changes."""
+
+    def __init__(self, path: str | Path, *, ttl_seconds: int = 1800):
+        self.path = Path(path).expanduser().absolute()
+        if is_link_or_reparse_point(self.path):
+            raise RuntimeError("VLM proposal ledger cannot be a linked file.")
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if self.path.exists() and not is_regular_nonsymlink_file(self.path):
+            raise RuntimeError("VLM proposal ledger must be a regular file.")
+        if not 60 <= int(ttl_seconds) <= 7200:
+            raise ValueError("VLM proposal lifetime must be between 1 and 120 minutes.")
+        self.ttl_seconds = int(ttl_seconds)
+        with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("""CREATE TABLE IF NOT EXISTS proposals(
+                proposal_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, job_id TEXT NOT NULL,
+                changes_json TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL,
+                consumed_at TEXT
+            )""")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_vlm_proposals_expiry ON proposals(expires_at)")
+            conn.execute("""CREATE TABLE IF NOT EXISTS visual_patterns(
+                pattern_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, name TEXT NOT NULL,
+                description TEXT NOT NULL, target_class_index INTEGER, target_class_name TEXT,
+                source_job_id TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                UNIQUE(project_id,name)
+            )""")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_visual_patterns_project ON visual_patterns(project_id,updated_at)")
+            conn.execute("""CREATE TABLE IF NOT EXISTS visual_pattern_examples(
+                example_id TEXT PRIMARY KEY, pattern_id TEXT NOT NULL REFERENCES visual_patterns(pattern_id) ON DELETE CASCADE,
+                source_detection_id TEXT, source_class_index INTEGER NOT NULL, source_class_name TEXT NOT NULL,
+                crop_bounds_json TEXT NOT NULL, crop_jpeg BLOB NOT NULL, created_at TEXT NOT NULL
+            )""")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_visual_pattern_examples_pattern ON visual_pattern_examples(pattern_id,created_at)")
+        if os.name != "nt":
+            try:
+                os.chmod(self.path, 0o600)
+            except OSError:
+                pass
+
+    @contextmanager
+    def _connect(self):
+        if is_link_or_reparse_point(self.path) or (self.path.exists() and not is_regular_nonsymlink_file(self.path)):
+            raise RuntimeError("VLM proposal ledger path changed to a linked or non-regular file.")
+        conn = sqlite3.connect(self.path, timeout=10.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=10000")
+        try:
+            yield conn
+            if conn.in_transaction:
+                conn.commit()
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def create(self, *, conversation_id: str, job_id: str, changes: list[dict[str, Any]]) -> str | None:
+        if not re.fullmatch(r"[0-9a-f-]{36}", str(conversation_id), flags=re.IGNORECASE):
+            raise VLMReviewError("A saved Co-Pilot conversation is required for VLM proposals.")
+        if not job_id or not isinstance(changes, list) or not changes:
+            return None
+        clean: dict[str, int] = {}
+        for item in changes:
+            if not isinstance(item, dict):
+                raise VLMReviewError("VLM suggested-change list is invalid.")
+            detection_id = str(item.get("detection_id") or "")
+            class_index = item.get("class_index")
+            expected_class_index = item.get("expected_class_index")
+            if (not detection_id or isinstance(class_index, bool) or not isinstance(class_index, int)
+                    or not 0 <= class_index <= 40
+                    or isinstance(expected_class_index, bool) or not isinstance(expected_class_index, int)
+                    or not 0 <= expected_class_index <= 40):
+                raise VLMReviewError("VLM suggested-change entry is invalid.")
+            if detection_id in clean:
+                raise VLMReviewError("VLM suggested-change list contains duplicate detection IDs.")
+            clean[detection_id] = {
+                "class_index": class_index, "expected_class_index": expected_class_index,
+            }
+        proposal_id = uuid.uuid4().hex
+        now = datetime.now(timezone.utc)
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("DELETE FROM proposals WHERE expires_at<=?", (now.isoformat(timespec="seconds"),))
+            conn.execute(
+                "INSERT INTO proposals(proposal_id,conversation_id,job_id,changes_json,created_at,expires_at) VALUES(?,?,?,?,?,?)",
+                (proposal_id, str(conversation_id), str(job_id),
+                 json.dumps(clean, sort_keys=True, separators=(",", ":")),
+                 now.isoformat(timespec="seconds"),
+                 (now + timedelta(seconds=self.ttl_seconds)).isoformat(timespec="seconds")),
+            )
+        return proposal_id
+
+
+    def save_pattern(
+        self, *, project_id: str, job_id: str, name: str, description: str,
+        target_class_index: int | None, target_class_name: str | None,
+        detections: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Persist operator-approved reference crops in the project-scoped visual pattern library."""
+        clean_project = str(project_id or "").strip()
+        clean_job = str(job_id or "").strip()
+        clean_name = str(name or "").strip()
+        clean_description = str(description or "").strip()
+        if not clean_project or len(clean_project) > 128 or not clean_job or len(clean_job) > 128:
+            raise VLMReviewError("A valid project and completed inference job are required.")
+        if not 2 <= len(clean_name) <= 100 or len(clean_description) < 8 or len(clean_description) > 2000:
+            raise VLMReviewError("Pattern name must be 2–100 characters and description 8–2000 characters.")
+        if not isinstance(detections, list) or not 1 <= len(detections) <= 8:
+            raise VLMReviewError("Save between 1 and 8 representative detection crops per pattern.")
+        if target_class_index is not None and (
+            isinstance(target_class_index, bool) or not isinstance(target_class_index, int)
+            or not 0 <= target_class_index <= 40
+        ):
+            raise VLMReviewError("The pattern target class is outside the canonical 41-class taxonomy.")
+        examples: list[dict[str, Any]] = []
+        unique: set[str] = set()
+        for item in detections:
+            detection_id = str(item.get("id") or "").strip()
+            if not detection_id or detection_id in unique:
+                raise VLMReviewError("Pattern reference detections must have unique IDs.")
+            unique.add(detection_id)
+            geometry = item.get("geometry") if isinstance(item.get("geometry"), dict) else {}
+            data_uri, bounds = _encode_crop(item.get("asset_path") or "", geometry)
+            try:
+                encoded = data_uri.split(",", 1)[1]
+                crop_bytes = base64.b64decode(encoded, validate=True)
+                class_index = int(item.get("class_index", item.get("model_index", -1)))
+            except (IndexError, ValueError, TypeError) as exc:
+                raise VLMReviewError("A pattern reference detection has invalid crop or class metadata.") from exc
+            if not 0 <= class_index <= 40:
+                raise VLMReviewError("A pattern reference source class is outside the canonical taxonomy.")
+            examples.append({
+                "detection_id": detection_id, "class_index": class_index,
+                "class_name": str(item.get("class_name") or f"class_{class_index}"),
+                "crop_bounds": [bounds.left, bounds.top, bounds.right, bounds.bottom],
+                "crop_jpeg": crop_bytes,
+            })
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        pattern_id = uuid.uuid4().hex
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                "SELECT pattern_id FROM visual_patterns WHERE project_id=? AND lower(name)=lower(?)",
+                (clean_project, clean_name),
+            ).fetchone()
+            if existing:
+                pattern_id = str(existing["pattern_id"])
+                conn.execute("DELETE FROM visual_pattern_examples WHERE pattern_id=?", (pattern_id,))
+                conn.execute(
+                    "UPDATE visual_patterns SET description=?,target_class_index=?,target_class_name=?,"
+                    "source_job_id=?,updated_at=? WHERE pattern_id=?",
+                    (clean_description, target_class_index, target_class_name, clean_job, now, pattern_id),
+                )
+            else:
+                pattern_count = conn.execute(
+                    "SELECT COUNT(*) AS n FROM visual_patterns WHERE project_id=?", (clean_project,)
+                ).fetchone()["n"]
+                if int(pattern_count or 0) >= MAX_VLM_PATTERNS_PER_PROJECT:
+                    raise VLMReviewError(
+                        f"This project has reached the limit of {MAX_VLM_PATTERNS_PER_PROJECT} saved visual patterns."
+                    )
+                conn.execute(
+                    "INSERT INTO visual_patterns(pattern_id,project_id,name,description,target_class_index,"
+                    "target_class_name,source_job_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                    (pattern_id, clean_project, clean_name, clean_description, target_class_index,
+                     target_class_name, clean_job, now, now),
+                )
+            current_bytes = conn.execute(
+                "SELECT COALESCE(SUM(length(e.crop_jpeg)),0) AS n FROM visual_pattern_examples e "
+                "JOIN visual_patterns p ON p.pattern_id=e.pattern_id WHERE p.project_id=?",
+                (clean_project,),
+            ).fetchone()["n"]
+            proposed_bytes = sum(len(example["crop_jpeg"]) for example in examples)
+            if int(current_bytes or 0) + proposed_bytes > MAX_VLM_PATTERN_STORAGE_BYTES:
+                raise VLMReviewError(
+                    "The project's saved visual pattern library has reached its 100 MiB storage limit. "
+                    "Remove older references before saving another pattern."
+                )
+            for example in examples:
+                conn.execute(
+                    "INSERT INTO visual_pattern_examples(example_id,pattern_id,source_detection_id,source_class_index,"
+                    "source_class_name,crop_bounds_json,crop_jpeg,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                    (uuid.uuid4().hex, pattern_id, example["detection_id"], example["class_index"],
+                     example["class_name"], json.dumps(example["crop_bounds"]), example["crop_jpeg"], now),
+                )
+        return {
+            "pattern_id": pattern_id, "project_id": clean_project, "name": clean_name,
+            "description": clean_description, "target_class_index": target_class_index,
+            "target_class_name": target_class_name, "example_count": len(examples),
+            "source_job_id": clean_job, "updated_at": now,
+        }
+
+    def list_patterns(self, project_id: str, *, limit: int = 50) -> list[dict[str, Any]]:
+        """Return metadata only; crop bytes are disclosed only to an explicit VLM comparison."""
+        if not str(project_id or "").strip():
+            raise VLMReviewError("A project ID is required for the site pattern library.")
+        page_limit = max(1, min(100, int(limit)))
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT p.*,COUNT(e.example_id) AS example_count FROM visual_patterns p "
+                "LEFT JOIN visual_pattern_examples e ON e.pattern_id=p.pattern_id "
+                "WHERE p.project_id=? GROUP BY p.pattern_id ORDER BY p.updated_at DESC LIMIT ?",
+                (str(project_id), page_limit),
+            ).fetchall()
+        return [{
+            "pattern_id": row["pattern_id"], "project_id": row["project_id"],
+            "name": row["name"], "description": row["description"],
+            "target_class_index": row["target_class_index"], "target_class_name": row["target_class_name"],
+            "source_job_id": row["source_job_id"], "example_count": int(row["example_count"]),
+            "created_at": row["created_at"], "updated_at": row["updated_at"],
+        } for row in rows]
+
+    def get_pattern(self, project_id: str, pattern_id: str) -> dict[str, Any] | None:
+        """Load one project-bound reference pattern and its bounded JPEG crops."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM visual_patterns WHERE project_id=? AND pattern_id=?",
+                (str(project_id), str(pattern_id)),
+            ).fetchone()
+            if row is None:
+                return None
+            examples = conn.execute(
+                "SELECT source_class_index,source_class_name,crop_bounds_json,crop_jpeg "
+                "FROM visual_pattern_examples WHERE pattern_id=? ORDER BY created_at,example_id LIMIT 8",
+                (str(pattern_id),),
+            ).fetchall()
+        return {
+            "pattern_id": row["pattern_id"], "project_id": row["project_id"],
+            "name": row["name"], "description": row["description"],
+            "target_class_index": row["target_class_index"], "target_class_name": row["target_class_name"],
+            "source_job_id": row["source_job_id"],
+            "examples": [{
+                "source_class_index": int(item["source_class_index"]),
+                "source_class_name": str(item["source_class_name"]),
+                "crop_bounds": json.loads(item["crop_bounds_json"]),
+                "image_url": "data:image/jpeg;base64," + base64.b64encode(item["crop_jpeg"]).decode("ascii"),
+            } for item in examples],
+        }
+
+    def validate(self, proposal_id: str, *, conversation_id: str, job_id: str,
+                 changes: list[dict[str, Any]], consume: bool = False) -> None:
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with self._connect() as conn:
+            if consume:
+                conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM proposals WHERE proposal_id=? AND conversation_id=? AND job_id=? "
+                "AND expires_at>? AND consumed_at IS NULL",
+                (str(proposal_id), str(conversation_id), str(job_id), now),
+            ).fetchone()
+            if row is None:
+                raise VLMReviewError("The VLM proposal is missing, expired, already used, or belongs to another conversation/job.")
+            allowed = json.loads(row["changes_json"])
+            if not isinstance(changes, list) or not changes or len(changes) > len(allowed):
+                raise VLMReviewError("Batch changes do not match the saved VLM proposal.")
+            used: set[str] = set()
+            for item in changes:
+                if not isinstance(item, dict):
+                    raise VLMReviewError("Batch changes do not match the saved VLM proposal.")
+                detection_id = str(item.get("detection_id") or "")
+                class_index = item.get("class_index")
+                expected_class_index = item.get("expected_class_index")
+                expected = allowed.get(detection_id)
+                if (detection_id in used or not isinstance(expected, dict)
+                        or expected.get("class_index") != class_index
+                        or expected.get("expected_class_index") != expected_class_index):
+                    raise VLMReviewError("A batch entry was not proposed by the matching VLM review.")
+                used.add(detection_id)
+            if consume:
+                conn.execute("UPDATE proposals SET consumed_at=? WHERE proposal_id=? AND consumed_at IS NULL",
+                             (now, str(proposal_id)))
