@@ -13,6 +13,8 @@ from typing import Any
 
 from .training import IMAGE_EXTENSIONS, EXCLUDED_DIRS
 
+NEGATIVE_SOURCE_EXTENSIONS = IMAGE_EXTENSIONS | {".btf"}
+
 NEGATIVE_COUNT_CACHE_TTL = timedelta(minutes=10)
 
 NEGATIVE_CATEGORIES = {
@@ -93,7 +95,7 @@ def _raster_preview(path: Path, max_side: int = 1600) -> tuple[str, int, int, bo
 def preview_negative_source(path_value: str) -> dict[str, Any]:
     """Return a display preview and original pixel dimensions for an image or orthomosaic."""
     source = Path(path_value).expanduser().resolve(strict=True)
-    if not source.is_file() or source.suffix.lower() not in IMAGE_EXTENSIONS:
+    if not source.is_file() or source.suffix.lower() not in NEGATIVE_SOURCE_EXTENSIONS:
         raise ValueError(f"Unsupported or missing image: {source}")
     if source.suffix.lower() in {".tif", ".tiff", ".btf"}:
         try:
@@ -250,7 +252,7 @@ class NegativeSampleStore:
         if not 0.0 <= float(overlap) < 0.5:
             raise ValueError("Tile overlap must be between 0% and less than 50%")
         source = Path(source_value).expanduser().resolve(strict=True)
-        if not source.is_file() or source.suffix.lower() not in IMAGE_EXTENSIONS:
+        if not source.is_file() or source.suffix.lower() not in NEGATIVE_SOURCE_EXTENSIONS:
             raise ValueError(f"Unsupported or missing image: {source}")
         x, y, width, height = (int(x), int(y), int(width), int(height))
         output_dir = self.path.parent / "clipped" / category
