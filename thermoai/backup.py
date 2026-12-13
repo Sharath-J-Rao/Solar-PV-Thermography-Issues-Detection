@@ -338,7 +338,7 @@ def create_backup_file(
                                  compresslevel=6, allowZip64=True) as archive:
                 archive.write(manifest_path, "manifest.json")
                 for name, staged in staged_files.items():
-                    archive.write(staged, name)
+                    archive.write(staged, name, compress_type=(zipfile.ZIP_STORED if _EVIDENCE_MEMBER.fullmatch(name) else zipfile.ZIP_DEFLATED))
             if temporary_output.stat().st_size > MAX_ARCHIVE_BYTES:
                 raise BackupError("Created backup exceeds the configured archive size limit.")
             # Apply the same integrity and size rules used during restore.
@@ -472,6 +472,7 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
     rollback_dir.mkdir()
     existed_before = {path: is_regular_nonsymlink_file(path) for path in managed_paths}
     apply_started = False
+    preserve_rollback = False
     try:
         with open_regular_file_verified(archive_file) as archive_stream:
             with zipfile.ZipFile(archive_stream, "r") as archive:
@@ -570,6 +571,7 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
     except Exception as exc:
         if not apply_started:
             raise BackupError(f"Backup restore aborted before replacing application data: {exc}") from exc
+        preserve_rollback = True
         # Close any transient SQLite sidecars before restoring the previous main DB.
         # A WAL belonging to the failed incoming DB must never be replayed over the rollback copy.
         for suffix in ("-wal", "-shm"):
@@ -586,12 +588,14 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
                 os.replace(backup_copy, path)
             elif not existed_before.get(path, False):
                 path.unlink(missing_ok=True)
+        preserve_rollback = False
         if isinstance(exc, BackupError):
             raise
         raise BackupError(f"Backup restore failed and the previous app state was restored: {exc}") from exc
     finally:
         shutil.rmtree(stage_dir, ignore_errors=True)
-        shutil.rmtree(rollback_dir, ignore_errors=True)
+        if not preserve_rollback:
+            shutil.rmtree(rollback_dir, ignore_errors=True)
 
 
 def restore_backup_file(store: SQLiteStore, app_home: str | Path, archive_path: str | Path) -> dict[str, Any]:
