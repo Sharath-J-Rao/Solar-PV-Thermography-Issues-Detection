@@ -1412,7 +1412,7 @@ async function hostedBrowse(kind, title) {
       if (!files.length) return;
       const allowed = new Set(['.tif','.tiff','.btf','.jpg','.jpeg','.png','.geojson','.onnx','.csv','.txt','.xml','.xmp']);
       const selected = files.filter(file => allowed.has('.' + String(file.name).split('.').pop().toLowerCase()));
-      const skipped = files.length - selected.length;
+      let skipped = files.length - selected.length;
       if (!selected.length) { status.textContent = 'No supported files were found in the selection.'; return; }
       const rootNames = new Set(selected.map(file => String(file.webkitRelativePath || file.name).split('/')[0]));
       if (preserveFolders && rootNames.size !== 1) { status.textContent = 'Select one folder at a time so its folder structure remains unambiguous.'; return; }
