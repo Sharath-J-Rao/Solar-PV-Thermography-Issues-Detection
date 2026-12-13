@@ -1464,7 +1464,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             if is_link_or_reparse_point(asset_candidate) or not asset_candidate.is_file():
                 raise ValueError("asset_path must refer to a valid non-symlink image file.")
             poly = _validate_obb_polygon(arguments.get("polygon"))
-            return add_reviewed_missed_issue(job_id, ReviewedMissedIssueRequest(
+            from .routes.detection_actions import save_reviewed_missed_issue
+            return save_reviewed_missed_issue(store, app_home, job_id, ReviewedMissedIssueRequest(
                 asset_path=str(asset_candidate.resolve()), annotation_id="man-" + uuid.uuid4().hex,
                 class_index=int(arguments["class_index"]), polygon=poly,
                 notes=str(arguments.get("notes", "AI-assisted manual detection; user approved."))))
