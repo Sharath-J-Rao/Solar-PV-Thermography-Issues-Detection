@@ -5,7 +5,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from .filesystem import is_link_or_reparse_point
+from .filesystem import is_link_or_reparse_point, is_regular_nonsymlink_file
 
 
 def wait_if_training_paused(
@@ -31,7 +31,9 @@ def wait_if_training_paused(
             return False
         if is_link_or_reparse_point(cancel_path):
             raise RuntimeError("Training cancellation signal became a link or reparse point.")
-        return cancel_path.is_file()
+        if cancel_path.exists() and not is_regular_nonsymlink_file(cancel_path):
+            raise RuntimeError("Training cancellation signal must be a regular file.")
+        return is_regular_nonsymlink_file(cancel_path)
 
     def publish(state: str) -> None:
         if on_state_change is not None:
@@ -58,6 +60,8 @@ def wait_if_training_paused(
             raise RuntimeError("Training pause signal became a link or reparse point.")
         if not pause_path.exists():
             break
+        if not is_regular_nonsymlink_file(pause_path):
+            raise RuntimeError("Training pause signal must be a regular file.")
         if cancelled():
             trainer.stop = True
             publish("cancelling")
