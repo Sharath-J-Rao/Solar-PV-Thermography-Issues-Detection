@@ -3474,12 +3474,14 @@ class SQLiteStore:
         dest.parent.mkdir(parents=True, exist_ok=True)
         with self.maintenance_lock:
             source = self.connect()
-            target = sqlite3.connect(dest)
             try:
-                source.backup(target)
-                target.commit()
+                target = sqlite3.connect(dest)
+                try:
+                    source.backup(target)
+                    target.commit()
+                finally:
+                    target.close()
             finally:
-                target.close()
                 source.close()
             check = sqlite3.connect(dest)
             try:
