@@ -196,3 +196,16 @@ def test_inference_job_identity_fails_with_clear_validation_error(job):
     with pytest.raises(ValueError, match="inference job|project association|run association"):
         _persisted_inference_job_identity(job)
 
+def test_inference_runner_resolves_project_before_optional_image_zip_export():
+    import inspect
+
+    from thermoai.inference_job_runner import InferenceJobRunner
+
+    source = inspect.getsource(InferenceJobRunner.run_detection_job)
+    identity_position = source.index("_persisted_inference_job_identity(existing_job)")
+    optional_zip_position = source.index("if image_detection_assets and raw_source_root is not None:")
+    compaction_position = source.index("compact_inference_result(")
+
+    assert identity_position < optional_zip_position
+    assert identity_position < compaction_position
+
