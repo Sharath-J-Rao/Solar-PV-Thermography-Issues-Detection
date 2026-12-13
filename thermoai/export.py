@@ -290,6 +290,8 @@ def _read_tiff_metadata_with_tifffile(path: Path) -> dict[str, Any]:
         page = tif.pages[0]
         tags = page.tags
 
+        ifd_tag_maps: dict[int, dict[int, Any]] = {}
+
         def read_ifd(offset: Any) -> dict[int, Any]:
             if isinstance(offset, (tuple, list)):
                 offset = offset[0] if offset else 0
@@ -309,17 +311,33 @@ def _read_tiff_metadata_with_tifffile(path: Path) -> dict[str, Any]:
                 if count > 4096:
                     raise ExportError("Embedded TIFF metadata IFD exceeds the safe tag-count limit.")
                 output: dict[int, Any] = {}
+                tag_map: dict[int, Any] = {}
                 first_tag = offset + tiff.offsetsize
                 for index in range(count):
                     tag = tifffile.TiffTag.fromfile(tif, offset=first_tag + index * tiff.tagsize)
                     output[int(tag.code)] = tag.value
+                    tag_map[int(tag.code)] = tag
+                if tag_map:
+                    ifd_tag_maps[offset] = tag_map
                 return output
             finally:
                 stream.seek(original_position)
 
-        def pillow_value(value: Any) -> Any:
+        def pillow_value(value: Any, tag: Any = None) -> Any:
             if isinstance(value, np.generic):
-                return value.item()
+                value = value.item()
+            if tag is not None and tag.dtype_name in {"RATIONAL", "SRATIONAL"}:
+                if isinstance(value, (tuple, list)) and len(value) == 2 and all(
+                    isinstance(item, (int, float, np.integer, np.floating)) for item in value
+                ) and int(tag.count) == 1:
+                    return TiffImagePlugin.IFDRational(value[0], value[1])
+                if isinstance(value, (tuple, list)) and int(tag.count) > 1:
+                    return tuple(
+                        TiffImagePlugin.IFDRational(item[0], item[1])
+                        if isinstance(item, (tuple, list)) and len(item) == 2
+                        else TiffImagePlugin.IFDRational(item)
+                        for item in value
+                    )
             if hasattr(value, "numerator") and hasattr(value, "denominator"):
                 return TiffImagePlugin.IFDRational(int(value.numerator), int(value.denominator))
             if isinstance(value, np.ndarray):
@@ -330,7 +348,8 @@ def _read_tiff_metadata_with_tifffile(path: Path) -> dict[str, Any]:
                 return value
             return str(value)
 
-        main_ifd = {int(tag.code): tag.value for tag in tags.values()}
+        main_tag_map = {int(tag.code): tag for tag in tags.values()}
+        main_ifd = {tag_id: tag.value for tag_id, tag in main_tag_map.items()}
         # Strip physical TIFF storage pointers from the EXIF payload. They describe
         # the source container's byte layout and must not be copied into a JPEG IFD.
         storage_offset_tags = {
@@ -349,16 +368,27 @@ def _read_tiff_metadata_with_tifffile(path: Path) -> dict[str, Any]:
         exif = Image.Exif()
         for tag_id, value in exif_source_ifd.items():
             if tag_id not in {34665, 34853}:
-                exif[tag_id] = pillow_value(value)
+                exif[tag_id] = pillow_value(value, main_tag_map.get(tag_id))
+        exif_tag_map = ifd_tag_maps.get(int(exif_pointer or 0), {})
+        gps_tag_map = ifd_tag_maps.get(int(gps_pointer or 0), {})
+        interop_pointer = exif_ifd.get(40965)
+        interop_tag_map = ifd_tag_maps.get(int(interop_pointer or 0), {})
         nested_exif = {
-            tag_id: pillow_value(value) for tag_id, value in exif_ifd.items() if tag_id != 40965
+            tag_id: pillow_value(value, exif_tag_map.get(tag_id))
+            for tag_id, value in exif_ifd.items() if tag_id != 40965
         }
         if interop_ifd:
-            nested_exif[40965] = {tag_id: pillow_value(value) for tag_id, value in interop_ifd.items()}
+            nested_exif[40965] = {
+                tag_id: pillow_value(value, interop_tag_map.get(tag_id))
+                for tag_id, value in interop_ifd.items()
+            }
         if nested_exif:
             exif[34665] = nested_exif
         if gps_ifd:
-            exif[34853] = {tag_id: pillow_value(value) for tag_id, value in gps_ifd.items()}
+            exif[34853] = {
+                tag_id: pillow_value(value, gps_tag_map.get(tag_id))
+                for tag_id, value in gps_ifd.items()
+            }
         try:
             exif_bytes = exif.tobytes() if exif else b""
             normalized = Image.Exif()
