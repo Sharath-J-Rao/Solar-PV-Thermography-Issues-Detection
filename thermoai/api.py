@@ -2050,16 +2050,20 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         # directly by run_training_worker.py without constructing this app.
         from .training_job_runner import execute_training_job
 
+        from .training_worker_service import TrainingWorkerContext
+        from .training_worker_services import TrainingWorkerServices
+
+        worker_context = TrainingWorkerContext.model_validate(app.state.training_worker_context or {})
+        worker_services = TrainingWorkerServices(
+            context=worker_context, app_home=app_home, store=store, settings=settings,
+        )
+        # Preserve the worker-mode lock and current snapshot identity while routing
+        # through the same explicit service contract used by run_training_worker.py.
+        worker_services.training_run_lock = app.state.training_run_lock
+        worker_services.active_training_job_id = app.state.active_training_job_id
         return execute_training_job(
             request,
-            host=app,
-            app_home=app_home,
-            settings=settings,
-            store=store,
-            negative_sample_store=negative_sample_store,
-            normalize_legacy_virtual_dataset_request=normalize_legacy_virtual_dataset_request,
-            resolve_configured_runs_dir=resolve_configured_runs_dir,
-            update_training_snapshot=update_training_snapshot,
+            services=worker_services,
             http_exception_cls=HTTPException,
         )
 
