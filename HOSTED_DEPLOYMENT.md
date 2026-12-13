@@ -56,3 +56,7 @@ In **Settings → Detection**, choose **Detected raw-image copy location**:
 - `application` stores them under the current project in `SOLARPV_HOME/projects/<project-id>/anomaly_images/images detected with anomaly/run-*`, without writing beside the source.
 
 Application startup conservatively removes unreferenced completed browser uploads older than 90 days and managed application backups older than 90 days. Configure `SOLARPV_COMPLETED_UPLOAD_RETENTION_DAYS` and `SOLARPV_BACKUP_RETENTION_DAYS` (positive integers) to change the periods. A referenced upload, a recent file, and all uploads while active jobs exist are preserved. Large/unsafe upload trees are retained for manual inspection. At least two most recent application backups are preserved regardless of age. This housekeeping does **not** delete user-named backups outside the managed backup directory or externally sourced images.
+
+## Optional AI Co-Pilot feature
+
+`SOLARPV_ENABLE_AI_COPILOT=1` enables the AI Co-Pilot chat, actions, attachment upload and training-advisor endpoints in hosted mode. Hosted defaults to **disabled** (`0`), returning HTTP 404 for `/api/v1/train/ai/` requests and hiding the AI tab/settings. Desktop defaults to enabled for compatibility with existing local installations. Set `SOLARPV_ENABLE_AI_COPILOT=0` to disable it on desktop too. The flag accepts `1/0`, `true/false`, `yes/no`, or `on/off` (case-insensitive). This feature flag does **not** replace OIDC, RBAC or isolation across deployments.
