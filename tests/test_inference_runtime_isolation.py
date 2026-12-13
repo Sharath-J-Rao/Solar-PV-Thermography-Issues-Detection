@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from thermoai.inference_job_runner import InferenceJobRunner
+from thermoai.inference_job_runner import InferenceJobRunner, _asset_result_payload
 from thermoai.inference_paths import discover_raw_image_paths
 from thermoai.worker_runtime import create_inference_runtime
 
@@ -77,3 +77,11 @@ def test_raw_image_discovery_rejects_missing_folder_and_empty_content(tmp_path):
     empty.mkdir()
     with pytest.raises(ValueError, match="No supported thermal images"):
         discover_raw_image_paths(empty)
+
+
+def test_inference_job_runner_does_not_shadow_asset_result_payload_helper():
+    # The payload builder is a module-level helper used for mapped and
+    # source-image detections. A stale alias to its former name caused every
+    # inference job to fail with NameError before result persistence.
+    assert callable(_asset_result_payload)
+    assert "_asset_result_payload" not in InferenceJobRunner.run_detection_job.__code__.co_varnames
