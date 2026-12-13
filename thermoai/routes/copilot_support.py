@@ -1,0 +1,77 @@
+"""Co-Pilot attachment lifecycle and conversation retrieval routes."""
+from pathlib import Path
+import json
+import os
+import re
+import uuid
+from datetime import datetime, timezone
+from urllib.parse import unquote
+from typing import Any, Callable
+
+from fastapi import APIRouter, HTTPException, Request
+
+from ..filesystem import PathBoundaryError, is_link_or_reparse_point, reject_linked_path_components
+
+
+def build_router(*, app_home: Path, store: Any,
+                 sweep_copilot_attachments: Callable[..., Any]) -> APIRouter:
+    """Use the app's attachment retention policy and shared conversation store."""
+    router = APIRouter()
+
+    @router.post("/api/v1/train/ai/attachments")
+    async def upload_copilot_attachment(request: Request) -> dict[str, Any]:
+        """Stream one image/raster into a private temporary folder for AI review and detection."""
+        filename = unquote(request.headers.get("x-filename", "")).strip()
+        safe_name = Path(filename).name
+        suffix = Path(safe_name).suffix.casefold()
+        if not safe_name or safe_name != filename or suffix not in {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".btf"}:
+            raise HTTPException(status_code=415, detail="Choose supported image files: JPG, PNG, BMP, WebP or GeoTIFF.")
+        upload_root = app_home / "cache" / "ai_attachments"
+        if is_link_or_reparse_point(app_home / "cache") or is_link_or_reparse_point(upload_root):
+            raise HTTPException(status_code=409, detail="Co-Pilot attachment folder is unsafe.")
+        upload_root.mkdir(parents=True, exist_ok=True)
+        try:
+            reject_linked_path_components(app_home, upload_root, label="Co-Pilot attachment folder")
+        except PathBoundaryError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        sweep_copilot_attachments()
+        attachment_id = uuid.uuid4().hex
+        target = upload_root / f"{attachment_id}{suffix}"
+        metadata = upload_root / f"{attachment_id}.json"
+        total = 0
+        maximum = 512 * 1024 * 1024
+        try:
+            with target.open("xb") as stream:
+                async for chunk in request.stream():
+                    total += len(chunk)
+                    if total > maximum:
+                        raise HTTPException(status_code=413, detail="Each Co-Pilot attachment must be 512 MiB or smaller.")
+                    stream.write(chunk)
+                stream.flush()
+                os.fsync(stream.fileno())
+            if total == 0:
+                raise HTTPException(status_code=400, detail="The selected file is empty.")
+            metadata.write_text(json.dumps({"id": attachment_id, "name": safe_name,
+                                            "suffix": suffix, "size": total,
+                                            "created_at": datetime.now(timezone.utc).isoformat()}), encoding="utf-8")
+            return {"attachment_id": attachment_id, "name": safe_name, "size": total, "suffix": suffix}
+        except HTTPException:
+            target.unlink(missing_ok=True)
+            raise
+        except OSError as exc:
+            target.unlink(missing_ok=True)
+            metadata.unlink(missing_ok=True)
+            raise HTTPException(status_code=507, detail=f"Could not save this Co-Pilot attachment: {exc}") from exc
+
+    @router.delete("/api/v1/train/ai/attachments/{attachment_id}")
+    def delete_copilot_attachment(attachment_id: str) -> dict[str, Any]:
+        """Remove one chat attachment (used when the operator removes it from the chat)."""
+        from ..ai_attachments import delete_attachment
+        if not re.fullmatch(r"[0-9a-f]{32}", attachment_id):
+            raise HTTPException(status_code=422, detail="Invalid Co-Pilot attachment ID.")
+        root = app_home / "cache" / "ai_attachments"
+        if is_link_or_reparse_point(app_home / "cache") or is_link_or_reparse_point(root):
+            raise HTTPException(status_code=409, detail="Co-Pilot attachment folder is unsafe.")
+        return {"deleted_files": delete_attachment(root, attachment_id)}
+
+    return router
