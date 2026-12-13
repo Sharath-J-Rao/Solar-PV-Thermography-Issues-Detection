@@ -864,7 +864,7 @@ def build_router(upload_root: str | Path) -> APIRouter:
             destination = destination_parent / final_name
             if is_link_or_reparse_point(destination):
                 raise HTTPException(status_code=409, detail="Folder upload destination cannot be a link or reparse point.")
-            temporary = destination_parent / f".{upload_id}.{uuid.uuid4().hex}.partial"
+            temporary = complete / f".{upload_id}.{uuid.uuid4().hex}.partial"
             digest = hashlib.sha256()
             total = 0
             assembly_required = _required_assembly_free_bytes(int(manifest["total_size"]))
