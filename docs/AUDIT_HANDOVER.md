@@ -225,3 +225,6 @@ Release v2.1.10.70: version rollover; original audit baseline remains unchanged.
 
 
 v2.1.10.70 — F-02 source reconciliation: hosted browser already hashes files incrementally, persists session ID, pages received chunk status and uploads missing chunks. No duplicate implementation. F-05: removed unconditional browser-side VLM followup and its unused candidate sampler. First response and pending actions remain visible; operator can explicitly request further comparison in the same conversation. This intentionally removes automatic second-pass sampling; server-side tool orchestration is unchanged. Commit 08bdafbc06f96e7da7331758a4c424fad7e5ae87. No tests run or edited.
+
+
+v2.1.10.70 — H-01 reconciliation: current chunk receiver already spools to the upload volume and atomically renames into staging, avoiding a second chunk copy. F-02 adjacent fix: closing hosted picker now aborts active chunk fetch and prevents subsequent chunks/completion from starting; staged chunks remain resumable. Hashing or completion already underway may finish. Commit 7ecaeafc04b8c3a5b61a443d2ec51906d4fdb77a. No tests run or edited.
