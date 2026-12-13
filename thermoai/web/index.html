@@ -3872,7 +3872,7 @@ async function openInspector() {
     const res = await api('/api/v1/labels/open', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({root})});
     store('p.inspRoot', root); I.root = res.root; I.items = res.items; I.names = res.names; I.displayNames = res.display_names || {}; I.colors = res.colors || {}; I.idx = -1; I.dirty = false;
     const ids = Object.keys(res.display_names || {}).map(Number).sort((a, b) => a - b);
-    if (ids.length !== 41 || ids.some(i => !I.displayNames[String(i)])) throw new Error('Label Inspector did not receive the complete canonical 41-class taxonomy.');
+    if (!ids.length || ids.some(i => !Number.isSafeInteger(i) || i < 0 || !Object.prototype.hasOwnProperty.call(I.names || {}, String(i)) || !I.displayNames[String(i)]) || ids.length !== Object.keys(I.names || {}).length) throw new Error('Label Inspector received an invalid or incomplete dataset taxonomy.');
     $('inspClass').innerHTML = ids.map(i => '<option value="' + i + '">' + esc(I.displayNames[String(i)]) + '</option>').join('');
     $('inspFilter').value = ''; I.filter = ''; renderInspList();
     const cleanup = res.boundary_cleanup || {};
