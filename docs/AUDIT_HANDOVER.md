@@ -146,3 +146,5 @@ M-02 partial: shared raster display profile honors explicit unique GDAL red/gree
 M-03: replace perimeter window sampling with bounded 1024x1024 decimated full-footprint sampling, retaining scale/offset, band masks and dataset mask. Existing range estimator retained. Actual I/O speed depends on source overviews; no benchmarks or tests run. M-02 normalization remains pending.
 
 M-02 partial: explicitly tagged reflectance bands (GDAL units reflectance/unitless reflectance) use fixed physical [0,1] display range after existing scale/offset conversion, avoiding scene-dependent stretching. Explicit ranges now honored even for uint8. No guessed calibration for untagged rasters. Wavelength metadata, per-band profiles and model-specific preprocessing still pending; no tests run.
+
+M-02 wavelength fallback: when explicit RGB roles and descriptions are absent, recognize unique visible-band centre wavelengths with explicit nm or micrometre units from per-band tags. Ambiguous or unlabelled data retains legacy order; no inferred calibration. Per-band normalization and model modality contract remain pending. No tests run.

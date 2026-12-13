@@ -234,6 +234,27 @@ def _cached_raster_display_profile(
                 descriptions = tuple(str(value or "").strip().casefold() for value in ds.descriptions)
                 if all(descriptions.count(role) == 1 for role in roles):
                     indexes = tuple(descriptions.index(role) + 1 for role in roles)
+                else:
+                    # Only use explicitly unit-labelled centre wavelengths.
+                    candidates = {role: [] for role in roles}
+                    for band in range(1, ds.count + 1):
+                        tags = {str(k).casefold(): str(v).strip().casefold()
+                                for k, v in ds.tags(band).items()}
+                        raw = tags.get("center_wavelength", tags.get("wavelength"))
+                        unit = tags.get("wavelength_units", tags.get("wavelength_unit", ""))
+                        try:
+                            wavelength = float(raw)
+                        except (TypeError, ValueError):
+                            continue
+                        if unit in {"um", "µm", "micrometer", "micrometers", "micrometre", "micrometres"}:
+                            wavelength *= 1000.0
+                        elif unit not in {"nm", "nanometer", "nanometers", "nanometre", "nanometres"}:
+                            continue
+                        for role, low, high in (("blue", 450, 495), ("green", 500, 570), ("red", 620, 690)):
+                            if low <= wavelength <= high:
+                                candidates[role].append(band)
+                    if all(len(candidates[role]) == 1 for role in roles):
+                        indexes = tuple(candidates[role][0] for role in roles)
         palette_values = None
         if is_palette:
             try:
