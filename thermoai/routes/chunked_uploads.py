@@ -34,7 +34,7 @@ from ..filesystem import (
 _UPLOAD_ID = re.compile(r"^[0-9a-f]{32}$")
 _CHUNK_NAME = re.compile(r"^chunk-(\d{8})\.part$")
 _RASTER_SUFFIXES = {".tif", ".tiff", ".btf"}
-_CALIBRATION_SUFFIXES = {".csv", ".txt", ".xml", ".xmp"}
+_CALIBRATION_SUFFIXES = {".csv", ".txt", ".xml", ".xmp", ".pos"}
 _ALLOWED_SUFFIXES = _RASTER_SUFFIXES | {".jpg", ".jpeg", ".png", ".geojson", ".onnx"} | _CALIBRATION_SUFFIXES
 _MAX_CALIBRATION_SIDECAR_BYTES = 64 * 1024 * 1024
 _DEFAULT_CHUNK_SIZE = 8 * 1024 * 1024
@@ -298,7 +298,7 @@ def _safe_filename(value: str) -> str:
     if name != value or name in {"", ".", ".."} or any(ch in name for ch in ("/", "\\", "\x00")):
         raise HTTPException(status_code=422, detail="Upload filename must be a plain filename without a path.")
     if Path(name).suffix.casefold() not in _ALLOWED_SUFFIXES:
-        raise HTTPException(status_code=415, detail="Unsupported upload type. Select TIFF, JPEG, PNG, GeoJSON, ONNX or a supported calibration sidecar (CSV, TXT, XML, XMP).")
+        raise HTTPException(status_code=415, detail="Unsupported upload type. Select TIFF, JPEG, PNG, GeoJSON, ONNX or a supported calibration sidecar (CSV, TXT, XML, XMP or POS).")
     return name
 
 
