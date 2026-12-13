@@ -279,3 +279,6 @@ Regression reconciliation (user authorized test updates): addressed all 17 repor
 
 
 H-01 follow-up: cross-filesystem upload storage rejected at router startup (4163311). Windows orphan cleanup already exists in current source; do not duplicate. Runtime validation pending. Original uploads retained. Next H-02 cgroup inspection.
+
+
+**User decision (2026-12-14): M-01 is not required.** Skip remaining M-01 work; retain existing implementations and the canonical 41-class taxonomy unchanged. Continue H-series fixes.
