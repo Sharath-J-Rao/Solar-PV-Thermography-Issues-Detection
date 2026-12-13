@@ -458,6 +458,33 @@ def _cleanup_upload_storage(staging: Path, complete: Path, *, now: datetime | No
             continue
 
 
+def _cleanup_orphan_spools(spool_root: Path) -> None:
+    """Reclaim expired spool files only when their creating process is gone."""
+    expiry = datetime.now(timezone.utc) - _UPLOAD_TTL
+    for candidate in spool_root.iterdir():
+        try:
+            parts = candidate.name.split("-", 2)
+            if len(parts) != 3 or parts[0] != "chunk" or not parts[1].isdigit():
+                continue
+            pid = int(parts[1])
+            if pid <= 0 or not is_regular_nonsymlink_file(candidate):
+                continue
+            if datetime.fromtimestamp(candidate.stat().st_mtime, timezone.utc) >= expiry:
+                continue
+            # Windows os.kill(pid, 0) is not a safe liveness probe.
+            # Retain Windows orphans rather than risk terminating a process.
+            if os.name == "nt":
+                continue
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                candidate.unlink(missing_ok=True)
+            except OSError:
+                continue
+        except (OSError, ValueError, OverflowError):
+            continue
+
+
 def build_router(upload_root: str | Path) -> APIRouter:
     """Create a bounded upload router; parent app middleware supplies hosted auth/host checks."""
     root = Path(upload_root).expanduser().absolute()
@@ -482,6 +509,7 @@ def build_router(upload_root: str | Path) -> APIRouter:
     router = APIRouter(prefix="/api/v1/uploads", tags=["uploads"])
 
     _cleanup_upload_storage(staging, complete)
+    _cleanup_orphan_spools(spool_root)
 
     @router.post("/chunked")
     def start_upload(req: StartUploadRequest) -> dict[str, Any]:
@@ -700,7 +728,7 @@ def build_router(upload_root: str | Path) -> APIRouter:
                 )
             spool_path = None
             try:
-                with tempfile.NamedTemporaryFile(mode="w+b", dir=temp_root, prefix="chunk-", delete=False) as spool:
+                with tempfile.NamedTemporaryFile(mode="w+b", dir=temp_root, prefix=f"chunk-{os.getpid()}-", delete=False) as spool:
                     spool_path = Path(spool.name)
                     received, digest = await _receive_chunk_to_spool(request, expected, spool)
                     await run_in_threadpool(spool.flush)
