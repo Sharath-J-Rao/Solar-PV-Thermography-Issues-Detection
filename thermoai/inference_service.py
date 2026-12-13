@@ -27,15 +27,21 @@ class InferenceExecutionService:
         self.raw_image_paths = raw_image_paths
         self.run_detection_job = run_detection_job
 
-    def execute(self, job_id: str) -> None:
+    def execute(self, job_id: str, dispatch_owner: str | None = None) -> None:
         """Reload and validate a persisted inference request before running it."""
         item = self.store.get_job(job_id)
         if item is None or item.get("kind") != "inference":
             raise RuntimeError(f"Inference job {job_id} was not found in the database.")
-        # Legacy stdin dispatch must never execute a job reserved by an independent worker.
-        if (item.get("progress") or {}).get("dispatch_owner"):
-            raise RuntimeError(f"Inference job {job_id} is reserved by an independent worker.")
+        # A claimed job may run only when the caller presents its exact persisted owner.
+        persisted_owner = str((item.get("progress") or {}).get("dispatch_owner") or "")
+        if persisted_owner and (not dispatch_owner or dispatch_owner != persisted_owner):
+            raise RuntimeError(f"Inference job {job_id} is reserved by another worker.")
+        if dispatch_owner and dispatch_owner != persisted_owner:
+            raise RuntimeError(f"Inference job {job_id} is not owned by this worker.")
         request = self.request_model.model_validate(item.get("request") or {})
         mode = self.mode_type(request.mode)
         raw_paths = self.raw_image_paths(request.raw_folder_path) if request.raw_folder_path else []
-        self.run_detection_job(job_id, request, mode, raw_paths)
+        if dispatch_owner is None:
+            self.run_detection_job(job_id, request, mode, raw_paths)
+        else:
+            self.run_detection_job(job_id, request, mode, raw_paths, dispatch_owner=dispatch_owner)
