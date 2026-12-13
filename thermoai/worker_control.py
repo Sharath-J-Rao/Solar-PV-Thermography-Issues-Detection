@@ -25,7 +25,7 @@ class PersistentWorkerChannel:
         # not enqueue duplicate work on the persistent newline command channel.
         self._dispatched_job_ids: set[str] = set()
 
-    def dispatch(self, job_id: str) -> Any:
+    def dispatch(self, job_id: str, dispatch_owner: str | None = None) -> Any:
         """Send one validated job id, restarting the process if it already exited."""
         if not _JOB_ID_RE.fullmatch(str(job_id)):
             raise WorkerDispatchError("Inference job id contains unsupported characters.")
@@ -51,7 +51,8 @@ class PersistentWorkerChannel:
             try:
                 if process.stdin is None or process.poll() is not None:
                     raise BrokenPipeError("Persistent inference worker is not accepting commands.")
-                process.stdin.write(f"{job_id}\n")
+                command = f"{job_id} {dispatch_owner}" if dispatch_owner else job_id
+                process.stdin.write(f"{command}\n")
                 process.stdin.flush()
                 self._dispatched_job_ids.add(job_id)
             except (OSError, ValueError, BrokenPipeError, AttributeError) as exc:
