@@ -1,0 +1,28 @@
+# Optional same-host API/worker split.
+# Start: docker compose -f docker-compose.yml -f docker-compose.inference-worker.yml up --build
+# Both services use one local Docker volume: cross-host SQLite filesystems are unsupported.
+services:
+  solarpv:
+    environment:
+      SOLARPV_INFERENCE_DISPATCH_MODE: external
+  inference-worker:
+    image: solarpv:hosted
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        SOLARPV_EXTRAS: ${SOLARPV_EXTRAS:-raster,image,inference,mcp,vector}
+    command: ["python", "-m", "thermoai.inference_worker", "--database", "/data/app.sqlite3", "--poll-queue"]
+    restart: unless-stopped
+    stop_grace_period: 2h
+    environment:
+      SOLARPV_HOME: /data
+    volumes:
+      - solarpv_data:/data
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    # The base image's HTTP healthcheck is for the API server, not this worker.
+    healthcheck:
+      disable: true
