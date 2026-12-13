@@ -171,8 +171,10 @@ def main() -> None:
         raise RuntimeError("SOLARPV_DEPLOY_MODE must be 'desktop' or 'hosted'.")
 
     if deploy_mode == "hosted":
-        data_root = Path(os.environ.get("SOLARPV_HOME") or os.environ.get("DRONETHERMO_DATA",
-                          Path.home() / "DroneThermoAI" / "data")).expanduser()
+        # Prefer the existing desktop database directory when hosting is enabled.
+        # SOLARPV_HOME remains the application home, not a second database location.
+        data_root = Path(os.environ.get("DRONETHERMO_DATA") or os.environ.get("SOLARPV_HOME") or
+                         Path.home() / "DroneThermoAI" / "data").expanduser()
         data_root.mkdir(parents=True, exist_ok=True)
         port = int(os.environ.get("PORT", str(DEFAULT_PORT)))
         if not 1 <= port <= 65535:
