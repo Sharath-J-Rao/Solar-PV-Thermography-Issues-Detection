@@ -2967,6 +2967,50 @@ async function reopenDetection() {
   } catch (error) { toast(error.message, 'err'); }
   finally { D.running = false; $('btnDetect').disabled = false; $('btnReopenDetection').disabled = false; updatePipeline(); }
 }
+async function monitorDetectionJob(jobId) {
+  const id = String(jobId || '').trim();
+  if (!id) throw new Error('The Co-Pilot action did not return an inference job ID.');
+  showTab('detection');
+  D.running = true;
+  $('btnDetect').disabled = true;
+  $('detBusy').hidden = false;
+  $('detEmpty').hidden = true;
+  $('detectOut').textContent = 'Monitoring Co-Pilot inference job ' + id + '…';
+  const update = item => {
+    const progress = item.progress || {};
+    $('detectOut').textContent = progress.message || item.message ||
+      (item.phase || item.status || 'Inference running') + (progress.tile_total ? ' · tile ' +
+        (progress.tile_current || 0) + '/' + progress.tile_total : '');
+  };
+  let job = null;
+  try {
+    try {
+      job = await waitForJobEvents(id, update);
+    } catch (_streamError) {
+      // Hosted deployments use authenticated polling; desktop falls back here
+      // only when EventSource disconnects or cannot deliver durable events.
+      const terminal = new Set(['completed', 'failed', 'cancelled', 'interrupted']);
+      while (true) {
+        job = await api('/api/v1/detect/' + encodeURIComponent(id) + '/status');
+        update(job);
+        if (terminal.has(String(job.status || '').toLowerCase())) break;
+        await new Promise(resolve => setTimeout(resolve, 1000));
+      }
+    }
+    if (String(job.status || '').toLowerCase() !== 'completed') {
+      throw new Error(job.error || ('Inference ended with status ' + String(job.status || 'unknown') + '.'));
+    }
+    const select = $('previousDetectionJob');
+    if (![...select.options].some(option => option.value === id)) select.add(new Option(id + ' · Co-Pilot run', id));
+    select.value = id;
+  } finally {
+    D.running = false;
+    $('btnDetect').disabled = false;
+    $('detBusy').hidden = true;
+  }
+  await reopenDetection();
+}
+
 async function runDetection() {
   if (D.running) return;
   const mode = $('inferMode').value;
@@ -4249,6 +4293,9 @@ function addCopilotAction(action, conversationId, transcriptId = 'aiTranscript')
       if (transcriptId === 'aiTranscript') aiChatHistory.push({role:'assistant',content:textResult});
       if (action.tool === 'start_training' && result.result && result.result.job_id && typeof monitorTrainingJob === 'function') {
         showTab('training'); monitorTrainingJob(result.result.job_id).catch(() => {});
+      }
+      if (action.tool === 'start_detection' && result.result && result.result.job_id) {
+        monitorDetectionJob(result.result.job_id).catch(error => toast('Could not monitor the Co-Pilot detection job: ' + error.message, 'err', 7000));
       }
     } catch (error) {
       addAIChatMessage('assistant', error.message, true, transcriptId);
