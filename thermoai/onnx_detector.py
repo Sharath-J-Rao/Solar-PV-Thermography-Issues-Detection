@@ -651,7 +651,6 @@ class ONNXRuntimeOBBAdapter:
         """Release the ONNX session and adapter-owned references."""
         self.detector.close()
         self._contract = None
-        self._output_names_cache = ()
         self.metadata = {}
         self.provider_selection = None
 
