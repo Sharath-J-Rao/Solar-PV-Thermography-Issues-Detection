@@ -267,3 +267,6 @@ M-04 (3/50): expose opt-in class-agnostic orthomosaic deduplication through Dete
 
 
 M-04 (4/50): Make Dataset UI now exposes optional grayscale mirror for single and folder builds; only show grayscale training shortcut when mirror exists. Default off; disk budgeting remains pending. No tests run or edited.
+
+
+M-04 (5/50): grayscale mirror checks destination volume capacity before staging, estimates re-encoded image size from dimensions, includes overhead and 64 MiB reserve, rechecks free space per file. Existing unchanged mirrors skip budgeting; staging cleanup retained. Estimate conservative, not a disk reservation; existing dataset builder rolls back newly created original if requested mirror fails. No tests run or edited.

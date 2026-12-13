@@ -253,6 +253,24 @@ def create_grayscale_dataset_mirror(
         }
 
     mirror_root.mkdir(parents=True, exist_ok=True)
+    # Budget a complete staging copy while retaining any existing mirror.
+    # Compressed source sizes alone underestimate re-encoded grayscale images.
+    reserve_bytes = 64 * 1024 * 1024
+    estimated_bytes = reserve_bytes
+    for source_file in files:
+        size = source_file.stat().st_size
+        if source_file.suffix.casefold() in IMAGE_EXTENSIONS:
+            with Image.open(source_file) as image:
+                size = max(size, image.width * image.height * 2)
+        # Allow for rewritten metadata, filesystem allocation and encoding overhead.
+        estimated_bytes += size * 2 + 8192
+    free_bytes = shutil.disk_usage(mirror_root).free
+    if free_bytes < estimated_bytes:
+        raise GrayscaleDatasetError(
+            f"Insufficient free space for grayscale mirror: estimated "
+            f"{estimated_bytes / 1024**2:.1f} MiB required, "
+            f"{free_bytes / 1024**2:.1f} MiB available."
+        )
     staging = mirror_root / f".{target_dir.name}.{uuid.uuid4().hex}.building"
     backup = mirror_root / f".{target_dir.name}.{uuid.uuid4().hex}.old"
     converted = copied_grayscale = 0
@@ -260,6 +278,9 @@ def create_grayscale_dataset_mirror(
     try:
         staging.mkdir(parents=False, exist_ok=False)
         for source_file in files:
+            # Other jobs may consume disk space after the initial estimate.
+            if shutil.disk_usage(mirror_root).free < reserve_bytes:
+                raise GrayscaleDatasetError("Free space fell below the 64 MiB grayscale mirror reserve.")
             relative = source_file.relative_to(source_dir)
             mapped = map_relative_path(relative, suffix)
             destination = staging / mapped
