@@ -228,3 +228,6 @@ v2.1.10.70 — F-02 source reconciliation: hosted browser already hashes files i
 
 
 v2.1.10.70 — H-01 reconciliation: current chunk receiver already spools to the upload volume and atomically renames into staging, avoiding a second chunk copy. F-02 adjacent fix: closing hosted picker now aborts active chunk fetch and prevents subsequent chunks/completion from starting; staged chunks remain resumable. Hashing or completion already underway may finish. Commit 7ecaeafc04b8c3a5b61a443d2ec51906d4fdb77a. No tests run or edited.
+
+
+v2.1.10.70 — F-03 follow-up: native tile entries now own AbortControllers; LRU eviction and viewer cleanup abort pending authenticated fetches and revoke pending Blob URLs, while normal image loads remain unchanged. Server work already started may finish. Commit 64a6d33f803a02a47ed442f064714d89c5f22811. Existing GitHub CI runs independently; no test files modified.
