@@ -126,3 +126,5 @@ M-01 ONNX safety: sidecar presence alone no longer authorizes inference without 
 M-01 legacy PT inference partial: exact v1 checkpoint names accepted against canonical v2 only; suppress unused index 33 in predict_batch; other indices unchanged. Direct adapter training rejects legacy optimizer resume. Existing runner fine-tune check retained. Export and model registry callers must still preserve actual checkpoint taxonomy; ONNX compatibility pending. No tests run.
 
 M-01 ONNX legacy inference: recognize exact archived names/hash, reject conflicting embedded/sidecar taxonomy, suppress legacy index 33 before returning detections. Current models unchanged. Export metadata and registry lineage remain pending. No tests run.
+
+M-01 export adapter: release metadata checksum/count follows actual checkpoint names, including exact archived v1, rather than active canonical v2. Caller-side sidecar class map and registry profile still need verification. No tests run.

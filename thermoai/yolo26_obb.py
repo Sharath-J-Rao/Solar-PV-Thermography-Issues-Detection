@@ -532,13 +532,21 @@ class YOLO26OBBAdapter:
                         target.unlink(missing_ok=True)
                     raise
                 exported = target
+        # Export lineage follows the actual checkpoint names, not the active UI taxonomy.
+        export_map = self.class_map
+        if self.class_names != self.class_names_expected:
+            legacy_map = load_class_map(DEFAULT_CLASSES_PATH.with_name("classes_v1.json"))
+            legacy_names = [legacy_map.model_by_index[i]["name"] for i in range(len(legacy_map.model_by_index))]
+            if self.class_names != legacy_names:
+                raise YOLO26OBBError("Cannot identify the exported checkpoint taxonomy.")
+            export_map = legacy_map
         return ModelReleaseMetadata(
             variant=self.config.variant,
             ultralytics_version=self.ultralytics_version,
             yaml_path=str(self.yaml_path),
             yaml_sha256=self.yaml_sha256,
-            class_map_hash=self.class_map.hash,
-            num_classes=len(self.class_map.model_by_index),
+            class_map_hash=export_map.hash,
+            num_classes=len(export_map.model_by_index),
             imgsz=self.predict_imgsz,
             rect=self.config.rect,
             nms_free=self.config.nms_free,
