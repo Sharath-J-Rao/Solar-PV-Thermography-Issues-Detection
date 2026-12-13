@@ -173,3 +173,18 @@ def test_duplicate_job_id_can_be_dispatched_after_worker_restart():
     assert len(processes) == 2
     assert second is not first
     assert second.stdin.getvalue() == "retry-job\n"
+
+
+def test_dispatch_rejects_owner_with_newline_before_start():
+    channel = PersistentWorkerChannel(lambda: pytest.fail("worker started"))
+    with pytest.raises(WorkerDispatchError, match="owner"):
+        channel.dispatch("job-one", "owner\njob-two")
+
+
+def test_shutdown_closes_exited_worker_pipe():
+    process = _FakeProcess()
+    channel = PersistentWorkerChannel(lambda: process)
+    channel.dispatch("job-one")
+    process.returncode = 0
+    assert channel.stop()
+    assert process.stdin.closed
