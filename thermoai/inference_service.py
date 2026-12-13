@@ -19,7 +19,7 @@ class InferenceExecutionService:
         request_model: Any,
         mode_type: Any,
         raw_image_paths: Callable[[str], list[str]],
-        run_detection_job: Callable[[str, Any, Any, list[str]], None],
+        run_detection_job: Callable[..., None],
     ) -> None:
         self.store = store
         self.request_model = request_model
