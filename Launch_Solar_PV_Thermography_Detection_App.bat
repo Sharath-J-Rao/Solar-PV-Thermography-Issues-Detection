@@ -106,7 +106,7 @@ goto :dependencies_ready
 
 :install_runtime
 echo       Installing missing application runtime dependencies now.
-echo       Progress is displayed below; training components remain a separate optional install.
+echo       Progress is displayed below; additional components are checked automatically afterward.
 "%PYTHON%" -m pip install --upgrade "%APP_DIR%[raster,image,inference]" --disable-pip-version-check --no-input --progress-bar on --log "%INSTALL_DIR%\logs\runtime_dependencies_install.log"
 if errorlevel 1 goto :installfail
 "%PYTHON%" -m pip check
@@ -116,6 +116,46 @@ if errorlevel 1 goto :installfail
 >"%RUNTIME_MARKER%" echo %RUNTIME_DEPS_REV%
 
 :dependencies_ready
+echo       Checking training, MCP, vector and localization components...
+"%PYTHON%" -c "import torch,onnx,ultralytics; assert torch.__version__.split('+')[0]=='2.9.1' and ultralytics.__version__=='8.4.231'" >nul 2>nul
+if not errorlevel 1 goto :auto_mcp
+"%PYTHON%" "%APP_DIR%\install_torch.py" --log "%INSTALL_DIR%\logs\training_dependencies_install.log"
+if errorlevel 1 goto :auto_training_warn
+"%PYTHON%" -m pip install "%APP_DIR%[training]" --disable-pip-version-check --no-input --progress-bar on --log "%INSTALL_DIR%\logs\training_dependencies_install.log"
+if not errorlevel 1 goto :auto_mcp
+:auto_training_warn
+echo WARNING: Training dependencies unavailable. See training_dependencies_install.log.
+:auto_mcp
+"%PYTHON%" -c "import mcp; from importlib.metadata import version; from packaging.version import Version; assert Version('1.28') <= Version(version('mcp')) < Version('2')" >nul 2>nul
+if not errorlevel 1 goto :auto_vector
+"%PYTHON%" -m pip install "%APP_DIR%[mcp]" --disable-pip-version-check --no-input --progress-bar on --log "%INSTALL_DIR%\logs\mcp_dependencies_install.log"
+if errorlevel 1 echo WARNING: MCP installation failed; see mcp_dependencies_install.log.
+:auto_vector
+"%PYTHON%" -c "import fiona" >nul 2>nul
+if not errorlevel 1 goto :auto_localization
+"%PYTHON%" -m pip install "%APP_DIR%[vector]" --disable-pip-version-check --no-input --progress-bar on --log "%INSTALL_DIR%\logs\vector_dependencies_install.log"
+if errorlevel 1 echo WARNING: Vector installation failed; see vector_dependencies_install.log.
+:auto_localization
+"%PYTHON%" -c "import torch" >nul 2>nul
+if errorlevel 1 goto :auto_components_done
+"%PYTHON%" -c "import pycolmap" >nul 2>nul
+if not errorlevel 1 goto :auto_lightglue
+"%PYTHON%" -m pip install "%APP_DIR%[localization]" --disable-pip-version-check --no-input --progress-bar on --log "%INSTALL_DIR%\logs\localization_dependencies_install.log"
+if errorlevel 1 echo WARNING: PyCOLMAP installation failed; see localization_dependencies_install.log.
+:auto_lightglue
+"%PYTHON%" -c "from lightglue import ALIKED,LightGlue" >nul 2>nul
+if not errorlevel 1 goto :auto_components_done
+where git >nul 2>nul
+if errorlevel 1 goto :auto_lightglue_warn
+"%PYTHON%" -m pip install "git+https://github.com/cvg/LightGlue.git" --disable-pip-version-check --no-input --progress-bar on --log "%INSTALL_DIR%\logs\localization_dependencies_install.log"
+if not errorlevel 1 goto :auto_components_done
+:auto_lightglue_warn
+echo WARNING: LightGlue unavailable; Git or compatible dependencies may be missing.
+:auto_components_done
+"%PYTHON%" -m pip check
+if errorlevel 1 goto :installfail
+
+
 cd /d "%APP_DIR%"
 echo [5/6] Running clean-install deployment preflight...
 "%PYTHON%" "%APP_DIR%\deployment_preflight.py" --app-root "%APP_DIR%" --app-home "%INSTALL_DIR%"

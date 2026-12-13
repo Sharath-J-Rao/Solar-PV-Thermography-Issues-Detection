@@ -68,3 +68,5 @@ F-06 partial: restored missing layers/lock SVG symbols and responsive grid/check
 F-06 follow-up: corrected dataset and annotation UI defaults/copy to 640x512, guarded empty polygon label and selected overlay rendering. Runtime tests pending; other malformed polygon paths not verified.
 
 S-01 implemented: all seven Windows BAT launchers/installers use %LOCALAPPDATA%\SolarPV_Thermography_AI instead of a personal D: path. Existing saved-folder precedence and ZIP-adjacent fallback unchanged. No runtime tests run. Next S-02.
+
+Launcher consolidation: main BAT automatically checks/installs pinned training stack via install_torch.py, MCP, Fiona, PyCOLMAP and LightGlue if Git is available; optional failures warn and final pip check protects runtime. Existing ONNX provider unchanged; no TensorRT installation. Separate installers retained for recovery. LightGlue upstream pin and safe automatic ONNX provider selection remain pending; Windows runtime validation not run.
