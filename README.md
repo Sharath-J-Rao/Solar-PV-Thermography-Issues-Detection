@@ -1,6 +1,6 @@
 # Solar PV Thermography Detection App
 
-Current package line: **2.1.10.69.4**.
+Current package line: **2.1.10.70**.
 
 This repository contains the source for the Solar PV thermography detection application, its browser interface, inference/training workers, deployment utilities and supporting documentation.
 
@@ -22,8 +22,8 @@ The launcher creates and uses the application's permanent virtual environment an
 - [Training quickstart](TRAINING_QUICKSTART.md) — preparing and starting training.
 - [Training diagnostics](TRAINING_PERFORMANCE_DIAGNOSTICS.md) — performance guidance.
 - [Documentation index](docs/README.md) — active technical guides and archived records.
-- [Current implementation log](docs/IMPLEMENTATION_LOG_v2.1.10.69.4.md).
-- [Current validation record](docs/VALIDATION_v2.1.10.69.4.md).
+- [Current implementation log](docs/IMPLEMENTATION_LOG_v2.1.10.70.md).
+- [Current validation record](docs/VALIDATION_v2.1.10.70.md).
 
 ## Scope boundaries
 
