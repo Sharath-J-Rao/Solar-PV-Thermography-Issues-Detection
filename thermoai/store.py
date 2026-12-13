@@ -1145,7 +1145,13 @@ class SQLiteStore:
                 if taxonomy_profile == "unverified" and not class_map_sha256:
                     taxonomy_profile = existing["taxonomy_profile"]
                     class_map_sha256 = existing["class_map_sha256"]
-                if existing["taxonomy_profile"] != taxonomy_profile:
+                promote_taxonomy = (
+                    existing["taxonomy_profile"] == "unverified"
+                    and not existing["class_map_sha256"]
+                    and taxonomy_profile != "unverified"
+                    and bool(class_map_sha256)
+                )
+                if existing["taxonomy_profile"] != taxonomy_profile and not promote_taxonomy:
                     raise StoreError("The same model artifact is already registered with a different taxonomy profile")
                 existing_class_hash = existing["class_map_sha256"]
                 if existing_class_hash and class_map_sha256 and existing_class_hash != class_map_sha256:
@@ -1177,8 +1183,8 @@ class SQLiteStore:
                         merged[plural] = history
                 conn.execute(
                     "UPDATE model_versions SET framework=?,metadata_json=?,dataset_id=COALESCE(dataset_id,?),"
-                    "class_map_sha256=COALESCE(class_map_sha256,?) WHERE id=?",
-                    (effective_framework, _json(merged), dataset_id, class_map_sha256, existing["id"]),
+                    "class_map_sha256=COALESCE(class_map_sha256,?),taxonomy_profile=? WHERE id=?",
+                    (effective_framework, _json(merged), dataset_id, class_map_sha256, taxonomy_profile, existing["id"]),
                 )
                 return str(existing["id"])
             model_id = str(uuid.uuid4())
