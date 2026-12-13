@@ -293,11 +293,19 @@ def _read_tiff_metadata_with_tifffile(path: Path) -> dict[str, Any]:
         ifd_tag_maps: dict[int, dict[int, Any]] = {}
 
         def pointer_offset(tag: Any) -> int:
-            # tifffile resolves recognized Exif/GPS IFD pointer tags and exposes
-            # the target IFD offset as valueoffset (not the inline pointer field).
+            # ExifIFDPointer, GPSInfoIFDPointer and InteropIFDPointer are stored
+            # inline as scalar offsets. TiffTag.valueoffset is the location of the
+            # value field itself, not the IFD target, so always use the decoded value.
             if tag is None:
                 return 0
-            return int(tag.valueoffset)
+            value = tag.value
+            if isinstance(value, np.ndarray):
+                value = value.item() if value.size == 1 else 0
+            if isinstance(value, (tuple, list)):
+                value = value[0] if len(value) == 1 else 0
+            if isinstance(value, np.generic):
+                value = value.item()
+            return int(value) if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
 
 
         def read_ifd(offset: Any) -> dict[int, Any]:
