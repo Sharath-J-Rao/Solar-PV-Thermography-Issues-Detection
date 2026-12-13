@@ -4,9 +4,18 @@ from __future__ import annotations
 from collections import OrderedDict
 from pathlib import Path
 import threading
+import logging
 
 _LOCAL = threading.local()
 _MAX_OPEN_PER_THREAD = 4
+
+
+def _close_dataset(dataset) -> None:
+    """Release a cached handle consistently and record unexpected close failures."""
+    try:
+        dataset.close()
+    except Exception:
+        logging.getLogger(__name__).warning("Could not close cached raster", exc_info=True)
 
 
 def get_thread_raster(path: str | Path):
@@ -20,7 +29,7 @@ def get_thread_raster(path: str | Path):
 
     source = Path(path).expanduser().resolve(strict=True)
     stat = source.stat()
-    key = (str(source), stat.st_mtime_ns, stat.st_size)
+    key = (str(source), stat.st_dev, stat.st_ino, stat.st_ctime_ns, stat.st_mtime_ns, stat.st_size)
     cache = getattr(_LOCAL, "datasets", None)
     if cache is None:
         cache = OrderedDict()
@@ -35,19 +44,13 @@ def get_thread_raster(path: str | Path):
     for old_key in list(cache):
         if old_key[0] == str(source):
             old = cache.pop(old_key)
-            try:
-                old.close()
-            except Exception:
-                pass
+            _close_dataset(old)
 
     dataset = rasterio.open(source)
     cache[key] = dataset
     while len(cache) > _MAX_OPEN_PER_THREAD:
         _, evicted = cache.popitem(last=False)
-        try:
-            evicted.close()
-        except Exception:
-            pass
+        _close_dataset(evicted)
     return dataset
 
 
@@ -58,7 +61,4 @@ def close_thread_rasters() -> None:
         return
     while cache:
         _, dataset = cache.popitem(last=False)
-        try:
-            dataset.close()
-        except Exception:
-            pass
+        _close_dataset(dataset)
