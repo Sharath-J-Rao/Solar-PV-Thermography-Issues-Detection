@@ -614,7 +614,7 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
   </div>
   </div>
   <div id="metricsView" hidden>
-   <div class="cardx"><div class="row"><h2 style="margin:0">Training runs &amp; metrics</h2><span class="sp"></span><select id="metricsRunSelect" aria-label="Training run" style="max-width:360px" onchange="loadSelectedMetrics()"></select><button class="btn ghost" onclick="loadTrainingRuns()">Refresh</button></div>
+   <div class="cardx"><div class="row"><h2 style="margin:0">Training runs &amp; metrics</h2><span class="sp"></span><select id="metricsRunSelect" aria-label="Training run" style="max-width:360px" onchange="loadSelectedMetrics()"></select><button class="btn ghost" onclick="loadTrainingRuns()">Refresh</button><button class="btn" onclick="downloadTrainingMetricsCsv()">Download CSV</button></div>
     <div id="metricsRunInfo" class="hint" style="margin-top:10px">No training run selected.</div>
     <div id="metricsLiveBatch" class="hint" aria-live="polite" style="margin-top:7px">Waiting for the first training batch snapshot…</div>
    </div>
@@ -2435,8 +2435,10 @@ async function refreshLiveTrainingMetrics() {
   if (![...select.options].some(option => option.value === live.run_name)) {
     const option = document.createElement('option'); option.value = live.run_name; option.textContent = live.run_name + ' · live'; select.add(option);
   }
-  select.value = live.run_name;
-  renderTrainingMetrics(live.metrics, live);
+  if (!select.value || select.value === live.run_name) {
+    select.value = live.run_name;
+    renderTrainingMetrics(live.metrics, live);
+  }
   return live;
 }
 
@@ -2477,6 +2479,21 @@ async function loadTrainingRuns() {
     else if (options.length) await loadSelectedMetrics();
     else { currentMetrics = null; $('metricsRunInfo').textContent = 'No training runs with recorded metrics were found in the selected installation folder.'; $('metricsTableHead').innerHTML = '<tr><th>Epoch</th><th>Metrics</th></tr>'; $('metricsTableBody').innerHTML = '<tr><td colspan="2" class="empty">No metrics loaded.</td></tr>'; drawMetricChart($('lossChart'), [], [], 'No metrics'); drawMetricChart($('qualityChart'), [], [], 'No metrics'); }
   } catch (e) { $('metricsRunInfo').textContent = 'Could not load training runs: ' + e.message; }
+}
+function downloadTrainingMetricsCsv() {
+  const selected = $('metricsRunSelect').value;
+  if (!currentMetrics || currentMetrics.run_name !== selected || !currentMetrics.rows?.length) {
+    toast('No recorded epoch metrics for the selected run yet.', 'warn'); return;
+  }
+  const columns = currentMetrics.columns || [];
+  const quote = value => '"' + String(value ?? '').replace(/"/g, '""') + '"';
+  const csv = [columns, ...currentMetrics.rows.map(row => columns.map(key => row[key]))]
+    .map(row => row.map(quote).join(',')).join('\r\n') + '\r\n';
+  const url = URL.createObjectURL(new Blob([csv], {type: 'text/csv;charset=utf-8'}));
+  const link = document.createElement('a');
+  link.href = url; link.download = selected.replace(/[^a-zA-Z0-9_.-]/g, '_') + '_metrics.csv';
+  document.body.appendChild(link); link.click(); link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 async function loadSelectedMetrics() {
   const run_name = $('metricsRunSelect').value; if (!run_name) return;
