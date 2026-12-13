@@ -295,6 +295,7 @@ def deduplicate_tile_detections(
     *,
     iou_threshold: float = 0.45,
     center_distance_ratio: float = 0.25,
+    class_agnostic: bool = False,
 ) -> list[OBBDetection]:
     """Remove cross-tile repeats without relying on mutable object identities.
 
@@ -355,6 +356,13 @@ def deduplicate_tile_detections(
         for kept_position in candidate_kept_positions:
             other = kept[kept_position]
             if candidate.class_index != other.class_index:
+                if not class_agnostic:
+                    continue
+                # Cross-class suppression uses IoU only, never containment or
+                # evidence merging: distinct defect classes must not vote together.
+                if _polygon_iou_cached(candidate_poly, kept_polygons[kept_position]) > iou_threshold:
+                    duplicate_position = kept_position
+                    break
                 continue
             other_poly = kept_polygons[kept_position]
             overlap_iou = _polygon_iou_cached(candidate_poly, other_poly)
@@ -393,6 +401,8 @@ def deduplicate_tile_detections(
             continue
 
         canonical = kept[duplicate_position]
+        if canonical.class_index != candidate.class_index:
+            continue
         aliases = set(canonical.source_detection_aliases)
         aliases.update(candidate.source_detection_aliases)
         if candidate.source_detection_id and candidate.source_detection_id != canonical.source_detection_id:

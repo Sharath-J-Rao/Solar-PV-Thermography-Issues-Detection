@@ -912,7 +912,10 @@ class InferencePipeline:
             phase="merging", asset_path=str(asset), tile_current=len(windows), tile_total=len(windows),
             message="Merging duplicate OBB detections across overlapping tiles.",
         )
-        merged = deduplicate_tile_detections(all_dets, iou_threshold=self.config.iou_thresh)
+        merged = deduplicate_tile_detections(
+            all_dets, iou_threshold=self.config.iou_thresh,
+            class_agnostic=self.config.class_agnostic_nms,
+        )
         # Standard tile NMS removes duplicate observations; this second, stricter
         # class-aware pass reconstructs one logical defect from adjacent tile fragments
         # for the explicitly configured string/tracker/table classes only.

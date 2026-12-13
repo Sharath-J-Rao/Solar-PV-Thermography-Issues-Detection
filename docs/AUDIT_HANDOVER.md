@@ -150,3 +150,5 @@ M-02 partial: explicitly tagged reflectance bands (GDAL units reflectance/unitle
 M-02 wavelength fallback: when explicit RGB roles and descriptions are absent, recognize unique visible-band centre wavelengths with explicit nm or micrometre units from per-band tags. Ambiguous or unlabelled data retains legacy order; no inferred calibration. Per-band normalization and model modality contract remain pending. No tests run.
 
 M-02 opt-in per-band normalization: high-bit-depth three-band rasters tagged SOLARPV_NORMALIZATION=per_band use independent asset-wide ranges; shared thermal stretch and fixed reflectance range remain defaults. Invalid bands render black. UI/model preprocessing contract and external callers of display profile still need verification. No tests run.
+
+M-04 partial: wire existing InferenceConfig.class_agnostic_nms into orthomosaic deduplication. Default remains class-aware; opt-in cross-class suppression uses IoU only and never merges cross-class evidence. Raw-frame consensus unchanged. API/UI exposure and remaining M-04 channel/grayscale work pending. No tests run.
