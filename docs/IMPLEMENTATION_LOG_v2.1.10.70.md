@@ -209,3 +209,6 @@ Regression reconciliation (user authorized test updates): addressed all 17 repor
 
 
 H-series follow-up: H-01 same-filesystem startup guard (4163311), existing Windows orphan cleanup verified; H-02 nested CPU quotas (c89bbae) and custom mount discovery (ffeb3f5); H-03 cached JSON replay/disconnect handling (0599fb7); H-04 root-owned container source (a812c0e). Runtime tests and Docker build remain unverified. Next H-05 retention inspection. M-01/M-02 not required per user.
+
+
+H-05 follow-up: reject linked ancestors for dataset, Co-Pilot, evidence and reviewed ZIP retention roots (35d0157). No original imagery deletion authorized. H-01–H-05 source follow-ups committed; runtime validation remains pending. M-01 and M-02 excluded by user.
