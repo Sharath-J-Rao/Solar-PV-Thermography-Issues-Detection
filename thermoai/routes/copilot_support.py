@@ -1,4 +1,4 @@
-"""Co-Pilot attachment lifecycle and conversation retrieval routes."""
+"""Co-Pilot attachment upload and deletion routes."""
 from pathlib import Path
 import json
 import os
@@ -15,7 +15,7 @@ from ..filesystem import PathBoundaryError, is_link_or_reparse_point, reject_lin
 
 def build_router(*, app_home: Path,
                  sweep_copilot_attachments: Callable[..., Any]) -> APIRouter:
-    """Use the app's attachment retention policy and shared conversation store."""
+    """Use the app's attachment retention policy for upload and deletion."""
     router = APIRouter()
 
     @router.post("/api/v1/train/ai/attachments")
