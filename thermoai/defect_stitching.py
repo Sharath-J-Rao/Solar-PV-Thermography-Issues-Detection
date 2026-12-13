@@ -130,6 +130,9 @@ def stitch_tile_spanning_detections(
     polygons: list[Polygon | None] = [_valid_polygon(item.polygon) for item in items]
     parent = list(range(len(items)))
     tile_sets: list[set[str]] = [({str(item.source_id)} if item.source_id else set()) for item in items]
+    # Track component membership so a chain of individually plausible seam
+    # matches cannot drift sideways and bridge two neighbouring physical rows.
+    component_members: list[set[int]] = [{index} for index in range(len(items))]
 
     def find(value: int) -> int:
         while parent[value] != value:
@@ -137,15 +140,38 @@ def stitch_tile_spanning_detections(
             value = parent[value]
         return value
 
-    def union(a: int, b: int) -> None:
+    def union(a: int, b: int, class_name: str, rule: StitchRule) -> None:
         ra, rb = find(a), find(b)
         if ra == rb or tile_sets[ra].intersection(tile_sets[rb]):
             return
-        # Stable representative: lower source index wins.
+        combined = component_members[ra] | component_members[rb]
+        reference_index = min(combined)
+        reference_poly = polygons[reference_index]
+        if reference_poly is None:
+            return
+        reference_angle, reference_short = _rect_axes(reference_poly)
+        if reference_short <= 0:
+            return
+        max_cross_track = 0.35 * reference_short
+        for member_index in combined:
+            member_poly = polygons[member_index]
+            if member_poly is None:
+                return
+            member_angle, member_short = _rect_axes(member_poly)
+            if member_short <= 0 or math.degrees(_angle_delta(reference_angle, member_angle)) > rule.angle_tolerance_degrees:
+                return
+            delta_x = float(member_poly.centroid.x - reference_poly.centroid.x)
+            delta_y = float(member_poly.centroid.y - reference_poly.centroid.y)
+            cross_track = abs(-math.sin(reference_angle) * delta_x + math.cos(reference_angle) * delta_y)
+            if cross_track > 0.35 * min(reference_short, member_short):
+                return
+        # Stable representative: lower source index wins after component-wide geometry validation.
         if ra > rb:
             ra, rb = rb, ra
         parent[rb] = ra
         tile_sets[ra].update(tile_sets[rb])
+        component_members[ra] = combined
+        component_members[rb].clear()
 
     for class_name, indexes in groups.items():
         local_polys = [polygons[index] for index in indexes]
@@ -171,7 +197,7 @@ def stitch_tile_spanning_detections(
                 if root_a == root_b or tile_sets[root_a].intersection(tile_sets[root_b]):
                     continue
                 if _can_stitch(items[global_i], items[global_j], poly_a, poly_b, class_name, rule):
-                    union(global_i, global_j)
+                    union(global_i, global_j, class_name, rule)
 
     clusters: dict[int, list[int]] = {}
     for index in range(len(items)):
