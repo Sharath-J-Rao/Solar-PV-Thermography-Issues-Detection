@@ -4272,36 +4272,6 @@ function formatVLMToolResult(item) {
   }
   return item.tool + ' completed.';
 }
-function chooseVLMComparisonCandidates(toolResults) {
-  const pages = (toolResults || []).filter(item => item.tool === 'list_detections' && item.result && Array.isArray(item.result.items));
-  const candidates = pages.flatMap(item => item.result.items).filter(item => item && item.id);
-  const unique = new Map();
-  candidates.forEach(item => { if (!unique.has(String(item.id))) unique.set(String(item.id), item); });
-  const groups = new Map();
-  Array.from(unique.values()).forEach(item => {
-    const key = String(item.class_index ?? 'unknown');
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push(item);
-  });
-  const selected = [];
-  const cursors = new Map();
-  while (selected.length < 100) {
-    let added = false;
-    for (const [key, items] of groups.entries()) {
-      const index = cursors.get(key) || 0;
-      if (index < items.length && selected.length < 100) {
-        const item = items[index];
-        selected.push({
-          id: String(item.id), class_index: Number(item.class_index),
-          class_name: String(item.class_name || ''), confidence: Number(item.confidence || 0)
-        });
-        cursors.set(key, index + 1); added = true;
-      }
-    }
-    if (!added) break;
-  }
-  return {selected, totalCandidates: unique.size, hasMore: pages.some(item => item.result.has_more)};
-}
 async function sendVLMChat() {
   const input = $('vlmChatInput'), content = input.value.trim();
   if (!content) return;
@@ -4326,37 +4296,8 @@ async function sendVLMChat() {
       for (const action of (result.pending_actions || [])) addCopilotAction(action, result.conversation_id, 'vlmTranscript');
     };
     showResult(first);
-    const candidates = chooseVLMComparisonCandidates(first.tool_results || []);
-    let final = first;
-    // Never launch an automatic second analysis after an analysis attempt or proposed action.
-    const analysisAttempted = (first.tool_results || []).some(item => item.tool === 'analyze_detection_patterns');
-    const hasPendingActions = (first.pending_actions || []).length > 0;
-    // The first response may be a clarification or a list-only answer; respect it.
-    // Further visual comparison is initiated by the operator through the same chat.
-    if (candidates.selected.length && !analysisAttempted && !hasPendingActions && first.requires_visual_followup === true) {
-      $('vlmStatus').textContent = 'Comparing ' + candidates.selected.length + ' representative crops across issue classes (maximum 100 per pass)…';
-      const patterns = (first.tool_results || []).find(item => item.tool === 'list_visual_patterns' && item.result);
-      const patternSummary = patterns && patterns.result && Array.isArray(patterns.result.patterns)
-        ? patterns.result.patterns.map(item => ({
-            pattern_id: item.pattern_id, name: item.name,
-            description: item.description, target_class_index: item.target_class_index
-          })) : [];
-      const followup = 'VLM_AUTOFOLLOWUP: The previous read-only tools returned these candidate detections from the current run. ' +
-        'Choose a visual comparison using these exact IDs and inspect them now. Do not call list_detections again in this follow-up. ' +
-        'Compare across the source classes, and use a saved pattern_id only when it matches my instruction. ' +
-        'Call analyze_detection_patterns with no more than 100 of these exact IDs. Keep uncertain detections separate. ' +
-        'Original operator instruction: ' + content +
-        '\nCandidate records: ' + JSON.stringify(candidates.selected) +
-        '\nSaved project patterns: ' + JSON.stringify(patternSummary) +
-        '\nCandidate page size: ' + candidates.totalCandidates +
-        (candidates.hasMore ? '. More detections exist; do not claim the whole run was searched.' : '.');
-      vlmChatHistory.push({role:'user',content:followup});
-      final = await post('/api/v1/train/ai/chat', {
-        conversation_id: vlmConversationId, messages: [{role:'user',content:followup}],
-        attachment_ids: [], ui_context: {active_tab:'detection'}
-      });
-      showResult(final, '');
-    }
+    // Respect the provider response; further analysis requires an operator message.
+    const final = first;
     $('vlmStatus').textContent = final.fallback_used ?
       'VLM review completed using fallback provider ' + final.provider + '.' :
       'VLM review response received from ' + (final.provider || first.provider || 'configured provider') + '.';
