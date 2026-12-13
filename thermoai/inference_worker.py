@@ -32,10 +32,10 @@ def _get_cancel_path(runtime: Any, job_id: str) -> Path:
 
 def _cleanup_cancel_path(cancel_path: Path) -> None:
     """Remove only a regular non-linked cancellation marker; never follow a link."""
-    from .filesystem import is_link_or_reparse_point, is_regular_nonsymlink_file
+    from .filesystem import is_regular_nonsymlink_file
 
     try:
-        if not is_link_or_reparse_point(cancel_path) and is_regular_nonsymlink_file(cancel_path):
+        if is_regular_nonsymlink_file(cancel_path):
             cancel_path.unlink(missing_ok=True)
     except OSError:
         logging.warning("Could not remove inference cancellation marker %s", cancel_path, exc_info=True)
@@ -51,11 +51,11 @@ def execute_one_job(runtime: Any, job_id: str, dispatch_owner: str | None = None
     store = runtime.state.store
     try:
         item = store.get_job(job_id)
-        persisted_owner = str((item or {}).get("progress", {}).get("dispatch_owner") or "")
-        if persisted_owner and (not dispatch_owner or dispatch_owner != persisted_owner):
-            logging.error("Worker does not own independently claimed job %s", job_id)
+        persisted_owner = str(((item or {}).get("progress") or {}).get("dispatch_owner") or "")
+        if not item or item.get("kind") != "inference":
+            logging.error("Inference job %s does not exist or has the wrong kind", job_id)
             return 2
-        if dispatch_owner and dispatch_owner != persisted_owner:
+        if str(dispatch_owner or "") != persisted_owner:
             logging.error("Dispatch owner does not match job %s", job_id)
             return 2
         cancel_path = _get_cancel_path(runtime, job_id)
