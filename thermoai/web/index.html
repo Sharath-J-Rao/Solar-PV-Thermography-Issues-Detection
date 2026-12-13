@@ -539,7 +539,7 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
    <div class="cardx">
     <h2><span class="num pill s-ok">2</span>Tile settings</h2>
     <label for="mdTileProfile" style="margin-top:0">Tile profile</label>
-    <select id="mdTileProfile"><option value="640x512" selected>640 × 512 (default; H20T native profile)</option><option value="1024x1024">1024 × 1024 (square profile)</option><option value="1280x1024">1280 × 1024 (H30T native)</option></select>
+    <select id="mdTileProfile"><option value="640x512">640 × 512 (H20T native profile)</option><option value="1024x1024" selected>1024 × 1024 (default square profile)</option><option value="1280x1024">1280 × 1024 (H30T native)</option></select>
     <label for="mdOverlap">Tile overlap (%)</label><input id="mdOverlap" type="number" min="0" max="80" step="5" value="20" />
     <label class="check" style="margin-top:12px"><input id="mdMapHotspot" type="checkbox" /> Map selected source classes to Hotspot</label>
     <div class="hint">Optional label consolidation only; image pixels, geometry, GSD and tile dimensions are unchanged. Maps Suspected Soiling, Dirt, Vegetation, Single Cell Hotspot, Multicell Hotspot, Shadow, Suspected Hotspot, Cracked Modules, Shade Induced Hotspot and issue type Hot to the existing Hotspot class. Coldspot is not included.
@@ -580,7 +580,7 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
       <button class="btn link" id="useLastExport" style="display:none;margin-top:6px" onclick="useLastExport()">Use the dataset I just exported</button>
      </div>
      <div class="cardx"><h2><span class="num pill s-ok">2</span>Tile size &amp; run</h2>
-      <label for="tileProfile" style="margin-top:0">Native tile profile</label><select id="tileProfile"><option value="512x640" selected>640×512 (default; H20T profile)</option><option value="1024x1024">1024×1024 (square profile)</option><option value="1024x1280">1280×1024 (H30T native)</option></select>
+      <label for="tileProfile" style="margin-top:0">Native tile profile</label><select id="tileProfile"><option value="512x640">640×512 (H20T profile)</option><option value="1024x1024" selected>1024×1024 (default square profile)</option><option value="1024x1280">1280×1024 (H30T native)</option></select>
       <div class="hint" id="trainSummary">Training settings are loaded from Training Parameters below and auto-saved.</div></div>
      <button class="btn primary lg block" id="btnTrain" onclick="startTraining()"><svg class="ic"><use href="#i-play"/></svg>Start training</button>
      <div class="row" style="margin-top:7px;gap:7px"><button class="btn" id="btnPauseTraining" onclick="pauseTraining()" disabled>Pause training</button><button class="btn" id="btnResumeTraining" onclick="resumeTraining()" disabled>Resume training</button></div>
@@ -970,11 +970,11 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
     <label for="annotPath">Orthomosaic / thermal image</label>
     <div class="in-row"><input id="annotPath" placeholder="Select a GeoTIFF or image…" /><button class="btn" onclick="browseInto('annotPath','file','Select orthomosaic or thermal image')"><svg class="ic"><use href="#i-folder"/></svg>Browse…</button></div>
     <div class="two-col">
-      <div><label for="tileProfileA">Tile profile</label><select id="tileProfileA" onchange="onProfile()"><option value="640x512" selected>640 × 512 (default; H20T native profile)</option><option value="1024x1024">1024 × 1024 (square profile)</option><option value="1280x1024">1280 × 1024 (H30T native)</option><option value="custom">Custom…</option></select></div>
+      <div><label for="tileProfileA">Tile profile</label><select id="tileProfileA" onchange="onProfile()"><option value="640x512">640 × 512 (H20T native profile)</option><option value="1024x1024" selected>1024 × 1024 (default square profile)</option><option value="1280x1024">1280 × 1024 (H30T native)</option><option value="custom">Custom…</option></select></div>
       <div><label for="overlapPct">Tile overlap (%)</label><input id="overlapPct" type="number" min="0" max="50" step="5" value="20" /></div>
     </div>
     <div id="customTile" style="display:none"><label>Custom W × H (px)</label><div class="two-col"><input id="ctW" type="number" min="64" max="4096" value="1024" aria-label="Tile width" /><input id="ctH" type="number" min="64" max="4096" value="1024" aria-label="Tile height" /></div></div>
-    <div class="hint">Default is 640×512 (H20T native); keep the same profile for dataset generation, training and inference. Square and H30T profiles remain available.</div>
+    <div class="hint">Default is 1024×1024 (YOLO26-OBB square profile); keep the same profile for dataset generation, training and inference. Square and H30T profiles remain available.</div>
   </div>
   <div class="dlg-f"><button class="btn" onclick="$('srcDlg').close()">Cancel</button><button class="btn primary" id="btnLoadAsset" onclick="loadAsset()">Load &amp; tile</button></div></dialog>
 
