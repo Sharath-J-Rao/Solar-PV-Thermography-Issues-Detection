@@ -490,3 +490,7 @@ Inspected thermoai/secret_store.py. P12 is confirmed open; no implementation or 
 
 ### User-directed deferrals
 P12 (credential storage) and P13 (worker snapshot persistence) are skipped by explicit user instruction; neither is resolved or runtime accepted. Resume P14 backup I/O efficiency, then P15–P20 and remaining applicable Section 7 checks. Release acceptance remains pending.
+
+
+### P14 partial — backup efficiency and recovery
+Commit 8a7c81aeac709b3e2e6b21e0854eace03cd25564 stores already-gzipped evidence without recompression and retains rollback directory if rollback raises. ZIP size may increase slightly. Runtime tests not executed. Snapshot-consistent evidence inventory and redundant database validation review remain open. P12/P13 skipped by user. Release ZIP not verified.
