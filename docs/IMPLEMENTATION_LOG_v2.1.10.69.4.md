@@ -109,3 +109,6 @@ M-05.9.3 partial: added SQLiteStore.claim_worker_job(job_id, owner) to atomicall
 
 
 M-05.9.3 follow-up: API claim conflict now returns HTTP 409 without attempting a fenced write under an owner that was never acquired. The supervisor's unexpected-exception failure transition now also supplies dispatch_owner, closing an unfenced terminal-write path. Commit: 6d13416e5285bd0e2b505d23437bc72426165d3b. No tests run or edited.
+
+
+M-05.9 restart recovery/cancellation follow-up: retained-worker reaper now retires an inference dispatch claim only after the persisted worker PID identity no longer matches, using interrupt_worker_claim(job_id, owner); heartbeat age alone never triggers reassignment. Cancellation grace enforcement now covers inference as well as training and writes terminal cancellation with dispatch_owner fencing only after process-tree termination reports verified+terminated. Commits: 4d2a59fecb7cd571c875c8bfb745de59fda032e2, 6c9d6df7fbf1f067242c8c9bf750a6aaf7830920. No tests run or edited.
