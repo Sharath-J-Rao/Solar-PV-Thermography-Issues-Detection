@@ -46,7 +46,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.10"
+          python-version: "3.11"
           cache: pip
       - name: Install Bandit
         run: python -m pip install --upgrade pip bandit
@@ -71,12 +71,12 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.10"
+          python-version: "3.11"
           cache: pip
       - name: Install the selected supported dependency profile
         run: python -m pip install -e ".[${{ matrix.extras }}]"
       - name: Install pip-audit
-        run: python -m pip install --upgrade pip-audit cryptography filelock setuptools
+        run: python -m pip install --upgrade pip-audit cryptography "filelock>=4.3" setuptools
       - name: Remove local application package before third-party dependency audit
         run: python -m pip uninstall -y drone-thermoai-engine
       - name: Audit installed third-party dependency tree
@@ -90,7 +90,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.10"
+          python-version: "3.11"
           cache: pip
       - name: Install security regression dependencies
         run: python -m pip install -e ".[test,raster,image,inference]"
@@ -105,12 +105,12 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.10"
+          python-version: "3.11"
           cache: pip
       - name: Install DirectML runtime profile
         run: python -m pip install -e ".[directml]"
       - name: Audit installed DirectML dependency tree
         run: |
-          python -m pip install --upgrade pip-audit cryptography filelock setuptools
+          python -m pip install --upgrade pip-audit cryptography "filelock>=4.3" setuptools
           python -m pip uninstall -y drone-thermoai-engine
           python -m pip_audit --local --strict --progress-spinner=off
