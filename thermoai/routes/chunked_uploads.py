@@ -890,7 +890,7 @@ def build_router(upload_root: str | Path) -> APIRouter:
                             if not payload or len(payload) > _MAX_CALIBRATION_SIDECAR_BYTES:
                                 raise ValueError("Calibration sidecar is empty or exceeds 64 MiB.")
                             text_payload = payload.decode("utf-8-sig")
-                            if not text_payload.strip() or "\\x00" in text_payload:
+                            if not text_payload.strip() or "\x00" in text_payload:
                                 raise ValueError("Calibration sidecar must contain non-empty UTF-8 text.")
                     except Exception as exc:
                         raise HTTPException(status_code=415, detail=f"Invalid uploaded asset: {exc}") from exc
