@@ -2758,7 +2758,9 @@ function snapshotActiveDetectionAsset() {
   // remains authoritative and exports stream all pages from the server.
   if (D.assetIndex < 0 || !D.assets[D.assetIndex]) return;
   D.assets[D.assetIndex].visible_page_detections = D.list.map(d => ({...d,
-    polygon: d.polygon.map(p => [p[0] / (D.scaleX || 1), p[1] / (D.scaleY || 1)])}));
+    polygon: validDisplayPolygon(d.polygon)
+      ? d.polygon.map(p => [p[0] / (D.scaleX || 1), p[1] / (D.scaleY || 1)])
+      : []}));
 }
 function hasPendingDetectionEdits() {
   return D.list.some(d => d.local_edited);
