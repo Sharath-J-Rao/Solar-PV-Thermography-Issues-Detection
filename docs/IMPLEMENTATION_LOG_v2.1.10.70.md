@@ -146,3 +146,6 @@ F-01 hosted image authentication follow-up: source inspection confirmed all five
 
 ## v2.1.10.70
 Version rollover; no tests executed for this release.
+
+
+v2.1.10.70 — F-02 source reconciliation: hosted browser already hashes files incrementally, persists session ID, pages received chunk status and uploads missing chunks. No duplicate implementation. F-05: removed unconditional browser-side VLM followup and its unused candidate sampler. First response and pending actions remain visible; operator can explicitly request further comparison in the same conversation. This intentionally removes automatic second-pass sampling; server-side tool orchestration is unchanged. Commit 08bdafbc06f96e7da7331758a4c424fad7e5ae87. No tests run or edited.
