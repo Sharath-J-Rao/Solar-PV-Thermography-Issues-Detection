@@ -79,19 +79,18 @@ def _checkpoint_deterministic_setting(resume_dir: Path | None) -> bool | None:
 def execute_training_job(
     request: Any,
     *,
-    host: Any,
-    app_home: Path,
-    settings: Any,
-    store: Any,
-    negative_sample_store: Callable[[], Any],
-    normalize_legacy_virtual_dataset_request: Callable[[Any], Any],
-    resolve_configured_runs_dir: Callable[[Any], Path],
-    update_training_snapshot: Callable[..., None],
+    services: Any,
     http_exception_cls: type[Exception],
 ) -> dict[str, Any]:
-    """Execute the existing training workflow using injected runtime services."""
-    app = host
-    HTTPException = http_exception_cls  # preserve the API error contract without importing FastAPI
+    """Execute the persisted training workflow through an explicit service object."""
+    app_home = services.app_home
+    settings = services.settings
+    store = services.store
+    negative_sample_store = services.negative_sample_store
+    normalize_legacy_virtual_dataset_request = services.normalize_legacy_virtual_dataset_request
+    resolve_configured_runs_dir = services.resolve_configured_runs_dir
+    update_training_snapshot = services.update_training_snapshot
+    HTTPException = http_exception_cls  # API-compatible error contract without importing FastAPI
 
     request = normalize_legacy_virtual_dataset_request(request)
     from .yolo26_obb import YOLO26OBBAdapter, YOLO26OBBConfig, YOLO26OBBError
@@ -99,7 +98,7 @@ def execute_training_job(
                            infer_dataset_parent_from_prepared_summary, _safe_yaml_load, _class_names)
     from .config import class_map_from_names, validate_class_names
 
-    if not app.state.training_run_lock.acquire(blocking=False):
+    if not services.training_run_lock.acquire(blocking=False):
         raise HTTPException(status_code=409, detail="A training run is already active. Wait for it to finish before starting another.")
     run_name = ""
     log_path: Path | None = None
@@ -111,7 +110,7 @@ def execute_training_job(
     auto_clear_dataset_cache = True
     cache_cleanup: dict[str, Any] = {"enabled": False, "cleared": False}
     try:
-        worker_context = app.state.training_worker_context
+        worker_context = services.context.model_dump()
         training_project = next(
             (item for item in store.list_projects() if item["id"] == worker_context.get("project_id")), None
         )
@@ -122,9 +121,9 @@ def execute_training_job(
         persistent_job = store.get_job(training_job_id)
         if not training_run_id or not persistent_job or persistent_job.get("run_id") != training_run_id:
             raise StoreError("The training worker context does not match its persistent run/job record")
-        app.state.active_training_job_id = training_job_id
+        services.active_training_job_id = training_job_id
     except Exception as exc:
-        app.state.training_run_lock.release()
+        services.training_run_lock.release()
         raise HTTPException(status_code=500, detail=f"Could not attach to persistent training record: {exc}") from exc
 
     def cleanup_virtual_dataset_cache() -> dict[str, Any]:
@@ -715,8 +714,8 @@ def execute_training_job(
                     **over,
                     amp=bool(saved.get("AMP", False)),
                     workers=effective_workers,
-                    cancel_file=(app.state.training_worker_context or {}).get("cancel_file"),
-                    pause_file=(app.state.training_worker_context or {}).get("pause_file"),
+                    cancel_file=(services.context.model_dump() or {}).get("cancel_file"),
+                    pause_file=(services.context.model_dump() or {}).get("pause_file"),
                     on_pause_state=publish_training_pause_state,
                 )
         finally:
@@ -726,7 +725,7 @@ def execute_training_job(
         run_dir.mkdir(parents=True, exist_ok=True)
         if log_path.is_file():
             shutil.copy2(log_path, run_dir / "training.log")
-        cancel_file_value = (app.state.training_worker_context or {}).get("cancel_file")
+        cancel_file_value = (services.context.model_dump() or {}).get("cancel_file")
         cancellation_requested = bool(cancel_file_value and Path(cancel_file_value).is_file())
         if cancellation_requested:
             ended_utc = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -896,6 +895,6 @@ def execute_training_job(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     finally:
         if getattr(app.state, "active_training_job_id", None) == training_job_id:
-            app.state.active_training_job_id = None
-        if app.state.training_run_lock.locked():
-            app.state.training_run_lock.release()
+            services.active_training_job_id = None
+        if services.training_run_lock.locked():
+            services.training_run_lock.release()

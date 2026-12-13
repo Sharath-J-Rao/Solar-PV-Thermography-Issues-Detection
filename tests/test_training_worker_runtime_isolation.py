@@ -51,7 +51,9 @@ def test_training_worker_runtime_does_not_import_api_or_asgi_frameworks(tmp_path
     assert runtime.store.path == (tmp_path / "app-home" / "solarpv.sqlite3").resolve()
     assert runtime.app_home == (tmp_path / "app-home").resolve()
     assert callable(runtime.executor)
-    assert runtime.host.state.training_worker_context["job_id"] == context.job_id
+    assert runtime.services.context.job_id == context.job_id
+    assert runtime.services.health()["worker_type"] == "training_process"
+    assert "host" not in runtime.__dataclass_fields__
     assert ("thermoai.api" in sys.modules) == api_was_loaded
 
 
