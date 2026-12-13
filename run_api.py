@@ -112,6 +112,9 @@ def _bind_hosted_socket(port: int) -> socket.socket:
         exclusive_address = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
         if exclusive_address is not None:
             server_socket.setsockopt(socket.SOL_SOCKET, exclusive_address, 1)
+        elif os.name == "posix":
+            # Permit restart after closed connections enter TIME_WAIT, not concurrent listeners.
+            server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         server_socket.bind(("0.0.0.0", int(port)))
         server_socket.listen(2048)
         server_socket.setblocking(False)
