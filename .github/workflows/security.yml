@@ -76,7 +76,7 @@ jobs:
       - name: Install the selected supported dependency profile
         run: python -m pip install -e ".[${{ matrix.extras }}]"
       - name: Install pip-audit
-        run: python -m pip install --upgrade pip-audit
+        run: python -m pip install --upgrade pip-audit cryptography filelock setuptools
       - name: Remove local application package before third-party dependency audit
         run: python -m pip uninstall -y drone-thermoai-engine
       - name: Audit installed third-party dependency tree
@@ -111,6 +111,6 @@ jobs:
         run: python -m pip install -e ".[directml]"
       - name: Audit installed DirectML dependency tree
         run: |
-          python -m pip install --upgrade pip-audit
+          python -m pip install --upgrade pip-audit cryptography filelock setuptools
           python -m pip uninstall -y drone-thermoai-engine
           python -m pip_audit --local --strict --progress-spinner=off
