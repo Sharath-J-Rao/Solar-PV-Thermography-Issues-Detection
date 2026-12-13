@@ -472,7 +472,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             app.state.http_responses_by_status[status_key] = app.state.http_responses_by_status.get(status_key, 0) + 1
         logging.info("http_request", extra={
             "request_id": request_id, "http_method": request.method,
-            "http_route": request.url.path, "http_status": int(response.status_code),
+            "http_route": ("/shared-metrics/[redacted]" if request.url.path.startswith("/shared-metrics/") else request.url.path),
+            "http_status": int(response.status_code),
             "duration_ms": round(elapsed_ms, 2), "deploy_mode": deploy_mode,
         })
         return response
