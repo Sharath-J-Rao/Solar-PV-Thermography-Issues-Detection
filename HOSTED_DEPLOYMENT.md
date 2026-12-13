@@ -22,6 +22,21 @@ Chunked GeoTIFF upload is available under `/api/v1/uploads/chunked`. Each file i
 
 The default quota is 8 active sessions and 200 GiB of reserved staging capacity. Operators can set `SOLARPV_UPLOAD_MAX_ACTIVE_SESSIONS`, `SOLARPV_UPLOAD_MAX_STAGING_GIB` and `SOLARPV_UPLOAD_MAX_CONCURRENT_CHUNKS`. Sessions expire after 24 hours of inactivity.
 
+## Persistent Docker data volume
+
+The default Compose deployment uses the named Docker volume `solarpv_data` (override its name with `SOLARPV_DATA_VOLUME`) rather than a host bind mount. Docker initializes a new named volume from the image's `/data` directory, retaining the image-provisioned ownership for the non-root application user (UID/GID 10001). This avoids fresh bind-mount directories being created as root and causing SQLite, logs or cache writes to fail. The application container itself continues to run as the non-root `solarpv` user.
+
+If upgrading an older Compose deployment that used `./solarpv-data:/data`, stop the old container and back up that directory before switching. Copy its contents into the named volume before starting the new configuration; do not assume Docker migrates bind-mounted data automatically. For example, after creating the target volume with `docker volume create solarpv_data`, run:
+
+```sh
+docker run --rm \\
+  -v "$(pwd)/solarpv-data:/from:ro" \\
+  -v solarpv_data:/to \\
+  alpine sh -c 'cp -a /from/. /to/ && chown -R 10001:10001 /to'
+```
+
+Verify the volume contents and retain the original backup before removing the old host directory. If a custom volume name is configured, use that exact name in the migration command.
+
 ## Operational constraints
 
 - Persist the configured data volume and include it in backup/restore procedures.
