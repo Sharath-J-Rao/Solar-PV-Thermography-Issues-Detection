@@ -1481,7 +1481,8 @@ class SQLiteStore:
             return True
 
     def attach_worker_process(self, job_id: str, worker_type: str, pid: int,
-                              identity: str | None, *, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
+                              identity: str | None, *, metadata: dict[str, Any] | None = None,
+                              dispatch_owner: str | None = None) -> dict[str, Any]:
         """Persist child-process identity without overwriting a fast worker's state.
 
         The worker may update or even finish its job between Popen() and the
@@ -1498,6 +1499,13 @@ class SQLiteStore:
             progress = _load(row["progress_json"], {})
             if not isinstance(progress, dict):
                 progress = {}
+            persisted_owner = str(progress.get("dispatch_owner") or "")
+            if persisted_owner and (not dispatch_owner or dispatch_owner != persisted_owner):
+                raise StoreError("Worker process attachment rejected: dispatch ownership mismatch.")
+            if dispatch_owner and dispatch_owner != persisted_owner:
+                raise StoreError("Worker process attachment rejected: dispatch claim was lost.")
+            if dispatch_owner and row["status"] != "running":
+                raise StoreError("Worker process attachment rejected: claimed job is not running.")
             progress.update(metadata or {})
             progress.update({
                 "worker_type": str(worker_type),
