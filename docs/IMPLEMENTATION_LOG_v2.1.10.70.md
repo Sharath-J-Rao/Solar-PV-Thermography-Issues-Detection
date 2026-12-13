@@ -241,3 +241,6 @@ For every remaining audit implementation, inspect connected backend/frontend con
 
 
 Section 7.3.4: extracted canonical class metadata and defect guidance endpoints into routes/detection_metadata.py (c6a5be5, a859118). Preserved query constraints, class map, response fields and errors; no taxonomy changes. Inspected related defect reference/taxonomy tests and API workflow/UI entry files. Runtime tests and exhaustive frontend caller inspection pending.
+
+
+Section 7.3.5: extracted dataset make/make-folder endpoints into routes/dataset_build.py (1dbe218, 59afd6b); preserved all builder arguments, technology folder and optional grayscale mirror behavior. Removed unused exception imports. Inspected batch dataset, grayscale and API workflow tests. Runtime and exhaustive frontend verification pending.
