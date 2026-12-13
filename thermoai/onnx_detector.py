@@ -60,8 +60,8 @@ class ONNXDetector:
         except (AttributeError, OSError):
             count = os.cpu_count() or 1
         # Inspect the current cgroup and its ancestors, including the mount root.
-        roots = [(Path("/sys/fs/cgroup"), True), (Path("/sys/fs/cgroup/cpu"), False),
-                 (Path("/sys/fs/cgroup/cpu,cpuacct"), False)]
+        roots: list[tuple[Path, bool, Path]] = [(Path("/sys/fs/cgroup"), True, Path(".")), (Path("/sys/fs/cgroup/cpu"), False, Path(".")),
+                 (Path("/sys/fs/cgroup/cpu,cpuacct"), False, Path("."))]
         memberships: dict[str, str] = {}
         try:
             for line in Path("/proc/self/cgroup").read_text().splitlines():
@@ -70,8 +70,29 @@ class ONNXDetector:
                     memberships[controller] = location
         except (OSError, ValueError):
             pass
-        for root, unified in roots:
-            relative = Path(memberships.get("" if unified else "cpu", "/").lstrip("/"))
+        roots = [(root, unified, Path(memberships.get("" if unified else "cpu", "/").lstrip("/"))) for root, unified, _ in roots]
+        # Discover nonstandard cgroup mount points and mount-relative memberships.
+        try:
+            for line in Path("/proc/self/mountinfo").read_text().splitlines():
+                left, right = line.split(" - ", 1)
+                fields, fs = left.split(), right.split()
+                unified = fs[0] == "cgroup2"
+                if not unified and not (fs[0] == "cgroup" and "cpu" in fs[2].split(",")):
+                    continue
+                import re
+                def unescape_mount(value: str) -> str:
+                    return re.sub(r"\\([0-7]{3})", lambda match: chr(int(match.group(1), 8)), value)
+                mount_root = Path(unescape_mount(fields[3]))
+                mount_point = Path(unescape_mount(fields[4]))
+                membership = Path(memberships.get("" if unified else "cpu", "/"))
+                try:
+                    relative = membership.relative_to(mount_root)
+                except ValueError:
+                    continue
+                roots.append((mount_point, unified, relative))
+        except (OSError, ValueError, IndexError):
+            pass
+        for root, unified, relative in roots:
             if ".." in relative.parts:
                 continue
             current = root / relative
