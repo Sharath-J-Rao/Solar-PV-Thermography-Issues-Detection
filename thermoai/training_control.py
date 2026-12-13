@@ -1,11 +1,12 @@
 """Cooperative training pause/resume checks at safe trainer boundaries."""
 from __future__ import annotations
 
+import stat
 import time
 from pathlib import Path
 from typing import Any, Callable
 
-from .filesystem import is_link_or_reparse_point, is_regular_nonsymlink_file
+from .filesystem import is_link_or_reparse_stat
 
 
 def wait_if_training_paused(
@@ -26,14 +27,17 @@ def wait_if_training_paused(
     cancel_path = Path(cancel_file) if cancel_file else None
     interval = max(0.05, min(float(poll_interval), 2.0))
 
-    def cancelled() -> bool:
-        if cancel_path is None:
+    def signal_present(path: Path | None, name: str) -> bool:
+        # One metadata read avoids races when a legitimate resume removes the marker.
+        if path is None:
             return False
-        if is_link_or_reparse_point(cancel_path):
-            raise RuntimeError("Training cancellation signal became a link or reparse point.")
-        if cancel_path.exists() and not is_regular_nonsymlink_file(cancel_path):
-            raise RuntimeError("Training cancellation signal must be a regular file.")
-        return is_regular_nonsymlink_file(cancel_path)
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return False
+        if is_link_or_reparse_stat(info) or not stat.S_ISREG(info.st_mode):
+            raise RuntimeError(f"Training {name} signal must be a regular, non-linked file.")
+        return True
 
     def publish(state: str) -> None:
         if on_state_change is not None:
@@ -43,34 +47,18 @@ def wait_if_training_paused(
                 # Observability must never break the training loop.
                 pass
 
-    if cancelled():
-        trainer.stop = True
-        publish("cancelling")
-        return "cancelled"
-    if pause_path is None:
-        return "running"
-    if is_link_or_reparse_point(pause_path):
-        raise RuntimeError("Training pause signal became a link or reparse point.")
-    if not pause_path.exists():
-        return "running"
-
-    publish("paused")
+    paused = False
     while True:
-        if is_link_or_reparse_point(pause_path):
-            raise RuntimeError("Training pause signal became a link or reparse point.")
-        if not pause_path.exists():
-            break
-        if not is_regular_nonsymlink_file(pause_path):
-            raise RuntimeError("Training pause signal must be a regular file.")
-        if cancelled():
+        # Cancellation takes priority even if the pause marker is invalid.
+        if signal_present(cancel_path, "cancellation"):
             trainer.stop = True
             publish("cancelling")
             return "cancelled"
+        if not signal_present(pause_path, "pause"):
+            if paused:
+                publish("running")
+            return "running"
+        if not paused:
+            publish("paused")
+            paused = True
         time.sleep(interval)
-
-    if cancelled():
-        trainer.stop = True
-        publish("cancelling")
-        return "cancelled"
-    publish("running")
-    return "running"
