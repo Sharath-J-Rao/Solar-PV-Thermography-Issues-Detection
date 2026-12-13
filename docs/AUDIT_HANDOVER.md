@@ -183,3 +183,6 @@ M-05.9.2 partial: InferenceExecutionService now accepts an explicit dispatch_own
 
 
 M-05.9.3 partial: added SQLiteStore.claim_worker_job(job_id, owner) to atomically claim the specific inference request without consuming an older queued job; it preserves the global inference/training accelerator reservation and records claim event/progress. PersistentWorkerChannel.dispatch now transmits the owner token. API inference submission creates an owner token, claims the exact job before dispatch, sends it to the worker, heartbeats the claim every 3 seconds, and fences supervisor failure/exit writes with dispatch_owner. If heartbeat ownership is lost, supervisor stops writing rather than touching another owner's job. Commits: 475d8ebd5773a20767822c5087d3724b1b4d3552, 40e477b6d8957173dc1546cda23872db01a512d2, 31d709a7af856c6b6d6c31d004396d3e6df46bc9. Still pending: runtime validation of startup/claim/heartbeat and failure paths; explicit cancellation confirmation integration and safe restart recovery; no tests run or edited.
+
+
+M-05.9.3 follow-up: API claim conflict now returns HTTP 409 without attempting a fenced write under an owner that was never acquired. The supervisor's unexpected-exception failure transition now also supplies dispatch_owner, closing an unfenced terminal-write path. Commit: 6d13416e5285bd0e2b505d23437bc72426165d3b. No tests run or edited.
