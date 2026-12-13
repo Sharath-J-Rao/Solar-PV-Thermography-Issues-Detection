@@ -122,36 +122,14 @@ def _execute_copilot_job_lifecycle_action(
 
 def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                worker_mode: bool = False) -> FastAPI | HeadlessWorkerHost:
-    # The isolated inference worker composes execution handlers from this module,
-    # but it never serves HTTP. Avoid importing FastAPI/Starlette in that process;
-    # the lightweight stand-ins below exist only so unused route declarations can
-    # be evaluated while the headless host's decorators discard them.
+    # Legacy callers use the same framework-free runtime as persistent workers.
     if worker_mode:
-        FastAPI = None  # noqa: N806 - mirrors the API factory's conditional dependency
-        Request = Any  # noqa: N806
+        from .worker_runtime import create_inference_runtime
+        return create_inference_runtime(database_path)
 
-        class HTTPException(RuntimeError):  # noqa: N818 - headless placeholder only
-            def __init__(self, status_code: int = 500, detail: Any = None, **_kwargs: Any) -> None:
-                super().__init__(str(detail if detail is not None else status_code))
-                self.status_code = status_code
-                self.detail = detail
-
-        def Query(default: Any = None, **_kwargs: Any) -> Any:  # noqa: N802
-            return default
-
-        class _UnusedResponse:
-            def __init__(self, *args: Any, **kwargs: Any) -> None:
-                raise RuntimeError("HTTP response objects are unavailable in the headless worker.")
-
-        FileResponse = HTMLResponse = Response = StreamingResponse = _UnusedResponse  # noqa: N806
-
-        class BackgroundTask:  # noqa: N818 - headless placeholder only
-            def __init__(self, *_args: Any, **_kwargs: Any) -> None:
-                raise RuntimeError("Background response tasks are unavailable in the headless worker.")
-    else:
-        from fastapi import FastAPI, HTTPException, Query, Request
-        from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
-        from starlette.background import BackgroundTask
+    from fastapi import FastAPI, HTTPException, Query, Request
+    from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
+    from starlette.background import BackgroundTask
 
     def _bind_fastapi_request_type(handler):
         """Resolve Request from this factory's local FastAPI import before route registration.
@@ -292,8 +270,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             finally:
                 live_app.state.inference_worker_process = None
 
-    app = (HeadlessWorkerHost(__version__) if worker_mode else
-           FastAPI(title="Solar PV Thermography Detection App", version=__version__, lifespan=app_lifespan))
+    app = FastAPI(title="Solar PV Thermography Detection App", version=__version__, lifespan=app_lifespan)
     app.state.http_metrics_lock = threading.RLock()
     app.state.http_requests_total = 0
     app.state.http_duration_seconds_sum = 0.0
@@ -696,37 +673,35 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         store.update_detection_module_association(job_id, detection_id, association)
         return association
 
-    if not worker_mode:
-        # Keep browser/UI and review routers out of the inference child.
-        from .annotation import build_router as build_annotation_router
-        from .labelinspector import build_router as build_label_router
-        from .routes.detection_review import build_router as build_detection_review_router
-        from .routes.job_events import build_router as build_job_events_router
-        from .routes.chunked_uploads import build_router as build_chunked_upload_router
-        from .routes.operations import build_router as build_operations_router
-        from .routes.settings import build_router as build_settings_router
-        from .routes.dataset_index import build_router as build_dataset_index_router
-        from .routes.projects import build_router as build_projects_router
-        from .routes.job_lifecycle import build_router as build_job_lifecycle_router
-        from .job_lifecycle import JobLifecycleService
-        app.include_router(build_settings_router(settings=settings, ui_state=ui_state, backup_lock=app.state.backup_lock,
-                                                  secret_store=ai_secret))
-        app.include_router(build_projects_router(store))
-        app.include_router(build_job_lifecycle_router(JobLifecycleService(store=store, app_home=app_home)))
-        app.include_router(build_operations_router(
-            state=app.state, store=store, version=app.version, deploy_mode=deploy_mode,
-            schema_version=SCHEMA_VERSION, recovered_jobs=recovered_jobs,
-        ))
-        app.include_router(build_annotation_router())
-        app.include_router(build_label_router(allowed_root=hosted_data_root if deploy_mode == "hosted" else None))
-        app.include_router(build_detection_review_router(store))
-        app.include_router(build_job_events_router(store))
-        app.include_router(build_dataset_index_router(
-            store=store, allowed_root=hosted_data_root if deploy_mode == "hosted" else None,
-        ))
-        # Upload staging is app-owned in desktop mode and data-root jailed in hosted mode.
-        upload_root = (hosted_data_root or app_home) / "uploads"
-        app.include_router(build_chunked_upload_router(upload_root))
+    from .annotation import build_router as build_annotation_router
+    from .labelinspector import build_router as build_label_router
+    from .routes.detection_review import build_router as build_detection_review_router
+    from .routes.job_events import build_router as build_job_events_router
+    from .routes.chunked_uploads import build_router as build_chunked_upload_router
+    from .routes.operations import build_router as build_operations_router
+    from .routes.settings import build_router as build_settings_router
+    from .routes.dataset_index import build_router as build_dataset_index_router
+    from .routes.projects import build_router as build_projects_router
+    from .routes.job_lifecycle import build_router as build_job_lifecycle_router
+    from .job_lifecycle import JobLifecycleService
+    app.include_router(build_settings_router(settings=settings, ui_state=ui_state, backup_lock=app.state.backup_lock,
+                                              secret_store=ai_secret))
+    app.include_router(build_projects_router(store))
+    app.include_router(build_job_lifecycle_router(JobLifecycleService(store=store, app_home=app_home)))
+    app.include_router(build_operations_router(
+        state=app.state, store=store, version=app.version, deploy_mode=deploy_mode,
+        schema_version=SCHEMA_VERSION, recovered_jobs=recovered_jobs,
+    ))
+    app.include_router(build_annotation_router())
+    app.include_router(build_label_router(allowed_root=hosted_data_root if deploy_mode == "hosted" else None))
+    app.include_router(build_detection_review_router(store))
+    app.include_router(build_job_events_router(store))
+    app.include_router(build_dataset_index_router(
+        store=store, allowed_root=hosted_data_root if deploy_mode == "hosted" else None,
+    ))
+    # Upload staging is app-owned in desktop mode and data-root jailed in hosted mode.
+    upload_root = (hosted_data_root or app_home) / "uploads"
+    app.include_router(build_chunked_upload_router(upload_root))
 
 
     @app.get("/", response_class=HTMLResponse)
@@ -3930,7 +3905,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
 
     # A startup-only sweep avoids racing active exporters/trainers while keeping
     # abandoned generated artifacts from accumulating after process crashes.
-    if not worker_mode and recover_jobs:
+    if recover_jobs:
         try:
             from .retention import cleanup_managed_artifacts
 
