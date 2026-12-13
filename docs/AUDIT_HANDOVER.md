@@ -138,3 +138,5 @@ M-01 registry promotion: allow existing unverified artifact with no class hash t
 M-01 worker integration: after adapter load/cache retrieval, register verified v1/v2 taxonomy and link run to verified artifact before detections. Existing profile/hash conflicts fail safely. Additional model checksum read per job; packaging and stale historical registry conflicts still need attention. No tests run.
 
 M-01 deployment preflight: require archived config/classes_v1.json and verify 41-class maps differ only at index 33 (318 to 112). Docker source-copy already includes both files. Standalone wheel config packaging remains a separate limitation. No tests run.
+
+M-01 canonical safeguard: v2 loader checks archived v1 profile and exact equality of all 40 unaffected entries, plus approved ID/name at index 33. Explicit model-specific loader remains independent. Archive must accompany canonical v2 config; cached v2 map refresh follows current file stat, not archive stat. No tests run.

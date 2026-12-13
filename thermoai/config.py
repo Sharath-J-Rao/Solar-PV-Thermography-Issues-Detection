@@ -141,8 +141,18 @@ def _load_class_map_uncached(path: Path, *, canonical: bool = True) -> ClassMap:
     if sorted(by_index) != list(range(expected)):
         raise ConfigError(f"Canonical model indices must be contiguous 0..{expected - 1}")
     ordered_ids = [int(by_index[index]["class_id"]) for index in range(expected)]
-    if canonical and profile != "solar_pv_qc_full_taxonomy_v2" and ordered_ids != sorted(ordered_ids):
-        raise ConfigError("Canonical model indices must follow ascending stable class_id order")
+    if canonical:
+        if profile == "solar_pv_qc_full_taxonomy_v2":
+            legacy = _load_class_map_uncached(path.with_name("classes_v1.json"), canonical=False)
+            if legacy.profile != "solar_pv_qc_full_taxonomy_v1":
+                raise ConfigError("Archived thermal taxonomy has an invalid profile")
+            if (legacy.model_by_index[33]["class_id"] != 318
+                    or by_index[33]["class_id"] != 112
+                    or by_index[33]["name"] != "combiner_box_offline"
+                    or any(by_index[i] != legacy.model_by_index[i] for i in range(expected) if i != 33)):
+                raise ConfigError("Thermal v2 must preserve all legacy class entries except index 33")
+        elif ordered_ids != sorted(ordered_ids):
+            raise ConfigError("Canonical model indices must follow ascending stable class_id order")
     return ClassMap(schema_version, profile, by_id, by_index, names, stable_hash(data))
 
 
