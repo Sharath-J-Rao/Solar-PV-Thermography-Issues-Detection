@@ -169,6 +169,7 @@ def _open_browser_after_health(port: int, timeout_seconds: int = 120) -> None:
 
 def main() -> None:
     """Start the selected runtime; desktop defaults remain the original loopback flow."""
+    # The application emits structured, redacted request logs; avoid duplicate raw URL logs.
     deploy_mode = os.environ.get("SOLARPV_DEPLOY_MODE", "desktop").strip().casefold()
     if deploy_mode not in {"desktop", "hosted"}:
         raise RuntimeError("SOLARPV_DEPLOY_MODE must be 'desktop' or 'hosted'.")
@@ -194,7 +195,7 @@ def main() -> None:
                              name="hosted-local-ui-opener", daemon=True).start()
         try:
             server = uvicorn.Server(uvicorn.Config(
-                app, host="0.0.0.0", port=port, log_level="info",
+                app, host="0.0.0.0", port=port, log_level="info", access_log=False,
                 proxy_headers=True, forwarded_allow_ips=_trusted_proxy_ips(),
             ))
             server.run(sockets=[server_socket])
@@ -225,7 +226,7 @@ def main() -> None:
                      name="web-ui-opener", daemon=True).start()
     try:
         server = uvicorn.Server(uvicorn.Config(
-            app, host=HOST, port=port, log_level="info", proxy_headers=False, forwarded_allow_ips="",
+            app, host=HOST, port=port, log_level="info", access_log=False, proxy_headers=False, forwarded_allow_ips="",
         ))
         server.run(sockets=[server_socket])
     finally:
