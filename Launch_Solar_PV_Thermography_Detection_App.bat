@@ -1,10 +1,10 @@
 @echo off
 setlocal EnableExtensions
-title Solar PV Thermography Detection App v2.1.10.70
+title Solar PV Thermography Detection App v2.1.10.71
 for %%I in ("%~dp0.") do set "APP_ROOT=%%~fI"
 cd /d "%APP_ROOT%"
-set "APP_VERSION=2.1.10.70"
-set "RUNTIME_DEPS_REV=5"
+set "APP_VERSION=2.1.10.71"
+set "RUNTIME_DEPS_REV=6"
 set "INSTALL_DIR="
 
 rem Resolve only a valid absolute saved folder; reject stale values such as "ECHO is off".
@@ -56,7 +56,7 @@ rem PowerShell handles paths containing parentheses without CMD CALL label parsi
 powershell -NoProfile -ExecutionPolicy Bypass -File "%APP_ROOT%\Ensure_Application_Directories.ps1" -Root "%INSTALL_DIR%"
 if errorlevel 1 goto :folderfail
 
-rem Reuse the persistent private environment when it already runs Python 3.10 or newer.
+rem Reuse the persistent private environment when it already runs Python 3.11 or newer.
 echo [2/6] Checking the Python environment...
 if exist "%INSTALL_DIR%\venv\Scripts\python.exe" goto :check_existing_venv
 
@@ -74,11 +74,11 @@ goto :venv_ready
 
 :check_existing_venv
 set "PYTHON=%INSTALL_DIR%\venv\Scripts\python.exe"
-"%PYTHON%" -c "import sys; print('       Existing environment:',sys.version); raise SystemExit(0 if sys.version_info >= (3,10) else 1)"
+"%PYTHON%" -c "import sys; print('       Existing environment:',sys.version); raise SystemExit(0 if sys.version_info >= (3,11) else 1)"
 if errorlevel 1 goto :oldpythonfail
 echo       Reusing the existing private Python environment.
 :venv_ready
-"%PYTHON%" -c "import sys; print('       Using Python',sys.version); raise SystemExit(0 if sys.version_info >= (3,10) else 1)"
+"%PYTHON%" -c "import sys; print('       Using Python',sys.version); raise SystemExit(0 if sys.version_info >= (3,11) else 1)"
 if errorlevel 1 goto :pythonfail
 
 rem Set all app data/cache paths before importing the application.
@@ -117,7 +117,7 @@ if errorlevel 1 goto :installfail
 
 :dependencies_ready
 echo       Checking training, MCP, vector and localization components...
-"%PYTHON%" -c "import torch,onnx,ultralytics; assert torch.__version__.split('+')[0]=='2.9.1' and ultralytics.__version__=='8.4.231'" >nul 2>nul
+"%PYTHON%" -c "import torch,onnx,ultralytics; assert torch.__version__.split('+')[0]=='2.14.1' and ultralytics.__version__=='8.4.231'" >nul 2>nul
 if not errorlevel 1 goto :auto_mcp
 "%PYTHON%" "%APP_DIR%\install_torch.py" --log "%INSTALL_DIR%\logs\training_dependencies_install.log"
 if errorlevel 1 goto :auto_training_warn
@@ -185,14 +185,14 @@ exit /b 1
 
 :pythonfail
 echo.
-echo ERROR: A working Python 3.10+ interpreter was not found or selected.
+echo ERROR: A working Python 3.11+ interpreter was not found or selected.
 echo The launcher did not install or change system Python.
 pause
 exit /b 1
 
 :oldpythonfail
 echo.
-echo ERROR: The saved private environment uses Python older than 3.10.
+echo ERROR: The saved private environment uses Python older than 3.11.
 echo Rename only the venv folder to recreate it; data, models and runs are separate.
 pause
 exit /b 1
@@ -206,7 +206,7 @@ exit /b 1
 
 :preflightfail
 echo.
-echo ERROR: Deployment preflight failed. Review: %INSTALL_DIR%\logs\deployment_preflight_v2.1.10.70.json
+echo ERROR: Deployment preflight failed. Review: %INSTALL_DIR%\logs\deployment_preflight_v2.1.10.71.json
 pause
 exit /b 1
 
