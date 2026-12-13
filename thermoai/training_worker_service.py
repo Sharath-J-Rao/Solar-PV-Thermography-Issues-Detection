@@ -17,7 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .filesystem import (open_regular_file_verified, reject_linked_path_components,
                          is_regular_nonsymlink_file, is_link_or_reparse_point,
-                         is_real_directory, normalized_path_key)
+                         is_real_directory)
 from .training_models import TrainRequest
 
 _MAX_WORKER_CONTEXT_BYTES = 1024 * 1024
@@ -52,7 +52,7 @@ class TrainingWorkerContext(BaseModel):
             context = cls.model_validate(value)
         except ValueError:
             raise
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        except OSError as exc:
             raise ValueError("Training worker context is unreadable or invalid JSON.") from exc
 
         # The worker service later removes its context, cancel, and pause files.
@@ -63,11 +63,11 @@ class TrainingWorkerContext(BaseModel):
         expected_context = worker_directory / f"{context.job_id}.json"
         expected_cancel = worker_directory / f"{context.job_id}.cancel"
         expected_pause = worker_directory / f"{context.job_id}.pause"
-        if normalized_path_key(context_path) != normalized_path_key(expected_context):
+        if context_path != expected_context:
             raise ValueError("Training worker context path does not match the application/job identity.")
-        if normalized_path_key(context.cancel_file) != normalized_path_key(expected_cancel):
+        if Path(context.cancel_file).expanduser().absolute() != expected_cancel:
             raise ValueError("Training worker cancellation path does not match the job identity.")
-        if context.pause_file and normalized_path_key(context.pause_file) != normalized_path_key(expected_pause):
+        if context.pause_file and Path(context.pause_file).expanduser().absolute() != expected_pause:
             raise ValueError("Training worker pause path does not match the job identity.")
         if is_link_or_reparse_point(app_home) or not is_real_directory(app_home):
             raise ValueError("Training worker application home must be a real directory, not a link or reparse point.")
