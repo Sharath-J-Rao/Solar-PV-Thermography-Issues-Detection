@@ -208,7 +208,8 @@ def _apply_raster_display_scaling(
 
 @lru_cache(maxsize=32)
 def _cached_raster_display_profile(
-    asset_value: str, mtime_ns: int, ctime_ns: int, size_bytes: int, device_id: int, inode: int
+    asset_value: str, mtime_ns: int, ctime_ns: int, size_bytes: int, device_id: int, inode: int,
+    small_file_fingerprint: str,
 ):
     """Cache stable display bands, palette and asset-wide stretch by file identity."""
     try:
@@ -268,13 +269,32 @@ def _cached_raster_display_profile(
         return indexes, value_range, palette_values
 
 
+_SMALL_RASTER_PROFILE_HASH_LIMIT = 8 * 1024 * 1024
+
+
+def _small_raster_profile_fingerprint(path: Path, size_bytes: int) -> str:
+    """Hash small raster assets so Windows same-size/same-timestamp edits invalidate cache.
+
+    Large orthomosaics deliberately remain stat-keyed: hashing multi-gigabyte files for
+    each map tile request would defeat the bounded windowed raster pipeline.
+    """
+    if size_bytes < 0 or size_bytes > _SMALL_RASTER_PROFILE_HASH_LIMIT:
+        return ""
+    digest = hashlib.blake2b(digest_size=16)
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def get_raster_display_profile(asset: str | Path):
     """Return a cached asset-wide display profile shared by inference, annotation and XYZ tiles."""
     path = Path(asset).expanduser().resolve(strict=True)
     stat = path.stat()
+    fingerprint = _small_raster_profile_fingerprint(path, int(stat.st_size))
     return _cached_raster_display_profile(
         str(path), stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size,
-        int(getattr(stat, "st_dev", 0)), int(getattr(stat, "st_ino", 0)),
+        int(getattr(stat, "st_dev", 0)), int(getattr(stat, "st_ino", 0)), fingerprint,
     )
 
 

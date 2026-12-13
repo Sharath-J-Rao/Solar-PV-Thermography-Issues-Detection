@@ -48,8 +48,13 @@ def test_training_workers_ignore_unsupported_cpu_quota_and_use_affinity(monkeypa
 
 def test_training_workers_recognize_explicit_cuda_index_strings():
     settings = {"AutoWorkers": True, "Workers": 0}
-    assert resolve_training_workers(settings, "cuda:0", cpu_count=12) == 6
-    assert resolve_training_workers(settings, "CUDA:1", cpu_count=12) == 6
+    assert resolve_training_workers(settings, "cuda:0", cpu_count=12, platform_name="linux") == 6
+    assert resolve_training_workers(settings, "CUDA:1", cpu_count=12, platform_name="linux") == 6
+
+
+def test_training_workers_apply_windows_cuda_worker_safety_cap():
+    settings = {"AutoWorkers": True, "Workers": 0}
+    assert resolve_training_workers(settings, "cuda:0", cpu_count=12, platform_name="windows") == 4
 
 
 def test_training_worker_selector_does_not_treat_booleans_as_cuda_device_ids():

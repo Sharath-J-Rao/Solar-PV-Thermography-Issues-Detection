@@ -1,25 +1,29 @@
-# Implementation log - v2.1.10.69.4
+# On-screen implementation log — v2.1.10.69.4
 
-## Scope
+This log is maintained in the repository and the key entries are also reported in the live conversation.
 
-This integration brings the VLM Review and AI training experiment work into the existing worker-service branch and fixes application source installation so that the launched application is not tied to the extracted ZIP directory.
+## 2026-12-13 — Detection runtime and Windows regression pass
 
-## Implemented in source
+### 1. Detection `project_id` UnboundLocalError
+- **Observed:** `local variable 'project_id' referenced before assignment` during Detect & Review.
+- **Root cause:** `InferenceJobRunner.run_detection_job` assigned `project_id` and `run_id` only inside the optional raw-image image-ZIP block, but the completion/evidence-compaction path uses `project_id` unconditionally. Orthomosaic-only jobs do not enter the ZIP block.
+- **Fix:** added `_persisted_inference_job_identity`; load and validate project/run identity from the persisted inference job immediately after it is retrieved, before optional image-ZIP logic. The ZIP path now reuses the validated variables.
+- **Regression coverage:** added valid orthomosaic/no-raw-image identity coverage and missing project/run/wrong-kind cases.
+- **Commit:** `3e600bf57cbccb8ac57fbab7f414ba2b679a5ed2`.
 
-- Added a separate conversational VLM Review subtab inside Detect & Review.
-- Added bounded, 20%-buffered thermal crops using windowed reads for TIFF sources; a VLM pass accepts up to 100 selected detections and sends crops to the vision provider in batches of 16.
-- Added project-scoped visual Pattern Library metadata and representative JPEG evidence in a separate SQLite database; application backup/restore now includes this sidecar.
-- Added read-only VLM pattern analysis, proposal-bound batch reclassification with expected-source-class checks, and operator-approved pattern saving.
-- Added MCP Co-Pilot tools for visual pattern listing/analysis and approval-bound batch reclassification/pattern saving.
-- Added source dataset experiment planning, per-run confirmation, dataset fingerprint checks, and validation-artifact comparison for completed planned runs.
-- Added hosted browser bearer-token entry for the existing single-host token model and authenticated request handling in the UI.
-- Added a versioned source-copy helper at `<permanent app folder>/app/<version>`; main and optional installers install packages non-editably from that permanent copy into the permanent `venv` and launch from it.
-- Added CI checks for the source installer and a release ZIP artifact job that runs only after test, YOLO runtime and static-quality jobs succeed.
+### 2. Windows MCP integration-command assertion
+- **Observed:** Windows test expected the pip cache path to be embedded in a `cmd.exe` command that actually invokes the dedicated MCP installer.
+- **Root cause:** test encoded the non-Windows direct-pip command contract for the Windows installer path.
+- **Fix:** assert the Windows command invokes `Install_MCP_Components.bat`; separately verify that the installer configures `%INSTALL_DIR%\\cache\\pip` and passes it to pip. Non-Windows still asserts `--cache-dir` in the direct command.
 
-## Explicit limitations
+### 3. Windows raster-display cache invalidation
+- **Observed:** test changed a small GeoTIFF in place, restored mtime and expected ctime/inode change. Windows does not guarantee that ctime behaves like POSIX change-time.
+- **Fix:** include a BLAKE2b content fingerprint for small raster assets (up to 8 MiB) in the display-profile cache key. Large orthomosaics remain stat-keyed to avoid full-file hashing during map tile requests.
+- **Regression coverage:** existing same-size/same-mtime content-change test now validates the new fingerprint path.
 
-- Experiment planning currently supports the default training project only.
-- The hosted configuration remains single-host/single trusted-operator oriented; it does not implement multi-tenant isolation, enterprise identity or per-user RBAC.
-- VLM analysis is bounded to 100 detections per pass. The UI uses a class-diverse candidate sample and must not imply that later pages were inspected when more detections remain.
-- Provider credentials remain server-side environment secrets. The configured provider model must accept image input for VLM Review.
-- Real-site data acceptance, full hosted security acceptance and target-machine Windows hardware installation remain operator validation tasks.
+### 4. CUDA DataLoader worker test
+- **Observed:** Windows expected 6 workers while the code intentionally caps CUDA auto-workers at 4 on Windows.
+- **Fix:** split expectations by explicit platform; Linux check expects 6 from 12 CPUs, Windows check expects the documented 4-worker cap.
+
+### Validation state
+- Latest run before these changes: Linux Python 3.10/3.12, pinned YOLO26-OBB runtime and Ruff/mypy passed; Windows suite failed with the above 3 assertions. Security dependency audits found vulnerable locked/transitive versions and remain open. New CI is required to validate the current commits.

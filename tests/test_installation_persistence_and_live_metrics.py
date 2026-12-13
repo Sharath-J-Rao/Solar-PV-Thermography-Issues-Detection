@@ -101,8 +101,19 @@ def test_mcp_integration_command_targets_persistent_app_paths(tmp_path: Path) ->
     mcp = payload["mcp"]
 
     assert mcp["python"]
-    assert mcp["pip_cache_dir"] == str(tmp_path / "cache" / "pip")
-    assert str(tmp_path / "cache" / "pip") in mcp["install_command"]
+    cache_dir = tmp_path / "cache" / "pip"
+    assert mcp["pip_cache_dir"] == str(cache_dir)
+    if os.name == "nt":
+        # Windows launches the dedicated installer; that installer resolves and
+        # configures the permanent pip cache itself instead of embedding a path
+        # in a cmd.exe command string.
+        assert "Install_MCP_Components.bat" in mcp["install_command"]
+        installer = Path(__file__).resolve().parents[1] / "Install_MCP_Components.bat"
+        installer_text = installer.read_text(encoding="utf-8")
+        assert 'set "PIP_CACHE_DIR=%INSTALL_DIR%\\cache\\pip"' in installer_text
+        assert '--cache-dir "%PIP_CACHE_DIR%"' in installer_text
+    else:
+        assert str(cache_dir) in mcp["install_command"]
 
 
 def test_pytorch_installer_passes_the_persistent_cache_to_pip(tmp_path: Path, monkeypatch) -> None:
