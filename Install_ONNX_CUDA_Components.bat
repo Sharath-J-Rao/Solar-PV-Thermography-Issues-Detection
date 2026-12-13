@@ -47,17 +47,26 @@ set "ORT_WHEEL_DIR=%PIP_CACHE_DIR%\onnxruntime-gpu-staging"
 if not exist "%ORT_WHEEL_DIR%" mkdir "%ORT_WHEEL_DIR%"
 "%PYTHON%" -m pip download --only-binary=:all: --no-deps --dest "%ORT_WHEEL_DIR%" "onnxruntime-gpu>=1.17" --disable-pip-version-check --no-input
 if errorlevel 1 goto :installfail
+rem Cache exact installed provider versions for rollback before uninstall.
+set "ORT_ROLLBACK_DIR=%ORT_WHEEL_DIR%\rollback"
+if not exist "%ORT_ROLLBACK_DIR%" mkdir "%ORT_ROLLBACK_DIR%"
+"%PYTHON%" -c "import importlib.metadata as m; print('\n'.join(d.metadata['Name']+'=='+d.version for d in m.distributions() if d.metadata['Name'].lower() in ('onnxruntime','onnxruntime-gpu','onnxruntime-directml')))" > "%ORT_ROLLBACK_DIR%\providers.txt"
+if errorlevel 1 goto :installfail
+for /f "usebackq delims=" %%P in ("%ORT_ROLLBACK_DIR%\providers.txt") do (
+    "%PYTHON%" -m pip download --only-binary=:all: --no-deps --dest "%ORT_ROLLBACK_DIR%" "%%P"
+    if errorlevel 1 goto :installfail
+)
 "%PYTHON%" -m pip uninstall -y onnxruntime onnxruntime-gpu onnxruntime-directml
-if errorlevel 1 goto :installfail
+if errorlevel 1 goto :ort_rollback
 "%PYTHON%" -m pip install --no-index --find-links "%ORT_WHEEL_DIR%" --no-deps "onnxruntime-gpu>=1.17"
-if errorlevel 1 goto :installfail
-if errorlevel 1 goto :installfail
+if errorlevel 1 goto :ort_rollback
+if errorlevel 1 goto :ort_rollback
 "%PYTHON%" -m pip install "%APP_DIR%[cuda]" --disable-pip-version-check --no-input --progress-bar on --log "%INSTALL_DIR%\logs\cuda_install.log"
-if errorlevel 1 goto :installfail
+if errorlevel 1 goto :ort_rollback
 "%PYTHON%" -m pip check
-if errorlevel 1 goto :installfail
+if errorlevel 1 goto :ort_rollback
 "%PYTHON%" -c "import onnxruntime as ort; p=ort.get_available_providers(); print('Available ONNX providers:',p); raise SystemExit(0 if 'CUDAExecutionProvider' in p and 'CPUExecutionProvider' in p else 1)"
-if errorlevel 1 goto :providerfail
+if errorlevel 1 goto :ort_rollback
 echo.
 echo CUDAExecutionProvider detected. Select CUDAExecutionProvider under Global Settings.
 echo Validate CPU/CUDA numerical parity on representative images and the target GPU before production use.
@@ -78,6 +87,16 @@ echo The CUDA provider was not detected. CPU inference may remain available if O
 echo Review the NVIDIA driver/CUDA/cuDNN requirements and: %INSTALL_DIR%\logs\cuda_install.log
 pause
 exit /b 1
+:ort_rollback
+echo WARNING: Restoring previous ONNX provider packages.
+"%PYTHON%" -m pip uninstall -y onnxruntime onnxruntime-gpu onnxruntime-directml
+for /f "usebackq delims=" %%P in ("%ORT_ROLLBACK_DIR%\providers.txt") do (
+    "%PYTHON%" -m pip install --no-index --find-links "%ORT_ROLLBACK_DIR%" --no-deps "%%P"
+    if errorlevel 1 echo ERROR: ONNX rollback failed for %%P.
+)
+"%PYTHON%" -m pip check
+goto :installfail
+
 :installfail
 echo CUDA ONNX Runtime installation or dependency verification failed.
 echo Review: %INSTALL_DIR%\logs\cuda_install.log

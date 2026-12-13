@@ -82,3 +82,5 @@ S-02: Windows directory and source-copy checks now permit documented Cloud Files
 S-03 partial: saved Python executable path now UTF-8 without BOM, Program Files discovery includes Python 3.12/3.13, launcher rotates application.log at startup above 10 MiB retaining one backup. CMD Unicode decoding and continuous log rotation remain unverified; ONNX transactional switching and LightGlue pin pending. No tests run.
 
 S-03 follow-up: CUDA and DirectML switchers pre-download target wheel before uninstalling existing providers, then install from staged wheel directory. Download failure preserves existing environment. Post-uninstall installation failure rollback remains pending; no runtime tests.
+
+S-03 follow-up: ONNX switchers stage exact installed provider versions before uninstall, and attempt restoration if replacement installation, pip check or provider verification fails. Rollback is best effort; Windows runtime tests pending.
