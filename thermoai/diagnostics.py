@@ -31,6 +31,7 @@ SUPPORT_MAX_LOGS = 5
 SUPPORT_MAX_BUNDLE_BYTES = 8 * 1024 * 1024
 
 _SECRET_PATTERNS = (
+    re.compile(r"(/shared-metrics/)[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])"),
     re.compile(r"(?i)(authorization\s*:\s*bearer\s+)[A-Za-z0-9._~+/-]+=*"),
     re.compile(r"(?i)((?:password|passwd|secret|token|api[_-]?key)\s*[:=]\s*)([^\s,;]+)"),
 )
@@ -195,8 +196,9 @@ def _read_log_tail(path: Path, app_home: Path) -> bytes:
             length = stream.tell()
             stream.seek(max(0, length - SUPPORT_LOG_LIMIT), os.SEEK_SET)
             content = stream.read(SUPPORT_LOG_LIMIT).decode("utf-8", errors="replace")
-        if "\n" in content:
-            content = content.split("\n", 1)[-1]
+        if length > SUPPORT_LOG_LIMIT:
+            # Discard a potentially truncated first record, including partial secrets.
+            content = content.partition("\n")[2]
         return _redact_text(content, app_home).encode("utf-8")
     except OSError:
         return b"[log could not be read]\n"
