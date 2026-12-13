@@ -670,7 +670,7 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
 <!-- ================= DETECT & REVIEW ================= -->
 <section id="tab-detection" class="ws" role="tabpanel">
   <div class="toolbar" role="toolbar" aria-label="Detection tools">
-    <div class="grp"><button class="btn primary" id="btnDetect" onclick="runDetection()" title="Run the detector on the selected asset"><svg class="ic"><use href="#i-play"/></svg>Run detection</button><button class="btn danger" id="btnCancelDetection" onclick="cancelDetection()" disabled title="Request a safe stop between inference batches">Cancel detection safely</button></div>
+    <div class="grp"><button class="btn primary" id="btnDetect" onclick="runDetection()" title="Run the detector on the selected asset"><svg class="ic"><use href="#i-play"/></svg>Run detection</button><button class="btn danger" id="btnCancelDetection" onclick="cancelDetection()" disabled title="Request a safe stop between inference batches">Cancel detection safely</button><button class="btn" id="btnReopenDetection" onclick="reopenDetection()">Open previous run</button></div>
     <i class="sep"></i>
     <div class="grp" aria-label="Navigate detections"><button class="btn icon" onclick="stepDet(-1)" title="Previous detection (K / ↑)" aria-label="Previous detection"><svg class="ic"><use href="#i-prev"/></svg></button><button class="btn icon" onclick="stepDet(1)" title="Next detection (J / ↓)" aria-label="Next detection"><svg class="ic"><use href="#i-next"/></svg></button><button class="btn icon" onclick="zoomToSel()" title="Zoom to selected detection (Z)" aria-label="Zoom to selection"><svg class="ic"><use href="#i-target"/></svg></button></div>
     <i class="sep"></i>
@@ -2867,6 +2867,56 @@ async function inspectModuleFootprints() {
   }
 }
 
+async function loadCompletedDetection(job, fallbackRunId = null) {
+    D.runId = job.run_id || fallbackRunId || null;
+    const res = job.result;
+    if (!res || !Array.isArray(res.assets) || !res.assets.length) throw new Error('Inference finished without returning any image results.');
+    D.imageDetectionZip = res.image_detection_zip || null;
+    D.imageDetectionZipStale = false;
+    $('btnRefreshReviewedZip').hidden = true;
+    if (D.imageDetectionZip && D.imageDetectionZip.download_url) {
+      $('btnImageDetectionZip').hidden = false; $('btnImageDetectionZip').disabled = false;
+      $('imageDetectionZipCount').textContent = '(' + Number(D.imageDetectionZip.image_count || 0) + ')';
+      $('btnImageDetectionZip').title = 'Download ' + (D.imageDetectionZip.file_name || 'image detections ZIP') +
+        '; ' + Number(D.imageDetectionZip.image_count || 0) + ' original image(s) + ' + Number(D.imageDetectionZip.annotated_image_count || 0) + ' annotated image(s), ' +
+        Number(D.imageDetectionZip.detection_count || 0) + ' detection(s). Originals are byte-identical; annotated copies retain verified EXIF/GPS/ICC/XMP metadata.';
+    }
+    if (Array.isArray(res.classes) && res.classes.length) {
+      D.classes = res.classes.map(inferenceClassAlias);
+      $('detClass').innerHTML = D.classes.map(c => '<option value="' + c.index + '">' + esc(c.display_name || c.name) + '</option>').join('');
+    }
+    D.assets = res.assets;
+    D.moduleDimensions = Array.isArray(res.module_dimensions) ? res.module_dimensions : [];
+    D.assetIndex = -1;
+    $('detAssetSelect').innerHTML = D.assets.map((a, i) => '<option value="' + i + '">' + esc(a.label || a.asset_name) + ' · ' + a.detection_count + ' detections' + (a.error ? ' · error' : '') + '</option>').join('');
+    $('detAssetNav').hidden = D.assets.length <= 1;
+    // Prefer the fused primary map when it contains detections; otherwise show
+    // the first raw-only image result so unmapped detections remain reviewable.
+    const firstDetected = D.assets.findIndex(a => a.detection_count > 0 && Number(a.width) > 0 && Number(a.height) > 0);
+    const firstDisplayable = D.assets.findIndex(a => Number(a.width) > 0 && Number(a.height) > 0);
+    const initialAsset = firstDetected >= 0 ? firstDetected : (firstDisplayable >= 0 ? firstDisplayable : 0);
+    await selectDetectionAsset(initialAsset, true);
+    return res;
+}
+async function reopenDetection() {
+  if (D.running || D.pageBusy) return;
+  if (hasPendingDetectionEdits()) { toast('Save pending review edits before opening another run.', 'warn'); return; }
+  const id = window.prompt('Enter the completed inference job ID');
+  if (!id || !id.trim()) return;
+  D.running = true; $('btnDetect').disabled = true; $('btnReopenDetection').disabled = true;
+  try {
+    const job = await api('/api/v1/detect/' + encodeURIComponent(id.trim()) + '/summary');
+    if (job.status !== 'completed' || !job.run_id || !job.result || !Array.isArray(job.result.assets) || !job.result.assets.length) throw new Error('No completed inference result found.');
+    D.jobId = id.trim(); D.list = []; D.sel = null; D.img = null; D.page = null; D.facets = null; D.dirty = false;
+    D.moduleType = job.result.module_type || null;
+    D.showExcluded = false; $('showExcluded').checked = false;
+    $('btnImageDetectionZip').hidden = true; $('imageDetectionZipCount').textContent = '';
+    $('detEmpty').hidden = true;
+    await loadCompletedDetection(job);
+    toast('Historical inference run reopened.', 'ok');
+  } catch (error) { toast(error.message, 'err'); }
+  finally { D.running = false; $('btnDetect').disabled = false; $('btnReopenDetection').disabled = false; updatePipeline(); }
+}
 async function runDetection() {
   if (D.running) return;
   const mode = $('inferMode').value;
@@ -2948,34 +2998,7 @@ async function runDetection() {
     if (job.status !== 'completed') throw new Error(job.message || 'Inference ended without a completed status.');
     // Load the compact result bootstrap; detection geometry is fetched in bounded pages.
     job = await api('/api/v1/detect/' + encodeURIComponent(started.job_id) + '/summary');
-    D.runId = job.run_id || started.run_id || null;
-    const res = job.result;
-    if (!res || !Array.isArray(res.assets) || !res.assets.length) throw new Error('Inference finished without returning any image results.');
-    D.imageDetectionZip = res.image_detection_zip || null;
-    D.imageDetectionZipStale = false;
-    $('btnRefreshReviewedZip').hidden = true;
-    if (D.imageDetectionZip && D.imageDetectionZip.download_url) {
-      $('btnImageDetectionZip').hidden = false; $('btnImageDetectionZip').disabled = false;
-      $('imageDetectionZipCount').textContent = '(' + Number(D.imageDetectionZip.image_count || 0) + ')';
-      $('btnImageDetectionZip').title = 'Download ' + (D.imageDetectionZip.file_name || 'image detections ZIP') +
-        '; ' + Number(D.imageDetectionZip.image_count || 0) + ' original image(s) + ' + Number(D.imageDetectionZip.annotated_image_count || 0) + ' annotated image(s), ' +
-        Number(D.imageDetectionZip.detection_count || 0) + ' detection(s). Originals are byte-identical; annotated copies retain verified EXIF/GPS/ICC/XMP metadata.';
-    }
-    if (Array.isArray(res.classes) && res.classes.length) {
-      D.classes = res.classes.map(inferenceClassAlias);
-      $('detClass').innerHTML = D.classes.map(c => '<option value="' + c.index + '">' + esc(c.display_name || c.name) + '</option>').join('');
-    }
-    D.assets = res.assets;
-    D.moduleDimensions = Array.isArray(res.module_dimensions) ? res.module_dimensions : [];
-    D.assetIndex = -1;
-    $('detAssetSelect').innerHTML = D.assets.map((a, i) => '<option value="' + i + '">' + esc(a.label || a.asset_name) + ' · ' + a.detection_count + ' detections' + (a.error ? ' · error' : '') + '</option>').join('');
-    $('detAssetNav').hidden = D.assets.length <= 1;
-    // Prefer the fused primary map when it contains detections; otherwise show
-    // the first raw-only image result so unmapped detections remain reviewable.
-    const firstDetected = D.assets.findIndex(a => a.detection_count > 0 && Number(a.width) > 0 && Number(a.height) > 0);
-    const firstDisplayable = D.assets.findIndex(a => Number(a.width) > 0 && Number(a.height) > 0);
-    const initialAsset = firstDetected >= 0 ? firstDetected : (firstDisplayable >= 0 ? firstDisplayable : 0);
-    await selectDetectionAsset(initialAsset, true);
+    const res = await loadCompletedDetection(job, started.run_id);
     const rawOnly = mode === 'standalone_thermal_batch';
     const rawAssetsProcessed = mode === 'orthomosaic_with_raw_fallback'
       ? Number(res.raw_image_count || 0)
