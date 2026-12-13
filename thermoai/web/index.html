@@ -3633,7 +3633,7 @@ async function ntEndPointer() {
 }
 ntCanvas.addEventListener('pointerup', ntEndPointer);
 ntCanvas.addEventListener('pointercancel', ntEndPointer);
-$('nativeTileDialog').addEventListener('close', () => { NT.open = false; NT.pointer = null; NT.cache.clear(); NT.info = null; });
+$('nativeTileDialog').addEventListener('close', () => { NT.open = false; NT.pointer = null; ntClearTileCache(); NT.info = null; });
 window.addEventListener('resize', ntResize);
 
 function drawDetect() {
