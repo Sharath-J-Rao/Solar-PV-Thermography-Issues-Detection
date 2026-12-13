@@ -24,7 +24,9 @@ RUN python -m pip install --upgrade pip \
     && python -m pip install ".[${SOLARPV_EXTRAS}]" \
     && useradd --create-home --uid 10001 solarpv \
     && mkdir -p /data \
-    && chown -R solarpv:solarpv /data /opt/solarpv
+    && chown -R solarpv:solarpv /data
+
+# Keep installed application source root-owned; only persistent data is writable.
 
 # Run without root; persistent project/model/database files live on /data.
 USER solarpv
