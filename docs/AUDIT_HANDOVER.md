@@ -86,3 +86,5 @@ S-03 follow-up: CUDA and DirectML switchers pre-download target wheel before uni
 S-03 follow-up: ONNX switchers stage exact installed provider versions before uninstall, and attempt restoration if replacement installation, pip check or provider verification fails. Rollback is best effort; Windows runtime tests pending.
 
 S-03 follow-up: pin LightGlue upstream commit 5a650c444718caffc2669dc0094cde908f42dd73 (verified upstream main SHA at selection), align localization PyTorch requirement with training 2.9.1 and use existing hardware-aware installer for missing/incompatible torch in recovery script. Hosted localization extra shares the same torch pin. Compatibility not runtime-tested. Shared bootstrap remains pending.
+
+H-01 partial: upload chunk spools now use root/.spool on persistent upload storage instead of system /tmp; validate directory and free space; batch writes at 1 MiB to reduce threadpool hops. Existing chunk hash/size checks and session locks preserved. Atomic promotion, lock eviction and retention policy remain pending. No runtime tests.

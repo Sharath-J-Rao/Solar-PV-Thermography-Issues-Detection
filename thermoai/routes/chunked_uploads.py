@@ -354,6 +354,7 @@ async def _receive_chunk_to_spool(request: Request, expected_size: int, spool: A
     """
     digest = hashlib.sha256()
     received = 0
+    pending = bytearray()
     async for part in request.stream():
         if not part:
             continue
@@ -361,7 +362,12 @@ async def _receive_chunk_to_spool(request: Request, expected_size: int, spool: A
         if received > expected_size:
             raise HTTPException(status_code=413, detail="Chunk exceeds its declared size.")
         digest.update(part)
-        await run_in_threadpool(spool.write, part)
+        pending.extend(part)
+        if len(pending) >= 1024 * 1024:
+            await run_in_threadpool(spool.write, pending)
+            pending.clear()
+    if pending:
+        await run_in_threadpool(spool.write, pending)
     if received != expected_size:
         raise HTTPException(status_code=400, detail=f"Chunk must contain exactly {expected_size} bytes.")
     return received, digest.hexdigest()
@@ -450,7 +456,8 @@ def build_router(upload_root: str | Path) -> APIRouter:
     root = root.resolve(strict=True)
     staging = root / "staging"
     complete = root / "complete"
-    for directory in (staging, complete):
+    spool_root = root / ".spool"
+    for directory in (staging, complete, spool_root):
         if is_link_or_reparse_point(directory):
             raise RuntimeError("Upload staging and complete folders cannot be links or reparse points.")
         directory.mkdir(exist_ok=True)
@@ -666,16 +673,19 @@ def build_router(upload_root: str | Path) -> APIRouter:
             ) from exc
 
         try:
-            # TemporaryFile uses the OS-managed secure temp directory rather than
+            # TemporaryFile uses the validated upload-volume spool directory rather than
             # opening a path inside the mutable upload session before acquiring its
             # cross-process lock. It is disk-backed and removed when the request ends.
-            temp_root = tempfile.gettempdir()
+            reject_linked_path_components(root, spool_root, label="Upload spool directory")
+            if not is_real_directory(spool_root):
+                raise HTTPException(status_code=507, detail="Upload spool directory is unavailable.")
+            temp_root = spool_root
             if shutil.disk_usage(temp_root).free < expected + 1024 * 1024:
                 raise HTTPException(
                     status_code=507,
-                    detail="Insufficient free storage in the system temporary directory to receive this chunk.",
+                    detail="Insufficient free storage in the upload spool directory to receive this chunk.",
                 )
-            with tempfile.TemporaryFile(mode="w+b") as spool:
+            with tempfile.TemporaryFile(mode="w+b", dir=temp_root) as spool:
                 received, digest = await _receive_chunk_to_spool(request, expected, spool)
                 target = session / f"chunk-{chunk_index:08d}.part"
                 with _session_lock(session, upload_id):
