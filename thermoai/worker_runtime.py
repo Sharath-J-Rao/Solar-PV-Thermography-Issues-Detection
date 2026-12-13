@@ -44,8 +44,11 @@ def _resolve_worker_paths(database_path: str | Path) -> tuple[Path, Path]:
     except ValueError as exc:
         raise RuntimeError("The application database must remain inside the selected application data directory.") from exc
     try:
-        database_input.parent.mkdir(parents=True, exist_ok=True)
         reject_linked_path_components(app_home, database_input.parent, label="Application database directory")
+        database_input.parent.mkdir(parents=True, exist_ok=True)
+        reject_linked_path_components(app_home, database_input, label="Application database")
+        if database_input.exists() and not is_regular_nonsymlink_file(database_input):
+            raise RuntimeError("The application database must be a regular file.")
     except PathBoundaryError as exc:
         raise RuntimeError(str(exc)) from exc
     return app_home, database_input.resolve(strict=False)
