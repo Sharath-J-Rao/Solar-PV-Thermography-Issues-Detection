@@ -3092,7 +3092,10 @@ async function runDetection() {
 }
 
 const selDet = () => D.list.find(d => d.id === D.sel);
-const polyBox = p => bbox(p);
+const validDisplayPolygon = p => Array.isArray(p) && p.length >= 3 &&
+  p.every(point => Array.isArray(point) && point.length >= 2 &&
+    Number.isFinite(Number(point[0])) && Number.isFinite(Number(point[1])));
+const polyBox = p => validDisplayPolygon(p) ? bbox(p) : null;
 function rotateSelectedDetection(degrees) {
   const detection = selDet();
   if (!detection || detection.manual || !Array.isArray(detection.polygon) || detection.polygon.length !== 4) {
@@ -3218,10 +3221,10 @@ function selectDetection(id, fromList) {
   const selectedRow = visibleRows.find(row => row.dataset.detectionId === id) || null;
   visibleRows.forEach(row => row.classList.toggle('selected', row === selectedRow));
   if (selectedRow) selectedRow.scrollIntoView({block: 'nearest'});
-  const d = selDet(); if (d) { const b = polyBox(d.polygon); if (!VD.visible(b)) VD.centerOn((b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2); }
+  const d = selDet(); if (d) { const b = polyBox(d.polygon); if (b && !VD.visible(b)) VD.centerOn((b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2); }
   drawDetect();
 }
-function zoomToSel() { const d = selDet(); if (!d) { toast('Select a detection first.', 'warn'); return; } VD.zoomBox(polyBox(d.polygon), 8); }
+function zoomToSel() { const d = selDet(); const bounds = d ? polyBox(d.polygon) : null; if (!bounds) { toast('Select a detection with valid polygon geometry first.', 'warn'); return; } VD.zoomBox(bounds, 8); }
 async function stepDet(d) { const v = visibleDets(); if (!v.length) return; const i = v.findIndex(x => x.id === D.sel); const next = i + Number(d || 0); if (next >= 0 && next < v.length) { selectDetection(v[next].id); return; } if (next >= v.length && D.page && D.page.has_more) { await changeDetectionPage(1); const first = visibleDets()[0]; if (first) selectDetection(first.id); return; } if (next < 0 && D.tablePage > 0) { await changeDetectionPage(-1); const previous = visibleDets(); if (previous.length) selectDetection(previous[previous.length - 1].id); return; } toast('End of list', 'info'); }
 function quickStatus(s) { if (!selDet()) { toast('Select a detection first.', 'warn'); return; } setStatusUI(s); }
 async function saveDetectionEdits(options = {}) {
@@ -3752,12 +3755,13 @@ function drawDetect() {
   const poly = d => { dX.beginPath(); d.polygon.forEach((p, k) => k ? dX.lineTo(p[0], p[1]) : dX.moveTo(p[0], p[1])); dX.closePath(); };
   const vis = visibleDets(), ids = new Set(vis.map(d => d.id)), many = vis.length > 200;
   D.list.forEach(d => {
-    if (!ids.has(d.id) || d.id === D.sel) return; const rej = d.review_status === 'rejected'; if (rej && !D.rej) return;
+    // Skip malformed persisted geometry so one bad record cannot crash the review canvas.
+    if (!validDisplayPolygon(d.polygon) || !ids.has(d.id) || d.id === D.sel) return; const rej = d.review_status === 'rejected'; if (rej && !D.rej) return;
     dX.strokeStyle = rej ? '#64748b' : (d.review_status === 'confirmed' ? '#00d9a3' : detCol(d)); dX.lineWidth = 2 * s; dX.setLineDash(rej ? [5 * s, 4 * s] : []); poly(d); dX.stroke();
     if (D.names && !many && !rej && Array.isArray(d.polygon) && d.polygon.length >= 3 && Array.isArray(d.polygon[0])) { dX.fillStyle = dX.strokeStyle; dX.fillText(d.class_display_name, d.polygon[0][0], Math.max(12 * s, d.polygon[0][1] - 4 * s)); }
   });
   dX.setLineDash([]); const d = selDet();
-  if (d && Array.isArray(d.polygon) && d.polygon.length >= 3 && Array.isArray(d.polygon[0])) { poly(d); dX.fillStyle = '#ffffff22'; dX.fill(); dX.strokeStyle = '#000'; dX.lineWidth = 6 * s; dX.stroke(); dX.strokeStyle = '#fff'; dX.lineWidth = 3 * s; dX.stroke(); dX.fillStyle = '#fff'; dX.strokeStyle = '#000c'; dX.lineWidth = 3 * s; const t = (d.class_display_name) + ' ' + (d.confidence * 100).toFixed(0) + '%'; dX.strokeText(t, d.polygon[0][0], Math.max(12 * s, d.polygon[0][1] - 5 * s)); dX.fillText(t, d.polygon[0][0], Math.max(12 * s, d.polygon[0][1] - 5 * s)); ED.drawHandles(dX, d.polygon, s); }
+  if (d && validDisplayPolygon(d.polygon)) { poly(d); dX.fillStyle = '#ffffff22'; dX.fill(); dX.strokeStyle = '#000'; dX.lineWidth = 6 * s; dX.stroke(); dX.strokeStyle = '#fff'; dX.lineWidth = 3 * s; dX.stroke(); if (d.polygon.length === 4) { dX.fillStyle = '#fff'; dX.strokeStyle = '#000c'; dX.lineWidth = 3 * s; const t = (d.class_display_name) + ' ' + (d.confidence * 100).toFixed(0) + '%'; dX.strokeText(t, d.polygon[0][0], Math.max(12 * s, d.polygon[0][1] - 5 * s)); dX.fillText(t, d.polygon[0][0], Math.max(12 * s, d.polygon[0][1] - 5 * s)); ED.drawHandles(dX, d.polygon, s); } }
   ED.drawPreview(dX, s, '#38bdf8');
 }
 function inPoly(p, poly) { let c = false; for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) { const a = poly[i], b = poly[j]; if ((a[1] > p[1]) !== (b[1] > p[1]) && p[0] < (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0]) c = !c; } return c; }
