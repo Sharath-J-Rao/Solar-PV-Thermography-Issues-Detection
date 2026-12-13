@@ -39,6 +39,15 @@ def test_internal_tile_seam_never_creates_a_partial_module_issue_label(class_nam
 
 
 
+@pytest.mark.parametrize(
+    "bounds,expected_area",
+    [
+        ((-10, -10, 20, 20), 400.0),   # top-left
+        ((80, -10, 110, 20), 400.0),   # top-right
+        ((-10, 80, 20, 110), 400.0),   # bottom-left
+        ((80, 80, 110, 110), 400.0),   # bottom-right
+    ],
+)
 def test_module_level_issue_fragments_at_all_ortho_corners_are_kept(bounds, expected_area) -> None:
     from shapely.geometry import box as make_box
     from thermoai.dataset_builder import _components_for_tile
