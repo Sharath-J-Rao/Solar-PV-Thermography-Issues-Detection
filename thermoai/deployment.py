@@ -59,6 +59,8 @@ def run_preflight(app_root: str | Path, app_home: str | Path, *, create_director
                       "Install_Module_Vector_Components.bat", "Install_ONNX_DirectML_Components.bat",
                       "Install_ONNX_CUDA_Components.bat", "Ensure_Application_Directories.ps1",
                       "install_torch.py"]
+    if os.name != "nt":
+        required_files = [item for item in required_files if not item.endswith((".bat", ".ps1"))]
     missing = [item for item in required_files
                if not (root / item).is_file() or is_link_or_reparse_point(root / item)]
     add("application_tree", root_safe and not missing, "Required files present" if not missing else "Missing/unsafe: " + ", ".join(missing))
@@ -69,6 +71,8 @@ def run_preflight(app_root: str | Path, app_home: str | Path, *, create_director
                      "Install_Advanced_Localization_Components.bat",
                      "Install_Module_Vector_Components.bat", "Install_ONNX_DirectML_Components.bat",
                      "Install_ONNX_CUDA_Components.bat", "Install_MCP_Components.bat"]
+    if os.name != "nt":
+        version_files = [item for item in version_files if not item.endswith((".bat", ".ps1"))]
     mismatched = []
     for relative in version_files:
         candidate = root / relative
@@ -83,10 +87,11 @@ def run_preflight(app_root: str | Path, app_home: str | Path, *, create_director
         f"All {len(version_files)} active package/launcher files identify v{__version__}"
         if not mismatched else "Version marker missing/mismatched: " + ", ".join(mismatched))
 
-    duplicate_launcher = root / "Launch_SolarPV_Thermography_AI.bat"
-    add("single_canonical_launcher", not duplicate_launcher.exists() and not is_link_or_reparse_point(duplicate_launcher),
-        "Only Launch_Solar_PV_Thermography_Detection_App.bat is retained"
-        if not duplicate_launcher.exists() else "Remove the duplicate Launch_SolarPV_Thermography_AI.bat launcher")
+    if os.name == "nt":
+        duplicate_launcher = root / "Launch_SolarPV_Thermography_AI.bat"
+        add("single_canonical_launcher", not duplicate_launcher.exists() and not is_link_or_reparse_point(duplicate_launcher),
+            "Only Launch_Solar_PV_Thermography_Detection_App.bat is retained"
+            if not duplicate_launcher.exists() else "Remove the duplicate Launch_SolarPV_Thermography_AI.bat launcher")
 
     try:
         pip_check = subprocess.run([sys.executable, "-m", "pip", "check"],
@@ -193,7 +198,7 @@ def run_preflight(app_root: str | Path, app_home: str | Path, *, create_director
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Solar PV application deployment preflight")
     parser.add_argument("--app-root", default=str(Path(__file__).resolve().parents[1]))
-    parser.add_argument("--app-home", default=os.environ.get("SOLARPV_HOME") or str(Path.home() / "SolarPV_Thermography_AI"))
+    parser.add_argument("--app-home", default=os.environ.get("DRONETHERMO_DATA") or os.environ.get("SOLARPV_HOME") or str(Path.home() / "SolarPV_Thermography_AI"))
     parser.add_argument("--json", action="store_true", help="Print the machine-readable JSON report")
     args = parser.parse_args(argv)
     report = run_preflight(args.app_root, args.app_home)
@@ -213,9 +218,15 @@ def main(argv: list[str] | None = None) -> int:
         report_path = log_dir / f"deployment_preflight_v{__version__}.json"
         if is_link_or_reparse_point(report_path):
             raise OSError("deployment preflight report path is a link or reparse point")
-        temporary = report_path.with_suffix(".json.tmp")
-        temporary.write_text(output + "\n", encoding="utf-8")
-        os.replace(temporary, report_path)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=log_dir, prefix=".preflight-", delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(output + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            os.replace(temporary, report_path)
+        finally:
+            temporary.unlink(missing_ok=True)
     except OSError as exc:
         print(f"Could not persist preflight report: {exc}", file=sys.stderr)
         return 1
