@@ -1351,6 +1351,40 @@ class SQLiteStore:
             self._append_job_event(conn, job_id, "created", "queued", "queued", "Inference worker queued…", {"kind": "inference", "mode": mode}, created_at=now)
         return run_id
 
+    def claim_worker_job(self, job_id: str, owner: str, *, kind: str = "inference") -> bool:
+        """Atomically claim one specific queued job without stealing an older queue entry."""
+        if kind not in {"inference", "training"}:
+            raise ValueError("Unsupported worker kind")
+        if not isinstance(owner, str) or not owner.strip() or len(owner) > 128:
+            raise ValueError("Worker owner must contain 1..128 characters")
+        now = _now()
+        with self.transaction() as conn:
+            # Preserve the single shared accelerator reservation across inference and training.
+            if conn.execute(
+                "SELECT 1 FROM jobs WHERE kind IN ('inference','training') AND status='running' LIMIT 1"
+            ).fetchone():
+                return False
+            row = conn.execute(
+                "SELECT run_id,progress_json FROM jobs WHERE id=? AND kind=? AND status='queued' AND phase='queued'",
+                (job_id, kind),
+            ).fetchone()
+            if row is None:
+                return False
+            progress = _load(row["progress_json"], {})
+            if not isinstance(progress, dict) or progress.get("cancel_requested"):
+                return False
+            progress.update({"dispatch_owner": owner, "dispatch_claimed_utc": now})
+            conn.execute(
+                "UPDATE jobs SET status='running',phase='worker_starting',message=?,progress_json=?,updated_at=?,"
+                "started_at=COALESCE(started_at,?) WHERE id=? AND status='queued'",
+                ("Independent worker claimed job.", _json(progress), now, now, job_id),
+            )
+            if row["run_id"]:
+                conn.execute("UPDATE runs SET status='running',updated_at=? WHERE id=?", (now, row["run_id"]))
+            self._append_job_event(conn, job_id, "worker_claimed", "running", "worker_starting",
+                                   "Independent worker claimed job.", {"dispatch_owner": owner}, created_at=now)
+            return True
+
     def claim_queued_worker_job(self, kind: str, owner: str) -> str | None:
         """Atomically claim one queued job for an independent worker.
 
