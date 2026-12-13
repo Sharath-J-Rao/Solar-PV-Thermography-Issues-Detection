@@ -243,7 +243,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"[{item['status'].upper()}] {item['name']}: {item['detail']}"
                 for item in report["runtime_acceptance"]["checks"]
             )
-        print("\\n".join(lines))
+        print("\n".join(lines))
     try:
         raw_home = Path(args.app_home).expanduser().absolute()
         if is_link_or_reparse_point(raw_home) or not is_real_directory(raw_home):
