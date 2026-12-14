@@ -448,6 +448,9 @@ def test_ui_setup_components_and_docker_host_endpoints(tmp_path, monkeypatch):
     assert "tunnel" in d_data
     assert "lan_ip" in d_data
     assert "disk_free_gb" in d_data
+    assert "torch_channel" in d_data
+    assert "compose_profile" in d_data
+    assert "healthy" in d_data
 
     logs_dir = tmp_path / "logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
@@ -482,6 +485,11 @@ def test_ui_setup_components_and_docker_host_endpoints(tmp_path, monkeypatch):
         "viewWorkerLog",
         "trainWorkerLogBox",
         "detectWorkerLogBox",
+        "runONNXParityCheck",
+        "checkForAppUpdates",
+        "applyAppUpdates",
+        "dockerTorchChannelSelect",
+        "dockerComposeProfileSelect",
         "dockerPortInput",
         "dockerBindSelect",
         "dockerAllowedHostsInput",

@@ -1026,8 +1026,9 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
     <div class="h">Restore replaces the current database and settings. It is disabled while jobs are running and automatically creates a pre-restore safety backup. The support bundle contains redacted application logs and runtime/database health metadata only; it excludes the database, imagery, datasets, model weights and user settings.</div>
   </div>
   <div class="cardx" id="setupComponentsCard">
-    <h2>Runtime &amp; Component Setup <span class="sp" id="setupComponentsBadge">Checking…</span></h2>
+    <h2>Runtime &amp; Component Setup <span class="sp"><button class="btn sm" type="button" id="btnCheckAppUpdate" onclick="checkForAppUpdates()">Check for Updates</button> <button class="btn primary sm" type="button" id="btnApplyAppUpdate" onclick="applyAppUpdates()" hidden>Pull Update</button> <span id="setupComponentsBadge">Checking…</span></span></h2>
     <p class="hint">Install or repair optional SolarPV runtimes directly from the UI without running batch files or terminal commands.</p>
+    <div id="appUpdateStatus" class="hint" style="margin-bottom:6px" hidden aria-live="polite"></div>
     <div id="setupComponentsStatus" class="hint" style="margin-bottom:8px" aria-live="polite"></div>
     <div class="scroll"><table><thead><tr><th>Component</th><th>Status</th><th>Action</th></tr></thead><tbody id="setupComponentsBody"><tr><td colspan="3" class="empty">Loading components…</td></tr></tbody></table></div>
   </div>
@@ -1041,6 +1042,8 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
       <div><label for="dockerBindSelect" style="margin-top:0">Bind address</label><select id="dockerBindSelect" onchange="updateDockerLanHelper()"><option value="127.0.0.1">127.0.0.1 (This PC only / reverse proxy)</option><option value="0.0.0.0">0.0.0.0 (LAN / external interfaces)</option></select></div>
       <div><label for="dockerAllowedHostsInput" style="margin-top:4px">Allowed hosts (comma-separated)</label><input id="dockerAllowedHostsInput" type="text" placeholder="localhost,127.0.0.1"></div>
       <div><label for="dockerDomainInput" style="margin-top:4px">HTTPS Domain (optional, enables Caddy TLS)</label><input id="dockerDomainInput" type="text" placeholder="solar.example.com"></div>
+      <div><label for="dockerTorchChannelSelect" style="margin-top:4px">Docker PyTorch build</label><select id="dockerTorchChannelSelect"><option value="cpu">CPU (smaller image, works everywhere)</option><option value="cu124">CUDA 12.4 GPU (NVIDIA host)</option></select></div>
+      <div><label for="dockerComposeProfileSelect" style="margin-top:4px">Docker Compose profile</label><select id="dockerComposeProfileSelect"><option value="standard">Main Web + API Server</option><option value="gpu-worker">Standalone GPU Worker</option><option value="inference-worker">Standalone Inference Worker</option></select></div>
     </div>
     <div class="row" style="gap:8px;flex-wrap:wrap">
       <button class="btn sm" type="button" id="btnSaveDockerConfig" onclick="saveHostedDockerConfig()">Save Hosting Config</button>
@@ -4598,7 +4601,7 @@ function renderSettingsUI() {
   $('trainParams').querySelectorAll('details').forEach(d => { if (openIds.size ? openIds.has(d.querySelector('summary').textContent) : ['Base model & run', 'Basic training parameters'].includes(d.querySelector('summary').textContent)) d.open = true; });
   $('settingsRoot').innerHTML = SCH.sections.filter(x => x.page === 'settings').map(sec => {
     const folderPanel = sec.id === 'PATHS' ? '<div class="pn" style="margin:12px 0"><div class="pn-b"><strong>Application data &amp; environment folder</strong><div class="h">Paste the permanent Files folder path here. This folder stores settings, datasets cache, models, runs, logs and the private Python environment. The saved path is used automatically on the next launch; there is no startup folder picker.</div><div class="in-row"><input id="appDataFolderValue" value="' + esc(CURRENT_APP_FOLDER) + '" placeholder="D:/SolarPV_Thermography_AI/Files"><button class="btn" type="button" onclick="changeApplicationFolder()">Save path</button></div><div class="h">A path change applies after restart. Existing data is not moved automatically; keep the old folder until you have copied anything you need.</div></div></div>' : '';
-    const providerPanel = sec.id === 'DETECTION' ? '<div class="pn" style="margin:12px 0"><div class="pn-b"><strong>ONNX Runtime provider availability</strong><div class="h">This checks which execution providers are installed in the active Python environment. It does not claim the selected accelerator has passed numerical parity or site-accuracy testing.</div><div class="in-row"><button class="btn sm" type="button" onclick="refreshONNXProviderStatus()">Check installed providers</button></div><div id="onnxProviderStatus" class="h" aria-live="polite">Provider status has not been checked.</div><div class="h">For DirectML on supported Windows devices, close the application and run Install_ONNX_DirectML_Components.bat, then restart.</div></div></div>' : '';
+    const providerPanel = sec.id === 'DETECTION' ? '<div class="pn" style="margin:12px 0"><div class="pn-b"><strong>ONNX Runtime provider availability</strong><div class="h">This checks which execution providers are installed in the active Python environment and lets you run the numerical parity test.</div><div class="in-row" style="gap:8px;flex-wrap:wrap"><button class="btn sm" type="button" onclick="refreshONNXProviderStatus()">Check installed providers</button><button class="btn sm" type="button" id="btnRunOnnxParity" onclick="runONNXParityCheck()">Run ONNX Parity Test</button></div><div id="onnxProviderStatus" class="h" aria-live="polite">Provider status has not been checked.</div><div class="h">Use <strong>Runtime &amp; Component Setup</strong> above to install or repair ONNX CUDA / DirectML directly from the UI.</div></div></div>' : '';
     const aiTestPanel = sec.id === 'AI_COPILOT' ? '<div class="pn" style="margin:12px 0"><div class="pn-b"><strong>AI Co-Pilot provider connection test</strong><div class="h">Sends a lightweight test prompt using the AI Co-Pilot provider, model, and encrypted API key.</div><div class="in-row"><button class="btn sm" type="button" onclick="testVLMConnection(\'settingsVlmTestStatus\', \'copilot\')">Test AI Co-Pilot connection</button></div><div id="settingsVlmTestStatus" class="h" aria-live="polite">Connection has not been tested.</div></div></div>' : '';
     const vlmTestPanel = sec.id === 'VLM' ? '<div class="pn" style="margin:12px 0"><div class="pn-b"><strong>Dedicated VLM provider connection test</strong><div class="h">Tests the dedicated VLM provider, model, and encrypted API key (or reports if falling back to AI Co-Pilot).</div><div class="in-row"><button class="btn sm" type="button" onclick="testVLMConnection(\'settingsDedicatedVlmTestStatus\', \'vlm\')">Test VLM connection</button></div><div id="settingsDedicatedVlmTestStatus" class="h" aria-live="polite">Connection has not been tested.</div></div></div>' : '';
     return '<div class="cardx"><h2 style="color:' + sec.accent + '">' + esc(sec.title) + '<span class="sp"><button class="btn ghost sm" onclick="resetSection(\'' + sec.id + '\')">Reset section</button></span></h2>' + folderPanel + providerPanel + aiTestPanel + vlmTestPanel + renderGroups(sec, 9) + '</div>';
@@ -5375,6 +5378,8 @@ async function loadDockerHostStatus(forceRefresh = false) {
     if ($('dockerBindSelect') && res.bind_address && document.activeElement !== $('dockerBindSelect')) $('dockerBindSelect').value = res.bind_address;
     if ($('dockerAllowedHostsInput') && res.allowed_hosts != null && document.activeElement !== $('dockerAllowedHostsInput')) $('dockerAllowedHostsInput').value = res.allowed_hosts;
     if ($('dockerDomainInput') && res.domain != null && document.activeElement !== $('dockerDomainInput')) $('dockerDomainInput').value = res.domain;
+    if ($('dockerTorchChannelSelect') && res.torch_channel && document.activeElement !== $('dockerTorchChannelSelect')) $('dockerTorchChannelSelect').value = res.torch_channel;
+    if ($('dockerComposeProfileSelect') && res.compose_profile && document.activeElement !== $('dockerComposeProfileSelect')) $('dockerComposeProfileSelect').value = res.compose_profile;
     updateDockerLanHelper();
     if (!res.available) {
       badge.textContent = 'Unavailable';
@@ -5388,8 +5393,8 @@ async function loadDockerHostStatus(forceRefresh = false) {
       statusEl.textContent = res.message || 'Building and starting Hosted Docker container…';
       if (!dockerHostPollTimer) dockerHostPollTimer = setTimeout(() => { dockerHostPollTimer = null; loadDockerHostStatus(); }, 3000);
     } else if (res.running) {
-      badge.textContent = 'Running';
-      statusEl.textContent = 'Hosted Docker is running at ' + (res.url || 'http://127.0.0.1:8000') + (res.token ? ' · Token ready' : '');
+      badge.textContent = res.healthy ? 'Healthy & Ready' : 'Container starting…';
+      statusEl.textContent = 'Hosted Docker is running at ' + (res.url || 'http://127.0.0.1:8000') + (res.healthy ? ' · Health OK' : ' · Waiting for /health…') + (res.token ? ' · Token ready' : '');
     } else if (!res.engine_running) {
       badge.textContent = 'Docker stopped';
       statusEl.textContent = 'Open Docker Desktop, then click Start Hosted Docker.';
@@ -5491,6 +5496,8 @@ async function saveHostedDockerConfig() {
     bind_address: ($('dockerBindSelect') && $('dockerBindSelect').value) || '127.0.0.1',
     allowed_hosts: ($('dockerAllowedHostsInput') && $('dockerAllowedHostsInput').value) || 'localhost,127.0.0.1',
     domain: ($('dockerDomainInput') && $('dockerDomainInput').value.trim()) || '',
+    torch_channel: ($('dockerTorchChannelSelect') && $('dockerTorchChannelSelect').value) || 'cpu',
+    compose_profile: ($('dockerComposeProfileSelect') && $('dockerComposeProfileSelect').value) || 'standard',
   };
   try {
     const res = await withBusy($('btnSaveDockerConfig'), 'Saving…', () => post('/api/v1/system/docker-host/config', payload));
@@ -5538,6 +5545,42 @@ async function viewWorkerLog(kind, boxId) {
     box.dataset.loaded = '1';
     box.textContent = (res.log_file ? '[' + res.log_file + ']\n' : '') + (res.content || '(empty)');
   } catch (e) { toast('Could not load worker log: ' + e.message, 'err'); }
+}
+async function runONNXParityCheck() {
+  const el = $('onnxProviderStatus');
+  if (el) el.textContent = 'Running ONNX numerical parity test…';
+  try {
+    const res = await withBusy($('btnRunOnnxParity'), 'Testing…', () => post('/api/v1/system/onnx-parity', {}));
+    if (el) el.textContent = res.output || (res.ok ? 'Parity check passed.' : 'Parity check failed.');
+    toast(res.ok ? 'ONNX parity check passed.' : 'ONNX parity check reported differences.', res.ok ? 'ok' : 'warn');
+  } catch (e) {
+    if (el) el.textContent = 'Parity check failed: ' + e.message;
+    toast('ONNX parity check failed: ' + e.message, 'err');
+  }
+}
+async function checkForAppUpdates() {
+  const st = $('appUpdateStatus'), applyBtn = $('btnApplyAppUpdate');
+  try {
+    const res = await withBusy($('btnCheckAppUpdate'), 'Checking…', () => api('/api/v1/system/app-update/check'));
+    if (!st) return;
+    st.hidden = false;
+    if (!res.git_available) { st.textContent = res.detail || 'Auto-update requires a git checkout.'; if (applyBtn) applyBtn.hidden = true; return; }
+    if (res.update_available) {
+      st.textContent = 'Update available: ' + res.behind_count + ' commit(s) behind origin/main (' + res.current_commit + ' → ' + res.remote_commit + ').' + (res.dirty ? ' Working tree has local edits.' : '');
+      if (applyBtn) applyBtn.hidden = !!res.dirty;
+    } else {
+      st.textContent = 'Up to date (' + (res.current_commit || 'main') + ').';
+      if (applyBtn) applyBtn.hidden = true;
+    }
+  } catch (e) { toast('Update check failed: ' + e.message, 'err'); }
+}
+async function applyAppUpdates() {
+  try {
+    const res = await withBusy($('btnApplyAppUpdate'), 'Updating…', () => post('/api/v1/system/app-update/apply', {}));
+    toast('Updated! Restart SolarPV to load updated backend code.', 'ok', 8000);
+    if ($('appUpdateStatus')) $('appUpdateStatus').textContent = (res.output || 'Updated.') + ' Restart app to apply backend changes.';
+    if ($('btnApplyAppUpdate')) $('btnApplyAppUpdate').hidden = true;
+  } catch (e) { toast('Update failed: ' + e.message, 'err'); }
 }
 let setupPollTimer = null;
 async function loadSetupComponents() {

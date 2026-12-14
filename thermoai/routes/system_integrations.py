@@ -486,6 +486,12 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
     def _docker_compose_files(parsed_env: dict[str, str] | None = None) -> list[str]:
         import shutil
         import subprocess
+        env_map = parsed_env or {}
+        profile = env_map.get("SOLARPV_COMPOSE_PROFILE", "standard").strip() or "standard"
+        if profile == "gpu-worker" and (repo_root / "docker-compose.gpu-worker.yml").is_file():
+            return ["-f", "docker-compose.yml", "-f", "docker-compose.gpu-worker.yml"]
+        if profile == "inference-worker" and (repo_root / "docker-compose.inference-worker.yml").is_file():
+            return ["-f", "docker-compose.yml", "-f", "docker-compose.inference-worker.yml"]
         files = ["-f", "docker-compose.yml"]
         gpu_compose = repo_root / "docker-compose.gpu.yml"
         if gpu_compose.is_file() and shutil.which("nvidia-smi"):
@@ -499,12 +505,12 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
             except Exception:
                 pass
         https_compose = repo_root / "docker-compose.https.yml"
-        domain = (parsed_env or {}).get("SOLARPV_DOMAIN", "").strip()
+        domain = env_map.get("SOLARPV_DOMAIN", "").strip()
         if domain and https_compose.is_file():
             files.extend(["-f", "docker-compose.https.yml"])
         return files
 
-    docker_probe_cache: dict[str, Any] = {"ts": 0.0, "engine_running": False, "running": False}
+    docker_probe_cache: dict[str, Any] = {"ts": 0.0, "engine_running": False, "running": False, "healthy": False}
     tunnel_state: dict[str, Any] = {"active": False, "url": "", "error": "", "proc": None, "installing": False}
 
     def _find_cloudflared() -> str | None:
@@ -551,6 +557,8 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         bind_address = parsed.get("SOLARPV_BIND_ADDRESS") or "127.0.0.1"
         allowed_hosts = parsed.get("SOLARPV_ALLOWED_HOSTS") or "localhost,127.0.0.1"
         domain = parsed.get("SOLARPV_DOMAIN", "")
+        torch_channel = parsed.get("SOLARPV_TORCH_CHANNEL") or "cpu"
+        compose_profile = parsed.get("SOLARPV_COMPOSE_PROFILE") or "standard"
         token = parsed.get("SOLARPV_API_TOKEN", "")
         url = f"https://{domain}" if domain else f"http://127.0.0.1:{port}"
         lan_ip = _detect_lan_ip()
@@ -565,10 +573,10 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         }
         compose_path = repo_root / "docker-compose.yml"
         if not compose_path.is_file():
-            return {"available": False, "engine_running": False, "running": False, "port": port, "bind_address": bind_address, "allowed_hosts": allowed_hosts, "domain": domain, "url": url, "lan_ip": lan_ip, "lan_url": lan_url, "disk_free_gb": disk_free_gb, "disk_total_gb": disk_total_gb, "token": token, "tunnel": tunnel_info, "detail": "docker-compose.yml not found.", **docker_op_state}
+            return {"available": False, "engine_running": False, "running": False, "healthy": False, "port": port, "bind_address": bind_address, "allowed_hosts": allowed_hosts, "domain": domain, "torch_channel": torch_channel, "compose_profile": compose_profile, "url": url, "lan_ip": lan_ip, "lan_url": lan_url, "disk_free_gb": disk_free_gb, "disk_total_gb": disk_total_gb, "token": token, "tunnel": tunnel_info, "detail": "docker-compose.yml not found.", **docker_op_state}
         docker_bin = shutil.which("docker")
         if not docker_bin:
-            return {"available": False, "engine_running": False, "running": False, "port": port, "bind_address": bind_address, "allowed_hosts": allowed_hosts, "domain": domain, "url": url, "lan_ip": lan_ip, "lan_url": lan_url, "disk_free_gb": disk_free_gb, "disk_total_gb": disk_total_gb, "token": token, "tunnel": tunnel_info, "detail": "Docker Desktop / CLI is not installed on PATH.", **docker_op_state}
+            return {"available": False, "engine_running": False, "running": False, "healthy": False, "port": port, "bind_address": bind_address, "allowed_hosts": allowed_hosts, "domain": domain, "torch_channel": torch_channel, "compose_profile": compose_profile, "url": url, "lan_ip": lan_ip, "lan_url": lan_url, "disk_free_gb": disk_free_gb, "disk_total_gb": disk_total_gb, "token": token, "tunnel": tunnel_info, "detail": "Docker Desktop / CLI is not installed on PATH.", **docker_op_state}
 
         now = time.monotonic()
         if refresh or docker_op_state["busy"] or (now - docker_probe_cache["ts"] > 15.0):
@@ -587,11 +595,20 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
                     running = ps.returncode == 0 and "solarpv" in (ps.stdout or "").splitlines()
                 except Exception:
                     running = False
-            docker_probe_cache.update({"ts": now, "engine_running": engine_running, "running": running})
+            healthy = False
+            if running:
+                import urllib.request
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=1.0) as resp:
+                        healthy = 200 <= resp.status < 300
+                except Exception:
+                    healthy = False
+            docker_probe_cache.update({"ts": now, "engine_running": engine_running, "running": running, "healthy": healthy})
         return {
             "available": True,
             "engine_running": bool(docker_probe_cache["engine_running"]),
             "running": bool(docker_probe_cache["running"]),
+            "healthy": bool(docker_probe_cache.get("healthy")),
             "env_ready": len(token) >= 32 and bool(allowed_hosts),
             "url": url,
             "lan_ip": lan_ip,
@@ -603,6 +620,8 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
             "bind_address": bind_address,
             "allowed_hosts": allowed_hosts,
             "domain": domain,
+            "torch_channel": torch_channel,
+            "compose_profile": compose_profile,
             "tunnel": tunnel_info,
             **docker_op_state,
         }
@@ -631,11 +650,19 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         domain = str(payload.get("domain", "")).strip()
         if any(c in domain for c in (" ", "/", ":", "\n", "\r")):
             raise HTTPException(status_code=422, detail="Domain must be a bare hostname without protocol or port.")
+        torch_channel = str(payload.get("torch_channel", "cpu")).strip().lower()
+        if torch_channel not in {"cpu", "cu124"}:
+            raise HTTPException(status_code=422, detail="Torch channel must be 'cpu' or 'cu124'.")
+        compose_profile = str(payload.get("compose_profile", "standard")).strip().lower()
+        if compose_profile not in {"standard", "gpu-worker", "inference-worker"}:
+            raise HTTPException(status_code=422, detail="Compose profile must be 'standard', 'gpu-worker', or 'inference-worker'.")
         parsed = _write_env_updates({
             "PORT": str(port_num),
             "SOLARPV_BIND_ADDRESS": bind_addr,
             "SOLARPV_ALLOWED_HOSTS": allowed_hosts,
             "SOLARPV_DOMAIN": domain,
+            "SOLARPV_TORCH_CHANNEL": torch_channel,
+            "SOLARPV_COMPOSE_PROFILE": compose_profile,
         })
         return {
             "ok": True,
@@ -643,6 +670,8 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
             "bind_address": parsed.get("SOLARPV_BIND_ADDRESS", bind_addr),
             "allowed_hosts": parsed.get("SOLARPV_ALLOWED_HOSTS", allowed_hosts),
             "domain": parsed.get("SOLARPV_DOMAIN", domain),
+            "torch_channel": parsed.get("SOLARPV_TORCH_CHANNEL", torch_channel),
+            "compose_profile": parsed.get("SOLARPV_COMPOSE_PROFILE", compose_profile),
             "token": parsed.get("SOLARPV_API_TOKEN", ""),
         }
 
@@ -1032,5 +1061,61 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         newest = candidates[0]
         lines = newest.read_text(encoding="utf-8", errors="replace").splitlines()
         return {"ok": True, "log_file": newest.name, "content": "\n".join(lines[-safe_tail:]) or "(log file is empty)"}
+
+    @router.post("/api/v1/system/onnx-parity")
+    def run_onnx_parity_check() -> dict[str, Any]:
+        """Run onnx_provider_parity.py to verify CPU vs GPU ONNX numerical parity."""
+        if deploy_mode != "desktop":
+            raise HTTPException(status_code=403, detail="ONNX parity check is only available in local desktop mode.")
+        import subprocess
+        script = repo_root / "onnx_provider_parity.py"
+        if not script.is_file():
+            raise HTTPException(status_code=404, detail="onnx_provider_parity.py not found.")
+        proc = subprocess.run([sys.executable, str(script)], cwd=str(repo_root), capture_output=True, text=True, timeout=60)
+        output = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+        return {"ok": proc.returncode == 0, "exit_code": proc.returncode, "output": output.strip() or "(no output)"}
+
+    @router.get("/api/v1/system/app-update/check")
+    def check_app_updates() -> dict[str, Any]:
+        """Check whether the local git installation is behind origin/main."""
+        if deploy_mode != "desktop":
+            raise HTTPException(status_code=403, detail="App updater is only available in local desktop mode.")
+        import shutil
+        import subprocess
+        git_bin = shutil.which("git")
+        if not git_bin or not (repo_root / ".git").exists():
+            return {"git_available": False, "update_available": False, "detail": "Not a git checkout (or git not on PATH)."}
+        subprocess.run([git_bin, "fetch", "--quiet", "origin", "main"], cwd=str(repo_root), capture_output=True, text=True, timeout=15)
+        cur = subprocess.run([git_bin, "rev-parse", "--short", "HEAD"], cwd=str(repo_root), capture_output=True, text=True, timeout=5)
+        rem = subprocess.run([git_bin, "rev-parse", "--short", "origin/main"], cwd=str(repo_root), capture_output=True, text=True, timeout=5)
+        cnt = subprocess.run([git_bin, "rev-list", "--count", "HEAD..origin/main"], cwd=str(repo_root), capture_output=True, text=True, timeout=5)
+        dirty = subprocess.run([git_bin, "status", "--porcelain"], cwd=str(repo_root), capture_output=True, text=True, timeout=5)
+        behind = int(cnt.stdout.strip() or "0") if cnt.returncode == 0 else 0
+        return {
+            "git_available": True,
+            "current_commit": cur.stdout.strip(),
+            "remote_commit": rem.stdout.strip(),
+            "behind_count": behind,
+            "update_available": behind > 0,
+            "dirty": bool(dirty.stdout.strip()),
+        }
+
+    @router.post("/api/v1/system/app-update/apply")
+    def apply_app_updates() -> dict[str, Any]:
+        """Fast-forward pull origin/main when working tree is clean."""
+        if deploy_mode != "desktop":
+            raise HTTPException(status_code=403, detail="App updater is only available in local desktop mode.")
+        import shutil
+        import subprocess
+        git_bin = shutil.which("git")
+        if not git_bin or not (repo_root / ".git").exists():
+            raise HTTPException(status_code=400, detail="Not a git checkout (or git not on PATH).")
+        dirty = subprocess.run([git_bin, "status", "--porcelain"], cwd=str(repo_root), capture_output=True, text=True, timeout=5)
+        if dirty.stdout.strip():
+            raise HTTPException(status_code=409, detail="Local files have uncommitted modifications; commit or stash them before auto-updating.")
+        proc = subprocess.run([git_bin, "pull", "--ff-only", "origin", "main"], cwd=str(repo_root), capture_output=True, text=True, timeout=45)
+        if proc.returncode != 0:
+            raise HTTPException(status_code=500, detail=(proc.stderr or proc.stdout or "git pull failed").strip())
+        return {"ok": True, "output": (proc.stdout or "Updated.").strip(), "restart_recommended": True}
 
     return router
