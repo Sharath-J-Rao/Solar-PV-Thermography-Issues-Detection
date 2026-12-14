@@ -647,6 +647,9 @@ def _map_tile_detection_to_parent(det: OBBDetection, win: TileWindow) -> OBBDete
         or np.any(points[:, 1] > float(win.height))
     ):
         return None
+    # Perimeter snapping can collapse very small boxes; never export invalid geometry.
+    if _valid_polygon(points) is None:
+        return None
     shifted = tuple((float(x) + win.x_off, float(y) + win.y_off) for x, y in points)
     return OBBDetection(
         polygon=shifted,
