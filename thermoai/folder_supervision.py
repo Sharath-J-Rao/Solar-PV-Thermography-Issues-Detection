@@ -492,11 +492,14 @@ class FolderMaskOBBTrainer(OBBTrainer):
         """Protect any class inactive across the entire (possibly accumulated) optimizer step."""
         if self._step_active_classes is None:
             raise RuntimeError("No active-class union was accumulated before optimizer_step")
+        if self.optimizer is None:
+            raise RuntimeError("Optimizer is not initialized before optimizer_step")
         active = self._step_active_classes.to(device=self.device, dtype=torch.int32)
         if dist.is_available() and dist.is_initialized():
             dist.all_reduce(active, op=dist.ReduceOp.MAX)
         active = active.bool()
-        self.scaler.unscale_(self.optimizer)
+        if self.scaler is not None:
+            self.scaler.unscale_(self.optimizer)
         if self.device.type == "npu":
             torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=10.0, foreach=False)
         else:
@@ -504,8 +507,11 @@ class FolderMaskOBBTrainer(OBBTrainer):
         snapshots = self._snapshot_inactive_rows(self.model, self.optimizer, active)
         has_ema = bool(self.ema and getattr(self.ema, "ema", None) is not None)
         ema_snapshots = self._snapshot_inactive_rows(self.ema.ema, None, active) if has_ema else []
-        self.scaler.step(self.optimizer)
-        self.scaler.update()
+        if self.scaler is not None:
+            self.scaler.step(self.optimizer)
+            self.scaler.update()
+        else:
+            self.optimizer.step()
         self._restore_inactive_rows(snapshots, self.optimizer)
         self.optimizer.zero_grad()
         if has_ema:

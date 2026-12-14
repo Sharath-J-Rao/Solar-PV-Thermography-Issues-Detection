@@ -229,7 +229,9 @@ def test_vlm_connection_test_and_maintenance_cleanup_and_ui_wiring(tmp_path: Pat
 
 
 def test_folder_supervision_snapshot_and_restore_handle_none_optimizer() -> None:
-    import torch
+    import pytest
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("ultralytics")
     from thermoai.folder_supervision import FolderMaskOBBTrainer
 
     class _Head(torch.nn.Module):

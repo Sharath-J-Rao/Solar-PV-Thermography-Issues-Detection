@@ -258,7 +258,7 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         if not enabled(app_home):
             raise HTTPException(409, "Email is disabled.")
         try:
-            send(None, "test", uuid.uuid4().hex, home=app_home)
+            send(None, "test", uuid.uuid4().hex, app_home)
         except Exception as exc:
             raise HTTPException(502, f"Email delivery failed: {type(exc).__name__}") from exc
         return {"sent": True}
