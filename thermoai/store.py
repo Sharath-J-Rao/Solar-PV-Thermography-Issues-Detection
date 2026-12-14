@@ -264,7 +264,7 @@ def _load(value: str | None, default: Any = None) -> Any:
 
 
 class SQLiteStore:
-    def __init__(self, path: str | Path, *, busy_timeout_ms: int = 10000):
+    def __init__(self, path: str | Path, *, busy_timeout_ms: int = 30000):
         self.path = Path(path)
         self.busy_timeout_ms = int(busy_timeout_ms)
         if self.busy_timeout_ms < 1:
@@ -967,14 +967,23 @@ class SQLiteStore:
     def transaction(self) -> Iterator[sqlite3.Connection]:
         # Prevent a restore from replacing the database while an application write
         # transaction is active, and prevent new writes during the replacement.
+        import time
         with self.maintenance_lock:
             conn = self.connect()
             try:
-                conn.execute("BEGIN IMMEDIATE")
+                for attempt in range(4):
+                    try:
+                        conn.execute("BEGIN IMMEDIATE")
+                        break
+                    except sqlite3.OperationalError as exc:
+                        if "locked" not in str(exc).lower() or attempt == 3:
+                            raise
+                        time.sleep(0.15 * (2 ** attempt))
                 yield conn
                 conn.commit()
             except Exception:
-                conn.rollback()
+                if conn.in_transaction:
+                    conn.rollback()
                 raise
             finally:
                 conn.close()

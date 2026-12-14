@@ -466,3 +466,31 @@ def test_ui_setup_components_and_docker_host_endpoints(tmp_path, monkeypatch):
         "dockerDomainInput",
     ):
         assert token in html
+
+
+def test_sqlite_store_busy_timeout_and_lock_retry(tmp_path):
+    """SQLiteStore uses >=30s busy_timeout and retries transient BEGIN IMMEDIATE locks."""
+    import sqlite3
+    import threading
+    import time
+    from thermoai.store import SQLiteStore
+
+    db_path = tmp_path / "lock_test.db"
+    store = SQLiteStore(db_path)
+    assert store.busy_timeout_ms >= 30000
+
+    # Hold a brief write lock from another connection, then release it so retry succeeds.
+    blocker = sqlite3.connect(db_path, check_same_thread=False)
+    blocker.execute("BEGIN IMMEDIATE")
+    blocker.execute("INSERT INTO projects(id,name,profile,settings_json,created_at,updated_at) VALUES('p_blk','b','p','{}','2026-01-01','2026-01-01')")
+
+    def _release():
+        time.sleep(0.2)
+        blocker.commit()
+        blocker.close()
+
+    t = threading.Thread(target=_release, daemon=True)
+    t.start()
+    proj = store.create_project("After Lock")
+    t.join(timeout=2)
+    assert proj["name"] == "After Lock"
