@@ -234,3 +234,54 @@ def test_hosted_queue_endpoint_dedup_and_cancel(tmp_path, monkeypatch):
         assert after["queued_count"] == 1
         assert after["jobs"][0]["job_id"] == different.json()["job_id"]
         assert after["jobs"][0]["queue_position"] == 1
+
+
+def test_hosted_inference_waits_for_concurrent_admission(tmp_path, monkeypatch):
+    """A temporarily busy API admission guard must queue instead of rejecting."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event, Lock
+    from PIL import Image
+
+    monkeypatch.setenv("SOLARPV_INFERENCE_DISPATCH_MODE", "external")
+    app, root = _hosted_app(tmp_path, monkeypatch)
+    frames = root / "thermal"
+    frames.mkdir()
+    Image.new("RGB", (64, 64)).save(frames / "frame.png")
+    weights = root / "model.pt"
+    weights.write_bytes(b"worker validates this checkpoint")
+
+    class TracedLock:
+        def __init__(self):
+            self.lock = Lock()
+            self.waiting = Event()
+
+        def acquire(self, *args, **kwargs):
+            self.waiting.set()
+            return self.lock.acquire(*args, **kwargs)
+
+        def release(self):
+            self.lock.release()
+
+        def locked(self):
+            return self.lock.locked()
+
+    lock = TracedLock()
+    app.state.detection_run_lock = lock
+    lock.lock.acquire()
+    try:
+        with TestClient(app) as client, ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(
+                client.post, "/api/v1/detect",
+                json={"mode": "standalone_thermal_batch", "module_type": "other",
+                      "raw_folder_path": str(frames), "weights_path": str(weights)},
+                headers={"Authorization": "Bearer " + "t" * 48},
+            )
+            assert lock.waiting.wait(10), "Inference request did not reach the admission guard"
+            assert not future.done(), "A concurrent hosted request must wait, not fail immediately"
+            lock.lock.release()
+            result = future.result(timeout=20)
+            assert result.status_code == 202, result.text
+            assert result.json()["status"] == "queued"
+    finally:
+        if lock.lock.locked():
+            lock.lock.release()
