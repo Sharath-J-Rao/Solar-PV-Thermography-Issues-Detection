@@ -753,3 +753,9 @@ Source hardening: f7aab51, 72f82bd, a03df13, 39d2bf2, fe645e8, 0b906e3, 0689ddc,
 
 ### Current user-directed priority — R1 deferred; R2–R6 and F01–F06 active
 R1 API modularization is deferred by user direction. F01 authenticated image/download helpers, F02 grouped resumable uploads, F03 tile cache cleanup, F04 rotation and history, F05 approval and job monitoring, F06 geometry guards have existing source implementations. Current targeted inspection covered authenticated image/download helpers, folder upload loop, rotation handlers, native cache cleanup and Co-Pilot approval handler. Commit a526fa3de0b7e0ce03aeee616d33a11d0587fc1f adds cancellation to upload status pagination and rejects malformed/non-finite rotation geometry. No duplicate feature implementation. Full connected-component audit and browser/runtime acceptance are not complete; do not mark F01–F06 fully verified. R2/R4/R5/R6 remain partial; R3 source-closed. No tests run or edited in this execution.
+
+### R4–R6 connected-source follow-up
+- eb3e3ab and 668dd5b: reject linked cleanup roots before resolution; handle PathBoundaryError (ValueError) in cleanup.
+- cae9ffa: reject all Windows name-surrogate reparse tags while retaining non-surrogate cloud placeholders.
+- 89245de: reject non-finite polygon coordinates after inverse model scaling.
+- Inspected session/quota locks, manifest validation/publication, expiry, completion destination and chunk reads; shared filesystem helpers, tile window generation, padding masks, affine mapping and class-aware tile NMS. Existing implementations retained. R4/R5/R6 remain partial: complete caller audit and concurrent/rotated/reference/Windows runtime acceptance not performed. R1 deferred; no test edits or manual CI.
