@@ -424,4 +424,282 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
             "server_entry": {"mcpServers": {"solarpv": server_entry}},
         }
 
+    docker_op_state: dict[str, Any] = {"busy": False, "phase": "idle", "error": "", "message": ""}
+    repo_root = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent.parent.parent
+
+    def _parse_env_file(env_path: Path) -> dict[str, str]:
+        values: dict[str, str] = {}
+        if not env_path.exists():
+            return values
+        for line in env_path.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#") or "=" not in stripped:
+                continue
+            k, v = stripped.split("=", 1)
+            values[k.strip()] = v.strip()
+        return values
+
+    def _ensure_hosted_docker_env() -> tuple[Path, dict[str, str]]:
+        import secrets
+        env_path = repo_root / ".env"
+        example_path = repo_root / ".env.example"
+        lines = (
+            env_path.read_text(encoding="utf-8").splitlines()
+            if env_path.exists()
+            else (example_path.read_text(encoding="utf-8").splitlines() if example_path.exists() else [])
+        )
+        parsed = _parse_env_file(env_path) if env_path.exists() else _parse_env_file(example_path)
+        changed = not env_path.exists()
+        if len(parsed.get("SOLARPV_API_TOKEN", "")) < 32:
+            tok = secrets.token_hex(24)
+            lines = [l for l in lines if not l.strip().startswith("SOLARPV_API_TOKEN=")]
+            lines.insert(0, f"SOLARPV_API_TOKEN={tok}")
+            parsed["SOLARPV_API_TOKEN"] = tok
+            changed = True
+        if not parsed.get("SOLARPV_ALLOWED_HOSTS"):
+            lines = [l for l in lines if not l.strip().startswith("SOLARPV_ALLOWED_HOSTS=")]
+            lines.append("SOLARPV_ALLOWED_HOSTS=localhost,127.0.0.1")
+            parsed["SOLARPV_ALLOWED_HOSTS"] = "localhost,127.0.0.1"
+            changed = True
+        if changed:
+            env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return env_path, parsed
+
+    def _docker_compose_files() -> list[str]:
+        import shutil
+        import subprocess
+        files = ["-f", "docker-compose.yml"]
+        gpu_compose = repo_root / "docker-compose.gpu.yml"
+        if gpu_compose.is_file() and shutil.which("nvidia-smi"):
+            try:
+                info = subprocess.run(
+                    ["docker", "info", "--format", "{{.Runtimes}}"],
+                    cwd=str(repo_root), capture_output=True, text=True, timeout=6,
+                )
+                if info.returncode == 0 and "nvidia" in (info.stdout or "").lower():
+                    files.extend(["-f", "docker-compose.gpu.yml"])
+            except Exception:
+                pass
+        return files
+
+    @router.get("/api/v1/system/docker-host")
+    def get_docker_host_status() -> dict[str, Any]:
+        """Inspect local Docker Hosted container status and auto-generated .env access details."""
+        if deploy_mode != "desktop":
+            raise HTTPException(status_code=403, detail="Docker host launcher is only available in local desktop mode.")
+        import shutil
+        import subprocess
+        compose_path = repo_root / "docker-compose.yml"
+        if not compose_path.is_file():
+            return {"available": False, "engine_running": False, "running": False, "detail": "docker-compose.yml not found.", **docker_op_state}
+        docker_bin = shutil.which("docker")
+        if not docker_bin:
+            return {"available": False, "engine_running": False, "running": False, "detail": "Docker Desktop / CLI is not installed on PATH.", **docker_op_state}
+        env_path = repo_root / ".env"
+        parsed = _parse_env_file(env_path)
+        port = parsed.get("PORT") or "8000"
+        token = parsed.get("SOLARPV_API_TOKEN", "")
+        url = f"http://127.0.0.1:{port}"
+        try:
+            info = subprocess.run([docker_bin, "info"], cwd=str(repo_root), capture_output=True, text=True, timeout=6)
+            engine_running = info.returncode == 0
+        except Exception:
+            engine_running = False
+        running = False
+        if engine_running:
+            try:
+                ps = subprocess.run(
+                    [docker_bin, "compose", "ps", "--status", "running", "--services"],
+                    cwd=str(repo_root), capture_output=True, text=True, timeout=8,
+                )
+                running = ps.returncode == 0 and "solarpv" in (ps.stdout or "").splitlines()
+            except Exception:
+                running = False
+        return {
+            "available": True,
+            "engine_running": engine_running,
+            "running": running,
+            "env_ready": len(token) >= 32 and bool(parsed.get("SOLARPV_ALLOWED_HOSTS")),
+            "url": url,
+            "token": token,
+            **docker_op_state,
+        }
+
+    @router.post("/api/v1/system/docker-host/start")
+    def start_docker_host() -> dict[str, Any]:
+        """Auto-generate .env if needed and start the local Docker hosted container."""
+        if deploy_mode != "desktop":
+            raise HTTPException(status_code=403, detail="Docker host launcher is only available in local desktop mode.")
+        import shutil
+        import subprocess
+        import threading
+        docker_bin = shutil.which("docker")
+        if not docker_bin:
+            raise HTTPException(status_code=503, detail="Docker Desktop / CLI was not found on PATH.")
+        if docker_op_state["busy"]:
+            return {"ok": True, "started": False, "message": "Docker startup already in progress.", **docker_op_state}
+        _, parsed = _ensure_hosted_docker_env()
+        info = subprocess.run([docker_bin, "info"], cwd=str(repo_root), capture_output=True, text=True, timeout=8)
+        if info.returncode != 0:
+            raise HTTPException(status_code=503, detail="Docker Desktop engine is not running. Open Docker Desktop first, then click Start Hosted Docker.")
+
+        compose_args = _docker_compose_files()
+        docker_op_state.update({"busy": True, "phase": "starting", "error": "", "message": "Building and starting Docker container…"})
+
+        def _worker() -> None:
+            try:
+                proc = subprocess.run(
+                    [docker_bin, "compose", *compose_args, "up", "-d", "--build"],
+                    cwd=str(repo_root), capture_output=True, text=True, timeout=1800,
+                )
+                if proc.returncode != 0:
+                    err_tail = (proc.stderr or proc.stdout or "docker compose up failed").strip().splitlines()[-4:]
+                    docker_op_state.update({"busy": False, "phase": "failed", "error": " | ".join(err_tail), "message": "Docker startup failed."})
+                else:
+                    docker_op_state.update({"busy": False, "phase": "running", "error": "", "message": "Hosted Docker container is running."})
+            except Exception as exc:
+                docker_op_state.update({"busy": False, "phase": "failed", "error": str(exc), "message": "Docker startup failed."})
+
+        threading.Thread(target=_worker, name="solarpv-docker-start", daemon=True).start()
+        return {
+            "ok": True,
+            "started": True,
+            "url": f"http://127.0.0.1:{parsed.get('PORT') or '8000'}",
+            "token": parsed.get("SOLARPV_API_TOKEN", ""),
+            **docker_op_state,
+        }
+
+    @router.post("/api/v1/system/docker-host/stop")
+    def stop_docker_host() -> dict[str, Any]:
+        """Stop the local Docker hosted container cleanly."""
+        if deploy_mode != "desktop":
+            raise HTTPException(status_code=403, detail="Docker host launcher is only available in local desktop mode.")
+        import shutil
+        import subprocess
+        docker_bin = shutil.which("docker")
+        if not docker_bin:
+            raise HTTPException(status_code=503, detail="Docker CLI was not found on PATH.")
+        proc = subprocess.run([docker_bin, "compose", "down"], cwd=str(repo_root), capture_output=True, text=True, timeout=60)
+        if proc.returncode != 0:
+            raise HTTPException(status_code=500, detail=(proc.stderr or proc.stdout or "docker compose down failed").strip())
+        docker_op_state.update({"busy": False, "phase": "stopped", "error": "", "message": "Hosted Docker container stopped."})
+        return {"ok": True, "running": False, **docker_op_state}
+
+    setup_op_state: dict[str, Any] = {"busy": False, "active_id": "", "phase": "idle", "message": "", "error": ""}
+    SETUP_COMPONENTS: tuple[dict[str, str], ...] = (
+        {"id": "training", "name": "Training & PyTorch (YOLO26-OBB)", "script": "Install_Training_Components.bat", "desc": "Installs PyTorch and Ultralytics for local model training and GPU inference."},
+        {"id": "onnx_cuda", "name": "ONNX Runtime CUDA", "script": "Install_ONNX_CUDA_Components.bat", "desc": "Installs NVIDIA CUDA execution provider for fast ONNX inference."},
+        {"id": "onnx_dml", "name": "ONNX Runtime DirectML", "script": "Install_ONNX_DirectML_Components.bat", "desc": "Installs Windows DirectML GPU provider for AMD/Intel/NVIDIA GPUs."},
+        {"id": "mcp", "name": "MCP Server SDK", "script": "Install_MCP_Components.bat", "desc": "Installs the Model Context Protocol SDK for AI host integration."},
+        {"id": "localization", "name": "Advanced Localization", "script": "Install_Advanced_Localization_Components.bat", "desc": "Installs geospatial localization and projection dependencies."},
+        {"id": "module_vector", "name": "Module Vector Footprints", "script": "Install_Module_Vector_Components.bat", "desc": "Installs vector geometry libraries for PV module footprint mapping."},
+    )
+
+    def _component_installed(comp_id: str) -> tuple[bool, str]:
+        import importlib.util
+        if comp_id == "training":
+            has_torch = importlib.util.find_spec("torch") is not None
+            has_yolo = importlib.util.find_spec("ultralytics") is not None
+            return (has_torch and has_yolo), ("Installed" if (has_torch and has_yolo) else "Missing torch/ultralytics")
+        if comp_id == "onnx_cuda":
+            if importlib.util.find_spec("onnxruntime") is None:
+                return False, "onnxruntime not installed"
+            try:
+                import onnxruntime as ort
+                provs = ort.get_available_providers()
+                ok = "CUDAExecutionProvider" in provs
+                return ok, ("CUDAExecutionProvider ready" if ok else f"Providers: {', '.join(provs)}")
+            except Exception as exc:
+                return False, str(exc)
+        if comp_id == "onnx_dml":
+            if importlib.util.find_spec("onnxruntime") is None:
+                return False, "onnxruntime not installed"
+            try:
+                import onnxruntime as ort
+                provs = ort.get_available_providers()
+                ok = "DmlExecutionProvider" in provs
+                return ok, ("DmlExecutionProvider ready" if ok else f"Providers: {', '.join(provs)}")
+            except Exception as exc:
+                return False, str(exc)
+        if comp_id == "mcp":
+            ok = importlib.util.find_spec("mcp") is not None
+            return ok, ("Installed" if ok else "Not installed")
+        if comp_id == "localization":
+            ok = importlib.util.find_spec("rasterio") is not None and importlib.util.find_spec("pyproj") is not None
+            return ok, ("Installed" if ok else "Missing rasterio/pyproj")
+        if comp_id == "module_vector":
+            ok = importlib.util.find_spec("shapely") is not None
+            return ok, ("Installed" if ok else "Missing shapely")
+        return False, "Unknown"
+
+    @router.get("/api/v1/system/setup/components")
+    def list_setup_components() -> dict[str, Any]:
+        """Return install status and one-click installer availability for all optional components."""
+        if deploy_mode != "desktop":
+            raise HTTPException(status_code=403, detail="Component installers are only available in local desktop mode.")
+        items = []
+        for comp in SETUP_COMPONENTS:
+            script_path = repo_root / comp["script"]
+            installed, detail = _component_installed(comp["id"])
+            items.append({
+                "id": comp["id"],
+                "name": comp["name"],
+                "description": comp["desc"],
+                "script": comp["script"],
+                "script_available": os.name == "nt" and script_path.is_file(),
+                "installed": installed,
+                "detail": detail,
+            })
+        return {"components": items, **setup_op_state}
+
+    @router.post("/api/v1/system/setup/components/{component_id}/install")
+    def install_setup_component(component_id: str) -> dict[str, Any]:
+        """Run an allowlisted component installer script in the background from the UI."""
+        if deploy_mode != "desktop":
+            raise HTTPException(status_code=403, detail="Component installers are only available in local desktop mode.")
+        import subprocess
+        import threading
+        comp = next((c for c in SETUP_COMPONENTS if c["id"] == component_id), None)
+        if comp is None:
+            raise HTTPException(status_code=404, detail=f"Unknown component: {component_id}")
+        if os.name != "nt":
+            raise HTTPException(status_code=400, detail="Batch component installers are only supported on Windows.")
+        script_path = repo_root / comp["script"]
+        if not script_path.is_file():
+            raise HTTPException(status_code=404, detail=f"Installer script not found: {comp['script']}")
+        if setup_op_state["busy"]:
+            return {"ok": True, "started": False, "message": "Another component installation is already running.", **setup_op_state}
+
+        setup_op_state.update({
+            "busy": True, "active_id": component_id, "phase": "installing",
+            "message": f"Running {comp['script']}…", "error": "",
+        })
+
+        def _worker() -> None:
+            try:
+                proc = subprocess.run(
+                    ["cmd.exe", "/c", str(script_path)],
+                    cwd=str(repo_root), stdin=subprocess.DEVNULL,
+                    capture_output=True, text=True, timeout=1800,
+                )
+                if proc.returncode != 0:
+                    tail = (proc.stderr or proc.stdout or f"{comp['script']} failed").strip().splitlines()[-4:]
+                    setup_op_state.update({
+                        "busy": False, "phase": "failed",
+                        "message": f"{comp['name']} installer failed.", "error": " | ".join(tail),
+                    })
+                else:
+                    setup_op_state.update({
+                        "busy": False, "phase": "completed",
+                        "message": f"{comp['name']} finished installing.", "error": "",
+                    })
+            except Exception as exc:
+                setup_op_state.update({
+                    "busy": False, "phase": "failed",
+                    "message": f"{comp['name']} installer failed.", "error": str(exc),
+                })
+
+        threading.Thread(target=_worker, name=f"solarpv-setup-{component_id}", daemon=True).start()
+        return {"ok": True, "started": True, **setup_op_state}
+
     return router

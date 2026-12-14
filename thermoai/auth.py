@@ -181,7 +181,7 @@ def required_role_for_request(method: str, path: str) -> str:
         "/api/v1/settings/reset",
         "/api/v1/system/folder-path",
         "/api/v1/system/maintenance/cleanup",
-    } or norm_path.startswith("/api/v1/system/email/") or norm_path.startswith("/api/v1/system/mcp/"):
+    } or norm_path.startswith("/api/v1/system/email/") or norm_path.startswith("/api/v1/system/mcp/") or norm_path.startswith("/api/v1/system/docker-host") or norm_path.startswith("/api/v1/system/setup/"):
         return "admin"
     if (
         norm_path.startswith("/api/v1/detections/")

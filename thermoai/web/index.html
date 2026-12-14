@@ -1022,6 +1022,24 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
     </div>
     <div class="h">Restore replaces the current database and settings. It is disabled while jobs are running and automatically creates a pre-restore safety backup. The support bundle contains redacted application logs and runtime/database health metadata only; it excludes the database, imagery, datasets, model weights and user settings.</div>
   </div>
+  <div class="cardx" id="setupComponentsCard">
+    <h2>Runtime &amp; Component Setup <span class="sp" id="setupComponentsBadge">Checking…</span></h2>
+    <p class="hint">Install or repair optional SolarPV runtimes directly from the UI without running batch files or terminal commands.</p>
+    <div id="setupComponentsStatus" class="hint" style="margin-bottom:8px" aria-live="polite"></div>
+    <div class="scroll"><table><thead><tr><th>Component</th><th>Status</th><th>Action</th></tr></thead><tbody id="setupComponentsBody"><tr><td colspan="3" class="empty">Loading components…</td></tr></tbody></table></div>
+  </div>
+  <div class="cardx" id="dockerHostCard">
+    <h2>Hosted Docker Server <span class="sp" id="dockerHostBadge">Checking…</span></h2>
+    <p class="hint">Launch the production hosted Docker container directly from this UI with zero command-line setup. Automatically generates <code>.env</code>, <code>SOLARPV_API_TOKEN</code>, and <code>SOLARPV_ALLOWED_HOSTS</code> on first start.</p>
+    <div id="dockerHostStatus" class="hint" style="margin-bottom:10px" aria-live="polite">Checking local Docker status…</div>
+    <div class="row" style="gap:8px;flex-wrap:wrap">
+      <button class="btn primary sm" type="button" id="btnStartDockerHost" onclick="startHostedDocker()">Start Hosted Docker</button>
+      <button class="btn sm" type="button" id="btnStopDockerHost" onclick="stopHostedDocker()">Stop Hosted Docker</button>
+      <button class="btn ghost sm" type="button" onclick="loadDockerHostStatus()">Refresh</button>
+      <a class="btn sm" id="btnOpenDockerHost" href="http://127.0.0.1:8000" target="_blank" rel="noopener" hidden>Open Hosted UI</a>
+      <button class="btn sm" type="button" id="btnCopyDockerToken" onclick="copyDockerHostToken()" hidden>Copy API Token</button>
+    </div>
+  </div>
   <div id="settingsRoot"><div class="hint">Loading settings…</div></div>
   </div>
   <div id="settingsEndpointsPane" hidden>
@@ -1476,6 +1494,7 @@ function showTab(name) {
     if (name === 'projects') updatePipeline();
     if (name === 'training') loadTrainingRuns();
     if (name === 'ai') { loadIntegrationStatus(); loadAIConversation(); }
+    if (name === 'settings') { loadDockerHostStatus(); loadSetupComponents(); }
   });
 }
 const curTab = () => (TABS.find(t => $('tab-' + t).classList.contains('active')) || 'projects');
@@ -5303,6 +5322,98 @@ async function sendSideAIChat() {
     if (button) button.disabled = false;
     if (input) input.focus();
   }
+}
+let dockerHostPollTimer = null, cachedDockerToken = '';
+async function loadDockerHostStatus() {
+  const card = $('dockerHostCard'), badge = $('dockerHostBadge'), statusEl = $('dockerHostStatus');
+  if (!card || !badge || !statusEl) return;
+  try {
+    const res = await api('/api/v1/system/docker-host');
+    cachedDockerToken = res.token || '';
+    if (!res.available) {
+      badge.textContent = 'Unavailable';
+      statusEl.textContent = res.detail || 'Docker CLI not detected on this machine.';
+      if ($('btnStartDockerHost')) $('btnStartDockerHost').disabled = true;
+      if ($('btnStopDockerHost')) $('btnStopDockerHost').disabled = true;
+      return;
+    }
+    if (res.busy) {
+      badge.textContent = 'Starting…';
+      statusEl.textContent = res.message || 'Building and starting Hosted Docker container…';
+      if (!dockerHostPollTimer) dockerHostPollTimer = setTimeout(() => { dockerHostPollTimer = null; loadDockerHostStatus(); }, 3000);
+    } else if (res.running) {
+      badge.textContent = 'Running';
+      statusEl.textContent = 'Hosted Docker is running at ' + (res.url || 'http://127.0.0.1:8000') + (res.token ? ' · Token ready' : '');
+    } else if (!res.engine_running) {
+      badge.textContent = 'Docker stopped';
+      statusEl.textContent = 'Open Docker Desktop, then click Start Hosted Docker.';
+    } else {
+      badge.textContent = 'Stopped';
+      statusEl.textContent = res.error ? ('Last error: ' + res.error) : 'Docker Desktop is ready. Click Start Hosted Docker to build & launch.';
+    }
+    if ($('btnStartDockerHost')) $('btnStartDockerHost').disabled = !!res.busy;
+    if ($('btnStopDockerHost')) $('btnStopDockerHost').disabled = !!res.busy || !res.running;
+    if ($('btnOpenDockerHost')) {
+      $('btnOpenDockerHost').hidden = !res.running;
+      if (res.url) $('btnOpenDockerHost').href = res.url;
+    }
+    if ($('btnCopyDockerToken')) $('btnCopyDockerToken').hidden = !res.token;
+  } catch (e) {
+    if (String(e.message || '').includes('403')) {
+      card.hidden = true;
+    } else {
+      badge.textContent = 'Error';
+      statusEl.textContent = e.message;
+    }
+  }
+}
+async function startHostedDocker() {
+  try {
+    const res = await withBusy($('btnStartDockerHost'), 'Starting…', () => post('/api/v1/system/docker-host/start', {}));
+    toast(res.message || 'Starting Hosted Docker container…', 'ok');
+    await loadDockerHostStatus();
+  } catch (e) { toast('Could not start Hosted Docker: ' + e.message, 'err'); }
+}
+async function stopHostedDocker() {
+  try {
+    await withBusy($('btnStopDockerHost'), 'Stopping…', () => post('/api/v1/system/docker-host/stop', {}));
+    toast('Hosted Docker container stopped.', 'ok');
+    await loadDockerHostStatus();
+  } catch (e) { toast('Could not stop Hosted Docker: ' + e.message, 'err'); }
+}
+function copyDockerHostToken() {
+  if (!cachedDockerToken) { toast('No SOLARPV_API_TOKEN generated yet.', 'warn'); return; }
+  navigator.clipboard.writeText(cachedDockerToken).then(() => toast('Copied SOLARPV_API_TOKEN to clipboard.', 'ok'));
+}
+let setupPollTimer = null;
+async function loadSetupComponents() {
+  const card = $('setupComponentsCard'), tbody = $('setupComponentsBody'), badge = $('setupComponentsBadge'), statusEl = $('setupComponentsStatus');
+  if (!card || !tbody) return;
+  try {
+    const res = await api('/api/v1/system/setup/components');
+    const items = res.components || [];
+    const installedCount = items.filter(i => i.installed).length;
+    if (badge) badge.textContent = res.busy ? 'Installing…' : (installedCount + ' / ' + items.length + ' ready');
+    if (statusEl) statusEl.textContent = res.busy ? (res.message || 'Installing component…') : (res.error ? ('Last error: ' + res.error) : (res.message || ''));
+    tbody.innerHTML = items.map(item => {
+      const st = item.installed ? '<span class="chip" style="border-color:var(--green);color:var(--green)">Installed</span>' : '<span class="chip">Not installed</span>';
+      const btn = '<button class="btn sm ' + (item.installed ? 'ghost' : 'primary') + '" type="button" onclick="installSetupComponent(\'' + esc(item.id) + '\')" ' + (res.busy || !item.script_available ? 'disabled' : '') + '>' + (res.busy && res.active_id === item.id ? 'Installing…' : (item.installed ? 'Repair / Update' : 'Install')) + '</button>';
+      return '<tr><td><strong>' + esc(item.name) + '</strong><div class="hint" style="margin:2px 0 0">' + esc(item.description) + '</div></td><td>' + st + '<div class="hint" style="margin:2px 0 0">' + esc(item.detail || '') + '</div></td><td>' + btn + '</td></tr>';
+    }).join('');
+    if (res.busy && !setupPollTimer) {
+      setupPollTimer = setTimeout(() => { setupPollTimer = null; loadSetupComponents(); }, 3000);
+    }
+  } catch (e) {
+    if (String(e.message || '').includes('403')) card.hidden = true;
+    else tbody.innerHTML = '<tr><td colspan="3" class="empty">' + esc(e.message) + '</td></tr>';
+  }
+}
+async function installSetupComponent(componentId) {
+  try {
+    const res = await post('/api/v1/system/setup/components/' + encodeURIComponent(componentId) + '/install', {});
+    toast(res.message || 'Component installer started.', 'ok');
+    await loadSetupComponents();
+  } catch (e) { toast('Could not start installer: ' + e.message, 'err'); }
 }
 let cachedApiEndpoints = [];
 function showSettingsSubtab(view) {

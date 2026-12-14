@@ -421,3 +421,27 @@ def test_negative_sample_preview_georef_crop_and_ui_controls(tmp_path):
     assert tif_res["saved_count"] == 1
     with Image.open(tif_res["saved_images"][0]["path"]) as clipped_tif:
         assert clipped_tif.size == (40, 32)
+
+
+def test_ui_setup_components_and_docker_host_endpoints(tmp_path, monkeypatch):
+    """Desktop mode exposes UI component setup and Docker host status endpoints + UI cards."""
+    from fastapi.testclient import TestClient
+    from thermoai.api import create_app
+
+    monkeypatch.setenv("DRONETHERMO_DATA", str(tmp_path / "app_home"))
+    monkeypatch.setenv("SOLARPV_DEPLOY_MODE", "desktop")
+    app = create_app(tmp_path / "app.db")
+    client = TestClient(app)
+
+    comp_resp = client.get("/api/v1/system/setup/components")
+    assert comp_resp.status_code == 200
+    comp_ids = {c["id"] for c in comp_resp.json()["components"]}
+    assert {"training", "onnx_cuda", "onnx_dml", "mcp", "localization", "module_vector"}.issubset(comp_ids)
+
+    docker_resp = client.get("/api/v1/system/docker-host")
+    assert docker_resp.status_code == 200
+    assert "available" in docker_resp.json()
+
+    html = client.get("/").text
+    for token in ("setupComponentsCard", "dockerHostCard", "loadSetupComponents", "installSetupComponent", "startHostedDocker", "stopHostedDocker"):
+        assert token in html
