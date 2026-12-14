@@ -540,11 +540,18 @@ def _to_multiband_float(
     # avoid allocating a full multispectral float64 image.
     normalized = np.empty(values.shape, dtype=np.float32)
     for index, (low, high) in enumerate(bounds):
-        scale = max(abs(low), abs(high))
-        lo, hi = low / scale, high / scale
         band = np.where(valid[..., index], values[..., index], low).astype(np.float64, copy=False)
         np.clip(band, low, high, out=band)
-        band = (band / scale - lo) / (hi - lo)
+        with np.errstate(over="ignore"):
+            span = high - low
+        if np.isfinite(span):
+            # Subtract first to preserve closely spaced representable bounds.
+            band = (band - low) / span
+        else:
+            # Only rescale when the finite endpoints have an overflowing span.
+            scale = max(abs(low), abs(high))
+            lo, hi = low / scale, high / scale
+            band = (band / scale - lo) / (hi - lo)
         normalized[..., index] = np.clip(band, 0.0, 1.0)
     normalized[~valid] = 0.0
     return normalized
