@@ -652,6 +652,24 @@ class SolarPVMCPService:
             raise MCPServiceError("Batch Make Data API returned an invalid job reservation.")
         return _select(response, ("job_id", "project_id", "kind", "status", "message", "status_url"))
 
+    def train_from_make_data_job(
+        self, job_id: str, *, confirmed: bool, epochs: int | None = None,
+        batch: int | None = None, variant: str | None = None,
+    ) -> dict[str, Any]:
+        """Start training from a completed persisted dataset job without exposing its paths."""
+        job_id = _safe_id(job_id, "job_id")
+        if confirmed is not True:
+            raise PermissionError("Training from Make Data requires explicit host-user approval.")
+        payload = {"epochs": epochs, "batch": batch, "variant": variant}
+        result = self.client.request(
+            "POST", f"/api/v1/dataset/jobs/{job_id}/train", payload=payload,
+            tool="train_from_make_data_job", resource_id=job_id, sensitive=True,
+        )
+        if not isinstance(result, dict) or not isinstance(result.get("job_id"), str):
+            raise MCPServiceError("Make Data training handoff returned an invalid job.")
+        return _select(result, ("job_id", "run_id", "project_id", "status",
+                                "message", "source_dataset_job_id"))
+
     def start_training(self, *, confirmed: bool, data_yaml: str | None = None,
                        dataset_parent: str | None = None, variant: str | None = None,
                        epochs: int | None = None, batch: int | None = None,
@@ -890,6 +908,20 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
             module_type=module_type, tile_width=tile_width,
             tile_height=tile_height, overlap=overlap, min_area_px=min_area_px,
             geojson_crs=geojson_crs, create_grayscale_mirror=create_grayscale_mirror,
+        )
+
+    @server.tool()
+    async def solarpv_train_from_make_data_job(
+        ctx: Context, job_id: str, epochs: int | None = None,
+        batch: int | None = None, variant: str | None = None,
+    ) -> dict[str, Any]:
+        """Start the existing training worker on a completed Make Data job after approval."""
+        safe_id = _safe_id(job_id, "job_id")
+        if not await _approved(ctx, f"Start SolarPV training using completed Make Data job {safe_id}? The dataset stays on the configured SolarPV API."):
+            _record_declined("train_from_make_data_job", safe_id)
+            return {"status": "cancelled", "message": "User did not approve training from Make Data."}
+        return service.train_from_make_data_job(
+            safe_id, confirmed=True, epochs=epochs, batch=batch, variant=variant,
         )
 
     @server.tool()
