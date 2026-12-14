@@ -514,7 +514,7 @@ class SolarPVMCPService:
     def get_inference_summary(self, job_id: str) -> dict[str, Any]:
         job_id = _safe_id(job_id, "job_id")
         payload = self.client.request("GET", f"/api/v1/detect/{job_id}/summary", tool="get_inference_summary", resource_id=job_id)
-        result = _select(payload, ("id", "project_id", "run_id", "kind", "status", "phase", "message", "created_at", "updated_at"))
+        result = _select(payload, ("id", "job_id", "project_id", "run_id", "kind", "status", "phase", "message", "created_at", "updated_at"))
         summary = payload.get("summary") if isinstance(payload, dict) else None
         if isinstance(summary, dict):
             result["summary"] = _select(summary, ("detection_count", "asset_count", "class_counts", "review_counts"))
@@ -603,6 +603,19 @@ class SolarPVMCPService:
                                      resource_id=job_id, sensitive=True)
         if not isinstance(result, dict):
             raise MCPServiceError("Invalid batch review response.")
+        return _sanitize_mcp_value(result)
+
+    def add_review_detection(self, job_id: str, asset_path: str, class_index: int,
+                             polygon: list[list[float]], *, confirmed: bool, notes: str = "") -> dict[str, Any]:
+        if confirmed is not True:
+            raise PermissionError("Missed issue requires explicit approval.")
+        result = self.client.request("POST", "/api/v1/train/ai/review/add",
+            payload={"confirmed": True, "job_id": _safe_id(job_id, "job_id"),
+                     "asset_path": _bounded_text(asset_path, "asset_path"),
+                     "class_index": class_index, "polygon": polygon, "notes": notes},
+            tool="add_detection", resource_id=job_id, sensitive=True)
+        if not isinstance(result, dict):
+            raise MCPServiceError("Invalid missed-issue response.")
         return _sanitize_mcp_value(result)
 
     def copilot_chat(self, message: str, *, conversation_id: str | None = None) -> dict[str, Any]:
@@ -967,6 +980,24 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
     def solarpv_get_inference_summary(job_id: str) -> dict[str, Any]:
         """Read a compact inference result summary without detections or imagery."""
         return service.get_inference_summary(job_id)
+
+    @server.tool()
+    async def solarpv_add_detection(ctx: Context, job_id: str, asset_path: str, class_index: int,
+                                    polygon: list[list[float]], notes: str = "") -> dict[str, Any]:
+        """Save an approved missed issue and its reviewed training feedback."""
+        import math
+        job_id = _safe_id(job_id, "job_id")
+        _bounded_text(asset_path, "asset_path")
+        if type(class_index) is not int or not 0 <= class_index <= 40:
+            raise ValueError("Invalid canonical class index.")
+        if len(polygon) != 4 or any(len(pt) != 2 or not all(math.isfinite(v) for v in pt) for pt in polygon):
+            raise ValueError("Provide four finite source-image coordinate pairs.")
+        if len(notes) > 2000:
+            raise ValueError("Review notes exceed 2000 characters.")
+        if not await _approved(ctx, f"Add missed issue to job {job_id}, image {_display_basename(asset_path)}, model class {class_index}, polygon {polygon}? This also saves reviewed training feedback."):
+            _record_declined("add_detection", job_id)
+            return {"status": "cancelled"}
+        return service.add_review_detection(job_id, asset_path, class_index, polygon, confirmed=True, notes=notes)
 
     @server.tool()
     async def solarpv_batch_reclassify_detections(ctx: Context, job_id: str, conversation_id: str,
