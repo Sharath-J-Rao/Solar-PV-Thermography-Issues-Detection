@@ -618,7 +618,6 @@ def _build_dataset_from_geojson_impl(
         "skipped_invalid_features": skipped_invalid,
         "skipped_non_polygon_features": skipped_non_polygon,
         "skipped_partial_tile_labels": skipped_partial_tile_labels,
-        "clipped_partial_tile_labels": clipped_partial_tile_labels,
         "adjacent_feature_policy": "Independent GeoJSON features are not unioned; neighbouring defects preserve their own class index and OBB row.",
         "crs_policy": "Issue coordinates are transformed to orthomosaic native CRS before pixel mapping. PNG tiles preserve the source CRS and per-tile affine transform through .pgw, .prj and GDAL PAM .aux.xml sidecars.",
         "gsd_policy": "Source GSD is recorded in metres per pixel where CRS units permit; imagery is never resampled or normalized to a common GSD.",
@@ -853,13 +852,8 @@ def build_dataset_from_geojson(
         # Do not publish the dataset until every tile, OBB label, class index and
         # generated path has been validated against the authoritative manifest.
         result["post_build_validation"] = _validate_staged_dataset(staged_dir, result)
-        if final_dir.exists():
-            raise FileExistsError(f"Output folder appeared during the build: {final_dir}")
-        staged_dir.replace(final_dir)
-        promoted = True
-
-        # data.yaml must reference the final promoted location, not the temporary staging path.
-        yaml_path = final_dir / "data.yaml"
+        # Prepare the final YAML while the dataset is still private.
+        yaml_path = staged_dir / "data.yaml"
         yaml_text = yaml_path.read_text(encoding="utf-8")
         old_root = json.dumps(staged_dir.as_posix(), ensure_ascii=False)
         new_root = json.dumps(final_dir.as_posix(), ensure_ascii=False)
@@ -874,8 +868,12 @@ def build_dataset_from_geojson(
         if Path(str((promoted_config or {}).get("path") or "")).resolve() != final_dir.resolve():
             raise DatasetBuildError("Promoted data.yaml does not reference the final dataset folder.")
 
+        if final_dir.exists():
+            raise FileExistsError(f"Output folder appeared during the build: {final_dir}")
+        staged_dir.replace(final_dir)
+        promoted = True
         result["dataset_dir"] = str(final_dir)
-        result["data_yaml"] = str(yaml_path.resolve())
+        result["data_yaml"] = str((final_dir / "data.yaml").resolve())
         result["manifest_path"] = str((final_dir / "export_manifest.json").resolve())
         if grayscale_mirror_parent is not None:
             from .grayscale_dataset import create_grayscale_dataset_mirror
