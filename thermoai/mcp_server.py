@@ -346,7 +346,8 @@ class SolarPVApiClient:
 
     def request(self, method: str, path: str, *, payload: dict[str, Any] | None = None,
                 tool: str, resource_id: str | None = None, sensitive: bool = False,
-                metrics_run_name: str | None = None) -> Any:
+                metrics_run_name: str | None = None,
+                review_query: dict[str, Any] | None = None) -> Any:
         method = str(method or "").upper()
         if method not in {"GET", "POST", "DELETE"}:
             raise ValueError("Unsupported SolarPV API method.")
@@ -366,6 +367,12 @@ class SolarPVApiClient:
             if method != 'GET' or path != '/api/v1/train/metrics':
                 raise ValueError('Metrics query is restricted to the historical metrics endpoint.')
             url += '?' + urllib.parse.urlencode({'run_name': _safe_metrics_run_name(metrics_run_name)})
+        if review_query is not None:
+            if (method != "GET" or metrics_run_name is not None
+                    or not re.fullmatch(r"/api/v1/runs/[A-Za-z0-9_-]{1,128}/detections/page", path)
+                    or set(review_query) - {"limit", "cursor", "model_index"}):
+                raise ValueError("Review query is restricted to detection pagination.")
+            url += "?" + urllib.parse.urlencode(review_query)
         request = urllib.request.Request(url, data=data, headers=headers, method=method.upper())
         if sensitive:
             self.audit.write(tool, "started", resource_id=resource_id)
@@ -512,6 +519,34 @@ class SolarPVMCPService:
         if isinstance(summary, dict):
             result["summary"] = _select(summary, ("detection_count", "asset_count", "class_counts", "review_counts"))
         return result
+
+    def list_detections(self, job_id: str, *, limit: int = 100,
+                        cursor: str | None = None, model_index: int | None = None) -> dict[str, Any]:
+        """Read a bounded page through the existing review API, without loading imagery."""
+        job_id = _safe_id(job_id, "job_id")
+        summary = self.get_inference_summary(job_id)
+        if summary.get("status") != "completed":
+            raise ValueError("Detection review requires a completed inference job.")
+        run_id = _safe_id(summary.get("run_id") or "", "run_id")
+        if not 1 <= limit <= 100:
+            raise ValueError("limit must be between 1 and 100.")
+        query = {"limit": limit}
+        if cursor is not None:
+            query["cursor"] = _bounded_text(cursor, "cursor", 4096)
+        if model_index is not None:
+            if not 0 <= model_index <= 40:
+                raise ValueError("model_index must be between 0 and 40.")
+            query["model_index"] = model_index
+        page = self.client.request(
+            "GET", f"/api/v1/runs/{run_id}/detections/page",
+            tool="list_detections", resource_id=job_id, review_query=query,
+        )
+        if not isinstance(page, dict):
+            raise MCPServiceError("Invalid detection page.")
+        items = [_select(item, ("id", "class_index", "class_name", "confidence", "review_status"))
+                 for item in (page.get("items") or [])[:limit]]
+        return {"job_id": job_id, "items": items, "total_count": page.get("total_count"),
+                "next_cursor": page.get("next_cursor"), "has_more": bool(page.get("has_more"))}
 
     def copilot_chat(self, message: str, *, conversation_id: str | None = None) -> dict[str, Any]:
         """Send one user turn to the API Co-Pilot; all mutations remain staged for approval."""
@@ -875,6 +910,12 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
     def solarpv_get_inference_summary(job_id: str) -> dict[str, Any]:
         """Read a compact inference result summary without detections or imagery."""
         return service.get_inference_summary(job_id)
+
+    @server.tool()
+    def solarpv_list_detections(job_id: str, limit: int = 100,
+                                cursor: str | None = None, model_index: int | None = None) -> dict[str, Any]:
+        """List active detections from a completed job; use next_cursor for subsequent pages."""
+        return service.list_detections(job_id, limit=limit, cursor=cursor, model_index=model_index)
 
     @server.tool()
     async def solarpv_start_make_data(
