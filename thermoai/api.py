@@ -2483,6 +2483,32 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         get_training_snapshot=get_training_snapshot,
     ))
 
+    @app.post("/api/v1/train/jobs/{job_id}/detect", status_code=202)
+    def detect_from_training_job(job_id: str, request: DetectRequest) -> dict[str, Any]:
+        """Reuse inference with the exact checkpoint published by a completed training job."""
+        if request.weights_path:
+            raise HTTPException(status_code=422, detail="Model is fixed by the completed training job.")
+        source = store.get_raw_job_result(job_id)
+        if not source or source.get("kind") != "training":
+            raise HTTPException(status_code=404, detail="Training job not found.")
+        if source.get("status") != "completed":
+            raise HTTPException(status_code=409, detail="Training must complete before detection.")
+        result = source.get("result")
+        if not isinstance(result, dict) or not result.get("model_id") or not result.get("model_path"):
+            raise HTTPException(status_code=409, detail="Training has no published model.")
+        try:
+            weights = Path(str(result["model_path"])).expanduser()
+            if hosted_data_root is not None:
+                reject_linked_path_components(hosted_data_root, weights, label="Trained model")
+                weights = resolve_within_root(hosted_data_root, weights, label="Trained model", must_exist=True)
+            if is_link_or_reparse_point(weights) or not weights.is_file() or weights.suffix.lower() != ".pt" or weights.stat().st_size == 0:
+                raise ValueError("Published training checkpoint is unavailable.")
+            selected = request.model_copy(update={"weights_path": str(weights.resolve(strict=True))})
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        started = run_detection(selected)
+        return {**started, "source_training_job_id": job_id, "source_model_id": result["model_id"]}
+
     @app.post("/api/v1/detect", status_code=202)
     def run_detection(request: DetectRequest) -> dict[str, Any]:
         from .inference import InferenceMode
