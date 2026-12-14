@@ -52,3 +52,25 @@ def test_permanent_source_installer_uses_staging_and_excludes_runtime_state() ->
     assert "New-Item -ItemType Directory -Path $To -Force" in installer
     assert "$excludedDirectories -contains $name.ToLowerInvariant()" in installer
     assert ".Contains($name.ToLowerInvariant())" not in installer
+
+
+def test_python310_startup_compatibility_contract() -> None:
+    """Guard against the startup regression that rejected existing Python 3.10 environments."""
+    launcher = (ROOT / "Launch_Solar_PV_Thermography_Detection_App.bat").read_text(encoding="utf-8")
+    finder = (ROOT / "Find_Python310.ps1").read_text(encoding="utf-8")
+    metadata = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    preflight = (ROOT / "thermoai" / "deployment.py").read_text(encoding="utf-8")
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+
+    assert launcher.count("sys.version_info >= (3,10)") == 2
+    assert "else 'tomli'" in launcher
+    assert 'RUNTIME_DEPS_REV=7' in launcher
+    assert 'sys.version_info >= (3,10)' in finder
+    assert "Python310" in finder
+    assert 'requires-python = ">=3.10"' in metadata
+    assert "tomli>=2; python_version < '3.11'" in metadata
+    assert "Pillow>=12,<13; python_version < '3.11'" in metadata
+    assert "Pillow>=13,<14; python_version >= '3.11'" in metadata
+    assert 'sys.version_info >= (3, 10)' in preflight
+    assert 'python-version: "3.10"' in ci
+    assert 'os: windows-latest' in ci
