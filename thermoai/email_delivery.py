@@ -38,10 +38,15 @@ def connect(home: Path):
 
 def enqueue(home: Path, job_id: str, result: dict[str, Any], *, manual: bool = False) -> str:
     from .export import build_inference_geojson
-    assets = [a for a in result.get("assets", []) if a.get("coordinate_space") == "georeferenced" and not a.get("detail_only")]
-    if not assets or result.get("error") or any(a.get("error") or a.get("failed_tile_count") for a in assets):
+    primary = [a for a in result.get("assets", []) if not a.get("detail_only")]
+    assets = [a for a in primary if a.get("coordinate_space") == "georeferenced"]
+    if not assets or len(assets) != len(primary) or result.get("error") or any(a.get("error") or a.get("failed_tile_count") for a in primary):
         raise ValueError("Only complete georeferenced inference results can be emailed.")
-    payload = json.dumps(build_inference_geojson(assets), allow_nan=False, ensure_ascii=False).encode("utf-8")
+    collection = build_inference_geojson(assets)
+    expected = sum(len(a.get("detections") or []) for a in assets)
+    if collection.get("type") != "FeatureCollection" or len(collection.get("features", [])) != expected:
+        raise ValueError("GeoJSON feature count does not match inference detections.")
+    payload = json.dumps(collection, allow_nan=False, ensure_ascii=False).encode("utf-8")
     limit = min(20, max(1, int(os.getenv("SOLARPV_EMAIL_MAX_MIB", "10")))) * 1024 * 1024
     if len(payload) > limit:
         raise ValueError("GeoJSON exceeds the configured email attachment limit.")
