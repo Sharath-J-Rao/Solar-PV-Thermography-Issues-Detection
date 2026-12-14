@@ -142,6 +142,13 @@ if errorlevel 1 goto :installfail
 echo       Checking training, MCP, vector and localization components...
 "%PYTHON%" -c "import torch,torchvision,onnx,ultralytics; assert torch.__version__.split('+')[0]=='2.14.1' and torchvision.__version__.split('+')[0]=='0.29.1' and ultralytics.__version__=='8.4.231'; assert torch.cuda.is_available(); d='cuda'; assert torchvision.ops.nms(torch.tensor([[0.,0.,2.,2.]],device=d),torch.tensor([0.9],device=d),0.5).tolist()==[0]" >nul 2>nul
 if not errorlevel 1 goto :auto_mcp
+"%PYTHON%" "%APP_DIR%\install_torch.py" --log "%INSTALL_DIR%\logs\training_dependencies_install.log"
+if errorlevel 1 goto :auto_training_warn
+"%PYTHON%" -m pip install "%APP_DIR%[training]" --disable-pip-version-check --no-input --progress-bar on --log "%INSTALL_DIR%\logs\training_dependencies_install.log"
+if not errorlevel 1 goto :auto_mcp
+:auto_training_warn
+echo WARNING: Training dependencies unavailable. See training_dependencies_install.log.
+:auto_mcp
 "%PYTHON%" -c "import mcp; from importlib.metadata import version; from packaging.version import Version; assert Version('1.28') <= Version(version('mcp')) < Version('2'); from mcp.server.fastmcp import FastMCP" >nul 2>nul
 if not errorlevel 1 goto :auto_vector
 "%PYTHON%" -m pip install "%APP_DIR%[mcp]" --disable-pip-version-check --no-input --progress-bar on --log "%INSTALL_DIR%\logs\mcp_dependencies_install.log"
@@ -155,9 +162,6 @@ if errorlevel 1 goto :auto_mcp_warn
 if not errorlevel 1 goto :auto_vector
 :auto_mcp_warn
 echo WARNING: MCP installation or verification failed; see mcp_dependencies_install.log.
-:auto_vector
-"%PYTHON%" -m pip install "%APP_DIR%[mcp]" --disable-pip-version-check --no-input --progress-bar on --log "%INSTALL_DIR%\logs\mcp_dependencies_install.log"
-if errorlevel 1 echo WARNING: MCP installation failed; see mcp_dependencies_install.log.
 :auto_vector
 "%PYTHON%" -c "import fiona" >nul 2>nul
 if not errorlevel 1 goto :auto_localization
