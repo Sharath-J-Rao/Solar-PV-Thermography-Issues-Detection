@@ -43,3 +43,5 @@ R1–R31 refer to SolarPV Pending Implementation Roadmap Status.pdf (304 checks,
 
 ### H02–H04 closure (user-directed)
 H-02, H-03 and H-04 are CLOSED for implementation tracking. Hardware/runtime validation required: actual accelerator execution and fallback, SSE behavior under hosted load, and Docker detached-worker inference/restart/cancellation. Track these acceptance checks under C15; closure does not certify hardware or runtime results. H-01 and H-05 are unaffected. Continue C01/C02 source audit and correct any newly discovered regressions.
+
+- C01: ab758e9 abandoned version-specific staging cleanup under installer lock; e9cab97 exact CUDA runtime verification before PyTorch wheel reuse. Main launcher and training installer inspected; remaining Unicode path exchange, ONNX provider coexistence, launcher marker/version checks and dependency rollback. Windows/GPU acceptance not executed. H02–H04 remain closed for implementation tracking per user direction.
