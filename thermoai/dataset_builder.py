@@ -97,6 +97,7 @@ def _components_for_tile(
     min_area_px: float,
     source_width: int,
     source_height: int,
+    fully_covered: bool | None = None,
 ) -> tuple[list[Any], bool]:
     """Return labelable polygon components and whether an unsafe partial remains.
 
@@ -108,7 +109,9 @@ def _components_for_tile(
     The boolean result is true when a partial issue cannot safely be represented and
     therefore the whole tile must remain omitted to avoid an unlabelled defect fragment.
     """
-    if tile_extent.covers(polygon):
+    if fully_covered is None:
+        fully_covered = tile_extent.covers(polygon)
+    if fully_covered:
         return [part for part in _polygon_parts(polygon) if part.area >= min_area_px], False
 
     if source_class_name not in _TILE_SPANNING_ISSUE_CLASSES:
@@ -427,15 +430,17 @@ def _build_dataset_from_geojson_impl(
             candidate_indices = sorted(int(index) for index in spatial_index.query(tile_extent, predicate="intersects"))
             for index in candidate_indices:
                 class_index, source_class_index, source_class_name, feature_id, polygon = feature_polygons[index]
+                fully_covered = tile_extent.covers(polygon)
                 components, unsafe_partial = _components_for_tile(
                     polygon, source_class_name, tile_extent,
                     min_area_px=min_area_px, source_width=width, source_height=height,
+                    fully_covered=fully_covered,
                 )
                 if unsafe_partial:
                     skipped_partial_tile_labels += 1
                     partial_issue_in_tile = True
                     continue
-                if not tile_extent.covers(polygon):
+                if not fully_covered:
                     # This is an intentionally clipped fragment of a tracker/string-level
                     # annotation crossing an internal tile seam. Keep it labelled in the
                     # current tile instead of omitting all tiles containing that issue.
