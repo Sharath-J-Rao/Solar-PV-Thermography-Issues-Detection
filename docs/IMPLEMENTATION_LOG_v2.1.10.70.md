@@ -447,3 +447,8 @@ Supersedes b33e19cf451ca73d31de86b10e71d14f585d8afb: e64f762bbdf20cd12c5e88671f4
 - Preserve 41-class taxonomy, all protected masks, independent native per-ortho CRS, thermal defaults, loss algorithms, live metrics/CSV, GeoJSON and desktop compatibility. M-01/M-02, P12/P13 and Supabase excluded. Do not certify release ZIP solely because GitHub can produce a source snapshot.
 
 - Follow-up source review commits 0ad61f3, 8f4478e and ba8d68e: clarified cancellation-file cleanup ownership, confirmed independent GeoJSON input CRS vs orthomosaic native output CRS, and rejected mismatched single/folder job request types. No runtime tests or certified archive claim.
+
+### 2026-12-14 — R4/R5 connected component audit
+- 8741cf2a3bf74b9a6588f5c5f2902586f83bb905: narrow orphan-partial cleanup to managed UUID names with absent staging session; unique exclusive manifest temporary path with finally cleanup. Locks, quotas and chunk hash behavior unchanged.
+- dbfe5d18020c0648d2511cc67d863f6d6860212c: preserve OBB provenance, aliases, view/consensus/class fields while mapping tile-local polygons into parent coordinates.
+- Inspected chunked_uploads.py startup/cleanup/spool/manifest/completion, inference.py tile mapper and run_asset, tiling.py and obb.py. Re-read committed files and verified expected changes. Full repo runtime tests, actual concurrent uploads, Windows ACL and rotated geospatial reference runs not performed. R1/R2/R4/R5/R6 remain source-open; R3 source closed. No test changes or manual CI; no release ZIP.

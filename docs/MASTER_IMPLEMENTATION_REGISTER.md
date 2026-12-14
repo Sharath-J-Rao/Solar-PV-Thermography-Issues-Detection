@@ -71,3 +71,16 @@ R3 CLOSED for source implementation tracking; C15 runtime acceptance remains out
 
 ### R6 filesystem security checkpoint
 Source hardening: f7aab51, 72f82bd, a03df13, 39d2bf2, fe645e8, 0b906e3, 0689ddc, 4d17c14. Existing path jail and archive allowlist retained; private POSIX storage checks, junction rejection, restore containment and staging cleanup strengthened. R6 remains partial pending complete connected-path audit, Windows ACL/ownership acceptance, crash orphan cleanup and concurrent replacement threat review. Multi-tenant isolation deferred until multi-tenancy is introduced. Make Data sync routes invoke service path validation; full Make Data audit remains next. No manual CI or test edits.
+
+### Original Roadmaps 1–6 reconciliation (2026-12-14, current source at dbfe5d1)
+Source: SolarPV Pending Implementation Roadmap Status.pdf (historical 3471b15). Historical DONE counts do not establish current verification.
+| Roadmap | Source checkpoint | Remaining source audit/implementation | Runtime acceptance under C15 |
+|---|---|---|---|
+| R1 API modularization | P: models and routers/services extracted; api.py still ~3433 lines and owns routes and closures | Complete route, dependency, executor and storage composition; audit UI/MCP/DI | Live route-table and independent service tests |
+| R2 independent workers | P: runtimes/services/dispatch, stop and ownership present | Audit health, timeout, crash recovery, cancel, telemetry, configuration | Three independently executable processes and kill/restart/cancel |
+| R3 raster infrastructure | I: source closed earlier | No newly confirmed source gap | Memory, BigTIFF, native CRS and handle cleanup |
+| R4 hosted uploads | P: chunk/resume/order/integrity/quota/metadata present; 8741cf2 hardens partial and manifest cleanup | Complete multi-process concurrent chunk/status/finalize/cleanup and nested destination threat review | Browser/ASGI and POSIX/Windows concurrency |
+| R5 geospatial correctness | P: edge snapping, tile/affine validation, class-aware NMS/stitching; dbfe5d1 preserves OBB provenance | Class consistency, seam/edge duplicates and output round-trip review | Rotated/site-reference numerical parity |
+| R6 filesystem security | P: path jail, reparse checks, archive containment and cleanup strengthened | Complete connected-path/concurrent replacement review; tenant isolation D until needed | Windows ACL/ownership, symlink/crash adversarial acceptance |
+
+Fixes: https://github.com/Sharath-J-Rao/Solar-PV-Thermography-Issues-Detection/commit/8741cf2a3bf74b9a6588f5c5f2902586f83bb905 and https://github.com/Sharath-J-Rao/Solar-PV-Thermography-Issues-Detection/commit/dbfe5d18020c0648d2511cc67d863f6d6860212c. Re-read committed source; no local full test execution, manual CI trigger or test edits. R3 source closure retained; do not claim R1/R2/R4/R5/R6 closed without remaining source audit.

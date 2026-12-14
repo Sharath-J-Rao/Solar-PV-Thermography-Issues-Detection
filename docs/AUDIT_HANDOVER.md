@@ -731,3 +731,9 @@ R3 CLOSED for source implementation tracking; C15 runtime acceptance remains out
 
 ### R6 filesystem security checkpoint
 Source hardening: f7aab51, 72f82bd, a03df13, 39d2bf2, fe645e8, 0b906e3, 0689ddc, 4d17c14. Existing path jail and archive allowlist retained; private POSIX storage checks, junction rejection, restore containment and staging cleanup strengthened. R6 remains partial pending complete connected-path audit, Windows ACL/ownership acceptance, crash orphan cleanup and concurrent replacement threat review. Multi-tenant isolation deferred until multi-tenancy is introduced. Make Data sync routes invoke service path validation; full Make Data audit remains next. No manual CI or test edits.
+
+### 2026-12-14 — R4/R5 connected-source corrections (after e29337b)
+- R4 8741cf2a3bf74b9a6588f5c5f2902586f83bb905: upload cleanup now recognizes only managed assembly partial names and excludes files whose upload session still exists. Manifest writes use unique exclusive temporary files with cleanup on failure. This fixes specific cleanup and staging bugs, not all concurrent-upload acceptance.
+- R5 dbfe5d18020c0648d2511cc67d863f6d6860212c: tile-to-parent OBB conversion uses dataclasses.replace, retaining all optional metadata and class index.
+- Connected checks: upload locks, quota, spool/finalization/expiration/status, OBB validation, class-aware deduplication, tiling and run_asset caller. Post-commit source fetch verified both changes. No runtime test or manual CI run; git clone unavailable due DNS. Windows/POSIX contention and rotated/real-site acceptance remain C15.
+- R1 API modularization and R2 independent workers are not claimed closed: api.py still has route/service closures; worker health, crash, cancellation and timeout contracts require complete reconciliation. R3 remains source-closed. R4/R5/R6 remain open; taxonomy, native CRS, masks and desktop/hosted contracts retained.
