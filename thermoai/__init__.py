@@ -1,2 +1,2 @@
 """Solar PV Thermography Detection App core engine."""
-__version__ = "2.9.1"
+__version__ = "2.9.2"
