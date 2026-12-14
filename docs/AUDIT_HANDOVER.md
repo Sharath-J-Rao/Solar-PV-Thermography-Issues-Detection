@@ -809,3 +809,7 @@ See docs/ROADMAP_27_CURRENT_RECONCILIATION.md for all 27 statuses and the scope 
 - [Security run 49205454636](https://github.com/Sharath-J-Rao/Solar-PV-Thermography-Issues-Detection/actions/runs/49205454636) **SUCCESS**. CodeQL Python/Actions, Bandit, dependency audits (inference, training, localization, Windows DirectML), and security-boundary regression suite PASS.
 - Runtime acceptance now establishes one-host Docker startup, FastAPI route table, real HTTP/ASGI upload behavior, non-root volume ownership, and restart persistence on GitHub-hosted Linux. This is **not** live GPU training/inference validation, multiuser RBAC, concurrent browser editing validation, on-prem Windows installer acceptance beyond covered tests, or a public HTTPS deployment acceptance.
 - The tested source checkpoint is 53f8f9e87a27c4fb064b4cae0e1aa5a7b8e9deb5; later documentation-only commits should not be mistaken for source changes or silently assumed to have a new completed CI run.
+
+
+### v2.9.2 startup repair
+Three-component versions accepted by source installer; all seven batch entrypoints retain failure exit codes and pause on outer helper failure. Existing web/backend logic unchanged. Windows startup and fresh CI remain to be verified.
