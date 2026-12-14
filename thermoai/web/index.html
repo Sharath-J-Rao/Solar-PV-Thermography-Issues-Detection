@@ -1011,9 +1011,9 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
   <div class="native-tile-shell">
     <header class="native-tile-header">
       <div><strong id="nativeTileTitle">Native-resolution orthomosaic</strong><div class="hint" id="nativeTileStatus">Loading raster metadata…</div></div>
-      <div class="row" style="gap:6px"><button class="btn" type="button" onclick="loadNextNativeOverlayPage()" id="btnNativeOverlayNext" disabled>Next detection page</button><button class="btn" type="button" onclick="closeNativeTileViewer()">Close</button></div>
+      <div class="row" style="gap:6px"><label class="hint"><input type="checkbox" id="ntShowDetections" checked onchange="ntQueueDraw()"> Detection layer</label><label class="hint"><input type="checkbox" id="ntSyncReviewFilters" checked onchange="ntQueueDraw()"> Sync review filters</label><button class="btn" type="button" onclick="loadNextNativeOverlayPage()" id="btnNativeOverlayNext" disabled>Next detection page</button><button class="btn" type="button" onclick="closeNativeTileViewer()">Close</button></div>
     </header>
-    <div class="native-tile-stage"><canvas id="nativeTileCanvas" aria-label="Native-resolution orthomosaic with editable detection overlays"></canvas><div class="native-tile-help">Wheel: zoom · Drag empty map: pan · Drag an OBB: move it · Use Detect &amp; Review for resize/class editing</div></div>
+    <div class="native-tile-stage"><canvas id="nativeTileCanvas" aria-label="Native-resolution orthomosaic with editable detection overlays"></canvas><div class="native-tile-help">Wheel: zoom · Drag empty map: pan · Click empty map: WGS84 coordinates · Drag an OBB: move it</div><div id="nativeTileCoordinates" class="hint" style="position:absolute;bottom:8px;left:12px;right:12px;pointer-events:none;text-shadow:0 1px 3px #000;background:#090f1acb;padding:4px 8px;border-radius:5px">Click on the map to read native CRS and longitude/latitude.</div></div>
   </div>
 </dialog>
 
@@ -3808,7 +3808,7 @@ async function exportReview(fmt) {
 }
 
 
-const NT = {info: null, open: false, scale: 1, centerX: 0, centerY: 0, cache: new Map(), pointer: null, redrawQueued: false};
+const NT = {info: null, open: false, opening: false, coordinateSeq: 0, scale: 1, centerX: 0, centerY: 0, cache: new Map(), pointer: null, redrawQueued: false};
 const ntCanvas = $('nativeTileCanvas'), ntContext = ntCanvas.getContext('2d');
 function ntResize() {
   if (!NT.open) return;
@@ -3819,12 +3819,37 @@ function ntResize() {
 function ntQueueDraw() { if (NT.redrawQueued) return; NT.redrawQueued = true; requestAnimationFrame(() => { NT.redrawQueued = false; ntDraw(); }); }
 function ntScreenToSource(x, y) { return [NT.centerX + (x - ntCanvas.width / 2) / NT.scale, NT.centerY + (y - ntCanvas.height / 2) / NT.scale]; }
 function ntSourceToScreen(point) { return [ntCanvas.width / 2 + (point[0] - NT.centerX) * NT.scale, ntCanvas.height / 2 + (point[1] - NT.centerY) * NT.scale]; }
-function ntCurrentZoom() { return Math.max(0, Math.min(Number(NT.info.max_zoom || 0), Math.round(Number(NT.info.max_zoom || 0) + Math.log2(Math.max(NT.scale, 0.0001))))); }
+function ntCurrentZoom() { return Math.max(0, Math.min(24, Number(NT.info.max_zoom || 0), Math.round(Number(NT.info.max_zoom || 0) + Math.log2(Math.max(NT.scale, 1e-12))))); }
+function ntOverlayDetections() {
+  if (!$('ntShowDetections').checked) return [];
+  const rows = $('ntSyncReviewFilters').checked ? visibleDets() : D.list;
+  return rows.filter(d => (D.rej || d.review_status !== 'rejected') && validDisplayPolygon(d.polygon));
+}
+async function ntInspectPixel(point) {
+  if (!NT.open || !NT.info) return;
+  const [x, y] = point, info = NT.info, runId = D.runId, sequence = ++NT.coordinateSeq;
+  if (![x, y].every(Number.isFinite) || x < 0 || y < 0 || x >= Number(info.width) || y >= Number(info.height)) return;
+  const label = $('nativeTileCoordinates');
+  label.textContent = 'Reading map coordinates…';
+  try {
+    const coords = await api('/api/v1/runs/' + encodeURIComponent(runId) + '/tiles/' + encodeURIComponent(info.asset_id) + '/coordinates?' + qs({pixel_x:x, pixel_y:y}));
+    if (!NT.open || NT.info !== info || NT.coordinateSeq !== sequence) return;
+    const native = coords.crs
+      ? coords.crs + ': ' + Number(coords.native_x).toFixed(3) + ', ' + Number(coords.native_y).toFixed(3)
+      : 'No georeferenced CRS';
+    const geographic = Number.isFinite(coords.longitude) && Number.isFinite(coords.latitude)
+      ? ' · lon ' + Number(coords.longitude).toFixed(7) + '°, lat ' + Number(coords.latitude).toFixed(7) + '°'
+      : '';
+    label.textContent = 'Pixel ' + x.toFixed(1) + ', ' + y.toFixed(1) + ' · ' + native + geographic;
+  } catch (error) {
+    if (NT.open && NT.info === info && NT.coordinateSeq === sequence) label.textContent = 'Coordinate lookup failed: ' + error.message;
+  }
+}
 function ntDraw() {
   if (!NT.open || !NT.info) return;
   const width = ntCanvas.width, height = ntCanvas.height, info = NT.info;
   ntContext.clearRect(0, 0, width, height); ntContext.fillStyle = '#080b12'; ntContext.fillRect(0, 0, width, height);
-  const z = ntCurrentZoom(), span = 256 * (1 << (Number(info.max_zoom) - z));
+  const z = ntCurrentZoom(), span = 256 * (2 ** (Number(info.max_zoom) - z));
   const left = Math.max(0, NT.centerX - width / (2 * NT.scale));
   const top = Math.max(0, NT.centerY - height / (2 * NT.scale));
   const right = Math.min(Number(info.width), NT.centerX + width / (2 * NT.scale));
@@ -3854,8 +3879,9 @@ function ntDraw() {
       queued += 1;
     }
   }
-  // Draw all OBBs from the currently loaded database page in native source pixels.
-  for (const detection of D.list) {
+  // Display the currently loaded page using the same review status/excluded filters.
+  const overlays = ntOverlayDetections();
+  for (const detection of overlays) {
     const sourcePolygon = (detection.polygon || []).map(point => [point[0] / (D.scaleX || 1), point[1] / (D.scaleY || 1)]);
     if (sourcePolygon.length < 3) continue;
     const points = sourcePolygon.map(ntSourceToScreen);
@@ -3866,7 +3892,7 @@ function ntDraw() {
     if (selected) { ntContext.fillStyle = '#ffffff22'; ntContext.fill(); }
   }
   ntContext.setLineDash([]);
-  $('nativeTileStatus').textContent = info.width + '×' + info.height + ' native pixels · zoom ' + z + '/' + info.max_zoom + ' · overlays ' + D.list.length + ' (current review page)';
+  $('nativeTileStatus').textContent = info.width + '×' + info.height + ' native pixels · zoom ' + z + '/' + info.max_zoom + ' · overlays ' + overlays.length + '/' + D.list.length + ' (current review page)';
   $('btnNativeOverlayNext').disabled = !(D.page && D.page.has_more) || D.pageBusy;
 }
 function ntReleaseTile(entry) {
@@ -3883,22 +3909,30 @@ function ntClearTileCache() {
   NT.cache.clear();
 }
 async function openNativeTileViewer() {
+  if (NT.open || NT.opening) return;
   if (!D.runId || !D.currentAssetPath || !D.sourceWidth || !D.sourceHeight) { toast('Select an orthomosaic result first.', 'warn'); return; }
-  const saved = await saveDetectionEdits({quiet: true});
-  if (!saved) { toast('Save pending edits and add drawn boxes to Reviewed Missed Issues before opening the native viewer.', 'warn', 6500); return; }
+  NT.opening = true;
+  const runId = D.runId, assetPath = D.currentAssetPath;
   try {
-    const info = await api('/api/v1/runs/' + encodeURIComponent(D.runId) + '/tiles/info?' + qs({asset_path: D.currentAssetPath}));
+    const saved = await saveDetectionEdits({quiet: true});
+    if (!saved) { toast('Save pending edits before opening the native viewer.', 'warn', 6500); return; }
+    if (D.runId !== runId || D.currentAssetPath !== assetPath) return;
+    const info = await api('/api/v1/runs/' + encodeURIComponent(runId) + '/tiles/info?' + qs({asset_path: assetPath}));
+    if (D.runId !== runId || D.currentAssetPath !== assetPath) return;
     ntClearTileCache(); NT.info = info; NT.scale = 1; NT.centerX = Number(info.width) / 2; NT.centerY = Number(info.height) / 2; NT.open = true;
+    $('nativeTileCoordinates').textContent = 'Click on the map to read native CRS and longitude/latitude.';
     $('nativeTileDialog').showModal();
     requestAnimationFrame(() => {
+      if (!NT.open || NT.info !== info) return;
       ntResize();
       const fit = Math.min(ntCanvas.width / Math.max(1, info.width), ntCanvas.height / Math.max(1, info.height));
-      NT.scale = Math.max(0.01, fit); NT.centerX = Number(info.width) / 2; NT.centerY = Number(info.height) / 2; ntDraw();
+      NT.scale = Math.max(1e-9, fit); NT.centerX = Number(info.width) / 2; NT.centerY = Number(info.height) / 2; ntDraw();
     });
   } catch (error) { NT.open = false; ntClearTileCache(); toast('Native-resolution viewer unavailable: ' + error.message, 'err', 7000); }
+  finally { NT.opening = false; }
 }
 function closeNativeTileViewer() {
-  NT.open = false;
+  NT.open = false; NT.coordinateSeq += 1;
   ntClearTileCache();
   NT.info = null;
   NT.pointer = null;
@@ -3910,7 +3944,8 @@ ntCanvas.addEventListener('wheel', event => {
   event.preventDefault(); const rect = ntCanvas.getBoundingClientRect();
   const px = (event.clientX - rect.left) * ntCanvas.width / rect.width, py = (event.clientY - rect.top) * ntCanvas.height / rect.height;
   const anchor = ntScreenToSource(px, py), factor = event.deltaY < 0 ? 1.25 : 0.8;
-  NT.scale = Math.max(0.005, Math.min(16, NT.scale * factor));
+  const fit = Math.min(ntCanvas.width / Math.max(1, NT.info.width), ntCanvas.height / Math.max(1, NT.info.height));
+  NT.scale = Math.max(1e-9, Math.min(16, Math.max(fit / 2, NT.scale * factor)));
   NT.centerX = anchor[0] - (px - ntCanvas.width / 2) / NT.scale;
   NT.centerY = anchor[1] - (py - ntCanvas.height / 2) / NT.scale; ntQueueDraw();
 }, {passive: false});
@@ -3918,17 +3953,18 @@ ntCanvas.addEventListener('pointerdown', event => {
   if (!NT.open || !NT.info) return;
   const rect = ntCanvas.getBoundingClientRect(), px = (event.clientX - rect.left) * ntCanvas.width / rect.width, py = (event.clientY - rect.top) * ntCanvas.height / rect.height;
   const source = ntScreenToSource(px, py);
-  const target = [...D.list].reverse().find(item => !item.manual && inPoly(source, (item.polygon || []).map(point => [point[0] / (D.scaleX || 1), point[1] / (D.scaleY || 1)])));
+  const target = [...ntOverlayDetections()].reverse().find(item => !item.manual && inPoly(source, (item.polygon || []).map(point => [point[0] / (D.scaleX || 1), point[1] / (D.scaleY || 1)])));
   if (target) {
     selectDetection(target.id, true);
     NT.pointer = {type: 'detection', id: target.id, start: source, original: target.polygon.map(point => [...point]), moved: false};
-  } else NT.pointer = {type: 'pan', x: px, y: py};
+  } else NT.pointer = {type: 'pan', x: px, y: py, moved: false};
   ntCanvas.setPointerCapture(event.pointerId); ntCanvas.classList.add('dragging');
 });
 ntCanvas.addEventListener('pointermove', event => {
   if (!NT.open || !NT.pointer) return;
   const rect = ntCanvas.getBoundingClientRect(), px = (event.clientX - rect.left) * ntCanvas.width / rect.width, py = (event.clientY - rect.top) * ntCanvas.height / rect.height;
   if (NT.pointer.type === 'pan') {
+    if (Math.abs(px - NT.pointer.x) + Math.abs(py - NT.pointer.y) > 3) NT.pointer.moved = true;
     NT.centerX -= (px - NT.pointer.x) / NT.scale; NT.centerY -= (py - NT.pointer.y) / NT.scale;
     NT.pointer.x = px; NT.pointer.y = py;
   } else {
@@ -3941,9 +3977,23 @@ ntCanvas.addEventListener('pointermove', event => {
   }
   ntQueueDraw();
 });
-async function ntEndPointer() {
+async function ntEndPointer(event) {
   const pointer = NT.pointer; NT.pointer = null; ntCanvas.classList.remove('dragging');
-  if (!pointer || pointer.type !== 'detection' || !pointer.moved) { ntQueueDraw(); return; }
+  if (pointer?.type === 'detection' && event?.type === 'pointercancel') {
+    const detection = D.list.find(item => item.id === pointer.id);
+    if (detection) detection.polygon = pointer.original;
+    ntQueueDraw(); return;
+  }
+  if (!pointer || pointer.type !== 'detection' || !pointer.moved) {
+    if (pointer?.type === 'pan' && !pointer.moved && event?.type === 'pointerup') {
+      const rect = ntCanvas.getBoundingClientRect();
+      ntInspectPixel(ntScreenToSource(
+        (event.clientX - rect.left) * ntCanvas.width / rect.width,
+        (event.clientY - rect.top) * ntCanvas.height / rect.height,
+      ));
+    }
+    ntQueueDraw(); return;
+  }
   const detection = D.list.find(item => item.id === pointer.id); if (!detection) return;
   try {
     const polygon = detection.polygon.map(point => [point[0] / (D.scaleX || 1), point[1] / (D.scaleY || 1)]);
@@ -3960,7 +4010,7 @@ async function ntEndPointer() {
 }
 ntCanvas.addEventListener('pointerup', ntEndPointer);
 ntCanvas.addEventListener('pointercancel', ntEndPointer);
-$('nativeTileDialog').addEventListener('close', () => { NT.open = false; NT.pointer = null; ntClearTileCache(); NT.info = null; });
+$('nativeTileDialog').addEventListener('close', () => { NT.open = false; NT.coordinateSeq += 1; NT.pointer = null; ntClearTileCache(); NT.info = null; });
 window.addEventListener('resize', ntResize);
 
 function drawDetect() {
