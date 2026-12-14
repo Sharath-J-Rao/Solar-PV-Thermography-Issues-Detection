@@ -7,12 +7,10 @@ services:
       SOLARPV_INFERENCE_DISPATCH_MODE: external
   inference-worker:
     image: solarpv:hosted
-    build:
-      context: .
-      dockerfile: Dockerfile
-      args:
-        SOLARPV_EXTRAS: ${SOLARPV_EXTRAS:-raster,image,inference,mcp,vector}
-        SOLARPV_TORCH_CHANNEL: ${SOLARPV_TORCH_CHANNEL:-cpu}
+    # Reuse the API image; a second build could overwrite the selected CPU/GPU profile.
+    depends_on:
+      solarpv:
+        condition: service_healthy
     command: ["python", "-m", "thermoai.inference_worker", "--database", "/data/app.sqlite3", "--poll-queue"]
     restart: unless-stopped
     stop_grace_period: 2h
