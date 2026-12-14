@@ -420,3 +420,9 @@ Commit ee8008364a8bf487965ac99d21bc385ed920c1cf streams job result fields from t
 ### A06/A14 training finalization checkpoint
 - A06: 2374e5cb1b8a56f26f1bc802328c96cc251ed136 — explicit persistent loader and adapter cleanup.
 - A14: 2de80a015875243e4d899400470f233418f82593 and f03aed59df7e532532c1ae6ec41085d56807ba1a — explicit shared SQLite connection for successful training registration, lineage and terminal state. Filesystem artifacts are not transactional; cancellation finalization and rollback runtime acceptance remain open. Review transaction duration (checkpoint hashing) and post-commit snapshot failures. No runtime tests run.
+
+### Make Data manual audit continuation
+- 96f853f0b79b6310098906296005c0164ae708af: remove unreachable negative tile branch and redundant label newline condition.
+- 8de0872d62cf1f345c0a5e472b66615c0fd00e55: validate final YAML path before publishing staged dataset; remove duplicate manifest key.
+- 8527e0e78a423752c0bbce8bd93806603102234c: write GSD and YAML in one operation.
+- Next: repeated geometry preflight and generation, raster reopen, concurrent publication and connected callers. Preserve partial-issue counters and disk guard accuracy; no runtime tests executed.
