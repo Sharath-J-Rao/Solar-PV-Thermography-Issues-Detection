@@ -16,7 +16,7 @@ title Solar PV Thermography Detection App v2.9.2
 for %%I in ("%~dp0.") do set "APP_ROOT=%%~fI"
 cd /d "%APP_ROOT%"
 set "APP_VERSION=2.9.2"
-set "RUNTIME_DEPS_REV=6"
+set "RUNTIME_DEPS_REV=7"
 set "INSTALL_DIR="
 
 rem Resolve only a valid absolute saved folder; reject stale values such as "ECHO is off".
@@ -68,7 +68,7 @@ rem PowerShell handles paths containing parentheses without CMD CALL label parsi
 powershell -NoProfile -ExecutionPolicy Bypass -File "%APP_ROOT%\Ensure_Application_Directories.ps1" -Root "%INSTALL_DIR%"
 if errorlevel 1 goto :folderfail
 
-rem Reuse the persistent private environment when it already runs Python 3.11 or newer.
+rem Reuse the persistent private environment when it already runs Python 3.10 or newer.
 echo [2/6] Checking the Python environment...
 if exist "%INSTALL_DIR%\venv\Scripts\python.exe" goto :check_existing_venv
 
@@ -86,11 +86,11 @@ goto :venv_ready
 
 :check_existing_venv
 set "PYTHON=%INSTALL_DIR%\venv\Scripts\python.exe"
-"%PYTHON%" -c "import sys; print('       Existing environment:',sys.version); raise SystemExit(0 if sys.version_info >= (3,11) else 1)"
+"%PYTHON%" -c "import sys; print('       Existing environment:',sys.version); raise SystemExit(0 if sys.version_info >= (3,10) else 1)"
 if errorlevel 1 goto :oldpythonfail
 echo       Reusing the existing private Python environment.
 :venv_ready
-"%PYTHON%" -c "import sys; print('       Using Python',sys.version); raise SystemExit(0 if sys.version_info >= (3,11) else 1)"
+"%PYTHON%" -c "import sys; print('       Using Python',sys.version); raise SystemExit(0 if sys.version_info >= (3,10) else 1)"
 if errorlevel 1 goto :pythonfail
 
 rem Set all app data/cache paths before importing the application.
@@ -118,7 +118,7 @@ if not errorlevel 1 set "ORT_EXTRA=cuda"
 if not errorlevel 1 set "ORT_EXTRA=directml"
 if not exist "%RUNTIME_MARKER%" goto :install_runtime
 rem Validate installed package requirements against the current source, not only the marker.
-"%PYTHON%" -c "import tomllib,sys; from importlib.metadata import version; from packaging.requirements import Requirement; from pathlib import Path; p=tomllib.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))['project']; reqs=p['dependencies']+p['optional-dependencies']['raster']+p['optional-dependencies']['image']+p['optional-dependencies'][sys.argv[2]]; rs=[Requirement(x) for x in reqs]; raise SystemExit(0 if all(r.specifier.contains(version(r.name),prereleases=True) for r in rs if not r.marker or r.marker.evaluate()) else 1)" "%APP_DIR%\pyproject.toml" "%ORT_EXTRA%" >nul 2>nul
+"%PYTHON%" -c "import sys,importlib; tomllib=importlib.import_module('tomllib' if sys.version_info >= (3,11) else 'tomli'); from importlib.metadata import version; from packaging.requirements import Requirement; from pathlib import Path; p=tomllib.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))['project']; reqs=p['dependencies']+p['optional-dependencies']['raster']+p['optional-dependencies']['image']+p['optional-dependencies'][sys.argv[2]]; rs=[Requirement(x) for x in reqs]; raise SystemExit(0 if all(r.specifier.contains(version(r.name),prereleases=True) for r in rs if not r.marker or r.marker.evaluate()) else 1)" "%APP_DIR%\pyproject.toml" "%ORT_EXTRA%" >nul 2>nul
 if errorlevel 1 goto :install_runtime
 "%PYTHON%" -c "import fastapi,uvicorn,yaml,numpy,shapely,pyproj,rasterio,PIL,cv2,onnxruntime" >nul 2>nul
 if errorlevel 1 goto :install_runtime
@@ -208,14 +208,14 @@ exit /b 1
 
 :pythonfail
 echo.
-echo ERROR: A working Python 3.11+ interpreter was not found or selected.
+echo ERROR: A working Python 3.10+ interpreter was not found or selected.
 echo The launcher did not install or change system Python.
 pause
 exit /b 1
 
 :oldpythonfail
 echo.
-echo ERROR: The saved private environment uses Python older than 3.11.
+echo ERROR: The saved private environment uses Python older than 3.10.
 echo Rename only the venv folder to recreate it; data, models and runs are separate.
 pause
 exit /b 1
