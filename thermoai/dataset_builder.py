@@ -496,12 +496,10 @@ def _build_dataset_from_geojson_impl(
             Image.fromarray(rgb).save(image_path, format="PNG", compress_level=3)
             georef = write_png_georeference(image_path, source_transform, info.crs, window.x_off, window.y_off)
             label_path = labels_dir / f"{stem}_{window.tile_id}.txt"
-            label_path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+            label_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
             saved_tiles += 1
             assigned_feature_ids.update(feature_ids)
             saved_labels += len(lines)
-            if not lines:
-                negative_tiles += 1
             tile_records.append({
                 "tile_id": window.tile_id, "image": f"images/{image_name}", "label": f"labels/{label_path.name}",
                 "x_off": window.x_off, "y_off": window.y_off,
