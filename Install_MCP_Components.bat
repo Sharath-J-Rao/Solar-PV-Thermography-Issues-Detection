@@ -7,8 +7,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0Run_Installer_Locked.p
 set "LAUNCH_EXIT=%errorlevel%"
 if not "%LAUNCH_EXIT%"=="0" (
     echo ERROR: SolarPV entrypoint failed with exit code %LAUNCH_EXIT%.
-    pause
 )
+pause
 exit /b %LAUNCH_EXIT%
 :installer_locked
 set "SOLARPV_INSTALL_LOCK_HELD="
@@ -75,19 +75,19 @@ echo MCP SDK is installed in the same permanent venv used by SolarPV.
 echo Configure your MCP host using the client configuration shown in the AI Co-Pilot tab.
 echo Restart the external MCP host after saving its configuration.
 echo Log: %INSTALL_DIR%\logs\mcp_dependencies_install.log
-pause
+rem Pause is handled by the outer entrypoint after mutex release.
 exit /b 0
 :pathfail
 echo Could not resolve or access the permanent application folder.
 echo Check: %STATE_DIR%\path_resolution.log
-pause
+rem Pause is handled by the outer entrypoint after mutex release.
 exit /b 1
 :venvfail
 echo Run Launch_Solar_PV_Thermography_Detection_App.bat first to create the permanent private venv.
-pause
+rem Pause is handled by the outer entrypoint after mutex release.
 exit /b 1
 :installfail
 echo MCP SDK installation or verification failed. Review:
 echo %INSTALL_DIR%\logs\mcp_dependencies_install.log
-pause
+rem Pause is handled by the outer entrypoint after mutex release.
 exit /b 1
