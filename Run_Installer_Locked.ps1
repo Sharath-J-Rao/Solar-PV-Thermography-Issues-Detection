@@ -15,8 +15,19 @@ try {
     }
     $env:SOLARPV_INSTALL_LOCK_HELD = '1'
     # The child CMD inherits the guard and runs the existing entrypoint once.
-    & $env:ComSpec /d /c ('""' + $Installer + '""')
-    exit $LASTEXITCODE
+    # Supply the exact CMD command line, bypassing PowerShell native quoting.
+    $env:SOLARPV_LOCKED_ENTRYPOINT = (Get-Item -LiteralPath $Installer -ErrorAction Stop).FullName
+    $start = New-Object System.Diagnostics.ProcessStartInfo
+    $start.FileName = $env:ComSpec
+    $start.Arguments = '/d /s /v:on /c ""!SOLARPV_LOCKED_ENTRYPOINT!""'
+    $start.UseShellExecute = $false
+    $child = [System.Diagnostics.Process]::Start($start)
+    try {
+        $child.WaitForExit()
+        exit $child.ExitCode
+    } finally {
+        $child.Dispose()
+    }
 } catch {
     Write-Host ('SolarPV launcher error: ' + $_.Exception.Message) -ForegroundColor Red
     exit 1
