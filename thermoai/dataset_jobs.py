@@ -6,6 +6,7 @@ No duplicate tile/label/preprocessing implementation is introduced here.
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 import uuid
@@ -17,7 +18,7 @@ from .filesystem import (PathBoundaryError, is_link_or_reparse_point,
                          reject_linked_path_components, resolve_within_root)
 from .module_types import module_type_folder_name
 from .schemas import MakeDatasetFolderRequest, MakeDatasetRequest
-from .store import SQLiteStore, StoreError
+from .store import SQLiteStore, StoreError, process_identity_for_pid
 
 
 class DatasetJobBusy(RuntimeError):
@@ -71,7 +72,11 @@ class DatasetJobService:
                                       message="Make Data queued.", exclusive_kind="dataset")
             except StoreError as exc:
                 raise DatasetJobBusy(str(exc)) from exc
-            worker = threading.Thread(target=self._run, args=(job_id, payload, folder),
+            owner_metadata = {"worker_type": "dataset_process",
+                              "worker_pid": os.getpid(),
+                              "worker_identity": process_identity_for_pid(os.getpid())}
+            self.store.update_job(job_id, progress=owner_metadata)
+            worker = threading.Thread(target=self._run, args=(job_id, payload, folder, owner_metadata),
                                       name=f"make-data-{job_id[:8]}", daemon=True)
             self._active_id = job_id
             self._worker = worker
@@ -88,7 +93,8 @@ class DatasetJobService:
                 "status": "queued", "message": "Make Data queued.",
                 "status_url": f"/api/v1/jobs/{job_id}"}
 
-    def _run(self, job_id: str, payload: dict[str, Any], folder: bool) -> None:
+    def _run(self, job_id: str, payload: dict[str, Any], folder: bool,
+             owner_metadata: dict[str, Any]) -> None:
         cancel_file = self.worker_root / f"{job_id}.cancel"
         last_progress: tuple[str, int] | None = None
         last_write = 0.0
@@ -124,7 +130,7 @@ class DatasetJobService:
             check_cancel()
             self.store.update_job(job_id, status="running", phase="preparing",
                                   message="Validating Make Data inputs.",
-                                  progress={"stage": "preparing", "percent": 0,
+                                  progress={**owner_metadata, "stage": "preparing", "percent": 0,
                                             "cancel_file": str(cancel_file)})
             if folder:
                 request = MakeDatasetFolderRequest.model_validate(payload)
