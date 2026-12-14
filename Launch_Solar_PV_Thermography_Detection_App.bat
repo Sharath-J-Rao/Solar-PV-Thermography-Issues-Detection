@@ -107,7 +107,13 @@ goto :dependencies_ready
 :install_runtime
 echo       Installing missing application runtime dependencies now.
 echo       Progress is displayed below; additional components are checked automatically afterward.
-"%PYTHON%" -m pip install --upgrade "%APP_DIR%[raster,image,inference]" --disable-pip-version-check --no-input --progress-bar on --log "%INSTALL_DIR%\logs\runtime_dependencies_install.log"
+rem Preserve the installed accelerator distribution; all three share the onnxruntime namespace.
+set "ORT_EXTRA=inference"
+"%PYTHON%" -c "from importlib.metadata import version; version('onnxruntime-gpu')" >nul 2>nul
+if not errorlevel 1 set "ORT_EXTRA=cuda"
+"%PYTHON%" -c "from importlib.metadata import version; version('onnxruntime-directml')" >nul 2>nul
+if not errorlevel 1 set "ORT_EXTRA=directml"
+"%PYTHON%" -m pip install --upgrade "%APP_DIR%[raster,image,%ORT_EXTRA%]" --disable-pip-version-check --no-input --progress-bar on --log "%INSTALL_DIR%\logs\runtime_dependencies_install.log"
 if errorlevel 1 goto :installfail
 "%PYTHON%" -m pip check
 if errorlevel 1 goto :installfail
