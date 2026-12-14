@@ -1,4 +1,4 @@
-# Minimal hosted SolarPV inference service; CUDA and TensorRT remain optional.
+# Hosted SolarPV application; training and accelerator profiles are optional.
 FROM python:3.12-slim
 
 # Keep Python output visible to the container runtime and avoid bytecode clutter.
@@ -18,10 +18,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Choose exactly one ONNX Runtime provider profile at build time.
 # CPU default: raster,image,inference; NVIDIA: raster,image,cuda.
 ARG SOLARPV_EXTRAS=raster,image,inference,mcp,vector
+# Explicit build-time wheel channel; GPU hardware need not be visible during build.
+ARG SOLARPV_TORCH_CHANNEL=cpu
 WORKDIR /opt/solarpv
 COPY . .
 RUN python -m pip install --upgrade pip \
+    && case ",${SOLARPV_EXTRAS}," in \
+         *,training,*|*,localization,*) \
+           case "${SOLARPV_TORCH_CHANNEL}" in cpu|cu126|cu130) ;; *) exit 2 ;; esac; \
+           python -m pip install "torch==2.14.1" --index-url "https://download.pytorch.org/whl/${SOLARPV_TORCH_CHANNEL}" ;; \
+         *) true ;; \
+       esac \
     && python -m pip install ".[${SOLARPV_EXTRAS}]" \
+    && python -m pip check \
     && useradd --create-home --uid 10001 solarpv \
     && mkdir -p /data \
     && chown -R solarpv:solarpv /data
