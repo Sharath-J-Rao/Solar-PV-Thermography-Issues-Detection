@@ -226,3 +226,31 @@ def test_vlm_connection_test_and_maintenance_cleanup_and_ui_wiring(tmp_path: Pat
         "/api/v1/system/maintenance/cleanup",
     ):
         assert symbol in html
+
+
+def test_folder_supervision_snapshot_and_restore_handle_none_optimizer() -> None:
+    import torch
+    from thermoai.folder_supervision import FolderMaskOBBTrainer
+
+    class _Head(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.nc = 3
+            self.cv3 = torch.nn.ModuleList([torch.nn.Sequential(torch.nn.Conv2d(4, 3, kernel_size=1)) for _ in range(3)])
+            self.one2one_cv3 = torch.nn.ModuleList([torch.nn.Sequential(torch.nn.Conv2d(4, 3, kernel_size=1)) for _ in range(3)])
+
+    class _FakeModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.model = torch.nn.ModuleList([_Head()])
+
+    model = _FakeModel()
+    active = torch.tensor([True, False, True])
+    snapshots = FolderMaskOBBTrainer._snapshot_inactive_rows(model, None, active)
+    assert len(snapshots) == 12  # 6 convolutions * (weight + bias)
+    with torch.no_grad():
+        for branch in (model.model[0].cv3, model.model[0].one2one_cv3):
+            for seq in branch:
+                seq[-1].weight.zero_()
+                seq[-1].bias.zero_()
+    FolderMaskOBBTrainer._restore_inactive_rows(snapshots, None)

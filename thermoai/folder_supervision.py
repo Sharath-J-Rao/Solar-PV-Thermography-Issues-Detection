@@ -466,7 +466,7 @@ class FolderMaskOBBTrainer(OBBTrainer):
             for parameter in (convolution.weight, convolution.bias):
                 if parameter is None:
                     continue
-                parameter_state = optimizer.state.get(parameter, {})
+                parameter_state = optimizer.state.get(parameter, {}) if optimizer is not None else {}
                 state_snapshot = {}
                 for state_name, state_value in parameter_state.items():
                     if isinstance(state_value, torch.Tensor) and state_value.shape == parameter.shape:
@@ -480,7 +480,7 @@ class FolderMaskOBBTrainer(OBBTrainer):
         with torch.no_grad():
             for parameter, inactive, parameter_values, state_snapshot in snapshots:
                 parameter.data[inactive] = parameter_values
-                parameter_state = optimizer.state.get(parameter, {})
+                parameter_state = optimizer.state.get(parameter, {}) if optimizer is not None else {}
                 for state_name, state_value in parameter_state.items():
                     if isinstance(state_value, torch.Tensor) and state_value.shape == parameter.shape:
                         if state_name in state_snapshot:

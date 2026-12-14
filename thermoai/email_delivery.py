@@ -336,7 +336,7 @@ def process_one(home: Path) -> None:
         lease = time.time() + 600
         db.execute("UPDATE deliveries SET state='sending',attempts=attempts+1,next_at=? WHERE id=?", (lease, key))
     try:
-        send(payload, job, key, home=home)
+        send(payload, job, key, home)
     except Exception as exc:
         # Never expose credentials or SMTP server response text.
         with connect(home) as db:
