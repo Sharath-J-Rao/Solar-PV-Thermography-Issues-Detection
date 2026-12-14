@@ -1160,8 +1160,10 @@ async function fetchWithHostedAuth(path, opts = {}, allowPrompt = true) {
     if (token) {
       const retry = await fetchWithHostedAuth(path, opts, false);
       if (retry.status === 401) {
-        hostedApiToken = '';
-        try { sessionStorage.removeItem('solarpv.hostedApiToken'); } catch (_error) {}
+        if (hostedApiToken === token) {
+          hostedApiToken = '';
+          try { sessionStorage.removeItem('solarpv.hostedApiToken'); } catch (_error) {}
+        }
         throw new Error('The hosted SolarPV token was rejected. Re-enter the current deployment token.');
       }
       return retry;
