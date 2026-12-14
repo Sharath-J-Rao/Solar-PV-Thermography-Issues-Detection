@@ -1517,6 +1517,25 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         except (ValueError, StoreError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    @app.post("/api/v1/train/ai/review/pattern")
+    def save_review_pattern(request: dict[str, Any]) -> dict[str, Any]:
+        """Save approved visual references through the existing project pattern ledger."""
+        if request.get("confirmed") is not True:
+            raise HTTPException(status_code=400, detail="Explicit pattern approval is required.")
+        if set(request) - {"confirmed", "job_id", "detection_ids", "name", "description", "target_class_index"}:
+            raise HTTPException(status_code=422, detail="Unsupported pattern argument.")
+        for key, maximum in (("job_id", 128), ("name", 120), ("description", 2000)):
+            value = request.get(key)
+            if not isinstance(value, str) or not 1 <= len(value.strip()) <= maximum:
+                raise HTTPException(status_code=422, detail=f"Invalid {key}.")
+        index = request.get("target_class_index")
+        if index is not None and (type(index) is not int or not 0 <= index <= 40):
+            raise HTTPException(status_code=422, detail="Invalid target class.")
+        try:
+            return {"tool": "save_visual_pattern", "result": execute_copilot_action("save_visual_pattern", request)}
+        except (ValueError, StoreError, OSError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @app.post("/api/v1/train/ai/review/add")
     def add_review_detection(request: dict[str, Any]) -> dict[str, Any]:
         """Save an approved missed issue through the existing training feedback service."""
