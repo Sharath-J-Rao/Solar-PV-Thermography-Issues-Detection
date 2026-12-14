@@ -1480,6 +1480,40 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             raise ValueError("Code patch generation is not enabled in this build.")
         raise ValueError("This action is not available.")
 
+    @app.post("/api/v1/train/ai/review/batch")
+    def batch_review_detections(request: dict[str, Any]) -> dict[str, Any]:
+        """Apply only approved corrections bound to an existing VLM proposal."""
+        if request.get("confirmed") is not True:
+            raise HTTPException(status_code=400, detail="Explicit batch review approval is required.")
+        if set(request) - {"confirmed", "job_id", "conversation_id", "proposal_id", "changes"}:
+            raise HTTPException(status_code=422, detail="Unsupported batch review argument.")
+        for key in ("job_id", "conversation_id", "proposal_id"):
+            if not isinstance(request.get(key), str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", request[key]):
+                raise HTTPException(status_code=422, detail=f"Invalid {key}.")
+        changes = request.get("changes")
+        if not isinstance(changes, list) or not 1 <= len(changes) <= 100:
+            raise HTTPException(status_code=422, detail="Select 1–100 proposed changes.")
+        seen = set()
+        for item in changes:
+            if not isinstance(item, dict) or set(item) != {"detection_id", "class_index", "expected_class_index"}:
+                raise HTTPException(status_code=422, detail="Invalid batch change.")
+            identifier = item["detection_id"]
+            if not isinstance(identifier, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", identifier) or identifier in seen:
+                raise HTTPException(status_code=422, detail="Invalid or duplicate detection ID.")
+            seen.add(identifier)
+            if any(type(item[key]) is not int or not 0 <= item[key] <= 40
+                   for key in ("class_index", "expected_class_index")):
+                raise HTTPException(status_code=422, detail="Invalid canonical class index.")
+        try:
+            result = execute_copilot_action(
+                "batch_reclassify_detections",
+                {key: request[key] for key in ("job_id", "proposal_id", "changes")},
+                conversation_id=request["conversation_id"],
+            )
+            return {"tool": "batch_reclassify_detections", "result": result}
+        except (ValueError, StoreError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @app.post("/api/v1/train/ai/review/mutate")
     def mutate_review_detection(request: dict[str, Any]) -> dict[str, Any]:
         """Apply an explicitly approved single-detection edit through the shared review service."""
