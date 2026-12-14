@@ -858,8 +858,7 @@ def execute_training_job(
             dataset_record_path = request.dataset_parent or str(data_yaml)
             dataset_id = store.register_dataset(
                 training_project["id"], Path(dataset_record_path).name or "Training dataset",
-                connection=connection,
-                dataset_record_path, taxonomy_profile=dataset_class_map.profile,
+                dataset_record_path, connection=connection, taxonomy_profile=dataset_class_map.profile,
                 summary={**dataset_summary, "class_count": len(dataset_class_map.model_by_index),
                          "class_map_hash": dataset_class_map.hash,
                          "split_strategy": split_strategy_used},
