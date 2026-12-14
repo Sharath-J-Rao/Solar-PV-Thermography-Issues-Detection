@@ -114,6 +114,7 @@ def execute_training_job(
 
     if not services.training_run_lock.acquire(blocking=False):
         raise HTTPException(status_code=409, detail="A training run is already active. Wait for it to finish before starting another.")
+    adapter = None  # May fail before model construction.
     run_name = ""
     initial_metadata: dict[str, Any] | None = None
     log_path: Path | None = None
@@ -943,6 +944,21 @@ def execute_training_job(
             logging.exception("Could not persist failed training job %s", training_job_id)
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     finally:
+        # Release persistent loader workers before dropping the adapter's model reference.
+        # Cleanup failures must not overwrite the original training outcome.
+        if adapter is not None:
+            trainer = getattr(adapter.model, "trainer", None)
+            for loader in (getattr(trainer, "train_loader", None), getattr(trainer, "test_loader", None)):
+                try:
+                    close_loader = getattr(loader, "close", None)
+                    if callable(close_loader):
+                        close_loader()
+                except Exception:
+                    logging.warning("Could not close training DataLoader", exc_info=True)
+            try:
+                adapter.close()
+            except Exception:
+                logging.warning("Could not close training adapter", exc_info=True)
         if services.active_training_job_id == training_job_id:
             services.active_training_job_id = None
         if services.training_run_lock.locked():
