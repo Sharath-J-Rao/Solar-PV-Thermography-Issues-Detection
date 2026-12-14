@@ -1428,7 +1428,7 @@ async function hostedBrowse(kind, title) {
           if (finished) return;
           const base = '/api/v1/uploads/chunked', key = 'solarpv.upload.' + digest + '.' + encodeURIComponent(relativePath);
           let session = null, firstStatus = null;
-          try {const id = localStorage.getItem(key); if (id) {firstStatus = await api(base + '/' + encodeURIComponent(id) + '/status'); session = firstStatus;}} catch (_) {}
+          try {const id = localStorage.getItem(key); if (id) {firstStatus = await api(base + '/' + encodeURIComponent(id) + '/status', {signal:uploadAbort.signal}); session = firstStatus;}} catch (_) {}
           if (finished) return;
           if (session && (session.filename !== file.name || session.total_size !== file.size || (session.relative_path || session.filename) !== relativePath)) {session = null; firstStatus = null;}
           if (!session) {
@@ -1440,7 +1440,8 @@ async function hostedBrowse(kind, title) {
           if (firstStatus) for (const chunk of firstStatus.received_chunks || []) received.add(chunk);
           let offset = firstStatus ? firstStatus.next_offset : 0;
           while (offset != null) {
-            const page = await api(endpoint + '/status?' + qs({offset}));
+            if (finished || uploadAbort.signal.aborted) return;
+            const page = await api(endpoint + '/status?' + qs({offset}), {signal:uploadAbort.signal});
             for (const chunk of page.received_chunks || []) received.add(chunk);
             offset = page.next_offset;
           }
@@ -3311,7 +3312,10 @@ function rotateSelectedDetection(degrees) {
     return;
   }
   const sx = Number(D.scaleX) || 1, sy = Number(D.scaleY) || 1;
-  const source = detection.polygon.map(point => [Number(point[0]) / sx, Number(point[1]) / sy]);
+  if (!detection.polygon.every(point => Array.isArray(point) && point.length === 2 && point.every(Number.isFinite))) {
+    toast('The selected OBB has invalid coordinates.', 'err'); return;
+  }
+  const source = detection.polygon.map(point => [point[0] / sx, point[1] / sy]);
   if (!source.flat().every(Number.isFinite)) { toast('The selected OBB has invalid coordinates.', 'err'); return; }
   const cx = source.reduce((sum, point) => sum + point[0], 0) / 4;
   const cy = source.reduce((sum, point) => sum + point[1], 0) / 4;
@@ -3321,7 +3325,7 @@ function rotateSelectedDetection(degrees) {
     return [cx + dx * cosine - dy * sine, cy + dx * sine + dy * cosine];
   });
   const width = Number(D.sourceWidth), height = Number(D.sourceHeight);
-  if (!(width > 0 && height > 0) || rotated.some(([x, y]) => x < 0 || y < 0 || x > width || y > height)) {
+  if (!(width > 0 && height > 0) || rotated.some(([x, y]) => !Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 || x > width || y > height)) {
     toast('Rotation would move the OBB outside the source image; no edit was applied.', 'warn');
     return;
   }
