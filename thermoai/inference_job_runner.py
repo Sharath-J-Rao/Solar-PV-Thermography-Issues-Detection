@@ -107,6 +107,7 @@ def _asset_result_payload(asset_number: int, result: Any, class_entries: list[di
         "width": result.width,
         "height": result.height,
         "crs": result.crs,
+        "crs_wkt": result.crs_wkt,
         "transform": list(result.transform) if result.transform else None,
         "sha256": result.sha256,
         "error": result.error,
