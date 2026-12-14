@@ -53,7 +53,7 @@ cd /d "%APP_DIR%"
 echo Installing optional LightGlue/ALIKED and PyCOLMAP localization support.
 echo Existing base inference remains available; SIFT is still the first registration engine.
 echo The installer preserves an existing PyTorch installation when present.
-"%PYTHON%" -c "import torch; assert torch.__version__.split('+')[0]=='2.14.1'; print('Using existing PyTorch',torch.__version__)" >nul 2>nul
+"%PYTHON%" -c "import torch,torchvision; assert torch.cuda.is_available(); assert torchvision.ops.nms(torch.tensor([[0.,0.,2.,2.]],device='cuda'),torch.tensor([0.9],device='cuda'),0.5).tolist()==[0]; assert torch.__version__.split('+')[0]=='2.14.1'; print('Using existing PyTorch',torch.__version__)" >nul 2>nul
 if errorlevel 1 goto :install_torch
 
 goto :install_pycolmap
@@ -64,7 +64,7 @@ echo Installing the pinned hardware-compatible PyTorch build.
 if errorlevel 1 goto :installfail
 
 :install_pycolmap
-"%PYTHON%" -m pip install --upgrade "%APP_DIR%[localization]" --disable-pip-version-check --no-input --progress-bar on --log "%INSTALL_DIR%\logs\localization_dependencies_install.log"
+"%PYTHON%" -m pip install "%APP_DIR%[localization]" --disable-pip-version-check --no-input --progress-bar on --log "%INSTALL_DIR%\logs\localization_dependencies_install.log"
 if errorlevel 1 goto :installfail
 "%PYTHON%" -c "from lightglue import ALIKED,LightGlue" >nul 2>nul
 if not errorlevel 1 goto :verify_localization
@@ -75,7 +75,7 @@ if errorlevel 1 goto :installfail
 :verify_localization
 "%PYTHON%" -m pip check
 if errorlevel 1 goto :installfail
-"%PYTHON%" -c "import torch,pycolmap; from lightglue import ALIKED,LightGlue; print('PyTorch',torch.__version__); print('PyCOLMAP',getattr(pycolmap,'__version__','installed')); print('LightGlue/ALIKED: installed')"
+"%PYTHON%" -c "import torch,torchvision; assert torch.cuda.is_available(); assert torchvision.ops.nms(torch.tensor([[0.,0.,2.,2.]],device='cuda'),torch.tensor([0.9],device='cuda'),0.5).tolist()==[0]; import pycolmap; from lightglue import ALIKED,LightGlue; print('PyTorch',torch.__version__); print('PyCOLMAP',getattr(pycolmap,'__version__','installed')); print('LightGlue/ALIKED: installed')"
 if errorlevel 1 goto :installfail
 echo.
 echo Advanced localization components are installed and verified.
