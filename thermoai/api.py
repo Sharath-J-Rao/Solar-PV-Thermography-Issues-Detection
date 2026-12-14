@@ -1096,6 +1096,22 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 )
         return "\n".join(lines) if lines else "Here is the requested SolarPV data."
 
+    def validate_vlm_evidence_sources(detections: list[dict[str, Any]]) -> None:
+        """Check persisted evidence paths before crop reads or provider transmission."""
+        for item in detections:
+            raw = Path(str(item.get("asset_path") or "")).expanduser()
+            try:
+                if hosted_data_root is not None:
+                    # Chat attachments may be staged in this dedicated server-owned cache.
+                    staged = app_home / "cache" / "ai_detection_inputs"
+                    root = staged if raw.is_absolute() and raw.is_relative_to(staged) else hosted_data_root
+                    reject_linked_path_components(app_home if root == staged else root, raw, label="VLM evidence")
+                    resolve_within_root(root, raw, label="VLM evidence", must_exist=True)
+                if not is_regular_nonsymlink_file(raw):
+                    raise ValueError("Evidence is not a regular file.")
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise ValueError("Selected VLM evidence is unavailable within the permitted source directories.") from exc
+
     def execute_copilot_read(name: str, arguments: dict[str, Any]) -> Any:
         from .ai_copilot import resolve_setting_key, resolve_setting_section, sanitize_settings_section_values
         from .settings import FIELDS
@@ -1209,6 +1225,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 raise ValueError("One or more selected detections are not active in this inference run.")
             if any(item.get("excluded") for item in selected):
                 raise ValueError("Excluded detections cannot be sent for VLM pattern analysis.")
+            validate_vlm_evidence_sources(selected)
             taxonomy = [
                 {"model_index": int(item["model_index"]), "class_id": int(item["class_id"]),
                  "name": str(item["name"]), "display_name": str(item["display_name"])}
@@ -1396,6 +1413,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             selected = store.list_detections_by_ids(job["run_id"], raw_ids)
             if len(selected) != len(raw_ids) or any(item.get("excluded") for item in selected):
                 raise ValueError("Every reference detection must be active in this inference run.")
+            validate_vlm_evidence_sources(selected)
             raw_target = arguments.get("target_class_index")
             target_entry = None
             if raw_target is not None:
