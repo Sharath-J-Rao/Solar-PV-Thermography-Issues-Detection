@@ -11,6 +11,7 @@ class TrainRequest(BaseModel):
 
     data_yaml: str | None = None
     dataset_parent: str | None = None
+    expected_dataset_yamls: list[str] | None = None
     prepared_dataset_dir: str | None = None
     prepared_dataset_summary: dict[str, Any] | None = None
     validation_fraction: float = Field(default=0.2, ge=0.05, le=0.5)
