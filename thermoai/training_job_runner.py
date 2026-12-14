@@ -405,6 +405,7 @@ def execute_training_job(
                     )
             prepared = prepare_virtual_dataset(
                 dataset_parent_value,
+                expected_dataset_yamls=request.expected_dataset_yamls,
                 app_home / "cache" / "datasets",
                 validation_fraction=request.validation_fraction,
                 seed=request.split_seed,
