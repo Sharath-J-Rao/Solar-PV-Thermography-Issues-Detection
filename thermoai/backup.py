@@ -48,7 +48,7 @@ class BackupError(ValueError):
 
 def _sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
-    with path.open("rb") as stream:
+    with open_regular_file_verified(path) as stream:
         while chunk := stream.read(1024 * 1024):
             digest.update(chunk)
     return digest.hexdigest()
@@ -378,7 +378,7 @@ def _validate_archive(archive_path: Path) -> dict[str, Any]:
                     name = info.filename
                     if name.startswith(("/", "\\")) or ".." in Path(name).parts or "\\" in name:
                         raise BackupError("Backup contains an unsafe archive path.")
-                    if info.is_dir() or (info.external_attr >> 16) & 0o170000 == 0o120000:
+                    if info.is_dir() or ((info.external_attr >> 16) & 0o170000) not in (0, 0o100000):
                         raise BackupError("Backup cannot contain directories or symbolic links.")
                     if info.flag_bits & 0x1:
                         raise BackupError("Encrypted backup entries are not supported.")
@@ -473,8 +473,12 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
 
     stage_dir = home / f".restore-stage-{uuid.uuid4().hex}"
     rollback_dir = home / f".restore-rollback-{uuid.uuid4().hex}"
-    stage_dir.mkdir()
-    rollback_dir.mkdir()
+    stage_dir.mkdir(mode=0o700)
+    try:
+        rollback_dir.mkdir(mode=0o700)
+    except BaseException:
+        stage_dir.rmdir()
+        raise
     existed_before = {path: is_regular_nonsymlink_file(path) for path in managed_paths}
     apply_started = False
     preserve_rollback = False
@@ -482,8 +486,11 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
         with open_regular_file_verified(archive_file) as archive_stream:
             with zipfile.ZipFile(archive_stream, "r") as archive:
                 for name, member_metadata in manifest["files"].items():
-                    target = stage_dir / name
-                    target.parent.mkdir(parents=True, exist_ok=True)
+                    if name not in ALLOWED_MEMBERS or name == "manifest.json":
+                        if not _EVIDENCE_MEMBER.fullmatch(name):
+                            raise BackupError("Unsupported restore member")
+                    target = reject_linked_path_components(stage_dir, stage_dir / name, label="Restore archive member")
+                    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                     digest = hashlib.sha256()
                     size = 0
                     with archive.open(name, "r") as source, target.open("xb") as destination:
