@@ -1013,7 +1013,7 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
   <div class="native-tile-shell">
     <header class="native-tile-header">
       <div><strong id="nativeTileTitle">Native-resolution orthomosaic</strong><div class="hint" id="nativeTileStatus">Loading raster metadata…</div></div>
-      <div class="row" style="gap:6px"><label class="hint"><input type="checkbox" id="ntShowDetections" checked onchange="ntQueueDraw()"> Detection layer</label><label class="hint"><input type="checkbox" id="ntSyncReviewFilters" checked onchange="ntQueueDraw()"> Sync review filters</label><button class="btn" type="button" onclick="loadNextNativeOverlayPage()" id="btnNativeOverlayNext" disabled>Next detection page</button><button class="btn" type="button" onclick="closeNativeTileViewer()">Close</button></div>
+      <div class="row" style="gap:6px"><label class="hint"><input type="checkbox" id="ntShowDetections" checked onchange="ntQueueDraw()"> Detection layer</label><label class="hint"><input type="checkbox" id="ntSyncReviewFilters" checked onchange="ntQueueDraw()"> Apply review visibility</label><button class="btn" type="button" onclick="loadNextNativeOverlayPage()" id="btnNativeOverlayNext" disabled>Next detection page</button><button class="btn" type="button" onclick="closeNativeTileViewer()">Close</button></div>
     </header>
     <div class="native-tile-stage"><canvas id="nativeTileCanvas" aria-label="Native-resolution orthomosaic with editable detection overlays"></canvas><div class="native-tile-guides"><div class="native-tile-help">Wheel: zoom · Drag empty map: pan · Click empty map: WGS84 coordinates · Drag an OBB: move it</div><div id="nativeTileCoordinates" role="status" aria-live="polite">Click on the map to read native CRS and longitude/latitude.</div></div></div>
   </div>
@@ -3833,8 +3833,11 @@ function ntSourceToScreen(point) { return [ntCanvas.width / 2 + (point[0] - NT.c
 function ntCurrentZoom() { return Math.max(0, Math.min(24, Number(NT.info.max_zoom || 0), Math.round(Number(NT.info.max_zoom || 0) + Math.log2(Math.max(NT.scale, 1e-12))))); }
 function ntOverlayDetections() {
   if (!$('ntShowDetections').checked) return [];
-  const rows = $('ntSyncReviewFilters').checked ? visibleDets() : D.list;
-  return rows.filter(d => (D.rej || d.review_status !== 'rejected') && validDisplayPolygon(d.polygon));
+  // The server has already paged/class-filtered D.list; this controls only
+  // local status/exclusion visibility for the detections on the loaded page.
+  const localVisibility = $('ntSyncReviewFilters').checked;
+  const rows = localVisibility ? visibleDets().filter(d => D.rej || d.review_status !== 'rejected') : D.list;
+  return rows.filter(d => validDisplayPolygon(d.polygon));
 }
 async function ntInspectPixel(point) {
   if (!NT.open || !NT.info) return;
