@@ -998,6 +998,7 @@ class InferencePipeline:
         merged = deduplicate_tile_detections(
             all_dets, iou_threshold=self.config.iou_thresh,
             class_agnostic=self.config.class_agnostic_nms,
+            ground_transform=info.transform if coordinate_space == "georeferenced" and info.crs else None,
         )
         # Standard tile NMS removes duplicate observations; this second, stricter
         # class-aware pass reconstructs one logical defect from adjacent tile fragments
@@ -1905,7 +1906,8 @@ class InferencePipeline:
         # Deduplicate overlapping raw-frame observations before consulting ortho vectors.
         try:
             primary_image = deduplicate_tile_detections(
-                mapped_image_detections, iou_threshold=0.20, center_distance_ratio=0.45)
+                mapped_image_detections, iou_threshold=0.20, center_distance_ratio=0.45,
+                ground_transform=ortho_res.transform if ortho_res.coordinate_space == "georeferenced" and ortho_res.crs else None)
         except Exception as exc:
             logging.exception("Cross-frame raw-image deduplication failed; refusing to emit duplicate map detections")
             raise InferenceError(
