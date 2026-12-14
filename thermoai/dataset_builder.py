@@ -551,13 +551,8 @@ def _build_dataset_from_geojson_impl(
         f"solar_pv_gsd: {json.dumps(gsd, allow_nan=False)}\n",
         encoding="utf-8",
     )
-    try:
-        # Reconstruct the same rasterio CRS from the inspected CRS string.
-        # No additional raster handle is needed solely for manifest metadata.
-        from rasterio.crs import CRS as RasterioCRS
-        raster_wkt = RasterioCRS.from_user_input(info.crs).to_wkt() if info.crs else None
-    except Exception:
-        raster_wkt = None
+    # Preserve the native CRS WKT captured from this specific orthomosaic.
+    raster_wkt = info.crs_wkt
 
     manifest = {
         "schema_version": "2.1.0",
