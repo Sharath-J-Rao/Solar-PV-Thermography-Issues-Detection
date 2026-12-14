@@ -1278,9 +1278,19 @@ class SQLiteStore:
         return output
 
     def create_job(self, job_id: str, project_id: str, run_id: str | None, kind: str,
-                   request: dict[str, Any], *, phase: str = "queued", message: str = "Queued") -> None:
+                   request: dict[str, Any], *, phase: str = "queued", message: str = "Queued",
+                   exclusive_kind: str | None = None) -> None:
         now = _now()
         with self.transaction() as conn:
+            if exclusive_kind is not None:
+                if exclusive_kind != kind:
+                    raise StoreError("Exclusive job reservation must match its kind.")
+                active = conn.execute(
+                    "SELECT id FROM jobs WHERE kind=? AND status IN ('queued','running') LIMIT 1",
+                    (exclusive_kind,),
+                ).fetchone()
+                if active is not None:
+                    raise StoreError(f"An active {kind} job already exists: {active['id']}")
             project = conn.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone()
             if project is None:
                 raise StoreError(f"Unknown project: {project_id}")
