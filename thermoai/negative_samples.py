@@ -50,7 +50,7 @@ def _validate_crop_bounds(x: int, y: int, width: int, height: int, image_width: 
     return x, y, width, height
 
 
-def _raster_preview(path: Path, max_side: int = 1600) -> tuple[str, int, int, bool]:
+def _raster_preview(path: Path, max_side: int = 1600) -> tuple[str, int, int, bool, dict[str, Any] | None]:
     """Create a small display preview from a raster without loading the full orthomosaic."""
     import numpy as np
     import rasterio
@@ -81,7 +81,27 @@ def _raster_preview(path: Path, max_side: int = 1600) -> tuple[str, int, int, bo
         output = io.BytesIO()
         Image.fromarray(rgb, mode="RGB").save(output, format="JPEG", quality=88, optimize=True)
         is_georeferenced = bool(dataset.crs)
-        return "data:image/jpeg;base64," + base64.b64encode(output.getvalue()).decode("ascii"), width, height, is_georeferenced
+        geo_ref: dict[str, Any] | None = None
+        if is_georeferenced and dataset.transform is not None:
+            try:
+                from rasterio.warp import transform as warp_transform, transform_bounds
+                x0, y0 = dataset.transform * (0.0, 0.0)
+                x1, y1 = dataset.transform * (float(width), 0.0)
+                x2, y2 = dataset.transform * (0.0, float(height))
+                lons, lats = warp_transform(dataset.crs, "EPSG:4326", [x0, x1, x2], [y0, y1, y2])
+                wgs84_bounds = list(transform_bounds(dataset.crs, "EPSG:4326", *dataset.bounds))
+                geo_ref = {
+                    "crs": str(dataset.crs),
+                    "wgs84_bounds": [float(v) for v in wgs84_bounds],
+                    "wgs84_basis": {
+                        "origin": [float(lons[0]), float(lats[0])],
+                        "u_vec": [float(lons[1] - lons[0]), float(lats[1] - lats[0])],
+                        "v_vec": [float(lons[2] - lons[0]), float(lats[2] - lats[0])],
+                    },
+                }
+            except Exception:
+                geo_ref = None
+        return "data:image/jpeg;base64," + base64.b64encode(output.getvalue()).decode("ascii"), width, height, is_georeferenced, geo_ref
 
 
 def preview_negative_source(path_value: str) -> dict[str, Any]:
@@ -91,9 +111,9 @@ def preview_negative_source(path_value: str) -> dict[str, Any]:
         raise ValueError(f"Unsupported or missing image: {source}")
     if source.suffix.lower() in {".tif", ".tiff", ".btf"}:
         try:
-            data_uri, width, height, is_georeferenced = _raster_preview(source)
+            data_uri, width, height, is_georeferenced, geo_ref = _raster_preview(source)
             return {"preview": data_uri, "width": width, "height": height,
-                    "is_orthomosaic": is_georeferenced, "preview_kind": "raster"}
+                    "is_orthomosaic": is_georeferenced, "preview_kind": "raster", "geo_ref": geo_ref}
         except ImportError:
             pass
     try:

@@ -308,3 +308,116 @@ def test_dedicated_vlm_config_and_sidebar_ui(tmp_path: Path, monkeypatch) -> Non
     html = client.get("/").text
     for token in ("toggleVLMSidebar", "btnVlmSidebarToggle", "workspaceShell", "settingsDedicatedVlmTestStatus"):
         assert token in html
+
+
+def test_endpoints_catalog_and_mcp_verify_and_auto_configure(tmp_path: Path, monkeypatch) -> None:
+    import json
+    import pytest
+
+    app = create_app(tmp_path / "app.sqlite3")
+    client = TestClient(app)
+
+    ep_resp = client.get("/api/v1/system/endpoints")
+    assert ep_resp.status_code == 200
+    ep_data = ep_resp.json()
+    assert ep_data["count"] > 10
+    paths = {item["path"] for item in ep_data["endpoints"]}
+    assert "/api/v1/system/endpoints" in paths
+    assert "/api/v1/system/mcp/verify" in paths
+
+    pytest.importorskip("mcp")
+    verify_resp = client.post("/api/v1/system/mcp/verify")
+    assert verify_resp.status_code == 200
+    v_data = verify_resp.json()
+    assert v_data["ok"] is True
+    assert v_data["tools_count"] >= 1
+
+    fake_home = tmp_path / "home"
+    cursor_dir = fake_home / ".cursor"
+    cursor_dir.mkdir(parents=True)
+    (cursor_dir / "mcp.json").write_text(json.dumps({"mcpServers": {"other": {"command": "echo"}}}), encoding="utf-8")
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+    monkeypatch.delenv("APPDATA", raising=False)
+
+    auto_resp = client.post("/api/v1/system/mcp/auto-configure", json={})
+    assert auto_resp.status_code == 200
+    a_data = auto_resp.json()
+    assert a_data["ok"] is True
+    updated = json.loads((cursor_dir / "mcp.json").read_text(encoding="utf-8"))
+    assert "other" in updated["mcpServers"]
+    assert "solarpv" in updated["mcpServers"]
+
+    html = client.get("/").text
+    for token in (
+        "setSidebarMode",
+        "sendSideAIChat",
+        "showSettingsSubtab",
+        "loadApiEndpoints",
+        "verifyMcpServer",
+        "autoConfigureMcpHosts",
+        "sideCopilotPane",
+        "settingsEndpointsPane",
+        "zoomNegativeCrop",
+        "handleNegativeGeojsonImport",
+        "projectWgs84ToNegativePreview",
+        "suggestLabelFixWithVLM",
+        "VLM_SCOPED_TABS",
+    ):
+        assert token in html
+
+
+def test_negative_sample_preview_georef_crop_and_ui_controls(tmp_path):
+    """Negative sample preview returns WGS84 basis for GeoTIFFs and clip_region crops exact dimensions."""
+    from PIL import Image
+    from thermoai.negative_samples import NegativeSampleStore, preview_negative_source
+
+    img_path = tmp_path / "clean_field.png"
+    Image.new("RGB", (200, 160), color=(40, 80, 120)).save(img_path)
+
+    prev = preview_negative_source(str(img_path))
+    assert prev["width"] == 200
+    assert prev["height"] == 160
+    assert prev["is_orthomosaic"] is False
+
+    store = NegativeSampleStore(tmp_path / "neg_manifest.json")
+    res = store.clip_region(str(img_path), 10, 20, 64, 48, "ground")
+    assert res["saved_count"] == 1
+    out_img_path = Path(res["saved_images"][0]["path"])
+    assert out_img_path.exists()
+    with Image.open(out_img_path) as clipped:
+        assert clipped.size == (64, 48)
+
+    try:
+        import numpy as np
+        import rasterio
+        from rasterio.transform import from_origin
+    except ImportError:
+        return
+
+    tif_path = tmp_path / "ortho.tif"
+    arr = np.full((3, 128, 128), 150, dtype=np.uint8)
+    with rasterio.open(
+        tif_path,
+        "w",
+        driver="GTiff",
+        height=128,
+        width=128,
+        count=3,
+        dtype="uint8",
+        crs="EPSG:4326",
+        transform=from_origin(-70.757, 43.799, 0.00001, 0.00001),
+    ) as dst:
+        dst.write(arr)
+
+    tif_prev = preview_negative_source(str(tif_path))
+    assert tif_prev["is_orthomosaic"] is True
+    assert tif_prev["geo_ref"] is not None
+    basis = tif_prev["geo_ref"]["wgs84_basis"]
+    assert abs(basis["origin"][0] - (-70.757)) < 1e-6
+    assert abs(basis["origin"][1] - 43.799) < 1e-6
+    assert len(tif_prev["geo_ref"]["wgs84_bounds"]) == 4
+
+    tif_res = store.clip_region(str(tif_path), 16, 16, 40, 32, "ground", tile_orthomosaic=False)
+    assert tif_res["saved_count"] == 1
+    with Image.open(tif_res["saved_images"][0]["path"]) as clipped_tif:
+        assert clipped_tif.size == (40, 32)

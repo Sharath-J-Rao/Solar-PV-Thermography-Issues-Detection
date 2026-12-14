@@ -125,6 +125,15 @@ button,input,select,textarea{font:inherit;color:inherit}
 .vlm-foot{padding:8px 10px;display:flex;flex-direction:column;gap:6px;flex:none;background:var(--panel)}
 .vlm-foot .ai-compose{margin:0;align-items:flex-end}
 .vlm-foot textarea{min-height:38px;max-height:96px;resize:vertical}
+.vlm-nav{display:flex;gap:4px;flex-wrap:wrap;padding:6px 10px;border-bottom:1px solid var(--line);background:color-mix(in srgb,var(--deep) 55%,transparent)}
+.vlm-nav .btn{height:22px;padding:0 7px;font-size:11px;border-radius:99px}
+.vlm-seg{display:inline-flex;background:var(--deep);border:1px solid var(--line);border-radius:6px;padding:2px;gap:2px}
+.vlm-seg button{border:0;background:transparent;color:var(--muted);font-size:11.5px;font-weight:600;padding:3px 8px;border-radius:4px;cursor:pointer}
+.vlm-seg button[aria-selected=true]{background:var(--accent);color:var(--on-accent)}
+.ep-table{width:100%;border-collapse:collapse;font-size:12px}
+.ep-table th,.ep-table td{text-align:left;padding:7px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+.ep-table th{font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);position:sticky;top:0;background:var(--panel)}
+.ep-meth{display:inline-block;font-family:Consolas,monospace;font-size:10.5px;font-weight:700;padding:1px 6px;border-radius:4px;background:var(--sel);color:var(--accent)}
 @media(max-width:960px){#vlmReviewPanel{position:fixed;right:0;top:48px;bottom:26px;z-index:40;width:min(92vw,370px);box-shadow:var(--shadow)}}
 .ws{display:none;height:100%;min-height:0;flex-direction:column}
 .ws.active{display:flex}
@@ -232,10 +241,10 @@ tr.selected td:not(:first-child){box-shadow:none}
 
 /* ---------- pages (projects / training) ---------- */
 .page{overflow:auto}
-.page-in{max-width:1180px;width:100%;margin:0 auto;padding:22px 22px 40px}
-.page h1{margin:0 0 4px;font-size:22px}
-.page .lead{margin:0 0 18px;color:var(--muted);max-width:760px}
-.cardx{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin-bottom:14px}
+.page-in{max-width:1380px;width:100%;margin:0 auto;padding:20px 24px 40px}
+.page h1{margin:0 0 4px;font-size:22px;letter-spacing:-.01em}
+.page .lead{margin:0 0 18px;color:var(--muted);max-width:820px}
+.cardx{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin-bottom:14px;box-shadow:0 2px 10px color-mix(in srgb,var(--deep) 35%,transparent)}
 .cardx h2{margin:0 0 10px;font-size:13px;letter-spacing:.06em;text-transform:uppercase;color:var(--accent);display:flex;align-items:center;gap:8px}
 .cardx h2 .sp{margin-left:auto;text-transform:none;letter-spacing:0;font-weight:500;color:var(--faint);font-size:12px}
 .pipeline{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin-bottom:14px;position:relative}
@@ -395,7 +404,7 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
   <div class="hdr-right">
     <span class="chip hide-s" id="authBadge" title="Current caller identity">Local</span>
     <span class="dot" id="healthDot"></span><span id="healthTxt" class="hide-s">Connecting…</span>
-    <button class="btn sm ghost" id="btnVlmSidebarToggle" type="button" onclick="toggleVLMSidebar()" aria-pressed="false" title="Toggle interactive VLM sidebar">VLM <span id="vlmSidebarBadge" class="badge"></span></button>
+    <button class="btn sm ghost" id="btnVlmSidebarToggle" type="button" onclick="toggleVLMSidebar()" aria-pressed="false" title="Toggle AI Co-Pilot &amp; VLM sidebar">AI / VLM <span id="vlmSidebarBadge" class="badge"></span></button>
     <button class="btn icon ghost" id="btnSettingsQuick" onclick="showTab('settings')" title="Open Global Settings" aria-label="Open Global Settings"><svg class="ic"><use href="#i-gear"/></svg></button>
     <button class="btn icon ghost" id="btnTheme" onclick="toggleTheme()" title="Switch dark / light theme" aria-label="Switch theme"><svg class="ic"><use href="#i-sun"/></svg></button>
     <button class="btn ghost" onclick="$('help').showModal()" title="Keyboard shortcuts (? or F1)"><svg class="ic"><use href="#i-kbd"/></svg><span class="hide-s">Shortcuts</span></button>
@@ -666,8 +675,21 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
      <div><label for="negativeTileOverlap">Overlap (%)</label><input id="negativeTileOverlap" type="number" min="0" max="49" step="1" value="10"></div>
     </div>
     <div id="negativeCropInfo" class="hint" style="margin-top:8px">No source image loaded. After loading, drag over the preview to select a clean region.</div>
-    <div id="negativeCropCanvasWrap" style="display:none;margin-top:10px;position:relative;max-width:100%;overflow:auto;background:#111;border:1px solid var(--line);border-radius:10px;padding:8px">
-      <canvas id="negativeCropCanvas" style="display:block;max-width:100%;max-height:520px;width:auto;height:auto;cursor:crosshair;touch-action:none;margin:auto"></canvas>
+    <div id="negativeCropToolbar" class="row" style="display:none;margin-top:10px;flex-wrap:wrap;gap:6px;align-items:center">
+      <button class="btn sm" id="negativeCropModeBtn" onclick="toggleNegativeCropInteractionMode()" title="Switch between drawing a clean-region selection and panning the preview">Mode: Select region</button>
+      <button class="btn sm" id="negativeZoomInBtn" onclick="zoomNegativeCrop(1.35)" title="Zoom in (+)">Zoom +</button>
+      <button class="btn sm" id="negativeZoomOutBtn" onclick="zoomNegativeCrop(1/1.35)" title="Zoom out (-)">Zoom -</button>
+      <button class="btn sm" id="negativeZoomFitBtn" onclick="fitNegativeCropView()" title="Fit full image in preview">Fit</button>
+      <button class="btn sm" id="negativeZoomResetBtn" onclick="resetNegativeCropZoom()" title="1:1 preview pixels">1:1</button>
+      <span class="chip" id="negativeCropZoomBadge">Fit</span>
+      <span class="sp"></span>
+      <input type="file" id="negativeGeojsonInput" accept=".json,.geojson,application/geo+json,application/json" hidden onchange="handleNegativeGeojsonImport(this)">
+      <button class="btn sm" id="importNegativeGeojsonBtn" onclick="$('negativeGeojsonInput').click()" title="Overlay marked defect polygons from an exported GeoJSON file">Import GeoJSON overlay</button>
+      <button class="btn ghost sm" id="clearNegativeGeojsonBtn" onclick="clearNegativeGeojsonOverlay()" hidden>Clear overlay</button>
+      <span class="chip" id="negativeGeojsonBadge" hidden>0 issues</span>
+    </div>
+    <div id="negativeCropCanvasWrap" style="display:none;margin-top:8px;position:relative;width:100%;height:540px;overflow:hidden;background:#0c121d;border:1px solid var(--line);border-radius:10px">
+      <canvas id="negativeCropCanvas" style="display:block;width:100%;height:100%;cursor:crosshair;touch-action:none"></canvas>
     </div>
     <div class="row" style="margin-top:10px;flex-wrap:wrap;align-items:center"><span id="negativeCropSelection" class="chip">No region selected</span><span class="sp"></span><button class="btn ghost" onclick="clearNegativeCropSelection()">Clear selection</button><button class="btn primary" id="saveNegativeCropBtn" onclick="saveNegativeCrop()" disabled>Save selected region to Negative Samples</button></div>
     <div id="negativeCropResult" class="hint" style="margin-top:8px" aria-live="polite"></div>
@@ -924,7 +946,12 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
      <div class="row" style="margin:8px 0"><code id="mcpInstallCommand" class="mono" style="font-size:11px;overflow-wrap:anywhere">Load configuration to see the install command.</code><button class="btn sm" onclick="copyMcpInstallCommand()">Copy install command</button></div>
      <label for="mcpClientConfig">MCP host configuration</label>
      <textarea id="mcpClientConfig" class="mcp-code" rows="10" readonly aria-label="MCP client configuration">Loading local connector details…</textarea>
-     <button class="btn" id="btnCopyMcpConfig" onclick="copyMcpConfig()" style="margin-top:8px" disabled>Copy MCP configuration</button>
+     <div class="row" style="gap:6px;flex-wrap:wrap;margin-top:8px">
+       <button class="btn" id="btnCopyMcpConfig" onclick="copyMcpConfig()" disabled>Copy MCP configuration</button>
+       <button class="btn" id="btnVerifyMcp" type="button" onclick="verifyMcpServer()">Verify MCP server</button>
+       <button class="btn primary" id="btnAutoConfigMcp" type="button" onclick="autoConfigureMcpHosts()">Auto-configure local hosts</button>
+     </div>
+     <div id="mcpActionStatus" class="hint" aria-live="polite" style="margin-top:6px"></div>
      <div class="ai-disclosure">After installing the optional MCP SDK, paste this snippet into your MCP host’s configuration and restart that host. Tool calls that start or cancel jobs still require the host to show an approval prompt.</div>
     </section>
    </aside>
@@ -936,6 +963,11 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
 <section id="tab-settings" class="ws page" role="tabpanel">
  <div class="page-in">
   <h1>Settings</h1>
+  <div class="subtabs" role="tablist" aria-label="Settings views" style="margin:0 0 14px">
+    <button class="subtab" id="setTabConfig" role="tab" aria-selected="true" onclick="showSettingsSubtab('config')">Configuration</button>
+    <button class="subtab" id="setTabEndpoints" role="tab" aria-selected="false" onclick="showSettingsSubtab('endpoints')">API Endpoints</button>
+  </div>
+  <div id="settingsConfigPane">
   <p class="lead">Global settings. Changes are validated and auto-saved when you leave a field. Items marked <span class="tag nw">not yet applied</span> are stored for upcoming engine work and do not change results yet.</p>
   <div class="cardx"><h2><svg class="ic"><use href="#i-cpu"/></svg>Training parameters</h2>
     <div class="row"><span class="hint" style="margin:0">Model, optimizer, augmentation, loss weights and run options live on the Train workspace.</span><button class="btn primary" style="margin-left:auto" onclick="showTab('training')">Open training parameters</button></div></div>
@@ -991,36 +1023,80 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
     <div class="h">Restore replaces the current database and settings. It is disabled while jobs are running and automatically creates a pre-restore safety backup. The support bundle contains redacted application logs and runtime/database health metadata only; it excludes the database, imagery, datasets, model weights and user settings.</div>
   </div>
   <div id="settingsRoot"><div class="hint">Loading settings…</div></div>
+  </div>
+  <div id="settingsEndpointsPane" hidden>
+    <div class="cardx">
+      <h2>Developer — HTTP API Endpoints <span class="sp" id="epCountBadge">0 endpoints</span></h2>
+      <p class="hint">Complete catalog of live SolarPV HTTP endpoints for integrating with external applications, scripts, or dashboards.</p>
+      <div class="row" style="gap:8px;flex-wrap:wrap;margin-bottom:10px">
+        <input id="epFilterInput" type="text" placeholder="Filter by path, method, or role…" oninput="renderApiEndpoints()" style="flex:1;min-width:220px">
+        <select id="epMethodFilter" onchange="renderApiEndpoints()" aria-label="Filter by HTTP method"><option value="">All methods</option><option value="GET">GET</option><option value="POST">POST</option><option value="PUT">PUT</option><option value="DELETE">DELETE</option></select>
+        <button class="btn sm" type="button" onclick="loadApiEndpoints()">Refresh</button>
+        <button class="btn sm" type="button" onclick="copyApiEndpointsJson()">Copy JSON</button>
+        <a class="btn sm" href="/docs" target="_blank" rel="noopener noreferrer">Swagger (/docs)</a>
+        <a class="btn sm" href="/openapi.json" target="_blank" rel="noopener noreferrer">OpenAPI JSON</a>
+      </div>
+      <div style="max-height:58vh;overflow:auto;border:1px solid var(--line);border-radius:8px">
+        <table class="ep-table"><thead><tr><th>Method</th><th>Path</th><th>Role</th><th>Summary</th></tr></thead><tbody id="epTableBody"><tr><td colspan="4" class="hint">Open this tab to load endpoints…</td></tr></tbody></table>
+      </div>
+    </div>
+  </div>
  </div>
 </section>
 
 </div>
-<aside id="vlmReviewPanel" hidden aria-label="Interactive VLM Review Sidebar">
+<aside id="vlmReviewPanel" hidden aria-label="Interactive AI Co-Pilot and VLM Sidebar">
   <div class="vlm-head">
-    <h2>VLM Review</h2>
+    <div class="vlm-seg" role="tablist" aria-label="Sidebar assistant mode">
+      <button id="sideTabCopilot" role="tab" aria-selected="false" type="button" onclick="setSidebarMode('copilot')">AI Co-Pilot</button>
+      <button id="sideTabVlm" role="tab" aria-selected="true" type="button" onclick="setSidebarMode('vlm')">VLM Review</button>
+    </div>
     <span id="vlmJobBadge" class="ai-status">No run</span>
     <span class="grow"></span>
-    <button class="btn sm ghost" id="btnVlmTestConn" type="button" onclick="testVLMConnection('vlmConnStatus', 'vlm')" title="Test dedicated VLM connection">Test</button>
-    <button class="btn icon sm ghost" type="button" onclick="showTab('settings')" title="VLM settings" aria-label="VLM settings"><svg class="ic"><use href="#i-gear"/></svg></button>
-    <button class="btn icon sm ghost" type="button" onclick="toggleVLMSidebar(false)" title="Close VLM sidebar" aria-label="Close VLM sidebar">✕</button>
+    <button class="btn sm ghost" id="btnVlmTestConn" type="button" onclick="testVLMConnection('vlmConnStatus', sidebarMode === 'copilot' ? 'copilot' : 'vlm')" title="Test active AI/VLM connection">Test</button>
+    <button class="btn icon sm ghost" type="button" onclick="showTab('settings')" title="AI / VLM settings" aria-label="AI / VLM settings"><svg class="ic"><use href="#i-gear"/></svg></button>
+    <button class="btn icon sm ghost" type="button" onclick="toggleVLMSidebar(false)" title="Close sidebar" aria-label="Close sidebar">✕</button>
+  </div>
+  <div class="vlm-nav" aria-label="Quick page links">
+    <button class="btn ghost" type="button" onclick="showTab('projects')">Projects</button>
+    <button class="btn ghost" type="button" onclick="showTab('annotate')">Annotate</button>
+    <button class="btn ghost" type="button" onclick="showTab('dataset')">Dataset</button>
+    <button class="btn ghost" type="button" onclick="showTab('training')">Train</button>
+    <button class="btn ghost" type="button" onclick="showTab('detection')">Detect</button>
+    <button class="btn ghost" type="button" onclick="showTab('inspector')">Inspector</button>
+    <button class="btn ghost" type="button" onclick="showTab('settings')">Settings</button>
   </div>
   <div id="vlmConnStatus" class="hint" aria-live="polite" style="padding:4px 10px;margin:0;border-bottom:1px solid var(--line)" hidden></div>
-  <div class="vlm-body">
+  <div id="sideCopilotPane" class="vlm-body" hidden>
+    <div id="sideAiTranscript" class="ai-transcript" role="log" aria-live="polite" aria-label="AI Co-Pilot sidebar conversation">
+      <div class="ai-msg assistant">Ask me anything about the current page, training, jobs, or settings. Use the quick links above to jump to any workspace immediately.</div>
+    </div>
+    <div class="vlm-foot">
+      <div class="ai-compose"><textarea id="sideAiChatInput" rows="2" maxlength="1500" placeholder="Ask AI Co-Pilot about this page…" aria-label="Ask AI Co-Pilot"></textarea>
+        <button class="btn primary sm" id="btnSideAiSend" type="button" onclick="sendSideAIChat()">Send</button></div>
+      <div id="sideAiStatus" class="ai-disclosure" aria-live="polite" style="margin:0">Linked to active workspace.</div>
+    </div>
+  </div>
+  <div id="sideVlmPane" class="vlm-body">
+    <div id="vlmScopeNotice" class="hint" style="margin:6px 10px 0;font-size:11.5px;display:none">VLM Review is scoped to <b>Detect &amp; Review</b>, <b>Label Inspector</b>, and <b>Annotate</b>. <button class="btn ghost sm" type="button" onclick="showTab('detection')" style="padding:1px 6px;margin-left:4px">Go to Detect</button></div>
     <div id="vlmFocusedCard" class="row" style="gap:8px;align-items:center;margin:8px 10px;padding:8px;border:1px solid var(--line);border-radius:8px;background:var(--bg);flex:none">
       <img id="vlmFocusedCrop" alt="Selected detection crop" hidden style="width:64px;height:64px;object-fit:contain;border-radius:6px;border:1px solid var(--line);background:#000;flex:none" />
       <div style="flex:1;min-width:0">
         <div id="vlmFocusedTitle" style="font-weight:600;font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">No issue selected</div>
-        <div id="vlmFocusedMeta" class="hint" style="margin:2px 0 0;font-size:11.5px;line-height:1.3">Click any issue in Detect &amp; Review to load its 20%-padded thermal crop.</div>
+        <div id="vlmFocusedMeta" class="hint" style="margin:2px 0 0;font-size:11.5px;line-height:1.3">Click any issue in Detect &amp; Review or Label Inspector to load its crop and check/correct its label.</div>
       </div>
-      <button class="btn primary sm" id="btnVlmAnalyzeFocused" type="button" onclick="analyzeFocusedDetectionWithVLM()" disabled>Analyze</button>
+      <div class="col" style="gap:4px;flex:none">
+        <button class="btn primary sm" id="btnVlmAnalyzeFocused" type="button" onclick="analyzeFocusedDetectionWithVLM()" disabled>Analyze</button>
+        <button class="btn sm" id="btnVlmSuggestLabel" type="button" onclick="suggestLabelFixWithVLM()" disabled title="Ask VLM to verify or correct the current label">Fix label</button>
+      </div>
     </div>
     <div id="vlmTranscript" class="ai-transcript" role="log" aria-live="polite" aria-label="VLM review conversation">
-      <div class="ai-msg assistant">Click any detection in Detect &amp; Review to load its crop here, or ask a question about the active workspace.</div>
+      <div class="ai-msg assistant">Click any detection or label in Detect &amp; Review / Label Inspector to load its crop, verify the defect, or propose a label correction.</div>
     </div>
     <div class="vlm-foot">
-      <div class="ai-compose"><textarea id="vlmChatInput" rows="2" maxlength="1500" placeholder="Ask about the focused issue or pattern…" aria-label="Instructions for VLM review"></textarea>
+      <div class="ai-compose"><textarea id="vlmChatInput" rows="2" maxlength="1500" placeholder="Ask about the focused crop or label correction…" aria-label="Instructions for VLM review"></textarea>
         <button class="btn primary sm" id="btnVlmSend" type="button" onclick="sendVLMChat()">Send</button></div>
-      <div id="vlmStatus" class="ai-disclosure" aria-live="polite" style="margin:0">Linked to active window.</div>
+      <div id="vlmStatus" class="ai-disclosure" aria-live="polite" style="margin:0">Scoped to Detection &amp; Label review.</div>
     </div>
   </div>
 </aside>
@@ -1392,6 +1468,7 @@ function showTab(name) {
   document.querySelectorAll('.tab').forEach(b => { const on = b.dataset.tab === name; b.setAttribute('aria-selected', on); b.tabIndex = on ? 0 : -1; });
   if (location.hash !== '#' + name) history.replaceState(null, '', '#' + name);
   store('tab', name); $('sbHint').textContent = HINTS[name]; sb('', '');
+  updateSidebarScopeForTab(name);
   requestAnimationFrame(() => {
     if (name === 'annotate') { VA.refresh(); drawAnnot(); drawMini(); updateStatus(); }
     if (name === 'detection') { VD.refresh(); drawDetect(); renderStats(); updateVlmPatternPrompt(); refreshGpuQueue({quiet: true}); }
@@ -2730,22 +2807,225 @@ async function loadSelectedMetrics() {
 }
 
 let negativeCropState = null;
+function syncNegativeCropCanvasResolution() {
+  const wrap = $('negativeCropCanvasWrap'), canvas = $('negativeCropCanvas');
+  if (!wrap || !canvas) return;
+  const w = Math.max(320, wrap.clientWidth || 800);
+  const h = Math.max(320, wrap.clientHeight || 540);
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+  }
+  return {cssW: w, cssH: h, dpr};
+}
+function projectWgs84ToNegativePreview(lon, lat) {
+  const state = negativeCropState;
+  if (!state || !state.geoRef || !state.geoRef.wgs84_basis) return null;
+  const b = state.geoRef.wgs84_basis;
+  const dlonU = b.u_vec[0], dlatU = b.u_vec[1];
+  const dlonV = b.v_vec[0], dlatV = b.v_vec[1];
+  const det = dlonU * dlatV - dlonV * dlatU;
+  if (!Number.isFinite(det) || Math.abs(det) < 1e-18) return null;
+  const dlon = Number(lon) - b.origin[0], dlat = Number(lat) - b.origin[1];
+  const u = (dlon * dlatV - dlonV * dlat) / det;
+  const v = (dlonU * dlat - dlon * dlatU) / det;
+  return {x: u * state.previewWidth, y: v * state.previewHeight};
+}
+function updateNegativeZoomBadge() {
+  const badge = $('negativeCropZoomBadge');
+  if (!badge || !negativeCropState) return;
+  badge.textContent = Math.round((negativeCropState.zoom || 1) * 100) + '%';
+}
+function fitNegativeCropView() {
+  if (!negativeCropState) return;
+  const size = syncNegativeCropCanvasResolution();
+  const state = negativeCropState;
+  const scale = Math.min(size.cssW / state.previewWidth, size.cssH / state.previewHeight);
+  state.zoom = Math.max(0.05, Math.min(16, scale));
+  state.panX = (size.cssW - state.previewWidth * state.zoom) / 2;
+  state.panY = (size.cssH - state.previewHeight * state.zoom) / 2;
+  updateNegativeZoomBadge();
+  drawNegativeCropCanvas();
+}
+function resetNegativeCropZoom() {
+  if (!negativeCropState) return;
+  const size = syncNegativeCropCanvasResolution();
+  const state = negativeCropState;
+  state.zoom = 1.0;
+  state.panX = (size.cssW - state.previewWidth) / 2;
+  state.panY = (size.cssH - state.previewHeight) / 2;
+  updateNegativeZoomBadge();
+  drawNegativeCropCanvas();
+}
+function zoomNegativeCrop(factor, anchorCssX, anchorCssY) {
+  if (!negativeCropState) return;
+  const size = syncNegativeCropCanvasResolution();
+  const state = negativeCropState;
+  const cx = Number.isFinite(anchorCssX) ? anchorCssX : size.cssW / 2;
+  const cy = Number.isFinite(anchorCssY) ? anchorCssY : size.cssH / 2;
+  const oldZoom = state.zoom || 1;
+  const newZoom = Math.max(0.08, Math.min(24, oldZoom * factor));
+  const imgX = (cx - state.panX) / oldZoom;
+  const imgY = (cy - state.panY) / oldZoom;
+  state.zoom = newZoom;
+  state.panX = cx - imgX * newZoom;
+  state.panY = cy - imgY * newZoom;
+  updateNegativeZoomBadge();
+  drawNegativeCropCanvas();
+}
+function toggleNegativeCropInteractionMode() {
+  if (!negativeCropState) return;
+  negativeCropState.interactionMode = negativeCropState.interactionMode === 'pan' ? 'select' : 'pan';
+  const btn = $('negativeCropModeBtn'), canvas = $('negativeCropCanvas');
+  const isPan = negativeCropState.interactionMode === 'pan';
+  if (btn) btn.textContent = isPan ? 'Mode: Pan view' : 'Mode: Select region';
+  if (canvas) canvas.style.cursor = isPan ? 'grab' : 'crosshair';
+}
+function clearNegativeGeojsonOverlay() {
+  if (negativeCropState) negativeCropState.geojsonOverlay = null;
+  if ($('negativeGeojsonInput')) $('negativeGeojsonInput').value = '';
+  if ($('clearNegativeGeojsonBtn')) $('clearNegativeGeojsonBtn').hidden = true;
+  if ($('negativeGeojsonBadge')) $('negativeGeojsonBadge').hidden = true;
+  drawNegativeCropCanvas();
+}
+function handleNegativeGeojsonImport(input) {
+  const file = input && input.files && input.files[0];
+  if (!file) return;
+  if (!negativeCropState) {
+    toast('Load a source image or orthomosaic preview first.', 'warn');
+    input.value = '';
+    return;
+  }
+  if (!negativeCropState.geoRef || !negativeCropState.geoRef.wgs84_basis) {
+    toast('This source preview is not georeferenced. Load a georeferenced GeoTIFF orthomosaic to align GeoJSON overlays.', 'warn');
+    input.value = '';
+    return;
+  }
+  const reader = new FileReader();
+  reader.onload = () => {
+    try {
+      const parsed = JSON.parse(String(reader.result || '{}'));
+      const rawFeatures = parsed.type === 'FeatureCollection' && Array.isArray(parsed.features)
+        ? parsed.features
+        : parsed.type === 'Feature'
+          ? [parsed]
+          : [];
+      const items = [];
+      for (const feat of rawFeatures) {
+        if (!feat || !feat.geometry) continue;
+        const geom = feat.geometry;
+        const props = feat.properties || {};
+        const label = String(props.class_name || props.label || props.category || props.defect || '').trim();
+        const pushRing = ring => {
+          if (!Array.isArray(ring) || ring.length < 2) return;
+          const pts = [];
+          for (const coord of ring) {
+            if (!Array.isArray(coord) || coord.length < 2) continue;
+            const p = projectWgs84ToNegativePreview(coord[0], coord[1]);
+            if (p) pts.push(p);
+          }
+          if (pts.length >= 2) items.push({kind: 'poly', points: pts, label});
+        };
+        if (geom.type === 'Polygon' && Array.isArray(geom.coordinates) && geom.coordinates[0]) {
+          pushRing(geom.coordinates[0]);
+        } else if (geom.type === 'MultiPolygon' && Array.isArray(geom.coordinates)) {
+          for (const poly of geom.coordinates) {
+            if (Array.isArray(poly) && poly[0]) pushRing(poly[0]);
+          }
+        } else if (geom.type === 'LineString' && Array.isArray(geom.coordinates)) {
+          pushRing(geom.coordinates);
+        } else if (geom.type === 'Point' && Array.isArray(geom.coordinates) && geom.coordinates.length >= 2) {
+          const p = projectWgs84ToNegativePreview(geom.coordinates[0], geom.coordinates[1]);
+          if (p) items.push({kind: 'point', points: [p], label});
+        }
+      }
+      if (!items.length) {
+        toast('No valid GeoJSON geometries could be projected onto this orthomosaic.', 'warn');
+        return;
+      }
+      negativeCropState.geojsonOverlay = items;
+      if ($('clearNegativeGeojsonBtn')) $('clearNegativeGeojsonBtn').hidden = false;
+      if ($('negativeGeojsonBadge')) {
+        $('negativeGeojsonBadge').hidden = false;
+        $('negativeGeojsonBadge').textContent = items.length + ' GeoJSON issue' + (items.length === 1 ? '' : 's');
+      }
+      drawNegativeCropCanvas();
+      toast('Loaded ' + items.length + ' GeoJSON issue overlay(s) onto preview.', 'ok');
+    } catch (err) {
+      toast('Could not parse GeoJSON file: ' + (err.message || err), 'err');
+    } finally {
+      input.value = '';
+    }
+  };
+  reader.readAsText(file);
+}
 function drawNegativeCropCanvas() {
   if (!negativeCropState) return;
+  const size = syncNegativeCropCanvasResolution();
   const canvas = $('negativeCropCanvas'), ctx = canvas.getContext('2d'), state = negativeCropState;
-  ctx.clearRect(0, 0, canvas.width, canvas.height);
-  ctx.drawImage(state.previewImage, 0, 0, canvas.width, canvas.height);
+  const dpr = size.dpr || 1, z = state.zoom || 1;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, size.cssW, size.cssH);
+  ctx.save();
+  ctx.translate(state.panX || 0, state.panY || 0);
+  ctx.scale(z, z);
+  ctx.drawImage(state.previewImage, 0, 0, state.previewWidth, state.previewHeight);
+
+  if (Array.isArray(state.geojsonOverlay) && state.geojsonOverlay.length) {
+    const strokeW = Math.max(1.2, 2 / z);
+    for (const item of state.geojsonOverlay) {
+      if (item.kind === 'point' && item.points[0]) {
+        const p = item.points[0];
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, 5 / z, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(239, 68, 68, 0.35)';
+        ctx.fill();
+        ctx.strokeStyle = '#ef4444';
+        ctx.lineWidth = strokeW;
+        ctx.stroke();
+      } else if (item.points && item.points.length >= 2) {
+        ctx.beginPath();
+        ctx.moveTo(item.points[0].x, item.points[0].y);
+        for (let i = 1; i < item.points.length; i++) ctx.lineTo(item.points[i].x, item.points[i].y);
+        ctx.closePath();
+        ctx.fillStyle = 'rgba(239, 68, 68, 0.24)';
+        ctx.fill();
+        ctx.strokeStyle = '#ef4444';
+        ctx.lineWidth = strokeW;
+        ctx.stroke();
+        if (item.label && z >= 0.9) {
+          ctx.font = Math.max(9, Math.round(11 / z)) + 'px system-ui, sans-serif';
+          ctx.fillStyle = '#fecaca';
+          ctx.fillText(item.label, item.points[0].x, Math.max(10 / z, item.points[0].y - 3 / z));
+        }
+      }
+    }
+  }
+
   if (state.selection) {
     const r = state.selection;
-    ctx.fillStyle = 'rgba(16,185,129,0.18)'; ctx.fillRect(r.x, r.y, r.w, r.h);
-    ctx.strokeStyle = '#10b981'; ctx.lineWidth = Math.max(2, Math.min(canvas.width, canvas.height) / 500);
-    ctx.setLineDash([10, 6]); ctx.strokeRect(r.x + 0.5, r.y + 0.5, r.w, r.h); ctx.setLineDash([]);
+    ctx.fillStyle = 'rgba(16,185,129,0.20)';
+    ctx.fillRect(r.x, r.y, r.w, r.h);
+    ctx.strokeStyle = '#10b981';
+    ctx.lineWidth = Math.max(1.5, 2.2 / z);
+    ctx.setLineDash([8 / z, 5 / z]);
+    ctx.strokeRect(r.x, r.y, r.w, r.h);
+    ctx.setLineDash([]);
   }
+  ctx.restore();
 }
 function negativeCropPoint(event) {
-  const canvas = $('negativeCropCanvas'), rect = canvas.getBoundingClientRect();
-  return {x: Math.max(0, Math.min(canvas.width, (event.clientX - rect.left) * canvas.width / rect.width)),
-          y: Math.max(0, Math.min(canvas.height, (event.clientY - rect.top) * canvas.height / rect.height))};
+  const canvas = $('negativeCropCanvas'), rect = canvas.getBoundingClientRect(), state = negativeCropState;
+  const cssX = event.clientX - rect.left, cssY = event.clientY - rect.top;
+  const z = (state && state.zoom) || 1;
+  const imgX = (cssX - ((state && state.panX) || 0)) / z;
+  const imgY = (cssY - ((state && state.panY) || 0)) / z;
+  return {
+    x: Math.max(0, Math.min(state ? state.previewWidth : 0, imgX)),
+    y: Math.max(0, Math.min(state ? state.previewHeight : 0, imgY)),
+    cssX, cssY
+  };
 }
 function clearNegativeCropSelection() {
   if (!negativeCropState) return;
@@ -2760,16 +3040,23 @@ async function loadNegativeCropPreview() {
     const response = await withBusy($('loadNegativeCropPreviewBtn'), 'Loading…', () => post('/api/v1/train/negative-samples/preview', {path}));
     const image = new Image();
     image.onload = () => {
-      const canvas = $('negativeCropCanvas'); canvas.width = image.naturalWidth; canvas.height = image.naturalHeight;
       negativeCropState = {path, sourceWidth: response.width, sourceHeight: response.height,
         previewWidth: image.naturalWidth, previewHeight: image.naturalHeight, previewImage: image,
-        isOrthomosaic: !!response.is_orthomosaic, selection: null, sourceSelection: null, dragStart: null};
+        isOrthomosaic: !!response.is_orthomosaic, geoRef: response.geo_ref || null,
+        geojsonOverlay: null, interactionMode: 'select', zoom: 1, panX: 0, panY: 0,
+        selection: null, sourceSelection: null, dragStart: null, panDrag: null};
+      $('negativeCropToolbar').style.display = 'flex';
       $('negativeCropCanvasWrap').style.display = 'block';
+      if ($('negativeCropModeBtn')) $('negativeCropModeBtn').textContent = 'Mode: Select region';
+      $('negativeCropCanvas').style.cursor = 'crosshair';
+      if ($('clearNegativeGeojsonBtn')) $('clearNegativeGeojsonBtn').hidden = true;
+      if ($('negativeGeojsonBadge')) $('negativeGeojsonBadge').hidden = true;
       $('negativeCropTile').checked = negativeCropState.isOrthomosaic;
       $('negativeCropTile').disabled = negativeCropState.isOrthomosaic;
-      $('negativeCropInfo').textContent = 'Loaded ' + (response.is_orthomosaic ? 'georeferenced orthomosaic' : 'image') + ': ' + response.width.toLocaleString() + ' × ' + response.height.toLocaleString() + ' pixels. Drag over a clean region.';
+      $('negativeCropInfo').textContent = 'Loaded ' + (response.is_orthomosaic ? 'georeferenced orthomosaic' : 'image') + ': ' + response.width.toLocaleString() + ' × ' + response.height.toLocaleString() + ' pixels. Scroll to zoom, Shift+drag (or Pan mode) to move, drag to select a clean region.';
       $('negativeCropResult').textContent = '';
-      clearNegativeCropSelection(); drawNegativeCropCanvas();
+      clearNegativeCropSelection();
+      fitNegativeCropView();
     };
     image.onerror = () => { toast('Could not decode the crop preview image.', 'err'); };
     image.src = response.preview;
@@ -2777,30 +3064,68 @@ async function loadNegativeCropPreview() {
 }
 (function bindNegativeCropCanvas() {
   const canvas = $('negativeCropCanvas'); if (!canvas) return;
+  canvas.addEventListener('wheel', event => {
+    if (!negativeCropState) return;
+    event.preventDefault();
+    const rect = canvas.getBoundingClientRect();
+    const factor = event.deltaY < 0 ? 1.18 : 1 / 1.18;
+    zoomNegativeCrop(factor, event.clientX - rect.left, event.clientY - rect.top);
+  }, {passive: false});
   canvas.addEventListener('pointerdown', event => {
     if (!negativeCropState) return;
     event.preventDefault(); canvas.setPointerCapture(event.pointerId);
+    const usePan = negativeCropState.interactionMode === 'pan' || event.button === 1 || event.shiftKey;
+    if (usePan) {
+      negativeCropState.panDrag = {
+        startX: event.clientX, startY: event.clientY,
+        origPanX: negativeCropState.panX, origPanY: negativeCropState.panY
+      };
+      canvas.style.cursor = 'grabbing';
+      return;
+    }
     const point = negativeCropPoint(event); negativeCropState.dragStart = point;
     negativeCropState.selection = {x: point.x, y: point.y, w: 0, h: 0}; drawNegativeCropCanvas();
   });
   canvas.addEventListener('pointermove', event => {
-    if (!negativeCropState || !negativeCropState.dragStart) return;
+    if (!negativeCropState) return;
+    if (negativeCropState.panDrag) {
+      const pd = negativeCropState.panDrag;
+      negativeCropState.panX = pd.origPanX + (event.clientX - pd.startX);
+      negativeCropState.panY = pd.origPanY + (event.clientY - pd.startY);
+      drawNegativeCropCanvas();
+      return;
+    }
+    if (!negativeCropState.dragStart) return;
     const point = negativeCropPoint(event), start = negativeCropState.dragStart;
     negativeCropState.selection = {x: Math.min(start.x, point.x), y: Math.min(start.y, point.y),
       w: Math.abs(point.x - start.x), h: Math.abs(point.y - start.y)};
     drawNegativeCropCanvas();
   });
   const finish = event => {
-    if (!negativeCropState || !negativeCropState.dragStart) return;
+    if (!negativeCropState) return;
+    if (negativeCropState.panDrag) {
+      negativeCropState.panDrag = null;
+      canvas.style.cursor = negativeCropState.interactionMode === 'pan' ? 'grab' : 'crosshair';
+      return;
+    }
+    if (!negativeCropState.dragStart) return;
     negativeCropState.dragStart = null;
     const selected = negativeCropState.selection;
-    if (!selected || selected.w < 8 || selected.h < 8) { clearNegativeCropSelection(); return; }
+    if (!selected || selected.w < 4 || selected.h < 4) { clearNegativeCropSelection(); return; }
     const sx = negativeCropState.sourceWidth / negativeCropState.previewWidth;
     const sy = negativeCropState.sourceHeight / negativeCropState.previewHeight;
-    const x = Math.floor(selected.x * sx), y = Math.floor(selected.y * sy);
-    const right = Math.ceil((selected.x + selected.w) * sx), bottom = Math.ceil((selected.y + selected.h) * sy);
-    negativeCropState.sourceSelection = {x, y, width: right - x, height: bottom - y};
-    $('negativeCropSelection').textContent = 'Selected source pixels: x=' + x + ', y=' + y + ', ' + (right-x) + ' × ' + (bottom-y);
+    const x = Math.max(0, Math.min(negativeCropState.sourceWidth - 1, Math.floor(selected.x * sx)));
+    const y = Math.max(0, Math.min(negativeCropState.sourceHeight - 1, Math.floor(selected.y * sy)));
+    const right = Math.max(x + 1, Math.min(negativeCropState.sourceWidth, Math.ceil((selected.x + selected.w) * sx)));
+    const bottom = Math.max(y + 1, Math.min(negativeCropState.sourceHeight, Math.ceil((selected.y + selected.h) * sy)));
+    const width = right - x, height = bottom - y;
+    if (width < 16 || height < 16) {
+      clearNegativeCropSelection();
+      toast('Selected region must be at least 16 × 16 source pixels.', 'warn');
+      return;
+    }
+    negativeCropState.sourceSelection = {x, y, width, height};
+    $('negativeCropSelection').textContent = 'Selected source pixels: x=' + x + ', y=' + y + ', ' + width + ' × ' + height;
     $('saveNegativeCropBtn').disabled = false;
   };
   canvas.addEventListener('pointerup', finish); canvas.addEventListener('pointercancel', finish);
@@ -4726,6 +5051,7 @@ function startNewAIConversation() {
 }
 function addAIChatMessage(role, content, error = false, transcriptId = 'aiTranscript') {
   const host = $(transcriptId); if (!host) return;
+  if (error && host.lastElementChild && host.lastElementChild.classList.contains('error') && host.lastElementChild.textContent === content) return;
   const node = document.createElement('div'); node.className = 'ai-msg ' + role + (error ? ' error' : ''); node.textContent = content;
   host.appendChild(node); host.scrollTop = host.scrollHeight;
 }
@@ -4917,6 +5243,7 @@ function updateVlmFocusedIssue(d = selDet()) {
     imgEl.hidden = true;
     imgEl.removeAttribute('src');
     btnEl.disabled = true;
+    if ($('btnVlmSuggestLabel')) $('btnVlmSuggestLabel').disabled = true;
     return;
   }
   const className = String(d.class_name || ('Class ' + d.class_index));
@@ -4927,6 +5254,109 @@ function updateVlmFocusedIssue(d = selDet()) {
   imgEl.src = '/api/v1/detect/' + encodeURIComponent(D.jobId) + '/detections/' + encodeURIComponent(d.id) + '/crop';
   imgEl.hidden = false;
   btnEl.disabled = false;
+  if ($('btnVlmSuggestLabel')) $('btnVlmSuggestLabel').disabled = false;
+}
+const VLM_SCOPED_TABS = new Set(['detection', 'inspector', 'annotate']);
+function updateSidebarScopeForTab(tabName) {
+  const inVlmTab = VLM_SCOPED_TABS.has(tabName);
+  if ($('vlmScopeNotice')) $('vlmScopeNotice').style.display = inVlmTab ? 'none' : 'block';
+  if ($('sideAiStatus')) $('sideAiStatus').textContent = 'AI Co-Pilot · Active on ' + tabName + ' (all tabs)';
+  if (!inVlmTab && sidebarMode === 'vlm') setSidebarMode('copilot');
+  if ($('btnVlmSuggestLabel')) $('btnVlmSuggestLabel').disabled = !($('btnVlmAnalyzeFocused') && !$('btnVlmAnalyzeFocused').disabled);
+}
+async function suggestLabelFixWithVLM() {
+  if (!$('vlmChatInput')) return;
+  $('vlmChatInput').value = 'Inspect this 20%-padded crop and its current label. Confirm whether the label is accurate or misclassified, suggest the exact corrected class name from the active class list if it should be changed (or flag as false positive), and prepare the reclassification if needed.';
+  await sendVLMChat();
+}
+let sidebarMode = 'copilot';
+function setSidebarMode(mode) {
+  sidebarMode = mode === 'copilot' ? 'copilot' : 'vlm';
+  if ($('sideTabCopilot')) $('sideTabCopilot').setAttribute('aria-selected', String(sidebarMode === 'copilot'));
+  if ($('sideTabVlm')) $('sideTabVlm').setAttribute('aria-selected', String(sidebarMode === 'vlm'));
+  if ($('sideCopilotPane')) $('sideCopilotPane').hidden = sidebarMode !== 'copilot';
+  if ($('sideVlmPane')) $('sideVlmPane').hidden = sidebarMode !== 'vlm';
+  if ($('vlmScopeNotice')) $('vlmScopeNotice').style.display = (sidebarMode === 'vlm' && !VLM_SCOPED_TABS.has(curTab())) ? 'block' : 'none';
+  if (sidebarMode === 'copilot') { if ($('sideAiChatInput')) $('sideAiChatInput').focus(); }
+  else { loadVLMConversation(); if ($('vlmChatInput')) $('vlmChatInput').focus(); }
+}
+async function sendSideAIChat() {
+  const input = $('sideAiChatInput'), content = input ? input.value.trim() : '';
+  if (!content) return;
+  const button = $('btnSideAiSend'); if (button) button.disabled = true;
+  input.value = '';
+  addAIChatMessage('user', content, false, 'sideAiTranscript');
+  if ($('sideAiStatus')) $('sideAiStatus').textContent = 'Thinking…';
+  try {
+    const uiContext = collectAICopilotContext();
+    const res = await post('/api/v1/train/ai/chat', {
+      conversation_id: aiConversationId, messages: [{role:'user', content}],
+      attachment_ids: [], ui_context: uiContext
+    });
+    if (res.reply) addAIChatMessage('assistant', res.reply, false, 'sideAiTranscript');
+    for (const action of (res.pending_actions || [])) addCopilotAction(action, res.conversation_id, 'sideAiTranscript');
+    if ($('sideAiStatus')) $('sideAiStatus').textContent = 'Response from ' + (res.provider || 'configured provider') + '.';
+  } catch (error) {
+    addAIChatMessage('assistant', error.message, true, 'sideAiTranscript');
+    if ($('sideAiStatus')) $('sideAiStatus').textContent = error.message;
+  } finally {
+    if (button) button.disabled = false;
+    if (input) input.focus();
+  }
+}
+let cachedApiEndpoints = [];
+function showSettingsSubtab(view) {
+  const ep = view === 'endpoints';
+  if ($('setTabConfig')) $('setTabConfig').setAttribute('aria-selected', String(!ep));
+  if ($('setTabEndpoints')) $('setTabEndpoints').setAttribute('aria-selected', String(ep));
+  if ($('settingsConfigPane')) $('settingsConfigPane').hidden = ep;
+  if ($('settingsEndpointsPane')) $('settingsEndpointsPane').hidden = !ep;
+  if (ep && !cachedApiEndpoints.length) loadApiEndpoints();
+}
+async function loadApiEndpoints() {
+  const tbody = $('epTableBody');
+  if (tbody) tbody.innerHTML = '<tr><td colspan="4" class="hint">Loading endpoints…</td></tr>';
+  try {
+    const res = await api('/api/v1/system/endpoints');
+    cachedApiEndpoints = res.endpoints || [];
+    if ($('epCountBadge')) $('epCountBadge').textContent = (res.count ?? cachedApiEndpoints.length) + ' endpoints';
+    renderApiEndpoints();
+  } catch (e) {
+    if (tbody) tbody.innerHTML = '<tr><td colspan="4" class="hint">Failed to load endpoints: ' + esc(e.message) + '</td></tr>';
+  }
+}
+function renderApiEndpoints() {
+  const tbody = $('epTableBody'); if (!tbody) return;
+  const q = ($('epFilterInput') ? $('epFilterInput').value : '').trim().toLowerCase();
+  const meth = ($('epMethodFilter') ? $('epMethodFilter').value : '').trim().toUpperCase();
+  const rows = cachedApiEndpoints.filter(ep => {
+    if (meth && !(ep.methods || []).includes(meth)) return false;
+    if (!q) return true;
+    return [ep.path, ep.summary, ep.required_role, (ep.methods || []).join(' ')].join(' ').toLowerCase().includes(q);
+  });
+  if (!rows.length) { tbody.innerHTML = '<tr><td colspan="4" class="hint">No matching endpoints.</td></tr>'; return; }
+  tbody.innerHTML = rows.map(ep => '<tr><td>' + (ep.methods || []).map(m => '<span class="ep-meth">' + esc(m) + '</span>').join(' ') + '</td><td class="mono">' + esc(ep.path) + '</td><td>' + esc(ep.required_role) + '</td><td>' + esc(ep.summary || ep.name || '') + '</td></tr>').join('');
+}
+async function copyApiEndpointsJson() {
+  try { await navigator.clipboard.writeText(JSON.stringify(cachedApiEndpoints, null, 2)); toast('Endpoints JSON copied', 'ok'); }
+  catch (e) { toast('Could not copy: ' + e.message, 'warn'); }
+}
+async function verifyMcpServer() {
+  const el = $('mcpActionStatus'); if (el) el.textContent = 'Verifying local MCP server…';
+  try {
+    const res = await post('/api/v1/system/mcp/verify', {});
+    const msg = 'MCP verified: server "' + res.server_name + '" with ' + (res.tools_count ?? 0) + ' registered tools.';
+    if (el) el.textContent = msg; toast(msg, 'ok');
+  } catch (e) { if (el) el.textContent = 'MCP verification failed: ' + e.message; toast(e.message, 'err'); }
+}
+async function autoConfigureMcpHosts() {
+  const el = $('mcpActionStatus'); if (el) el.textContent = 'Configuring detected local MCP hosts…';
+  try {
+    const res = await post('/api/v1/system/mcp/auto-configure', {});
+    const done = (res.configured || []).map(x => x.host + ' (' + x.path + ')');
+    const msg = done.length ? ('Configured MCP hosts: ' + done.join(', ')) : 'No installed MCP host directories found; copy the configuration snippet manually.';
+    if (el) el.textContent = msg; toast(msg, done.length ? 'ok' : 'info');
+  } catch (e) { if (el) el.textContent = 'Auto-configure failed: ' + e.message; toast(e.message, 'err'); }
 }
 function toggleVLMSidebar(forceState) {
   const panel = $('vlmReviewPanel');
@@ -4939,8 +5369,7 @@ function toggleVLMSidebar(forceState) {
   updateVlmFocusedIssue();
   if (open) {
     $('vlmJobBadge').textContent = D.jobId ? 'Job ' + D.jobId : 'No run';
-    loadVLMConversation();
-    $('vlmChatInput').focus();
+    setSidebarMode(sidebarMode);
   }
   requestAnimationFrame(() => { if (typeof VD !== 'undefined' && VD.refresh) VD.refresh(true); if (typeof drawDetect === 'function') drawDetect(); if (!open && typeof renderStats === 'function') renderStats(); });
 }

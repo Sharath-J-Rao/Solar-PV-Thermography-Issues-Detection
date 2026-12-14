@@ -292,4 +292,136 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         from ..retention import cleanup_managed_artifacts
         return cleanup_managed_artifacts(app_home, store)
 
+    @router.get("/api/v1/system/endpoints")
+    def list_api_endpoints(request: Request) -> dict[str, Any]:
+        """Return a structured catalog of all HTTP API endpoints for external app integration."""
+        from ..auth import required_role_for_request
+
+        spec = request.app.openapi()
+        paths = spec.get("paths") or {}
+        items: list[dict[str, Any]] = []
+        for path, ops in paths.items():
+            if not str(path).startswith("/api/") or not isinstance(ops, dict):
+                continue
+            methods = sorted(
+                m.upper() for m in ops.keys()
+                if m.lower() in {"get", "post", "put", "patch", "delete"}
+            )
+            first_op = ops.get(methods[0].lower(), {}) if methods else {}
+            summary = str(first_op.get("summary") or first_op.get("description") or "").splitlines()[0].strip()
+            tags = list(first_op.get("tags") or [])
+            role = required_role_for_request(methods[0] if methods else "GET", str(path))
+            items.append({
+                "methods": methods,
+                "path": str(path),
+                "name": str(first_op.get("operationId") or ""),
+                "summary": summary,
+                "tags": tags,
+                "required_role": role,
+            })
+        items.sort(key=lambda r: (r["path"], ",".join(r["methods"])))
+        return {
+            "count": len(items),
+            "base_url": str(request.base_url).rstrip("/"),
+            "openapi_url": "/openapi.json",
+            "docs_url": "/docs",
+            "endpoints": items,
+        }
+
+    @router.post("/api/v1/system/mcp/verify")
+    def verify_mcp_server(request: Request) -> dict[str, Any]:
+        """Verify the local MCP server SDK and tool registration end-to-end."""
+        if deploy_mode != "desktop":
+            raise HTTPException(status_code=403, detail="MCP verification is only available in local desktop mode.")
+        import importlib.util
+        if importlib.util.find_spec("mcp") is None:
+            raise HTTPException(status_code=503, detail="MCP Python SDK is not installed in this environment.")
+        try:
+            from ..mcp_server import JSONLAuditLog, SolarPVApiClient, SolarPVMCPService, create_mcp_server
+            base_url = str(request.base_url).rstrip("/")
+            mcp_api_url = base_url if any(h in base_url for h in ("127.0.0.1", "localhost", "[::1]", "https://")) else "http://127.0.0.1:8765"
+            audit = JSONLAuditLog(app_home=app_home)
+            server = create_mcp_server(SolarPVMCPService(SolarPVApiClient(api_url=mcp_api_url, audit=audit)))
+            tool_manager = getattr(server, "_tool_manager", None)
+            tools = list(getattr(tool_manager, "_tools", {}).keys()) if tool_manager is not None else []
+            return {
+                "ok": True,
+                "server_name": getattr(server, "name", "solarpv"),
+                "tools_count": len(tools),
+                "tools": sorted(tools),
+                "api_url": mcp_api_url,
+            }
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"MCP server verification failed: {exc}") from exc
+
+    @router.post("/api/v1/system/mcp/auto-configure")
+    def auto_configure_mcp_hosts(request: Request, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Safely merge the SolarPV MCP server entry into detected local MCP host configs."""
+        if deploy_mode != "desktop":
+            raise HTTPException(status_code=403, detail="MCP host auto-configuration is only available in local desktop mode.")
+        import importlib.util
+        if importlib.util.find_spec("mcp") is None:
+            raise HTTPException(status_code=503, detail="Install the MCP SDK first before configuring an MCP host.")
+
+        base_url = str(request.base_url).rstrip("/")
+        mcp_api_url = base_url if any(h in base_url for h in ("127.0.0.1", "localhost", "[::1]", "https://")) else "http://127.0.0.1:8765"
+        server_entry = {
+            "command": sys.executable,
+            "args": ["-m", "thermoai.mcp_server"],
+            "env": {
+                "DRONETHERMO_DATA": str(app_home),
+                "SOLARPV_MCP_API_URL": mcp_api_url,
+            },
+        }
+        home_dir = Path.home()
+        candidates: list[tuple[str, Path]] = [
+            ("antigravity", home_dir / ".gemini" / "antigravity" / "mcp_config.json"),
+            ("cursor", home_dir / ".cursor" / "mcp.json"),
+        ]
+        if os.name == "nt":
+            appdata = os.environ.get("APPDATA")
+            if appdata:
+                candidates.append(("claude_desktop", Path(appdata) / "Claude" / "claude_desktop_config.json"))
+        elif sys.platform == "darwin":
+            candidates.append(("claude_desktop", home_dir / "Library" / "Application Support" / "Claude" / "claude_desktop_config.json"))
+        else:
+            candidates.append(("claude_desktop", home_dir / ".config" / "Claude" / "claude_desktop_config.json"))
+
+        requested_targets = set((payload or {}).get("targets") or [])
+        create_missing = bool((payload or {}).get("create_missing", False))
+        configured_hosts: list[dict[str, str]] = []
+        skipped_hosts: list[dict[str, str]] = []
+
+        for host_name, cfg_path in candidates:
+            if requested_targets and host_name not in requested_targets:
+                continue
+            if not cfg_path.parent.is_dir():
+                if create_missing and requested_targets:
+                    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+                else:
+                    skipped_hosts.append({"host": host_name, "path": str(cfg_path), "reason": "host directory not found"})
+                    continue
+            try:
+                existing: dict[str, Any] = {}
+                if cfg_path.exists():
+                    existing = json.loads(cfg_path.read_text(encoding="utf-8") or "{}")
+                if not isinstance(existing, dict):
+                    existing = {}
+                servers = existing.get("mcpServers")
+                if not isinstance(servers, dict):
+                    servers = {}
+                servers["solarpv"] = server_entry
+                existing["mcpServers"] = servers
+                cfg_path.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
+                configured_hosts.append({"host": host_name, "path": str(cfg_path)})
+            except Exception as exc:
+                skipped_hosts.append({"host": host_name, "path": str(cfg_path), "reason": str(exc)})
+
+        return {
+            "ok": bool(configured_hosts),
+            "configured": configured_hosts,
+            "skipped": skipped_hosts,
+            "server_entry": {"mcpServers": {"solarpv": server_entry}},
+        }
+
     return router
