@@ -930,6 +930,14 @@ def build_router(upload_root: str | Path) -> APIRouter:
                         with rasterio.open(temporary) as raster:
                             if raster.width <= 0 or raster.height <= 0 or raster.count <= 0:
                                 raise ValueError("invalid raster dimensions or band count")
+                            if raster.driver != "GTiff":
+                                raise ValueError("Uploaded raster must use the GeoTIFF driver")
+                            if not all(math.isfinite(value) for value in tuple(raster.transform)[:6]):
+                                raise ValueError("Raster affine transform contains non-finite values")
+                            if raster.crs and raster.transform.is_degenerate:
+                                raise ValueError("Georeferenced raster has a non-invertible transform")
+                            if raster.crs:
+                                raster.crs.to_wkt()
                             cog_required = (
                                 _estimate_cog_output_bytes(raster, total)
                                 + max(_ASSEMBLY_SAFETY_MIN_BYTES, int(total * 0.05))
