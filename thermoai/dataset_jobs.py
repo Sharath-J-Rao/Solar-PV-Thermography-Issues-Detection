@@ -55,6 +55,22 @@ class DatasetJobService:
             reject_linked_path_components(self.allowed_root, raw, label=key)
             resolve_within_root(self.allowed_root, raw, label=key,
                                 must_exist=(key != "out_dir"))
+        # Validate derived technology and grayscale output buckets too; a child
+        # symlink must not redirect hosted writes outside SOLARPV_DATA_ROOT.
+        output = Path(str(payload["out_dir"])).expanduser()
+        if folder:
+            buckets = ("poly", "thin_film", "other")
+            derived = [output / bucket for bucket in buckets]
+            if payload.get("create_grayscale_mirror"):
+                derived.extend(output / "gray scale" / bucket for bucket in buckets)
+        else:
+            bucket = module_type_folder_name(str(payload.get("module_type") or "other"))
+            derived = [output / bucket]
+            if payload.get("create_grayscale_mirror"):
+                derived.append(output / "gray scale" / bucket)
+        for path in derived:
+            reject_linked_path_components(self.allowed_root, path, label="Make Data output bucket")
+            resolve_within_root(self.allowed_root, path, label="Make Data output bucket")
 
     def start(self, request: MakeDatasetRequest | MakeDatasetFolderRequest, *, folder: bool) -> dict[str, Any]:
         """Atomically claim the local worker slot and persist the request before dispatch."""
