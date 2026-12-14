@@ -1149,7 +1149,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                     "phase": item.get("phase"), "message": item.get("message"), "progress": progress,
                     "error": error, "updated_at": item.get("updated_at")}
         if name == "list_detections":
-            job = store.get_raw_job_result(str(arguments.get("job_id", "")))
+            job = store.get_job_status(str(arguments.get("job_id", "")))
             if not job or job.get("kind") != "inference" or job.get("status") != "completed" or not job.get("run_id"):
                 raise ValueError("Completed inference job not found.")
             limit = min(100, max(1, int(arguments.get("limit", 100))))
@@ -1194,7 +1194,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             from .config import canonical_class_entries
 
             job_id = str(arguments.get("job_id") or "").strip()
-            job = store.get_job_summary(job_id)
+            job = store.get_job_status(job_id)
             if not job or job.get("kind") != "inference" or job.get("status") != "completed" or not job.get("run_id"):
                 raise ValueError("VLM pattern analysis requires a completed inference job.")
             detection_ids = arguments.get("detection_ids")
@@ -1356,7 +1356,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
 
         if name == "reclassify_detection":
             job_id, detection_id = str(arguments.get("job_id", "")), str(arguments.get("detection_id", ""))
-            job = store.get_job_summary(job_id)
+            job = store.get_job_status(job_id)
             context = store.get_detection_inference_context(detection_id)
             if not job or job.get("kind") != "inference" or job.get("status") != "completed" or not context or context["job_id"] != job_id:
                 raise ValueError("Detection does not belong to this inference job.")
@@ -1381,7 +1381,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             from .vlm_review import VLMReviewError
 
             job_id = str(arguments.get("job_id") or "").strip()
-            job = store.get_job_summary(job_id)
+            job = store.get_job_status(job_id)
             if not job or job.get("kind") != "inference" or job.get("status") != "completed" or not job.get("run_id"):
                 raise ValueError("Saving a visual pattern requires a completed inference job.")
             raw_ids = arguments.get("detection_ids")
@@ -1415,7 +1415,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             from .vlm_review import VLMReviewError
 
             job_id = str(arguments.get("job_id") or "").strip()
-            job = store.get_job_summary(job_id)
+            job = store.get_job_status(job_id)
             if not job or job.get("kind") != "inference" or job.get("status") != "completed" or not job.get("run_id"):
                 raise ValueError("Batch reclassification requires a completed inference job.")
             if not conversation_id:
@@ -1453,7 +1453,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                     "Operator-approved VLM pattern reclassification"),
             )
         if name == "remove_detection":
-            job = store.get_job_summary(str(arguments.get("job_id", "")))
+            job = store.get_job_status(str(arguments.get("job_id", "")))
             detection_id = str(arguments.get("detection_id", ""))
             context = store.get_detection_inference_context(detection_id)
             if not job or job.get("kind") != "inference" or job.get("status") != "completed" or not context or context["job_id"] != str(arguments.get("job_id", "")):
@@ -1461,7 +1461,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             return store.set_detection_excluded(detection_id, True)
         if name == "add_detection":
             job_id = str(arguments.get("job_id", ""))
-            job = store.get_job_summary(job_id)
+            job = store.get_job_status(job_id)
             if not job or job.get("kind") != "inference" or job.get("status") != "completed":
                 raise ValueError("Completed inference job not found.")
             raw_asset = str(arguments.get("asset_path") or "").strip()
