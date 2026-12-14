@@ -1,0 +1,8 @@
+# Full CPU application, including training and localization.
+# Use with docker-compose.yml; no NVIDIA runtime required.
+services:
+  solarpv:
+    build:
+      args:
+        SOLARPV_EXTRAS: raster,image,inference,mcp,vector,training,localization
+        SOLARPV_TORCH_CHANNEL: cpu
