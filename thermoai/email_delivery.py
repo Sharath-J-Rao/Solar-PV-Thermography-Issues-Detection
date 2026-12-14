@@ -166,7 +166,8 @@ def send(payload: bytes | None, job_id: str, key: str) -> None:
     if payload:
         msg.add_attachment(payload, maintype="application", subtype="geo+json", filename="detections.geojson")
     context = ssl.create_default_context()
-    with (smtplib.SMTP_SSL(host, port, timeout=20, context=context) if security == "ssl" else smtplib.SMTP(host, port, timeout=20)) as smtp:
+    smtp = smtplib.SMTP_SSL(host, port, timeout=20, context=context) if security == "ssl" else smtplib.SMTP(host, port, timeout=20)
+    try:
         if security == "starttls":
             smtp.starttls(context=context)
         if mode == "gmail" and gmail_oauth_configured():
@@ -182,6 +183,12 @@ def send(payload: bytes | None, job_id: str, key: str) -> None:
             raise UncertainDeliveryError("SMTP outcome unknown") from exc
         if refused:
             raise PartialDeliveryError("Some recipients were refused")
+    finally:
+        # A failed QUIT after accepted DATA must not trigger another delivery.
+        try:
+            smtp.close()
+        except OSError:
+            pass
 
 
 def process_one(home: Path) -> None:
