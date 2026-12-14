@@ -2,6 +2,11 @@
 setlocal EnableExtensions DisableDelayedExpansion
 rem Match UTF-8 path files emitted by the PowerShell helpers.
 chcp 65001 >nul
+if "%SOLARPV_INSTALL_LOCK_HELD%"=="1" goto :installer_locked
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0Run_Installer_Locked.ps1" -Installer "%~f0"
+exit /b %errorlevel%
+:installer_locked
+set "SOLARPV_INSTALL_LOCK_HELD="
 title Install Solar PV ONNX DirectML Runtime v2.1.10.73
 for %%I in ("%~dp0.") do set "APP_ROOT=%%~fI"
 cd /d "%APP_ROOT%"
