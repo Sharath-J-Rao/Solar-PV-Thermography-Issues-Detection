@@ -3108,7 +3108,7 @@ async function refreshPreviousDetectionJobs() {
 }
 async function reopenDetection() {
   if (D.running || D.pageBusy) return;
-  if (hasPendingDetectionEdits()) { toast('Save pending review edits before opening another run.', 'warn'); return; }
+  if (D.dirty || hasPendingDetectionEdits()) { toast('Save pending review edits before opening another run.', 'warn'); return; }
   const id = $('previousDetectionJob').value.trim();
   if (!id) { toast('Select a completed inference run first.', 'warn'); return; }
   if (!id || !id.trim()) return;
