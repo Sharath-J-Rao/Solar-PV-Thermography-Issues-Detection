@@ -1032,13 +1032,23 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
     <h2>Hosted Docker Server <span class="sp" id="dockerHostBadge">Checking…</span></h2>
     <p class="hint">Launch the production hosted Docker container directly from this UI with zero command-line setup. Automatically generates <code>.env</code>, <code>SOLARPV_API_TOKEN</code>, and <code>SOLARPV_ALLOWED_HOSTS</code> on first start.</p>
     <div id="dockerHostStatus" class="hint" style="margin-bottom:10px" aria-live="polite">Checking local Docker status…</div>
+    <div class="grid2" style="margin-bottom:10px">
+      <div><label for="dockerPortInput" style="margin-top:0">Port</label><input id="dockerPortInput" type="number" min="1" max="65535" value="8000"></div>
+      <div><label for="dockerBindSelect" style="margin-top:0">Bind address</label><select id="dockerBindSelect"><option value="127.0.0.1">127.0.0.1 (This PC only / reverse proxy)</option><option value="0.0.0.0">0.0.0.0 (LAN / external interfaces)</option></select></div>
+      <div><label for="dockerAllowedHostsInput" style="margin-top:4px">Allowed hosts (comma-separated)</label><input id="dockerAllowedHostsInput" type="text" placeholder="localhost,127.0.0.1"></div>
+      <div><label for="dockerDomainInput" style="margin-top:4px">HTTPS Domain (optional, enables Caddy TLS)</label><input id="dockerDomainInput" type="text" placeholder="solar.example.com"></div>
+    </div>
     <div class="row" style="gap:8px;flex-wrap:wrap">
+      <button class="btn sm" type="button" id="btnSaveDockerConfig" onclick="saveHostedDockerConfig()">Save Hosting Config</button>
       <button class="btn primary sm" type="button" id="btnStartDockerHost" onclick="startHostedDocker()">Start Hosted Docker</button>
       <button class="btn sm" type="button" id="btnStopDockerHost" onclick="stopHostedDocker()">Stop Hosted Docker</button>
+      <button class="btn sm" type="button" id="btnPreflightDockerHost" onclick="runHostedDockerPreflight()">Run Preflight</button>
+      <button class="btn sm" type="button" id="btnLogsDockerHost" onclick="viewHostedDockerLogs()">View Logs</button>
       <button class="btn ghost sm" type="button" onclick="loadDockerHostStatus()">Refresh</button>
       <a class="btn sm" id="btnOpenDockerHost" href="http://127.0.0.1:8000" target="_blank" rel="noopener" hidden>Open Hosted UI</a>
       <button class="btn sm" type="button" id="btnCopyDockerToken" onclick="copyDockerHostToken()" hidden>Copy API Token</button>
     </div>
+    <pre id="dockerOutputBox" class="mono" hidden style="margin-top:10px;max-height:220px;overflow:auto;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);font-size:11.5px;white-space:pre-wrap"></pre>
   </div>
   <div id="settingsRoot"><div class="hint">Loading settings…</div></div>
   </div>
@@ -5330,6 +5340,10 @@ async function loadDockerHostStatus() {
   try {
     const res = await api('/api/v1/system/docker-host');
     cachedDockerToken = res.token || '';
+    if ($('dockerPortInput') && res.port && document.activeElement !== $('dockerPortInput')) $('dockerPortInput').value = res.port;
+    if ($('dockerBindSelect') && res.bind_address && document.activeElement !== $('dockerBindSelect')) $('dockerBindSelect').value = res.bind_address;
+    if ($('dockerAllowedHostsInput') && res.allowed_hosts != null && document.activeElement !== $('dockerAllowedHostsInput')) $('dockerAllowedHostsInput').value = res.allowed_hosts;
+    if ($('dockerDomainInput') && res.domain != null && document.activeElement !== $('dockerDomainInput')) $('dockerDomainInput').value = res.domain;
     if (!res.available) {
       badge.textContent = 'Unavailable';
       statusEl.textContent = res.detail || 'Docker CLI not detected on this machine.';
@@ -5384,6 +5398,35 @@ async function stopHostedDocker() {
 function copyDockerHostToken() {
   if (!cachedDockerToken) { toast('No SOLARPV_API_TOKEN generated yet.', 'warn'); return; }
   navigator.clipboard.writeText(cachedDockerToken).then(() => toast('Copied SOLARPV_API_TOKEN to clipboard.', 'ok'));
+}
+async function saveHostedDockerConfig() {
+  const payload = {
+    port: ($('dockerPortInput') && $('dockerPortInput').value) || '8000',
+    bind_address: ($('dockerBindSelect') && $('dockerBindSelect').value) || '127.0.0.1',
+    allowed_hosts: ($('dockerAllowedHostsInput') && $('dockerAllowedHostsInput').value) || 'localhost,127.0.0.1',
+    domain: ($('dockerDomainInput') && $('dockerDomainInput').value.trim()) || '',
+  };
+  try {
+    const res = await withBusy($('btnSaveDockerConfig'), 'Saving…', () => post('/api/v1/system/docker-host/config', payload));
+    if (res.token) cachedDockerToken = res.token;
+    toast('Saved hosted Docker config to .env.', 'ok');
+    await loadDockerHostStatus();
+  } catch (e) { toast('Could not save hosting config: ' + e.message, 'err'); }
+}
+async function runHostedDockerPreflight() {
+  const box = $('dockerOutputBox');
+  try {
+    const res = await withBusy($('btnPreflightDockerHost'), 'Checking…', () => post('/api/v1/system/docker-host/preflight', {}));
+    if (box) { box.hidden = false; box.textContent = res.output || '(no output)'; }
+    toast(res.ok ? 'Hosting preflight passed.' : 'Hosting preflight reported warnings/errors.', res.ok ? 'ok' : 'warn');
+  } catch (e) { toast('Preflight failed: ' + e.message, 'err'); }
+}
+async function viewHostedDockerLogs() {
+  const box = $('dockerOutputBox');
+  try {
+    const res = await withBusy($('btnLogsDockerHost'), 'Loading…', () => api('/api/v1/system/docker-host/logs?tail=120'));
+    if (box) { box.hidden = false; box.textContent = res.logs || '(no logs yet)'; }
+  } catch (e) { toast('Could not load Docker logs: ' + e.message, 'err'); }
 }
 let setupPollTimer = null;
 async function loadSetupComponents() {

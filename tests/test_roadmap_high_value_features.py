@@ -440,8 +440,29 @@ def test_ui_setup_components_and_docker_host_endpoints(tmp_path, monkeypatch):
 
     docker_resp = client.get("/api/v1/system/docker-host")
     assert docker_resp.status_code == 200
-    assert "available" in docker_resp.json()
+    d_data = docker_resp.json()
+    assert "available" in d_data
+    assert "port" in d_data
+    assert "bind_address" in d_data
+    assert "allowed_hosts" in d_data
+
+    bad_cfg = client.post("/api/v1/system/docker-host/config", json={"port": 99999})
+    assert bad_cfg.status_code == 422
 
     html = client.get("/").text
-    for token in ("setupComponentsCard", "dockerHostCard", "loadSetupComponents", "installSetupComponent", "startHostedDocker", "stopHostedDocker"):
+    for token in (
+        "setupComponentsCard",
+        "dockerHostCard",
+        "loadSetupComponents",
+        "installSetupComponent",
+        "startHostedDocker",
+        "stopHostedDocker",
+        "saveHostedDockerConfig",
+        "runHostedDockerPreflight",
+        "viewHostedDockerLogs",
+        "dockerPortInput",
+        "dockerBindSelect",
+        "dockerAllowedHostsInput",
+        "dockerDomainInput",
+    ):
         assert token in html

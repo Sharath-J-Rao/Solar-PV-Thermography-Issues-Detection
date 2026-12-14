@@ -465,7 +465,25 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
             env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         return env_path, parsed
 
-    def _docker_compose_files() -> list[str]:
+    def _write_env_updates(updates: dict[str, str]) -> dict[str, str]:
+        env_path, _ = _ensure_hosted_docker_env()
+        lines = env_path.read_text(encoding="utf-8").splitlines()
+        remaining = dict(updates)
+        new_lines: list[str] = []
+        for line in lines:
+            stripped = line.strip()
+            if stripped and not stripped.startswith("#") and "=" in stripped:
+                key = stripped.split("=", 1)[0].strip()
+                if key in remaining:
+                    new_lines.append(f"{key}={remaining.pop(key)}")
+                    continue
+            new_lines.append(line)
+        for key, val in remaining.items():
+            new_lines.append(f"{key}={val}")
+        env_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+        return _parse_env_file(env_path)
+
+    def _docker_compose_files(parsed_env: dict[str, str] | None = None) -> list[str]:
         import shutil
         import subprocess
         files = ["-f", "docker-compose.yml"]
@@ -480,6 +498,10 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
                     files.extend(["-f", "docker-compose.gpu.yml"])
             except Exception:
                 pass
+        https_compose = repo_root / "docker-compose.https.yml"
+        domain = (parsed_env or {}).get("SOLARPV_DOMAIN", "").strip()
+        if domain and https_compose.is_file():
+            files.extend(["-f", "docker-compose.https.yml"])
         return files
 
     @router.get("/api/v1/system/docker-host")
@@ -489,17 +511,20 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
             raise HTTPException(status_code=403, detail="Docker host launcher is only available in local desktop mode.")
         import shutil
         import subprocess
-        compose_path = repo_root / "docker-compose.yml"
-        if not compose_path.is_file():
-            return {"available": False, "engine_running": False, "running": False, "detail": "docker-compose.yml not found.", **docker_op_state}
-        docker_bin = shutil.which("docker")
-        if not docker_bin:
-            return {"available": False, "engine_running": False, "running": False, "detail": "Docker Desktop / CLI is not installed on PATH.", **docker_op_state}
         env_path = repo_root / ".env"
         parsed = _parse_env_file(env_path)
         port = parsed.get("PORT") or "8000"
+        bind_address = parsed.get("SOLARPV_BIND_ADDRESS") or "127.0.0.1"
+        allowed_hosts = parsed.get("SOLARPV_ALLOWED_HOSTS") or "localhost,127.0.0.1"
+        domain = parsed.get("SOLARPV_DOMAIN", "")
         token = parsed.get("SOLARPV_API_TOKEN", "")
-        url = f"http://127.0.0.1:{port}"
+        url = f"https://{domain}" if domain else f"http://127.0.0.1:{port}"
+        compose_path = repo_root / "docker-compose.yml"
+        if not compose_path.is_file():
+            return {"available": False, "engine_running": False, "running": False, "port": port, "bind_address": bind_address, "allowed_hosts": allowed_hosts, "domain": domain, "url": url, "token": token, "detail": "docker-compose.yml not found.", **docker_op_state}
+        docker_bin = shutil.which("docker")
+        if not docker_bin:
+            return {"available": False, "engine_running": False, "running": False, "port": port, "bind_address": bind_address, "allowed_hosts": allowed_hosts, "domain": domain, "url": url, "token": token, "detail": "Docker Desktop / CLI is not installed on PATH.", **docker_op_state}
         try:
             info = subprocess.run([docker_bin, "info"], cwd=str(repo_root), capture_output=True, text=True, timeout=6)
             engine_running = info.returncode == 0
@@ -519,11 +544,90 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
             "available": True,
             "engine_running": engine_running,
             "running": running,
-            "env_ready": len(token) >= 32 and bool(parsed.get("SOLARPV_ALLOWED_HOSTS")),
+            "env_ready": len(token) >= 32 and bool(allowed_hosts),
             "url": url,
             "token": token,
+            "port": port,
+            "bind_address": bind_address,
+            "allowed_hosts": allowed_hosts,
+            "domain": domain,
             **docker_op_state,
         }
+
+    @router.post("/api/v1/system/docker-host/config")
+    def save_docker_host_config(payload: dict[str, Any]) -> dict[str, Any]:
+        """Save hosted Docker networking/domain settings into .env."""
+        if deploy_mode != "desktop":
+            raise HTTPException(status_code=403, detail="Docker host config is only available in local desktop mode.")
+        import ipaddress
+        port_raw = str(payload.get("port", "8000")).strip()
+        try:
+            port_num = int(port_raw)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="Port must be an integer between 1 and 65535.") from exc
+        if not 1 <= port_num <= 65535:
+            raise HTTPException(status_code=422, detail="Port must be between 1 and 65535.")
+        bind_addr = str(payload.get("bind_address", "127.0.0.1")).strip() or "127.0.0.1"
+        try:
+            ipaddress.ip_address(bind_addr)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="Bind address must be a valid IPv4/IPv6 address (e.g. 127.0.0.1 or 0.0.0.0).") from exc
+        allowed_hosts = ",".join(h.strip() for h in str(payload.get("allowed_hosts", "localhost,127.0.0.1")).split(",") if h.strip())
+        if not allowed_hosts:
+            raise HTTPException(status_code=422, detail="Allowed hosts cannot be empty (e.g. localhost,127.0.0.1).")
+        domain = str(payload.get("domain", "")).strip()
+        if any(c in domain for c in (" ", "/", ":", "\n", "\r")):
+            raise HTTPException(status_code=422, detail="Domain must be a bare hostname without protocol or port.")
+        parsed = _write_env_updates({
+            "PORT": str(port_num),
+            "SOLARPV_BIND_ADDRESS": bind_addr,
+            "SOLARPV_ALLOWED_HOSTS": allowed_hosts,
+            "SOLARPV_DOMAIN": domain,
+        })
+        return {
+            "ok": True,
+            "port": parsed.get("PORT", str(port_num)),
+            "bind_address": parsed.get("SOLARPV_BIND_ADDRESS", bind_addr),
+            "allowed_hosts": parsed.get("SOLARPV_ALLOWED_HOSTS", allowed_hosts),
+            "domain": parsed.get("SOLARPV_DOMAIN", domain),
+            "token": parsed.get("SOLARPV_API_TOKEN", ""),
+        }
+
+    @router.post("/api/v1/system/docker-host/preflight")
+    def run_docker_host_preflight() -> dict[str, Any]:
+        """Run deployment_preflight.py against the current .env configuration."""
+        if deploy_mode != "desktop":
+            raise HTTPException(status_code=403, detail="Hosting preflight is only available in local desktop mode.")
+        import subprocess
+        script = repo_root / "deployment_preflight.py"
+        if not script.is_file():
+            raise HTTPException(status_code=404, detail="deployment_preflight.py not found.")
+        _, parsed = _ensure_hosted_docker_env()
+        env = os.environ.copy()
+        env.update(parsed)
+        env["SOLARPV_DEPLOY_MODE"] = "hosted"
+        env.setdefault("SOLARPV_DATA_ROOT", str(app_home))
+        proc = subprocess.run([sys.executable, str(script)], cwd=str(repo_root), env=env, capture_output=True, text=True, timeout=30)
+        output = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+        return {"ok": proc.returncode == 0, "exit_code": proc.returncode, "output": output.strip() or "(no output)"}
+
+    @router.get("/api/v1/system/docker-host/logs")
+    def get_docker_host_logs(tail: int = 120) -> dict[str, Any]:
+        """Return recent logs from the hosted Docker container."""
+        if deploy_mode != "desktop":
+            raise HTTPException(status_code=403, detail="Docker logs are only available in local desktop mode.")
+        import shutil
+        import subprocess
+        docker_bin = shutil.which("docker")
+        if not docker_bin:
+            raise HTTPException(status_code=503, detail="Docker CLI was not found on PATH.")
+        safe_tail = max(10, min(500, int(tail)))
+        proc = subprocess.run(
+            [docker_bin, "compose", "logs", "--tail", str(safe_tail), "--no-color"],
+            cwd=str(repo_root), capture_output=True, text=True, timeout=15,
+        )
+        output = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+        return {"ok": proc.returncode == 0, "logs": output.strip() or "(no container logs yet)"}
 
     @router.post("/api/v1/system/docker-host/start")
     def start_docker_host() -> dict[str, Any]:
@@ -543,7 +647,7 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         if info.returncode != 0:
             raise HTTPException(status_code=503, detail="Docker Desktop engine is not running. Open Docker Desktop first, then click Start Hosted Docker.")
 
-        compose_args = _docker_compose_files()
+        compose_args = _docker_compose_files(parsed)
         docker_op_state.update({"busy": True, "phase": "starting", "error": "", "message": "Building and starting Docker container…"})
 
         def _worker() -> None:
