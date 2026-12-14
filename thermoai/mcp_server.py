@@ -548,6 +548,26 @@ class SolarPVMCPService:
         return {"job_id": job_id, "items": items, "total_count": page.get("total_count"),
                 "next_cursor": page.get("next_cursor"), "has_more": bool(page.get("has_more"))}
 
+    def analyze_review_crops(self, job_id: str, detection_ids: list[str], instruction: str,
+                             *, confirmed: bool, pattern_id: str | None = None) -> dict[str, Any]:
+        """Analyze only explicitly selected detection crops using the shared VLM service."""
+        if confirmed is not True:
+            raise PermissionError("VLM crop sharing requires explicit approval.")
+        job_id = _safe_id(job_id, "job_id")
+        if not 1 <= len(detection_ids) <= 100 or len(set(detection_ids)) != len(detection_ids):
+            raise ValueError("Select 1–100 unique detection IDs.")
+        payload = {"confirmed": True, "job_id": job_id,
+                   "detection_ids": [_safe_id(item, "detection_id") for item in detection_ids],
+                   "instruction": _bounded_text(instruction, "instruction", 2000)}
+        if pattern_id is not None:
+            payload["pattern_id"] = _safe_id(pattern_id, "pattern_id")
+        result = self.client.request("POST", "/api/v1/train/ai/review/analyze",
+                                     payload=payload, tool="analyze_review_crops",
+                                     resource_id=job_id, sensitive=True)
+        if not isinstance(result, dict):
+            raise MCPServiceError("Invalid VLM review response.")
+        return _sanitize_mcp_value(result)
+
     def copilot_chat(self, message: str, *, conversation_id: str | None = None) -> dict[str, Any]:
         """Send one user turn to the API Co-Pilot; all mutations remain staged for approval."""
         message = _bounded_text(message, "message", 2000)
@@ -910,6 +930,22 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
     def solarpv_get_inference_summary(job_id: str) -> dict[str, Any]:
         """Read a compact inference result summary without detections or imagery."""
         return service.get_inference_summary(job_id)
+
+    @server.tool()
+    async def solarpv_analyze_review_crops(ctx: Context, job_id: str, detection_ids: list[str],
+                                          instruction: str, pattern_id: str | None = None) -> dict[str, Any]:
+        """Analyze selected detection crops after user approval; does not modify detections."""
+        safe_job = _safe_id(job_id, "job_id")
+        if not 1 <= len(detection_ids) <= 100 or len(set(detection_ids)) != len(detection_ids):
+            raise ValueError("Select 1–100 unique detection IDs.")
+        for item in detection_ids:
+            _safe_id(item, "detection_id")
+        _bounded_text(instruction, "instruction", 2000)
+        if not await _approved(ctx, f"Send {len(detection_ids)} selected detection crops from job {safe_job} to the configured VLM provider for analysis? No detections will be changed."):
+            _record_declined("analyze_review_crops", safe_job)
+            return {"status": "cancelled", "message": "Crop sharing was not approved."}
+        return service.analyze_review_crops(safe_job, detection_ids, instruction,
+                                            confirmed=True, pattern_id=pattern_id)
 
     @server.tool()
     def solarpv_list_detections(job_id: str, limit: int = 100,
