@@ -505,7 +505,37 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         return files
 
     docker_probe_cache: dict[str, Any] = {"ts": 0.0, "engine_running": False, "running": False}
-    tunnel_state: dict[str, Any] = {"active": False, "url": "", "error": "", "proc": None}
+    tunnel_state: dict[str, Any] = {"active": False, "url": "", "error": "", "proc": None, "installing": False}
+
+    def _find_cloudflared() -> str | None:
+        import shutil
+        on_path = shutil.which("cloudflared")
+        if on_path:
+            return on_path
+        local_bin = app_home / "bin" / ("cloudflared.exe" if os.name == "nt" else "cloudflared")
+        return str(local_bin) if local_bin.is_file() else None
+
+    def _detect_lan_ip() -> str:
+        import socket
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.connect(("8.8.8.8", 80))
+            ip = sock.getsockname()[0]
+            if ip and not ip.startswith("127."):
+                return str(ip)
+        except OSError:
+            pass
+        finally:
+            sock.close()
+        return ""
+
+    def _disk_stats() -> tuple[float | None, float | None]:
+        import shutil
+        try:
+            usage = shutil.disk_usage(app_home)
+            return round(usage.free / (1024 ** 3), 1), round(usage.total / (1024 ** 3), 1)
+        except OSError:
+            return None, None
 
     @router.get("/api/v1/system/docker-host")
     def get_docker_host_status(refresh: bool = False) -> dict[str, Any]:
@@ -523,18 +553,22 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         domain = parsed.get("SOLARPV_DOMAIN", "")
         token = parsed.get("SOLARPV_API_TOKEN", "")
         url = f"https://{domain}" if domain else f"http://127.0.0.1:{port}"
+        lan_ip = _detect_lan_ip()
+        lan_url = f"http://{lan_ip}:{port}" if lan_ip else ""
+        disk_free_gb, disk_total_gb = _disk_stats()
         tunnel_info = {
-            "available": bool(shutil.which("cloudflared")),
+            "available": bool(_find_cloudflared()),
+            "installing": bool(tunnel_state["installing"]),
             "active": bool(tunnel_state["active"] and tunnel_state["proc"] is not None and tunnel_state["proc"].poll() is None),
             "url": tunnel_state["url"] if (tunnel_state["proc"] is not None and tunnel_state["proc"].poll() is None) else "",
             "error": tunnel_state["error"],
         }
         compose_path = repo_root / "docker-compose.yml"
         if not compose_path.is_file():
-            return {"available": False, "engine_running": False, "running": False, "port": port, "bind_address": bind_address, "allowed_hosts": allowed_hosts, "domain": domain, "url": url, "token": token, "tunnel": tunnel_info, "detail": "docker-compose.yml not found.", **docker_op_state}
+            return {"available": False, "engine_running": False, "running": False, "port": port, "bind_address": bind_address, "allowed_hosts": allowed_hosts, "domain": domain, "url": url, "lan_ip": lan_ip, "lan_url": lan_url, "disk_free_gb": disk_free_gb, "disk_total_gb": disk_total_gb, "token": token, "tunnel": tunnel_info, "detail": "docker-compose.yml not found.", **docker_op_state}
         docker_bin = shutil.which("docker")
         if not docker_bin:
-            return {"available": False, "engine_running": False, "running": False, "port": port, "bind_address": bind_address, "allowed_hosts": allowed_hosts, "domain": domain, "url": url, "token": token, "tunnel": tunnel_info, "detail": "Docker Desktop / CLI is not installed on PATH.", **docker_op_state}
+            return {"available": False, "engine_running": False, "running": False, "port": port, "bind_address": bind_address, "allowed_hosts": allowed_hosts, "domain": domain, "url": url, "lan_ip": lan_ip, "lan_url": lan_url, "disk_free_gb": disk_free_gb, "disk_total_gb": disk_total_gb, "token": token, "tunnel": tunnel_info, "detail": "Docker Desktop / CLI is not installed on PATH.", **docker_op_state}
 
         now = time.monotonic()
         if refresh or docker_op_state["busy"] or (now - docker_probe_cache["ts"] > 15.0):
@@ -560,6 +594,10 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
             "running": bool(docker_probe_cache["running"]),
             "env_ready": len(token) >= 32 and bool(allowed_hosts),
             "url": url,
+            "lan_ip": lan_ip,
+            "lan_url": lan_url,
+            "disk_free_gb": disk_free_gb,
+            "disk_total_gb": disk_total_gb,
             "token": token,
             "port": port,
             "bind_address": bind_address,
@@ -864,19 +902,63 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         threading.Thread(target=_worker, name=f"solarpv-setup-{component_id}", daemon=True).start()
         return {"ok": True, "started": True, **setup_op_state}
 
+    @router.post("/api/v1/system/docker-host/rotate-token")
+    def rotate_docker_host_token() -> dict[str, Any]:
+        """Generate and save a fresh 48-char SOLARPV_API_TOKEN in .env."""
+        if deploy_mode != "desktop":
+            raise HTTPException(status_code=403, detail="Token rotation is only available in local desktop mode.")
+        import secrets
+        new_token = secrets.token_hex(24)
+        _write_env_updates({"SOLARPV_API_TOKEN": new_token})
+        return {"ok": True, "token": new_token, "message": "Generated a new SOLARPV_API_TOKEN. Restart Hosted Docker to apply it to running containers."}
+
+    @router.post("/api/v1/system/docker-host/tunnel/install")
+    def install_docker_tunnel_cli() -> dict[str, Any]:
+        """Download cloudflared into app_home/bin in the background for one-click Quick Tunnels."""
+        if deploy_mode != "desktop":
+            raise HTTPException(status_code=403, detail="cloudflared installation is only available in local desktop mode.")
+        if _find_cloudflared():
+            return {"ok": True, "installed": True, "message": "cloudflared is already available."}
+        if tunnel_state["installing"]:
+            return {"ok": True, "installing": True, "message": "cloudflared download is already in progress."}
+        if os.name != "nt":
+            raise HTTPException(status_code=400, detail="One-click cloudflared download is currently supported on Windows; install cloudflared via your package manager.")
+        import threading
+        import urllib.request
+        tunnel_state.update({"installing": True, "error": ""})
+
+        def _dl() -> None:
+            dest_dir = app_home / "bin"
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            dest = dest_dir / "cloudflared.exe"
+            tmp_dest = dest_dir / "cloudflared.exe.tmp"
+            url_bin = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe"
+            try:
+                urllib.request.urlretrieve(url_bin, str(tmp_dest))
+                os.replace(tmp_dest, dest)
+                tunnel_state.update({"installing": False, "error": ""})
+            except Exception as exc:
+                try:
+                    tmp_dest.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                tunnel_state.update({"installing": False, "error": f"cloudflared download failed: {exc}"})
+
+        threading.Thread(target=_dl, name="solarpv-cloudflared-dl", daemon=True).start()
+        return {"ok": True, "installing": True, "message": "Downloading cloudflared.exe in background…"}
+
     @router.post("/api/v1/system/docker-host/tunnel/start")
     def start_docker_tunnel() -> dict[str, Any]:
         """Start a Cloudflare Quick Tunnel pointing at the local hosted port and allowlist its hostname."""
         if deploy_mode != "desktop":
             raise HTTPException(status_code=403, detail="Quick tunnel is only available in local desktop mode.")
         import re
-        import shutil
         import subprocess
         import threading
         import urllib.parse
-        cf_bin = shutil.which("cloudflared")
+        cf_bin = _find_cloudflared()
         if not cf_bin:
-            raise HTTPException(status_code=503, detail="cloudflared CLI was not found on PATH. Install Cloudflare Tunnel (cloudflared) to use one-click public HTTPS tunnels.")
+            raise HTTPException(status_code=503, detail="cloudflared CLI was not found. Click Install cloudflared first.")
         if tunnel_state["proc"] is not None and tunnel_state["proc"].poll() is None and tunnel_state["url"]:
             return {"ok": True, "active": True, "url": tunnel_state["url"]}
         _, parsed = _ensure_hosted_docker_env()

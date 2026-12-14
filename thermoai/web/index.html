@@ -1032,12 +1032,13 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
     <div class="scroll"><table><thead><tr><th>Component</th><th>Status</th><th>Action</th></tr></thead><tbody id="setupComponentsBody"><tr><td colspan="3" class="empty">Loading components…</td></tr></tbody></table></div>
   </div>
   <div class="cardx" id="dockerHostCard">
-    <h2>Hosted Docker Server <span class="sp" id="dockerHostBadge">Checking…</span></h2>
+    <h2>Hosted Docker Server <span class="sp"><span class="chip" id="dockerDiskBadge" hidden></span> <span id="dockerHostBadge">Checking…</span></span></h2>
     <p class="hint">Launch the production hosted Docker container directly from this UI with zero command-line setup. Automatically generates <code>.env</code>, <code>SOLARPV_API_TOKEN</code>, and <code>SOLARPV_ALLOWED_HOSTS</code> on first start.</p>
-    <div id="dockerHostStatus" class="hint" style="margin-bottom:10px" aria-live="polite">Checking local Docker status…</div>
+    <div id="dockerHostStatus" class="hint" style="margin-bottom:6px" aria-live="polite">Checking local Docker status…</div>
+    <div id="dockerLanHelper" class="hint" style="margin-bottom:10px" hidden><span id="dockerLanText"></span> <button class="btn ghost sm" type="button" id="btnAddLanIp" onclick="addLanIpToAllowedHosts()" style="padding:1px 8px;margin-left:6px">Add LAN IP to Allowed Hosts</button></div>
     <div class="grid2" style="margin-bottom:10px">
       <div><label for="dockerPortInput" style="margin-top:0">Port</label><input id="dockerPortInput" type="number" min="1" max="65535" value="8000"></div>
-      <div><label for="dockerBindSelect" style="margin-top:0">Bind address</label><select id="dockerBindSelect"><option value="127.0.0.1">127.0.0.1 (This PC only / reverse proxy)</option><option value="0.0.0.0">0.0.0.0 (LAN / external interfaces)</option></select></div>
+      <div><label for="dockerBindSelect" style="margin-top:0">Bind address</label><select id="dockerBindSelect" onchange="updateDockerLanHelper()"><option value="127.0.0.1">127.0.0.1 (This PC only / reverse proxy)</option><option value="0.0.0.0">0.0.0.0 (LAN / external interfaces)</option></select></div>
       <div><label for="dockerAllowedHostsInput" style="margin-top:4px">Allowed hosts (comma-separated)</label><input id="dockerAllowedHostsInput" type="text" placeholder="localhost,127.0.0.1"></div>
       <div><label for="dockerDomainInput" style="margin-top:4px">HTTPS Domain (optional, enables Caddy TLS)</label><input id="dockerDomainInput" type="text" placeholder="solar.example.com"></div>
     </div>
@@ -1047,12 +1048,15 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
       <button class="btn sm" type="button" id="btnStopDockerHost" onclick="stopHostedDocker()">Stop Hosted Docker</button>
       <button class="btn sm" type="button" id="btnPreflightDockerHost" onclick="runHostedDockerPreflight()">Run Preflight</button>
       <button class="btn sm" type="button" id="btnLogsDockerHost" onclick="viewHostedDockerLogs()">View Logs</button>
+      <button class="btn sm" type="button" id="btnInstallCloudflared" onclick="installCloudflared()" hidden>Install cloudflared</button>
       <button class="btn sm" type="button" id="btnStartTunnel" onclick="startQuickTunnel()" title="Expose hosted port over a free Cloudflare Quick Tunnel (requires cloudflared)">Start Public Tunnel</button>
       <button class="btn sm" type="button" id="btnStopTunnel" onclick="stopQuickTunnel()" hidden>Stop Tunnel</button>
       <a class="btn sm" id="tunnelUrlLink" href="#" target="_blank" rel="noopener" hidden>Open Tunnel URL</a>
       <button class="btn ghost sm" type="button" onclick="loadDockerHostStatus(true)">Refresh</button>
       <a class="btn sm" id="btnOpenDockerHost" href="http://127.0.0.1:8000" target="_blank" rel="noopener" hidden>Open Hosted UI</a>
       <button class="btn sm" type="button" id="btnCopyDockerToken" onclick="copyDockerHostToken()" hidden>Copy API Token</button>
+      <button class="btn sm" type="button" id="btnCopyDockerConn" onclick="copyDockerConnectionInfo()" hidden>Copy Connection Info</button>
+      <button class="btn ghost sm" type="button" id="btnRotateDockerToken" onclick="rotateDockerHostToken()">Rotate Token</button>
     </div>
     <pre id="dockerOutputBox" class="mono" hidden style="margin-top:10px;max-height:220px;overflow:auto;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);font-size:11.5px;white-space:pre-wrap"></pre>
   </div>
@@ -5339,17 +5343,39 @@ async function sendSideAIChat() {
     if (input) input.focus();
   }
 }
-let dockerHostPollTimer = null, cachedDockerToken = '';
+let dockerHostPollTimer = null, cachedDockerToken = '', cachedDockerInfo = null;
+function updateDockerLanHelper() {
+  const box = $('dockerLanHelper'), txt = $('dockerLanText'), btn = $('btnAddLanIp');
+  if (!box || !txt || !cachedDockerInfo) return;
+  const lanIp = cachedDockerInfo.lan_ip || '';
+  const bindVal = ($('dockerBindSelect') && $('dockerBindSelect').value) || cachedDockerInfo.bind_address || '127.0.0.1';
+  if (!lanIp) { box.hidden = true; return; }
+  box.hidden = false;
+  const port = ($('dockerPortInput') && $('dockerPortInput').value) || cachedDockerInfo.port || '8000';
+  txt.textContent = 'Detected LAN URL: http://' + lanIp + ':' + port + (bindVal === '0.0.0.0' ? ' (LAN enabled)' : ' (switch Bind address to 0.0.0.0 for LAN access)');
+  const hosts = (($('dockerAllowedHostsInput') && $('dockerAllowedHostsInput').value) || '').split(',').map(s => s.trim());
+  if (btn) btn.hidden = hosts.includes(lanIp);
+}
 async function loadDockerHostStatus(forceRefresh = false) {
   const card = $('dockerHostCard'), badge = $('dockerHostBadge'), statusEl = $('dockerHostStatus');
   if (!card || !badge || !statusEl) return;
   try {
     const res = await api('/api/v1/system/docker-host' + (forceRefresh ? '?refresh=true' : ''));
+    cachedDockerInfo = res;
     cachedDockerToken = res.token || '';
+    if ($('dockerDiskBadge')) {
+      if (res.disk_free_gb != null) {
+        $('dockerDiskBadge').hidden = false;
+        $('dockerDiskBadge').textContent = res.disk_free_gb + ' GB free';
+      } else {
+        $('dockerDiskBadge').hidden = true;
+      }
+    }
     if ($('dockerPortInput') && res.port && document.activeElement !== $('dockerPortInput')) $('dockerPortInput').value = res.port;
     if ($('dockerBindSelect') && res.bind_address && document.activeElement !== $('dockerBindSelect')) $('dockerBindSelect').value = res.bind_address;
     if ($('dockerAllowedHostsInput') && res.allowed_hosts != null && document.activeElement !== $('dockerAllowedHostsInput')) $('dockerAllowedHostsInput').value = res.allowed_hosts;
     if ($('dockerDomainInput') && res.domain != null && document.activeElement !== $('dockerDomainInput')) $('dockerDomainInput').value = res.domain;
+    updateDockerLanHelper();
     if (!res.available) {
       badge.textContent = 'Unavailable';
       statusEl.textContent = res.detail || 'Docker CLI not detected on this machine.';
@@ -5378,9 +5404,15 @@ async function loadDockerHostStatus(forceRefresh = false) {
       if (res.url) $('btnOpenDockerHost').href = res.url;
     }
     if ($('btnCopyDockerToken')) $('btnCopyDockerToken').hidden = !res.token;
+    if ($('btnCopyDockerConn')) $('btnCopyDockerConn').hidden = !res.token;
     const tun = res.tunnel || {};
+    if ($('btnInstallCloudflared')) {
+      $('btnInstallCloudflared').hidden = !!tun.available;
+      $('btnInstallCloudflared').disabled = !!tun.installing;
+      $('btnInstallCloudflared').textContent = tun.installing ? 'Downloading cloudflared…' : 'Install cloudflared';
+    }
     if ($('btnStartTunnel')) {
-      $('btnStartTunnel').hidden = !!tun.active;
+      $('btnStartTunnel').hidden = !!tun.active || !tun.available;
       $('btnStartTunnel').disabled = !tun.available;
     }
     if ($('btnStopTunnel')) $('btnStopTunnel').hidden = !tun.active;
@@ -5391,7 +5423,7 @@ async function loadDockerHostStatus(forceRefresh = false) {
         $('tunnelUrlLink').textContent = 'Open Tunnel (' + tun.url.replace('https://', '') + ')';
       }
     }
-    if (tun.active && !tun.url && !dockerHostPollTimer) {
+    if ((tun.installing || (tun.active && !tun.url)) && !dockerHostPollTimer) {
       dockerHostPollTimer = setTimeout(() => { dockerHostPollTimer = null; loadDockerHostStatus(); }, 2000);
     }
   } catch (e) {
@@ -5420,6 +5452,38 @@ async function stopHostedDocker() {
 function copyDockerHostToken() {
   if (!cachedDockerToken) { toast('No SOLARPV_API_TOKEN generated yet.', 'warn'); return; }
   navigator.clipboard.writeText(cachedDockerToken).then(() => toast('Copied SOLARPV_API_TOKEN to clipboard.', 'ok'));
+}
+function copyDockerConnectionInfo() {
+  if (!cachedDockerToken || !cachedDockerInfo) { toast('Generate a token first by starting or saving Hosted Docker.', 'warn'); return; }
+  const tunUrl = cachedDockerInfo.tunnel && cachedDockerInfo.tunnel.url;
+  const activeUrl = tunUrl || ((cachedDockerInfo.bind_address === '0.0.0.0' && cachedDockerInfo.lan_url) ? cachedDockerInfo.lan_url : cachedDockerInfo.url) || 'http://127.0.0.1:8000';
+  const text = 'SolarPV URL: ' + activeUrl + '\nAPI Token: ' + cachedDockerToken;
+  navigator.clipboard.writeText(text).then(() => toast('Copied SolarPV URL + API Token to clipboard.', 'ok'));
+}
+async function rotateDockerHostToken() {
+  if (!confirm('Generate a new SOLARPV_API_TOKEN? Running hosted containers will need a restart to pick up the new token.')) return;
+  try {
+    const res = await withBusy($('btnRotateDockerToken'), 'Rotating…', () => post('/api/v1/system/docker-host/rotate-token', {}));
+    cachedDockerToken = res.token || '';
+    toast(res.message || 'Rotated SOLARPV_API_TOKEN.', 'ok');
+    await loadDockerHostStatus();
+  } catch (e) { toast('Could not rotate token: ' + e.message, 'err'); }
+}
+function addLanIpToAllowedHosts() {
+  if (!cachedDockerInfo || !cachedDockerInfo.lan_ip || !$('dockerAllowedHostsInput')) return;
+  const hosts = $('dockerAllowedHostsInput').value.split(',').map(s => s.trim()).filter(Boolean);
+  if (!hosts.includes(cachedDockerInfo.lan_ip)) hosts.push(cachedDockerInfo.lan_ip);
+  $('dockerAllowedHostsInput').value = hosts.join(',');
+  if ($('dockerBindSelect')) $('dockerBindSelect').value = '0.0.0.0';
+  updateDockerLanHelper();
+  saveHostedDockerConfig();
+}
+async function installCloudflared() {
+  try {
+    const res = await withBusy($('btnInstallCloudflared'), 'Downloading…', () => post('/api/v1/system/docker-host/tunnel/install', {}));
+    toast(res.message || 'Downloading cloudflared…', 'ok');
+    await loadDockerHostStatus();
+  } catch (e) { toast('Could not download cloudflared: ' + e.message, 'err'); }
 }
 async function saveHostedDockerConfig() {
   const payload = {
