@@ -2528,6 +2528,13 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         started = run_detection(selected)
         return {**started, "source_training_job_id": job_id, "source_model_id": result["model_id"]}
 
+    @app.get("/api/v1/jobs/accelerator-queue")
+    def get_accelerator_queue(limit: int = 100) -> dict[str, Any]:
+        """Return bounded GPU queue positions without request payloads or paths."""
+        if not 1 <= limit <= 250:
+            raise HTTPException(status_code=422, detail="Queue limit must be between 1 and 250.")
+        return store.get_accelerator_queue(limit=limit)
+
     @app.post("/api/v1/detect", status_code=202)
     def run_detection(request: DetectRequest) -> dict[str, Any]:
         from .inference import InferenceMode
@@ -2674,9 +2681,15 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                           "class_count": len(inference_class_map.model_by_index),
                           "detection_priority": "raw_image_primary_orthomosaic_gap_fill" if mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK else "single_source"}
             with accelerator_dispatch_guard():
-                run_id = store.create_inference_run_job_if_idle(
-                    job_id, project["id"], db_mode, model_id, run_config
-                )
+                if inference_dispatch_mode == "external":
+                    job_id, run_id, duplicate = store.enqueue_hosted_inference_job(
+                        job_id, project["id"], db_mode, model_id, run_config
+                    )
+                else:
+                    run_id = store.create_inference_run_job_if_idle(
+                        job_id, project["id"], db_mode, model_id, run_config
+                    )
+                    duplicate = False
         except HTTPException:
             raise
         except StoreError as exc:
@@ -2689,7 +2702,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             return {"job_id": job_id, "run_id": run_id, "project_id": project["id"],
                     "model_id": model_id, "worker_pid": None, "status": "queued",
                     "phase": "queued", "worker_mode": "external_polling",
-                    "gsd_comparison": gsd_comparison}
+                    "duplicate": duplicate, "gsd_comparison": gsd_comparison}
         import subprocess
         import sys
         worker_log_dir = app_home / "logs" / "inference_workers"
