@@ -60,6 +60,11 @@ echo %PIP_CACHE_DIR%
 if not errorlevel 1 goto :verify_mcp
 "%PYTHON%" -m pip install "%APP_DIR%[mcp]" --disable-pip-version-check --no-input --progress-bar on --cache-dir "%PIP_CACHE_DIR%" --log "%INSTALL_DIR%\logs\mcp_dependencies_install.log"
 if errorlevel 1 goto :installfail
+rem Repair damaged SDK files only when ordinary dependency resolution did not fix imports.
+"%PYTHON%" -c "from mcp.server.fastmcp import FastMCP" >nul 2>nul
+if not errorlevel 1 goto :verify_mcp
+"%PYTHON%" -m pip install --force-reinstall --no-deps "mcp>=1.28,<2" --disable-pip-version-check --no-input --cache-dir "%PIP_CACHE_DIR%" --log "%INSTALL_DIR%\logs\mcp_dependencies_install.log"
+if errorlevel 1 goto :installfail
 :verify_mcp
 "%PYTHON%" -m pip check
 if errorlevel 1 goto :installfail
