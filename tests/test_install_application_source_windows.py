@@ -8,7 +8,8 @@ import subprocess
 import pytest
 
 
-def test_permanent_source_installer_runs_with_windows_paths_containing_spaces_and_parentheses(tmp_path: Path) -> None:
+@pytest.mark.parametrize('version', ['2.9.2', '3.0.0', '2.1.10.73', '2.1.10.69.4'])
+def test_permanent_source_installer_runs_with_windows_paths_containing_spaces_and_parentheses(tmp_path: Path, version: str) -> None:
     """Execute the PowerShell installer, including its reserved-variable-sensitive path logic."""
     if os.name != "nt":
         pytest.skip("The source installer is a Windows PowerShell entry point.")
@@ -37,7 +38,6 @@ def test_permanent_source_installer_runs_with_windows_paths_containing_spaces_an
                      "Ensure_Application_Directories.ps1", "Install_Application_Source.ps1"):
         shutil.copy2(repository_root / required, source_root / required)
 
-    version = "2.1.10.69.4"
     completed = subprocess.run(
         [
             powershell,
