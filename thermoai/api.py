@@ -1229,6 +1229,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
 
     def copilot_action_summary(name: str, arguments: dict[str, Any], inherited_fields: list[str] | None = None) -> str:
         labels = {"change_setting": "Change application setting", "start_training": "Start training",
+                  "start_make_data": "Create one training dataset",
+                  "start_batch_make_data": "Create training datasets from paired source folders",
                   "start_detection": "Start detection", "cancel_job": "Stop job", "reclassify_detection": "Reclassify detection",
                   "batch_reclassify_detections": "Batch reclassify matching detections",
                   "save_visual_pattern": "Save visual pattern to this project's memory",
@@ -1264,6 +1266,10 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                     "section_settings": sanitize_settings_section_values(section, updated.get(section, {}), has_secret_key=has_secret)}
         if name in {"cancel_job", "pause_job", "resume_job"}:
             return _execute_copilot_job_lifecycle_action(store, app_home, name, arguments)
+        if name == "start_make_data":
+            return app.state.dataset_job_service.start(MakeDatasetRequest.model_validate(arguments), folder=False)
+        if name == "start_batch_make_data":
+            return app.state.dataset_job_service.start(MakeDatasetFolderRequest.model_validate(arguments), folder=True)
         if name == "start_training":
             request_value = TrainRequest(dataset_parent=str(arguments.get("dataset_parent", "")),
                                                 epochs=arguments.get("epochs"), batch=arguments.get("batch"))
