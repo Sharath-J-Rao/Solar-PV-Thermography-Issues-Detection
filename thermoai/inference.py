@@ -175,6 +175,7 @@ class AssetInferenceResult:
     registration_error: float | None = None
     registration_message: str | None = None
     mapped_detection_count: int = 0
+    crs_wkt: str | None = None
 
 
 DetectorFn = Callable[[np.ndarray], list[OBBDetection]]
@@ -988,7 +989,7 @@ class InferencePipeline:
                 processed_tile_count=processed_tile_count,
                 failed_tile_count=len(tile_errors) + max(0, len(windows) - tile_offset),
                 skipped_nodata_tile_count=skipped_nodata_tile_count,
-                width=info.width, height=info.height, crs=info.crs, transform=info.transform,
+                width=info.width, height=info.height, crs=info.crs, transform=info.transform, crs_wkt=info.crs_wkt,
             )
 
         self._progress(
@@ -1020,7 +1021,7 @@ class InferencePipeline:
             processed_tile_count=processed_tile_count, failed_tile_count=len(tile_errors),
             skipped_nodata_tile_count=skipped_nodata_tile_count,
             error=error, sha256=digest,
-            width=info.width, height=info.height, crs=info.crs, transform=info.transform,
+            width=info.width, height=info.height, crs=info.crs, transform=info.transform, crs_wkt=info.crs_wkt,
         )
 
     def run_full_image(self, path: str | Path) -> AssetInferenceResult:
@@ -1734,7 +1735,7 @@ class InferencePipeline:
             try:
                 from .photo_registration import OrthomosaicRegistrar
                 with OrthomosaicRegistrar(
-                    ortho_path, target_crs=ortho_res.crs,
+                    ortho_path, target_crs=ortho_res.crs_wkt or ortho_res.crs,
                     calibration_path=calibration_path, calibration_crs=calibration_crs,
                     support_image_paths=raw_image_paths,
                 ) as registrar:
