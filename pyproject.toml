@@ -19,7 +19,8 @@ dependencies = [
   "cryptography>=50,<51",  # encrypts the AI Co-Pilot API key at rest (thermoai/secret_store.py)
   "tomli>=2; python_version < '3.11'",  # Python 3.10 TOML parser
   "packaging>=23",  # launcher dependency validation
-  "filelock>=4.3,<5",  # shared package security floor for inference, training and localization
+  "filelock>=3.32.7,<4; python_version < '3.11'",  # latest 3.x security-compatible line for Python 3.10
+  "filelock>=4.3,<5; python_version >= '3.11'",  # current security floor for newer Python
 ]
 
 [project.optional-dependencies]
