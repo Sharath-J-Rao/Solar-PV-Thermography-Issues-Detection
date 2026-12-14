@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from PIL import Image, ImageChops
+from .filesystem import is_link_or_reparse_point
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
 IMAGE_LIST_FILENAMES = {
@@ -114,7 +115,7 @@ def _collect_files(source_dir: Path) -> list[Path]:
     for path in sorted(source_dir.rglob("*"), key=lambda item: item.as_posix().casefold()):
         if path.name == MARKER_FILENAME:
             continue
-        if path.is_symlink():
+        if is_link_or_reparse_point(path):
             raise GrayscaleDatasetError(f"Dataset mirrors do not follow symbolic links: {path}")
         if path.is_file():
             files.append(path)
@@ -222,11 +223,11 @@ def create_grayscale_dataset_mirror(
     unchanged mirror and rebuild an incomplete or stale one.
     """
     raw_source = Path(source_dataset_dir).expanduser()
-    if raw_source.is_symlink():
+    if is_link_or_reparse_point(raw_source):
         raise GrayscaleDatasetError("Source dataset must not be a symbolic link")
     source_dir = raw_source.resolve(strict=True)
     raw_mirror_root = Path(mirror_parent).expanduser()
-    if raw_mirror_root.is_symlink():
+    if is_link_or_reparse_point(raw_mirror_root):
         raise GrayscaleDatasetError("Grayscale mirror folder must not be a symbolic link")
     mirror_root = raw_mirror_root.resolve()
     if not source_dir.is_dir():
@@ -239,6 +240,8 @@ def create_grayscale_dataset_mirror(
         raise GrayscaleDatasetError("Grayscale mirror output cannot be inside the source dataset")
     suffix = normalize_suffix(suffix)
     target_dir = mirror_root / _suffixed_stem(source_dir.name, suffix)
+    if is_link_or_reparse_point(target_dir):
+        raise GrayscaleDatasetError("Grayscale destination cannot be a link")
     files = _collect_files(source_dir)
     if not files:
         raise GrayscaleDatasetError(f"Source dataset contains no files: {source_dir}")
@@ -276,7 +279,7 @@ def create_grayscale_dataset_mirror(
     converted = copied_grayscale = 0
     target_existed = target_dir.exists()
     try:
-        staging.mkdir(parents=False, exist_ok=False)
+        staging.mkdir(mode=0o700, parents=False, exist_ok=False)
         for source_file in files:
             # Other jobs may consume disk space after the initial estimate.
             if shutil.disk_usage(mirror_root).free < reserve_bytes:
