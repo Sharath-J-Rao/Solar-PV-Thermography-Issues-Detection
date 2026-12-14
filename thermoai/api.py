@@ -1231,6 +1231,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         labels = {"change_setting": "Change application setting", "start_training": "Start training",
                   "start_make_data": "Create one training dataset",
                   "start_batch_make_data": "Create training datasets from paired source folders",
+                  "train_from_make_data_job": "Start training on completed Make Data job",
                   "start_detection": "Start detection", "cancel_job": "Stop job", "reclassify_detection": "Reclassify detection",
                   "batch_reclassify_detections": "Batch reclassify matching detections",
                   "save_visual_pattern": "Save visual pattern to this project's memory",
@@ -1266,6 +1267,10 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                     "section_settings": sanitize_settings_section_values(section, updated.get(section, {}), has_secret_key=has_secret)}
         if name in {"cancel_job", "pause_job", "resume_job"}:
             return _execute_copilot_job_lifecycle_action(store, app_home, name, arguments)
+        if name == "train_from_make_data_job":
+            job_id = str(arguments.get("job_id") or "")
+            training_request = TrainRequest(epochs=arguments.get("epochs"), batch=arguments.get("batch"))
+            return train_from_make_data_job(job_id, training_request)
         if name == "start_make_data":
             return app.state.dataset_job_service.start(MakeDatasetRequest.model_validate(arguments), folder=False)
         if name == "start_batch_make_data":
@@ -2173,9 +2178,6 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         result = source.get("result") or {}
         if not isinstance(result, dict) or result.get("status") in {"partial", "failed"}:
             raise HTTPException(status_code=409, detail="Review incomplete Make Data outputs before training.")
-        source_request = source.get("request") or {}
-        # Lightweight source accessor does not expose the original request; use
-        # the authoritative output contract instead of reconstructing user input.
         batch_output = result.get("out_dir") if isinstance(result.get("datasets"), list) else None
         if batch_output:
             datasets = result.get("datasets") or []
