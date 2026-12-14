@@ -405,3 +405,8 @@ Commit ee8008364a8bf487965ac99d21bc385ed920c1cf streams job result fields from t
 ### 2026-12-14 — v2.1.10.72 incremental Section 7 Make Data optimization
 - Commit 0dca5868b4d4269292ed65c8b78cab6c5c7c49ca reduces PNG pre-promotion validation from two Image.open calls to one per image, keeping size, format and integrity checks.
 - Reviewed connected Make Data staging and file-generation logic, tiling and dataset indexing. No runtime tests run for this change; broader efficiency and release acceptance remain open.
+
+### Training audit A-series continuation
+- A10/A13: 7c8b23a2e43ad6568fbc0e7184965bedd0b52f65 — atomic run metadata publication, reuse initial metadata, remove redundant mkdir.
+- A11: 8ca45073b5c54d9ca5d981155f8326d7adf0d209 — cache validated group mask templates, copy per image to preserve mutation isolation. CPU optimization, not a claimed VRAM reduction.
+- A01–A05/A09 already addressed in inspected main source. A06–A08/A12/A14 remain open pending worker, pinned loader and database verification. No runtime tests executed in this pass.
