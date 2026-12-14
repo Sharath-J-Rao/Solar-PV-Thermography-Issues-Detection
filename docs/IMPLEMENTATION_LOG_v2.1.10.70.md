@@ -518,3 +518,10 @@ See docs/ROADMAP_27_CURRENT_RECONCILIATION.md for all 27 statuses and the scope 
 - [Security run 49205454636](https://github.com/Sharath-J-Rao/Solar-PV-Thermography-Issues-Detection/actions/runs/49205454636) **SUCCESS**. CodeQL Python/Actions, Bandit, dependency audits (inference, training, localization, Windows DirectML), and security-boundary regression suite PASS.
 - Runtime acceptance now establishes one-host Docker startup, FastAPI route table, real HTTP/ASGI upload behavior, non-root volume ownership, and restart persistence on GitHub-hosted Linux. This is **not** live GPU training/inference validation, multiuser RBAC, concurrent browser editing validation, on-prem Windows installer acceptance beyond covered tests, or a public HTTPS deployment acceptance.
 - The tested source checkpoint is 53f8f9e87a27c4fb064b4cae0e1aa5a7b8e9deb5; later documentation-only commits should not be mistaken for source changes or silently assumed to have a new completed CI run.
+
+
+### 2026-12-14 — Python 3.10 startup regression fix (V2.9.2)
+- **Root cause:** launcher Python>=3.11 check rejected preexisting Python 3.10.10 environment; package metadata and preflight also required >=3.11. Further Python 3.10 blockers: `tomllib` missing from stdlib and Pillow>=13 not published for Python 3.10.
+- **Fixed:** reenable 3.10 environment reuse and interpreter discovery; per-interpreter Pillow 12/13 requirements, tomli parser fallback, direct packaging dependency; preflight accepts >=3.10; runtime dependency marker increment 6 -> 7.
+- **Verification:** added Python 3.10 CI on Windows and Ubuntu and startup compatibility regression assertions. Recheck workflow statuses; full Windows 3.10 clean installation and browser startup are not yet claimed until actually run.
+- **Preserved:** version 2.9.2, validated permanent source/data paths, existing venv, models/runs/taxonomy, Python 3.11/3.12 support, hosted Linux behavior.
