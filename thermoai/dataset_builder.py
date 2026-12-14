@@ -18,6 +18,7 @@ from shapely import make_valid
 from shapely.geometry import Polygon, box, shape
 from shapely.strtree import STRtree
 
+from .dataset_control import DatasetBuildCancelled
 from .geo import GeoError
 from .georeference import write_png_georeference
 from .ingest import IngestError, inspect_asset
@@ -30,10 +31,6 @@ from .defect_stitching import build_parent_defect_groups
 
 class DatasetBuildError(ValueError):
     """Raised for invalid input data or an unrecoverable dataset-build step."""
-
-
-class DatasetBuildCancelled(DatasetBuildError):
-    """Cooperative cancellation before a dataset is published."""
 
 
 def _load_geojson(path: Path) -> dict[str, Any]:
