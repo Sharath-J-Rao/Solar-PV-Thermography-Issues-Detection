@@ -34,6 +34,7 @@ from ..filesystem import (
 
 _UPLOAD_ID = re.compile(r"^[0-9a-f]{32}$")
 _CHUNK_NAME = re.compile(r"^chunk-(\d{8})\.part$")
+_ASSEMBLY_PARTIAL_NAME = re.compile(r"^\.([0-9a-f]{32})\.[0-9a-f]{32}\.partial$")
 _RASTER_SUFFIXES = {".tif", ".tiff", ".btf"}
 _CALIBRATION_SUFFIXES = {".csv", ".txt", ".xml", ".xmp", ".pos"}
 _ALLOWED_SUFFIXES = _RASTER_SUFFIXES | {".jpg", ".jpeg", ".png", ".geojson", ".onnx"} | _CALIBRATION_SUFFIXES
@@ -294,14 +295,19 @@ def _staging_quota_usage(staging: Path) -> tuple[int, int]:
 def _write_manifest_atomic(session: Path, manifest: dict[str, Any]) -> None:
     """Replace the manifest atomically; never overwrite a linked target."""
     manifest_path = session / "manifest.json"
-    temporary = session / ".manifest.tmp"
-    if is_link_or_reparse_point(manifest_path) or is_link_or_reparse_point(temporary):
+    temporary = session / f".manifest.{uuid.uuid4().hex}.tmp"
+    if is_link_or_reparse_point(manifest_path):
         raise RuntimeError("Upload manifest cannot be a link or reparse point.")
-    with temporary.open("w", encoding="utf-8") as stream:
-        json.dump(manifest, stream, ensure_ascii=False, indent=2)
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(temporary, manifest_path)
+    try:
+        with temporary.open("x", encoding="utf-8") as stream:
+            json.dump(manifest, stream, ensure_ascii=False, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if is_link_or_reparse_point(manifest_path):
+            raise RuntimeError("Upload manifest changed to a link before publication.")
+        os.replace(temporary, manifest_path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def _safe_filename(value: str) -> str:
@@ -476,16 +482,21 @@ def _cleanup_upload_storage(staging: Path, complete: Path, *, now: datetime | No
             # inspection; cleanup must never compromise a live upload request.
             continue
 
-    # A crash during final assembly can leave a large hidden partial beside the
-    # published files. Remove only old regular files directly in the complete
-    # directory; never follow a symlink or recurse.
+    # A crash during final assembly can leave an orphaned hidden partial.
+    # Only delete our exact UUID-named artifacts after the associated session
+    # is gone; a live completion may legitimately hold a partial for a long time.
     for candidate in complete_root.iterdir():
         try:
-            if (candidate.name.startswith(".") and candidate.name.endswith(".partial")
-                    and not is_link_or_reparse_point(candidate) and candidate.is_file()
-                    and datetime.fromtimestamp(candidate.stat().st_mtime, timezone.utc) < expiry):
+            match = _ASSEMBLY_PARTIAL_NAME.fullmatch(candidate.name)
+            if match is None or (staging_root / match.group(1)).exists():
+                continue
+            if is_link_or_reparse_point(candidate):
+                continue
+            info = candidate.lstat()
+            if (stat.S_ISREG(info.st_mode)
+                    and datetime.fromtimestamp(info.st_mtime, timezone.utc) < expiry):
                 candidate.unlink()
-        except (OSError, RuntimeError):
+        except (OSError, RuntimeError, OverflowError):
             continue
 
 
