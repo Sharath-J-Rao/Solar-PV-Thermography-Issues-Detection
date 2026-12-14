@@ -130,7 +130,7 @@ try {
     )
     try {
         Copy-SourceTree -From $source -To $staging
-        foreach ($required in @('pyproject.toml', 'run_api.py', 'deployment_preflight.py', 'thermoai')) {
+        foreach ($required in @('pyproject.toml', 'run_api.py', 'deployment_preflight.py', 'Run_Installer_Locked.ps1', 'Resolve_Application_Folder.ps1', 'Find_Python310.ps1', 'Check_Real_Directory.ps1', 'Ensure_Application_Directories.ps1', 'Install_Application_Source.ps1', 'thermoai')) {
             if (-not (Test-Path -LiteralPath (Join-Path $staging $required))) {
                 throw "The staged application source is incomplete; missing $required."
             }
