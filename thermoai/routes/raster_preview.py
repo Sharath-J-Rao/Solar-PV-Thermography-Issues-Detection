@@ -8,9 +8,8 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import Response
 
-from ..filesystem import (PathBoundaryError, is_link_or_reparse_point,
-                         is_regular_nonsymlink_file, reject_linked_path_components,
-                         resolve_within_root)
+from ..filesystem import (PathBoundaryError, is_regular_nonsymlink_file,
+                         reject_linked_path_components, resolve_within_root)
 
 
 from ..raster_cache import RasterCacheLifecycle
@@ -160,8 +159,9 @@ def build_router(*, store: Any, raster_cache: RasterCacheLifecycle | None = None
                 return result
         except HTTPException:
             raise
-        except (OSError, ValueError, RuntimeError) as exc:
-            raise HTTPException(status_code=422, detail=f"Could not locate pixel: {exc}") from exc
+        except Exception as exc:
+            # Rasterio/PROJ can raise driver-specific errors outside OSError.
+            raise HTTPException(status_code=422, detail=f"Could not locate pixel: {type(exc).__name__}: {exc}") from exc
 
     @router.get("/api/v1/runs/{run_id}/tiles/{asset_id}/{z}/{x}/{y}.png")
     def get_native_raster_tile(run_id: str, asset_id: str, z: int, x: int, y: int) -> Response:
