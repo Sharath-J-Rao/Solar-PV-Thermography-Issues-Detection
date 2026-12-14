@@ -76,6 +76,9 @@ foreach ($launcherPath in ($launcherPaths | Select-Object -Unique)) {
         try {
             $pythonFromLauncher = & $launcherPath -3.11 -c 'import sys; print(sys.executable)' 2>$null | Select-Object -Last 1
             if (-not $pythonFromLauncher) {
+                $pythonFromLauncher = & $launcherPath -3.10 -c 'import sys; print(sys.executable)' 2>$null | Select-Object -Last 1
+            }
+            if (-not $pythonFromLauncher) {
                 $pythonFromLauncher = & $launcherPath -3 -c 'import sys; print(sys.executable)' 2>$null | Select-Object -Last 1
             }
             Add-PythonCandidate -Path $pythonFromLauncher
@@ -84,7 +87,7 @@ foreach ($launcherPath in ($launcherPaths | Select-Object -Unique)) {
 }
 
 # Check python.exe commands exposed through PATH and Windows command discovery.
-foreach ($commandName in @('python.exe', 'python3.exe', 'python3.11.exe')) {
+foreach ($commandName in @('python.exe', 'python3.exe', 'python3.11.exe', 'python3.10.exe')) {
     $command = Get-Command $commandName -ErrorAction SilentlyContinue
     if ($command -and $command.Source) { Add-PythonCandidate -Path $command.Source }
 }
