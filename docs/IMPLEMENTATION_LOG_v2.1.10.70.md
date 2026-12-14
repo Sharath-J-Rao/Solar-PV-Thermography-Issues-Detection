@@ -474,3 +474,6 @@ R1 API modularization is deferred by user direction. F01 authenticated image/dow
 - cae9ffa: reject all Windows name-surrogate reparse tags while retaining non-surrogate cloud placeholders.
 - 89245de: reject non-finite polygon coordinates after inverse model scaling.
 - Inspected session/quota locks, manifest validation/publication, expiry, completion destination and chunk reads; shared filesystem helpers, tile window generation, padding masks, affine mapping and class-aware tile NMS. Existing implementations retained. R4/R5/R6 remain partial: complete caller audit and concurrent/rotated/reference/Windows runtime acceptance not performed. R1 deferred; no test edits or manual CI.
+
+### F-series further manual frontend inspection
+3512b9c: guard active inference monitoring and dirty review identity; remove duplicate snapshot. f375557: historical reopening respects dirty state. Inspected authenticated fetch and five image callers, streaming download fallback, hosted folder/resume flow, native tile release, review save/reopen and Co-Pilot monitoring. F01–F06 source features present; targeted frontend audit performed, complete backend connected-component audit and runtime acceptance not certified. No manual CI or test changes. R1 deferred.
