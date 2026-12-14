@@ -148,8 +148,12 @@ class _CompatibleMosaic(Mosaic):
         if not candidates:
             return []
         if self.buffer_enabled:
-            candidate_set = set(candidates)
-            buffered = [index for index in self.dataset.buffer if index in candidate_set]
+            # Check only buffered samples instead of rebuilding a potentially large group set.
+            group_id = self.dataset._current_group_id
+            buffered = [
+                index for index in self.dataset.buffer
+                if self.dataset.labels[index].get("supervision_group") == group_id
+            ]
             candidates = buffered or candidates
         return random.choices(candidates, k=self.n - 1)
 
