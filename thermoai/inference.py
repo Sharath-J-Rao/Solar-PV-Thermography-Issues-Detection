@@ -935,9 +935,9 @@ class InferencePipeline:
                     )
             finally:
                 producer_stop.set()
-                # Reads already in progress are allowed to finish, but cancellation
-                # never blocks on a queued batch or an unbounded executor shutdown.
-                producer.join(timeout=0.5)
+                # Stop publishing immediately, then wait for active reads and handle cleanup.
+                # Returning early would allow a subsequent job to race with live GDAL readers.
+                producer.join()
 
         except Exception as exc:
             return AssetInferenceResult(
