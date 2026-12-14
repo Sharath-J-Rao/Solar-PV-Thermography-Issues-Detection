@@ -1,5 +1,7 @@
 @echo off
-setlocal EnableExtensions
+setlocal EnableExtensions DisableDelayedExpansion
+rem Match UTF-8 path files emitted by the PowerShell helpers.
+chcp 65001 >nul
 title Install Solar PV Thermography Advanced Localization Components v2.1.10.73
 for %%I in ("%~dp0.") do set "APP_ROOT=%%~fI"
 cd /d "%APP_ROOT%"
