@@ -113,13 +113,16 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+      - name: Read authoritative package version
+        id: package_version
+        run: echo "value=$(python -c 'from thermoai import __version__; print(__version__)')" >> "$GITHUB_OUTPUT"
       - name: Create versioned source archive
         shell: bash
         run: |
           python - <<'PY'
           import json, os, zipfile
           from pathlib import Path
-          version = "2.1.10.71"
+          from thermoai import __version__ as version
           root = Path(".").resolve()
           output = Path(f"SolarPV_v{version}.zip")
           excluded_dirs = {".git", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "node_modules"}
@@ -143,12 +146,12 @@ jobs:
               archive.writestr(f"BUILD_INFO_v{version}.json", json.dumps(info, indent=2))
           print(output, output.stat().st_size)
           PY
-          sha256sum "SolarPV_v2.1.10.71.zip" > "SolarPV_v2.1.10.71.zip.sha256"
+          sha256sum "SolarPV_v${{ steps.package_version.outputs.value }}.zip" > "SolarPV_v${{ steps.package_version.outputs.value }}.zip.sha256"
       - uses: actions/upload-artifact@v4
         with:
-          name: SolarPV_v2.1.10.71
+          name: SolarPV_v${{ steps.package_version.outputs.value }}
           path: |
-            SolarPV_v2.1.10.71.zip
-            SolarPV_v2.1.10.71.zip.sha256
+            SolarPV_v${{ steps.package_version.outputs.value }}.zip
+            SolarPV_v${{ steps.package_version.outputs.value }}.zip.sha256
           if-no-files-found: error
           retention-days: 30
