@@ -426,3 +426,9 @@ Commit ee8008364a8bf487965ac99d21bc385ed920c1cf streams job result fields from t
 - 8de0872d62cf1f345c0a5e472b66615c0fd00e55: validate final YAML path before publishing staged dataset; remove duplicate manifest key.
 - 8527e0e78a423752c0bbce8bd93806603102234c: write GSD and YAML in one operation.
 - Next: repeated geometry preflight and generation, raster reopen, concurrent publication and connected callers. Preserve partial-issue counters and disk guard accuracy; no runtime tests executed.
+
+### Make Data geometry and raster audit checkpoint
+- 6ce1a1463ff2bf91cde6b9f9aeafb644885c2568: skip empty preflight windows during generation.
+- 32cec596d1a456ba4fae39e018763d9a8cfd03b4: reuse polygon coverage predicate.
+- b33e19cf451ca73d31de86b10e71d14f585d8afb: reconstruct rasterio CRS from inspected metadata without reopening raster; custom CRS WKT equivalence requires acceptance.
+- Remaining: repeated nonempty intersections, concurrent publication, connected callers and runtime acceptance. No tests or benchmarks run.
