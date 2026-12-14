@@ -70,6 +70,10 @@ def reject_linked_path_components(root: str | Path, candidate: str | Path, *,
         relative = candidate_path.relative_to(root_path)
     except ValueError as exc:
         raise PathBoundaryError(f"{label} is outside the selected application directory.") from exc
+    # Reject linked ancestors as well as the selected root itself.
+    for ancestor in reversed(root_path.parents):
+        if is_link_or_reparse_point(ancestor):
+            raise PathBoundaryError(f"{label} root contains a linked ancestor.")
     if not is_real_directory(root_path):
         raise PathBoundaryError(f"{label} root must be a real directory, not a link or reparse point.")
     current = root_path
@@ -147,7 +151,7 @@ def sha256_file(path: str | Path, chunk_size: int = 1024 * 1024) -> str:
     if chunk_size < 1:
         raise ValueError("chunk_size must be a positive integer")
     digest = hashlib.sha256()
-    with Path(path).expanduser().open("rb") as stream:
+    with open_regular_file_verified(Path(path).expanduser()) as stream:
         while chunk := stream.read(chunk_size):
             digest.update(chunk)
     return digest.hexdigest()
