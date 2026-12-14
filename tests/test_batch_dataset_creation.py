@@ -191,7 +191,7 @@ def test_make_dataset_disk_preflight_rejects_before_output_creation(tmp_path: Pa
     # The transactional wrapper may create the parent directory, but it must
     # remove its staging folder and leave no partially published dataset.
     assert output_root.is_dir()
-    assert list(output_root.iterdir()) == []
+    assert all(path.name.endswith(".publish.lock") for path in output_root.iterdir())  # Persistent lock inode prevents cross-process replacement races.
 
 
 def test_make_dataset_manifest_records_disk_estimate(tmp_path: Path) -> None:
