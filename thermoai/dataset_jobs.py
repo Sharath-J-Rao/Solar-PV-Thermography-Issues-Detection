@@ -125,7 +125,11 @@ class DatasetJobService:
         last_write = 0.0
 
         def check_cancel() -> None:
-            if self._shutdown.is_set() or cancel_file.exists():
+            if self._shutdown.is_set():
+                raise DatasetBuildCancelled("Make Data worker shutdown requested.")
+            if is_link_or_reparse_point(cancel_file):
+                raise DatasetBuildCancelled("Make Data cancellation path became unsafe.")
+            if cancel_file.exists():
                 raise DatasetBuildCancelled("Make Data cancelled before dataset publication.")
 
         def on_progress(stage: str, current: int, total: int) -> None:
