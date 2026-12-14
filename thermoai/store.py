@@ -1333,6 +1333,84 @@ class SQLiteStore:
             self._append_job_event(conn, job_id, "created", "queued", "queued", "Training worker queued…", {"kind": "training"}, created_at=now)
         return run_id
 
+    def enqueue_hosted_inference_job(
+        self, job_id: str, project_id: str, mode: str,
+        model_id: str | None, request: dict[str, Any],
+    ) -> tuple[str, str, bool]:
+        """Atomically enqueue one GPU job or return its existing active duplicate.
+
+        Duplicate matching is restricted to the same project and the exact canonical
+        configuration. No active job is overwritten, and different submissions queue
+        independently. An SQLite write transaction serializes concurrent requests.
+        """
+        now = _now()
+        encoded = _json(request)
+        with self.transaction() as conn:
+            if conn.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone() is None:
+                raise StoreError(f"Unknown project: {project_id}")
+            rows = conn.execute(
+                "SELECT id,run_id,request_json FROM jobs WHERE project_id=? "
+                "AND kind='inference' AND status IN ('queued','running') "
+                "ORDER BY created_at,id", (project_id,),
+            ).fetchall()
+            for row in rows:
+                try:
+                    same_request = _json(_load(row["request_json"], {})) == encoded
+                except (ValueError, TypeError):
+                    same_request = False
+                if same_request and row["run_id"]:
+                    return str(row["id"]), str(row["run_id"]), True
+            run_id = str(uuid.uuid4())
+            conn.execute(
+                "INSERT INTO runs(id,project_id,mode,model_id,status,config_json,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (run_id, project_id, mode, model_id, "queued", encoded, now, now),
+            )
+            conn.execute(
+                "INSERT INTO jobs(id,project_id,run_id,kind,status,phase,message,progress_json,request_json,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (job_id, project_id, run_id, "inference", "queued", "queued",
+                 "Waiting for the shared accelerator.", "{}", encoded, now, now),
+            )
+            self._append_job_event(conn, job_id, "created", "queued", "queued",
+                                   "Waiting for the shared accelerator.",
+                                   {"kind": "inference", "mode": mode}, created_at=now)
+            return job_id, run_id, False
+
+    def get_accelerator_queue(self, *, limit: int = 250) -> dict[str, Any]:
+        """Expose bounded, ordered queue state without private job requests/paths."""
+        if not 1 <= limit <= 500:
+            raise ValueError("Queue limit must be between 1 and 500")
+        with closing(self.connect()) as conn:
+            rows = conn.execute(
+                "SELECT id,kind,project_id,run_id,status,phase,message,created_at,started_at "
+                "FROM jobs WHERE kind IN ('inference','training') "
+                "AND status IN ('queued','running') "
+                "ORDER BY created_at,id LIMIT ?", (limit + 1,),
+            ).fetchall()
+            queued_count = conn.execute(
+                "SELECT COUNT(*) FROM jobs WHERE kind IN ('inference','training') "
+                "AND status='queued'"
+            ).fetchone()[0]
+        entries = []
+        position = 0
+        for row in rows[:limit]:
+            if row["status"] == "queued":
+                position += 1
+            entries.append({
+                "job_id": row["id"], "kind": row["kind"], "project_id": row["project_id"],
+                "run_id": row["run_id"], "status": row["status"], "phase": row["phase"],
+                "message": row["message"], "created_at": row["created_at"],
+                "started_at": row["started_at"],
+                "queue_position": position if row["status"] == "queued" else None,
+            })
+        return {
+            "jobs": entries, "queued_count": int(queued_count),
+            "running_count": sum(item["status"] == "running" for item in entries),
+            "has_more": len(rows) > limit,
+            "shared_accelerator": True,
+        }
+
     def create_inference_run_job_if_idle(self, job_id: str, project_id: str, mode: str,
                                          model_id: str | None, request: dict[str, Any]) -> str:
         """Atomically reserve the shared accelerator slot and create inference run/job records."""
@@ -1437,10 +1515,15 @@ class SQLiteStore:
                 "SELECT 1 FROM jobs WHERE kind IN ('inference','training') AND status='running' LIMIT 1"
             ).fetchone():
                 return None
+            # One shared accelerator queue: an inference worker must not skip
+            # an older queued training request (or vice versa).
             row = conn.execute(
-                "SELECT id,run_id,progress_json FROM jobs WHERE kind=? AND status='queued' "
-                "AND phase='queued' ORDER BY created_at,id LIMIT 1", (kind,),
+                "SELECT id,run_id,progress_json,kind FROM jobs "
+                "WHERE kind IN ('inference','training') AND status='queued' "
+                "AND phase='queued' ORDER BY created_at,id LIMIT 1"
             ).fetchone()
+            if row is not None and row["kind"] != kind:
+                return None
             if row is None:
                 return None
             progress = _load(row["progress_json"], {})
