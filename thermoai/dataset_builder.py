@@ -845,9 +845,16 @@ def build_dataset_from_geojson(
 
     # A unique staging parent is on the same filesystem so folder promotion is atomic.
     staging_parent = output_parent / f".{final_dir.name}.{uuid4().hex}.building"
+    # Reserve the output name across cooperating processes before building.
+    reservation = output_parent / f".{final_dir.name}.publish-lock"
     staging_parent.mkdir(parents=False, exist_ok=False)
     promoted = False
+    reserved = False
     try:
+        reservation.mkdir(exist_ok=False)
+        reserved = True
+        if final_dir.exists():
+            raise FileExistsError(f"Output folder already exists: {final_dir}")
         result = _build_dataset_from_geojson_impl(
             tif, geojson_path, staging_parent,
             tile_width=tile_width, tile_height=tile_height, overlap=overlap,
@@ -897,6 +904,8 @@ def build_dataset_from_geojson(
         raise
     finally:
         shutil.rmtree(staging_parent, ignore_errors=True)
+        if reserved:
+            reservation.rmdir()
 
 
 # GeoTIFF and JSON files are paired only within the same source folder. JSON metadata
