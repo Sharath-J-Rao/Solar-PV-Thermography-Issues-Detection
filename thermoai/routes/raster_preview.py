@@ -1,7 +1,6 @@
 """Image preview and native-pixel raster tile endpoints."""
 
 import math
-from contextlib import contextmanager
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -12,13 +11,11 @@ from fastapi.responses import Response
 from ..filesystem import is_link_or_reparse_point
 
 
-@contextmanager
-def _borrow_raster(dataset):
-    """Borrow a thread-local cached raster without closing its owning handle."""
-    yield dataset
+from ..raster_cache import RasterCacheLifecycle
 
 
-def build_router(*, store: Any) -> APIRouter:
+def build_router(*, store: Any, raster_cache: RasterCacheLifecycle | None = None) -> APIRouter:
+    raster_cache = raster_cache if raster_cache is not None else RasterCacheLifecycle()
     """Build image endpoints using the application's persistent run store."""
     router = APIRouter()
 
@@ -136,15 +133,12 @@ def build_router(*, store: Any) -> APIRouter:
         if is_link_or_reparse_point(source) or not source.is_file():
             raise HTTPException(status_code=404, detail="The linked raster is no longer available as a regular file.")
         try:
-            from ..raster_cache import get_thread_raster
-            indexes, value_range, palette_values = get_raster_display_profile(source)
-            dataset = get_thread_raster(source)
-            if dataset.closed:
-                raise RuntimeError("Cached raster handle was closed unexpectedly.")
-            if not dataset.count or dataset.width < 1 or dataset.height < 1:
-                raise ValueError("The linked raster has no readable image bands.")
-            # The thread-local cache owns this handle; do not close it after each tile.
-            with _borrow_raster(dataset) as dataset:
+            with raster_cache.borrow(source) as dataset:
+                indexes, value_range, palette_values = get_raster_display_profile(source)
+                if dataset.closed:
+                    raise RuntimeError("Cached raster handle was closed unexpectedly.")
+                if not dataset.count or dataset.width < 1 or dataset.height < 1:
+                    raise ValueError("The linked raster has no readable image bands.")
                 max_zoom = max(0, int(math.ceil(math.log2(max(dataset.width, dataset.height) / 256.0))))
                 if z > max_zoom:
                     raise HTTPException(status_code=404, detail="Tile zoom exceeds this raster's native pyramid.")
