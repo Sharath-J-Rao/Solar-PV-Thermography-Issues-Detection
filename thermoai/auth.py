@@ -176,7 +176,7 @@ def required_role_for_request(method: str, path: str) -> str:
         return "viewer"
     if norm_path == "/api/v1/storage/head":
         return "viewer"
-    if norm_path in {"/api/v1/backup/restore", "/api/v1/settings/reset", "/api/v1/system/folder-path"}:
+    if norm_path in {"/api/v1/backup/restore", "/api/v1/settings/reset", "/api/v1/system/folder-path"} or norm_path.startswith("/api/v1/system/email/"):
         return "admin"
     if (
         norm_path.startswith("/api/v1/detections/")

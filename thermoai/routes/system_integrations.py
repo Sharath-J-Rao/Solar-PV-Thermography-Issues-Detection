@@ -132,17 +132,133 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
 
     @router.get("/api/v1/system/email")
     def email_status() -> dict[str, Any]:
-        from ..email_delivery import enabled, history, provider, configured
-        return {"enabled": enabled(), "provider": provider(), "configured": configured(), "failure_notifications": os.getenv("SOLARPV_EMAIL_FAILURE") == "1", "automatic": os.getenv("SOLARPV_EMAIL_AUTO") == "1", "deliveries": history(app_home) if enabled() else []}
+        from ..email_delivery import configured, enabled, gmail_oauth_configured, history, provider
+        is_enabled = enabled(app_home)
+        return {
+            "enabled": is_enabled,
+            "provider": provider(app_home),
+            "configured": configured(app_home),
+            "gmail_oauth_configured": gmail_oauth_configured(app_home),
+            "failure_notifications": os.getenv("SOLARPV_EMAIL_FAILURE") == "1",
+            "automatic": os.getenv("SOLARPV_EMAIL_AUTO") == "1",
+            "deliveries": history(app_home) if is_enabled else [],
+        }
+
+    @router.get("/api/v1/system/email/config")
+    def get_email_config() -> dict[str, Any]:
+        from ..email_delivery import configured, enabled, gmail_oauth_configured, load_email_config, provider
+        stored = load_email_config(app_home)
+        return {
+            "enabled": enabled(app_home),
+            "provider": provider(app_home),
+            "configured": configured(app_home),
+            "gmail_oauth_configured": gmail_oauth_configured(app_home),
+            "email_from": stored.get("SOLARPV_EMAIL_FROM") or os.getenv("SOLARPV_EMAIL_FROM", ""),
+            "email_to": stored.get("SOLARPV_EMAIL_TO") or os.getenv("SOLARPV_EMAIL_TO", ""),
+            "email_cc": stored.get("SOLARPV_EMAIL_CC") or os.getenv("SOLARPV_EMAIL_CC", ""),
+            "email_bcc": stored.get("SOLARPV_EMAIL_BCC") or os.getenv("SOLARPV_EMAIL_BCC", ""),
+            "smtp_host": stored.get("SOLARPV_SMTP_HOST") or os.getenv("SOLARPV_SMTP_HOST", ""),
+            "smtp_port": stored.get("SOLARPV_SMTP_PORT") or os.getenv("SOLARPV_SMTP_PORT", ""),
+            "smtp_security": stored.get("SOLARPV_SMTP_SECURITY") or os.getenv("SOLARPV_SMTP_SECURITY", ""),
+            "smtp_user": stored.get("SOLARPV_SMTP_USER") or os.getenv("SOLARPV_SMTP_USER", ""),
+            "has_smtp_password": bool(stored.get("SOLARPV_SMTP_PASSWORD") or os.getenv("SOLARPV_SMTP_PASSWORD")),
+            "has_api_key": bool(stored.get("SOLARPV_EMAIL_API_KEY") or os.getenv("SOLARPV_EMAIL_API_KEY")),
+            "gmail_client_id": stored.get("SOLARPV_GMAIL_CLIENT_ID") or os.getenv("SOLARPV_GMAIL_CLIENT_ID", ""),
+            "has_gmail_client_secret": bool(stored.get("SOLARPV_GMAIL_CLIENT_SECRET") or os.getenv("SOLARPV_GMAIL_CLIENT_SECRET")),
+            "has_gmail_refresh_token": bool(stored.get("SOLARPV_GMAIL_REFRESH_TOKEN") or os.getenv("SOLARPV_GMAIL_REFRESH_TOKEN")),
+        }
+
+    @router.post("/api/v1/system/email/config")
+    def save_email_config_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
+        from ..email_delivery import configured, enabled, gmail_oauth_configured, provider, save_email_config
+        from ..secret_store import SecretStoreError
+
+        field_map = {
+            "enabled": "SOLARPV_EMAIL_ENABLED",
+            "provider": "SOLARPV_EMAIL_PROVIDER",
+            "email_from": "SOLARPV_EMAIL_FROM",
+            "email_to": "SOLARPV_EMAIL_TO",
+            "email_cc": "SOLARPV_EMAIL_CC",
+            "email_bcc": "SOLARPV_EMAIL_BCC",
+            "api_key": "SOLARPV_EMAIL_API_KEY",
+            "smtp_host": "SOLARPV_SMTP_HOST",
+            "smtp_port": "SOLARPV_SMTP_PORT",
+            "smtp_security": "SOLARPV_SMTP_SECURITY",
+            "smtp_user": "SOLARPV_SMTP_USER",
+            "smtp_password": "SOLARPV_SMTP_PASSWORD",
+            "gmail_client_id": "SOLARPV_GMAIL_CLIENT_ID",
+            "gmail_client_secret": "SOLARPV_GMAIL_CLIENT_SECRET",
+            "gmail_refresh_token": "SOLARPV_GMAIL_REFRESH_TOKEN",
+        }
+        updates: dict[str, Any] = {}
+        for key, env_key in field_map.items():
+            if key not in payload:
+                continue
+            val = payload[key]
+            if key == "enabled":
+                updates[env_key] = "1" if bool(val) and str(val) != "0" else "0"
+            elif val == "__MASKED__":
+                continue
+            else:
+                updates[env_key] = val
+        try:
+            save_email_config(app_home, updates)
+        except SecretStoreError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        return {
+            "saved": True,
+            "enabled": enabled(app_home),
+            "provider": provider(app_home),
+            "configured": configured(app_home),
+            "gmail_oauth_configured": gmail_oauth_configured(app_home),
+        }
+
+    @router.post("/api/v1/system/email/gmail/auth-url")
+    def gmail_oauth_auth_url(payload: dict[str, Any]) -> dict[str, str]:
+        import uuid
+        from ..email_delivery import build_gmail_oauth_authorize_url, load_email_config
+
+        stored = load_email_config(app_home)
+        client_id = str(payload.get("client_id") or stored.get("SOLARPV_GMAIL_CLIENT_ID") or os.getenv("SOLARPV_GMAIL_CLIENT_ID", "")).strip()
+        redirect_uri = str(payload.get("redirect_uri") or "http://127.0.0.1:8000/api/v1/system/email/gmail/callback").strip()
+        state = str(payload.get("state") or uuid.uuid4().hex).strip()
+        try:
+            url = build_gmail_oauth_authorize_url(client_id, redirect_uri, state)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"authorize_url": url, "state": state, "redirect_uri": redirect_uri}
+
+    @router.post("/api/v1/system/email/gmail/exchange")
+    def gmail_oauth_exchange(payload: dict[str, Any]) -> dict[str, Any]:
+        from ..email_delivery import exchange_gmail_oauth_code, load_email_config
+        from ..secret_store import SecretStoreError
+
+        stored = load_email_config(app_home)
+        client_id = str(payload.get("client_id") or stored.get("SOLARPV_GMAIL_CLIENT_ID") or os.getenv("SOLARPV_GMAIL_CLIENT_ID", "")).strip()
+        client_secret = str(payload.get("client_secret") or stored.get("SOLARPV_GMAIL_CLIENT_SECRET") or os.getenv("SOLARPV_GMAIL_CLIENT_SECRET", "")).strip()
+        code = str(payload.get("code") or "").strip()
+        redirect_uri = str(payload.get("redirect_uri") or "http://127.0.0.1:8000/api/v1/system/email/gmail/callback").strip()
+        if not client_id or not client_secret or not code:
+            raise HTTPException(status_code=422, detail="client_id, client_secret, and authorization code are required.")
+        try:
+            return exchange_gmail_oauth_code(
+                app_home,
+                client_id=client_id,
+                client_secret=client_secret,
+                code=code,
+                redirect_uri=redirect_uri,
+            )
+        except (ValueError, SecretStoreError, OSError) as exc:
+            raise HTTPException(status_code=422, detail=f"Gmail OAuth2 code exchange failed: {exc}") from exc
 
     @router.post("/api/v1/system/email/test")
     def test_email() -> dict[str, Any]:
         from ..email_delivery import enabled, send
         import uuid
-        if not enabled():
+        if not enabled(app_home):
             raise HTTPException(409, "Email is disabled.")
         try:
-            send(None, "test", uuid.uuid4().hex)
+            send(None, "test", uuid.uuid4().hex, home=app_home)
         except Exception as exc:
             raise HTTPException(502, f"Email delivery failed: {type(exc).__name__}") from exc
         return {"sent": True}
@@ -150,7 +266,7 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
     @router.post("/api/v1/system/email/detection/{job_id}")
     def queue_detection_email(job_id: str) -> dict[str, Any]:
         from ..email_delivery import enabled, enqueue
-        if not enabled():
+        if not enabled(app_home):
             raise HTTPException(409, "Email is disabled.")
         job = store.get_job(job_id)
         if not job or job.get("kind") != "inference" or job.get("status") != "completed":
@@ -164,7 +280,7 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
     @router.post("/api/v1/system/email/retry/{delivery_id}")
     def retry_email(delivery_id: str) -> dict[str, Any]:
         from ..email_delivery import enabled, retry
-        if not enabled() or not retry(app_home, delivery_id):
+        if not enabled(app_home) or not retry(app_home, delivery_id):
             raise HTTPException(409, "Delivery cannot be retried.")
         return {"status": "queued"}
 

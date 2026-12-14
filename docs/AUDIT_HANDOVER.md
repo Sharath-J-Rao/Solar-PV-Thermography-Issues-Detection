@@ -3,7 +3,18 @@
 # SolarPV audit implementation handover
 
 Baseline commit: `e211854c50aef4cc5b32b833e9360cb01cc47dcc` (main, 2026-12-13).
+Latest reconciled commit: `412b116` + follow-up gap closure (2026-12-14).
 Audit: `SolarPV_Complete_Code_Audit_v2.1.10.69.4.pdf` (37 findings; user ChatGPT Library).
+
+## Commit `412b116`+ Reconciliation (2026-12-14)
+
+- **Hosted Auth & RBAC (`thermoai/auth.py`)**: JWT + OIDC JWKS (`SOLARPV_JWT_JWKS_URL`), `viewer`/`reviewer`/`operator`/`admin` RBAC, sliding-window rate limiting, audit logging, `GET /api/v1/auth/me`, static `SOLARPV_API_TOKEN` compatibility.
+- **Cloud Object Storage (`thermoai/object_storage.py`, `thermoai/routes/storage.py`)**: `s3://`, `gs://`, and path-jailed local storage; `POST /api/v1/storage/head` & `/presign`; remote input staging in `/api/v1/detect`.
+- **Geo-NMS (`thermoai/geo_nms.py`)**: Wired into georeferenced orthomosaic inference in `thermoai/inference.py`.
+- **Linked VLM Detection UI (`thermoai/web/index.html`, `thermoai/routes/detection_status.py`)**: Docked VLM panel inside Detection Review with live 20%-padded crop preview (`/detections/{id}/crop`) and focused-issue prompt context.
+- **Encrypted Email & Gmail OAuth2 (`thermoai/email_delivery.py`, `thermoai/routes/system_integrations.py`)**: Fernet-encrypted `SecretStore` credential persistence, `GET/POST /api/v1/system/email/config`, and `POST /api/v1/system/email/gmail/auth-url` + `/exchange`.
+- **Windows Mutex Separation (`Run_Installer_Locked.ps1`)**: Separate `Global\SolarPV.Runtime.<SID>` and `Global\SolarPV.Install.<SID>` mutexes.
+- **Multi-Service Docker & Docs (`docker-compose.multi.yml`, `docker-compose.dev.yml`, `HOSTED_DEPLOYMENT.md`, `docs/DETACHED_INFERENCE_DEPLOYMENT.md`)**: `api`, `inference-worker`, and `training-worker --poll-queue` services plus cross-host object-storage/database boundary documentation.
 
 ## ACTIVE PRIORITY — Section 7 first (user-directed, 2026-12-14)
 

@@ -17,10 +17,78 @@ from pathlib import Path
 from typing import Any
 
 from .filesystem import reject_linked_path_components
+from .secret_store import SecretStore
 
 
-def enabled() -> bool:
-    return os.getenv("SOLARPV_EMAIL_ENABLED", "0") == "1"
+_EMAIL_SECRET_NAME = "email_credentials"
+_EMAIL_KEYS = (
+    "SOLARPV_EMAIL_ENABLED",
+    "SOLARPV_EMAIL_PROVIDER",
+    "SOLARPV_EMAIL_FROM",
+    "SOLARPV_EMAIL_TO",
+    "SOLARPV_EMAIL_CC",
+    "SOLARPV_EMAIL_BCC",
+    "SOLARPV_EMAIL_API_KEY",
+    "SOLARPV_SMTP_HOST",
+    "SOLARPV_SMTP_PORT",
+    "SOLARPV_SMTP_SECURITY",
+    "SOLARPV_SMTP_USER",
+    "SOLARPV_SMTP_PASSWORD",
+    "SOLARPV_GMAIL_CLIENT_ID",
+    "SOLARPV_GMAIL_CLIENT_SECRET",
+    "SOLARPV_GMAIL_REFRESH_TOKEN",
+)
+
+
+def _resolve_home(home: Path | None) -> Path | None:
+    if home is not None:
+        return Path(home)
+    env_home = os.getenv("SOLARPV_HOME", "").strip()
+    return Path(env_home) if env_home else None
+
+
+def load_email_config(home: Path | None = None) -> dict[str, str]:
+    """Load encrypted email settings from SecretStore (never plaintext JSON)."""
+    target = _resolve_home(home)
+    if target is None:
+        return {}
+    raw = SecretStore(target, name=_EMAIL_SECRET_NAME).get()
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    return {str(k): str(v) for k, v in parsed.items() if k in _EMAIL_KEYS and v is not None}
+
+
+def save_email_config(home: Path, updates: dict[str, Any]) -> dict[str, str]:
+    """Encrypt and persist email configuration & credentials via SecretStore."""
+    existing = load_email_config(home)
+    for key in _EMAIL_KEYS:
+        if key not in updates:
+            continue
+        val = updates.get(key)
+        if val is None or str(val) == "":
+            existing.pop(key, None)
+        else:
+            existing[key] = str(val).strip()
+    SecretStore(home, name=_EMAIL_SECRET_NAME).set(json.dumps(existing, ensure_ascii=False))
+    return existing
+
+
+def _cfg(name: str, home: Path | None = None, default: str = "") -> str:
+    env_val = os.getenv(name)
+    if env_val is not None and env_val != "":
+        return env_val
+    stored = load_email_config(home).get(name)
+    return stored if stored not in (None, "") else default
+
+
+def enabled(home: Path | None = None) -> bool:
+    return _cfg("SOLARPV_EMAIL_ENABLED", home, "0") == "1"
 
 
 @contextmanager
@@ -56,35 +124,99 @@ def enqueue(home: Path, job_id: str, result: dict[str, Any], *, manual: bool = F
     return key
 
 
-def provider() -> str:
-    return os.getenv("SOLARPV_EMAIL_PROVIDER", "gmail").strip().lower()
+def provider(home: Path | None = None) -> str:
+    return _cfg("SOLARPV_EMAIL_PROVIDER", home, "gmail").strip().lower()
 
 
-def recipients(name: str) -> list[str]:
-    return list(dict.fromkeys(x.strip() for x in os.getenv(name, "").split(",") if x.strip()))
+def recipients(name: str, home: Path | None = None) -> list[str]:
+    return list(dict.fromkeys(x.strip() for x in _cfg(name, home, "").split(",") if x.strip()))
 
 
-def configured() -> bool:
-    mode = provider()
-    return bool(recipients("SOLARPV_EMAIL_TO") and (
-        (os.getenv("SOLARPV_EMAIL_FROM") and os.getenv("SOLARPV_EMAIL_API_KEY"))
+def configured(home: Path | None = None) -> bool:
+    mode = provider(home)
+    return bool(recipients("SOLARPV_EMAIL_TO", home) and (
+        (_cfg("SOLARPV_EMAIL_FROM", home) and _cfg("SOLARPV_EMAIL_API_KEY", home))
         if mode == "sendgrid" else
-        (mode in {"gmail", "smtp", "outlook"} and os.getenv("SOLARPV_SMTP_USER")
-         and (os.getenv("SOLARPV_SMTP_PASSWORD") or (mode == "gmail" and gmail_oauth_configured())) and (mode != "smtp" or os.getenv("SOLARPV_SMTP_HOST")))))
+        (mode in {"gmail", "smtp", "outlook"} and _cfg("SOLARPV_SMTP_USER", home)
+         and (_cfg("SOLARPV_SMTP_PASSWORD", home) or (mode == "gmail" and gmail_oauth_configured(home)))
+         and (mode != "smtp" or _cfg("SOLARPV_SMTP_HOST", home)))))
 
 
-def gmail_oauth_configured() -> bool:
-    return all(os.getenv("SOLARPV_GMAIL_" + field) for field in
+def gmail_oauth_configured(home: Path | None = None) -> bool:
+    return all(_cfg("SOLARPV_GMAIL_" + field, home) for field in
                ("CLIENT_ID", "CLIENT_SECRET", "REFRESH_TOKEN"))
 
 
-def gmail_access_token() -> str:
+def build_gmail_oauth_authorize_url(client_id: str, redirect_uri: str, state: str) -> str:
+    """Build a Google OAuth2 consent URL requesting offline refresh token for Gmail SMTP."""
+    import urllib.parse
+
+    cid = str(client_id or "").strip()
+    redir = str(redirect_uri or "").strip()
+    st = str(state or "").strip()
+    if not cid or not redir or not st:
+        raise ValueError("client_id, redirect_uri, and state are required for Gmail OAuth2 consent.")
+    params = urllib.parse.urlencode({
+        "client_id": cid,
+        "redirect_uri": redir,
+        "response_type": "code",
+        "scope": "https://mail.google.com/",
+        "access_type": "offline",
+        "prompt": "consent",
+        "state": st,
+    })
+    return f"https://accounts.google.com/o/oauth2/v2/auth?{params}"
+
+
+def exchange_gmail_oauth_code(
+    home: Path,
+    *,
+    client_id: str,
+    client_secret: str,
+    code: str,
+    redirect_uri: str,
+) -> dict[str, Any]:
+    """Exchange a Google OAuth2 authorization code and store the refresh token encrypted."""
+    import urllib.parse
+
+    data = urllib.parse.urlencode({
+        "client_id": client_id.strip(),
+        "client_secret": client_secret.strip(),
+        "code": code.strip(),
+        "redirect_uri": redirect_uri.strip(),
+        "grant_type": "authorization_code",
+    }).encode("ascii")
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+
+    request = urllib.request.Request(
+        "https://oauth2.googleapis.com/token",
+        data=data,
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        method="POST",
+    )
+    with urllib.request.build_opener(NoRedirect()).open(request, timeout=20) as response:
+        payload = json.loads(response.read(65536))
+    refresh_token = payload.get("refresh_token")
+    if not isinstance(refresh_token, str) or not refresh_token.strip():
+        raise ValueError("Google OAuth2 token response did not include a refresh_token.")
+    save_email_config(home, {
+        "SOLARPV_GMAIL_CLIENT_ID": client_id.strip(),
+        "SOLARPV_GMAIL_CLIENT_SECRET": client_secret.strip(),
+        "SOLARPV_GMAIL_REFRESH_TOKEN": refresh_token.strip(),
+    })
+    return {"connected": True, "has_refresh_token": True}
+
+
+def gmail_access_token(home: Path | None = None) -> str:
     # Refresh only against Google's fixed HTTPS token endpoint.
     import urllib.parse
     data = urllib.parse.urlencode({
-        "client_id": os.environ["SOLARPV_GMAIL_CLIENT_ID"],
-        "client_secret": os.environ["SOLARPV_GMAIL_CLIENT_SECRET"],
-        "refresh_token": os.environ["SOLARPV_GMAIL_REFRESH_TOKEN"],
+        "client_id": _cfg("SOLARPV_GMAIL_CLIENT_ID", home),
+        "client_secret": _cfg("SOLARPV_GMAIL_CLIENT_SECRET", home),
+        "refresh_token": _cfg("SOLARPV_GMAIL_REFRESH_TOKEN", home),
         "grant_type": "refresh_token",
     }).encode("ascii")
     class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -116,12 +248,12 @@ class PartialDeliveryError(UncertainDeliveryError):
     """Some recipients accepted the message; automatic retry risks duplicates."""
 
 
-def send(payload: bytes | None, job_id: str, key: str) -> None:
-    mode = provider()
-    if not configured():
+def send(payload: bytes | None, job_id: str, key: str, *, home: Path | None = None) -> None:
+    mode = provider(home)
+    if not configured(home):
         raise ValueError("Email provider is not configured")
-    sender = os.getenv("SOLARPV_EMAIL_FROM") or os.environ["SOLARPV_SMTP_USER"]
-    to, cc, bcc = (recipients("SOLARPV_EMAIL_" + field) for field in ("TO", "CC", "BCC"))
+    sender = _cfg("SOLARPV_EMAIL_FROM", home) or _cfg("SOLARPV_SMTP_USER", home)
+    to, cc, bcc = (recipients("SOLARPV_EMAIL_" + field, home) for field in ("TO", "CC", "BCC"))
     subject = "SolarPV inference failed" if payload == b"" else ("SolarPV detection result" if payload is not None else "SolarPV test email")
     body = f"SolarPV job: {job_id}. " + ("Inference failed. Inspect job status in SolarPV." if payload == b"" else "Automated detections require review.")
     if mode == "sendgrid":
@@ -135,7 +267,7 @@ def send(payload: bytes | None, job_id: str, key: str) -> None:
             data["attachments"] = [{"content": base64.b64encode(payload).decode("ascii"),
                                     "type": "application/geo+json", "filename": "detections.geojson"}]
         request = urllib.request.Request("https://api.sendgrid.com/v3/mail/send",
-            data=json.dumps(data).encode("utf-8"), headers={"Authorization": "Bearer " + os.environ["SOLARPV_EMAIL_API_KEY"],
+            data=json.dumps(data).encode("utf-8"), headers={"Authorization": "Bearer " + _cfg("SOLARPV_EMAIL_API_KEY", home),
             "Content-Type": "application/json"}, method="POST")
         # Reject redirects so the provider credential cannot be forwarded.
         class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -152,9 +284,9 @@ def send(payload: bytes | None, job_id: str, key: str) -> None:
         except OSError as exc:
             raise UncertainDeliveryError("Provider outcome unknown") from exc
         return
-    host = {"gmail": "smtp.gmail.com", "outlook": "smtp.office365.com"}.get(mode) or os.environ["SOLARPV_SMTP_HOST"]
-    port = int(os.getenv("SOLARPV_SMTP_PORT", "465" if mode == "gmail" else "587"))
-    security = os.getenv("SOLARPV_SMTP_SECURITY", "ssl" if port == 465 else "starttls").lower()
+    host = {"gmail": "smtp.gmail.com", "outlook": "smtp.office365.com"}.get(mode) or _cfg("SOLARPV_SMTP_HOST", home)
+    port = int(_cfg("SOLARPV_SMTP_PORT", home, "465" if mode == "gmail" else "587"))
+    security = _cfg("SOLARPV_SMTP_SECURITY", home, "ssl" if port == 465 else "starttls").lower()
     if security not in {"ssl", "starttls"} or not 1 <= port <= 65535:
         raise ValueError("SMTP requires TLS and a valid port")
     msg = EmailMessage()
@@ -170,13 +302,13 @@ def send(payload: bytes | None, job_id: str, key: str) -> None:
     try:
         if security == "starttls":
             smtp.starttls(context=context)
-        if mode == "gmail" and gmail_oauth_configured():
-            token = gmail_access_token()
-            user = os.environ["SOLARPV_SMTP_USER"]
+        if mode == "gmail" and gmail_oauth_configured(home):
+            token = gmail_access_token(home)
+            user = _cfg("SOLARPV_SMTP_USER", home)
             smtp.auth("XOAUTH2", lambda challenge=None: f"user={user}\x01auth=Bearer {token}\x01\x01" if challenge is None else "")
         else:
-            password = os.environ["SOLARPV_SMTP_PASSWORD"]
-            smtp.login(os.environ["SOLARPV_SMTP_USER"], password.replace(" ", "") if mode == "gmail" else password)
+            password = _cfg("SOLARPV_SMTP_PASSWORD", home)
+            smtp.login(_cfg("SOLARPV_SMTP_USER", home), password.replace(" ", "") if mode == "gmail" else password)
         try:
             refused = smtp.send_message(msg, to_addrs=list(dict.fromkeys(to + cc + bcc)))
         except (OSError, smtplib.SMTPServerDisconnected) as exc:
@@ -192,7 +324,7 @@ def send(payload: bytes | None, job_id: str, key: str) -> None:
 
 
 def process_one(home: Path) -> None:
-    if not enabled():
+    if not enabled(home):
         return
     with connect(home) as db:
         db.execute("BEGIN IMMEDIATE")
@@ -204,7 +336,7 @@ def process_one(home: Path) -> None:
         lease = time.time() + 600
         db.execute("UPDATE deliveries SET state='sending',attempts=attempts+1,next_at=? WHERE id=?", (lease, key))
     try:
-        send(payload, job, key)
+        send(payload, job, key, home=home)
     except Exception as exc:
         # Never expose credentials or SMTP server response text.
         with connect(home) as db:

@@ -2,15 +2,21 @@
 
 The default desktop and single-service hosted behavior remains unchanged. The inference service can now run in an **independent Docker container**, without importing FastAPI or starting a second web server, while the API continues providing the existing Detect & Review, Option 2, job status, event stream and review/export endpoints.
 
-## Start the optional two-service layout
+## Start the multi-service layout
 
-From the repository root, prepare the same strong `SOLARPV_API_TOKEN` and `SOLARPV_ALLOWED_HOSTS` environment values described in `HOSTED_DEPLOYMENT.md`, then run:
+From the repository root, prepare the environment values described in `HOSTED_DEPLOYMENT.md`, then run:
+
+```bash
+docker compose -f docker-compose.multi.yml up --build
+```
+
+For the legacy two-service overlay (`api` + `inference-worker` only):
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.inference-worker.yml up --build
 ```
 
-The overlay sets `SOLARPV_INFERENCE_DISPATCH_MODE=external` for the API. The `inference-worker` container starts `python -m thermoai.inference_worker --database /data/app.sqlite3 --poll-queue`, shares the named `solarpv_data` volume and claims jobs transactionally. It is not exposed on an HTTP port and does not need the API's bearer token. The container has the API-only HTTP healthcheck disabled. `stop_grace_period: 2h` lets a busy worker finish before Docker force-kills it; choose a policy consistent with site run lengths.
+`docker-compose.multi.yml` sets `SOLARPV_INFERENCE_DISPATCH_MODE=external` for `api`, starts `inference-worker` (`python -m thermoai.inference_worker --database /data/app.sqlite3 --poll-queue`) and `training-worker` (`python run_training_worker.py --poll-queue --database /data/app.sqlite3 --app-home /data`), and shares the named `solarpv_data` volume. For local development overrides, layer `-f docker-compose.dev.yml`.
 
 For the default desktop/single-service mode, keep `SOLARPV_INFERENCE_DISPATCH_MODE=local` (the default). It uses the existing serial warm process with stdin dispatch and keeps old installations working.
 

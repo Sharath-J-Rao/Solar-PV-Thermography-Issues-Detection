@@ -107,3 +107,70 @@ def test_detection_crop_project_report_and_page_filters(tmp_path: Path) -> None:
     page_empty = client.get(f"/api/v1/runs/{run_id}/detections/page?min_confidence=0.95")
     assert page_empty.status_code == 200
     assert page_empty.json()["items"] == []
+
+
+def test_encrypted_email_config_and_gmail_oauth_setup(tmp_path: Path, monkeypatch) -> None:
+    app = create_app(tmp_path / "app.sqlite3")
+    client = TestClient(app)
+
+    save_resp = client.post(
+        "/api/v1/system/email/config",
+        json={
+            "enabled": True,
+            "provider": "gmail",
+            "email_to": "ops@example.com",
+            "smtp_user": "alerts@example.com",
+            "smtp_password": "app-secret-password",
+            "gmail_client_id": "client-123.apps.googleusercontent.com",
+        },
+    )
+    assert save_resp.status_code == 200
+    assert save_resp.json()["saved"] is True
+    assert save_resp.json()["enabled"] is True
+    assert save_resp.json()["configured"] is True
+
+    # Ensure plaintext password is not exposed by GET /config or user_settings.json
+    cfg_resp = client.get("/api/v1/system/email/config")
+    assert cfg_resp.status_code == 200
+    cfg = cfg_resp.json()
+    assert cfg["has_smtp_password"] is True
+    assert "app-secret-password" not in cfg_resp.text
+    settings_file = tmp_path / "user_settings.json"
+    if settings_file.exists():
+        assert "app-secret-password" not in settings_file.read_text(encoding="utf-8")
+
+    auth_resp = client.post(
+        "/api/v1/system/email/gmail/auth-url",
+        json={"redirect_uri": "http://127.0.0.1:8000/callback", "state": "state-xyz"},
+    )
+    assert auth_resp.status_code == 200
+    assert "accounts.google.com/o/oauth2/v2/auth" in auth_resp.json()["authorize_url"]
+    assert "state=state-xyz" in auth_resp.json()["authorize_url"]
+
+    import urllib.request
+
+    class _FakeTokenResponse:
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def read(self, _n=-1):
+            return b'{"access_token":"ya29.test","refresh_token":"1//refresh-secret"}'
+
+    class _FakeOpener:
+        def open(self, *_a, **_kw):
+            return _FakeTokenResponse()
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_a, **_kw: _FakeOpener())
+    ex_resp = client.post(
+        "/api/v1/system/email/gmail/exchange",
+        json={
+            "client_id": "client-123.apps.googleusercontent.com",
+            "client_secret": "secret-xyz",
+            "code": "auth-code-123",
+            "redirect_uri": "http://127.0.0.1:8000/callback",
+        },
+    )
+    assert ex_resp.status_code == 200
+    assert ex_resp.json()["has_refresh_token"] is True
+    assert client.get("/api/v1/system/email/config").json()["has_gmail_refresh_token"] is True

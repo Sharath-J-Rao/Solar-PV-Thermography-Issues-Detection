@@ -6,13 +6,14 @@ Build the CPU image with `docker compose build`. Optional NVIDIA CUDA deployment
 
 ## Authentication and provider secrets
 
-Hosted UI requests use a bearer token configured by the deployment operator. The browser's first-use authentication dialog stores the entered token in session-scoped browser storage; it is not written into the project database or sent to the AI provider. The server continues to validate `SOLARPV_API_TOKEN`. Configure the token through the host's secret environment mechanism, restrict network ingress, use TLS, and rotate it regularly.
+Hosted UI and API requests support static bearer tokens (`SOLARPV_API_TOKEN`) as well as JWT and OIDC JWKS validation (`SOLARPV_JWT_SECRET`, `SOLARPV_JWT_PUBLIC_KEY`, `SOLARPV_JWT_JWKS_URL`) with role-based access control (`viewer`, `reviewer`, `operator`, `admin`), sliding-window rate limiting (`SOLARPV_RATE_LIMIT_RPM`), and structured `thermoai.auth` audit logging. Configure secrets through the host's secret environment mechanism, restrict network ingress, use TLS, and rotate credentials regularly.
 
-AI and VLM provider credentials belong only in the API process environment (`SOLARPV_AI_API_KEY`, `SOLARPV_AI_MODEL`, optional `SOLARPV_AI_BASE_URL`). A vision-capable model is required for VLM Review. Provider secrets must not be placed in source control, project settings, browser storage or request payloads.
+AI and VLM provider credentials belong only in the API process environment (`SOLARPV_AI_API_KEY`, `SOLARPV_AI_MODEL`, optional `SOLARPV_AI_BASE_URL`). Email/SMTP/Gmail OAuth2 credentials saved via `/api/v1/system/email/config` are encrypted at rest via `SecretStore` (Fernet) rather than plaintext JSON.
 
-## Single-host deployment boundary
+## Single-host vs. cross-host deployment
 
-The current hosted deployment is a single-application, single-host architecture backed by a persistent local data volume and SQLite/host-local locks. It is not a horizontally scalable multi-node service and does not provide enterprise identity, per-user RBAC or shared multi-tenant isolation. Treat one deployment as one trusted operator boundary. Separate customer/site deployments are required where independent authorization or data isolation is needed.
+- **Same-host multi-service Docker (`docker-compose.multi.yml`)**: Runs separate `api`, `inference-worker`, and `training-worker` containers sharing the persistent `solarpv_data` volume and SQLite database.
+- **Cross-host / cloud object storage**: `thermoai/object_storage.py` and `/api/v1/storage/head` + `/api/v1/storage/presign` support `s3://` and `gs://` inputs/artifacts (staged automatically in `/api/v1/detect`). Cross-host worker scaling still requires replacing SQLite with an external network database and message broker (never mount SQLite over NFS across multiple hosts).
 
 Within a deployment, VLM visual patterns are scoped by SolarPV project. Use a separate project per site when pattern memory must not cross site boundaries. The pattern-memory SQLite sidecar is included in application backup and restore.
 
