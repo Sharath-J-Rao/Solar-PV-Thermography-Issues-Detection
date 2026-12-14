@@ -447,6 +447,9 @@ def _cleanup_upload_storage(staging: Path, complete: Path, *, now: datetime | No
     current = now or datetime.now(timezone.utc)
     expiry = current - _UPLOAD_TTL
     try:
+        # Reject redirected managed roots before resolving or enumerating them.
+        reject_linked_path_components(staging.parent, staging, label="Upload staging cleanup root")
+        reject_linked_path_components(complete.parent, complete, label="Upload completion cleanup root")
         staging_root = staging.resolve(strict=True)
         complete_root = complete.resolve(strict=True)
     except (OSError, RuntimeError):
