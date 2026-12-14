@@ -246,10 +246,22 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
     @asynccontextmanager
     async def app_lifespan(live_app):
         """Own application-level background worker cleanup using FastAPI lifespan."""
+        email_stop = threading.Event()
+        def email_loop():
+            from .email_delivery import process_one
+            while not email_stop.wait(5):
+                try:
+                    process_one(app_home)
+                except Exception:
+                    logging.exception("Email outbox processing failed")
+        email_thread = threading.Thread(target=email_loop, daemon=True, name="email-outbox")
+        email_thread.start()
         try:
             yield
         finally:
+            email_stop.set()
             import asyncio
+            await asyncio.to_thread(email_thread.join, 2)
             await asyncio.to_thread(raster_cache.close)
             dataset_service = getattr(live_app.state, "dataset_job_service", None)
             if dataset_service is not None:

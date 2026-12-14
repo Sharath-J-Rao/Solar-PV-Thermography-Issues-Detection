@@ -130,4 +130,35 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
                 "message": ("MCP server process detected; protocol connection is managed by the external host."
                             if sessions else "No MCP host session is currently detected.")}
 
+    @router.get("/api/v1/system/email")
+    def email_status() -> dict[str, Any]:
+        from ..email_delivery import enabled, history
+        return {"enabled": enabled(), "deliveries": history(app_home) if enabled() else []}
+
+    @router.post("/api/v1/system/email/test")
+    def test_email() -> dict[str, Any]:
+        from ..email_delivery import enabled, send
+        import uuid
+        if not enabled():
+            raise HTTPException(409, "Email is disabled.")
+        try:
+            send(None, "test", uuid.uuid4().hex)
+        except Exception as exc:
+            raise HTTPException(502, f"Email delivery failed: {type(exc).__name__}") from exc
+        return {"sent": True}
+
+    @router.post("/api/v1/system/email/detection/{job_id}")
+    def queue_detection_email(job_id: str) -> dict[str, Any]:
+        from ..email_delivery import enabled, enqueue
+        if not enabled():
+            raise HTTPException(409, "Email is disabled.")
+        job = store.get_job(job_id)
+        if not job or job.get("kind") != "inference" or job.get("status") != "completed":
+            raise HTTPException(404, "Completed inference job not found.")
+        try:
+            key = enqueue(app_home, job_id, job.get("result") or {}, manual=True)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return {"delivery_id": key, "status": "queued"}
+
     return router

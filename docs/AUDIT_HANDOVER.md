@@ -830,3 +830,7 @@ Patch increment for Python 3.10 startup fixes and optional component CI coverage
 
 
 V2.9.3 startup hotfix: corrected dataset_builder version marker; isolated PyTorch hardware wheel installation from shared dependency resolution on PyPI. User Windows retest pending.
+
+
+### Email integration phase 1
+Opt-in TLS SMTP, environment-only credentials, fixed recipients, durable outbox, automatic completed inference GeoJSON, test/status/manual resend API. Pending: UI, OAuth/API providers, ambiguous sending-state recovery, failure notifications, integration tests and live SMTP acceptance.

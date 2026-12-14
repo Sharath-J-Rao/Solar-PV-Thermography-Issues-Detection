@@ -704,6 +704,14 @@ class InferenceJobRunner:
                 )
                 _job_update(job_id, status="completed", phase="completed", message="Inference completed.", result=completed_result)
                 cancel_path.unlink(missing_ok=True)
+                try:
+                    from .email_delivery import enabled, enqueue
+                    if enabled() and os.getenv("SOLARPV_EMAIL_AUTO", "0") == "1":
+                        saved = store.get_job(job_id) or {}
+                        if saved.get("status") == "completed":
+                            enqueue(app_home, job_id, completed_result)
+                except Exception:
+                    logging.exception("Could not queue email for completed inference job %s", job_id)
             except InferenceCancelled as exc:
                 cancel_file = app_home / "cache" / "inference_workers" / f"{job_id}.cancel"
                 cancel_file.unlink(missing_ok=True)
