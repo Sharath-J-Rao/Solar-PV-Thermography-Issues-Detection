@@ -20,6 +20,7 @@ class RasterCacheLifecycle:
         self._active = 0
         self._closing = False
         self._caches = {}
+        self._local = threading.local()
         self._pid = os.getpid()
 
     @contextmanager
@@ -29,14 +30,14 @@ class RasterCacheLifecycle:
                 raise RuntimeError("Raster cache is unavailable during shutdown")
             self._active += 1
         try:
-            dataset = get_thread_raster(path)
+            dataset = get_thread_raster(path, _local=self._local)
             with self._condition:
-                cache = _LOCAL.datasets
+                cache = self._local.datasets
                 self._caches[id(cache)] = cache
             yield dataset
         except Exception:
             # Release failed readers before decrementing active admission.
-            close_thread_rasters()
+            close_thread_rasters(_local=self._local)
             raise
         finally:
             with self._condition:
@@ -66,7 +67,7 @@ def _close_dataset(dataset) -> None:
         logging.getLogger(__name__).warning("Could not close cached raster", exc_info=True)
 
 
-def get_thread_raster(path: str | Path):
+def get_thread_raster(path: str | Path, *, _local=_LOCAL):
     """Return a thread-owned Rasterio dataset, reopening when its file changes.
 
     Rasterio/GDAL dataset handles are not shared across request threads. Each
@@ -78,14 +79,14 @@ def get_thread_raster(path: str | Path):
     source = Path(path).expanduser().resolve(strict=True)
     stat = source.stat()
     key = (str(source), stat.st_dev, stat.st_ino, stat.st_ctime_ns, stat.st_mtime_ns, stat.st_size)
-    cache = getattr(_LOCAL, "datasets", None)
+    cache = getattr(_local, "datasets", None)
     # Never reuse a GDAL handle inherited from a different process.
-    if getattr(_LOCAL, "pid", None) != os.getpid():
+    if getattr(_local, "pid", None) != os.getpid():
         cache = None
-        _LOCAL.pid = os.getpid()
+        _local.pid = os.getpid()
     if cache is None:
         cache = OrderedDict()
-        _LOCAL.datasets = cache
+        _local.datasets = cache
 
     dataset = cache.pop(key, None)
     if dataset is not None and not dataset.closed:
@@ -106,12 +107,12 @@ def get_thread_raster(path: str | Path):
     return dataset
 
 
-def close_thread_rasters() -> None:
+def close_thread_rasters(*, _local=_LOCAL) -> None:
     """Close every dataset owned by the current worker/request thread."""
     # A child process must not explicitly close its parent's GDAL handles.
-    if getattr(_LOCAL, "pid", None) != os.getpid():
+    if getattr(_local, "pid", None) != os.getpid():
         return
-    cache = getattr(_LOCAL, "datasets", None)
+    cache = getattr(_local, "datasets", None)
     if not cache:
         return
     while cache:
