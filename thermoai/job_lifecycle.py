@@ -147,7 +147,7 @@ class JobLifecycleService:
         if item is None:
             raise JobLifecycleError(404, "Job not found.")
         kind = str(item.get("kind"))
-        if kind not in {"training", "inference"}:
+        if kind not in {"training", "inference", "dataset"}:
             raise JobLifecycleError(409, "This job kind does not support cancellation.")
         if item.get("status") not in {"queued", "running"}:
             raise JobLifecycleError(409, f"This job is already {item.get('status')}.")
@@ -161,7 +161,11 @@ class JobLifecycleService:
             if item is None or item.get("status") not in {"queued", "running"}:
                 raise JobLifecycleError(409, "Job is no longer cancellable.")
         progress = dict(item.get("progress") or {})
-        worker_folder = "training_workers" if kind == "training" else "inference_workers"
+        worker_folder = {
+            "training": "training_workers",
+            "inference": "inference_workers",
+            "dataset": "dataset_workers",
+        }[kind]
         cache_root = self.app_home / "cache"
         worker_root = cache_root / worker_folder
         try:
@@ -210,6 +214,8 @@ class JobLifecycleService:
         message = (
             "Cancellation requested; waiting for a safe training batch/epoch boundary."
             if kind == "training" else
+            "Cancellation requested; waiting for a safe Make Data tile boundary."
+            if kind == "dataset" else
             "Cancellation requested; waiting for a safe inference tile/image boundary."
         )
         self.store.update_job(safe_id, phase="cancelling", message=message, progress=progress)
