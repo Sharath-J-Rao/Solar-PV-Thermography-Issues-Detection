@@ -30,3 +30,25 @@ def test_disabled_outbox_does_not_create_database(tmp_path, monkeypatch):
     monkeypatch.delenv("SOLARPV_EMAIL_ENABLED", raising=False)
     mail.process_one(tmp_path)
     assert not (tmp_path / "email_outbox.sqlite3").exists()
+
+
+def test_failure_notification_deduplicated(tmp_path):
+    assert mail.enqueue_failure(tmp_path, "job") == mail.enqueue_failure(tmp_path, "job")
+    assert len(mail.history(tmp_path)) == 1
+
+
+def test_uncertain_provider_outcome_not_retried(tmp_path, monkeypatch):
+    monkeypatch.setenv("SOLARPV_EMAIL_ENABLED", "1")
+    key = mail.enqueue_failure(tmp_path, "job")
+    calls = []
+
+    def send(*args):
+        calls.append(args)
+        raise mail.UncertainDeliveryError("unknown")
+
+    monkeypatch.setattr(mail, "send", send)
+    mail.process_one(tmp_path)
+    mail.process_one(tmp_path)
+    assert len(calls) == 1
+    assert mail.history(tmp_path)[0]["state"] == "uncertain"
+    assert mail.retry(tmp_path, key)
