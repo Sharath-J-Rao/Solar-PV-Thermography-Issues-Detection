@@ -8,6 +8,12 @@ services:
         SOLARPV_TORCH_CHANNEL: ${SOLARPV_TORCH_CHANNEL:-cpu}
     image: solarpv:hosted
     restart: unless-stopped
+    stop_grace_period: 2h
+    logging:
+      driver: local
+      options:
+        max-size: "20m"
+        max-file: "5"
     ports:
       # Default to a local HTTPS reverse proxy; opt in to a wider bind explicitly.
       - "${SOLARPV_BIND_ADDRESS:-127.0.0.1}:${PORT:-8000}:8000"

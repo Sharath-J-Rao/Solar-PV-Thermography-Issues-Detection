@@ -1,0 +1,40 @@
+# Optional public HTTPS ingress. Combine with base and desired GPU profile.
+services:
+  solarpv:
+    environment:
+      SOLARPV_TRUSTED_PROXY_IPS: "${SOLARPV_PROXY_IP:-172.29.83.2}"
+    networks:
+      - default
+      - ingress
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      solarpv:
+        condition: service_healthy
+    environment:
+      SOLARPV_DOMAIN: "${SOLARPV_DOMAIN:?Set the public DNS hostname}"
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - solarpv_tls_data:/data
+      - solarpv_tls_config:/config
+    networks:
+      ingress:
+        ipv4_address: "${SOLARPV_PROXY_IP:-172.29.83.2}"
+    logging:
+      driver: local
+      options:
+        max-size: "20m"
+        max-file: "5"
+networks:
+  ingress:
+    ipam:
+      config:
+        - subnet: "${SOLARPV_PROXY_SUBNET:-172.29.83.0/24}"
+volumes:
+  solarpv_tls_data:
+  solarpv_tls_config:
