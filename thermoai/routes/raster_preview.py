@@ -193,10 +193,6 @@ def build_router(*, store: Any, raster_cache: RasterCacheLifecycle | None = None
         except HTTPException:
             raise
         except Exception as exc:
-            # Discard potentially damaged GDAL handles on their owning thread.
-            # Successful requests retain the existing bounded reader cache.
-            from ..raster_cache import close_thread_rasters
-            close_thread_rasters()
             raise HTTPException(status_code=422, detail=f"Could not render raster tile: {exc}") from exc
 
     return router
