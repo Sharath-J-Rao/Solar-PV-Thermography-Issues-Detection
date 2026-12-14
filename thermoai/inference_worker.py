@@ -97,7 +97,10 @@ def execute_one_job(runtime: Any, job_id: str, dispatch_owner: str | None = None
             item = store.get_job(job_id)
             if (item and item.get("status") in {"queued", "running", "cancelling"}
                     and str((item.get("progress") or {}).get("dispatch_owner") or "") == str(dispatch_owner or "")):
-                cancel_requested = bool(cancel_path and cancel_path.is_file())
+                # A replaced cancellation marker must never be followed: require a
+                # regular, non-linked file just as cancellation cleanup does.
+                from .filesystem import is_regular_nonsymlink_file
+                cancel_requested = bool(cancel_path and is_regular_nonsymlink_file(cancel_path))
                 cancelled = cancel_requested and isinstance(exc, (KeyboardInterrupt, InferenceCancelled))
                 store.update_job(
                     job_id,
