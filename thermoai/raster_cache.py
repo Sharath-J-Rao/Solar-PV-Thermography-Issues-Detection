@@ -6,9 +6,52 @@ from pathlib import Path
 import threading
 import os
 import logging
+from contextlib import contextmanager
 
 _LOCAL = threading.local()
 _MAX_OPEN_PER_THREAD = 4
+
+
+class RasterCacheLifecycle:
+    """Application-owned admission and cleanup for idle thread-local caches."""
+
+    def __init__(self):
+        self._condition = threading.Condition()
+        self._active = 0
+        self._closing = False
+        self._caches = {}
+        self._pid = os.getpid()
+
+    @contextmanager
+    def borrow(self, path):
+        with self._condition:
+            if self._closing or self._pid != os.getpid():
+                raise RuntimeError("Raster cache is unavailable during shutdown")
+            self._active += 1
+        try:
+            dataset = get_thread_raster(path)
+            with self._condition:
+                cache = _LOCAL.datasets
+                self._caches[id(cache)] = cache
+            yield dataset
+        finally:
+            with self._condition:
+                self._active -= 1
+                self._condition.notify_all()
+
+    def close(self):
+        if self._pid != os.getpid():
+            return
+        with self._condition:
+            self._closing = True
+            while self._active:
+                self._condition.wait()
+            for cache in self._caches.values():
+                while cache:
+                    _, dataset = cache.popitem(last=False)
+                    _close_dataset(dataset)
+            self._caches.clear()
+
 
 
 def _close_dataset(dataset) -> None:
