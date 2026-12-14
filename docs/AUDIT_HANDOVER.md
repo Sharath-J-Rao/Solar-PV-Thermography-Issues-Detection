@@ -1,3 +1,5 @@
+> **Active execution queue:** [MASTER_IMPLEMENTATION_REGISTER.md](MASTER_IMPLEMENTATION_REGISTER.md). This supersedes overlapping historical task lists below; retain them as evidence.
+
 # SolarPV audit implementation handover
 
 Baseline commit: `e211854c50aef4cc5b32b833e9360cb01cc47dcc` (main, 2026-12-13).
