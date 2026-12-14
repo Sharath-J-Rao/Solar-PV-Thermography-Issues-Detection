@@ -4,14 +4,19 @@ rem Match UTF-8 path files emitted by the PowerShell helpers.
 chcp 65001 >nul
 if "%SOLARPV_INSTALL_LOCK_HELD%"=="1" goto :installer_locked
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0Run_Installer_Locked.ps1" -Installer "%~f0"
-exit /b %errorlevel%
+set "LAUNCH_EXIT=%errorlevel%"
+if not "%LAUNCH_EXIT%"=="0" (
+    echo ERROR: SolarPV entrypoint failed with exit code %LAUNCH_EXIT%.
+    pause
+)
+exit /b %LAUNCH_EXIT%
 :installer_locked
 set "SOLARPV_INSTALL_LOCK_HELD="
-title Install Solar PV ONNX CUDA Runtime v2.9.1
+title Install Solar PV ONNX CUDA Runtime v2.9.2
 for %%I in ("%~dp0.") do set "APP_ROOT=%%~fI"
 cd /d "%APP_ROOT%"
 set "STATE_DIR=%LOCALAPPDATA%\SolarPV_Thermography_AI"
-set "APP_VERSION=2.9.1"
+set "APP_VERSION=2.9.2"
 set "VERSION_STATE_DIR=%STATE_DIR%\versions\%APP_VERSION%"
 set "STATE_FILE=%VERSION_STATE_DIR%\installation_path.txt"
 set "LEGACY_STATE_FILE=%STATE_DIR%\installation_path.txt"
