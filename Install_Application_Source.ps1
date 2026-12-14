@@ -112,6 +112,14 @@ try {
         Assert-RealDirectory $previous[0].FullName 'Interrupted source installation backup'
         Move-Item -LiteralPath $previous[0].FullName -Destination $destination
     }
+    # Under the exclusive installer lock, discard only abandoned staging trees for this version.
+    $abandoned = @(Get-ChildItem -LiteralPath $appParent -Directory -Force |
+        Where-Object { $_.Name -match ('^\.stage-' + [regex]::Escape($AppVersion) + '-[0-9a-f]{32}$') })
+    foreach ($entry in $abandoned) {
+        Assert-RealDirectory $entry.FullName 'Abandoned source staging directory'
+        try { Remove-Item -LiteralPath $entry.FullName -Recurse -Force }
+        catch { Write-Warning "Could not remove abandoned staging directory: $($entry.FullName)" }
+    }
     $token = [Guid]::NewGuid().ToString('N')
     $staging = Join-Path $appParent (".stage-" + $AppVersion + "-" + $token)
     $backup = Join-Path $appParent (".old-" + $AppVersion + "-" + $token)
