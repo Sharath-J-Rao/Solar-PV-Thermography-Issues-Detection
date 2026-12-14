@@ -940,6 +940,14 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
   <p class="lead">Global settings. Changes are validated and auto-saved when you leave a field. Items marked <span class="tag nw">not yet applied</span> are stored for upcoming engine work and do not change results yet.</p>
   <div class="cardx"><h2><svg class="ic"><use href="#i-cpu"/></svg>Training parameters</h2>
     <div class="row"><span class="hint" style="margin:0">Model, optimizer, augmentation, loss weights and run options live on the Train workspace.</span><button class="btn primary" style="margin-left:auto" onclick="showTab('training')">Open training parameters</button></div></div>
+  <div class="cardx" id="emailPanel">
+    <h2>Integrations — Gmail</h2>
+    <p class="hint">Configure Gmail and the common recipient in the server environment. Automatic delivery sends unreviewed GeoJSON. Credentials never enter the browser.</p>
+    <div class="row"><button class="btn" onclick="refreshEmail()">Refresh history</button><button class="btn" onclick="emailAction('/test')">Send test email</button></div>
+    <p id="emailState" class="hint"></p>
+    <div class="row"><input id="emailJob" placeholder="Completed inference job ID" aria-label="Completed inference job ID"><button class="btn" onclick="queueEmailJob()">Queue GeoJSON email</button></div>
+    <div id="emailHistory"></div>
+  </div>
   <div class="cardx" id="backupPanel">
     <h2><svg class="ic"><use href="#i-folder"/></svg>Application backup and restore</h2>
     <p class="hint">Backs up the application database, global settings and saved UI preferences. Original thermal imagery, datasets, model weights and generated exports remain in their existing folders and must be backed up separately.</p>
@@ -4228,7 +4236,33 @@ async function restoreApplicationBackup(file) {
     $('restoreBackupFile').value = '';
   }
 }
+async function refreshEmail() {
+  try {
+    const data = await api('/api/v1/system/email');
+    $('emailState').textContent = (data.enabled ? 'Enabled' : 'Disabled') + ' · ' + (data.configured ? 'Configured' : 'Not configured') + ' · Automatic: ' + (data.automatic ? 'on' : 'off');
+    const root = $('emailHistory'); root.replaceChildren();
+    for (const item of data.deliveries || []) {
+      const row = document.createElement('div'); row.className = 'row';
+      const label = document.createElement('span'); label.textContent = item.job_id + ' · ' + item.state + ' · attempts: ' + item.attempts + (item.error ? ' · ' + item.error : ''); row.append(label);
+      if (['failed','uncertain'].includes(item.state)) {
+        const button = document.createElement('button'); button.className = 'btn'; button.textContent = 'Retry';
+        button.onclick = () => { if (item.state !== 'uncertain' || confirm('Previous delivery may have succeeded. Retry anyway?')) emailAction('/retry/' + encodeURIComponent(item.id)); }; row.append(button);
+      }
+      root.append(row);
+    }
+  } catch (e) { $('emailState').textContent = e.message; }
+}
+async function emailAction(path) {
+  try { await api('/api/v1/system/email' + path, {method:'POST'}); toast('Email request accepted', 'ok'); }
+  catch (e) { toast(e.message, 'err'); }
+  await refreshEmail();
+}
+function queueEmailJob() {
+  const id = $('emailJob').value.trim();
+  if (id) emailAction('/detection/' + encodeURIComponent(id));
+}
 async function loadSettings() {
+  refreshEmail();
   try { [SCH, SET] = await Promise.all([api('/api/v1/settings/schema'), api('/api/v1/settings')]); renderSettingsUI(); applyDerived(); }
   catch (e) { $('settingsRoot').innerHTML = '<div class="banner warn">Settings could not be loaded: ' + esc(e.message) + '</div>'; }
 }

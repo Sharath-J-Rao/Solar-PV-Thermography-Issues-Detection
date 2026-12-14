@@ -8,6 +8,7 @@ import sqlite3
 import ssl
 import time
 import uuid
+from contextlib import contextmanager
 from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
@@ -19,12 +20,17 @@ def enabled() -> bool:
     return os.getenv("SOLARPV_EMAIL_ENABLED", "0") == "1"
 
 
-def connect(home: Path) -> sqlite3.Connection:
+@contextmanager
+def connect(home: Path):
     path = home / "email_outbox.sqlite3"
     reject_linked_path_components(home, path, label="Email outbox")
     db = sqlite3.connect(path, timeout=10)
     db.execute("CREATE TABLE IF NOT EXISTS deliveries (id TEXT PRIMARY KEY, job_id TEXT NOT NULL, payload BLOB, state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_at REAL NOT NULL, error TEXT)")
-    return db
+    try:
+        with db:
+            yield db
+    finally:
+        db.close()
 
 
 def enqueue(home: Path, job_id: str, result: dict[str, Any], *, manual: bool = False) -> str:
@@ -43,8 +49,8 @@ def enqueue(home: Path, job_id: str, result: dict[str, Any], *, manual: bool = F
 
 
 def send(payload: bytes | None, job_id: str, key: str) -> None:
-    host = os.environ["SOLARPV_SMTP_HOST"]
-    sender = os.environ["SOLARPV_EMAIL_FROM"]
+    host = "smtp.gmail.com"
+    sender = os.environ["SOLARPV_SMTP_USER"]
     recipients = [x.strip() for x in os.environ["SOLARPV_EMAIL_TO"].split(",") if x.strip()]
     if not recipients:
         raise ValueError("No configured recipients")
@@ -57,12 +63,11 @@ def send(payload: bytes | None, job_id: str, key: str) -> None:
     if payload is not None:
         msg.add_attachment(payload, maintype="application", subtype="geo+json", filename="detections.geojson")
     context = ssl.create_default_context()
-    port = int(os.getenv("SOLARPV_SMTP_PORT", "587"))
+    port = 465
     with (smtplib.SMTP_SSL(host, port, timeout=20, context=context) if port == 465 else smtplib.SMTP(host, port, timeout=20)) as smtp:
         if port != 465:
             smtp.starttls(context=context)
-        if os.getenv("SOLARPV_SMTP_USER"):
-            smtp.login(os.environ["SOLARPV_SMTP_USER"], os.environ["SOLARPV_SMTP_PASSWORD"])
+        smtp.login(sender, os.environ["SOLARPV_SMTP_PASSWORD"].replace(" ", ""))
         refused = smtp.send_message(msg)
         if refused:
             raise RuntimeError("One or more recipients were refused")
@@ -73,11 +78,12 @@ def process_one(home: Path) -> None:
         return
     with connect(home) as db:
         db.execute("BEGIN IMMEDIATE")
+        db.execute("UPDATE deliveries SET state='uncertain',error='InterruptedDelivery' WHERE state='sending' AND next_at<=?", (time.time(),))
         row = db.execute("SELECT id,job_id,payload,attempts FROM deliveries WHERE state='queued' AND next_at<=? ORDER BY next_at LIMIT 1", (time.time(),)).fetchone()
         if row is None:
             return
         key, job, payload, attempts = row
-        db.execute("UPDATE deliveries SET state='sending',attempts=attempts+1 WHERE id=?", (key,))
+        db.execute("UPDATE deliveries SET state='sending',attempts=attempts+1,next_at=? WHERE id=?", (time.time()+600, key))
     try:
         send(payload, job, key)
     except Exception as exc:
@@ -93,3 +99,8 @@ def history(home: Path) -> list[dict[str, Any]]:
     with connect(home) as db:
         db.row_factory = sqlite3.Row
         return [dict(row) for row in db.execute("SELECT id,job_id,state,attempts,error FROM deliveries ORDER BY rowid DESC LIMIT 100")]
+
+
+def retry(home: Path, key: str) -> bool:
+    with connect(home) as db:
+        return db.execute("UPDATE deliveries SET state='queued',attempts=0,next_at=?,error=NULL WHERE id=? AND state IN ('failed','uncertain') AND payload IS NOT NULL", (time.time(), key)).rowcount == 1

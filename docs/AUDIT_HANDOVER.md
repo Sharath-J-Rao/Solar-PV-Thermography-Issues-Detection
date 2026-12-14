@@ -834,3 +834,5 @@ V2.9.3 startup hotfix: corrected dataset_builder version marker; isolated PyTorc
 
 ### Email integration phase 1
 Opt-in TLS SMTP, environment-only credentials, fixed recipients, durable outbox, automatic completed inference GeoJSON, test/status/manual resend API. Pending: UI, OAuth/API providers, ambiguous sending-state recovery, failure notifications, integration tests and live SMTP acceptance.
+
+Gmail-only integration: fixed TLS Gmail endpoint, app-password environment configuration, Settings panel, delivery history and explicit retry for ambiguous interrupted deliveries. Live Gmail acceptance pending.
