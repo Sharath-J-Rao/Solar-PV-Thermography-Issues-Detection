@@ -807,7 +807,7 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
   </div>
   <section id="vlmReviewPanel" class="page-in" hidden style="padding:10px;overflow:auto">
     <div class="cardx" style="max-width:1200px;margin:0 auto">
-      <div class="row"><h2 style="margin:0">VLM Review</h2><span id="vlmJobBadge" class="ai-status">No completed inference run</span><span class="grow"></span>
+      <div class="row"><h2 style="margin:0">VLM Review</h2><span id="vlmJobBadge" class="ai-status">No completed inference run</span><span class="grow"></span><button class="btn sm" type="button" onclick="showTab('settings')" title="Configure a vision-capable AI provider">AI provider settings</button>
         <button class="btn sm" type="button" onclick="showDetectionSubtab('standard')">Back to Detection Review</button></div>
       <p class="hint">Describe a visual issue pattern in ordinary language. The VLM analyses only selected 20%-padded detection crops from the current inference run. It proposes findings; it cannot change detections without an explicitly approved batch action.</p>
       <div id="vlmTranscript" class="ai-transcript" role="log" aria-live="polite" aria-label="VLM review conversation" style="min-height:260px;max-height:48vh">
