@@ -511,9 +511,10 @@ def _to_multiband_float(
     source = np.asarray(arr)
     if source.ndim != 3 or source.shape[0] != len(ranges):
         raise InferenceError("Raster input bands do not match the ONNX model's explicit profile.")
-    values = np.moveaxis(source.astype(np.float32, copy=False), 0, -1)
-    bounds = np.asarray(ranges, dtype=np.float32)
-    if not np.isfinite(bounds).all() or np.any(bounds[:, 1] <= bounds[:, 0]):
+    values = np.moveaxis(source, 0, -1)
+    bounds = np.asarray(ranges, dtype=np.float64)
+    if (bounds.shape != (source.shape[0], 2) or not np.isfinite(bounds).all()
+            or np.any(bounds[:, 1] <= bounds[:, 0])):
         raise InferenceError("ONNX band normalization ranges are invalid.")
     valid = np.isfinite(values)
     if valid_mask is not None:
@@ -521,11 +522,18 @@ def _to_multiband_float(
         if mask.shape != source.shape:
             raise InferenceError("Multiband raster validity mask has a mismatched shape.")
         valid &= np.moveaxis(mask, 0, -1)
-    values = np.where(valid, values, bounds[:, 0])
-    normalized = (values - bounds[:, 0]) / (bounds[:, 1] - bounds[:, 0])
-    np.clip(normalized, 0.0, 1.0, out=normalized)
+    # Work one band at a time in float64 to avoid float32 overflow and
+    # avoid allocating a full multispectral float64 image.
+    normalized = np.empty(values.shape, dtype=np.float32)
+    for index, (low, high) in enumerate(bounds):
+        scale = max(abs(low), abs(high))
+        lo, hi = low / scale, high / scale
+        band = np.where(valid[..., index], values[..., index], low).astype(np.float64, copy=False)
+        np.clip(band, low, high, out=band)
+        band = (band / scale - lo) / (hi - lo)
+        normalized[..., index] = np.clip(band, 0.0, 1.0)
     normalized[~valid] = 0.0
-    return np.ascontiguousarray(normalized, dtype=np.float32)
+    return normalized
 
 
 def raster_window_to_rgb(
