@@ -10,7 +10,8 @@ import json
 from pathlib import Path
 
 TORCH_VERSION = "2.14.1"
-CUDA_INDEXES = ((13, 0, "cu130"), (12, 6, "cu126"))
+VISION_VERSION = "0.29.1"
+CUDA_INDEXES = ((13, 2, "cu132"), (13, 0, "cu130"), (12, 6, "cu126"))
 
 
 def choose_index(nvidia_smi_output: str | None) -> tuple[str, str]:
@@ -38,7 +39,7 @@ def detect_driver() -> str | None:
 def install(channel: str, log_path: Path) -> int:
     index = "cpu" if channel == "cpu" else channel
     command = [
-        sys.executable, "-m", "pip", "install", "--upgrade", "--force-reinstall", f"torch=={TORCH_VERSION}", "torchvision",
+        sys.executable, "-m", "pip", "install", "--upgrade", "--force-reinstall", f"torch=={TORCH_VERSION}", f"torchvision=={VISION_VERSION}",
         "--index-url", f"https://download.pytorch.org/whl/{index}", "--disable-pip-version-check",
         "--no-input", "--progress-bar", "on", "--log", str(log_path),
     ]
@@ -58,7 +59,7 @@ def verify(channel: str) -> bool:
     # never reuse torch modules or native libraries loaded before reinstalling.
     probe = (
         "import json, torch, torchvision; device = " + repr("cpu" if channel == "cpu" else "cuda") + "; boxes = torch.tensor([[0.,0.,2.,2.]], device=device); scores = torch.tensor([0.9], device=device); assert torchvision.ops.nms(boxes, scores, 0.5).tolist() == [0]; print(json.dumps({'version': torch.__version__, "
-        "'cuda': torch.version.cuda, 'available': torch.cuda.is_available()}))"
+        "'vision': torchvision.__version__, 'cuda': torch.version.cuda, 'available': torch.cuda.is_available()}))"
     )
     try:
         result = subprocess.run([sys.executable, "-c", probe], capture_output=True,
@@ -73,6 +74,9 @@ def verify(channel: str) -> bool:
         print(f"PyTorch verification failed: {exc}", file=sys.stderr)
         return False
     print(f"PyTorch {info['version']}; CUDA runtime={info['cuda']}; CUDA available={info['available']}")
+    if info.get("vision", "").split("+", 1)[0] != VISION_VERSION:
+        print("TorchVision version mismatch.", file=sys.stderr)
+        return False
     if version != TORCH_VERSION:
         print(f"Expected PyTorch {TORCH_VERSION}, found {version}.", file=sys.stderr)
         return False
