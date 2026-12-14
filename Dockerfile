@@ -31,6 +31,10 @@ RUN python -c "import sys; extras=sys.argv[1].split(chr(44)); providers=set(extr
          *) true ;; \
        esac \
     && python -m pip install ".[${SOLARPV_EXTRAS}]" \
+    && case ",${SOLARPV_EXTRAS}," in \
+         *,cuda,*) python -m pip install "onnxruntime-gpu[cuda,cudnn]>=1.21,<2" ;; \
+         *) true ;; \
+       esac \
     && python -m pip check \
     && useradd --create-home --uid 10001 solarpv \
     && mkdir -p /data \
