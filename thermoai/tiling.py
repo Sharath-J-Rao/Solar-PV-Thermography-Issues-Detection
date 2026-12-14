@@ -57,6 +57,10 @@ def make_tile_windows(
     padded, never resampled. Padding pixels must be excluded by the returned
     validity mask from `extract_padded_tile_with_mask`.
     """
+    dimensions = (width, height, tile_size, tile_width, tile_height)
+    if any(isinstance(v, (bool, np.bool_)) or not isinstance(v, (int, np.integer))
+           for v in dimensions if v is not None):
+        raise TilingError("Raster and tile dimensions must be integers")
     if width <= 0 or height <= 0:
         raise TilingError("source width and height must be positive")
     if not math.isfinite(overlap_fraction) or not 0 <= overlap_fraction < 1:
@@ -121,6 +125,8 @@ def extract_padded_tile_with_mask(
     valid[:window.height, :window.width] = True
     if source_valid_mask is not None:
         source_mask = np.asarray(source_valid_mask, dtype=bool)
+        if source_mask.shape != np.asarray(array).shape[:2]:
+            raise TilingError("Source validity mask must match the source image dimensions")
         if source_mask.ndim != 2:
             raise TilingError("source_valid_mask must be a 2D array")
         cut = source_mask[window.y_off:window.y_off + window.height,
@@ -137,7 +143,10 @@ def tile_affine(source_transform, window: TileWindow):
         from affine import Affine
     except ImportError as exc:  # pragma: no cover - dependency is present with rasterio
         raise TilingError("affine is required to derive tile transforms") from exc
-    return source_transform * Affine.translation(window.x_off, window.y_off)
+    transform = source_transform if isinstance(source_transform, Affine) else Affine(*tuple(source_transform)[:6])
+    if not all(math.isfinite(v) for v in tuple(transform)[:6]) or transform.is_degenerate:
+        raise TilingError("Source affine must be finite and invertible")
+    return transform * Affine.translation(window.x_off, window.y_off)
 
 
 def map_model_polygon_to_source(
