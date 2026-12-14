@@ -150,3 +150,23 @@ def test_external_queued_inference_survives_api_restart_and_can_be_cancelled(tmp
     assert store.get_job_status("waiting-job")["status"] == "cancelled"
     assert store.claim_queued_worker_job("inference", "different-process") is None
     assert not (tmp_path / "cache" / "inference_workers" / "waiting-job.cancel").exists()
+
+
+def test_hosted_raster_preview_stays_in_data_root(tmp_path, monkeypatch):
+    """Authenticated image previews must not bypass hosted file confinement."""
+    from PIL import Image
+
+    app, root = _hosted_app(tmp_path, monkeypatch)
+    within = root / "allowed.png"
+    outside = tmp_path / "outside.png"
+    Image.new("RGB", (32, 32), (50, 100, 150)).save(within)
+    Image.new("RGB", (32, 32), (50, 100, 150)).save(outside)
+    headers = {"Authorization": "Bearer " + "t" * 48}
+
+    with TestClient(app) as client:
+        assert client.get("/api/v1/image", params={"path": str(within)}).status_code == 401
+        good = client.get("/api/v1/image", params={"path": str(within)}, headers=headers)
+        assert good.status_code == 200, good.text[:400] if good.status_code != 200 else ""
+        assert good.headers["content-type"].startswith("image/jpeg")
+        escaped = client.get("/api/v1/image", params={"path": str(outside)}, headers=headers)
+        assert escaped.status_code == 403, escaped.text
