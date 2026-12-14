@@ -3129,6 +3129,8 @@ async function reopenDetection() {
 async function monitorDetectionJob(jobId) {
   const id = String(jobId || '').trim();
   if (!id) throw new Error('The Co-Pilot action did not return an inference job ID.');
+  if (D.running) throw new Error('Another inference job is already being monitored. Open this job from history when it completes.');
+  if (D.dirty || hasPendingDetectionEdits()) throw new Error('Save the current review edits before monitoring this job. The submitted job remains available in history.');
   showTab('detection');
   D.running = true;
   D.jobId = id;
@@ -3477,7 +3479,6 @@ async function saveDetectionEdits(options = {}) {
       if (Object.prototype.hasOwnProperty.call(saved, 'module_id')) detection.module_id = saved.module_id;
       if (Object.prototype.hasOwnProperty.call(saved, 'module_association')) detection.module_association = saved.module_association;
     }
-    snapshotActiveDetectionAsset();
     D.dirty = hasPendingDetectionEdits();
     snapshotActiveDetectionAsset();
     markReviewedZipStale();
