@@ -284,4 +284,12 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
             raise HTTPException(409, "Delivery cannot be retried.")
         return {"status": "queued"}
 
+    @router.post("/api/v1/system/maintenance/cleanup")
+    def run_maintenance_cleanup(request: Request) -> dict[str, Any]:
+        runner = getattr(request.app.state, "run_retention_sweep", None)
+        if callable(runner):
+            return runner()
+        from ..retention import cleanup_managed_artifacts
+        return cleanup_managed_artifacts(app_home, store)
+
     return router

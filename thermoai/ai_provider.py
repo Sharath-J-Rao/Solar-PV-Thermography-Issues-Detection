@@ -177,7 +177,7 @@ def provider_names() -> list[str]:
     return [provider.name for provider in configured_providers()]
 
 
-def _request_json(provider: Provider, payload: dict[str, Any]) -> dict[str, Any]:
+def _request_json(provider: Provider, payload: dict[str, Any], *, timeout: float = 60) -> dict[str, Any]:
     if provider.name == "anthropic":
         system = ""
         messages = []
@@ -216,7 +216,7 @@ def _request_json(provider: Provider, payload: dict[str, Any]) -> dict[str, Any]
         headers = {"Authorization": "Bearer " + provider.api_key}
     headers["Content-Type"] = "application/json"
     request = urllib.request.Request(url, data=json.dumps(request_payload).encode("utf-8"), headers=headers, method="POST")
-    with _open_provider_request(request, timeout=60) as response:
+    with _open_provider_request(request, timeout=timeout) as response:
         raw = response.read(2 * 1024 * 1024 + 1)
     if len(raw) > 2 * 1024 * 1024:
         raise AIProviderError("AI provider response exceeded the response size limit.")
@@ -277,3 +277,33 @@ def chat(messages: list[dict[str, Any]], *, tools: list[dict[str, Any]] | None =
         except (urllib.error.URLError, TimeoutError, OSError, AIProviderError) as exc:
             failures.append(provider.name + " unavailable (" + type(exc).__name__ + ")")
     raise AIProviderError("All configured AI providers failed: " + "; ".join(failures))
+
+
+def test_connection(*, timeout: float = 15.0) -> dict[str, Any]:
+    """Run a lightweight round-trip check against the configured primary AI/VLM provider."""
+    providers = configured_providers()
+    if not providers:
+        raise AIProviderError("Configure a provider, model, and API key before testing the VLM connection.")
+    provider = providers[0]
+    started = time.monotonic()
+    payload: dict[str, Any] = {
+        "messages": [{"role": "user", "content": "Reply with OK."}],
+        "max_tokens": 16,
+        "temperature": 0.0,
+    }
+    try:
+        _wait_for_provider_slot(provider.name)
+        normalized = _normalize_response(provider, _request_json(provider, payload, timeout=timeout))
+    except urllib.error.HTTPError as exc:
+        raise AIProviderError(f"{provider.name} rejected the connection test (HTTP {exc.code}).") from exc
+    except (urllib.error.URLError, TimeoutError, OSError, AIProviderError) as exc:
+        detail = str(exc).strip() or type(exc).__name__
+        raise AIProviderError(f"{provider.name} connection test failed: {detail}") from exc
+    latency_ms = int((time.monotonic() - started) * 1000)
+    return {
+        "ok": True,
+        "provider": provider.name,
+        "model": provider.model,
+        "latency_ms": latency_ms,
+        "reply_preview": str(normalized.get("content") or "").strip()[:60],
+    }

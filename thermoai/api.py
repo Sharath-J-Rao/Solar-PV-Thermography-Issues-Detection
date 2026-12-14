@@ -255,11 +255,26 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                     logging.exception("Email outbox processing failed")
         email_thread = threading.Thread(target=email_loop, daemon=True, name="email-outbox")
         email_thread.start()
+        retention_stop = threading.Event()
+        retention_thread: threading.Thread | None = None
+        retention_interval = max(0, int(os.environ.get("SOLARPV_RETENTION_INTERVAL_SECONDS", "21600")))
+        if recover_jobs and retention_interval > 0:
+            def retention_loop():
+                while not retention_stop.wait(retention_interval):
+                    try:
+                        run_retention_sweep()
+                    except Exception:
+                        logging.exception("Periodic managed artifact retention failed")
+            retention_thread = threading.Thread(target=retention_loop, daemon=True, name="retention-sweep")
+            retention_thread.start()
         try:
             yield
         finally:
-            email_stop.set()
             import asyncio
+            retention_stop.set()
+            if retention_thread is not None and retention_thread.is_alive():
+                await asyncio.to_thread(retention_thread.join, 2)
+            email_stop.set()
             await asyncio.to_thread(email_thread.join, 2)
             await asyncio.to_thread(raster_cache.close)
             dataset_service = getattr(live_app.state, "dataset_job_service", None)
@@ -849,6 +864,14 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         if "iou" not in merged and det_settings.get("NMS_IOU") is not None:
             merged["iou"] = str(det_settings["NMS_IOU"])
         return sanitize_ui_context(merged)
+
+    @app.post("/api/v1/train/ai/test")
+    def test_vlm_connection() -> dict[str, Any]:
+        from .ai_provider import AIProviderError, test_connection
+        try:
+            return test_connection()
+        except AIProviderError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/v1/train/ai/conversation/{conversation_id}")
     def get_ai_training_conversation(conversation_id: str) -> dict[str, Any]:
@@ -2970,9 +2993,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         )
         app.state.worker_reaper_thread.start()
 
-    # A startup-only sweep avoids racing active exporters/trainers while keeping
-    # abandoned generated artifacts from accumulating after process crashes.
-    if recover_jobs:
+    def run_retention_sweep() -> dict[str, Any]:
+        """Run the managed-artifact and Co-Pilot attachment retention sweeps."""
         try:
             from .retention import cleanup_managed_artifacts
 
@@ -2982,18 +3004,30 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 "SOLARPV_COPILOT_INPUT_RETENTION_DAYS",
                 str(settings.get().get("AI_COPILOT", {}).get("DetectionInputRetentionDays", 14)),
             )))
-            app.state.managed_retention_report = cleanup_managed_artifacts(
+            report = cleanup_managed_artifacts(
                 app_home, store, virtual_merge_retention_days=virtual_days,
                 reviewed_zip_retention_days=reviewed_days,
                 copilot_input_retention_days=copilot_days,
                 completed_upload_retention_days=int(os.environ.get("SOLARPV_COMPLETED_UPLOAD_RETENTION_DAYS", "90")),
                 backup_retention_days=int(os.environ.get("SOLARPV_BACKUP_RETENTION_DAYS", "90")),
             )
-            logging.info("Managed artifact retention completed: %s", app.state.managed_retention_report)
+            sweep_copilot_attachments()
+            app.state.managed_retention_report = report
+            logging.info("Managed artifact retention completed: %s", report)
+            return report
         except Exception:
             # Retention is maintenance only: malformed configuration or a database
             # read failure must never prevent the local inspection app from starting.
-            app.state.managed_retention_report = {"aborted": True, "removed_count": 0}
+            report = {"aborted": True, "removed_count": 0}
+            app.state.managed_retention_report = report
             logging.exception("Managed artifact retention failed; existing artifacts were preserved")
+            return report
+
+    app.state.run_retention_sweep = run_retention_sweep
+
+    # Initial startup sweep plus periodic lifespan sweep keeps abandoned generated
+    # artifacts from accumulating in both desktop and long-running hosted modes.
+    if recover_jobs:
+        run_retention_sweep()
 
     return app

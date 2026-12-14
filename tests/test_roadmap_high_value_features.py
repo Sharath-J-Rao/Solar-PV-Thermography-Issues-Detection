@@ -174,3 +174,55 @@ def test_encrypted_email_config_and_gmail_oauth_setup(tmp_path: Path, monkeypatc
     assert ex_resp.status_code == 200
     assert ex_resp.json()["has_refresh_token"] is True
     assert client.get("/api/v1/system/email/config").json()["has_gmail_refresh_token"] is True
+
+
+def test_vlm_connection_test_and_maintenance_cleanup_and_ui_wiring(tmp_path: Path, monkeypatch) -> None:
+    from thermoai import ai_provider
+
+    app = create_app(tmp_path / "app.sqlite3")
+    client = TestClient(app)
+
+    # Unconfigured AI provider should return 400 with clear message
+    for env_key in (
+        "SOLARPV_AI_PROVIDER", "SOLARPV_AI_API_KEY", "SOLARPV_AI_MODEL",
+        "SOLARPV_OPENAI_API_KEY", "SOLARPV_OPENAI_MODEL",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
+    unconfigured = client.post("/api/v1/train/ai/test")
+    assert unconfigured.status_code == 400
+
+    # Configured provider should return ok=True using mocked _request_json
+    monkeypatch.setenv("SOLARPV_AI_PROVIDER", "openai")
+    monkeypatch.setenv("SOLARPV_AI_API_KEY", "sk-test-12345")
+    monkeypatch.setenv("SOLARPV_AI_MODEL", "gpt-4o-mini")
+    monkeypatch.setattr(
+        ai_provider,
+        "_request_json",
+        lambda *_a, **_kw: {"choices": [{"message": {"content": "OK", "tool_calls": []}}]},
+    )
+    ok_resp = client.post("/api/v1/train/ai/test")
+    assert ok_resp.status_code == 200
+    body = ok_resp.json()
+    assert body["ok"] is True
+    assert body["provider"] == "openai"
+    assert body["model"] == "gpt-4o-mini"
+    assert body["reply_preview"] == "OK"
+
+    # Manual maintenance cleanup endpoint
+    cleanup_resp = client.post("/api/v1/system/maintenance/cleanup")
+    assert cleanup_resp.status_code == 200
+    assert cleanup_resp.json().get("aborted") is False
+
+    # UI wiring assertions
+    html = client.get("/").text
+    for symbol in (
+        "testVLMConnection",
+        "saveEmailConfig",
+        "generateGmailAuthUrl",
+        "exchangeGmailCode",
+        "runMaintenanceCleanup",
+        "/api/v1/train/ai/test",
+        "/api/v1/system/email/config",
+        "/api/v1/system/maintenance/cleanup",
+    ):
+        assert symbol in html

@@ -810,8 +810,9 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
   </div>
   <section id="vlmReviewPanel" class="page-in" hidden style="padding:10px;border-top:1px solid var(--line);background:var(--panel);overflow:auto">
     <div class="cardx" style="max-width:1280px;margin:0 auto">
-      <div class="row"><h2 style="margin:0">VLM Review</h2><span id="vlmJobBadge" class="ai-status">No completed inference run</span><span class="grow"></span><button class="btn sm" type="button" onclick="showTab('settings')" title="Configure a vision-capable AI provider">AI provider settings</button>
+      <div class="row"><h2 style="margin:0">VLM Review</h2><span id="vlmJobBadge" class="ai-status">No completed inference run</span><span class="grow"></span><button class="btn sm" id="btnVlmTestConn" type="button" onclick="testVLMConnection('vlmConnStatus')">Test VLM connection</button><button class="btn sm" type="button" onclick="showTab('settings')" title="Configure a vision-capable AI provider">AI provider settings</button>
         <button class="btn sm" type="button" onclick="showDetectionSubtab('standard')">Hide VLM Panel</button></div>
+      <div id="vlmConnStatus" class="hint" aria-live="polite" style="margin:4px 0"></div>
       <div id="vlmFocusedCard" class="row" style="gap:12px;align-items:center;margin:8px 0;padding:8px;border:1px solid var(--line);border-radius:8px;background:var(--bg)">
         <img id="vlmFocusedCrop" alt="Selected detection crop" hidden style="width:96px;height:96px;object-fit:contain;border-radius:6px;border:1px solid var(--line);background:#000" />
         <div style="flex:1;min-width:180px">
@@ -953,8 +954,38 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
     <div class="row"><span class="hint" style="margin:0">Model, optimizer, augmentation, loss weights and run options live on the Train workspace.</span><button class="btn primary" style="margin-left:auto" onclick="showTab('training')">Open training parameters</button></div></div>
   <div class="cardx" id="emailPanel">
     <h2>Integrations — Email delivery</h2>
-    <p class="hint">Supported providers: Gmail, custom TLS SMTP, Microsoft 365 SMTP (where password authentication is permitted), and SendGrid. Configure the sending account, To, CC and BCC in the server environment; credentials never enter the browser. Automatic delivery sends completed, unreviewed georeferenced GeoJSON when enabled.</p>
+    <p class="hint">Supported providers: Gmail (OAuth2 or SMTP), custom TLS SMTP, Microsoft 365 SMTP, and SendGrid. Credentials are stored encrypted on the server and never returned to the browser.</p>
     <p class="hint" id="emailProviderDetails">Provider settings are loaded from the server.</p>
+    <details class="pn" id="emailConfigDetails" style="margin:10px 0">
+      <summary>Email &amp; Gmail OAuth2 configuration</summary>
+      <div class="pn-b">
+        <div class="prm"><label for="emEnabled">Enable email delivery</label><input type="checkbox" id="emEnabled"></div>
+        <div class="prm"><label for="emProvider">Provider</label><select id="emProvider" onchange="toggleEmailProviderFields()"><option value="gmail">gmail</option><option value="smtp">smtp</option><option value="m365">m365</option><option value="sendgrid">sendgrid</option></select></div>
+        <div class="prm"><label for="emFrom">From address</label><input id="emFrom" type="text" placeholder="alerts@example.com"></div>
+        <div class="prm"><label for="emTo">To recipients</label><input id="emTo" type="text" placeholder="ops@example.com, team@example.com"></div>
+        <div class="prm"><label for="emCc">CC recipients</label><input id="emCc" type="text" placeholder="Optional"></div>
+        <div class="prm"><label for="emBcc">BCC recipients</label><input id="emBcc" type="text" placeholder="Optional"></div>
+        <div id="emSmtpFields">
+          <div class="prm"><label for="emSmtpHost">SMTP host</label><input id="emSmtpHost" type="text" placeholder="smtp.office365.com or smtp.gmail.com"></div>
+          <div class="prm"><label for="emSmtpPort">SMTP port</label><input id="emSmtpPort" type="text" placeholder="587"></div>
+          <div class="prm"><label for="emSmtpSecurity">SMTP security</label><select id="emSmtpSecurity"><option value="starttls">starttls</option><option value="ssl">ssl</option></select></div>
+          <div class="prm"><label for="emSmtpUser">SMTP username</label><input id="emSmtpUser" type="text" placeholder="sender@example.com"></div>
+          <div class="prm"><label for="emSmtpPass">SMTP password</label><input id="emSmtpPass" type="password" autocomplete="off" placeholder="Enter password to set/update"></div>
+        </div>
+        <div id="emSendgridFields" hidden>
+          <div class="prm"><label for="emApiKey">SendGrid API key</label><input id="emApiKey" type="password" autocomplete="off" placeholder="Enter SendGrid API key to set/update"></div>
+        </div>
+        <div id="emGmailOAuthFields">
+          <div class="prm"><label for="emGmailClientId">Gmail OAuth2 Client ID</label><input id="emGmailClientId" type="text" placeholder="xxx.apps.googleusercontent.com"></div>
+          <div class="prm"><label for="emGmailClientSecret">Gmail OAuth2 Client Secret</label><input id="emGmailClientSecret" type="password" autocomplete="off" placeholder="Enter client secret to set/update"></div>
+          <div class="prm"><label for="emGmailRedirectUri">Redirect URI</label><input id="emGmailRedirectUri" type="text" value="http://127.0.0.1:8000/api/v1/system/email/gmail/callback"></div>
+          <div class="row" style="margin:6px 0"><button class="btn sm" type="button" id="btnGmailAuthUrl" onclick="generateGmailAuthUrl()">Generate Gmail Consent URL</button><span id="emGmailStatus" class="hint"></span></div>
+          <div id="emGmailAuthLinkWrap" class="hint" hidden>Open consent URL: <a id="emGmailAuthLink" href="#" target="_blank" rel="noopener noreferrer">Authorize Gmail</a></div>
+          <div class="row" style="margin:6px 0"><input id="emGmailCode" type="text" placeholder="Paste Gmail OAuth2 authorization code" aria-label="Gmail authorization code"><button class="btn sm" type="button" id="btnGmailExchange" onclick="exchangeGmailCode()">Exchange Code</button></div>
+        </div>
+        <div class="row" style="margin-top:8px"><button class="btn primary sm" type="button" id="btnSaveEmailConfig" onclick="saveEmailConfig()">Save email configuration</button><span id="emConfigStatus" class="hint" aria-live="polite"></span></div>
+      </div>
+    </details>
     <div class="row"><button class="btn" onclick="refreshEmail()">Refresh history</button><button class="btn" id="emailTestButton" onclick="emailAction('/test')">Send test email</button></div>
     <p id="emailState" class="hint"></p>
     <div class="row"><input id="emailJob" placeholder="Completed inference job ID" aria-label="Completed inference job ID"><button class="btn" id="emailQueueButton" onclick="queueEmailJob()">Queue GeoJSON email</button></div>
@@ -963,6 +994,7 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
   <div class="cardx" id="backupPanel">
     <h2><svg class="ic"><use href="#i-folder"/></svg>Application backup and restore</h2>
     <p class="hint">Backs up the application database, global settings and saved UI preferences. Original thermal imagery, datasets, model weights and generated exports remain in their existing folders and must be backed up separately.</p>
+    <div class="row" style="margin-bottom:8px"><button class="btn sm" type="button" id="btnMaintenanceCleanup" onclick="runMaintenanceCleanup()">Run temporary-file cleanup</button><span id="maintenanceCleanupStatus" class="hint" aria-live="polite"></span></div>
     <div class="row" style="gap:10px;flex-wrap:wrap">
       <button class="btn primary" type="button" onclick="downloadApplicationBackup()">Download application backup</button>
       <button class="btn" type="button" onclick="document.getElementById('restoreBackupFile').click()">Restore from backup…</button>
@@ -4186,7 +4218,8 @@ function renderSettingsUI() {
   $('settingsRoot').innerHTML = SCH.sections.filter(x => x.page === 'settings').map(sec => {
     const folderPanel = sec.id === 'PATHS' ? '<div class="pn" style="margin:12px 0"><div class="pn-b"><strong>Application data &amp; environment folder</strong><div class="h">Paste the permanent Files folder path here. This folder stores settings, datasets cache, models, runs, logs and the private Python environment. The saved path is used automatically on the next launch; there is no startup folder picker.</div><div class="in-row"><input id="appDataFolderValue" value="' + esc(CURRENT_APP_FOLDER) + '" placeholder="D:/SolarPV_Thermography_AI/Files"><button class="btn" type="button" onclick="changeApplicationFolder()">Save path</button></div><div class="h">A path change applies after restart. Existing data is not moved automatically; keep the old folder until you have copied anything you need.</div></div></div>' : '';
     const providerPanel = sec.id === 'DETECTION' ? '<div class="pn" style="margin:12px 0"><div class="pn-b"><strong>ONNX Runtime provider availability</strong><div class="h">This checks which execution providers are installed in the active Python environment. It does not claim the selected accelerator has passed numerical parity or site-accuracy testing.</div><div class="in-row"><button class="btn sm" type="button" onclick="refreshONNXProviderStatus()">Check installed providers</button></div><div id="onnxProviderStatus" class="h" aria-live="polite">Provider status has not been checked.</div><div class="h">For DirectML on supported Windows devices, close the application and run Install_ONNX_DirectML_Components.bat, then restart.</div></div></div>' : '';
-    return '<div class="cardx"><h2 style="color:' + sec.accent + '">' + esc(sec.title) + '<span class="sp"><button class="btn ghost sm" onclick="resetSection(\'' + sec.id + '\')">Reset section</button></span></h2>' + folderPanel + providerPanel + renderGroups(sec, 9) + '</div>';
+    const aiTestPanel = sec.id === 'AI_COPILOT' ? '<div class="pn" style="margin:12px 0"><div class="pn-b"><strong>AI / VLM provider connection test</strong><div class="h">Sends a lightweight test prompt using the configured provider, model, and encrypted API key to verify live connectivity.</div><div class="in-row"><button class="btn sm" type="button" onclick="testVLMConnection(\'settingsVlmTestStatus\')">Test VLM connection</button></div><div id="settingsVlmTestStatus" class="h" aria-live="polite">Connection has not been tested.</div></div></div>' : '';
+    return '<div class="cardx"><h2 style="color:' + sec.accent + '">' + esc(sec.title) + '<span class="sp"><button class="btn ghost sm" onclick="resetSection(\'' + sec.id + '\')">Reset section</button></span></h2>' + folderPanel + providerPanel + aiTestPanel + renderGroups(sec, 9) + '</div>';
   }).join('');
   if (secExists('PATHS')) loadApplicationFolderPath();
 }
@@ -4283,6 +4316,112 @@ async function restoreApplicationBackup(file) {
     $('restoreBackupFile').value = '';
   }
 }
+async function testVLMConnection(targetId = 'vlmConnStatus') {
+  const target = $(targetId);
+  if (target) target.textContent = 'Testing VLM/AI provider connection…';
+  try {
+    const res = await post('/api/v1/train/ai/test', {});
+    const msg = 'Connected: ' + (res.provider || 'provider') + ' (' + (res.model || 'model') + ') in ' + (res.latency_ms ?? 0) + ' ms.';
+    if (target) target.textContent = msg;
+    toast(msg, 'ok');
+  } catch (error) {
+    if (target) target.textContent = 'Connection test failed: ' + error.message;
+    toast('VLM connection test failed: ' + error.message, 'err');
+  }
+}
+function toggleEmailProviderFields() {
+  const prov = ($('emProvider') && $('emProvider').value || 'gmail').toLowerCase();
+  if ($('emSmtpFields')) $('emSmtpFields').hidden = prov === 'sendgrid';
+  if ($('emSendgridFields')) $('emSendgridFields').hidden = prov !== 'sendgrid';
+  if ($('emGmailOAuthFields')) $('emGmailOAuthFields').hidden = prov !== 'gmail';
+}
+async function loadEmailConfig() {
+  try {
+    const cfg = await api('/api/v1/system/email/config');
+    if ($('emEnabled')) $('emEnabled').checked = !!cfg.enabled;
+    if ($('emProvider')) $('emProvider').value = cfg.provider || 'gmail';
+    if ($('emFrom')) $('emFrom').value = cfg.email_from || '';
+    if ($('emTo')) $('emTo').value = cfg.email_to || '';
+    if ($('emCc')) $('emCc').value = cfg.email_cc || '';
+    if ($('emBcc')) $('emBcc').value = cfg.email_bcc || '';
+    if ($('emSmtpHost')) $('emSmtpHost').value = cfg.smtp_host || '';
+    if ($('emSmtpPort')) $('emSmtpPort').value = cfg.smtp_port || '';
+    if ($('emSmtpSecurity')) $('emSmtpSecurity').value = cfg.smtp_security || 'starttls';
+    if ($('emSmtpUser')) $('emSmtpUser').value = cfg.smtp_user || '';
+    if ($('emSmtpPass')) { $('emSmtpPass').value = ''; $('emSmtpPass').placeholder = cfg.has_smtp_password ? 'Configured (enter new password to replace)' : 'Enter password to set'; }
+    if ($('emApiKey')) { $('emApiKey').value = ''; $('emApiKey').placeholder = cfg.has_api_key ? 'Configured (enter new key to replace)' : 'Enter SendGrid API key'; }
+    if ($('emGmailClientId')) $('emGmailClientId').value = cfg.gmail_client_id || '';
+    if ($('emGmailClientSecret')) { $('emGmailClientSecret').value = ''; $('emGmailClientSecret').placeholder = cfg.has_gmail_client_secret ? 'Configured (enter new secret to replace)' : 'Enter client secret'; }
+    if ($('emGmailStatus')) $('emGmailStatus').textContent = cfg.gmail_oauth_configured ? 'Gmail OAuth2 refresh token stored.' : 'Gmail OAuth2 refresh token not yet configured.';
+    toggleEmailProviderFields();
+  } catch (e) {
+    if ($('emConfigStatus')) $('emConfigStatus').textContent = 'Could not load email config: ' + e.message;
+  }
+}
+async function saveEmailConfig() {
+  const payload = {
+    enabled: !!($('emEnabled') && $('emEnabled').checked),
+    provider: $('emProvider') ? $('emProvider').value : 'gmail',
+    email_from: $('emFrom') ? $('emFrom').value.trim() : '',
+    email_to: $('emTo') ? $('emTo').value.trim() : '',
+    email_cc: $('emCc') ? $('emCc').value.trim() : '',
+    email_bcc: $('emBcc') ? $('emBcc').value.trim() : '',
+    smtp_host: $('emSmtpHost') ? $('emSmtpHost').value.trim() : '',
+    smtp_port: $('emSmtpPort') ? $('emSmtpPort').value.trim() : '',
+    smtp_security: $('emSmtpSecurity') ? $('emSmtpSecurity').value : 'starttls',
+    smtp_user: $('emSmtpUser') ? $('emSmtpUser').value.trim() : '',
+    gmail_client_id: $('emGmailClientId') ? $('emGmailClientId').value.trim() : '',
+  };
+  if ($('emSmtpPass') && $('emSmtpPass').value) payload.smtp_password = $('emSmtpPass').value;
+  if ($('emApiKey') && $('emApiKey').value) payload.api_key = $('emApiKey').value;
+  if ($('emGmailClientSecret') && $('emGmailClientSecret').value) payload.gmail_client_secret = $('emGmailClientSecret').value;
+  try {
+    const res = await post('/api/v1/system/email/config', payload);
+    if ($('emConfigStatus')) $('emConfigStatus').textContent = res.configured ? 'Saved and ready.' : 'Saved (additional credentials or recipients needed).';
+    toast('Email configuration saved', 'ok');
+    await loadEmailConfig();
+    await refreshEmail();
+  } catch (e) {
+    if ($('emConfigStatus')) $('emConfigStatus').textContent = 'Save failed: ' + e.message;
+    toast(e.message, 'err');
+  }
+}
+async function generateGmailAuthUrl() {
+  const client_id = $('emGmailClientId') ? $('emGmailClientId').value.trim() : '';
+  const redirect_uri = $('emGmailRedirectUri') ? $('emGmailRedirectUri').value.trim() : '';
+  try {
+    const res = await post('/api/v1/system/email/gmail/auth-url', {client_id, redirect_uri});
+    if ($('emGmailAuthLink')) $('emGmailAuthLink').href = res.authorize_url;
+    if ($('emGmailAuthLinkWrap')) $('emGmailAuthLinkWrap').hidden = false;
+    if ($('emGmailStatus')) $('emGmailStatus').textContent = 'Consent URL generated. Open it, approve access, and paste the code below.';
+  } catch (e) { toast(e.message, 'err'); }
+}
+async function exchangeGmailCode() {
+  const client_id = $('emGmailClientId') ? $('emGmailClientId').value.trim() : '';
+  const client_secret = $('emGmailClientSecret') ? $('emGmailClientSecret').value : '';
+  const redirect_uri = $('emGmailRedirectUri') ? $('emGmailRedirectUri').value.trim() : '';
+  const code = $('emGmailCode') ? $('emGmailCode').value.trim() : '';
+  try {
+    await post('/api/v1/system/email/gmail/exchange', {client_id, client_secret, redirect_uri, code});
+    if ($('emGmailCode')) $('emGmailCode').value = '';
+    toast('Gmail OAuth2 refresh token saved', 'ok');
+    await loadEmailConfig();
+    await refreshEmail();
+  } catch (e) { toast(e.message, 'err'); }
+}
+async function runMaintenanceCleanup() {
+  const statusEl = $('maintenanceCleanupStatus');
+  if (statusEl) statusEl.textContent = 'Running cleanup sweep…';
+  try {
+    const res = await post('/api/v1/system/maintenance/cleanup', {});
+    const msg = res.aborted ? 'Cleanup aborted safely (database/root check).' : ('Removed ' + (res.removed_count ?? 0) + ' expired item(s).');
+    if (statusEl) statusEl.textContent = msg;
+    toast(msg, res.aborted ? 'warn' : 'ok');
+  } catch (e) {
+    if (statusEl) statusEl.textContent = 'Cleanup failed: ' + e.message;
+    toast(e.message, 'err');
+  }
+}
 async function refreshEmail() {
   try {
     const data = await api('/api/v1/system/email');
@@ -4315,6 +4454,7 @@ function queueEmailJob() {
 }
 async function loadSettings() {
   refreshEmail();
+  loadEmailConfig();
   try { [SCH, SET] = await Promise.all([api('/api/v1/settings/schema'), api('/api/v1/settings')]); renderSettingsUI(); applyDerived(); }
   catch (e) { $('settingsRoot').innerHTML = '<div class="banner warn">Settings could not be loaded: ' + esc(e.message) + '</div>'; }
 }
