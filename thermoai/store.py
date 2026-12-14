@@ -1351,11 +1351,11 @@ class SQLiteStore:
             rows = conn.execute(
                 "SELECT id,run_id,request_json FROM jobs WHERE project_id=? "
                 "AND kind='inference' AND status IN ('queued','running') "
-                "ORDER BY created_at,id", (project_id,),
+                "ORDER BY created_at,rowid", (project_id,),
             ).fetchall()
             for row in rows:
                 try:
-                    same_request = _json(_load(row["request_json"], {})) == encoded
+                    same_request = _load(row["request_json"], None) == request
                 except (ValueError, TypeError):
                     same_request = False
                 if same_request and row["run_id"]:
@@ -1386,12 +1386,14 @@ class SQLiteStore:
                 "SELECT id,kind,project_id,run_id,status,phase,message,created_at,started_at "
                 "FROM jobs WHERE kind IN ('inference','training') "
                 "AND status IN ('queued','running') "
-                "ORDER BY created_at,id LIMIT ?", (limit + 1,),
+                "ORDER BY created_at,rowid LIMIT ?", (limit + 1,),
             ).fetchall()
-            queued_count = conn.execute(
-                "SELECT COUNT(*) FROM jobs WHERE kind IN ('inference','training') "
-                "AND status='queued'"
-            ).fetchone()[0]
+            totals = conn.execute(
+                "SELECT SUM(CASE WHEN status='queued' THEN 1 ELSE 0 END), "
+                "SUM(CASE WHEN status='running' THEN 1 ELSE 0 END) "
+                "FROM jobs WHERE kind IN ('inference','training') "
+                "AND status IN ('queued','running')"
+            ).fetchone()
         entries = []
         position = 0
         for row in rows[:limit]:
@@ -1405,8 +1407,8 @@ class SQLiteStore:
                 "queue_position": position if row["status"] == "queued" else None,
             })
         return {
-            "jobs": entries, "queued_count": int(queued_count),
-            "running_count": sum(item["status"] == "running" for item in entries),
+            "jobs": entries, "queued_count": int(totals[0] or 0),
+            "running_count": int(totals[1] or 0),
             "has_more": len(rows) > limit,
             "shared_accelerator": True,
         }
@@ -1520,7 +1522,7 @@ class SQLiteStore:
             row = conn.execute(
                 "SELECT id,run_id,progress_json,kind FROM jobs "
                 "WHERE kind IN ('inference','training') AND status='queued' "
-                "AND phase='queued' ORDER BY created_at,id LIMIT 1"
+                "AND phase='queued' ORDER BY created_at,rowid LIMIT 1"
             ).fetchone()
             if row is not None and row["kind"] != kind:
                 return None
