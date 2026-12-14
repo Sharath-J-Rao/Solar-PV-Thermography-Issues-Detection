@@ -151,6 +151,12 @@ class InferenceJobRunner:
                     self.store.update_job(job_id, dispatch_owner=dispatch_owner, **persistent) if dispatch_owner else self.store.update_job(job_id, **persistent)
                     if updates.get("status") in {"completed", "failed", "cancelled", "interrupted"}:
                         self._job_persist_clock.pop(job_id, None)
+                        if updates.get("status") == "failed":
+                            from .email_delivery import enabled, enqueue_failure
+                            if enabled() and os.getenv("SOLARPV_EMAIL_FAILURE") == "1":
+                                saved = self.store.get_job(job_id) or {}
+                                if saved.get("status") == "failed":
+                                    enqueue_failure(self.app_home, job_id)
                     else:
                         self._job_persist_clock[job_id] = now
                 except Exception:
