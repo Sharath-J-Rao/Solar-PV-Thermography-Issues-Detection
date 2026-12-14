@@ -26,6 +26,7 @@ from ..filesystem import (
     is_real_directory,
     is_regular_nonsymlink_file,
     is_link_or_reparse_stat,
+    validate_private_directory,
     open_regular_file_verified,
     reject_linked_path_components,
 )
@@ -543,7 +544,9 @@ def build_router(upload_root: str | Path) -> APIRouter:
     root = Path(upload_root).expanduser().absolute()
     if is_link_or_reparse_point(root):
         raise RuntimeError("Upload storage cannot be a link or reparse point.")
-    root.mkdir(parents=True, exist_ok=True)
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    validate_private_directory(root)
+    reject_linked_path_components(root, root, label="Upload storage")
     if not is_real_directory(root):
         raise RuntimeError("Upload storage must be a real directory.")
     root = root.resolve(strict=True)
@@ -553,7 +556,8 @@ def build_router(upload_root: str | Path) -> APIRouter:
     for directory in (staging, complete, spool_root):
         if is_link_or_reparse_point(directory):
             raise RuntimeError("Upload staging and complete folders cannot be links or reparse points.")
-        directory.mkdir(exist_ok=True)
+        directory.mkdir(mode=0o700, exist_ok=True)
+        validate_private_directory(directory)
         reject_linked_path_components(root, directory, label="GeoTIFF upload storage")
         if not is_real_directory(directory):
             raise RuntimeError("Upload staging and complete folders must be real directories.")
