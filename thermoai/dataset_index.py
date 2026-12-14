@@ -217,6 +217,10 @@ class DatasetIndexService:
         status = "partial" if errors else "completed"
         changed_count = sum(not item["unchanged"] for item in discovered)
         with self.store.maintenance_lock, self.store.transaction() as connection:
+            # A superseded scan must never publish stale file metadata or missing flags.
+            owner = connection.execute("SELECT last_scan_id FROM dataset_index_roots WHERE root_path=?", (root_key,)).fetchone()
+            if owner is None or owner["last_scan_id"] != scan_id:
+                raise DatasetIndexError("Dataset scan was superseded by another scan.")
             for offset in range(0, len(discovered), 500):
                 batch = discovered[offset:offset + 500]
                 connection.executemany(
@@ -293,8 +297,8 @@ class DatasetIndexService:
                 (now, payload, scan_id),
             )
             connection.execute(
-                "UPDATE dataset_index_roots SET last_scan_id=?,status='failed',started_at=?,completed_at=? WHERE root_path=?",
-                (scan_id, started, now, root_key),
+                "UPDATE dataset_index_roots SET last_scan_id=?,status='failed',started_at=?,completed_at=? WHERE root_path=? AND last_scan_id=?",
+                (scan_id, started, now, root_key, scan_id),
             )
 
     def get_root_status(self, root: str | Path) -> dict[str, Any] | None:
