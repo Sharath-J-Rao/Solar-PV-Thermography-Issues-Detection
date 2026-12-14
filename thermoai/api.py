@@ -1512,13 +1512,25 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         """Reuse the existing VLM review service for explicitly approved MCP requests."""
         if request.get("confirmed") is not True:
             raise HTTPException(status_code=400, detail="Explicit crop-sharing approval is required.")
-        if set(request) - {"confirmed", "job_id", "detection_ids", "instruction", "pattern_id"}:
+        if set(request) - {"confirmed", "job_id", "detection_ids", "instruction", "pattern_id", "conversation_id"}:
             raise HTTPException(status_code=422, detail="Unsupported VLM review argument.")
         instruction = request.get("instruction")
         if not isinstance(instruction, str) or not 1 <= len(instruction.strip()) <= 2000:
             raise HTTPException(status_code=422, detail="Provide a review instruction of 1–2000 characters.")
         try:
-            return execute_copilot_read("analyze_detection_patterns", request)
+            conversation_id = request.get("conversation_id")
+            if conversation_id is not None and (
+                not isinstance(conversation_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", conversation_id)
+            ):
+                raise ValueError("Invalid review conversation ID.")
+            result = execute_copilot_read("analyze_detection_patterns", request)
+            if conversation_id:
+                result["proposal_id"] = vlm_review_ledger.create(
+                    conversation_id=conversation_id, job_id=str(request.get("job_id") or ""),
+                    changes=result.get("suggested_changes") or [],
+                )
+                result["conversation_id"] = conversation_id
+            return result
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
