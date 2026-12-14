@@ -22,7 +22,8 @@ ARG SOLARPV_EXTRAS=raster,image,inference,mcp,vector
 ARG SOLARPV_TORCH_CHANNEL=cpu
 WORKDIR /opt/solarpv
 COPY . .
-RUN python -m pip install --upgrade pip \
+RUN python -c "import sys; extras=sys.argv[1].split(chr(44)); providers=set(extras)&set(('inference','cuda','directml')); sys.exit(0 if len(providers)==1 and 'directml' not in providers else 'Select exactly one Linux ONNX provider: inference or cuda')" "${SOLARPV_EXTRAS}" \
+    && python -m pip install --upgrade pip \
     && case ",${SOLARPV_EXTRAS}," in \
          *,training,*|*,localization,*) \
            case "${SOLARPV_TORCH_CHANNEL}" in cpu|cu126|cu130) ;; *) exit 2 ;; esac; \
