@@ -132,6 +132,8 @@ def inspect_asset(
                     for index in range(ds.count)
                 )
                 native_crs = ds.crs
+                if native_crs and ds.transform.is_degenerate:
+                    raise IngestError("Georeferenced raster has a non-invertible affine transform")
                 crs = native_crs.to_string() if native_crs else None
                 try:
                     crs_wkt = native_crs.to_wkt() if native_crs else None
