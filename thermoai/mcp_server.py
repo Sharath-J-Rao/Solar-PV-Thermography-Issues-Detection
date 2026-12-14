@@ -199,6 +199,12 @@ def _copilot_approval_message(action: dict[str, Any]) -> str:
         destinations = ", ".join(f"class {index}: {count}" for index, count in sorted(grouped.items()))
         summary = (f"Batch reclassify {len(changes)} detections in job {str(args.get('job_id', ''))[:128]} "
                    f"to {destinations}; each source class will be checked before the atomic update")
+    elif name == "detect_from_training_job":
+        summary = (f"Run detection using training job {_approval_text(args.get('job_id'), 128)}, "
+                   f"mode {_approval_text(args.get('mode'), 64)}, module {_approval_text(args.get('module_type'), 40)}, "
+                   f"asset {_display_basename(args.get('asset_path'))}, raw folder {_display_basename(args.get('raw_folder_path'))}, "
+                   f"calibration {_display_basename(args.get('calibration_path'))}, footprints {_display_basename(args.get('module_footprints_path'))}, "
+                   f"confidence {args.get('conf', 0.25)}, IoU {args.get('iou', 0.45)}")
     elif name == "train_from_make_data_job":
         summary = (f"Start SolarPV training using completed Make Data job "
                    f"{str(args.get('job_id') or '')[:128]}; the dataset stays within the API")
@@ -219,7 +225,7 @@ def _copilot_approval_message(action: dict[str, Any]) -> str:
 
 COPILOT_ACTIONS = {
     "change_setting", "start_training", "start_detection", "start_make_data", "start_batch_make_data",
-    "train_from_make_data_job", "cancel_job", "pause_job",
+    "train_from_make_data_job", "detect_from_training_job", "cancel_job", "pause_job",
     "resume_job", "reclassify_detection", "batch_reclassify_detections", "save_visual_pattern", "remove_detection", "add_detection",
 }
 
