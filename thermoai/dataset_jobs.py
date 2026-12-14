@@ -1,0 +1,187 @@
+"""Persisted, bounded Make Data worker that reuses the existing native-CRS dataset builder.
+
+Desktop remains synchronous by default; hosted and MCP clients can opt into jobs.
+No duplicate tile/label/preprocessing implementation is introduced here.
+"""
+from __future__ import annotations
+
+import logging
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+from .dataset_builder import DatasetBuildCancelled, build_dataset_from_geojson, build_datasets_from_folder
+from .filesystem import (PathBoundaryError, is_link_or_reparse_point,
+                         reject_linked_path_components, resolve_within_root)
+from .module_types import module_type_folder_name
+from .schemas import MakeDatasetFolderRequest, MakeDatasetRequest
+from .store import SQLiteStore
+
+
+class DatasetJobBusy(RuntimeError):
+    """A Make Data worker is already active in this API process."""
+
+
+class DatasetJobService:
+    """One CPU-oriented dataset job at a time, persisted in the existing job ledger."""
+
+    def __init__(self, store: SQLiteStore, app_home: Path, *, allowed_root: Path | None = None):
+        self.store = store
+        self.app_home = Path(app_home).resolve()
+        self.allowed_root = Path(allowed_root).resolve() if allowed_root is not None else None
+        self._lock = threading.Lock()
+        self._active_id: str | None = None
+        self._worker: threading.Thread | None = None
+        self._shutdown = threading.Event()
+        cache_root = self.app_home / "cache"
+        self.worker_root = cache_root / "dataset_workers"
+        if is_link_or_reparse_point(cache_root) or is_link_or_reparse_point(self.worker_root):
+            raise PathBoundaryError("Make Data worker directory cannot be a link or reparse point.")
+        self.worker_root.mkdir(parents=True, exist_ok=True)
+        reject_linked_path_components(self.app_home, self.worker_root, label="Make Data worker directory")
+
+    def _validate_paths(self, payload: dict[str, Any], *, folder: bool) -> None:
+        """Enforce hosted confinement even for callers bypassing HTTP middleware."""
+        if self.allowed_root is None:
+            return
+        keys = ("source_root", "out_dir") if folder else ("tif_path", "geojson_path", "out_dir")
+        for key in keys:
+            raw = Path(str(payload[key])).expanduser()
+            if not raw.is_absolute():
+                raise PathBoundaryError(f"Hosted Make Data {key} must be an absolute data-root path.")
+            reject_linked_path_components(self.allowed_root, raw, label=key)
+            resolve_within_root(self.allowed_root, raw, label=key,
+                                must_exist=(key != "out_dir"))
+
+    def start(self, request: MakeDatasetRequest | MakeDatasetFolderRequest, *, folder: bool) -> dict[str, Any]:
+        """Atomically claim the local worker slot and persist the request before dispatch."""
+        if self._shutdown.is_set():
+            raise DatasetJobBusy("Make Data worker is stopping.")
+        payload = request.model_dump()
+        self._validate_paths(payload, folder=folder)
+        with self._lock:
+            if self._active_id is not None:
+                raise DatasetJobBusy("Another Make Data job is active; inspect its status first.")
+            job_id = uuid.uuid4().hex
+            project = self.store.ensure_default_project()
+            self.store.create_job(job_id, project["id"], None, "dataset", payload,
+                                  message="Make Data queued.")
+            worker = threading.Thread(target=self._run, args=(job_id, payload, folder),
+                                      name=f"make-data-{job_id[:8]}", daemon=True)
+            self._active_id = job_id
+            self._worker = worker
+            try:
+                worker.start()
+            except Exception as exc:
+                self._active_id = None
+                self._worker = None
+                self.store.update_job(job_id, status="failed", phase="startup",
+                                      message="Make Data worker could not start.",
+                                      error={"type": type(exc).__name__, "message": str(exc)})
+                raise
+        return {"job_id": job_id, "project_id": project["id"], "kind": "dataset",
+                "status": "queued", "message": "Make Data queued.",
+                "status_url": f"/api/v1/jobs/{job_id}"}
+
+    def _run(self, job_id: str, payload: dict[str, Any], folder: bool) -> None:
+        cancel_file = self.worker_root / f"{job_id}.cancel"
+        last_progress: tuple[str, int] | None = None
+        last_write = 0.0
+
+        def check_cancel() -> None:
+            if self._shutdown.is_set() or cancel_file.exists():
+                raise DatasetBuildCancelled("Make Data cancelled before dataset publication.")
+
+        def on_progress(stage: str, current: int, total: int) -> None:
+            nonlocal last_progress, last_write
+            check_cancel()
+            total = max(1, int(total))
+            current = min(total, max(0, int(current)))
+            now = time.monotonic()
+            marker = (stage, current * 100 // total)
+            if marker == last_progress or (last_progress is not None
+                    and stage == last_progress[0] and now - last_write < 0.8):
+                return
+            snapshot = self.store.get_job_status(job_id) or {}
+            progress = dict(snapshot.get("progress") or {})
+            progress.update({"stage": stage, "current": current, "total": total,
+                             "percent": round(100.0 * current / total, 2),
+                             "cancel_file": str(cancel_file)})
+            self.store.update_job(job_id, status="running", phase=stage,
+                                  message=f"Make Data {stage}: {current}/{total}",
+                                  progress=progress)
+            last_progress = marker
+            last_write = now
+
+        try:
+            check_cancel()
+            self.store.update_job(job_id, status="running", phase="preparing",
+                                  message="Validating Make Data inputs.",
+                                  progress={"stage": "preparing", "percent": 0,
+                                            "cancel_file": str(cancel_file)})
+            if folder:
+                request = MakeDatasetFolderRequest.model_validate(payload)
+                result = build_datasets_from_folder(
+                    request.source_root, request.out_dir,
+                    tile_width=request.tile_width, tile_height=request.tile_height,
+                    overlap=request.overlap, min_area_px=request.min_area_px,
+                    geojson_crs=request.geojson_crs,
+                    map_selected_classes_to_hotspot=request.map_selected_classes_to_hotspot,
+                    module_type=request.module_type,
+                    create_grayscale_mirror=request.create_grayscale_mirror,
+                    cancel_check=check_cancel, progress_callback=on_progress,
+                )
+            else:
+                request = MakeDatasetRequest.model_validate(payload)
+                technology_folder = module_type_folder_name(request.module_type)
+                result = build_dataset_from_geojson(
+                    request.tif_path, request.geojson_path,
+                    Path(request.out_dir).expanduser() / technology_folder,
+                    tile_width=request.tile_width, tile_height=request.tile_height,
+                    overlap=request.overlap, min_area_px=request.min_area_px,
+                    geojson_crs=request.geojson_crs,
+                    include_background_tiles=request.include_background_tiles,
+                    map_selected_classes_to_hotspot=request.map_selected_classes_to_hotspot,
+                    module_type=request.module_type,
+                    grayscale_mirror_parent=(
+                        Path(request.out_dir).expanduser() / "gray scale" / technology_folder
+                        if request.create_grayscale_mirror else None),
+                    cancel_check=check_cancel, progress_callback=on_progress,
+                )
+            # A successful publication is authoritative even when a late cancel arrives.
+            status = "completed" if result.get("status", "completed") == "completed" else "failed"
+            if result.get("status") == "partial":
+                status = "completed"  # Persist partial batch details for the operator.
+            self.store.update_job(job_id, status=status, phase="finished",
+                                  message=("Make Data finished." if status == "completed"
+                                           else "Make Data finished with failed inputs."),
+                                  progress={"stage": "finished", "percent": 100},
+                                  result=result)
+        except DatasetBuildCancelled:
+            self.store.update_job(job_id, status="cancelled", phase="cancelled",
+                                  message="Make Data cancelled; unpublished staging removed.")
+        except Exception as exc:
+            logging.getLogger(__name__).exception("Make Data job %s failed", job_id)
+            self.store.update_job(job_id, status="failed", phase="failed",
+                                  message="Make Data failed; inspect the job error.",
+                                  error={"type": type(exc).__name__, "message": str(exc)})
+        finally:
+            try:
+                if cancel_file.exists() and not is_link_or_reparse_point(cancel_file):
+                    cancel_file.unlink()
+            except OSError:
+                logging.getLogger(__name__).warning("Could not clear Make Data cancellation marker.", exc_info=True)
+            with self._lock:
+                if self._active_id == job_id:
+                    self._active_id = None
+                    self._worker = None
+
+    def shutdown(self) -> None:
+        """Stop at the next cooperative boundary; interrupted jobs are recovered on restart."""
+        self._shutdown.set()
+        with self._lock:
+            worker = self._worker
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=3.0)
