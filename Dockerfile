@@ -49,7 +49,7 @@ EXPOSE 8000
 
 # The API health endpoint is intentionally public for orchestrator liveness checks.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=45s --retries=3 \
-  CMD python -c "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:'+os.environ.get('PORT','8000')+'/api/v1/healthz', timeout=3).read()" || exit 1
+  CMD python -c "import os, urllib.request; urllib.request.build_opener(urllib.request.ProxyHandler({})).open(urllib.request.Request('http://127.0.0.1:'+os.environ.get('PORT','8000')+'/api/v1/healthz', headers={'Host': next((h.strip() for h in os.environ.get('SOLARPV_ALLOWED_HOSTS','').split(',') if h.strip()), '127.0.0.1')}), timeout=3).read()" || exit 1
 
 # run_api.py enforces hosted token, host allowlist and data-root constraints.
 CMD ["python", "run_api.py"]
