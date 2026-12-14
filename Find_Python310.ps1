@@ -6,6 +6,8 @@ param(
 
 # Search for an already-installed Python 3.11+ interpreter without installing Python.
 $ErrorActionPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$env:PYTHONIOENCODING = 'utf-8'
 $minimumVersion = [version]'3.11'
 $candidates = New-Object System.Collections.Generic.List[string]
 
@@ -30,6 +32,7 @@ function Test-PythonCandidate {
         $startInfo.Arguments = '-c "import sys; print(sys.executable); raise SystemExit(0 if sys.version_info >= (3,11) else 1)"'
         $startInfo.UseShellExecute = $false
         $startInfo.RedirectStandardOutput = $true
+        $startInfo.StandardOutputEncoding = [System.Text.Encoding]::UTF8
         $startInfo.RedirectStandardError = $true
         $startInfo.CreateNoWindow = $true
 
@@ -59,7 +62,7 @@ function Test-PythonCandidate {
 
 # Prefer the exact interpreter saved by an earlier version of this application.
 if (Test-Path -LiteralPath $SavedPathFile -PathType Leaf) {
-    Add-PythonCandidate -Path (Get-Content -LiteralPath $SavedPathFile -Raw).Trim()
+    Add-PythonCandidate -Path ([System.IO.File]::ReadAllText($SavedPathFile, [System.Text.Encoding]::UTF8)).Trim()
 }
 
 # Try the Python Launcher, even when it is not exposed through the current PATH.
