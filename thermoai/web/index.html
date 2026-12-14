@@ -1138,7 +1138,8 @@ function requestHostedApiToken() {
 
 async function fetchWithHostedAuth(path, opts = {}, allowPrompt = true) {
   const headers = new Headers(opts.headers || {});
-  if (hostedApiToken && String(path).startsWith('/api/v1/')) headers.set('Authorization', 'Bearer ' + hostedApiToken);
+  const attemptedToken = hostedApiToken;
+  if (attemptedToken && String(path).startsWith('/api/v1/')) headers.set('Authorization', 'Bearer ' + attemptedToken);
   let response;
   try { response = await fetch(path, {...opts, headers}); }
   catch (error) {
@@ -1147,6 +1148,13 @@ async function fetchWithHostedAuth(path, opts = {}, allowPrompt = true) {
   }
   if (opts.signal?.aborted) throw new DOMException('Request cancelled', 'AbortError');
   if (response.status === 401 && allowPrompt && String(path).startsWith('/api/v1/')) {
+    // A stale session token must not bypass the login dialog by being returned
+    // immediately by requestHostedApiToken(). Do not clear a newer token that
+    // another simultaneous request has already refreshed.
+    if (attemptedToken && hostedApiToken === attemptedToken) {
+      hostedApiToken = '';
+      try { sessionStorage.removeItem('solarpv.hostedApiToken'); } catch (_error) {}
+    }
     const token = await requestHostedApiToken();
     if (opts.signal?.aborted) throw new DOMException('Request cancelled', 'AbortError');
     if (token) {
