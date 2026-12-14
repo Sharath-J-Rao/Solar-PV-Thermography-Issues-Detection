@@ -196,7 +196,7 @@ def _build_dataset_from_geojson_impl(
         source_transform = Affine(*info.transform)
         inverse_transform = ~source_transform
         input_crs = _geojson_crs(source_data, geojson_crs)
-        raster_crs = CRS.from_user_input(info.crs)
+        raster_crs = CRS.from_user_input(info.crs_wkt or info.crs)
         transformer = Transformer.from_crs(input_crs, raster_crs, always_xy=True)
     except Exception as exc:
         raise DatasetBuildError(f"Could not initialise the orthomosaic/GeoJSON CRS transform: {exc}") from exc
@@ -525,7 +525,7 @@ def _build_dataset_from_geojson_impl(
             image_path = images_dir / image_name
             # Moderate lossless compression avoids expensive PNG optimization for training tiles.
             Image.fromarray(rgb).save(image_path, format="PNG", compress_level=3)
-            georef = write_png_georeference(image_path, source_transform, info.crs, window.x_off, window.y_off)
+            georef = write_png_georeference(image_path, source_transform, info.crs_wkt or info.crs, window.x_off, window.y_off)
             label_path = labels_dir / f"{stem}_{window.tile_id}.txt"
             label_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
             saved_tiles += 1
