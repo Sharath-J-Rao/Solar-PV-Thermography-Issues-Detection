@@ -553,6 +553,24 @@ def execute_training_job(
         # Preserve the resolved device even when Resume replaces the ordinary
         # Ultralytics overrides with its checkpoint-resume argument.
         training_device = over.get("device", "cpu")
+        # Fail before training begins if the selected CUDA backend lacks native NMS.
+        if _is_cuda_training_device(training_device, True):
+            try:
+                import torch
+                import torchvision
+                if not torch.cuda.is_available():
+                    raise RuntimeError("CUDA is unavailable")
+                index = _cuda_device_index(training_device, torch.cuda.current_device())
+                device = torch.device(f"cuda:{index}")
+                boxes = torch.tensor([[0., 0., 2., 2.]], device=device)
+                scores = torch.tensor([0.9], device=device)
+                if torchvision.ops.nms(boxes, scores, 0.5).tolist() != [0]:
+                    raise RuntimeError("Unexpected CUDA NMS result")
+            except Exception as exc:
+                raise YOLO26OBBError(
+                    "CUDA TorchVision NMS is unavailable. Close SolarPV and run "
+                    "Install_Training_Components.bat to repair the GPU dependencies."
+                ) from exc
         effective_workers = resolve_training_workers(saved, training_device)
         variant = request.variant or saved["Variant"]
         from .yolo26_obb import SUPPORTED_VARIANTS
