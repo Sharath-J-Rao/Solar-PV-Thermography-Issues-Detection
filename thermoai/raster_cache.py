@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from pathlib import Path
 import threading
+import os
 import logging
 
 _LOCAL = threading.local()
@@ -31,6 +32,10 @@ def get_thread_raster(path: str | Path):
     stat = source.stat()
     key = (str(source), stat.st_dev, stat.st_ino, stat.st_ctime_ns, stat.st_mtime_ns, stat.st_size)
     cache = getattr(_LOCAL, "datasets", None)
+    # Never reuse a GDAL handle inherited from a different process.
+    if getattr(_LOCAL, "pid", None) != os.getpid():
+        cache = None
+        _LOCAL.pid = os.getpid()
     if cache is None:
         cache = OrderedDict()
         _LOCAL.datasets = cache
