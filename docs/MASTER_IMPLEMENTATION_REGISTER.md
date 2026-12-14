@@ -32,3 +32,7 @@ Recent source commits: 9f28233 installer lock, 3a5b745 interrupted recovery, d2f
 Next: C01/C02 connected source review and fix outstanding implementation; then C03 onward. Do not repeat already implemented code.
 ## Provenance and reconciliation gate
 R1–R31 refer to SolarPV Pending Implementation Roadmap Status.pdf (304 checks, historical 60 DONE at 3471b15). Original Solar PV Codebase Deep Audit Report (1)(1).pdf supplies detailed B/F/S/H/M/P and Section 7 findings; SolarPV_v2.1.10.71_Updated_Audit.pdf supersedes historical status, not underlying requirements. AUDIT_HANDOVER.md and implementation logs supply later corrections. This register consolidates workstreams, not yet a verified 304-row crosswalk: before closing each stage, reconcile every underlying checklist line and original finding, record unique sub-ID, source reference, code evidence and acceptance outcome here. Do not infer missing details from range labels. Keep historical logs read-only except factual corrections. 
+
+### C02 follow-up
+- bdc18f9: detached worker reuses API image rather than rebuilding conflicting profiles; waits for API health.
+- ff9f397: optional detached GPU worker overlay. H02/H04 source changes recorded separately from hardware/container acceptance; no runtime verification in this pass. Check actual overlay merge and health configuration during C15; continue C01/C02 outstanding source work.
