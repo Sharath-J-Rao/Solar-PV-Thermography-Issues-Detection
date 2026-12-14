@@ -7,3 +7,5 @@ services:
         SOLARPV_EXTRAS: raster,image,cuda,mcp,vector,training,localization
         SOLARPV_TORCH_CHANNEL: ${SOLARPV_TORCH_CHANNEL:-cu126}
     gpus: all
+    environment:
+      SOLARPV_TORCH_CHANNEL: ${SOLARPV_TORCH_CHANNEL:-cu126}
