@@ -813,3 +813,11 @@ See docs/ROADMAP_27_CURRENT_RECONCILIATION.md for all 27 statuses and the scope 
 
 ### v2.9.2 startup repair
 Three-component versions accepted by source installer; all seven batch entrypoints retain failure exit codes and pause on outer helper failure. Existing web/backend logic unchanged. Windows startup and fresh CI remain to be verified.
+
+
+### 2026-12-14 — V2.9.2 Python 3.10 startup compatibility regression repair
+- Historic source comparison: commit 53ed25d3a7 supported Python 3.10, but the 2.9.2 launcher and pyproject had advanced minimum to 3.11. Existing 3.10.10 venv stopped before dependency verification.
+- Restored Python 3.10 in main BAT version checks, Find_Python310.ps1 candidate validation/search, pyproject metadata and thermoai/deployment.py preflight.
+- Python 3.10 TOML parsing uses tomli; Pillow uses 12.x on 3.10 and 13.x on 3.11+; explicit packaging dependency added. Bumped runtime dependency marker to 7 to trigger compatible dependency refresh without deleting any existing venv or project data.
+- Added Python 3.10 Ubuntu/Windows CI matrix jobs, retained 3.11/3.12 and added startup regression assertions. Full live Windows start and Python 3.10 CI acceptance must be confirmed from workflow results; code commits alone do not establish runtime success.
+- Preserve application 2.9.2 version string, 41-class taxonomy, model/training data, permanent application folder and all existing features.
