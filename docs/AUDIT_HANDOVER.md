@@ -3,6 +3,76 @@
 Baseline commit: `e211854c50aef4cc5b32b833e9360cb01cc47dcc` (main, 2026-12-13).
 Audit: `SolarPV_Complete_Code_Audit_v2.1.10.69.4.pdf` (37 findings; user ChatGPT Library).
 
+## ACTIVE PRIORITY — Section 7 first (user-directed, 2026-12-14)
+
+This checkpoint takes precedence over historical implementation ordering below. Finish Section 7 (Bloated Implementations, Over-Engineering & Dead Code to Cut) before autonomous workflow or other roadmap implementations. Reconcile pages 10–11 of the original deep audit against current main and the updated audit PDF; manually inspect source line by line and connected callers before changing anything. Do not repeat completed fixes or treat candidate audit areas as confirmed defects.
+
+### 1. Cleanup already implemented
+
+| Component | Status |
+|---|---|
+| Redundant evidence-root validation | Resolved |
+| Unused ONNX adapter cache assignment | Resolved |
+| Fake HTTP worker decorators | Removed |
+| Redundant worker API initialization | Removed |
+| Unused raster helper | Removed |
+| Duplicate imports | Partially resolved |
+| Unnecessary Co-Pilot second-pass AI calls | Removed |
+| Unnecessary SQLite dependency injection | Removed |
+| Default grayscale dataset duplication | Disabled |
+| Duplicate Windows Python discovery | Removed |
+| Historical PDFs bloating active source tree | Archived |
+| API modularization — 10 extraction stages | Implemented |
+| Extracted router regressions | Several corrected |
+
+Latest source reconciliation: duplicate DETECTION.TileOverlap removed; retention unreachable block already corrected; actual ONNX detector output cache is active; TRAINING.Device and TrainDevice have active override semantics; retain TestingDataFolder for planned independent evaluation. Backup managed-file enumeration deduplicated in 4ed9f1e (13 targeted tests passed). These are source-level findings, not blanket runtime acceptance.
+
+### 2. Remaining cleanup
+
+| Component | Pending work | Priority |
+|---|---|---|
+| api.py | Remaining oversized functions and duplicated orchestration | High |
+| store.py | Database operations and ledger consolidation | High |
+| Training | Redundant dataset scans, validation, caching and memory allocations | Critical |
+| Make Data | Repeated image decoding, tile generation and unnecessary disk operations | Critical |
+| Inference | Redundant preprocessing, array copies and intermediate allocations | Critical |
+| Detect & Review | Duplicate processing, result serialization and frontend rendering | High |
+| Co-Pilot | Unused tools, repeated context processing and unnecessary AI calls | High |
+| Frontend | Unused JavaScript functions, event handlers and settings | High |
+| Settings | Obsolete configuration options and unused file paths | High |
+| Dependencies | Unnecessary imports and optional dependency isolation | High |
+| Worker architecture | Shared functionality and redundant initialization | High |
+| Repository-wide dead code | Complete caller and dependency verification | High |
+
+These are remaining audit areas, not individually confirmed defects. Explicit PDF findings still open include Windows launcher boilerplate, historical Markdown bloat, safe SQLite ledger consolidation and hosted Co-Pilot production gating. Preserve historical records and backup compatibility; do not remove active code solely because it looks redundant. P12/P13 and M-01/M-02 remain excluded; Supabase is not required.
+
+### 3. Mandatory implementation sequence
+
+1. Make Data — CPU, RAM and disk efficiency.
+2. Training — VRAM, throughput and dataset handling.
+3. Inference — GPU memory and detection efficiency.
+4. Detect & Review — result handling and exports.
+5. Global Settings — unused options and paths.
+6. Co-Pilot — simplify tools and orchestration.
+7. Shared workers, database and API architecture; close remaining Section 7 findings, including launcher and repository cleanup.
+8. Autonomous workflow implementation — only after Section 7 cleanup is complete.
+9. Final connected-component and regression audit.
+
+The autonomous workflow must reuse existing Make Data, Training and Inference engines rather than introduce duplicate implementations for Co-Pilot.
+
+### Preservation requirements
+
+- Existing 41-class taxonomy.
+- Folder-aware mask and all three spatial-aware masks.
+- Existing supervision and loss algorithms.
+- Thermal preprocessing defaults.
+- Desktop and hosted compatibility.
+- Live metrics and CSV downloads.
+- Existing GeoJSON export.
+- Manual operation alongside automated operation.
+
+**Resume next:** Step 1, Make Data manual line-by-line audit. Verify existing implementations and connected components, implement confirmed improvements, commit and log actual changes, and continue in order. Check regressions, duplication, errors and runtime risks; distinguish actual tests from static inspection. Section 7 remains open. This priority update itself changes documentation only.
+
 ## Rules
 - Automatically proceed through all applicable audit and roadmap implementations in sequence without waiting for user responses or per-item approval. Commit and log each item, then immediately start the next within the available execution session. If execution must stop, persist the exact checkpoint; resume from it in the next session without repeating work. Do not claim unattended execution when no execution session is active.
 - One applicable finding per implementation; commit to GitHub after each.
