@@ -17,7 +17,7 @@ def save_reviewed_missed_issue(store: SQLiteStore, app_home: Path, job_id: str, 
         # Only IDs created by the existing Detect & Review Draw Box tool are accepted.
         if not request.annotation_id.startswith("man-"):
             raise ValueError("Select a manually drawn missed-issue box. Existing model detections are not duplicated into this dataset.")
-        job = store.get_job(job_id)
+        job = store.get_job_summary(job_id)
         if job is None or job.get("kind") != "inference" or job.get("status") != "completed":
             raise ValueError("Run inference to completion before saving missed issues to the training dataset.")
         source = Path(request.asset_path).expanduser().resolve(strict=True)
