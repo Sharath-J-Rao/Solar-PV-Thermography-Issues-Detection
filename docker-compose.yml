@@ -19,6 +19,10 @@ services:
       SOLARPV_API_TOKEN: "${SOLARPV_API_TOKEN:?Set a long random SOLARPV_API_TOKEN in .env}"
       SOLARPV_ALLOWED_HOSTS: "${SOLARPV_ALLOWED_HOSTS:?Set comma-separated hostnames in .env}"
       SOLARPV_TRUSTED_PROXY_IPS: "${SOLARPV_TRUSTED_PROXY_IPS:-127.0.0.1,::1}"
+      SOLARPV_ENABLE_AI_COPILOT: "${SOLARPV_ENABLE_AI_COPILOT:-0}"
+      SOLARPV_AI_API_KEY: "${SOLARPV_AI_API_KEY:-}"
+      SOLARPV_AI_MODEL: "${SOLARPV_AI_MODEL:-}"
+      SOLARPV_AI_BASE_URL: "${SOLARPV_AI_BASE_URL:-}"
     volumes:
       - solarpv_data:/data
     security_opt:
