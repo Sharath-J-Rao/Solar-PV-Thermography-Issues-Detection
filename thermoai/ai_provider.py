@@ -73,36 +73,37 @@ _COOLDOWN_UNTIL: dict[str, float] = {}
 # keeps behaving as pure-environment-variable-driven as before.
 _SETTINGS_STORE: Any = None
 _SECRET_STORE: Any = None
+_VLM_SECRET_STORE: Any = None
 
 
-def configure_fallback(settings_store: Any = None, secret_store: Any = None) -> None:
-    """Register the Settings UI's AI_COPILOT values as a fallback source.
+def configure_fallback(settings_store: Any = None, secret_store: Any = None, vlm_secret_store: Any = None) -> None:
+    """Register the Settings UI's AI_COPILOT and VLM values as fallback sources.
 
-    When SOLARPV_AI_API_KEY / SOLARPV_AI_MODEL are not set in the environment,
-    configured_providers() will read the provider name and model from
-    ``settings_store`` (thermoai.settings.SettingsStore) and the API key from
-    ``secret_store`` (thermoai.secret_store.SecretStore) instead of leaving the
-    primary provider unconfigured.
+    When SOLARPV_AI_* / SOLARPV_VLM_* environment variables are not set,
+    configured_providers() reads provider/model from ``settings_store`` and the
+    API key from the corresponding encrypted SecretStore.
     """
-    global _SETTINGS_STORE, _SECRET_STORE
+    global _SETTINGS_STORE, _SECRET_STORE, _VLM_SECRET_STORE
     _SETTINGS_STORE = settings_store
     _SECRET_STORE = secret_store
+    _VLM_SECRET_STORE = vlm_secret_store
 
 
-def _settings_fallback() -> tuple[str, str, str]:
+def _settings_fallback(section_name: str = "AI_COPILOT") -> tuple[str, str, str]:
     """Best-effort (provider, model, api_key) from the Settings UI; empty strings on any failure."""
     if _SETTINGS_STORE is None:
         return "", "", ""
     try:
-        section = _SETTINGS_STORE.get().get("AI_COPILOT", {})
+        section = _SETTINGS_STORE.get().get(section_name, {})
     except Exception:  # noqa: BLE001 - settings I/O must never break chat; fall back to env-only
         return "", "", ""
     provider = str(section.get("Provider", "")).strip().casefold()
     model = str(section.get("Model", "")).strip()
     api_key = ""
-    if _SECRET_STORE is not None:
+    secret_store = _VLM_SECRET_STORE if section_name == "VLM" else _SECRET_STORE
+    if secret_store is not None:
         try:
-            api_key = (_SECRET_STORE.get() or "").strip()
+            api_key = (secret_store.get() or "").strip()
         except Exception:  # noqa: BLE001 - a corrupt/undecryptable secret must not crash chat
             api_key = ""
     return provider, model, api_key
@@ -132,17 +133,35 @@ def _set_provider_cooldown(name: str, seconds: float) -> None:
         _COOLDOWN_UNTIL[name] = max(_COOLDOWN_UNTIL.get(name, 0.0), time.monotonic() + max(60.0, seconds))
 
 
-def configured_providers() -> list[Provider]:
+def _vlm_providers() -> list[Provider]:
+    """Return dedicated VLM provider when configured via SOLARPV_VLM_* or Settings VLM."""
+    settings_provider, settings_model, settings_key = _settings_fallback("VLM")
+    env_primary = os.environ.get("SOLARPV_VLM_PROVIDER", "").strip().casefold()
+    primary = env_primary or settings_provider or "openai"
+    if primary not in _DEFAULTS:
+        primary = "openai"
+    key = os.environ.get("SOLARPV_VLM_API_KEY", "").strip() or settings_key
+    model = os.environ.get("SOLARPV_VLM_MODEL", "").strip() or settings_model
+    if not key or not model:
+        return []
+    base_url = _validated_provider_base_url(
+        os.environ.get("SOLARPV_VLM_BASE_URL", "").strip() or _DEFAULTS[primary]
+    )
+    return [Provider(primary, key, model, base_url)] if base_url else []
+
+
+def configured_providers(*, target: str = "copilot") -> list[Provider]:
     """Return the primary provider followed by configured fallbacks, with no API key in output.
 
-    The primary provider/model/key may come from SOLARPV_AI_* environment variables (checked
-    first, so a deployment that sets them keeps working exactly as before) or, when those are
-    absent, from the Settings UI's AI Co-Pilot fields via configure_fallback() -- the provider
-    and model from SettingsStore, the key from the encrypted SecretStore. Fallback providers
-    (SOLARPV_AI_FALLBACK_PROVIDERS) remain environment-only: the Settings UI only exposes one
-    provider/model/key triple.
+    When ``target == "vlm"``, prefers dedicated VLM settings (``SOLARPV_VLM_*`` or
+    Settings ``VLM``) and falls back to ``copilot`` providers only when no dedicated
+    VLM provider/key/model is configured.
     """
-    settings_provider, settings_model, settings_key = _settings_fallback()
+    if str(target or "copilot").strip().casefold() == "vlm":
+        dedicated = _vlm_providers()
+        if dedicated:
+            return dedicated
+    settings_provider, settings_model, settings_key = _settings_fallback("AI_COPILOT")
     env_primary = os.environ.get("SOLARPV_AI_PROVIDER", "").strip().casefold()
     primary = env_primary or settings_provider or "openai"
     if primary not in _DEFAULTS:
@@ -173,8 +192,8 @@ def configured_providers() -> list[Provider]:
     return providers
 
 
-def provider_names() -> list[str]:
-    return [provider.name for provider in configured_providers()]
+def provider_names(*, target: str = "copilot") -> list[str]:
+    return [provider.name for provider in configured_providers(target=target)]
 
 
 def _request_json(provider: Provider, payload: dict[str, Any], *, timeout: float = 60) -> dict[str, Any]:
@@ -242,13 +261,13 @@ def _normalize_response(provider: Provider, result: dict[str, Any]) -> dict[str,
 
 
 def chat(messages: list[dict[str, Any]], *, tools: list[dict[str, Any]] | None = None,
-         max_tokens: int = 1200, temperature: float = 0.2) -> dict[str, Any]:
+         max_tokens: int = 1200, temperature: float = 0.2, target: str = "copilot") -> dict[str, Any]:
     """Call configured providers in order; fall back on quota or service failures.
 
     SolarPV applies no request-frequency limiter. A provider's own quota still applies;
     fallback only works when another provider and its credentials are configured.
     """
-    providers = configured_providers()
+    providers = configured_providers(target=target)
     if not providers:
         raise AIProviderError("Configure a provider key and model. Set SOLARPV_AI_PROVIDER and the matching API key/model variables.")
     payload: dict[str, Any] = {"messages": messages, "max_tokens": max_tokens, "temperature": temperature}
@@ -279,11 +298,14 @@ def chat(messages: list[dict[str, Any]], *, tools: list[dict[str, Any]] | None =
     raise AIProviderError("All configured AI providers failed: " + "; ".join(failures))
 
 
-def test_connection(*, timeout: float = 15.0) -> dict[str, Any]:
-    """Run a lightweight round-trip check against the configured primary AI/VLM provider."""
-    providers = configured_providers()
+def test_connection(*, timeout: float = 15.0, target: str = "copilot") -> dict[str, Any]:
+    """Run a lightweight round-trip check against the configured primary AI or VLM provider."""
+    norm_target = str(target or "copilot").strip().casefold()
+    dedicated_vlm = norm_target == "vlm" and bool(_vlm_providers())
+    providers = configured_providers(target=norm_target)
     if not providers:
-        raise AIProviderError("Configure a provider, model, and API key before testing the VLM connection.")
+        label = "VLM" if norm_target == "vlm" else "AI Co-Pilot"
+        raise AIProviderError(f"Configure a {label} provider, model, and API key before testing the connection.")
     provider = providers[0]
     started = time.monotonic()
     payload: dict[str, Any] = {
@@ -302,6 +324,8 @@ def test_connection(*, timeout: float = 15.0) -> dict[str, Any]:
     latency_ms = int((time.monotonic() - started) * 1000)
     return {
         "ok": True,
+        "target": norm_target,
+        "source": "vlm" if dedicated_vlm else ("copilot_fallback" if norm_target == "vlm" else "copilot"),
         "provider": provider.name,
         "model": provider.model,
         "latency_ms": latency_ms,

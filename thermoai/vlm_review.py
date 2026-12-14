@@ -258,7 +258,10 @@ def analyze_detection_patterns(
         }
         prepared.append((detection_id, data_uri))
 
-    caller = provider or default_chat
+    if provider is not None:
+        caller = provider
+    else:
+        caller = lambda msgs, **kw: default_chat(msgs, target="vlm", **kw)
     raw_findings: list[dict[str, Any]] = []
     system = {"role": "system", "content": (
         "You are a careful vision-language reviewer for solar PV thermal inspection. Analyse only the "

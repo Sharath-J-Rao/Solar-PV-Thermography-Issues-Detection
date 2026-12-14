@@ -256,3 +256,55 @@ def test_folder_supervision_snapshot_and_restore_handle_none_optimizer() -> None
                 seq[-1].weight.zero_()
                 seq[-1].bias.zero_()
     FolderMaskOBBTrainer._restore_inactive_rows(snapshots, None)
+
+
+def test_dedicated_vlm_config_and_sidebar_ui(tmp_path: Path, monkeypatch) -> None:
+    from thermoai import ai_provider
+
+    for env_key in (
+        "SOLARPV_AI_PROVIDER", "SOLARPV_AI_API_KEY", "SOLARPV_AI_MODEL",
+        "SOLARPV_OPENAI_API_KEY", "SOLARPV_OPENAI_MODEL",
+        "SOLARPV_VLM_PROVIDER", "SOLARPV_VLM_API_KEY", "SOLARPV_VLM_MODEL",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
+
+    app = create_app(tmp_path / "app.sqlite3")
+    client = TestClient(app)
+
+    put_resp = client.put(
+        "/api/v1/settings",
+        json={
+            "values": {
+                "AI_COPILOT": {"Provider": "openai", "Model": "gpt-4o-mini", "ApiKey": "sk-copilot-secret"},
+                "VLM": {"Provider": "gemini", "Model": "gemini-2.5-flash", "ApiKey": "gk-vlm-secret"},
+            }
+        },
+    )
+    assert put_resp.status_code == 200
+    body = put_resp.json()
+    assert body["AI_COPILOT"]["ApiKey"] == "********"
+    assert body["VLM"]["ApiKey"] == "********"
+    settings_text = (tmp_path / "user_settings.json").read_text(encoding="utf-8")
+    assert "sk-copilot-secret" not in settings_text
+    assert "gk-vlm-secret" not in settings_text
+
+    monkeypatch.setattr(
+        ai_provider,
+        "_request_json",
+        lambda *_a, **_kw: {"choices": [{"message": {"content": "OK", "tool_calls": []}}]},
+    )
+    vlm_test = client.post("/api/v1/train/ai/test", json={"target": "vlm"}).json()
+    assert vlm_test["ok"] is True
+    assert vlm_test["provider"] == "gemini"
+    assert vlm_test["model"] == "gemini-2.5-flash"
+    assert vlm_test["source"] == "vlm"
+
+    copilot_test = client.post("/api/v1/train/ai/test", json={"target": "copilot"}).json()
+    assert copilot_test["ok"] is True
+    assert copilot_test["provider"] == "openai"
+    assert copilot_test["model"] == "gpt-4o-mini"
+    assert copilot_test["source"] == "copilot"
+
+    html = client.get("/").text
+    for token in ("toggleVLMSidebar", "btnVlmSidebarToggle", "workspaceShell", "settingsDedicatedVlmTestStatus"):
+        assert token in html

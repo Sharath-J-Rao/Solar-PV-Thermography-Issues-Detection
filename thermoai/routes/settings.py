@@ -17,15 +17,18 @@ from ..ui_state import UIStateError
 _AI_KEY_MASK = "********"
 
 
-def _mask_ai_key(data: dict[str, Any], secret_store: Any) -> dict[str, dict[str, Any]]:
-    """Replace the AI Co-Pilot API key with a mask (or '') before it leaves this process."""
+def _mask_ai_key(data: dict[str, Any], secret_store: Any, vlm_secret_store: Any = None) -> dict[str, dict[str, Any]]:
+    """Replace the AI Co-Pilot and VLM API keys with a mask (or '') before leaving this process."""
     section = data.get("AI_COPILOT")
     if isinstance(section, dict) and "ApiKey" in section:
         section["ApiKey"] = _AI_KEY_MASK if (secret_store is not None and secret_store.has_value()) else ""
+    vlm_section = data.get("VLM")
+    if isinstance(vlm_section, dict) and "ApiKey" in vlm_section:
+        vlm_section["ApiKey"] = _AI_KEY_MASK if (vlm_secret_store is not None and vlm_secret_store.has_value()) else ""
     return data
 
 
-def build_router(*, settings: Any, ui_state: Any, backup_lock: threading.RLock, secret_store: Any = None) -> APIRouter:
+def build_router(*, settings: Any, ui_state: Any, backup_lock: threading.RLock, secret_store: Any = None, vlm_secret_store: Any = None) -> APIRouter:
     """Build settings routes around caller-owned stores and backup coordination.
 
     ``secret_store`` (thermoai.secret_store.SecretStore) holds the AI Co-Pilot API key,
@@ -40,11 +43,11 @@ def build_router(*, settings: Any, ui_state: Any, backup_lock: threading.RLock, 
 
     @router.get("/api/v1/settings")
     def get_settings() -> dict[str, dict[str, Any]]:
-        return _mask_ai_key(settings.get(), secret_store)
+        return _mask_ai_key(settings.get(), secret_store, vlm_secret_store)
 
     @router.put("/api/v1/settings")
     def put_settings(request: SettingsPatch) -> dict[str, Any]:
-        # Pull the AI API key out of the generic patch before it ever reaches SettingsStore:
+        # Pull the AI/VLM API keys out of the generic patch before they ever reach SettingsStore:
         # that store writes plain JSON, and a credential must never land there, not even
         # for one write. The mask placeholder means "leave it alone"; "" means "clear it".
         values = {sid: dict(vals) for sid, vals in request.values.items()}
@@ -56,6 +59,14 @@ def build_router(*, settings: Any, ui_state: Any, backup_lock: threading.RLock, 
                 pending_key = raw_key
             if not ai_section:
                 del values["AI_COPILOT"]
+        vlm_section = values.get("VLM")
+        pending_vlm_key: str | None = None
+        if isinstance(vlm_section, dict) and "ApiKey" in vlm_section:
+            raw_vlm_key = str(vlm_section.pop("ApiKey", "")).strip()
+            if raw_vlm_key != _AI_KEY_MASK:
+                pending_vlm_key = raw_vlm_key
+            if not vlm_section:
+                del values["VLM"]
         try:
             with backup_lock:
                 result = settings.update(values)
@@ -64,24 +75,31 @@ def build_router(*, settings: Any, ui_state: Any, backup_lock: threading.RLock, 
                         secret_store.set(pending_key)
                     else:
                         secret_store.clear()
+                if pending_vlm_key is not None and vlm_secret_store is not None:
+                    if pending_vlm_key:
+                        vlm_secret_store.set(pending_vlm_key)
+                    else:
+                        vlm_secret_store.clear()
         except SettingsError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except SecretStoreError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        return _mask_ai_key(result, secret_store)
+        return _mask_ai_key(result, secret_store, vlm_secret_store)
 
     @router.post("/api/v1/settings/reset")
     def reset_settings(request: SettingsReset) -> dict[str, Any]:
         try:
             with backup_lock:
                 result = settings.reset(request.sections)
-                # Resetting the AI_COPILOT section clears Provider/Model in the JSON file;
+                # Resetting the AI_COPILOT / VLM section clears Provider/Model in the JSON file;
                 # clear the encrypted key alongside them so "reset" really means reset.
                 if secret_store is not None and (request.sections is None or "AI_COPILOT" in request.sections):
                     secret_store.clear()
+                if vlm_secret_store is not None and (request.sections is None or "VLM" in request.sections):
+                    vlm_secret_store.clear()
         except SettingsError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        return _mask_ai_key(result, secret_store)
+        return _mask_ai_key(result, secret_store, vlm_secret_store)
 
     @router.post("/api/v1/settings/preset/{name}")
     def load_preset(name: str) -> dict[str, Any]:
@@ -90,7 +108,7 @@ def build_router(*, settings: Any, ui_state: Any, backup_lock: threading.RLock, 
                 result = apply_preset(settings, name)
         except SettingsError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        return _mask_ai_key(result, secret_store)
+        return _mask_ai_key(result, secret_store, vlm_secret_store)
 
     @router.get("/api/v1/ui-state")
     def get_ui_state() -> dict[str, dict[str, str]]:

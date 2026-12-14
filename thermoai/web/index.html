@@ -114,7 +114,12 @@ button,input,select,textarea{font:inherit;color:inherit}
 @media(max-width:900px){.ai-layout{grid-template-columns:1fr}.ai-chat{min-height:0}.ai-transcript{max-height:42vh}}
 
 /* ---------- workspace shell ---------- */
-#stage{min-height:0;position:relative}
+#workspaceShell{display:flex;min-height:0;min-width:0;overflow:hidden}
+#stage{flex:1;min-width:0;min-height:0;position:relative}
+#vlmReviewPanel{width:clamp(340px,28vw,450px);flex:none;border-left:1px solid var(--line);background:var(--panel);display:flex;flex-direction:column;padding:10px;overflow:auto;min-height:0}
+#vlmReviewPanel .cardx{display:flex;flex-direction:column;flex:1;min-height:0;margin:0;padding:12px}
+#vlmReviewPanel .ai-transcript{flex:1;min-height:180px;max-height:none}
+@media(max-width:960px){#vlmReviewPanel{position:fixed;right:0;top:48px;bottom:26px;z-index:40;width:min(92vw,420px);box-shadow:var(--shadow)}}
 .ws{display:none;height:100%;min-height:0;flex-direction:column}
 .ws.active{display:flex}
 .layout{flex:1;min-height:0;display:grid;grid-template-columns:var(--lw,264px) minmax(0,1fr) var(--rw,322px)}
@@ -384,12 +389,14 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
   <div class="hdr-right">
     <span class="chip hide-s" id="authBadge" title="Current caller identity">Local</span>
     <span class="dot" id="healthDot"></span><span id="healthTxt" class="hide-s">Connecting…</span>
+    <button class="btn sm ghost" id="btnVlmSidebarToggle" type="button" onclick="toggleVLMSidebar()" aria-pressed="false" title="Toggle interactive VLM sidebar">VLM <span id="vlmSidebarBadge" class="badge"></span></button>
     <button class="btn icon ghost" id="btnSettingsQuick" onclick="showTab('settings')" title="Open Global Settings" aria-label="Open Global Settings"><svg class="ic"><use href="#i-gear"/></svg></button>
     <button class="btn icon ghost" id="btnTheme" onclick="toggleTheme()" title="Switch dark / light theme" aria-label="Switch theme"><svg class="ic"><use href="#i-sun"/></svg></button>
     <button class="btn ghost" onclick="$('help').showModal()" title="Keyboard shortcuts (? or F1)"><svg class="ic"><use href="#i-kbd"/></svg><span class="hide-s">Shortcuts</span></button>
   </div>
 </header>
 
+<div id="workspaceShell">
 <div id="stage">
 
 <!-- ================= PROJECTS ================= -->
@@ -808,28 +815,6 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
       </div></details>
     </aside>
   </div>
-  <section id="vlmReviewPanel" class="page-in" hidden style="padding:10px;border-top:1px solid var(--line);background:var(--panel);overflow:auto">
-    <div class="cardx" style="max-width:1280px;margin:0 auto">
-      <div class="row"><h2 style="margin:0">VLM Review</h2><span id="vlmJobBadge" class="ai-status">No completed inference run</span><span class="grow"></span><button class="btn sm" id="btnVlmTestConn" type="button" onclick="testVLMConnection('vlmConnStatus')">Test VLM connection</button><button class="btn sm" type="button" onclick="showTab('settings')" title="Configure a vision-capable AI provider">AI provider settings</button>
-        <button class="btn sm" type="button" onclick="showDetectionSubtab('standard')">Hide VLM Panel</button></div>
-      <div id="vlmConnStatus" class="hint" aria-live="polite" style="margin:4px 0"></div>
-      <div id="vlmFocusedCard" class="row" style="gap:12px;align-items:center;margin:8px 0;padding:8px;border:1px solid var(--line);border-radius:8px;background:var(--bg)">
-        <img id="vlmFocusedCrop" alt="Selected detection crop" hidden style="width:96px;height:96px;object-fit:contain;border-radius:6px;border:1px solid var(--line);background:#000" />
-        <div style="flex:1;min-width:180px">
-          <div id="vlmFocusedTitle" style="font-weight:600">No issue selected</div>
-          <div id="vlmFocusedMeta" class="hint" style="margin:2px 0 0">Click any box or row in the Detection Review window above to load its 20%-padded thermal crop and link it to VLM Review.</div>
-        </div>
-        <button class="btn primary sm" id="btnVlmAnalyzeFocused" type="button" onclick="analyzeFocusedDetectionWithVLM()" disabled>Analyze Focused Issue</button>
-      </div>
-      <p class="hint">Describe a visual issue pattern or ask about the clicked issue above. The VLM analyses only selected 20%-padded detection crops and proposes findings for your approval.</p>
-      <div id="vlmTranscript" class="ai-transcript" role="log" aria-live="polite" aria-label="VLM review conversation" style="min-height:200px;max-height:36vh">
-        <div class="ai-msg assistant">Click any detection in the window above to load its crop here, then ask about it or compare repeated thermal patterns across the run.</div>
-      </div>
-      <div class="ai-compose"><textarea id="vlmChatInput" rows="2" maxlength="1500" placeholder="Ask about the focused issue or describe a pattern to find…" aria-label="Instructions for VLM review"></textarea>
-        <button class="btn primary" id="btnVlmSend" type="button" onclick="sendVLMChat()">Send to VLM</button></div>
-      <div id="vlmStatus" class="ai-disclosure" aria-live="polite">No VLM review requested yet.</div>
-    </div>
-  </section>
 </section>
 
 
@@ -1007,6 +992,28 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
  </div>
 </section>
 
+</div>
+<aside id="vlmReviewPanel" class="page-in" hidden aria-label="Interactive VLM Review Sidebar">
+  <div class="cardx">
+    <div class="row" style="gap:6px;flex-wrap:wrap"><h2 style="margin:0">VLM Sidebar</h2><span id="vlmJobBadge" class="ai-status">No run</span><span class="grow"></span><button class="btn sm" id="btnVlmTestConn" type="button" onclick="testVLMConnection('vlmConnStatus', 'vlm')">Test VLM</button><button class="btn sm" type="button" onclick="showTab('settings')" title="Configure dedicated VLM provider">VLM settings</button><button class="btn sm" type="button" onclick="toggleVLMSidebar(false)" title="Close VLM sidebar">Hide</button></div>
+    <div id="vlmConnStatus" class="hint" aria-live="polite" style="margin:4px 0"></div>
+    <div id="vlmFocusedCard" class="row" style="gap:10px;align-items:center;margin:8px 0;padding:8px;border:1px solid var(--line);border-radius:8px;background:var(--bg)">
+      <img id="vlmFocusedCrop" alt="Selected detection crop" hidden style="width:84px;height:84px;object-fit:contain;border-radius:6px;border:1px solid var(--line);background:#000" />
+      <div style="flex:1;min-width:140px">
+        <div id="vlmFocusedTitle" style="font-weight:600">No issue selected</div>
+        <div id="vlmFocusedMeta" class="hint" style="margin:2px 0 0">Click any box or row in Detect &amp; Review to load its 20%-padded thermal crop here.</div>
+      </div>
+      <button class="btn primary sm" id="btnVlmAnalyzeFocused" type="button" onclick="analyzeFocusedDetectionWithVLM()" disabled>Analyze</button>
+    </div>
+    <p class="hint" style="margin:0 0 6px">Linked to the active window. Ask about the focused issue or compare thermal patterns across the run.</p>
+    <div id="vlmTranscript" class="ai-transcript" role="log" aria-live="polite" aria-label="VLM review conversation">
+      <div class="ai-msg assistant">Click any detection in Detect &amp; Review to load its crop here, or ask a question about the active workspace.</div>
+    </div>
+    <div class="ai-compose"><textarea id="vlmChatInput" rows="2" maxlength="1500" placeholder="Ask about the focused issue or describe a pattern…" aria-label="Instructions for VLM review"></textarea>
+      <button class="btn primary" id="btnVlmSend" type="button" onclick="sendVLMChat()">Send to VLM</button></div>
+    <div id="vlmStatus" class="ai-disclosure" aria-live="polite">No VLM review requested yet.</div>
+  </div>
+</aside>
 </div>
 
 <footer class="statusbar"><span id="sbL"></span><span id="sbHint"></span><span id="sbR"></span></footer>
@@ -4218,8 +4225,9 @@ function renderSettingsUI() {
   $('settingsRoot').innerHTML = SCH.sections.filter(x => x.page === 'settings').map(sec => {
     const folderPanel = sec.id === 'PATHS' ? '<div class="pn" style="margin:12px 0"><div class="pn-b"><strong>Application data &amp; environment folder</strong><div class="h">Paste the permanent Files folder path here. This folder stores settings, datasets cache, models, runs, logs and the private Python environment. The saved path is used automatically on the next launch; there is no startup folder picker.</div><div class="in-row"><input id="appDataFolderValue" value="' + esc(CURRENT_APP_FOLDER) + '" placeholder="D:/SolarPV_Thermography_AI/Files"><button class="btn" type="button" onclick="changeApplicationFolder()">Save path</button></div><div class="h">A path change applies after restart. Existing data is not moved automatically; keep the old folder until you have copied anything you need.</div></div></div>' : '';
     const providerPanel = sec.id === 'DETECTION' ? '<div class="pn" style="margin:12px 0"><div class="pn-b"><strong>ONNX Runtime provider availability</strong><div class="h">This checks which execution providers are installed in the active Python environment. It does not claim the selected accelerator has passed numerical parity or site-accuracy testing.</div><div class="in-row"><button class="btn sm" type="button" onclick="refreshONNXProviderStatus()">Check installed providers</button></div><div id="onnxProviderStatus" class="h" aria-live="polite">Provider status has not been checked.</div><div class="h">For DirectML on supported Windows devices, close the application and run Install_ONNX_DirectML_Components.bat, then restart.</div></div></div>' : '';
-    const aiTestPanel = sec.id === 'AI_COPILOT' ? '<div class="pn" style="margin:12px 0"><div class="pn-b"><strong>AI / VLM provider connection test</strong><div class="h">Sends a lightweight test prompt using the configured provider, model, and encrypted API key to verify live connectivity.</div><div class="in-row"><button class="btn sm" type="button" onclick="testVLMConnection(\'settingsVlmTestStatus\')">Test VLM connection</button></div><div id="settingsVlmTestStatus" class="h" aria-live="polite">Connection has not been tested.</div></div></div>' : '';
-    return '<div class="cardx"><h2 style="color:' + sec.accent + '">' + esc(sec.title) + '<span class="sp"><button class="btn ghost sm" onclick="resetSection(\'' + sec.id + '\')">Reset section</button></span></h2>' + folderPanel + providerPanel + aiTestPanel + renderGroups(sec, 9) + '</div>';
+    const aiTestPanel = sec.id === 'AI_COPILOT' ? '<div class="pn" style="margin:12px 0"><div class="pn-b"><strong>AI Co-Pilot provider connection test</strong><div class="h">Sends a lightweight test prompt using the AI Co-Pilot provider, model, and encrypted API key.</div><div class="in-row"><button class="btn sm" type="button" onclick="testVLMConnection(\'settingsVlmTestStatus\', \'copilot\')">Test AI Co-Pilot connection</button></div><div id="settingsVlmTestStatus" class="h" aria-live="polite">Connection has not been tested.</div></div></div>' : '';
+    const vlmTestPanel = sec.id === 'VLM' ? '<div class="pn" style="margin:12px 0"><div class="pn-b"><strong>Dedicated VLM provider connection test</strong><div class="h">Tests the dedicated VLM provider, model, and encrypted API key (or reports if falling back to AI Co-Pilot).</div><div class="in-row"><button class="btn sm" type="button" onclick="testVLMConnection(\'settingsDedicatedVlmTestStatus\', \'vlm\')">Test VLM connection</button></div><div id="settingsDedicatedVlmTestStatus" class="h" aria-live="polite">Connection has not been tested.</div></div></div>' : '';
+    return '<div class="cardx"><h2 style="color:' + sec.accent + '">' + esc(sec.title) + '<span class="sp"><button class="btn ghost sm" onclick="resetSection(\'' + sec.id + '\')">Reset section</button></span></h2>' + folderPanel + providerPanel + aiTestPanel + vlmTestPanel + renderGroups(sec, 9) + '</div>';
   }).join('');
   if (secExists('PATHS')) loadApplicationFolderPath();
 }
@@ -4316,17 +4324,18 @@ async function restoreApplicationBackup(file) {
     $('restoreBackupFile').value = '';
   }
 }
-async function testVLMConnection(targetId = 'vlmConnStatus') {
+async function testVLMConnection(targetId = 'vlmConnStatus', targetKind = 'vlm') {
   const target = $(targetId);
-  if (target) target.textContent = 'Testing VLM/AI provider connection…';
+  if (target) target.textContent = 'Testing ' + (targetKind === 'copilot' ? 'AI Co-Pilot' : 'VLM') + ' provider connection…';
   try {
-    const res = await post('/api/v1/train/ai/test', {});
-    const msg = 'Connected: ' + (res.provider || 'provider') + ' (' + (res.model || 'model') + ') in ' + (res.latency_ms ?? 0) + ' ms.';
+    const res = await post('/api/v1/train/ai/test', {target: targetKind});
+    const sourceNote = res.source === 'copilot_fallback' ? ' [using AI Co-Pilot fallback]' : '';
+    const msg = 'Connected: ' + (res.provider || 'provider') + ' (' + (res.model || 'model') + ')' + sourceNote + ' in ' + (res.latency_ms ?? 0) + ' ms.';
     if (target) target.textContent = msg;
     toast(msg, 'ok');
   } catch (error) {
     if (target) target.textContent = 'Connection test failed: ' + error.message;
-    toast('VLM connection test failed: ' + error.message, 'err');
+    toast('Connection test failed: ' + error.message, 'err');
   }
 }
 function toggleEmailProviderFields() {
@@ -4909,21 +4918,24 @@ function updateVlmFocusedIssue(d = selDet()) {
   imgEl.hidden = false;
   btnEl.disabled = false;
 }
-function showDetectionSubtab(view) {
-  const vlm = view === 'vlm';
-  $('lay-det').hidden = false;
-  $('vlmReviewPanel').hidden = !vlm;
-  $('detStandardTab').setAttribute('aria-selected', String(!vlm));
-  $('detVlmTab').setAttribute('aria-selected', String(vlm));
+function toggleVLMSidebar(forceState) {
+  const panel = $('vlmReviewPanel');
+  if (!panel) return;
+  const open = typeof forceState === 'boolean' ? forceState : panel.hidden;
+  panel.hidden = !open;
+  if ($('btnVlmSidebarToggle')) $('btnVlmSidebarToggle').setAttribute('aria-pressed', String(open));
+  if ($('detStandardTab')) $('detStandardTab').setAttribute('aria-selected', String(!open));
+  if ($('detVlmTab')) $('detVlmTab').setAttribute('aria-selected', String(open));
   updateVlmFocusedIssue();
-  if (vlm) {
-    $('vlmJobBadge').textContent = D.jobId ? 'Job ' + D.jobId : 'No completed inference run';
+  if (open) {
+    $('vlmJobBadge').textContent = D.jobId ? 'Job ' + D.jobId : 'No run';
     loadVLMConversation();
     $('vlmChatInput').focus();
-    requestAnimationFrame(() => { VD.refresh(true); drawDetect(); });
-  } else {
-    requestAnimationFrame(() => { VD.refresh(true); drawDetect(); renderStats(); });
   }
+  requestAnimationFrame(() => { if (typeof VD !== 'undefined' && VD.refresh) VD.refresh(true); if (typeof drawDetect === 'function') drawDetect(); if (!open && typeof renderStats === 'function') renderStats(); });
+}
+function showDetectionSubtab(view) {
+  toggleVLMSidebar(view === 'vlm');
 }
 async function analyzeFocusedDetectionWithVLM() {
   const d = selDet();
@@ -5008,12 +5020,13 @@ function formatVLMToolResult(item) {
 async function sendVLMChat() {
   const input = $('vlmChatInput'), content = input.value.trim();
   if (!content) return;
-  if (!D.jobId || !D.runId) { toast('Load a completed inference run before using VLM Review.', 'warn'); return; }
   const button = $('btnVlmSend'); button.disabled = true; input.value = '';
   await loadVLMConversation();
   addAIChatMessage('user', content, false, 'vlmTranscript');
-  $('vlmStatus').textContent = 'Checking the project pattern library and detection candidates…';
+  $('vlmStatus').textContent = 'Checking the active window context and VLM provider…';
   try {
+    const activeTabBtn = document.querySelector('.tab[aria-selected="true"]');
+    const activeTab = activeTabBtn ? activeTabBtn.dataset.tab : 'detection';
     const focused = selDet();
     const focusedText = focused
       ? (' Focused detection in Detection Review: ' + focused.id +
@@ -5021,9 +5034,11 @@ async function sendVLMChat() {
          ', confidence: ' + (focused.confidence != null ? Number(focused.confidence).toFixed(3) : 'manual') +
          ', status: ' + (focused.review_status || 'needs_review') + ').')
       : '';
-    const scopedContent = 'Current completed inference job ID: ' + D.jobId + '. Current run ID: ' + D.runId +
-      '. Use only this run unless I explicitly name another job.' + focusedText + '\n\n' + content;
-    const uiContext = {active_tab:'detection'};
+    const runScope = (D.jobId && D.runId)
+      ? ('Current completed inference job ID: ' + D.jobId + '. Current run ID: ' + D.runId + '. Use only this run unless I explicitly name another job.')
+      : ('Active workspace tab: ' + activeTab + '.');
+    const scopedContent = runScope + focusedText + '\n\n' + content;
+    const uiContext = {active_tab: activeTab, subtab: 'vlm', vlm_sidebar: 'true'};
     if (focused) {
       uiContext.selected_detection_id = String(focused.id);
       uiContext.selected_class_name = String(focused.class_name || focused.class_index);

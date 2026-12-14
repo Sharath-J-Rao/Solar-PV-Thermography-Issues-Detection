@@ -595,9 +595,11 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
     # (see thermoai/secret_store.py). configure_fallback() lets ai_provider.chat() read the
     # Settings-UI provider/model/key when SOLARPV_AI_* environment variables aren't set.
     ai_secret = SecretStore(app_home)
+    vlm_secret = SecretStore(app_home, name="vlm_api_key")
     app.state.ai_secret = ai_secret
+    app.state.vlm_secret = vlm_secret
     from .ai_provider import configure_fallback as _configure_ai_fallback
-    _configure_ai_fallback(settings, ai_secret)
+    _configure_ai_fallback(settings, ai_secret, vlm_secret)
 
     copilot_sweep_state = {"last_monotonic": 0.0}
     copilot_sweep_lock = threading.Lock()
@@ -759,7 +761,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
     from .routes.job_lifecycle import build_router as build_job_lifecycle_router
     from .job_lifecycle import JobLifecycleService
     app.include_router(build_settings_router(settings=settings, ui_state=ui_state, backup_lock=app.state.backup_lock,
-                                              secret_store=ai_secret))
+                                              secret_store=ai_secret, vlm_secret_store=vlm_secret))
     app.include_router(build_projects_router(store))
     app.include_router(build_job_lifecycle_router(JobLifecycleService(store=store, app_home=app_home)))
     app.include_router(build_operations_router(
@@ -866,10 +868,13 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         return sanitize_ui_context(merged)
 
     @app.post("/api/v1/train/ai/test")
-    def test_vlm_connection() -> dict[str, Any]:
+    def test_vlm_connection(payload: dict[str, Any] | None = None) -> dict[str, Any]:
         from .ai_provider import AIProviderError, test_connection
+        target = str((payload or {}).get("target") or "vlm").strip().casefold()
+        if target not in {"vlm", "copilot"}:
+            target = "vlm"
         try:
-            return test_connection()
+            return test_connection(target=target)
         except AIProviderError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -957,7 +962,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 "You are SolarPV Co-Pilot. Use tools for real app state and actions; never claim an action happened "
                 "unless its tool result confirms it. Read-only tools execute immediately. For every state-changing "
                 "tool, SolarPV asks the operator to confirm before execution. Never invent IDs, paths, classes, "
-                "or results. Valid settings sections are TRAINING, DETECTION, AI_COPILOT, GENERAL, PATHS, and UI; "
+                "or results. Valid settings sections are TRAINING, DETECTION, AI_COPILOT, VLM, GENERAL, PATHS, and UI; "
                 "use list_settings or get_setting with section only (omit key) to inspect all settings in a section "
                 "(e.g. TRAINING keys include Variant, BaseModel, RunName, Epochs, Batch, LR0, Patience, Optimizer, Device). "
                 "For image changes, inspect detections first, identify exact boxes and classes, then propose specific edits. For visual pattern work, first call list_visual_patterns for the current job to retrieve saved, operator-approved patterns belonging to the same project/site. These persist across orthomosaics in that project; never use another project's pattern memory. Use list_detections with its next_cursor to page through relevant detection candidates, then call analyze_detection_patterns on at most 100 exact IDs per request. Crops are processed in sequential batches of at most 16. It sends only 20%-padded crops; never send a full orthomosaic or whole tile. When comparing a saved pattern, pass its exact pattern_id. Save a new pattern with save_visual_pattern only when the operator explicitly asks to remember it; the action requires explicit approval. Only use high-confidence, non-uncertain VLM suggested_changes to stage batch_reclassify_detections, carrying forward the exact proposal_id, source class and target class from the tool result. Never infer that every detection of a source class shares the same visual pattern. Never invent detection IDs or proposal IDs. Do not automatically start pattern analysis or save memory without the operator's instruction. "
@@ -966,7 +971,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 "Training jobs can be paused or resumed cooperatively at safe batch boundaries after explicit operator approval; you cannot edit application code. "
                 + describe_ui_context(ui_context)
             )}
-            response = chat([system, *messages], tools=TOOLS, max_tokens=1600, temperature=0.1)
+            chat_target = "vlm" if (ui_context.get("subtab") == "vlm" or ui_context.get("vlm_sidebar") == "true") else "copilot"
+            response = chat([system, *messages], tools=TOOLS, max_tokens=1600, temperature=0.1, target=chat_target)
         except AIProviderError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         results: list[dict[str, Any]] = []

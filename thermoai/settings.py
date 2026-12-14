@@ -173,6 +173,20 @@ SCHEMA: list[dict[str, Any]] = [
         ],
     },
     {
+        "id": "VLM", "title": "Vision-Language Model (VLM)", "accent": "#a855f7", "page": "settings",
+        "groups": [
+            {"title": "VLM provider", "fields": [
+                F("Provider", "VLM provider", "select", "openai",
+                  "Dedicated vision-capable provider for the VLM Review sidebar (falls back to AI Co-Pilot if VLM model/key are left empty). Overrides via SOLARPV_VLM_* env vars.",
+                  options=["openai", "gemini", "anthropic"]),
+                F("Model", "VLM model", "str", "",
+                  'Vision-capable model name (e.g. "gpt-4o", "gemini-2.5-flash", "claude-sonnet-5").'),
+                F("ApiKey", "VLM API key", "secret", "",
+                  "Stored encrypted on disk in its own SecretStore file, separate from user_settings.json and AI Co-Pilot. Leave the mask unchanged to keep the current key; clear and save to remove."),
+            ]},
+        ],
+    },
+    {
         "id": "GENERAL", "title": "Tiling Defaults", "accent": "#1abc9c", "page": "settings",
         "groups": [
             {"title": "Tile defaults", "fields": [
