@@ -452,7 +452,7 @@ def _cleanup_upload_storage(staging: Path, complete: Path, *, now: datetime | No
         reject_linked_path_components(complete.parent, complete, label="Upload completion cleanup root")
         staging_root = staging.resolve(strict=True)
         complete_root = complete.resolve(strict=True)
-    except (OSError, RuntimeError):
+    except (OSError, RuntimeError, ValueError):
         return
 
     for candidate in staging_root.iterdir():
