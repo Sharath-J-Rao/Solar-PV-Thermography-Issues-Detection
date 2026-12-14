@@ -486,3 +486,6 @@ Remaining POSIX case-sensitive root-key migration, stronger cross-process indexi
 
 ### User-directed R13 exclusion
 R13 (Geo-NMS and camera-pose-aware suppression) is not required for the current scope. Skip further implementation; retain existing suppression and geospatial functionality unchanged. This is a scope exclusion, not a claim of implementation or verification.
+
+### R13 revised scope — implemented and closed for source implementation
+Supersedes previous R13 exclusion: user requires Geo-NMS and ground-coordinate duplicate suppression only. 71337c0 adds optional validated native affine ground geometry to existing spatial NMS, preserving pixel output and aliases; 62f9a3c wires orthomosaic and registered raw-frame NMS; 27ff4bb wires raw/ortho gap-fill comparisons. Inspected tile mapping, NMS class/provenance handling, consensus and fusion coordinate contracts. Native CRS units (geographic degrees where applicable), not geodesic distances; no cross-CRS fusion introduced. Camera-pose additions, footprint extensions, threshold benchmarking and image-space comparison are not required. Existing overlapping-tile functionality retained. R13 closed for requested implementation scope; runtime acceptance not executed, C15 remains separate.
