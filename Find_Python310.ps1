@@ -4,11 +4,11 @@ param(
     [switch]$BrowseIfMissing
 )
 
-# Search for an already-installed Python 3.11+ interpreter without installing Python.
+# Search for an already-installed Python 3.10+ interpreter without installing Python.
 $ErrorActionPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $env:PYTHONIOENCODING = 'utf-8'
-$minimumVersion = [version]'3.11'
+$minimumVersion = [version]'3.10'
 $candidates = New-Object System.Collections.Generic.List[string]
 
 # Add a candidate path only when it is a non-empty string and has not been added already.
@@ -21,7 +21,7 @@ function Add-PythonCandidate {
     }
 }
 
-# Run the candidate directly and accept it only when its interpreter is Python 3.11 or newer.
+# Run the candidate directly and accept it only when its interpreter is Python 3.10 or newer.
 function Test-PythonCandidate {
     param([string]$Path)
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
@@ -29,7 +29,7 @@ function Test-PythonCandidate {
     try {
         $startInfo = New-Object System.Diagnostics.ProcessStartInfo
         $startInfo.FileName = $Path
-        $startInfo.Arguments = '-c "import sys; print(sys.executable); raise SystemExit(0 if sys.version_info >= (3,11) else 1)"'
+        $startInfo.Arguments = '-c "import sys; print(sys.executable); raise SystemExit(0 if sys.version_info >= (3,10) else 1)"'
         $startInfo.UseShellExecute = $false
         $startInfo.RedirectStandardOutput = $true
         $startInfo.StandardOutputEncoding = [System.Text.Encoding]::UTF8
@@ -116,12 +116,15 @@ foreach ($root in $registryRoots) {
 
 # Check common per-user and machine installation locations as an additional fallback.
 $commonPaths = @(
+    (Join-Path $env:LOCALAPPDATA 'Programs\Python\Python310\python.exe'),
     (Join-Path $env:LOCALAPPDATA 'Programs\Python\Python311\python.exe'),
     (Join-Path $env:LOCALAPPDATA 'Programs\Python\Python312\python.exe'),
     (Join-Path $env:LOCALAPPDATA 'Programs\Python\Python313\python.exe'),
+    (Join-Path $env:ProgramFiles 'Python310\python.exe'),
     (Join-Path $env:ProgramFiles 'Python311\python.exe'),
     (Join-Path $env:ProgramFiles 'Python312\python.exe'),
     (Join-Path $env:ProgramFiles 'Python313\python.exe'),
+    'C:\Python310\python.exe',
     'C:\Python311\python.exe',
     'D:\Python311\python.exe'
 )
@@ -142,7 +145,7 @@ if (-not $selectedPython -and $BrowseIfMissing) {
     try {
         Add-Type -AssemblyName System.Windows.Forms
         $dialog = New-Object System.Windows.Forms.OpenFileDialog
-        $dialog.Title = 'Select your existing Python 3.11 or newer python.exe'
+        $dialog.Title = 'Select your existing Python 3.10 or newer python.exe'
         $dialog.Filter = 'Python executable (python.exe)|python.exe|Executable files (*.exe)|*.exe'
         $dialog.CheckFileExists = $true
         $dialog.Multiselect = $false
@@ -151,7 +154,7 @@ if (-not $selectedPython -and $BrowseIfMissing) {
             $selectedPython = Test-PythonCandidate -Path $dialog.FileName
             if (-not $selectedPython) {
                 [void][System.Windows.Forms.MessageBox]::Show(
-                    'The selected file is not a working Python 3.11+ interpreter. Select the python.exe from your existing Python installation.',
+                    'The selected file is not a working Python 3.10+ interpreter. Select the python.exe from your existing Python installation.',
                     'Unsupported Python version',
                     [System.Windows.Forms.MessageBoxButtons]::OK,
                     [System.Windows.Forms.MessageBoxIcon]::Warning
@@ -174,5 +177,5 @@ if ($selectedPython) {
     exit 0
 }
 
-[Console]::Error.WriteLine('No working Python 3.11+ installation was found automatically or selected manually.')
+[Console]::Error.WriteLine('No working Python 3.10+ installation was found automatically or selected manually.')
 exit 1
