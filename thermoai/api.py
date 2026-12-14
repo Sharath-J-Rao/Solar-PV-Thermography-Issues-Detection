@@ -2501,12 +2501,26 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         if not isinstance(result, dict) or not result.get("model_id") or not result.get("model_path"):
             raise HTTPException(status_code=409, detail="Training has no published model.")
         try:
+            model = store.get_model_version(str(result["model_id"]))
+            if not model or model.get("project_id") != source.get("project_id"):
+                raise ValueError("Published model is not registered in the training project.")
             weights = Path(str(result["model_path"])).expanduser()
             if hosted_data_root is not None:
-                reject_linked_path_components(hosted_data_root, weights, label="Trained model")
-                weights = resolve_within_root(hosted_data_root, weights, label="Trained model", must_exist=True)
+                # Training publishes server-owned checkpoints under app_home/models.
+                model_root = app_home / "models"
+                reject_linked_path_components(app_home, weights, label="Trained model")
+                weights = resolve_within_root(model_root, weights, label="Trained model", must_exist=True)
             if is_link_or_reparse_point(weights) or not weights.is_file() or weights.suffix.lower() != ".pt" or weights.stat().st_size == 0:
                 raise ValueError("Published training checkpoint is unavailable.")
+            if weights.resolve(strict=True) != Path(str(model.get("weights_path") or "")).resolve(strict=True):
+                raise ValueError("Training checkpoint does not match its registered model.")
+            import hashlib
+            digest = hashlib.sha256()
+            with open_regular_file_verified(weights) as stream:
+                for block in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(block)
+            if digest.hexdigest() != model.get("sha256"):
+                raise ValueError("Published checkpoint integrity verification failed.")
             selected = request.model_copy(update={"weights_path": str(weights.resolve(strict=True))})
         except (OSError, RuntimeError, ValueError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
