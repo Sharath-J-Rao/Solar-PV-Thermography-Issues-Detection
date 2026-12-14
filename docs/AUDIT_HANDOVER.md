@@ -697,3 +697,11 @@ Pending: background Make Data jobs with progress/cancellation; idempotency and r
 - Preserve 41-class taxonomy, all protected masks, independent native per-ortho CRS, thermal defaults, loss algorithms, live metrics/CSV, GeoJSON and desktop compatibility. M-01/M-02, P12/P13 and Supabase excluded. Do not certify release ZIP solely because GitHub can produce a source snapshot.
 
 - Follow-up source review commits 0ad61f3, 8f4478e and ba8d68e: clarified cancellation-file cleanup ownership, confirmed independent GeoJSON input CRS vs orthomosaic native output CRS, and rejected mismatched single/folder job request types. No runtime tests or certified archive claim.
+
+### 2026-12-14 — Review/MCP continuation (source-level only)
+- ab2627f: dataset worker shutdown admission and execution-time path revalidation.
+- f1c5c5b, cbf3de2: completed-job Co-Pilot pagination and direct bounded MCP detection listing.
+- 94e6eab, bf95a07, b0b1eb3: lightweight VLM job metadata, approved shared crop-analysis endpoint and direct MCP tool.
+- fe72ea5, 09ce92a, f6fbbcf: completed-job review guards and direct approved single detection reclassification/exclusion.
+- Preserve one integrated hosted/desktop application, existing review services and taxonomy. Hosted AI remains opt-in.
+- Pending: direct VLM proposal-ledger integration, batch/add review tools, training-to-detection, full workflow recovery/idempotency, connected-component audit and runtime acceptance. No runtime tests executed or new release ZIP certified in these passes.
