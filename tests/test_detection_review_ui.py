@@ -58,3 +58,18 @@ def test_hosted_resumable_folder_upload_uses_bounded_chunk_streams() -> None:
     assert "await Promise.all(" in html
     assert "if (firstError) throw firstError;" in html
     assert "signal:uploadAbort.signal" in html
+
+
+def test_hosted_detection_queue_dashboard_shows_safe_live_status() -> None:
+    """Queue display consumes the authenticated summary without exposing request data."""
+    html = render_ui_html()
+    assert 'id="gpuQueueSummary"' in html
+    assert 'id="gpuQueueJobs"' in html
+    assert 'id="gpuQueuePanel"' in html
+    assert "async function refreshGpuQueue(" in html
+    assert "/api/v1/queue/accelerator?limit=100" in html
+    assert "if (curTab() === 'detection' || D.running)" in html
+    assert "entry.textContent =" in html
+    assert "target.replaceChildren()" in html
+    assert "queue_position" in html
+    assert 'id="btnCancelDetection"' in html
