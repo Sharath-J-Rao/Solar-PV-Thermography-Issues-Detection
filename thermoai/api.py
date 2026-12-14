@@ -1480,6 +1480,33 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             raise ValueError("Code patch generation is not enabled in this build.")
         raise ValueError("This action is not available.")
 
+    @app.post("/api/v1/train/ai/review/mutate")
+    def mutate_review_detection(request: dict[str, Any]) -> dict[str, Any]:
+        """Apply an explicitly approved single-detection edit through the shared review service."""
+        if request.get("confirmed") is not True:
+            raise HTTPException(status_code=400, detail="Explicit review approval is required.")
+        name = request.get("action")
+        if name not in ("reclassify_detection", "remove_detection"):
+            raise HTTPException(status_code=422, detail="Unsupported review action.")
+        allowed = {"confirmed", "action", "job_id", "detection_id"}
+        if name == "reclassify_detection":
+            allowed.add("class_index")
+            index = request.get("class_index")
+            if type(index) is not int or not 0 <= index <= 40:
+                raise HTTPException(status_code=422, detail="Invalid class index.")
+        if set(request) - allowed:
+            raise HTTPException(status_code=422, detail="Unsupported review argument.")
+        for key in ("job_id", "detection_id"):
+            value = request.get(key)
+            if not isinstance(value, str) or not 1 <= len(value.strip()) <= 128:
+                raise HTTPException(status_code=422, detail=f"Invalid {key}.")
+        try:
+            result = execute_copilot_action(name, {k: v for k, v in request.items()
+                                                  if k not in {"confirmed", "action"}}, conversation_id=None)
+            return {"tool": name, "result": result}
+        except (ValueError, StoreError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @app.post("/api/v1/train/ai/review/analyze")
     def analyze_review_crops(request: dict[str, Any]) -> dict[str, Any]:
         """Reuse the existing VLM review service for explicitly approved MCP requests."""
