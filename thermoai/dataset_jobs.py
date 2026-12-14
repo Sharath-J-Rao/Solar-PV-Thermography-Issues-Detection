@@ -12,7 +12,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from .dataset_builder import DatasetBuildCancelled, build_dataset_from_geojson, build_datasets_from_folder
+from .dataset_control import DatasetBuildCancelled
 from .filesystem import (PathBoundaryError, is_link_or_reparse_point,
                          reject_linked_path_components, resolve_within_root)
 from .module_types import module_type_folder_name
@@ -116,6 +116,8 @@ class DatasetJobService:
             last_write = now
 
         try:
+            # Raster dependencies are loaded in the worker, not the API startup path.
+            from .dataset_builder import build_dataset_from_geojson, build_datasets_from_folder
             check_cancel()
             self.store.update_job(job_id, status="running", phase="preparing",
                                   message="Validating Make Data inputs.",
