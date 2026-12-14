@@ -585,9 +585,12 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
     app.state.onnx_export_lock = threading.Lock()
 
     @contextmanager
-    def accelerator_dispatch_guard():
-        if not app.state.detection_run_lock.acquire(blocking=False):
-            raise HTTPException(409, "The accelerator is reserved by another start/export operation. Try again shortly.")
+    def accelerator_dispatch_guard(*, wait_seconds: float = 0.0):
+        # Hosted queue submissions must wait briefly for concurrent API admission
+        # instead of returning 409 merely because another browser submitted at
+        # the same instant. Desktop and export retain nonblocking semantics.
+        if not app.state.detection_run_lock.acquire(timeout=wait_seconds):
+            raise HTTPException(409, "The accelerator admission lock is busy. Retry the request.")
         try:
             yield
         finally:
@@ -2680,7 +2683,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                           "class_map_sha256": inference_class_map.hash,
                           "class_count": len(inference_class_map.model_by_index),
                           "detection_priority": "raw_image_primary_orthomosaic_gap_fill" if mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK else "single_source"}
-            with accelerator_dispatch_guard():
+            with accelerator_dispatch_guard(wait_seconds=10.0 if inference_dispatch_mode == "external" else 0.0):
                 if inference_dispatch_mode == "external":
                     job_id, run_id, duplicate = store.enqueue_hosted_inference_job(
                         job_id, project["id"], db_mode, model_id, run_config
