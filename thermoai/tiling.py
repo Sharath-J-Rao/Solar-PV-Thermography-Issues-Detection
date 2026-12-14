@@ -174,4 +174,6 @@ def map_model_polygon_to_source(
     out = pts.copy()
     out[:, 0] = (out[:, 0] - pad_left) / scale_x + window.x_off
     out[:, 1] = (out[:, 1] - pad_top) / scale_y + window.y_off
+    if not np.isfinite(out).all():
+        raise TilingError("Mapped polygon coordinates must remain finite")
     return out
