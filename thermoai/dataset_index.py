@@ -147,6 +147,7 @@ class DatasetIndexService:
             while directories:
                 current = directories.pop()
                 try:
+                    reject_linked_path_components(root, current, label="Dataset index directory")
                     with os.scandir(current) as entries:
                         for entry in entries:
                             visited_entries += 1
@@ -174,7 +175,7 @@ class DatasetIndexService:
                                 metadata: dict[str, Any] = {"suffix": candidate.suffix.casefold()}
                                 metadata_status = "not_applicable"
                                 metadata_error = None
-                                if unchanged:
+                                if unchanged and prior["metadata_status"] not in {"error", "unavailable"}:
                                     metadata = json.loads(prior["metadata_json"] or "{}")
                                     metadata_status = str(prior["metadata_status"] or "not_applicable")
                                     metadata_error = prior["metadata_error"]
@@ -204,11 +205,11 @@ class DatasetIndexService:
                                     errors.append({"path": name, "error": f"{type(exc).__name__}: {exc}"})
                 except DatasetIndexError:
                     raise
-                except OSError as exc:
+                except (OSError, PathBoundaryError) as exc:
                     if len(errors) < MAX_SCAN_ERRORS:
                         errors.append({"path": str(current.relative_to(root) or "."),
                                        "error": f"{type(exc).__name__}: {exc}"})
-        except DatasetIndexError as exc:
+        except Exception as exc:
             self._record_scan_failure(root_key, scan_id, started, str(exc))
             raise
 
