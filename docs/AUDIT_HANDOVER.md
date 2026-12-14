@@ -849,3 +849,37 @@ Gmail-only integration: fixed TLS Gmail endpoint, app-password environment confi
 Implemented on main: CUDA-only selective torch repair (ed92997), training installer NMS validation (f93ca69), localization validation (e7c2ffb), launcher CUDA validation (9893ed1), GeoJSON completeness (f458b56), SMTP shutdown duplicate prevention (acb87d5), attachment tests (b79320a), delivery claim fencing (7c05c74).
 Windows GPU acceptance and regression execution remain outstanding. Do not automatically download CPU torch or reinstall healthy CUDA packages.
 Open: pre-training NMS, dependency integrity across all entrypoints, checkpoint recovery, encrypted email settings and Save/Test UI, OAuth consent setup, crash notification reconciliation, remote monitoring, cross-host dispatch/download, model selection, GPU recovery, temporary cleanup, Windows startup and MCP mutex, dedicated VLM settings, UI wiring and full connected audit.
+
+
+## Remaining implementation register — 2026-12-14 (latest checkpoint)
+
+| Implementation | Status |
+|---|---|
+| CUDA-only dependency installation | Implemented; Windows acceptance pending |
+| Selective dependency repair | Implemented; Windows acceptance pending |
+| CUDA NMS installer and training preflight | Implemented; GPU acceptance pending |
+| GeoJSON attachment completeness | Implemented; regression execution pending |
+| SMTP duplicate-delivery prevention | Partial: ambiguous delivery requires manual reconciliation |
+| Email delivery ownership validation | Implemented; regression added f1cde78, not executed |
+| Gmail OAuth2 authentication | Partial: refresh-token flow only |
+| Encrypted email credential storage | Pending |
+| Email configuration UI | Pending |
+| Worker crash notifications | Partial |
+| External inference API | Partial |
+| Persistent cloud job queue | Partial |
+| Cross-host inference worker | Pending |
+| Authenticated orthomosaic downloader | Pending |
+| Automatic model selection | Pending verification |
+| Remote inference monitoring | Partial |
+| GPU resource management | Partial |
+| Interrupted-job recovery | Partial |
+| Temporary file cleanup | Partial |
+| Windows worker automatic startup | Pending |
+| Windows MCP installer mutex correction | Partial: all six component installers and launcher release lock before completion/error prompts; runtime ownership and orphan protection remain open |
+| Dedicated VLM configuration | Deferred at user request; not complete |
+| Unwired UI/UX controls | Pending audit |
+| Regression tests | Partial; execution pending |
+| Full manual line-by-line audit | Incomplete |
+| Handover document | Updated at this checkpoint |
+
+MCP compatibility checks and targeted repair: aa96bb7, dfab65e, cd3a8bf, 26c3561. Prompt lock release: 095872b, d243f78, 8455724, 8e0eac0, 1b1b3d2, 17636b8, 44caa3c. Preserve shared environment protection; do not allow pip mutation while the application is active. No Windows acceptance test was executed. Next functional priority: encrypted email configuration and worker crash reconciliation; VLM deferred.
