@@ -123,7 +123,7 @@ def test_upload_cleanup_reclaims_expired_and_crash_abandoned_storage(tmp_path):
     (recent / "manifest.json").write_text(json.dumps({
         "created_utc": now.isoformat(), "last_activity_utc": now.isoformat(),
     }))
-    abandoned_assembly = complete / ("." + "d" * 32 + ".partial")
+    abandoned_assembly = complete / ("." + "d" * 32 + "." + "e" * 32 + ".partial")
     abandoned_assembly.write_bytes(b"incomplete")
     os.utime(abandoned_assembly, (old_timestamp, old_timestamp))
 
