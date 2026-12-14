@@ -713,65 +713,69 @@ def build_router(upload_root: str | Path) -> APIRouter:
         reported as received only when it is a regular, non-linked file of the exact
         expected length. The client can request successive pages using ``next_offset``.
         """
-        session, manifest = get_manifest(upload_id)
-        chunk_count = int(manifest["chunk_count"])
-        if offset >= chunk_count and offset != 0:
-            raise HTTPException(status_code=416, detail="Status offset is outside the upload range.")
-        page_end = min(chunk_count, offset + limit)
-        received: dict[int, int] = {}
-        invalid: set[int] = set()
-        try:
-            with os.scandir(session) as entries:
-                for entry in entries:
-                    match = _CHUNK_NAME.fullmatch(entry.name)
-                    if not match:
-                        continue
-                    index = int(match.group(1))
-                    if index >= chunk_count:
-                        continue
-                    try:
-                        info = entry.stat(follow_symlinks=False)
-                        if is_link_or_reparse_stat(info) or not stat.S_ISREG(info.st_mode):
-                            invalid.add(index)
+        # Snapshot the persisted manifest and chunk inventory under the same
+        # cross-process lock used by chunk commits, completion and TTL cleanup.
+        # Without this, concurrent completion could remove the session mid-scan.
+        with _session_lock(staging / upload_id, upload_id):
+            session, manifest = get_manifest(upload_id)
+            chunk_count = int(manifest["chunk_count"])
+            if offset >= chunk_count and offset != 0:
+                raise HTTPException(status_code=416, detail="Status offset is outside the upload range.")
+            page_end = min(chunk_count, offset + limit)
+            received: dict[int, int] = {}
+            invalid: set[int] = set()
+            try:
+                with os.scandir(session) as entries:
+                    for entry in entries:
+                        match = _CHUNK_NAME.fullmatch(entry.name)
+                        if not match:
                             continue
-                        expected_size = min(
-                            int(manifest["chunk_size"]),
-                            int(manifest["total_size"]) - index * int(manifest["chunk_size"]),
-                        )
-                        if int(info.st_size) != expected_size:
-                            invalid.add(index)
+                        index = int(match.group(1))
+                        if index >= chunk_count:
                             continue
-                        received[index] = int(info.st_size)
-                    except OSError:
-                        invalid.add(index)
-        except OSError as exc:
-            raise HTTPException(status_code=503, detail=f"Could not inspect upload chunks safely: {exc}") from exc
+                        try:
+                            info = entry.stat(follow_symlinks=False)
+                            if is_link_or_reparse_stat(info) or not stat.S_ISREG(info.st_mode):
+                                invalid.add(index)
+                                continue
+                            expected_size = min(
+                                int(manifest["chunk_size"]),
+                                int(manifest["total_size"]) - index * int(manifest["chunk_size"]),
+                            )
+                            if int(info.st_size) != expected_size:
+                                invalid.add(index)
+                                continue
+                            received[index] = int(info.st_size)
+                        except OSError:
+                            invalid.add(index)
+            except OSError as exc:
+                raise HTTPException(status_code=503, detail=f"Could not inspect upload chunks safely: {exc}") from exc
 
-        page_received = sorted(index for index in received if offset <= index < page_end)
-        page_invalid = sorted(index for index in invalid if offset <= index < page_end)
-        page_missing = [index for index in range(offset, page_end)
-                        if index not in received and index not in invalid]
-        received_bytes = sum(received.values())
-        next_offset = page_end if page_end < chunk_count else None
-        return {
-            "upload_id": upload_id,
-            "filename": manifest["filename"],
-            "relative_path": str(manifest.get("relative_path") or manifest["filename"]),
-            "total_size": int(manifest["total_size"]),
-            "chunk_size": int(manifest["chunk_size"]),
-            "chunk_count": chunk_count,
-            "received_chunk_count": len(received),
-            "invalid_chunk_count": len(invalid),
-            "received_bytes": received_bytes,
-            "progress_percent": round((received_bytes / max(1, int(manifest["total_size"]))) * 100.0, 3),
-            "offset": offset,
-            "limit": limit,
-            "received_chunks": page_received,
-            "missing_chunks": page_missing,
-            "invalid_chunks": page_invalid,
-            "next_offset": next_offset,
-            "expires_after_hours": 24,
-        }
+            page_received = sorted(index for index in received if offset <= index < page_end)
+            page_invalid = sorted(index for index in invalid if offset <= index < page_end)
+            page_missing = [index for index in range(offset, page_end)
+                            if index not in received and index not in invalid]
+            received_bytes = sum(received.values())
+            next_offset = page_end if page_end < chunk_count else None
+            return {
+                "upload_id": upload_id,
+                "filename": manifest["filename"],
+                "relative_path": str(manifest.get("relative_path") or manifest["filename"]),
+                "total_size": int(manifest["total_size"]),
+                "chunk_size": int(manifest["chunk_size"]),
+                "chunk_count": chunk_count,
+                "received_chunk_count": len(received),
+                "invalid_chunk_count": len(invalid),
+                "received_bytes": received_bytes,
+                "progress_percent": round((received_bytes / max(1, int(manifest["total_size"]))) * 100.0, 3),
+                "offset": offset,
+                "limit": limit,
+                "received_chunks": page_received,
+                "missing_chunks": page_missing,
+                "invalid_chunks": page_invalid,
+                "next_offset": next_offset,
+                "expires_after_hours": 24,
+            }
 
     @router.put("/chunked/{upload_id}/{chunk_index}")
     async def upload_chunk(upload_id: str, chunk_index: int, request: Request) -> dict[str, Any]:
