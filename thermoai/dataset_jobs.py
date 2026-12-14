@@ -84,6 +84,8 @@ class DatasetJobService:
         # Each raster still supplies its own target CRS during conversion.
         self._validate_paths(payload, folder=folder)
         with self._lock:
+            if self._shutdown.is_set():
+                raise DatasetJobBusy("Make Data worker is stopping.")
             if self._active_id is not None:
                 raise DatasetJobBusy("Another Make Data job is active; inspect its status first.")
             job_id = uuid.uuid4().hex
@@ -162,6 +164,7 @@ class DatasetJobService:
             # Raster dependencies are loaded in the worker, not the API startup path.
             from .dataset_builder import build_dataset_from_geojson, build_datasets_from_folder
             check_cancel()
+            self._validate_paths(payload, folder=folder)
             self.store.update_job(job_id, status="running", phase="preparing",
                                   message="Validating Make Data inputs.",
                                   progress={**owner_metadata, "stage": "preparing", "percent": 0,
