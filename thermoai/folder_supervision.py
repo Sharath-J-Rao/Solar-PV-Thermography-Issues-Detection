@@ -372,6 +372,8 @@ class FolderMaskOBBTrainer(OBBTrainer):
             loader,
             image_size=getattr(self.args, "imgsz", 640),
             available_memory_bytes=available_host_memory_bytes(),
+            # Both persistent loaders can retain queued batches during validation.
+            shared_loader_count=2,
         )
         if prefetch_factor is not None:
             LOGGER.info(
