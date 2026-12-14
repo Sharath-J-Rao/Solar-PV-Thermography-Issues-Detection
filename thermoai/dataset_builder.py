@@ -679,7 +679,9 @@ def _build_dataset_from_geojson_impl(
         "clipped_partial_tile_labels": clipped_partial_tile_labels,
     }
 
-def _validate_staged_dataset(dataset_dir: Path, result: dict[str, Any]) -> dict[str, Any]:
+def _validate_staged_dataset(dataset_dir: Path, result: dict[str, Any], *,
+                             cancel_check: Callable[[], None] | None = None,
+                             progress_callback: Callable[[str, int, int], None] | None = None) -> dict[str, Any]:
     """Validate the generated YOLO-OBB package before its final folder is published.
 
     This is a production build gate, not a test-suite invocation. It checks the
@@ -735,7 +737,11 @@ def _validate_staged_dataset(dataset_dir: Path, result: dict[str, Any]) -> dict[
         raise DatasetBuildError("Export manifest tile count does not match the generated build summary.")
     tile_ids: set[str] = set()
     total_labels = 0
-    for tile in tiles:
+    for tile_index, tile in enumerate(tiles):
+        if cancel_check is not None and tile_index % 32 == 0:
+            cancel_check()
+        if progress_callback is not None and tile_index % 32 == 0:
+            progress_callback("validating", tile_index, len(tiles))
         if not isinstance(tile, dict):
             raise DatasetBuildError("Export manifest contains an invalid tile record.")
         tile_id = str(tile.get("tile_id") or "")
@@ -891,7 +897,9 @@ def build_dataset_from_geojson(
             raise DatasetBuildError("Dataset builder finished without producing its staging directory")
         # Do not publish the dataset until every tile, OBB label, class index and
         # generated path has been validated against the authoritative manifest.
-        result["post_build_validation"] = _validate_staged_dataset(staged_dir, result)
+        result["post_build_validation"] = _validate_staged_dataset(
+            staged_dir, result, cancel_check=cancel_check, progress_callback=progress_callback,
+        )
         # Prepare the final YAML while the dataset is still private.
         yaml_path = staged_dir / "data.yaml"
         yaml_text = yaml_path.read_text(encoding="utf-8")
@@ -965,7 +973,8 @@ def _is_issue_geojson(path: Path) -> bool:
 
 
 def discover_orthomosaic_geojson_pairs(source_root: str | Path, *,
-                                       exclude_root: str | Path | None = None) -> dict[str, Any]:
+                                       exclude_root: str | Path | None = None,
+                                       cancel_check: Callable[[], None] | None = None) -> dict[str, Any]:
     """Find TIFF + issue-GeoJSON pairs in the selected folder and its subfolders.
 
     Files are paired within their containing folder only. A unique TIFF + unique
@@ -990,6 +999,8 @@ def discover_orthomosaic_geojson_pairs(source_root: str | Path, *,
     pairs: list[dict[str, str]] = []
     skipped: list[dict[str, str]] = []
     for current, directories, filenames in os.walk(root, topdown=True, followlinks=False):
+        if cancel_check is not None:
+            cancel_check()
         folder = Path(current)
         safe_directories: list[str] = []
         for dirname in directories:
@@ -1137,7 +1148,9 @@ def build_datasets_from_folder(source_root: str | Path, out_dir: str | Path, *,
     if output_root == root or root in output_root.parents:
         raise DatasetBuildError("Dataset output folder must be outside the selected source folder")
 
-    discovery = discover_orthomosaic_geojson_pairs(root, exclude_root=output_root)
+    discovery = discover_orthomosaic_geojson_pairs(
+        root, exclude_root=output_root, cancel_check=cancel_check,
+    )
     if not discovery["pairs"]:
         raise DatasetBuildError(
             "No unambiguous orthomosaic / issue-GeoJSON pairs were found. Each site folder must contain "
