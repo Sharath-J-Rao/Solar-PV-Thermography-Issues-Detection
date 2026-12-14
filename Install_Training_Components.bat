@@ -64,15 +64,15 @@ if not exist "%INSTALL_DIR%\logs" mkdir "%INSTALL_DIR%\logs" >nul 2>nul
 cd /d "%APP_DIR%"
 echo Installing training components into:
 echo %INSTALL_DIR%\venv
-echo This installs ONNX and pinned Ultralytics plus exactly one PyTorch build: CUDA for a supported NVIDIA driver, CPU otherwise.
+echo This installs ONNX and pinned Ultralytics plus exactly one PyTorch build: CUDA only; healthy existing packages are retained.
 echo The install can take time because PyTorch is large; keep this window open.
 "%PYTHON%" "%APP_DIR%\install_torch.py" --log "%INSTALL_DIR%\logs\training_dependencies_install.log"
 if errorlevel 1 goto :installfail
-"%PYTHON%" -m pip install --upgrade "%APP_DIR%[training]" --disable-pip-version-check --no-input --progress-bar on --log "%INSTALL_DIR%\logs\training_dependencies_install.log"
+"%PYTHON%" -m pip install "%APP_DIR%[training]" --disable-pip-version-check --no-input --progress-bar on --log "%INSTALL_DIR%\logs\training_dependencies_install.log"
 if errorlevel 1 goto :installfail
 "%PYTHON%" -m pip check
 if errorlevel 1 goto :installfail
-"%PYTHON%" -c "import torch,onnx,ultralytics; print('PyTorch',torch.__version__,'CUDA runtime',torch.version.cuda,'CUDA available',torch.cuda.is_available()); print('ONNX',onnx.__version__); print('Ultralytics',ultralytics.__version__); raise SystemExit(0 if ultralytics.__version__ == '8.4.231' else 1)"
+"%PYTHON%" -c "import torch,torchvision; assert torch.cuda.is_available(); assert torchvision.ops.nms(torch.tensor([[0.,0.,2.,2.]],device='cuda'),torch.tensor([0.9],device='cuda'),0.5).tolist()==[0]; import onnx,ultralytics; print('PyTorch',torch.__version__,'CUDA runtime',torch.version.cuda,'CUDA available',torch.cuda.is_available()); print('ONNX',onnx.__version__); print('Ultralytics',ultralytics.__version__); raise SystemExit(0 if ultralytics.__version__ == '8.4.231' else 1)"
 if errorlevel 1 goto :installfail
 
 echo.
