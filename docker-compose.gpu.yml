@@ -1,0 +1,9 @@
+# Use with docker-compose.yml for a single integrated GPU application.
+# Requires NVIDIA Container Toolkit and Docker Compose 2.30+.
+services:
+  solarpv:
+    build:
+      args:
+        SOLARPV_EXTRAS: raster,image,cuda,mcp,vector,training,localization
+        SOLARPV_TORCH_CHANNEL: ${SOLARPV_TORCH_CHANNEL:-cu126}
+    gpus: all
