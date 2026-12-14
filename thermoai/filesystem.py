@@ -198,3 +198,17 @@ def is_regular_nonsymlink_file(path: str | Path) -> bool:
         return stat.S_ISREG(info.st_mode) and not is_link_or_reparse_stat(info)
     except (OSError, RuntimeError):
         return False
+
+
+def validate_private_directory(path: str | Path) -> Path:
+    """Require service-owned, non-shared writable storage on POSIX."""
+    directory = Path(path)
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or is_link_or_reparse_stat(info):
+        raise PathBoundaryError("Private storage must be a real directory.")
+    if hasattr(os, "geteuid"):
+        if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            raise PathBoundaryError("Private storage must be service-owned and not group/world writable.")
+    if not os.access(directory, os.R_OK | os.W_OK | os.X_OK):
+        raise PathBoundaryError("Private storage is not accessible to the service.")
+    return directory
