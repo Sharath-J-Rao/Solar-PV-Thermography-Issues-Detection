@@ -97,3 +97,32 @@ def test_missing_declared_raster_band_fails_without_silent_rgb_fallback(tmp_path
     assert len(results) == 1
     assert results[0].status != "clean"
     assert "declared input bands" in str(results[0].error)
+
+
+def test_multiband_extreme_finite_values_do_not_overflow():
+    """Finite extreme ranges must produce finite normalized model input."""
+    limit = np.finfo(np.float32).max
+    values = np.array([[[-limit, 0.0, limit]]], dtype=np.float32)
+    result = _to_multiband_float(values, None, ((-float(limit), float(limit)),))
+    assert result.dtype == np.float32
+    assert np.isfinite(result).all()
+    np.testing.assert_allclose(result[0, :, 0], [0.0, 0.5, 1.0])
+
+
+def test_fully_nodata_tile_skipped_when_threshold_disabled(tmp_path):
+    """Disabling partial coverage filtering must not infer on empty tiles."""
+    path = tmp_path / "empty.tif"
+    with rasterio.open(
+        path, "w", driver="GTiff", width=64, height=64, count=1,
+        dtype="uint8", nodata=0, transform=from_origin(0, 64, 1, 1),
+        crs="EPSG:32632",
+    ) as ds:
+        ds.write(np.zeros((1, 64, 64), dtype=np.uint8))
+    received = []
+    pipeline = InferencePipeline(
+        lambda image: received.append(image) or [],
+        InferenceConfig(tile_width=64, tile_height=64, nodata_skip_fraction=0.0),
+    )
+    result = pipeline.run_orthomosaic(path)
+    assert result.skipped_nodata_tile_count == 1
+    assert not received
