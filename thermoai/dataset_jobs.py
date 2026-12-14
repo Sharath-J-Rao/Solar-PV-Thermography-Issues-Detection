@@ -210,6 +210,8 @@ class DatasetJobService:
                                   message="Make Data failed; inspect the job error.",
                                   error={"type": type(exc).__name__, "message": str(exc)})
         finally:
+            # This process must release only its own cancellation marker. The
+            # surviving API worker may still be using the same shared directory.
             try:
                 if cancel_file.exists() and not is_link_or_reparse_point(cancel_file):
                     cancel_file.unlink()
