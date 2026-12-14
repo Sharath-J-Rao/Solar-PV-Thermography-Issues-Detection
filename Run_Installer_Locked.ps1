@@ -17,6 +17,9 @@ try {
     # The child CMD inherits the guard and runs the existing entrypoint once.
     & $env:ComSpec /d /c ('""' + $Installer + '""')
     exit $LASTEXITCODE
+} catch {
+    Write-Host ('SolarPV launcher error: ' + $_.Exception.Message) -ForegroundColor Red
+    exit 1
 } finally {
     if ($owned) { $mutex.ReleaseMutex() }
     $mutex.Dispose()
