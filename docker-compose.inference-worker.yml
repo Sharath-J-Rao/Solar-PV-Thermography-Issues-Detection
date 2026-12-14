@@ -12,6 +12,7 @@ services:
       dockerfile: Dockerfile
       args:
         SOLARPV_EXTRAS: ${SOLARPV_EXTRAS:-raster,image,inference,mcp,vector}
+        SOLARPV_TORCH_CHANNEL: ${SOLARPV_TORCH_CHANNEL:-cpu}
     command: ["python", "-m", "thermoai.inference_worker", "--database", "/data/app.sqlite3", "--poll-queue"]
     restart: unless-stopped
     stop_grace_period: 2h
