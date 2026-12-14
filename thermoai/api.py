@@ -2293,27 +2293,40 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         result = source.get("result") or {}
         if not isinstance(result, dict) or result.get("status") in {"partial", "failed"}:
             raise HTTPException(status_code=409, detail="Review incomplete Make Data outputs before training.")
-        batch_output = result.get("out_dir") if isinstance(result.get("datasets"), list) else None
-        if batch_output:
-            datasets = result.get("datasets") or []
-            if not datasets or any(item.get("status") != "completed" for item in datasets):
-                raise HTTPException(status_code=409, detail="Make Data batch has incomplete datasets.")
-            for item in datasets:
-                if not Path(str(item.get("data_yaml") or "")).is_file():
-                    raise HTTPException(status_code=409, detail="A completed Make Data YAML is missing.")
-            dataset_parent = str(Path(str(batch_output)).expanduser().resolve(strict=True))
-            data_yaml = None
-        else:
-            yaml_path = Path(str(result.get("data_yaml") or "")).expanduser()
-            if not yaml_path.is_file() or yaml_path.name != "data.yaml":
-                raise HTTPException(status_code=409, detail="Completed Make Data YAML is missing.")
-            data_yaml = str(yaml_path.resolve(strict=True))
-            dataset_parent = None
-        if hosted_data_root is not None:
-            for value in ([dataset_parent] if dataset_parent else [data_yaml]):
-                raw = Path(str(value))
+        def verified_source(value: Any, *, directory: bool = False) -> Path:
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError("Make Data output path is missing.")
+            raw = Path(value).expanduser()
+            if hosted_data_root is not None:
                 reject_linked_path_components(hosted_data_root, raw, label="Make Data training source")
-                resolve_within_root(hosted_data_root, raw, label="Make Data training source", must_exist=True)
+                raw = resolve_within_root(hosted_data_root, raw, label="Make Data training source", must_exist=True)
+            if is_link_or_reparse_point(raw):
+                raise ValueError("Linked Make Data output is not permitted.")
+            resolved = raw.resolve(strict=True)
+            if directory:
+                if not resolved.is_dir():
+                    raise ValueError("Make Data output directory is missing.")
+            elif resolved.name != "data.yaml" or not resolved.is_file():
+                raise ValueError("Completed Make Data YAML is missing.")
+            return resolved
+
+        try:
+            if isinstance(result.get("datasets"), list):
+                from .training import discover_dataset_yamls
+                datasets = result["datasets"]
+                if not datasets or any(not isinstance(item, dict) or item.get("status") != "completed" for item in datasets):
+                    raise ValueError("Make Data batch has incomplete datasets.")
+                parent = verified_source(result.get("out_dir"), directory=True)
+                expected = {verified_source(item.get("data_yaml")) for item in datasets}
+                if any(not path.is_relative_to(parent) for path in expected):
+                    raise ValueError("A batch dataset is outside its output directory.")
+                if set(discover_dataset_yamls(parent)) != expected:
+                    raise ValueError("Batch output contains additional or missing datasets; select an isolated output folder.")
+                dataset_parent, data_yaml = str(parent), None
+            else:
+                dataset_parent, data_yaml = None, str(verified_source(result.get("data_yaml")))
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         selected = request.model_copy(update={"dataset_parent": dataset_parent, "data_yaml": data_yaml})
         started = start_training(selected)
         return {**started, "source_dataset_job_id": job_id}
