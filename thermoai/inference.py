@@ -353,11 +353,20 @@ def _open_asset_window_reader(asset: Path, info, *, model_profile=None):
             indexes, value_range = model_profile
             palette_values = None
         with rasterio.open(asset) as ds:
+            if (ds.width, ds.height) != (info.width, info.height):
+                raise InferenceError("Raster dimensions changed after asset inspection.")
+            if info.transform is not None and tuple(ds.transform)[:6] != tuple(info.transform):
+                raise InferenceError("Raster geotransform changed after asset inspection.")
+            if (ds.crs.to_string() if ds.crs else None) != info.crs:
+                raise InferenceError("Raster CRS changed after asset inspection.")
             if model_profile is not None and (
                 not indexes or any(index < 1 or index > ds.count for index in indexes)
             ):
                 raise InferenceError("Raster does not contain the ONNX model's declared input bands.")
             def read_window(x_off: int, y_off: int, width: int, height: int):
+                if (x_off < 0 or y_off < 0 or width < 1 or height < 1
+                        or x_off + width > ds.width or y_off + height > ds.height):
+                    raise InferenceError("Requested inference window is outside the raster bounds.")
                 win = Window(x_off, y_off, width, height)
                 dataset_valid = ds.dataset_mask(window=win) > 0
                 if palette_values is not None:
