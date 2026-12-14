@@ -644,14 +644,44 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
             return {"ok": True, "started": False, "message": "Docker startup already in progress.", **docker_op_state}
         _, parsed = _ensure_hosted_docker_env()
         info = subprocess.run([docker_bin, "info"], cwd=str(repo_root), capture_output=True, text=True, timeout=8)
-        if info.returncode != 0:
-            raise HTTPException(status_code=503, detail="Docker Desktop engine is not running. Open Docker Desktop first, then click Start Hosted Docker.")
+        need_engine_start = info.returncode != 0
+        desktop_exe: Path | None = None
+        if need_engine_start:
+            if os.name == "nt":
+                for cand in (
+                    Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Docker" / "Docker" / "Docker Desktop.exe",
+                    Path(os.environ.get("LocalAppData", "")) / "Docker" / "Docker Desktop.exe",
+                ):
+                    if cand.is_file():
+                        desktop_exe = cand
+                        break
+            if desktop_exe is None:
+                raise HTTPException(status_code=503, detail="Docker Desktop engine is not running and Docker Desktop.exe was not found. Open Docker Desktop first, then click Start Hosted Docker.")
 
-        compose_args = _docker_compose_files(parsed)
-        docker_op_state.update({"busy": True, "phase": "starting", "error": "", "message": "Building and starting Docker container…"})
+        docker_op_state.update({
+            "busy": True,
+            "phase": "starting_engine" if need_engine_start else "starting",
+            "error": "",
+            "message": "Starting Docker Desktop engine…" if need_engine_start else "Building and starting Docker container…",
+        })
 
         def _worker() -> None:
+            import time
             try:
+                if need_engine_start and desktop_exe is not None:
+                    subprocess.Popen([str(desktop_exe)], cwd=str(desktop_exe.parent))
+                    ready = False
+                    for _ in range(45):
+                        time.sleep(2)
+                        chk = subprocess.run([docker_bin, "info"], cwd=str(repo_root), capture_output=True, text=True, timeout=6)
+                        if chk.returncode == 0:
+                            ready = True
+                            break
+                    if not ready:
+                        docker_op_state.update({"busy": False, "phase": "failed", "error": "Docker Desktop did not become ready within 90s.", "message": "Docker Desktop startup timed out."})
+                        return
+                docker_op_state.update({"phase": "starting", "message": "Building and starting Docker container…"})
+                compose_args = _docker_compose_files(parsed)
                 proc = subprocess.run(
                     [docker_bin, "compose", *compose_args, "up", "-d", "--build"],
                     cwd=str(repo_root), capture_output=True, text=True, timeout=1800,
