@@ -158,8 +158,13 @@ def configure_dataloader_prefetch(
     *,
     image_size: int | tuple[int, int] | list[int],
     available_memory_bytes: int | None,
+    shared_loader_count: int = 1,
 ) -> int | None:
     """Apply the memory-bounded prefetch factor before a DataLoader iterator exists."""
+    if shared_loader_count < 1:
+        raise ValueError("shared_loader_count must be positive")
+    if getattr(loader, "iterator", None) is not None:
+        raise RuntimeError("Cannot change prefetch after the persistent iterator has started.")
     workers_value = getattr(loader, "num_workers", 0)
     if isinstance(workers_value, bool):
         raise ValueError("DataLoader num_workers must be an integer")
@@ -173,7 +178,9 @@ def configure_dataloader_prefetch(
         workers=workers,
         batch_size=int(batch_size_value),
         image_size=image_size,
-        available_memory_bytes=available_memory_bytes,
+        available_memory_bytes=(None if available_memory_bytes is None else available_memory_bytes // shared_loader_count),
+        max_budget_bytes=2 * 1024**3 // shared_loader_count,
+        fallback_budget_bytes=512 * 1024**2 // shared_loader_count,
         default_factor=max(1, int(getattr(loader, "prefetch_factor", None) or 4)),
     )
     if factor is not None:
