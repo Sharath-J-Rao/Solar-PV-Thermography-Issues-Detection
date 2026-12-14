@@ -34,6 +34,10 @@ class RasterCacheLifecycle:
                 cache = _LOCAL.datasets
                 self._caches[id(cache)] = cache
             yield dataset
+        except Exception:
+            # Release failed readers before decrementing active admission.
+            close_thread_rasters()
+            raise
         finally:
             with self._condition:
                 self._active -= 1
