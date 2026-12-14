@@ -2820,7 +2820,14 @@ class SQLiteStore:
         conn: sqlite3.Connection, run_id: str, detection_id: str, updates: dict[str, Any],
         *, source_asset_path: str | None = None, polygon: list[list[float]] | None = None,
     ) -> None:
-        """Keep the durable inference result and source-image evidence in sync with SQLite."""
+        """Keep a single detection synchronized using the shared bulk traversal."""
+        SQLiteStore._sync_job_detection_payloads(conn, run_id, {detection_id: (updates, source_asset_path, polygon)})
+
+    @staticmethod
+    def _sync_job_detection_payloads(conn: sqlite3.Connection, run_id: str, changes: dict[str, tuple]) -> None:
+        """Apply all changes in one traversal and one write per inference result."""
+        if not changes:
+            return
         jobs = conn.execute(
             "SELECT id,result_json FROM jobs WHERE run_id=? AND kind='inference'", (run_id,)
         ).fetchall()
@@ -2837,18 +2844,21 @@ class SQLiteStore:
                     if not isinstance(asset, dict):
                         continue
                     asset_path = str(asset.get("asset_path") or asset.get("path") or "")
-                    same_source = False
-                    if source_asset_path and asset_path:
-                        try:
-                            same_source = Path(asset_path).expanduser().resolve() == Path(source_asset_path).expanduser().resolve()
-                        except (OSError, RuntimeError):
-                            same_source = os.path.normcase(os.path.abspath(asset_path)) == os.path.normcase(os.path.abspath(source_asset_path))
                     for item in asset.get("detections") or []:
-                        if not isinstance(item, dict) or str(item.get("id") or "") != detection_id:
+                        if not isinstance(item, dict):
                             continue
+                        change = changes.get(str(item.get("id") or ""))
+                        if change is None:
+                            continue
+                        updates, source_asset_path, polygon = change
                         item.update(updates)
-                        if polygon is not None and same_source:
-                            item["polygon"] = polygon
+                        if polygon is not None and source_asset_path and asset_path:
+                            try:
+                                same_source = Path(asset_path).expanduser().resolve() == Path(source_asset_path).expanduser().resolve()
+                            except (OSError, RuntimeError):
+                                same_source = os.path.normcase(os.path.abspath(asset_path)) == os.path.normcase(os.path.abspath(source_asset_path))
+                            if same_source:
+                                item["polygon"] = polygon
                         changed = True
             if changed:
                 conn.execute("UPDATE jobs SET result_json=?,updated_at=? WHERE id=?",
@@ -2890,6 +2900,7 @@ class SQLiteStore:
         note = str(rationale or "").strip()[:1000]
         now = _now()
         updated: list[dict[str, Any]] = []
+        payload_changes: dict[str, tuple] = {}
         with self.transaction() as conn:
             job = conn.execute(
                 "SELECT id,run_id,kind,status FROM jobs WHERE id=?", (str(job_id),)
@@ -2936,12 +2947,11 @@ class SQLiteStore:
                     "UPDATE detections SET model_index=?,class_id=? WHERE id=? AND run_id=?",
                     (item["class_index"], item["class_id"], item["detection_id"], job["run_id"]),
                 )
-                self._sync_job_detection_payload(
-                    conn, str(job["run_id"]), item["detection_id"],
+                payload_changes[item["detection_id"]] = (
                     {"class_index": item["class_index"], "class_id": item["class_id"],
                      "class_name": item["class_name"], "class_display_name": item["class_display_name"],
                      "edited": True, "vlm_batch_id": operation_id},
-                    source_asset_path=str(row["asset_path"]),
+                    None, None,
                 )
                 conn.execute(
                     "INSERT INTO review_events(id,detection_id,action,old_value_json,new_value_json,created_at) "
@@ -2952,6 +2962,7 @@ class SQLiteStore:
                 updated.append({"detection_id": item["detection_id"], "changed": True,
                                 "old_class_index": old_index, "class_index": item["class_index"],
                                 "class_name": item["class_name"]})
+            self._sync_job_detection_payloads(conn, str(job["run_id"]), payload_changes)
         return {"job_id": str(job_id), "batch_id": operation_id,
                 "requested_count": len(normalized),
                 "changed_count": sum(1 for item in updated if item["changed"]),
