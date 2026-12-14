@@ -2031,7 +2031,7 @@ class SQLiteStore:
                 # the exact identity recorded at spawn time. Legacy PID-only records are
                 # conservatively interrupted instead of risking a false live-job claim.
                 keep_live_worker = False
-                if worker_type in {"training_process", "inference_process"} and isinstance(worker_identity, str) and worker_identity:
+                if worker_type in {"training_process", "inference_process", "dataset_process"} and isinstance(worker_identity, str) and worker_identity:
                     current_identity = process_identity_for_pid(worker_pid)
                     keep_live_worker = bool(current_identity and current_identity == worker_identity)
                 if keep_live_worker:
