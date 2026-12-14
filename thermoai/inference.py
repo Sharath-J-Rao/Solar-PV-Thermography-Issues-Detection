@@ -1922,10 +1922,20 @@ class InferencePipeline:
         retained_ortho: list[OBBDetection] = []
         suppressed_ortho = 0
         if ortho_res.coordinate_space == "georeferenced":
-            image_polygons = [_valid_polygon(item.polygon) for item in primary_image]
+            # Compare registered raw and orthomosaic detections in the same
+            # native ground coordinate system, without changing exported pixels.
+            from shapely.affinity import affine_transform
+            transform = ortho_res.transform
+            def ground_polygon(item):
+                polygon = _valid_polygon(item.polygon)
+                if polygon is None or transform is None:
+                    return polygon
+                a, b, _, d, e, _ = transform[:6]
+                return affine_transform(polygon, [a, b, d, e, 0, 0])
+            image_polygons = [ground_polygon(item) for item in primary_image]
             tree, identity_map, wkb_map, tree_indices = _spatial_index(image_polygons)
             for detection in ortho_res.detections:
-                ortho_polygon = _valid_polygon(detection.polygon)
+                ortho_polygon = ground_polygon(detection)
                 candidate_indexes = (
                     _spatial_candidates(tree, identity_map, wkb_map, tree_indices,
                                         ortho_polygon, len(primary_image))
