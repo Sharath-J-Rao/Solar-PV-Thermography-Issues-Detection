@@ -103,6 +103,56 @@ while ($null -eq $installLock) {
     }
 }
 try {
+    # Recover the previous published source if a process died between renames.
+    $previous = @(Get-ChildItem -LiteralPath $appParent -Directory -Force |
+        Where-Object { $_.Name -match ('^\.old-' + [regex]::Escape($AppVersion) + '-[0-9a-f]{32}
+    $staging = Join-Path $appParent (".stage-" + $AppVersion + "-" + $token)
+    $backup = Join-Path $appParent (".old-" + $AppVersion + "-" + $token)
+    $excludedDirectories = @(
+        '.git', '.venv', 'venv', '__pycache__', '.pytest_cache', '.mypy_cache',
+        '.ruff_cache', 'node_modules', 'app', 'data', 'datasets', 'models', 'runs',
+        'logs', 'cache', 'temp', 'tmp', 'output', 'outputs', 'test-results'
+    )
+    try {
+        Copy-SourceTree -From $source -To $staging
+        foreach ($required in @('pyproject.toml', 'run_api.py', 'deployment_preflight.py', 'thermoai')) {
+            if (-not (Test-Path -LiteralPath (Join-Path $staging $required))) {
+                throw "The staged application source is incomplete; missing $required."
+            }
+        }
+        [System.IO.File]::WriteAllText((Join-Path $staging 'SOURCE_INSTALL_VERSION.txt'),
+            $AppVersion + [Environment]::NewLine, [System.Text.UTF8Encoding]::new($false))
+        if (Test-Path -LiteralPath $destination) {
+            Assert-RealDirectory $destination 'Existing versioned application source'
+            Move-Item -LiteralPath $destination -Destination $backup
+        }
+        try { Move-Item -LiteralPath $staging -Destination $destination }
+        catch {
+            if (Test-Path -LiteralPath $backup) { Move-Item -LiteralPath $backup -Destination $destination }
+            throw
+        }
+        if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Recurse -Force }
+        $resolved = $destination
+    } catch {
+        if (Test-Path -LiteralPath $staging) { Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue }
+        throw
+    }
+} finally {
+    $installLock.Dispose()
+}
+
+$outputParent = Split-Path -Parent $OutputFile
+if ($outputParent -and -not (Test-Path -LiteralPath $outputParent -PathType Container)) {
+    New-Item -ItemType Directory -Path $outputParent -Force | Out-Null
+}
+[System.IO.File]::WriteAllText($OutputFile, $resolved + [Environment]::NewLine, [System.Text.UTF8Encoding]::new($false))
+Write-Host "Permanent application source: $resolved"
+) })
+    if (-not (Test-Path -LiteralPath $destination) -and $previous.Count -gt 0) {
+        if ($previous.Count -ne 1) { throw 'Multiple source backups found; manual recovery is required.' }
+        Assert-RealDirectory $previous[0].FullName 'Interrupted source installation backup'
+        Move-Item -LiteralPath $previous[0].FullName -Destination $destination
+    }
     $token = [Guid]::NewGuid().ToString('N')
     $staging = Join-Path $appParent (".stage-" + $AppVersion + "-" + $token)
     $backup = Join-Path $appParent (".old-" + $AppVersion + "-" + $token)
