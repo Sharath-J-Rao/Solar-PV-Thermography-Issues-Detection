@@ -916,7 +916,8 @@ def build_dataset_from_geojson(
         new_root = json.dumps(final_dir.as_posix(), ensure_ascii=False)
         yaml_text = yaml_text.replace(f"path: {old_root}\n", f"path: {new_root}\n", 1)
         temporary_yaml = yaml_path.with_suffix(".yaml.tmp")
-        temporary_yaml.write_text(yaml_text, encoding="utf-8")
+        with temporary_yaml.open("x", encoding="utf-8") as stream:
+            stream.write(yaml_text)
         temporary_yaml.replace(yaml_path)
         try:
             promoted_config = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
@@ -991,7 +992,7 @@ def discover_orthomosaic_geojson_pairs(source_root: str | Path, *,
     stems are used. Ambiguous folders are reported instead of guessing.
     """
     raw_root = Path(source_root).expanduser()
-    if raw_root.is_symlink():
+    if is_link_or_reparse_point(raw_root):
         raise DatasetBuildError("Selected source root must not be a symbolic link")
     root = raw_root.resolve(strict=True)
     if not root.is_dir():
@@ -1146,9 +1147,9 @@ def build_datasets_from_folder(source_root: str | Path, out_dir: str | Path, *,
             raise DatasetBuildError(str(exc)) from exc
     raw_root = Path(source_root).expanduser()
     raw_output = Path(out_dir).expanduser()
-    if raw_root.is_symlink():
+    if is_link_or_reparse_point(raw_root):
         raise DatasetBuildError("Selected source root must not be a symbolic link")
-    if raw_output.is_symlink():
+    if is_link_or_reparse_point(raw_output):
         raise DatasetBuildError("Dataset output folder must not be a symbolic link")
     root = raw_root.resolve(strict=True)
     output_root = raw_output.resolve()
