@@ -682,3 +682,6 @@ Supersedes b33e19cf451ca73d31de86b10e71d14f585d8afb: e64f762bbdf20cd12c5e88671f4
 
 ## Workflow, Co-Pilot and MCP continuation (user priority)
 Pending: background Make Data jobs with progress/cancellation; idempotency and recovery; direct MCP single/batch Make Data; Co-Pilot shared service integration; dataset-to-training; live metrics recommendations; training-to-detection; review mutations; end-to-end approval-controlled orchestration; connected manual audit and runtime acceptance. Existing MCP training/inference/metrics/job controls are present; do not duplicate. Synchronous Make Data exceeds MCP default 8-second timeout. Preserve native per-ortho CRS, taxonomy and desktop/hosted compatibility. Recent Make Data commits 196af5dbc57cd2735c7d2c5e9591a4419f996c25, b053e891dbf9225ed7391938f01321c0054829cc, 7793e1fe13bd13046e60719677a410724856a45c. Reservation stale recovery and connected acceptance pending.
+
+### Release checkpoint v2.1.10.72
+8324ae84bb76c5b8b93f25d8d52ebba82ea76498 replaces mkdir reservation with existing filelock dependency (OS-backed local locks; network filesystem semantics require verification). Package and core version incremented. Workflow/Co-Pilot/MCP implementations remain pending; no full manual audit or runtime acceptance completed. This is an interim source snapshot, not a completed workflow release.
