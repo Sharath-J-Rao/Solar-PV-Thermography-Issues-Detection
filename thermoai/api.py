@@ -2528,7 +2528,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         started = run_detection(selected)
         return {**started, "source_training_job_id": job_id, "source_model_id": result["model_id"]}
 
-    @app.get("/api/v1/jobs/accelerator-queue")
+    @app.get("/api/v1/queue/accelerator")
     def get_accelerator_queue(limit: int = 100) -> dict[str, Any]:
         """Return bounded GPU queue positions without request payloads or paths."""
         if not 1 <= limit <= 250:
@@ -2697,12 +2697,15 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"Could not create persistent inference record: {exc}") from exc
         if inference_dispatch_mode == "external":
-            # Only the independently deployed worker may claim these queued jobs.
-            # The API must never spawn or reserve another GPU process in this mode.
+            # Only the independent worker may claim queued jobs. If this is an
+            # idempotent retry, report the persisted status of the original job.
+            existing = store.get_job_status(job_id) if duplicate else None
             return {"job_id": job_id, "run_id": run_id, "project_id": project["id"],
-                    "model_id": model_id, "worker_pid": None, "status": "queued",
-                    "phase": "queued", "worker_mode": "external_polling",
-                    "duplicate": duplicate, "gsd_comparison": gsd_comparison}
+                    "model_id": model_id, "worker_pid": None,
+                    "status": existing["status"] if existing else "queued",
+                    "phase": existing["phase"] if existing else "queued",
+                    "worker_mode": "external_polling", "duplicate": duplicate,
+                    "gsd_comparison": gsd_comparison}
         import subprocess
         import sys
         worker_log_dir = app_home / "logs" / "inference_workers"
