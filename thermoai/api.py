@@ -41,6 +41,7 @@ from .schemas import (
     DetectRequest, ExportExcludedHardNegativesRequest,
     GeoJSONAssetInput, GeoJSONDetectionInput, GeoJSONExportRequest,
     ModuleDimensionSet,
+    MakeDatasetRequest, MakeDatasetFolderRequest,
     ModuleFootprintsInspectRequest, PrepareDatasetRequest, ReviewedMissedIssueRequest,
     SettingsPatch, SettingsReset, UIStatePatch,
 )
