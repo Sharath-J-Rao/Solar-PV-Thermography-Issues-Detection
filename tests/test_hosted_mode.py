@@ -170,3 +170,67 @@ def test_hosted_raster_preview_stays_in_data_root(tmp_path, monkeypatch):
         assert good.headers["content-type"].startswith("image/jpeg")
         escaped = client.get("/api/v1/image", params={"path": str(outside)}, headers=headers)
         assert escaped.status_code == 403, escaped.text
+
+
+def test_hosted_queue_endpoint_dedup_and_cancel(tmp_path, monkeypatch):
+    """Multiple browser submissions queue once, report positions and cancel safely."""
+    from PIL import Image
+    import subprocess
+
+    monkeypatch.setenv("SOLARPV_INFERENCE_DISPATCH_MODE", "external")
+    app, data_root = _hosted_app(tmp_path, monkeypatch)
+    raw = data_root / "frames"
+    raw.mkdir()
+    Image.new("RGB", (64, 64)).save(raw / "frame.png")
+    weights = data_root / "model.pt"
+    weights.write_bytes(b"validated by independent worker")
+
+    def no_process(*_args, **_kwargs):
+        raise AssertionError("External API must not start the local inference worker")
+
+    monkeypatch.setattr(subprocess, "Popen", no_process)
+    token = {"Authorization": "Bearer " + "t" * 48}
+    submission = {
+        "mode": "standalone_thermal_batch", "module_type": "other",
+        "raw_folder_path": str(raw), "weights_path": str(weights),
+    }
+    with TestClient(app) as client:
+        assert client.get("/api/v1/queue/accelerator").status_code == 401
+        first = client.post("/api/v1/detect", json=submission, headers=token)
+        assert first.status_code == 202, first.text
+        first_job = first.json()["job_id"]
+        assert first.json()["duplicate"] is False
+
+        retry = client.post("/api/v1/detect", json=submission, headers=token)
+        assert retry.status_code == 202, retry.text
+        assert retry.json()["job_id"] == first_job
+        assert retry.json()["run_id"] == first.json()["run_id"]
+        assert retry.json()["duplicate"] is True
+
+        different = client.post(
+            "/api/v1/detect", json={**submission, "conf": 0.6}, headers=token
+        )
+        assert different.status_code == 202, different.text
+        assert different.json()["job_id"] != first_job
+
+        response = client.get("/api/v1/queue/accelerator", headers=token)
+        assert response.status_code == 200, response.text
+        queue = response.json()
+        assert queue["queued_count"] == 2
+        assert queue["running_count"] == 0
+        assert [row["queue_position"] for row in queue["jobs"]] == [1, 2]
+        assert [row["job_id"] for row in queue["jobs"]] == [
+            first_job, different.json()["job_id"]
+        ]
+        assert "request" not in queue["jobs"][0]
+        assert "weights_path" not in str(queue)
+
+        cancelled = client.post(
+            "/api/v1/jobs/" + first_job + "/cancel", json={}, headers=token
+        )
+        assert cancelled.status_code == 200, cancelled.text
+        assert cancelled.json()["status"] == "cancelled"
+        after = client.get("/api/v1/queue/accelerator", headers=token).json()
+        assert after["queued_count"] == 1
+        assert after["jobs"][0]["job_id"] == different.json()["job_id"]
+        assert after["jobs"][0]["queue_position"] == 1
