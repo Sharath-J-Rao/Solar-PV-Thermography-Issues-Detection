@@ -56,14 +56,14 @@ echo Installing the official MCP SDK into the permanent SolarPV environment:
 echo %INSTALL_DIR%\venv
 echo Pip download cache:
 echo %PIP_CACHE_DIR%
-"%PYTHON%" -c "import mcp; from importlib.metadata import version; from packaging.version import Version; assert Version('1.28') <= Version(version('mcp')) < Version('2')" >nul 2>nul
+"%PYTHON%" -c "import mcp; from importlib.metadata import version; from packaging.version import Version; assert Version('1.28') <= Version(version('mcp')) < Version('2'); from mcp.server.fastmcp import FastMCP" >nul 2>nul
 if not errorlevel 1 goto :verify_mcp
 "%PYTHON%" -m pip install "%APP_DIR%[mcp]" --disable-pip-version-check --no-input --progress-bar on --cache-dir "%PIP_CACHE_DIR%" --log "%INSTALL_DIR%\logs\mcp_dependencies_install.log"
 if errorlevel 1 goto :installfail
 :verify_mcp
 "%PYTHON%" -m pip check
 if errorlevel 1 goto :installfail
-"%PYTHON%" -c "import mcp; print('MCP SDK installed from',mcp.__file__)"
+"%PYTHON%" -c "import mcp; from importlib.metadata import version; from packaging.version import Version; assert Version('1.28') <= Version(version('mcp')) < Version('2'); from mcp.server.fastmcp import FastMCP; print('MCP SDK verified:',version('mcp'))"
 if errorlevel 1 goto :installfail
 echo.
 echo MCP SDK is installed in the same permanent venv used by SolarPV.
