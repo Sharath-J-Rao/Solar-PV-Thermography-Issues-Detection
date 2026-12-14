@@ -7,8 +7,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0Run_Installer_Locked.p
 set "LAUNCH_EXIT=%errorlevel%"
 if not "%LAUNCH_EXIT%"=="0" (
     echo ERROR: SolarPV entrypoint failed with exit code %LAUNCH_EXIT%.
-    pause
 )
+pause
 exit /b %LAUNCH_EXIT%
 :installer_locked
 set "SOLARPV_INSTALL_LOCK_HELD="
@@ -52,7 +52,7 @@ if exist "%INSTALL_DIR%\venv\Scripts\python.exe" goto :venv_ready
 echo The configured application folder does not contain its private Python environment:
 echo %INSTALL_DIR%
 echo Run Launch_Solar_PV_Thermography_Detection_App.bat first, then run this installer again.
-pause
+rem Pause is handled by the outer entrypoint after mutex release.
 exit /b 1
 
 :venv_ready
@@ -79,17 +79,17 @@ echo.
 echo Training components are installed and verified in the app environment.
 echo Restart Solar PV Thermography Detection App before starting training.
 echo Details: %INSTALL_DIR%\logs\training_dependencies_install.log
-pause
+rem Pause is handled by the outer entrypoint after mutex release.
 exit /b 0
 
 :pathresolvefail
 echo Could not resolve the permanent application folder.
 echo Check: %STATE_DIR%\path_resolution.log
-pause
+rem Pause is handled by the outer entrypoint after mutex release.
 exit /b 1
 
 :installfail
 echo Training dependency installation failed. Check:
 echo %INSTALL_DIR%\logs\training_dependencies_install.log
-pause
+rem Pause is handled by the outer entrypoint after mutex release.
 exit /b 1
