@@ -8,7 +8,8 @@ services:
     image: solarpv:hosted
     restart: unless-stopped
     ports:
-      - "${PORT:-8000}:8000"
+      # Default to a local HTTPS reverse proxy; opt in to a wider bind explicitly.
+      - "${SOLARPV_BIND_ADDRESS:-127.0.0.1}:${PORT:-8000}:8000"
     environment:
       SOLARPV_DEPLOY_MODE: hosted
       SOLARPV_HOME: /data
