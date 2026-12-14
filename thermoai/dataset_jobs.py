@@ -77,6 +77,9 @@ class DatasetJobService:
         if self._shutdown.is_set():
             raise DatasetJobBusy("Make Data worker is stopping.")
         payload = request.model_dump()
+        # Prevent untrusted explicit source CRS overrides from altering native output CRS.
+        # A source-GeoJSON override affects only the input coordinate interpretation.
+        # Each raster still supplies its own target CRS during conversion.
         self._validate_paths(payload, folder=folder)
         with self._lock:
             if self._active_id is not None:
