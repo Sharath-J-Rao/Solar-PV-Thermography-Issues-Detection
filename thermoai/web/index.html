@@ -941,8 +941,9 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
   <div class="cardx"><h2><svg class="ic"><use href="#i-cpu"/></svg>Training parameters</h2>
     <div class="row"><span class="hint" style="margin:0">Model, optimizer, augmentation, loss weights and run options live on the Train workspace.</span><button class="btn primary" style="margin-left:auto" onclick="showTab('training')">Open training parameters</button></div></div>
   <div class="cardx" id="emailPanel">
-    <h2>Integrations — Gmail</h2>
-    <p class="hint">Configure Gmail and the common recipient in the server environment. Automatic delivery sends unreviewed GeoJSON. Credentials never enter the browser.</p>
+    <h2>Integrations — Email delivery</h2>
+    <p class="hint">Gmail is currently the supported delivery provider. Configure the sending account and common recipients in the server environment; credentials never enter the browser. Automatic delivery sends completed, unreviewed georeferenced GeoJSON when enabled.</p>
+    <p class="hint" id="emailProviderDetails">Provider settings are loaded from the server. Microsoft 365, custom SMTP and email APIs are not yet configured by this panel.</p>
     <div class="row"><button class="btn" onclick="refreshEmail()">Refresh history</button><button class="btn" onclick="emailAction('/test')">Send test email</button></div>
     <p id="emailState" class="hint"></p>
     <div class="row"><input id="emailJob" placeholder="Completed inference job ID" aria-label="Completed inference job ID"><button class="btn" onclick="queueEmailJob()">Queue GeoJSON email</button></div>
@@ -4240,6 +4241,7 @@ async function refreshEmail() {
   try {
     const data = await api('/api/v1/system/email');
     $('emailState').textContent = (data.enabled ? 'Enabled' : 'Disabled') + ' · ' + (data.configured ? 'Configured' : 'Not configured') + ' · Automatic: ' + (data.automatic ? 'on' : 'off');
+    $('emailProviderDetails').textContent = 'Provider: ' + (data.provider || 'Gmail SMTP') + ' · Delivery: ' + (data.configured ? 'ready' : 'configuration required') + '. Messages use the server-managed credentials; no secrets are returned to the browser.';
     const root = $('emailHistory'); root.replaceChildren();
     for (const item of data.deliveries || []) {
       const row = document.createElement('div'); row.className = 'row';
