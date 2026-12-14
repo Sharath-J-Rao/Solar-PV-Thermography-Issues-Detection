@@ -346,11 +346,14 @@ def _build_dataset_from_geojson_impl(
     # PNG is RGB uint8, so three bytes per output pixel is a conservative uncompressed
     # upper bound before metadata/sidecar overhead and a separate free-space reserve.
     candidate_tile_count = 0
+    # Retain only empty-window IDs, not geometry objects or candidate arrays.
+    empty_window_ids: set[str] = set()
     for window in windows:
         tile_extent = box(window.x_off, window.y_off,
                           window.x_off + window.width, window.y_off + window.height)
         indices = spatial_index.query(tile_extent, predicate="intersects")
         if not len(indices):
+            empty_window_ids.add(window.tile_id)
             continue
         tile_has_labelable_issue = False
         tile_has_unsafe_partial = False
@@ -407,6 +410,9 @@ def _build_dataset_from_geojson_impl(
     # It also applies embedded palettes and handles one/two/three/four-band inputs consistently.
     with _open_asset_window_reader(tif_path, info) as (read_window, value_range):
         for window in windows:
+            # Empty windows cannot contribute labels or partial-issue counters.
+            if window.tile_id in empty_window_ids:
+                continue
             tile_extent = box(window.x_off, window.y_off,
                               window.x_off + window.width, window.y_off + window.height)
             lines: list[str] = []
