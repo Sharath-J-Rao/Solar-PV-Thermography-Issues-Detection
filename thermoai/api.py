@@ -1468,6 +1468,9 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             if not raw_asset:
                 raise ValueError("asset_path is required to add a detection.")
             asset_candidate = Path(raw_asset).expanduser()
+            if hosted_data_root is not None:
+                reject_linked_path_components(hosted_data_root, asset_candidate, label="Review asset")
+                asset_candidate = resolve_within_root(hosted_data_root, asset_candidate, label="Review asset", must_exist=True)
             if is_link_or_reparse_point(asset_candidate) or not asset_candidate.is_file():
                 raise ValueError("asset_path must refer to a valid non-symlink image file.")
             poly = _validate_obb_polygon(arguments.get("polygon"))
