@@ -185,6 +185,14 @@ def main() -> None:
             raise RuntimeError("PORT must be between 1 and 65535 in hosted mode.")
         print(f"[startup] Preparing SolarPV hosted API v{__version__} on 0.0.0.0:{port}...", flush=True)
         print(f"[startup] Application data directory: {data_root}", flush=True)
+        # Full hosted profiles must pass dependency, storage and accelerator checks.
+        if os.environ.get("SOLARPV_TORCH_CHANNEL", "").strip():
+            from thermoai.deployment import run_preflight
+            report = run_preflight(Path(__file__).resolve().parent, data_root)
+            failures = [check for check in report["checks"] if check["required"] and check["status"] == "failed"]
+            if failures:
+                raise RuntimeError("Hosted preflight failed: " + "; ".join(
+                    f"{check['name']}: {check['detail']}" for check in failures))
         # The API itself validates token, host allowlist and data-root configuration.
         from thermoai.api import create_app
         app = create_app(data_root / "app.sqlite3")
