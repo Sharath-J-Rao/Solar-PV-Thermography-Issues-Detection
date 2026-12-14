@@ -65,7 +65,33 @@ def configured() -> bool:
         (os.getenv("SOLARPV_EMAIL_FROM") and os.getenv("SOLARPV_EMAIL_API_KEY"))
         if mode == "sendgrid" else
         (mode in {"gmail", "smtp", "outlook"} and os.getenv("SOLARPV_SMTP_USER")
-         and os.getenv("SOLARPV_SMTP_PASSWORD") and (mode != "smtp" or os.getenv("SOLARPV_SMTP_HOST")))))
+         and (os.getenv("SOLARPV_SMTP_PASSWORD") or (mode == "gmail" and gmail_oauth_configured())) and (mode != "smtp" or os.getenv("SOLARPV_SMTP_HOST")))))
+
+
+def gmail_oauth_configured() -> bool:
+    return all(os.getenv("SOLARPV_GMAIL_" + field) for field in
+               ("CLIENT_ID", "CLIENT_SECRET", "REFRESH_TOKEN"))
+
+
+def gmail_access_token() -> str:
+    # Refresh only against Google's fixed HTTPS token endpoint.
+    import urllib.parse
+    data = urllib.parse.urlencode({
+        "client_id": os.environ["SOLARPV_GMAIL_CLIENT_ID"],
+        "client_secret": os.environ["SOLARPV_GMAIL_CLIENT_SECRET"],
+        "refresh_token": os.environ["SOLARPV_GMAIL_REFRESH_TOKEN"],
+        "grant_type": "refresh_token",
+    }).encode("ascii")
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+    request = urllib.request.Request("https://oauth2.googleapis.com/token", data=data,
+        headers={"Content-Type": "application/x-www-form-urlencoded"}, method="POST")
+    with urllib.request.build_opener(NoRedirect()).open(request, timeout=20) as response:
+        token = json.loads(response.read(65536)).get("access_token")
+    if not isinstance(token, str) or not token or any(c in token for c in "\r\n\x01"):
+        raise ValueError("Invalid Gmail access token")
+    return token
 
 
 def enqueue_failure(home: Path, job_id: str) -> str:
@@ -138,8 +164,13 @@ def send(payload: bytes | None, job_id: str, key: str) -> None:
     with (smtplib.SMTP_SSL(host, port, timeout=20, context=context) if security == "ssl" else smtplib.SMTP(host, port, timeout=20)) as smtp:
         if security == "starttls":
             smtp.starttls(context=context)
-        password = os.environ["SOLARPV_SMTP_PASSWORD"]
-        smtp.login(os.environ["SOLARPV_SMTP_USER"], password.replace(" ", "") if mode == "gmail" else password)
+        if mode == "gmail" and gmail_oauth_configured():
+            token = gmail_access_token()
+            user = os.environ["SOLARPV_SMTP_USER"]
+            smtp.auth("XOAUTH2", lambda challenge=None: f"user={user}\x01auth=Bearer {token}\x01\x01" if challenge is None else "")
+        else:
+            password = os.environ["SOLARPV_SMTP_PASSWORD"]
+            smtp.login(os.environ["SOLARPV_SMTP_USER"], password.replace(" ", "") if mode == "gmail" else password)
         try:
             refused = smtp.send_message(msg, to_addrs=list(dict.fromkeys(to + cc + bcc)))
         except (OSError, smtplib.SMTPServerDisconnected) as exc:
