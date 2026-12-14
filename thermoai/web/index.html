@@ -2866,7 +2866,7 @@ function restoreModuleDimensionPreferences() {
   if (value.enabled && !$('moduleDimensionRows').children.length) addModuleDimensionRow();
 }
 const inferenceClassAlias = c => c.name === 'potential_induced_degradation' ? {...c, display_name: 'Suspected Crack Module'} : c;
-const D = {list: [], assets: [], assetIndex: -1, currentAssetPath: '', jobId: null, runId: null, imageDetectionZip: null, sourceWidth: 0, sourceHeight: 0, scaleX: 1, scaleY: 1, sel: null, tablePage: 0, pageSize: 100, pageCursors: [null], page: null, facets: null, pageBusy: false, img: null, dirty: false, running: false, rej: true, showExcluded: false, names: true, enh: false, classes: [], manSeq: 1, moduleDimensions: [], moduleType: null};
+const D = {list: [], assets: [], assetIndex: -1, currentAssetPath: '', jobId: null, monitorJobId: null, runId: null, imageDetectionZip: null, sourceWidth: 0, sourceHeight: 0, scaleX: 1, scaleY: 1, sel: null, tablePage: 0, pageSize: 100, pageCursors: [null], page: null, facets: null, pageBusy: false, img: null, dirty: false, running: false, rej: true, showExcluded: false, names: true, enh: false, classes: [], manSeq: 1, moduleDimensions: [], moduleType: null};
 const dC = $('detectCanvas'), dX = dC.getContext('2d');
 const VD = new View($('detWrap'), dC, v => { $('zoomD').textContent = Math.round(v.s * 100) + '%'; drawDetect(); });
 async function loadDetClasses(weightsPath = '') {
@@ -3031,11 +3031,11 @@ async function selectDetectionAsset(index, force = false) {
 }
 
 async function cancelDetection() {
-  if (!D.jobId || !D.running) { toast('No active inference job is available to cancel.', 'warn'); return; }
+  if (!(D.monitorJobId || D.jobId) || !D.running) { toast('No active inference job is available to cancel.', 'warn'); return; }
   const buttons = [$('btnCancelDetection'), $('btnCancelDetectionOverlay')].filter(Boolean);
   buttons.forEach(button => { button.disabled = true; button.textContent = 'Requesting safe stop…'; });
   try {
-    const result = await post('/api/v1/jobs/' + encodeURIComponent(D.jobId) + '/cancel', {});
+    const result = await post('/api/v1/jobs/' + encodeURIComponent(D.monitorJobId || D.jobId) + '/cancel', {});
     $('detectOut').textContent = result.message || 'Cancellation requested; waiting for a safe inference boundary.';
     toast('Inference cancellation requested.', 'warn');
   } catch (error) {
@@ -3111,7 +3111,6 @@ async function reopenDetection() {
   if (D.dirty || hasPendingDetectionEdits()) { toast('Save pending review edits before opening another run.', 'warn'); return; }
   const id = $('previousDetectionJob').value.trim();
   if (!id) { toast('Select a completed inference run first.', 'warn'); return; }
-  if (!id || !id.trim()) return;
   D.running = true; $('btnDetect').disabled = true; $('btnReopenDetection').disabled = true;
   try {
     const job = await api('/api/v1/detect/' + encodeURIComponent(id.trim()) + '/summary');
@@ -3133,7 +3132,7 @@ async function monitorDetectionJob(jobId) {
   if (D.dirty || hasPendingDetectionEdits()) throw new Error('Save the current review edits before monitoring this job. The submitted job remains available in history.');
   showTab('detection');
   D.running = true;
-  D.jobId = id;
+  D.monitorJobId = id; // The current review's job ID must not change until a completed run is opened.
   $('btnDetect').disabled = true;
   $('btnCancelDetection').disabled = false;
   $('detBusy').hidden = false;
@@ -3168,6 +3167,7 @@ async function monitorDetectionJob(jobId) {
     select.value = id;
   } finally {
     D.running = false;
+    D.monitorJobId = null;
     $('btnDetect').disabled = false;
     $('btnCancelDetection').disabled = true;
     $('btnCancelDetection').textContent = 'Cancel detection safely';
@@ -3809,6 +3809,8 @@ async function exportReview(fmt) {
 
 
 const NT = {info: null, open: false, opening: false, coordinateSeq: 0, scale: 1, centerX: 0, centerY: 0, cache: new Map(), pointer: null, redrawQueued: false};
+const MAX_NATIVE_CACHED_TILES = 128; // About 32 MiB of 256×256 decoded RGBA tiles.
+const MAX_NATIVE_FETCHES_PER_DRAW = 12; // Do not open hundreds of concurrent hosted HTTP requests.
 const ntCanvas = $('nativeTileCanvas'), ntContext = ntCanvas.getContext('2d');
 function ntResize() {
   if (!NT.open) return;
@@ -3858,7 +3860,7 @@ function ntDraw() {
   const x1 = Math.max(x0, Math.floor(Math.max(0, right - 0.001) / span));
   const y1 = Math.max(y0, Math.floor(Math.max(0, bottom - 0.001) / span));
   let queued = 0;
-  for (let y = y0; y <= y1 && queued < 160; y += 1) for (let x = x0; x <= x1 && queued < 160; x += 1) {
+  for (let y = y0; y <= y1 && queued < MAX_NATIVE_FETCHES_PER_DRAW; y += 1) for (let x = x0; x <= x1 && queued < MAX_NATIVE_FETCHES_PER_DRAW; x += 1) {
     const key = [info.asset_id, z, x, y].join(':');
     const sx = ntCanvas.width / 2 + (x * span - NT.centerX) * NT.scale;
     const sy = ntCanvas.height / 2 + (y * span - NT.centerY) * NT.scale;
@@ -3868,13 +3870,13 @@ function ntDraw() {
     else if (!cached) {
       const image = new Image(), entry = {image, loaded: false, controller: new AbortController()};
       NT.cache.set(key, entry);
-      while (NT.cache.size > 384) {
+      while (NT.cache.size > MAX_NATIVE_CACHED_TILES) {
         const oldest = NT.cache.keys().next().value;
         ntReleaseTile(NT.cache.get(oldest));
         NT.cache.delete(oldest);
       }
       image.onload = () => { if (!NT.open || NT.cache.get(key) !== entry) return; entry.loaded = true; ntQueueDraw(); };
-      image.onerror = () => { if (NT.open && NT.cache.get(key) === entry) { entry.image = null; entry.failed = true; } };
+      image.onerror = () => { if (NT.open && NT.cache.get(key) === entry) { entry.image = null; entry.failed = true; ntQueueDraw(); } };
       loadProtectedImage(image, '/api/v1/runs/' + encodeURIComponent(D.runId) + '/tiles/' + encodeURIComponent(info.asset_id) + '/' + z + '/' + x + '/' + y + '.png', entry.controller.signal);
       queued += 1;
     }
