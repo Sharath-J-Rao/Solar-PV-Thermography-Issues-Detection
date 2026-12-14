@@ -690,6 +690,14 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
     <div class="grp"><button class="btn icon ghost" onclick="toggleDock('det','l')" title="Show / hide run settings" aria-label="Toggle settings panel"><svg class="ic"><use href="#i-pl"/></svg></button><button class="btn icon ghost" onclick="toggleDock('det','r')" title="Show / hide detections panel" aria-label="Toggle detections panel"><svg class="ic"><use href="#i-pr"/></svg></button><i class="sep"></i><button class="btn" onclick="exportReview('csv')" title="Export review as CSV"><svg class="ic"><use href="#i-download"/></svg>CSV</button><button class="btn" onclick="exportReview('json')" title="Export review as JSON"><svg class="ic"><use href="#i-download"/></svg>JSON</button><button class="btn" id="btnRefreshReviewedZip" onclick="refreshReviewedImageZip()" hidden>Refresh Images ZIP</button><button class="btn" id="btnImageDetectionZip" onclick="downloadImageDetectionZip()" hidden>Images ZIP <span id="imageDetectionZipCount"></span></button><button class="btn primary" onclick="exportGeoJSON()" title="Export georeferenced detections as WGS84 GeoJSON"><svg class="ic"><use href="#i-download"/></svg>GeoJSON</button></div>
   </div>
   <div class="infobar"><div class="chips" id="detStats"></div><span class="right" id="detectOut"></span></div>
+   <div class="banner" id="gpuQueuePanel" style="margin:4px 10px;padding:6px 10px">
+     <div class="row" style="gap:8px;flex-wrap:wrap">
+       <span id="gpuQueueSummary" role="status" aria-live="polite">GPU queue status not loaded</span>
+       <span class="sp"></span>
+       <button class="btn sm" type="button" onclick="refreshGpuQueue()">Refresh GPU queue</button>
+       <details><summary>Active jobs</summary><div id="gpuQueueJobs" aria-label="Current accelerator jobs" style="max-height:165px;overflow:auto"></div></details>
+     </div>
+   </div>
   <div class="subtabs" role="tablist" aria-label="Detection review views" style="padding:8px 10px 0;margin:0">
     <button class="subtab" id="detStandardTab" role="tab" aria-selected="true" onclick="showDetectionSubtab('standard')">Detection Review</button>
     <button class="subtab" id="detVlmTab" role="tab" aria-selected="false" onclick="showDetectionSubtab('vlm')">VLM Review <span id="vlmBadge" class="badge"></span></button>
@@ -1317,7 +1325,7 @@ function showTab(name) {
   store('tab', name); $('sbHint').textContent = HINTS[name]; sb('', '');
   requestAnimationFrame(() => {
     if (name === 'annotate') { VA.refresh(); drawAnnot(); drawMini(); updateStatus(); }
-    if (name === 'detection') { VD.refresh(); drawDetect(); renderStats(); updateVlmPatternPrompt(); }
+    if (name === 'detection') { VD.refresh(); drawDetect(); renderStats(); updateVlmPatternPrompt(); refreshGpuQueue({quiet: true}); }
     if (name === 'inspector') { VI.refresh(); drawInsp(); }
     if (name === 'projects') updatePipeline();
     if (name === 'training') loadTrainingRuns();
@@ -2879,6 +2887,39 @@ function restoreModuleDimensionPreferences() {
 }
 const inferenceClassAlias = c => c.name === 'potential_induced_degradation' ? {...c, display_name: 'Suspected Crack Module'} : c;
 const D = {list: [], assets: [], assetIndex: -1, currentAssetPath: '', jobId: null, monitorJobId: null, runId: null, imageDetectionZip: null, sourceWidth: 0, sourceHeight: 0, scaleX: 1, scaleY: 1, sel: null, tablePage: 0, pageSize: 100, pageCursors: [null], page: null, facets: null, pageBusy: false, img: null, dirty: false, running: false, rej: true, showExcluded: false, names: true, enh: false, classes: [], manSeq: 1, moduleDimensions: [], moduleType: null};
+let gpuQueueRefreshing = false;
+async function refreshGpuQueue({quiet = false} = {}) {
+  if (gpuQueueRefreshing) return;
+  gpuQueueRefreshing = true;
+  try {
+    const state = await api('/api/v1/queue/accelerator?limit=100');
+    const own = D.monitorJobId || (D.running ? D.jobId : null);
+    const mine = own ? (state.jobs || []).find(item => item.job_id === own) : null;
+    const ownStatus = mine ? (' · Your job ' + (mine.queue_position ? 'waiting #' + mine.queue_position : 'running')) : '';
+    $('gpuQueueSummary').textContent = Number(state.running_count || 0) + ' running · ' +
+      Number(state.queued_count || 0) + ' waiting' + ownStatus;
+    const target = $('gpuQueueJobs');
+    target.replaceChildren();
+    for (const item of (state.jobs || []).slice(0, 100)) {
+      const entry = document.createElement('div');
+      entry.className = 'hint';
+      const label = item.queue_position ? 'Waiting #' + item.queue_position : 'Running';
+      const name = String(item.kind || 'job') + ' · ' + String(item.job_id || '').slice(0, 12);
+      entry.textContent = label + ' · ' + name + (item.job_id === own ? ' · YOUR JOB' : '');
+      target.appendChild(entry);
+    }
+    if (!target.childNodes.length) target.textContent = 'No training or inference jobs are active.';
+    if (state.has_more) target.appendChild(document.createTextNode('Additional jobs are not shown.'));
+  } catch (error) {
+    if (!quiet) $('gpuQueueSummary').textContent = 'Queue status unavailable: ' + error.message;
+  } finally {
+    gpuQueueRefreshing = false;
+  }
+}
+// Poll queue status only on Detect & Review or during active inference.
+setInterval(() => {
+  if (curTab() === 'detection' || D.running) refreshGpuQueue({quiet: true});
+}, 4000);
 const dC = $('detectCanvas'), dX = dC.getContext('2d');
 const VD = new View($('detWrap'), dC, v => { $('zoomD').textContent = Math.round(v.s * 100) + '%'; drawDetect(); });
 async function loadDetClasses(weightsPath = '') {
