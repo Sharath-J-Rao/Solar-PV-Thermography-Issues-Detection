@@ -1194,7 +1194,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             from .config import canonical_class_entries
 
             job_id = str(arguments.get("job_id") or "").strip()
-            job = store.get_job(job_id)
+            job = store.get_job_summary(job_id)
             if not job or job.get("kind") != "inference" or job.get("status") != "completed" or not job.get("run_id"):
                 raise ValueError("VLM pattern analysis requires a completed inference job.")
             detection_ids = arguments.get("detection_ids")
