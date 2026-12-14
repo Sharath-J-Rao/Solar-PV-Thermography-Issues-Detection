@@ -856,6 +856,24 @@ class SolarPVMCPService:
                                       tool="start_inference", sensitive=True)
         return _select(payload, ("job_id", "run_id", "project_id", "status", "message"))
 
+    def detect_from_training_job(self, job_id: str, *, confirmed: bool, mode: str,
+                                 module_type: str, asset_path: str | None = None,
+                                 raw_folder_path: str | None = None) -> dict[str, Any]:
+        if confirmed is not True:
+            raise PermissionError("Inference requires explicit approval.")
+        job_id = _safe_id(job_id, "job_id")
+        payload = {"mode": _bounded_text(mode, "mode", 64),
+                   "module_type": _bounded_text(module_type, "module_type", 40),
+                   "asset_path": _bounded_text(asset_path, "asset_path") if asset_path else None,
+                   "raw_folder_path": _bounded_text(raw_folder_path, "raw_folder_path") if raw_folder_path else None}
+        if not payload["asset_path"] and not payload["raw_folder_path"]:
+            raise ValueError("Select an inference source.")
+        result = self.client.request("POST", f"/api/v1/train/jobs/{job_id}/detect",
+                                     payload=payload, tool="detect_from_training_job",
+                                     resource_id=job_id, sensitive=True)
+        return _select(result, ("job_id", "run_id", "project_id", "status", "message",
+                                "source_training_job_id", "source_model_id"))
+
     def cancel_job(self, job_id: str, *, confirmed: bool) -> dict[str, Any]:
         job_id = _safe_id(job_id, "job_id")
         if confirmed is not True:
@@ -1196,6 +1214,25 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
                                      validation_fraction=validation_fraction, split_seed=split_seed,
                                      split_strategy=split_strategy,
                                      include_reviewed_missed_issues=include_reviewed_missed_issues)
+
+    @server.tool()
+    async def solarpv_detect_from_training_job(ctx: Context, job_id: str, mode: str, module_type: str,
+                                              asset_path: str | None = None,
+                                              raw_folder_path: str | None = None) -> dict[str, Any]:
+        """Start inference with the published model from a completed training job after approval."""
+        job_id = _safe_id(job_id, "job_id")
+        mode = _bounded_text(mode, "mode", 64)
+        module_type = _bounded_text(module_type, "module_type", 40)
+        if not asset_path and not raw_folder_path:
+            raise ValueError("Select an inference source.")
+        for value in (asset_path, raw_folder_path):
+            if value:
+                _bounded_text(value, "source")
+        if not await _approved(ctx, f"Run detection using training job {job_id}, mode {mode}, module {module_type}, asset {_display_basename(asset_path)}, raw folder {_display_basename(raw_folder_path)}?"):
+            _record_declined("detect_from_training_job", job_id)
+            return {"status": "cancelled"}
+        return service.detect_from_training_job(job_id, confirmed=True, mode=mode, module_type=module_type,
+                                                asset_path=asset_path, raw_folder_path=raw_folder_path)
 
     @server.tool()
     async def solarpv_start_inference(ctx: Context, mode: str, module_type: str, asset_path: str | None = None,
