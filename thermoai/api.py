@@ -1356,9 +1356,9 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
 
         if name == "reclassify_detection":
             job_id, detection_id = str(arguments.get("job_id", "")), str(arguments.get("detection_id", ""))
-            job = store.get_job(job_id)
+            job = store.get_job_summary(job_id)
             context = store.get_detection_inference_context(detection_id)
-            if not job or job.get("kind") != "inference" or not context or context["job_id"] != job_id:
+            if not job or job.get("kind") != "inference" or job.get("status") != "completed" or not context or context["job_id"] != job_id:
                 raise ValueError("Detection does not belong to this inference job.")
             matches = store.list_detections_by_ids(job["run_id"], [detection_id])
             if not matches:
@@ -1381,7 +1381,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             from .vlm_review import VLMReviewError
 
             job_id = str(arguments.get("job_id") or "").strip()
-            job = store.get_job(job_id)
+            job = store.get_job_summary(job_id)
             if not job or job.get("kind") != "inference" or job.get("status") != "completed" or not job.get("run_id"):
                 raise ValueError("Saving a visual pattern requires a completed inference job.")
             raw_ids = arguments.get("detection_ids")
@@ -1415,7 +1415,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             from .vlm_review import VLMReviewError
 
             job_id = str(arguments.get("job_id") or "").strip()
-            job = store.get_job(job_id)
+            job = store.get_job_summary(job_id)
             if not job or job.get("kind") != "inference" or job.get("status") != "completed" or not job.get("run_id"):
                 raise ValueError("Batch reclassification requires a completed inference job.")
             if not conversation_id:
@@ -1453,16 +1453,16 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                     "Operator-approved VLM pattern reclassification"),
             )
         if name == "remove_detection":
-            job = store.get_job(str(arguments.get("job_id", "")))
+            job = store.get_job_summary(str(arguments.get("job_id", "")))
             detection_id = str(arguments.get("detection_id", ""))
             context = store.get_detection_inference_context(detection_id)
-            if not job or not context or context["job_id"] != job.get("job_id"):
+            if not job or job.get("kind") != "inference" or job.get("status") != "completed" or not context or context["job_id"] != str(arguments.get("job_id", "")):
                 raise ValueError("Detection does not belong to this inference job.")
             return store.set_detection_excluded(detection_id, True)
         if name == "add_detection":
             job_id = str(arguments.get("job_id", ""))
-            job = store.get_job(job_id)
-            if not job or job.get("kind") != "inference":
+            job = store.get_job_summary(job_id)
+            if not job or job.get("kind") != "inference" or job.get("status") != "completed":
                 raise ValueError("Completed inference job not found.")
             raw_asset = str(arguments.get("asset_path") or "").strip()
             if not raw_asset:
