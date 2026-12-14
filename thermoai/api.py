@@ -1473,7 +1473,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             except VLMReviewError as exc:
                 raise ValueError(str(exc)) from exc
             return store.batch_reclassify_detections(
-                job_id, normalized, rationale=str(arguments.get("rationale") or
+                job_id, normalized, batch_id=str(arguments.get("proposal_id") or ""),
+                rationale=str(arguments.get("rationale") or
                     "Operator-approved VLM pattern reclassification"),
             )
         if name == "remove_detection":
