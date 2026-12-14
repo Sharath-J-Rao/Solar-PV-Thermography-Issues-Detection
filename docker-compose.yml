@@ -5,6 +5,7 @@ services:
       dockerfile: Dockerfile
       args:
         SOLARPV_EXTRAS: ${SOLARPV_EXTRAS:-raster,image,inference,mcp,vector}
+        SOLARPV_TORCH_CHANNEL: ${SOLARPV_TORCH_CHANNEL:-cpu}
     image: solarpv:hosted
     restart: unless-stopped
     ports:
