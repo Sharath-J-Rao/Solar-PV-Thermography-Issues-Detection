@@ -3795,7 +3795,13 @@ async function exportReview(fmt) {
     if (!assetRows.length) { toast('No detections to export.', 'warn'); return; }
     if (fmt === 'json') download('detections_review.json', JSON.stringify(assetRows, null, 1), 'application/json');
     else {
-      const q = value => '"' + String(value ?? '').replace(/"/g, '""') + '"';
+      const q = value => {
+        // Spreadsheet apps execute CSV cells beginning with formula operators.
+        // Only neutralize untrusted text; preserve typed numeric metrics.
+        let textValue = String(value ?? '');
+        if (typeof value === 'string' && /^[\s\x00-\x1f]*[=+@-]/.test(textValue)) textValue = "'" + textValue;
+        return '"' + textValue.replace(/"/g, '""') + '"';
+      };
       const columns = 'id,asset_path,coordinate_space,class,class_display_name,class_name,class_id,confidence,status,excluded,notes,detection_source,source_image,module_id,module_association,polygon,manual,edited,module_dimensions';
       download('detections_review.csv', [columns].concat(assetRows.map(row => [row.id, row.asset_path, row.coordinate_space,
         row.class, row.class_display_name, row.class_name, row.class_id, row.confidence, row.status, row.excluded,
@@ -3809,7 +3815,8 @@ async function exportReview(fmt) {
 
 
 const NT = {info: null, open: false, opening: false, coordinateSeq: 0, scale: 1, centerX: 0, centerY: 0, cache: new Map(), pointer: null, redrawQueued: false};
-const MAX_NATIVE_CACHED_TILES = 128; // About 32 MiB of 256×256 decoded RGBA tiles.
+const MIN_NATIVE_CACHED_TILES = 128; // Base budget: about 32 MiB of decoded RGBA tiles.
+const MAX_NATIVE_CACHED_TILES = 256; // Upper bound: about 64 MiB at 256×256 RGBA.
 const MAX_NATIVE_FETCHES_PER_DRAW = 12; // Do not open hundreds of concurrent hosted HTTP requests.
 const ntCanvas = $('nativeTileCanvas'), ntContext = ntCanvas.getContext('2d');
 function ntResize() {
@@ -3859,6 +3866,8 @@ function ntDraw() {
   const x0 = Math.max(0, Math.floor(left / span)), y0 = Math.max(0, Math.floor(top / span));
   const x1 = Math.max(x0, Math.floor(Math.max(0, right - 0.001) / span));
   const y1 = Math.max(y0, Math.floor(Math.max(0, bottom - 0.001) / span));
+  // Keep the full visible 4K viewport resident while retaining a hard memory cap.
+  const cacheLimit = Math.min(MAX_NATIVE_CACHED_TILES, Math.max(MIN_NATIVE_CACHED_TILES, (x1 - x0 + 1) * (y1 - y0 + 1) + 16));
   let queued = 0;
   for (let y = y0; y <= y1 && queued < MAX_NATIVE_FETCHES_PER_DRAW; y += 1) for (let x = x0; x <= x1 && queued < MAX_NATIVE_FETCHES_PER_DRAW; x += 1) {
     const key = [info.asset_id, z, x, y].join(':');
@@ -3870,7 +3879,7 @@ function ntDraw() {
     else if (!cached) {
       const image = new Image(), entry = {image, loaded: false, controller: new AbortController()};
       NT.cache.set(key, entry);
-      while (NT.cache.size > MAX_NATIVE_CACHED_TILES) {
+      while (NT.cache.size > cacheLimit) {
         const oldest = NT.cache.keys().next().value;
         ntReleaseTile(NT.cache.get(oldest));
         NT.cache.delete(oldest);
