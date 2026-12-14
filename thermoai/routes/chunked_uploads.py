@@ -901,11 +901,21 @@ def build_router(upload_root: str | Path) -> APIRouter:
                         part = session / f"chunk-{index:08d}.part"
                         if not is_regular_nonsymlink_file(part):
                             raise HTTPException(status_code=409, detail=f"Chunk {index} is missing or is not a regular file.")
+                        expected_part_size = min(int(manifest["chunk_size"]),
+                                                 int(manifest["total_size"]) - index * int(manifest["chunk_size"]))
+                        part_size = 0
                         with open_regular_file_verified(part) as source:
+                            if os.fstat(source.fileno()).st_size != expected_part_size:
+                                raise HTTPException(status_code=409, detail=f"Chunk {index} has an invalid size.")
                             while block := source.read(1024 * 1024):
+                                part_size += len(block)
+                                if part_size > expected_part_size:
+                                    raise HTTPException(status_code=409, detail=f"Chunk {index} changed during assembly.")
                                 total += len(block)
                                 digest.update(block)
                                 output.write(block)
+                            if part_size != expected_part_size:
+                                raise HTTPException(status_code=409, detail=f"Chunk {index} is incomplete.")
                     output.flush()
                     os.fsync(output.fileno())
                 if total != int(manifest["total_size"]):
