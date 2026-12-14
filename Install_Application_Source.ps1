@@ -86,7 +86,23 @@ if (Test-Path -LiteralPath $destination) {
 }
 # Refresh the source on every invocation: audit fixes can retain the same version.
 # Only the versioned source directory is replaced; persistent app data stays outside it.
-if ($true) {
+# Serialize source publication across launcher and component installers.
+$lockPath = Join-Path $appParent '.source-install.lock'
+$installLock = $null
+$deadline = [DateTime]::UtcNow.AddMinutes(5)
+while ($null -eq $installLock) {
+    if (Test-Path -LiteralPath $lockPath) {
+        if (-not (Test-SafeSourceEntry $lockPath)) { throw 'Source installation lock is a linked entry.' }
+    }
+    try {
+        $installLock = [System.IO.File]::Open($lockPath, [System.IO.FileMode]::OpenOrCreate,
+            [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+    } catch [System.IO.IOException] {
+        if ([DateTime]::UtcNow -ge $deadline) { throw 'Timed out waiting for another source installation.' }
+        Start-Sleep -Milliseconds 250
+    }
+}
+try {
     $token = [Guid]::NewGuid().ToString('N')
     $staging = Join-Path $appParent (".stage-" + $AppVersion + "-" + $token)
     $backup = Join-Path $appParent (".old-" + $AppVersion + "-" + $token)
@@ -119,6 +135,8 @@ if ($true) {
         if (Test-Path -LiteralPath $staging) { Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue }
         throw
     }
+} finally {
+    $installLock.Dispose()
 }
 
 $outputParent = Split-Path -Parent $OutputFile
