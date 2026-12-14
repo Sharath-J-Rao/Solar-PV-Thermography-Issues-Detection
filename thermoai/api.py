@@ -2441,7 +2441,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
     app.include_router(build_detection_metadata_router())
 
     from .routes.raster_preview import build_router as build_raster_preview_router
-    app.include_router(build_raster_preview_router(store=store, raster_cache=raster_cache))
+    app.include_router(build_raster_preview_router(store=store, raster_cache=raster_cache, allowed_root=hosted_data_root))
 
     def _raw_image_paths(folder_value: str | None) -> list[Path]:
         if not folder_value:
