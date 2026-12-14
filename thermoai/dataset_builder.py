@@ -362,9 +362,15 @@ def _build_dataset_from_geojson_impl(
         tile_has_unsafe_partial = False
         for index in indices:
             _, _, source_class_name, _, polygon = feature_polygons[int(index)]
+            # Fully contained indexed polygons need no component extraction in preflight.
+            # The generation pass still performs the authoritative label validation.
+            if tile_extent.covers(polygon) and polygon.geom_type == "Polygon":
+                tile_has_labelable_issue = tile_has_labelable_issue or polygon.area >= min_area_px
+                continue
             components, unsafe_partial = _components_for_tile(
                 polygon, source_class_name, tile_extent,
                 min_area_px=min_area_px, source_width=width, source_height=height,
+                fully_covered=False if polygon.geom_type == "Polygon" else None,
             )
             tile_has_labelable_issue = tile_has_labelable_issue or bool(components)
             tile_has_unsafe_partial = tile_has_unsafe_partial or unsafe_partial
