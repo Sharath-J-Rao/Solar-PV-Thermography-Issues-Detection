@@ -21,6 +21,18 @@ from .settings import FIELDS, SettingsError, resolve_training_workers, training_
 from .store import StoreError
 
 
+def _write_run_metadata(path: Path, metadata: dict[str, Any]) -> None:
+    """Publish a complete JSON snapshot without exposing partially written metadata."""
+    fd, name = tempfile.mkstemp(prefix=".run-metadata-", suffix=".tmp", dir=path.parent)
+    staged = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(metadata, handle, indent=2)
+        os.replace(staged, path)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
 def _is_cuda_training_device(device: Any, cuda_available: bool) -> bool:
     """Return whether the resolved training device selects CUDA."""
     if not cuda_available or isinstance(device, bool):
@@ -701,9 +713,7 @@ def execute_training_job(
             initial_metadata["deterministic_cuda_performance_note"] = performance_note
             logging.getLogger(__name__).warning(performance_note)
         run_dir.mkdir(parents=True, exist_ok=True)
-        (run_dir / "run_metadata.json").write_text(
-            json.dumps(initial_metadata, indent=2), encoding="utf-8"
-        )
+        _write_run_metadata(run_dir / "run_metadata.json", initial_metadata)
         update_training_snapshot(
             status="running", run_name=run_name, run_dir=str(run_dir.resolve()),
             started_utc=started_utc, ended_utc=None, error=None,
@@ -757,7 +767,6 @@ def execute_training_job(
             root_logger.removeHandler(file_handler)
             file_handler.close()
 
-        run_dir.mkdir(parents=True, exist_ok=True)
         if log_path.is_file():
             shutil.copy2(log_path, run_dir / "training.log")
         cancel_file_value = worker_context.get("cancel_file")
@@ -771,9 +780,7 @@ def execute_training_job(
             cache_cleanup = cleanup_virtual_dataset_cache()
             cancelled_metadata = {**initial_metadata, "ended_utc": ended_utc, "status": "cancelled",
                                   "cancellation_requested": True, "partial_metrics_available": bool(partial_metrics)}
-            (run_dir / "run_metadata.json").write_text(
-                json.dumps(cancelled_metadata, indent=2), encoding="utf-8"
-            )
+            _write_run_metadata(run_dir / "run_metadata.json", cancelled_metadata)
             dataset_record_path = request.dataset_parent or str(data_yaml)
             dataset_id = store.register_dataset(
                 training_project["id"], Path(dataset_record_path).name or "Training dataset",
@@ -831,28 +838,10 @@ def execute_training_job(
         model_copy = str(model_target.resolve())
         metadata = {
             **initial_metadata,
-            "run_name": run_name,
-            "variant": variant,
-            "started_utc": started_utc,
-            "ended_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "status": "completed",
-            "data_yaml": str(data_yaml.resolve()),
-            "dataset_parent": str(dataset_parent_value or ""),
             "model_config_yaml": str(adapter.generated_yaml_path) if adapter.generated_yaml_path else None,
-            "dataset": dataset_summary,
-            "epochs_requested": epochs,
-            "batch": batch,
-            "optimizer_requested": str(over.get("optimizer", saved.get("Optimizer", "auto"))),
             "optimizer_resolved": actual_optimizer,
-            "split_strategy": split_strategy_used,
-            "image_size_hw": [request.imgsz_h, request.imgsz_w],
-            "num_classes": len(dataset_class_map.model_by_index),
-            "class_map_schema_version": dataset_class_map.schema_version,
-            "class_map_profile": dataset_class_map.profile,
-            "class_map_hash": dataset_class_map.hash,
-            "run_dir": str(run_dir.resolve()),
             "model_copy": model_copy,
-            "install_folder": str(app_home),
         }
         metrics = read_run_metrics(run_dir)
         cache_cleanup = cleanup_virtual_dataset_cache()
@@ -885,7 +874,8 @@ def execute_training_job(
                       "run_metadata_path": str((run_dir / "run_metadata.json").resolve())},
         )
         store.link_run_model(training_run_id, model_id, output_path=run_dir)
-        (run_dir / "run_metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+        metadata["ended_utc"] = ended_utc
+        _write_run_metadata(run_dir / "run_metadata.json", metadata)
         training_result = {"run_name": run_name, "run_dir": str(run_dir.resolve()),
                            "model_id": model_id, "dataset_id": dataset_id,
                            "model_path": model_copy, "metrics": metrics,
@@ -930,9 +920,7 @@ def execute_training_job(
                     "ended_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                     "error": f"{type(exc).__name__}: {exc}",
                 }
-                (run_dir / "run_metadata.json").write_text(
-                    json.dumps(failed_metadata, indent=2), encoding="utf-8"
-                )
+                _write_run_metadata(run_dir / "run_metadata.json", failed_metadata)
             except OSError:
                 logging.warning("Could not persist failed run metadata", exc_info=True)
         update_training_snapshot(
