@@ -1268,6 +1268,10 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                     "section_settings": sanitize_settings_section_values(section, updated.get(section, {}), has_secret_key=has_secret)}
         if name in {"cancel_job", "pause_job", "resume_job"}:
             return _execute_copilot_job_lifecycle_action(store, app_home, name, arguments)
+        if name == "detect_from_training_job":
+            job_id = str(arguments.get("job_id") or "")
+            detection_request = DetectRequest.model_validate({key: value for key, value in arguments.items() if key != "job_id"})
+            return detect_from_training_job(job_id, detection_request)
         if name == "train_from_make_data_job":
             job_id = str(arguments.get("job_id") or "")
             training_request = TrainRequest(epochs=arguments.get("epochs"), batch=arguments.get("batch"))
