@@ -2530,6 +2530,23 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
     @app.post("/api/v1/detect", status_code=202)
     def run_detection(request: DetectRequest) -> dict[str, Any]:
         from .inference import InferenceMode
+        # Internal Co-Pilot calls bypass HTTP middleware; enforce the same source boundary here.
+        if hosted_data_root is not None:
+            try:
+                for field in ("asset_path", "raw_folder_path", "calibration_path", "module_footprints_path"):
+                    value = getattr(request, field)
+                    if value:
+                        raw = Path(value).expanduser()
+                        reject_linked_path_components(hosted_data_root, raw, label=field)
+                        setattr(request, field, str(resolve_within_root(hosted_data_root, raw, label=field, must_exist=True)))
+                if request.weights_path:
+                    raw = Path(request.weights_path).expanduser()
+                    # Only server-owned published checkpoints may use the internal models directory.
+                    root = app_home / "models" if raw.is_absolute() and raw.is_relative_to(app_home / "models") else hosted_data_root
+                    reject_linked_path_components(app_home if root != hosted_data_root else root, raw, label="Model checkpoint")
+                    request.weights_path = str(resolve_within_root(root, raw, label="Model checkpoint", must_exist=True))
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise HTTPException(status_code=422, detail="Inference source is unavailable within the permitted hosted directories.") from exc
         try:
             mode = InferenceMode(request.mode)
         except ValueError as exc:
