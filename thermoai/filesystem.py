@@ -98,7 +98,11 @@ def open_regular_file_verified(path: str | Path):
     before = file_path.lstat()
     if is_link_or_reparse_stat(before) or not stat.S_ISREG(before.st_mode):
         raise OSError(f"Not a regular, non-linked file: {file_path}")
-    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    # O_NONBLOCK is harmless for regular files on POSIX. If a local attacker
+    # replaces the checked regular file with a FIFO before open(), it prevents
+    # an indefinite read-only FIFO open; fstat below still rejects the replacement.
+    flags = (os.O_RDONLY | getattr(os, "O_BINARY", 0)
+             | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
     descriptor = os.open(str(file_path), flags)
     try:
         opened = os.fstat(descriptor)
