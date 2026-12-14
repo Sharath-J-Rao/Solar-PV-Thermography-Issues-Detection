@@ -140,7 +140,7 @@ if errorlevel 1 goto :installfail
 
 :dependencies_ready
 echo       Checking training, MCP, vector and localization components...
-"%PYTHON%" -c "import torch,onnx,ultralytics; assert torch.__version__.split('+')[0]=='2.14.1' and ultralytics.__version__=='8.4.231'" >nul 2>nul
+"%PYTHON%" -c "import torch,torchvision,onnx,ultralytics; assert torch.__version__.split('+')[0]=='2.14.1' and torchvision.__version__.split('+')[0]=='0.29.1' and ultralytics.__version__=='8.4.231'; d='cuda' if torch.cuda.is_available() else 'cpu'; assert torchvision.ops.nms(torch.tensor([[0.,0.,2.,2.]],device=d),torch.tensor([0.9],device=d),0.5).tolist()==[0]" >nul 2>nul
 if not errorlevel 1 goto :auto_mcp
 "%PYTHON%" "%APP_DIR%\install_torch.py" --log "%INSTALL_DIR%\logs\training_dependencies_install.log"
 if errorlevel 1 goto :auto_training_warn
