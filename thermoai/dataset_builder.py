@@ -10,7 +10,7 @@ import shutil
 from uuid import uuid4
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 from pyproj import CRS, Transformer
@@ -30,6 +30,10 @@ from .defect_stitching import build_parent_defect_groups
 
 class DatasetBuildError(ValueError):
     """Raised for invalid input data or an unrecoverable dataset-build step."""
+
+
+class DatasetBuildCancelled(DatasetBuildError):
+    """Cooperative cancellation before a dataset is published."""
 
 
 def _load_geojson(path: Path) -> dict[str, Any]:
@@ -145,6 +149,8 @@ def _build_dataset_from_geojson_impl(
     include_background_tiles: bool = False,
     map_selected_classes_to_hotspot: bool = False,
     module_type: str = "other",
+    cancel_check: Callable[[], None] | None = None,
+    progress_callback: Callable[[str, int, int], None] | None = None,
 ) -> dict[str, Any]:
     """Convert classified issue polygons to per-tile YOLO-OBB labels.
 
@@ -228,6 +234,8 @@ def _build_dataset_from_geojson_impl(
     skipped_invalid = 0
     skipped_non_polygon = 0
     for feature_number, feature in enumerate(features, 1):
+        if cancel_check is not None and feature_number % 256 == 1:
+            cancel_check()
         if not isinstance(feature, dict):
             skipped_invalid += 1
             continue
@@ -351,7 +359,11 @@ def _build_dataset_from_geojson_impl(
     candidate_tile_count = 0
     # Retain only empty-window IDs, not geometry objects or candidate arrays.
     empty_window_ids: set[str] = set()
-    for window in windows:
+    for window_index, window in enumerate(windows):
+        if cancel_check is not None and window_index % 32 == 0:
+            cancel_check()
+        if progress_callback is not None and window_index % 128 == 0:
+            progress_callback("preflight", window_index, len(windows))
         tile_extent = box(window.x_off, window.y_off,
                           window.x_off + window.width, window.y_off + window.height)
         indices = spatial_index.query(tile_extent, predicate="intersects")
@@ -418,7 +430,11 @@ def _build_dataset_from_geojson_impl(
     # Reuse the inference reader so every tile uses one asset-wide display range.
     # It also applies embedded palettes and handles one/two/three/four-band inputs consistently.
     with _open_asset_window_reader(tif_path, info) as (read_window, value_range):
-        for window in windows:
+        for window_index, window in enumerate(windows):
+            if cancel_check is not None and window_index % 32 == 0:
+                cancel_check()
+            if progress_callback is not None and window_index % 32 == 0:
+                progress_callback("generating", window_index, len(windows))
             # Empty windows cannot contribute labels or partial-issue counters.
             if window.tile_id in empty_window_ids:
                 continue
@@ -826,6 +842,8 @@ def build_dataset_from_geojson(
     dataset_name: str | None = None,
     module_type: str = "other",
     grayscale_mirror_parent: str | Path | None = None,
+    cancel_check: Callable[[], None] | None = None,
+    progress_callback: Callable[[str, int, int], None] | None = None,
 ) -> dict[str, Any]:
     """Build a dataset transactionally; no partial final folder is left after failure."""
     import yaml
@@ -867,6 +885,8 @@ def build_dataset_from_geojson(
             include_background_tiles=include_background_tiles,
             map_selected_classes_to_hotspot=map_selected_classes_to_hotspot,
             module_type=module_type,
+            cancel_check=cancel_check,
+            progress_callback=progress_callback,
         )
         staged_dir = Path(result["dataset_dir"]).resolve()
         if not staged_dir.is_dir():
@@ -890,6 +910,8 @@ def build_dataset_from_geojson(
         if Path(str((promoted_config or {}).get("path") or "")).resolve() != final_dir.resolve():
             raise DatasetBuildError("Promoted data.yaml does not reference the final dataset folder.")
 
+        if cancel_check is not None:
+            cancel_check()  # Never publish a cancelled staging directory.
         if final_dir.exists():
             raise FileExistsError(f"Output folder appeared during the build: {final_dir}")
         staged_dir.replace(final_dir)
@@ -1087,7 +1109,9 @@ def build_datasets_from_folder(source_root: str | Path, out_dir: str | Path, *,
                                geojson_crs: str | None = None,
                                map_selected_classes_to_hotspot: bool = False,
                                module_type: str | None = None,
-                               create_grayscale_mirror: bool = False) -> dict[str, Any]:
+                               create_grayscale_mirror: bool = False,
+                               cancel_check: Callable[[], None] | None = None,
+                               progress_callback: Callable[[str, int, int], None] | None = None) -> dict[str, Any]:
     """Create independent technology-separated datasets from recursively discovered source pairs.
 
     Expected source layout is ``source_root/poly/site/...`` and/or
@@ -1144,7 +1168,11 @@ def build_datasets_from_folder(source_root: str | Path, out_dir: str | Path, *,
 
     output_root.mkdir(parents=True, exist_ok=True)
     results: list[dict[str, Any]] = []
-    for pair, module_type in classified_pairs:
+    for pair_index, (pair, module_type) in enumerate(classified_pairs):
+        if cancel_check is not None:
+            cancel_check()
+        if progress_callback is not None:
+            progress_callback("batch", pair_index, len(classified_pairs))
         relative = Path(pair["relative_folder"])
         parts = list(relative.parts) if str(relative) != "." else []
         # Remove the technology marker from the dataset leaf name; the marker is
@@ -1179,6 +1207,7 @@ def build_datasets_from_folder(source_root: str | Path, out_dir: str | Path, *,
                 dataset_name=dataset_name,
                 module_type=module_type,
                 grayscale_mirror_parent=(output_root / "gray scale" / bucket.name if create_grayscale_mirror else None),
+                cancel_check=cancel_check,
             )
             results.append({
                 "status": "completed", "module_type": module_type,
@@ -1193,6 +1222,8 @@ def build_datasets_from_folder(source_root: str | Path, out_dir: str | Path, *,
                 "classes_used": result.get("classes_used", []),
                 "result": result,
             })
+        except DatasetBuildCancelled:
+            raise  # Cancellation is a job lifecycle event, not a failed input folder.
         except Exception as exc:
             logging.exception("Batch Make Dataset failed for source folder %s", pair["source_folder"])
             results.append({
