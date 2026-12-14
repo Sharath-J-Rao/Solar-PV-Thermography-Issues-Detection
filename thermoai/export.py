@@ -72,7 +72,7 @@ def build_inference_geojson(
     for asset in assets:
         if asset.get("coordinate_space") != "georeferenced":
             raise ExportError("GeoJSON export accepts georeferenced orthomosaic results only.")
-        crs_value = asset.get("crs")
+        crs_value = asset.get("crs_wkt") or asset.get("crs")
         transform_value = asset.get("transform")
         if not crs_value or not isinstance(transform_value, (list, tuple)) or len(transform_value) < 6:
             raise ExportError(f"Missing CRS or affine transform for {asset.get('asset_name', 'orthomosaic')}.")
@@ -753,7 +753,7 @@ def _render_annotated_image(
             "BIGTIFF": "IF_SAFER",
         }
         if info.crs:
-            profile["crs"] = info.crs
+            profile["crs"] = info.crs_wkt or info.crs
 
         # Read the asset-wide display range once; tile-local stretches would create
         # visible seams and alter the relative thermal palette.
