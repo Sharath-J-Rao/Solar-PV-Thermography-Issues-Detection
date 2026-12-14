@@ -7,11 +7,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0Run_Installer_Locked.p
 exit /b %errorlevel%
 :installer_locked
 set "SOLARPV_INSTALL_LOCK_HELD="
-title Install Solar PV ONNX CUDA Runtime v2.1.10.73
+title Install Solar PV ONNX CUDA Runtime v2.9.1
 for %%I in ("%~dp0.") do set "APP_ROOT=%%~fI"
 cd /d "%APP_ROOT%"
 set "STATE_DIR=%LOCALAPPDATA%\SolarPV_Thermography_AI"
-set "APP_VERSION=2.1.10.73"
+set "APP_VERSION=2.9.1"
 set "VERSION_STATE_DIR=%STATE_DIR%\versions\%APP_VERSION%"
 set "STATE_FILE=%VERSION_STATE_DIR%\installation_path.txt"
 set "LEGACY_STATE_FILE=%STATE_DIR%\installation_path.txt"
