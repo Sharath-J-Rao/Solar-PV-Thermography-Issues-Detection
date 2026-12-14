@@ -851,7 +851,14 @@ def build_dataset_from_geojson(
     promoted = False
     reserved = False
     try:
-        reservation.mkdir(exist_ok=False)
+        try:
+            reservation.mkdir(exist_ok=False)
+        except FileExistsError as exc:
+            raise DatasetBuildError(
+                f"Dataset output is reserved by another build: {final_dir}. "
+                "If the previous process terminated unexpectedly, verify no build is active "
+                f"before removing the reservation directory: {reservation}"
+            ) from exc
         reserved = True
         if final_dir.exists():
             raise FileExistsError(f"Output folder already exists: {final_dir}")
@@ -905,7 +912,13 @@ def build_dataset_from_geojson(
     finally:
         shutil.rmtree(staging_parent, ignore_errors=True)
         if reserved:
-            reservation.rmdir()
+            try:
+                reservation.rmdir()
+            except OSError:
+                # Cleanup failure must not mask the build error or invalidate a published dataset.
+                logging.getLogger(__name__).warning(
+                    "Could not remove dataset output reservation %s", reservation, exc_info=True
+                )
 
 
 # GeoTIFF and JSON files are paired only within the same source folder. JSON metadata
