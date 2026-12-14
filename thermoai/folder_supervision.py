@@ -224,6 +224,7 @@ class FolderMaskYOLODataset(YOLODataset):
             raise RuntimeError(
                 "Supervision manifest class count does not match the dataset YAML; re-scan and prepare the dataset."
             )
+        masks_by_group: dict[str, np.ndarray] = {}
         for label in labels:
             image_path = label.get("im_file")
             group_id = self.image_groups.get(_path_key(image_path))
@@ -235,13 +236,17 @@ class FolderMaskYOLODataset(YOLODataset):
             active = self.group_masks.get(group_id)
             if not isinstance(active, list) or not active:
                 raise RuntimeError(f"Supervision group {group_id!r} has no active classes")
-            mask = np.zeros(class_count, dtype=np.bool_)
-            for class_index in active:
-                index = int(class_index)
-                if not 0 <= index < class_count:
-                    raise RuntimeError(f"Invalid class index {index} in supervision group {group_id}")
-                mask[index] = True
-            label["known_classes"] = mask
+            mask = masks_by_group.get(group_id)
+            if mask is None:
+                # Build each group's mask once; keep per-image arrays independent for transforms.
+                mask = np.zeros(class_count, dtype=np.bool_)
+                for class_index in active:
+                    index = int(class_index)
+                    if not 0 <= index < class_count:
+                        raise RuntimeError(f"Invalid class index {index} in supervision group {group_id}")
+                    mask[index] = True
+                masks_by_group[group_id] = mask
+            label["known_classes"] = mask.copy()
             label["supervision_group"] = group_id
         return labels
 
