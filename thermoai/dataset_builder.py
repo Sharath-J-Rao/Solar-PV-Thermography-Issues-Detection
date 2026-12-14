@@ -552,9 +552,10 @@ def _build_dataset_from_geojson_impl(
         encoding="utf-8",
     )
     try:
-        import rasterio
-        with rasterio.open(tif_path) as raster:
-            raster_wkt = raster.crs.to_wkt() if raster.crs else None
+        # Reconstruct the same rasterio CRS from the inspected CRS string.
+        # No additional raster handle is needed solely for manifest metadata.
+        from rasterio.crs import CRS as RasterioCRS
+        raster_wkt = RasterioCRS.from_user_input(info.crs).to_wkt() if info.crs else None
     except Exception:
         raster_wkt = None
 
