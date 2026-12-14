@@ -7,8 +7,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0Run_Installer_Locked.p
 set "LAUNCH_EXIT=%errorlevel%"
 if not "%LAUNCH_EXIT%"=="0" (
     echo ERROR: SolarPV entrypoint failed with exit code %LAUNCH_EXIT%.
-    pause
 )
+pause
 exit /b %LAUNCH_EXIT%
 :installer_locked
 set "SOLARPV_INSTALL_LOCK_HELD="
@@ -83,20 +83,20 @@ echo CUDAExecutionProvider detected. Select CUDAExecutionProvider under Global S
 echo Validate CPU/CUDA numerical parity on representative images and the target GPU before production use.
 echo TensorRT remains optional and has not been installed.
 echo Log: %INSTALL_DIR%\logs\cuda_install.log
-pause
+rem Pause is handled by the outer entrypoint after mutex release.
 exit /b 0
 :pathfail
 echo Could not resolve the permanent application folder.
-pause
+rem Pause is handled by the outer entrypoint after mutex release.
 exit /b 1
 :venvfail
 echo Launch the application once to create its private Python environment.
-pause
+rem Pause is handled by the outer entrypoint after mutex release.
 exit /b 1
 :providerfail
 echo The CUDA provider was not detected. CPU inference may remain available if ONNX Runtime installed correctly.
 echo Review the NVIDIA driver/CUDA/cuDNN requirements and: %INSTALL_DIR%\logs\cuda_install.log
-pause
+rem Pause is handled by the outer entrypoint after mutex release.
 exit /b 1
 :ort_rollback
 echo WARNING: Restoring previous ONNX provider packages.
@@ -111,5 +111,5 @@ goto :installfail
 :installfail
 echo CUDA ONNX Runtime installation or dependency verification failed.
 echo Review: %INSTALL_DIR%\logs\cuda_install.log
-pause
+rem Pause is handled by the outer entrypoint after mutex release.
 exit /b 1
