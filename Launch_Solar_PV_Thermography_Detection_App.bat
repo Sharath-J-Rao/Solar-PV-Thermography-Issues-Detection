@@ -7,10 +7,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0Run_Installer_Locked.p
 exit /b %errorlevel%
 :installer_locked
 set "SOLARPV_INSTALL_LOCK_HELD="
-title Solar PV Thermography Detection App v2.1.10.73
+title Solar PV Thermography Detection App v2.9.1
 for %%I in ("%~dp0.") do set "APP_ROOT=%%~fI"
 cd /d "%APP_ROOT%"
-set "APP_VERSION=2.1.10.73"
+set "APP_VERSION=2.9.1"
 set "RUNTIME_DEPS_REV=6"
 set "INSTALL_DIR="
 
@@ -230,7 +230,7 @@ exit /b 1
 
 :preflightfail
 echo.
-echo ERROR: Deployment preflight failed. Review: %INSTALL_DIR%\logs\deployment_preflight_v2.1.10.73.json
+echo ERROR: Deployment preflight failed. Review: %INSTALL_DIR%\logs\deployment_preflight_v2.9.1.json
 pause
 exit /b 1
 
