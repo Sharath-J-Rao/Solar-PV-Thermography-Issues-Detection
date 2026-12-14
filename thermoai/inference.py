@@ -208,8 +208,14 @@ def _apply_raster_display_scaling(
         scaled *= selected_scales[:, None, None]
         scaled += selected_offsets[:, None, None]
     limit = np.finfo(np.float32).max
+    # Display/model tensors cannot represent values beyond float32 safely.
+    # Keeping huge finite float64 numbers bypasses validity masks and causes
+    # numeric overflow later when converting a tile to the model input dtype.
     if array.dtype.itemsize <= 4 and not np.any(np.abs(scaled) > limit):
         return scaled.astype(np.float32)
+    if np.any(~np.isfinite(scaled) | (np.abs(scaled) > limit)):
+        scaled = scaled.copy()
+        scaled[~np.isfinite(scaled) | (np.abs(scaled) > limit)] = np.nan
     return scaled
 
 
