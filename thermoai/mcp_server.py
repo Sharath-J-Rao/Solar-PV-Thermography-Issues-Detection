@@ -568,6 +568,27 @@ class SolarPVMCPService:
             raise MCPServiceError("Invalid VLM review response.")
         return _sanitize_mcp_value(result)
 
+    def mutate_review_detection(self, job_id: str, detection_id: str, *,
+                                confirmed: bool, class_index: int | None = None) -> dict[str, Any]:
+        """Apply one approved review edit through the existing API."""
+        if confirmed is not True:
+            raise PermissionError("Review modification requires explicit approval.")
+        job_id = _safe_id(job_id, "job_id")
+        detection_id = _safe_id(detection_id, "detection_id")
+        action = "remove_detection" if class_index is None else "reclassify_detection"
+        payload = {"confirmed": True, "action": action, "job_id": job_id,
+                   "detection_id": detection_id}
+        if class_index is not None:
+            if type(class_index) is not int or not 0 <= class_index <= 40:
+                raise ValueError("class_index must be between 0 and 40.")
+            payload["class_index"] = class_index
+        result = self.client.request("POST", "/api/v1/train/ai/review/mutate",
+                                     payload=payload, tool=action,
+                                     resource_id=job_id, sensitive=True)
+        if not isinstance(result, dict):
+            raise MCPServiceError("Invalid review mutation response.")
+        return _sanitize_mcp_value(result)
+
     def copilot_chat(self, message: str, *, conversation_id: str | None = None) -> dict[str, Any]:
         """Send one user turn to the API Co-Pilot; all mutations remain staged for approval."""
         message = _bounded_text(message, "message", 2000)
@@ -930,6 +951,29 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
     def solarpv_get_inference_summary(job_id: str) -> dict[str, Any]:
         """Read a compact inference result summary without detections or imagery."""
         return service.get_inference_summary(job_id)
+
+    @server.tool()
+    async def solarpv_reclassify_detection(ctx: Context, job_id: str, detection_id: str,
+                                           class_index: int) -> dict[str, Any]:
+        """Reclassify one detection after explicit approval."""
+        job_id = _safe_id(job_id, "job_id")
+        detection_id = _safe_id(detection_id, "detection_id")
+        if type(class_index) is not int or not 0 <= class_index <= 40:
+            raise ValueError("class_index must be between 0 and 40.")
+        if not await _approved(ctx, f"Reclassify detection {detection_id} in job {job_id} to model class {class_index}?"):
+            _record_declined("reclassify_detection", job_id)
+            return {"status": "cancelled"}
+        return service.mutate_review_detection(job_id, detection_id, confirmed=True, class_index=class_index)
+
+    @server.tool()
+    async def solarpv_remove_detection(ctx: Context, job_id: str, detection_id: str) -> dict[str, Any]:
+        """Exclude one detection while retaining review audit history, after approval."""
+        job_id = _safe_id(job_id, "job_id")
+        detection_id = _safe_id(detection_id, "detection_id")
+        if not await _approved(ctx, f"Exclude detection {detection_id} from job {job_id} and its downstream results?"):
+            _record_declined("remove_detection", job_id)
+            return {"status": "cancelled"}
+        return service.mutate_review_detection(job_id, detection_id, confirmed=True)
 
     @server.tool()
     async def solarpv_analyze_review_crops(ctx: Context, job_id: str, detection_ids: list[str],
