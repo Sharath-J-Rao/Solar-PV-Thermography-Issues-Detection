@@ -15,7 +15,7 @@ from typing import Any
 
 from .dataset_control import DatasetBuildCancelled
 from .filesystem import (PathBoundaryError, is_link_or_reparse_point,
-                         reject_linked_path_components, resolve_within_root)
+                         reject_linked_path_components, resolve_within_root, validate_private_directory)
 from .module_types import module_type_folder_name
 from .schemas import MakeDatasetFolderRequest, MakeDatasetRequest
 from .store import SQLiteStore, StoreError, process_identity_for_pid
@@ -40,7 +40,8 @@ class DatasetJobService:
         self.worker_root = cache_root / "dataset_workers"
         if is_link_or_reparse_point(cache_root) or is_link_or_reparse_point(self.worker_root):
             raise PathBoundaryError("Make Data worker directory cannot be a link or reparse point.")
-        self.worker_root.mkdir(parents=True, exist_ok=True)
+        self.worker_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        validate_private_directory(self.worker_root)
         reject_linked_path_components(self.app_home, self.worker_root, label="Make Data worker directory")
 
     def _validate_paths(self, payload: dict[str, Any], *, folder: bool) -> None:
