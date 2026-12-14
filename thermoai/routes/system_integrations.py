@@ -132,8 +132,8 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
 
     @router.get("/api/v1/system/email")
     def email_status() -> dict[str, Any]:
-        from ..email_delivery import enabled, history
-        return {"enabled": enabled(), "provider": "Gmail SMTP", "configured": bool(os.getenv("SOLARPV_SMTP_USER") and os.getenv("SOLARPV_SMTP_PASSWORD") and os.getenv("SOLARPV_EMAIL_TO")), "automatic": os.getenv("SOLARPV_EMAIL_AUTO") == "1", "deliveries": history(app_home) if enabled() else []}
+        from ..email_delivery import enabled, history, provider, configured
+        return {"enabled": enabled(), "provider": provider(), "configured": configured(), "failure_notifications": os.getenv("SOLARPV_EMAIL_FAILURE") == "1", "automatic": os.getenv("SOLARPV_EMAIL_AUTO") == "1", "deliveries": history(app_home) if enabled() else []}
 
     @router.post("/api/v1/system/email/test")
     def test_email() -> dict[str, Any]:
