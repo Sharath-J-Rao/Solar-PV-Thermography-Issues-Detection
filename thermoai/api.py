@@ -1445,20 +1445,15 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             changes = arguments.get("changes")
             if not isinstance(changes, list) or not 1 <= len(changes) <= 250:
                 raise ValueError("Batch reclassification must contain 1–250 changes.")
-            try:
-                vlm_review_ledger.validate(
-                    str(arguments.get("proposal_id") or ""), conversation_id=conversation_id,
-                    job_id=job_id, changes=changes, consume=True,
-                )
-            except VLMReviewError as exc:
-                raise ValueError(str(exc)) from exc
             class_map = load_class_map()
             normalized = []
             for raw in changes:
                 try:
                     detection_id = str(raw["detection_id"])
-                    class_index = int(raw["class_index"])
-                    expected_class_index = int(raw["expected_class_index"])
+                    class_index = raw["class_index"]
+                    expected_class_index = raw["expected_class_index"]
+                    if type(class_index) is not int or type(expected_class_index) is not int:
+                        raise ValueError("Class indices must be integers.")
                     class_entry = class_map.model_by_index[class_index]
                     if not 0 <= expected_class_index <= 40:
                         raise ValueError("The expected source class is outside the canonical taxonomy.")
@@ -1470,6 +1465,13 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                     "class_id": int(class_entry["class_id"]), "class_name": str(class_entry["name"]),
                     "class_display_name": str(class_entry["display_name"]),
                 })
+            try:
+                vlm_review_ledger.validate(
+                    str(arguments.get("proposal_id") or ""), conversation_id=conversation_id,
+                    job_id=job_id, changes=changes, consume=True,
+                )
+            except VLMReviewError as exc:
+                raise ValueError(str(exc)) from exc
             return store.batch_reclassify_detections(
                 job_id, normalized, rationale=str(arguments.get("rationale") or
                     "Operator-approved VLM pattern reclassification"),
