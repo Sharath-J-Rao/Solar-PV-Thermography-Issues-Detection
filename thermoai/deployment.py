@@ -44,7 +44,7 @@ def run_preflight(app_root: str | Path, app_home: str | Path, *, create_director
     def add(name: str, ok: bool, detail: str, required: bool = True) -> None:
         checks.append(Check(name, "passed" if ok else ("failed" if required else "warning"), detail, required))
 
-    add("python_version", sys.version_info >= (3, 11), f"Python {sys.version.split()[0]} (requires >=3.11)")
+    add("python_version", sys.version_info >= (3, 10), f"Python {sys.version.split()[0]} (requires >=3.10)")
     add("application_root_safe", root_safe, "Application root is a real directory" if root_safe
         else "Application root is missing, a symbolic link, or a Windows reparse point")
     add("application_home_safe", home_safe, "Application data root is not a symbolic link or reparse point"
