@@ -67,3 +67,17 @@ def test_failed_primary_asset_rejected(tmp_path):
     result = {"assets": [{"coordinate_space": "georeferenced", "failed_tile_count": 1}]}
     with pytest.raises(ValueError, match="complete georeferenced"):
         mail.enqueue(tmp_path, "job", result)
+
+
+def test_expired_delivery_cannot_overwrite_new_attempt(tmp_path, monkeypatch):
+    monkeypatch.setenv("SOLARPV_EMAIL_ENABLED", "1")
+    key = mail.enqueue_failure(tmp_path, "job")
+
+    def send(*args):
+        with mail.connect(tmp_path) as db:
+            db.execute("UPDATE deliveries SET state='uncertain', next_at=0 WHERE id=?", (key,))
+        assert mail.retry(tmp_path, key)
+
+    monkeypatch.setattr(mail, "send", send)
+    mail.process_one(tmp_path)
+    assert mail.history(tmp_path)[0]["state"] == "queued"
