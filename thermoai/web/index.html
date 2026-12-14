@@ -944,9 +944,9 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
     <h2>Integrations — Email delivery</h2>
     <p class="hint">Supported providers: Gmail, custom TLS SMTP, Microsoft 365 SMTP (where password authentication is permitted), and SendGrid. Configure the sending account, To, CC and BCC in the server environment; credentials never enter the browser. Automatic delivery sends completed, unreviewed georeferenced GeoJSON when enabled.</p>
     <p class="hint" id="emailProviderDetails">Provider settings are loaded from the server.</p>
-    <div class="row"><button class="btn" onclick="refreshEmail()">Refresh history</button><button class="btn" onclick="emailAction('/test')">Send test email</button></div>
+    <div class="row"><button class="btn" onclick="refreshEmail()">Refresh history</button><button class="btn" id="emailTestButton" onclick="emailAction('/test')">Send test email</button></div>
     <p id="emailState" class="hint"></p>
-    <div class="row"><input id="emailJob" placeholder="Completed inference job ID" aria-label="Completed inference job ID"><button class="btn" onclick="queueEmailJob()">Queue GeoJSON email</button></div>
+    <div class="row"><input id="emailJob" placeholder="Completed inference job ID" aria-label="Completed inference job ID"><button class="btn" id="emailQueueButton" onclick="queueEmailJob()">Queue GeoJSON email</button></div>
     <div id="emailHistory"></div>
   </div>
   <div class="cardx" id="backupPanel">
@@ -4242,17 +4242,20 @@ async function refreshEmail() {
     const data = await api('/api/v1/system/email');
     $('emailState').textContent = (data.enabled ? 'Enabled' : 'Disabled') + ' · ' + (data.configured ? 'Configured' : 'Not configured') + ' · Automatic: ' + (data.automatic ? 'on' : 'off');
     $('emailProviderDetails').textContent = 'Provider: ' + (data.provider || 'Gmail SMTP') + ' · Delivery: ' + (data.configured ? 'ready' : 'configuration required') + ' · Failure notifications: ' + (data.failure_notifications ? 'on' : 'off') + '. Messages use server-managed credentials.';
+    $('emailTestButton').disabled = !data.enabled || !data.configured;
+    $('emailQueueButton').disabled = !data.enabled || !data.configured;
     const root = $('emailHistory'); root.replaceChildren();
+    if (!(data.deliveries || []).length) root.textContent = 'No delivery history.';
     for (const item of data.deliveries || []) {
       const row = document.createElement('div'); row.className = 'row';
       const label = document.createElement('span'); label.textContent = item.job_id + ' · ' + item.state + ' · attempts: ' + item.attempts + (item.error ? ' · ' + item.error : ''); row.append(label);
       if (['failed','uncertain'].includes(item.state)) {
-        const button = document.createElement('button'); button.className = 'btn'; button.textContent = 'Retry';
+        const button = document.createElement('button'); button.className = 'btn'; button.textContent = 'Retry'; button.disabled = !data.enabled || !data.configured;
         button.onclick = () => { if (item.state !== 'uncertain' || confirm('Previous delivery may have succeeded. Retry anyway?')) emailAction('/retry/' + encodeURIComponent(item.id)); }; row.append(button);
       }
       root.append(row);
     }
-  } catch (e) { $('emailState').textContent = e.message; }
+  } catch (e) { $('emailState').textContent = e.message; $('emailTestButton').disabled = true; $('emailQueueButton').disabled = true; $('emailHistory').replaceChildren(); }
 }
 async function emailAction(path) {
   try { await api('/api/v1/system/email' + path, {method:'POST'}); toast('Email request accepted', 'ok'); }
@@ -4262,6 +4265,7 @@ async function emailAction(path) {
 function queueEmailJob() {
   const id = $('emailJob').value.trim();
   if (id) emailAction('/detection/' + encodeURIComponent(id));
+  else { toast('Enter a completed inference job ID.', 'warn'); $('emailJob').focus(); }
 }
 async function loadSettings() {
   refreshEmail();
