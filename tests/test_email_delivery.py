@@ -52,3 +52,18 @@ def test_uncertain_provider_outcome_not_retried(tmp_path, monkeypatch):
     assert len(calls) == 1
     assert mail.history(tmp_path)[0]["state"] == "uncertain"
     assert mail.retry(tmp_path, key)
+
+
+def test_mixed_primary_assets_rejected(tmp_path):
+    import pytest
+    result = {"assets": [{"coordinate_space": "georeferenced"},
+                         {"coordinate_space": "image_pixels"}]}
+    with pytest.raises(ValueError, match="complete georeferenced"):
+        mail.enqueue(tmp_path, "job", result)
+
+
+def test_failed_primary_asset_rejected(tmp_path):
+    import pytest
+    result = {"assets": [{"coordinate_space": "georeferenced", "failed_tile_count": 1}]}
+    with pytest.raises(ValueError, match="complete georeferenced"):
+        mail.enqueue(tmp_path, "job", result)
