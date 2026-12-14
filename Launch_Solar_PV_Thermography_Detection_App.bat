@@ -212,45 +212,45 @@ echo ERROR: Could not resolve or create the permanent application folder.
 echo Check the path resolver log under: %STATE_DIR%\path_resolution.log
 echo Preferred location: %LOCALAPPDATA%\SolarPV_Thermography_AI
 echo If unavailable, the installer uses a sibling SolarPV_Thermography_AI folder beside the extracted ZIP folder.
-pause
+rem Outer launcher displays the error prompt after mutex release.
 exit /b 1
 
 :pythonfail
 echo.
 echo ERROR: A working Python 3.10+ interpreter was not found or selected.
 echo The launcher did not install or change system Python.
-pause
+rem Outer launcher displays the error prompt after mutex release.
 exit /b 1
 
 :oldpythonfail
 echo.
 echo ERROR: The saved private environment uses Python older than 3.10.
 echo Rename only the venv folder to recreate it; data, models and runs are separate.
-pause
+rem Outer launcher displays the error prompt after mutex release.
 exit /b 1
 
 :ortconflict
 echo ERROR: Multiple ONNX Runtime distributions detected or package metadata could not be read.
 echo Run the desired CUDA or DirectML component installer to replace conflicting packages.
-pause
+rem Outer launcher displays the error prompt after mutex release.
 exit /b 1
 
 :installfail
 echo.
 echo ERROR: Application runtime dependency installation or verification failed.
 echo Review: %INSTALL_DIR%\logs\runtime_dependencies_install.log
-pause
+rem Outer launcher displays the error prompt after mutex release.
 exit /b 1
 
 :preflightfail
 echo.
 echo ERROR: Deployment preflight failed. Review: %INSTALL_DIR%\logs\deployment_preflight_v2.9.3.json
-pause
+rem Outer launcher displays the error prompt after mutex release.
 exit /b 1
 
 :fail
 echo.
 echo ERROR: Startup failed. Saved application folder: %INSTALL_DIR%
 echo Review logs under: %INSTALL_DIR%\logs
-pause
+rem Outer launcher displays the error prompt after mutex release.
 exit /b 1
