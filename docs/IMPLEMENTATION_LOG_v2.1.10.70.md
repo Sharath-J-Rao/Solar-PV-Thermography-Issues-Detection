@@ -525,3 +525,5 @@ See docs/ROADMAP_27_CURRENT_RECONCILIATION.md for all 27 statuses and the scope 
 - **Fixed:** reenable 3.10 environment reuse and interpreter discovery; per-interpreter Pillow 12/13 requirements, tomli parser fallback, direct packaging dependency; preflight accepts >=3.10; runtime dependency marker increment 6 -> 7.
 - **Verification:** added Python 3.10 CI on Windows and Ubuntu and startup compatibility regression assertions. Recheck workflow statuses; full Windows 3.10 clean installation and browser startup are not yet claimed until actually run.
 - **Preserved:** version 2.9.2, validated permanent source/data paths, existing venv, models/runs/taxonomy, Python 3.11/3.12 support, hosted Linux behavior.
+
+- Python 3.10 CI exposed an additional startup dependency regression: `filelock>=4.3,<5` excludes 3.10. Requirements now select `filelock>=3.32.7,<4` on 3.10 and `filelock>=4.3,<5` on 3.11+, and runtime marker advanced to 8. Confirmed by the Python 3.10 install failure log, not inferred from version syntax alone. Fresh post-fix CI still required.
