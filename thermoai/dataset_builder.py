@@ -19,7 +19,7 @@ from shapely.geometry import Polygon, box, shape
 from shapely.strtree import STRtree
 
 from .dataset_control import DatasetBuildCancelled
-from .filesystem import is_link_or_reparse_point
+from .filesystem import is_link_or_reparse_point, reject_linked_path_components, is_regular_nonsymlink_file
 from .geo import GeoError
 from .georeference import write_png_georeference
 from .ingest import IngestError, inspect_asset
@@ -695,9 +695,9 @@ def _validate_staged_dataset(dataset_dir: Path, result: dict[str, Any], *,
     root = dataset_dir.resolve(strict=True)
     yaml_path = root / "data.yaml"
     manifest_path = root / "export_manifest.json"
-    if not yaml_path.is_file() or yaml_path.is_symlink():
+    if not is_regular_nonsymlink_file(yaml_path):
         raise DatasetBuildError("Make Dataset did not produce a safe data.yaml file.")
-    if not manifest_path.is_file() or manifest_path.is_symlink():
+    if not is_regular_nonsymlink_file(manifest_path):
         raise DatasetBuildError("Make Dataset did not produce its export manifest.")
     try:
         config = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
@@ -755,9 +755,10 @@ def _validate_staged_dataset(dataset_dir: Path, result: dict[str, Any], *,
             if relative.is_absolute() or not relative.parts or any(part in {"..", ""} for part in relative.parts):
                 raise DatasetBuildError(f"Tile {tile_id} has an unsafe {field} path.")
             candidate = root.joinpath(relative)
-            if candidate.is_symlink():
+            if is_link_or_reparse_point(candidate):
                 raise DatasetBuildError(f"Tile {tile_id} {field} path must not be a symbolic link.")
             try:
+                reject_linked_path_components(root, candidate, label="Generated dataset file")
                 resolved = candidate.resolve(strict=True)
                 resolved.relative_to(root)
             except (OSError, ValueError, RuntimeError) as exc:
@@ -852,15 +853,20 @@ def build_dataset_from_geojson(
     """Build a dataset transactionally; no partial final folder is left after failure."""
     import yaml
 
-    tif = Path(tif_path).expanduser().resolve()
-    output_parent = Path(out_dir).expanduser().resolve()
+    raw_tif = Path(tif_path).expanduser()
+    raw_geojson = Path(geojson_path).expanduser()
+    raw_output = Path(out_dir).expanduser()
+    if any(is_link_or_reparse_point(path) for path in (raw_tif, raw_geojson, raw_output)):
+        raise DatasetBuildError("Make Data inputs and output cannot be symbolic links or junctions")
+    tif = raw_tif.resolve()
+    output_parent = raw_output.resolve()
     stem = re.sub(r"[^A-Za-z0-9._-]+", "_", tif.stem) or "orthomosaic"
     safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", str(dataset_name or f"{stem}_dataset")).strip("._-")
     if not safe_name or safe_name in {".", ".."}:
         raise DatasetBuildError("Dataset output name is empty or unsafe")
     final_dir = output_parent / safe_name
     output_parent.mkdir(parents=True, exist_ok=True)
-    if final_dir.exists():
+    if final_dir.exists() or is_link_or_reparse_point(final_dir):
         raise FileExistsError(
             f"Output folder already exists: {final_dir}. Choose another folder or remove it first."
         )
@@ -870,8 +876,11 @@ def build_dataset_from_geojson(
     # Reserve the output name across cooperating processes before building.
     from filelock import FileLock, Timeout
     # OS-backed locks release on process exit; retain the lock file to avoid inode races.
-    reservation = FileLock(str(output_parent / f".{final_dir.name}.publish.lock"))
-    staging_parent.mkdir(parents=False, exist_ok=False)
+    lock_path = output_parent / f".{final_dir.name}.publish.lock"
+    if is_link_or_reparse_point(lock_path):
+        raise DatasetBuildError("Dataset publication lock cannot be a link")
+    reservation = FileLock(str(lock_path))
+    staging_parent.mkdir(mode=0o700, parents=False, exist_ok=False)
     promoted = False
     reserved = False
     try:
@@ -880,7 +889,7 @@ def build_dataset_from_geojson(
         except Timeout as exc:
             raise DatasetBuildError(f"Dataset output is reserved by another build: {final_dir}") from exc
         reserved = True
-        if final_dir.exists():
+        if final_dir.exists() or is_link_or_reparse_point(final_dir):
             raise FileExistsError(f"Output folder already exists: {final_dir}")
         result = _build_dataset_from_geojson_impl(
             tif, geojson_path, staging_parent,
@@ -918,7 +927,7 @@ def build_dataset_from_geojson(
 
         if cancel_check is not None:
             cancel_check()  # Never publish a cancelled staging directory.
-        if final_dir.exists():
+        if final_dir.exists() or is_link_or_reparse_point(final_dir):
             raise FileExistsError(f"Output folder appeared during the build: {final_dir}")
         staged_dir.replace(final_dir)
         promoted = True
