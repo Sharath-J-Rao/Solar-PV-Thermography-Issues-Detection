@@ -201,16 +201,17 @@ def process_one(home: Path) -> None:
         if row is None:
             return
         key, job, payload, attempts = row
-        db.execute("UPDATE deliveries SET state='sending',attempts=attempts+1,next_at=? WHERE id=?", (time.time()+600, key))
+        lease = time.time() + 600
+        db.execute("UPDATE deliveries SET state='sending',attempts=attempts+1,next_at=? WHERE id=?", (lease, key))
     try:
         send(payload, job, key)
     except Exception as exc:
         # Never expose credentials or SMTP server response text.
         with connect(home) as db:
-            db.execute("UPDATE deliveries SET state=?,next_at=?,error=? WHERE id=?", ("uncertain" if isinstance(exc, UncertainDeliveryError) else "failed" if attempts >= 4 else "queued", time.time()+min(3600,60*2**attempts), type(exc).__name__, key))
+            db.execute("UPDATE deliveries SET state=?,next_at=?,error=? WHERE id=? AND state='sending' AND next_at=?", ("uncertain" if isinstance(exc, UncertainDeliveryError) else "failed" if attempts >= 4 else "queued", time.time()+min(3600,60*2**attempts), type(exc).__name__, key, lease))
     else:
         with connect(home) as db:
-            db.execute("UPDATE deliveries SET state='sent',payload=NULL,error=NULL WHERE id=?", (key,))
+            db.execute("UPDATE deliveries SET state='sent',payload=NULL,error=NULL WHERE id=? AND state='sending' AND next_at=?", (key, lease))
 
 
 def history(home: Path) -> list[dict[str, Any]]:
