@@ -1,7 +1,9 @@
 """Opt-in SMTP delivery with a durable, independent SQLite outbox."""
 from __future__ import annotations
 
+import base64
 import json
+import urllib.request
 import os
 import smtplib
 import sqlite3
@@ -48,29 +50,87 @@ def enqueue(home: Path, job_id: str, result: dict[str, Any], *, manual: bool = F
     return key
 
 
+def provider() -> str:
+    return os.getenv("SOLARPV_EMAIL_PROVIDER", "gmail").strip().lower()
+
+
+def recipients(name: str) -> list[str]:
+    return list(dict.fromkeys(x.strip() for x in os.getenv(name, "").split(",") if x.strip()))
+
+
+def configured() -> bool:
+    mode = provider()
+    return bool(recipients("SOLARPV_EMAIL_TO") and (
+        (os.getenv("SOLARPV_EMAIL_FROM") and os.getenv("SOLARPV_EMAIL_API_KEY"))
+        if mode == "sendgrid" else
+        (mode in {"gmail", "smtp", "outlook"} and os.getenv("SOLARPV_SMTP_USER")
+         and os.getenv("SOLARPV_SMTP_PASSWORD") and (mode != "smtp" or os.getenv("SOLARPV_SMTP_HOST")))))
+
+
+def enqueue_failure(home: Path, job_id: str) -> str:
+    # A non-null empty payload distinguishes failure notices from test messages.
+    key = "failure-" + job_id
+    with connect(home) as db:
+        db.execute("INSERT OR IGNORE INTO deliveries(id,job_id,payload,state,next_at) VALUES(?,?,?,'queued',?)",
+                   (key, job_id, b"", time.time()))
+    return key
+
+
+class PartialDeliveryError(RuntimeError):
+    """Some recipients accepted the message; automatic retry risks duplicates."""
+
+
 def send(payload: bytes | None, job_id: str, key: str) -> None:
-    host = "smtp.gmail.com"
-    sender = os.environ["SOLARPV_SMTP_USER"]
-    recipients = [x.strip() for x in os.environ["SOLARPV_EMAIL_TO"].split(",") if x.strip()]
-    if not recipients:
-        raise ValueError("No configured recipients")
+    mode = provider()
+    if not configured():
+        raise ValueError("Email provider is not configured")
+    sender = os.getenv("SOLARPV_EMAIL_FROM") or os.environ["SOLARPV_SMTP_USER"]
+    to, cc, bcc = (recipients("SOLARPV_EMAIL_" + field) for field in ("TO", "CC", "BCC"))
+    subject = "SolarPV inference failed" if payload == b"" else ("SolarPV detection result" if payload is not None else "SolarPV test email")
+    body = f"SolarPV job: {job_id}. " + ("Inference failed. Inspect job status in SolarPV." if payload == b"" else "Automated detections require review.")
+    if mode == "sendgrid":
+        personal = {"to": [{"email": x} for x in to]}
+        for field, addresses in (("cc", cc), ("bcc", bcc)):
+            if addresses:
+                personal[field] = [{"email": x} for x in addresses]
+        data = {"personalizations": [personal], "from": {"email": sender},
+                "subject": subject, "content": [{"type": "text/plain", "value": body}]}
+        if payload:
+            data["attachments"] = [{"content": base64.b64encode(payload).decode("ascii"),
+                                    "type": "application/geo+json", "filename": "detections.geojson"}]
+        request = urllib.request.Request("https://api.sendgrid.com/v3/mail/send",
+            data=json.dumps(data).encode("utf-8"), headers={"Authorization": "Bearer " + os.environ["SOLARPV_EMAIL_API_KEY"],
+            "Content-Type": "application/json"}, method="POST")
+        # Reject redirects so the provider credential cannot be forwarded.
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *args, **kwargs):
+                return None
+        with urllib.request.build_opener(NoRedirect()).open(request, timeout=20) as response:
+            if response.status != 202:
+                raise RuntimeError("Email API did not accept the message")
+        return
+    host = {"gmail": "smtp.gmail.com", "outlook": "smtp.office365.com"}.get(mode) or os.environ["SOLARPV_SMTP_HOST"]
+    port = int(os.getenv("SOLARPV_SMTP_PORT", "465" if mode == "gmail" else "587"))
+    security = os.getenv("SOLARPV_SMTP_SECURITY", "ssl" if port == 465 else "starttls").lower()
+    if security not in {"ssl", "starttls"} or not 1 <= port <= 65535:
+        raise ValueError("SMTP requires TLS and a valid port")
     msg = EmailMessage()
-    msg["From"] = sender
-    msg["To"] = ", ".join(recipients)
-    msg["Subject"] = "SolarPV detection result" if payload is not None else "SolarPV test email"
+    msg["From"], msg["To"], msg["Subject"] = sender, ", ".join(to), subject
+    if cc:
+        msg["Cc"] = ", ".join(cc)
     msg["Message-ID"] = f"<{key}@solarpv.local>"
-    msg.set_content(f"SolarPV job: {job_id}. Automated detections require review.")
-    if payload is not None:
+    msg.set_content(body)
+    if payload:
         msg.add_attachment(payload, maintype="application", subtype="geo+json", filename="detections.geojson")
     context = ssl.create_default_context()
-    port = 465
-    with (smtplib.SMTP_SSL(host, port, timeout=20, context=context) if port == 465 else smtplib.SMTP(host, port, timeout=20)) as smtp:
-        if port != 465:
+    with (smtplib.SMTP_SSL(host, port, timeout=20, context=context) if security == "ssl" else smtplib.SMTP(host, port, timeout=20)) as smtp:
+        if security == "starttls":
             smtp.starttls(context=context)
-        smtp.login(sender, os.environ["SOLARPV_SMTP_PASSWORD"].replace(" ", ""))
-        refused = smtp.send_message(msg)
+        password = os.environ["SOLARPV_SMTP_PASSWORD"]
+        smtp.login(os.environ["SOLARPV_SMTP_USER"], password.replace(" ", "") if mode == "gmail" else password)
+        refused = smtp.send_message(msg, to_addrs=list(dict.fromkeys(to + cc + bcc)))
         if refused:
-            raise RuntimeError("One or more recipients were refused")
+            raise PartialDeliveryError("Some recipients were refused")
 
 
 def process_one(home: Path) -> None:
@@ -89,7 +149,7 @@ def process_one(home: Path) -> None:
     except Exception as exc:
         # Never expose credentials or SMTP server response text.
         with connect(home) as db:
-            db.execute("UPDATE deliveries SET state=?,next_at=?,error=? WHERE id=?", ("failed" if attempts >= 4 else "queued", time.time()+min(3600,60*2**attempts), type(exc).__name__, key))
+            db.execute("UPDATE deliveries SET state=?,next_at=?,error=? WHERE id=?", ("uncertain" if isinstance(exc, PartialDeliveryError) else "failed" if attempts >= 4 else "queued", time.time()+min(3600,60*2**attempts), type(exc).__name__, key))
     else:
         with connect(home) as db:
             db.execute("UPDATE deliveries SET state='sent',payload=NULL,error=NULL WHERE id=?", (key,))
