@@ -199,6 +199,23 @@ def run_preflight(app_root: str | Path, app_home: str | Path, *, create_director
         add("onnx_cuda_provider", False, "ONNX Runtime provider list unavailable", required=False)
         add("onnx_directml_provider", False, "Install the optional DirectML runtime on supported Windows hardware", required=False)
 
+    # Optional full-host profiles must verify the actual training runtime.
+    profile = os.environ.get("SOLARPV_TORCH_CHANNEL", "").strip()
+    if profile:
+        try:
+            import torch
+            expected_cuda = {"cu126": "12.6", "cu130": "13.0"}.get(profile)
+            compatible = (profile == "cpu" and torch.version.cuda is None) or (
+                expected_cuda is not None and torch.version.cuda == expected_cuda
+                and torch.cuda.is_available())
+            if compatible and expected_cuda:
+                # Exercise a real allocation, not merely a provider name.
+                torch.ones(1, device="cuda").add_(1).cpu()
+            add("torch_profile", compatible,
+                f"Requested {profile}; PyTorch {torch.__version__}; CUDA {torch.version.cuda}")
+        except Exception as exc:
+            add("torch_profile", False, f"{type(exc).__name__}: {exc}")
+
     required_failed = [item for item in checks if item.required and item.status == "failed"]
     return {
         "app_version": __version__, "app_root": str(root), "app_home": str(home),
