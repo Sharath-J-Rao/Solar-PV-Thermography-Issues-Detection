@@ -40,3 +40,6 @@ R1–R31 refer to SolarPV Pending Implementation Roadmap Status.pdf (304 checks,
 - C02: e1cab1e aligns container health probe with allowed hosts and disables proxy use; da7b5ca adds missing .env.example. No runtime acceptance executed. Next inspect source installer lock/recovery and hosted proxy/AI settings contracts.
 
 - C01 critical regression: 7e49fee repairs malformed PowerShell recovery regex and duplicated publication/cleanup block introduced in 3a5b745, retains lock and rollback, warns on post-publication backup cleanup failure, excludes private .env files. Source-only verification; Windows parser and installer acceptance pending. Inspect all callers and stale staging recovery next.
+
+### H02–H04 closure (user-directed)
+H-02, H-03 and H-04 are CLOSED for implementation tracking. Hardware/runtime validation required: actual accelerator execution and fallback, SSE behavior under hosted load, and Docker detached-worker inference/restart/cancellation. Track these acceptance checks under C15; closure does not certify hardware or runtime results. H-01 and H-05 are unaffected. Continue C01/C02 source audit and correct any newly discovered regressions.
