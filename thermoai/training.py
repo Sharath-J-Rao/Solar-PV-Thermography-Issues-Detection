@@ -797,6 +797,7 @@ def prepare_virtual_dataset(
     split_strategy: str = "image",
     negative_samples: list[dict[str, str]] | None = None,
     training_only_yamls: list[str | Path] | None = None,
+    expected_dataset_yamls: list[str] | None = None,
 ) -> dict[str, Any]:
     """Create path lists and a YOLO YAML while preserving positive source datasets.
 
@@ -810,6 +811,10 @@ def prepare_virtual_dataset(
         raise TrainingDataError("Split strategy must be 'image' or 'source_folder'")
     parent = Path(parent_dir).expanduser().resolve()
     yaml_files = discover_dataset_yamls(parent)
+    if expected_dataset_yamls is not None:
+        expected = {Path(value).expanduser().resolve(strict=True) for value in expected_dataset_yamls}
+        if not expected or set(yaml_files) != expected:
+            raise TrainingDataError("Dataset membership changed after Make Data completion.")
     extra_yaml_files: list[Path] = []
     for value in training_only_yamls or []:
         candidate = Path(value).expanduser().resolve(strict=True)
