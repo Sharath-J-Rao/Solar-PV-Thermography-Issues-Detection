@@ -96,6 +96,8 @@ rem Check runtime dependencies and always display step 4, including the already-
 echo [3/6] Checking application runtime dependency state...
 set "RUNTIME_MARKER=%INSTALL_DIR%\runtime_dependencies_v%RUNTIME_DEPS_REV%.txt"
 echo [4/6] Verifying application runtime dependencies...
+"%PYTHON%" -c "from importlib.metadata import distributions; names={d.metadata['Name'].lower() for d in distributions() if d.metadata['Name']}; providers=names.intersection({'onnxruntime','onnxruntime-gpu','onnxruntime-directml'}); print('ONNX distributions:',sorted(providers)); raise SystemExit(1 if len(providers)>1 else 0)"
+if errorlevel 1 goto :ortconflict
 if not exist "%RUNTIME_MARKER%" goto :install_runtime
 "%PYTHON%" -c "import fastapi,uvicorn,yaml,numpy,shapely,pyproj,rasterio,PIL,cv2,onnxruntime" >nul 2>nul
 if errorlevel 1 goto :install_runtime
@@ -200,6 +202,12 @@ exit /b 1
 echo.
 echo ERROR: The saved private environment uses Python older than 3.11.
 echo Rename only the venv folder to recreate it; data, models and runs are separate.
+pause
+exit /b 1
+
+:ortconflict
+echo ERROR: Multiple ONNX Runtime distributions detected or package metadata could not be read.
+echo Run the desired CUDA or DirectML component installer to replace conflicting packages.
 pause
 exit /b 1
 
