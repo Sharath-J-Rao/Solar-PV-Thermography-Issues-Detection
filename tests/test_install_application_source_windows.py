@@ -31,6 +31,11 @@ def test_permanent_source_installer_runs_with_windows_paths_containing_spaces_an
     (source_root / "run_api.py").write_text("raise SystemExit(0)\n", encoding="utf-8")
     (source_root / "deployment_preflight.py").write_text("raise SystemExit(0)\n", encoding="utf-8")
     (source_root / "thermoai" / "__init__.py").write_text("", encoding="utf-8")
+    # The production installer requires all launcher prerequisites in its staged source.
+    for required in ("Run_Installer_Locked.ps1", "Resolve_Application_Folder.ps1",
+                     "Find_Python310.ps1", "Check_Real_Directory.ps1",
+                     "Ensure_Application_Directories.ps1", "Install_Application_Source.ps1"):
+        shutil.copy2(repository_root / required, source_root / required)
 
     version = "2.1.10.69.4"
     completed = subprocess.run(
