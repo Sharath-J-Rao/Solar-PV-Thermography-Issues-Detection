@@ -745,8 +745,6 @@ def _validate_staged_dataset(dataset_dir: Path, result: dict[str, Any]) -> dict[
             raise DatasetBuildError(f"Tile {tile_id} has invalid expected output dimensions.")
         try:
             with Image.open(resolved_paths["image"]) as image:
-                image.verify()
-            with Image.open(resolved_paths["image"]) as image:
                 if image.size != (expected_width, expected_height):
                     raise DatasetBuildError(
                         f"Tile {tile_id} image size {image.size} does not match expected "
@@ -754,6 +752,8 @@ def _validate_staged_dataset(dataset_dir: Path, result: dict[str, Any]) -> dict[
                     )
                 if image.format != "PNG":
                     raise DatasetBuildError(f"Tile {tile_id} is not a PNG training image.")
+                # Verify the image stream after checking metadata, without reopening every tile.
+                image.verify()
         except DatasetBuildError:
             raise
         except Exception as exc:
