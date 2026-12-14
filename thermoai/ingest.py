@@ -35,6 +35,7 @@ class AssetInspection:
     calibration_state: str
     adapter_name: str | None
     warnings: tuple[str, ...] = ()
+    crs_wkt: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -130,7 +131,12 @@ def inspect_asset(
                     float(ds.nodatavals[index]) if ds.nodatavals[index] is not None else None
                     for index in range(ds.count)
                 )
-                crs = ds.crs.to_string() if ds.crs else None
+                native_crs = ds.crs
+                crs = native_crs.to_string() if native_crs else None
+                try:
+                    crs_wkt = native_crs.to_wkt() if native_crs else None
+                except Exception:
+                    crs_wkt = None
                 warnings: list[str] = []
                 calibration = "raw_dn"
                 if any(dtype in {"uint8", "int8"} for dtype in dtypes):
@@ -155,7 +161,7 @@ def inspect_asset(
                     width=ds.width, height=ds.height, band_count=ds.count, dtypes=dtypes,
                     crs=crs, transform=transform, nodata=nodata,
                     calibration_state=calibration, adapter_name="rasterio_metadata",
-                    warnings=tuple(warnings),
+                    warnings=tuple(warnings), crs_wkt=crs_wkt,
                 )
         except IngestError:
             raise
