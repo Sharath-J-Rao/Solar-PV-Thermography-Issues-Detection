@@ -416,3 +416,7 @@ Commit ee8008364a8bf487965ac99d21bc385ed920c1cf streams job result fields from t
 - A07: 9d5d0f16d08d7fce94f5e73aa92d748d245c9e45 — inspected pinned Ultralytics v8.4.231 data/build.py; InfiniteDataLoader iterator is lazy; guard against changing active iterator prefetch.
 - A08: ea48e758f206765782426c4094e76be3be3b7305 — split estimated prefetch allowance between persistent training and validation loaders. Minimum factor remains one; no hard RAM cap or measured VRAM reduction claimed.
 - A06/A14 remain open. No runtime tests executed. Continue worker lifecycle and transactional finalization audit.
+
+### A06/A14 training finalization checkpoint
+- A06: 2374e5cb1b8a56f26f1bc802328c96cc251ed136 — explicit persistent loader and adapter cleanup.
+- A14: 2de80a015875243e4d899400470f233418f82593 and f03aed59df7e532532c1ae6ec41085d56807ba1a — explicit shared SQLite connection for successful training registration, lineage and terminal state. Filesystem artifacts are not transactional; cancellation finalization and rollback runtime acceptance remain open. Review transaction duration (checkpoint hashing) and post-commit snapshot failures. No runtime tests run.
