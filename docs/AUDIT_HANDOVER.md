@@ -654,3 +654,9 @@ Commit ee8008364a8bf487965ac99d21bc385ed920c1cf streams job result fields from t
 - A10/A13: 7c8b23a2e43ad6568fbc0e7184965bedd0b52f65 — atomic run metadata publication, reuse initial metadata, remove redundant mkdir.
 - A11: 8ca45073b5c54d9ca5d981155f8326d7adf0d209 — cache validated group mask templates, copy per image to preserve mutation isolation. CPU optimization, not a claimed VRAM reduction.
 - A01–A05/A09 already addressed in inspected main source. A06–A08/A12/A14 remain open pending worker, pinned loader and database verification. No runtime tests executed in this pass.
+
+### Training audit continuation — A07/A08/A12
+- A12: 704d3ba5b65794a99ee310e3aedb4470af34a5f1 — filter Mosaic buffer by existing supervision group, avoiding repeated full compatibility set allocation.
+- A07: 9d5d0f16d08d7fce94f5e73aa92d748d245c9e45 — inspected pinned Ultralytics v8.4.231 data/build.py; InfiniteDataLoader iterator is lazy; guard against changing active iterator prefetch.
+- A08: ea48e758f206765782426c4094e76be3be3b7305 — split estimated prefetch allowance between persistent training and validation loaders. Minimum factor remains one; no hard RAM cap or measured VRAM reduction claimed.
+- A06/A14 remain open. No runtime tests executed. Continue worker lifecycle and transactional finalization audit.
