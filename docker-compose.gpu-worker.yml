@@ -1,0 +1,4 @@
+# Combine base, GPU, inference-worker and this overlay for detached GPU inference.
+services:
+  inference-worker:
+    gpus: all
