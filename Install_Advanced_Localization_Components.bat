@@ -7,8 +7,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0Run_Installer_Locked.p
 set "LAUNCH_EXIT=%errorlevel%"
 if not "%LAUNCH_EXIT%"=="0" (
     echo ERROR: SolarPV entrypoint failed with exit code %LAUNCH_EXIT%.
-    pause
 )
+pause
 exit /b %LAUNCH_EXIT%
 :installer_locked
 set "SOLARPV_INSTALL_LOCK_HELD="
@@ -81,27 +81,27 @@ echo.
 echo Advanced localization components are installed and verified.
 echo SIFT remains the first-choice matcher; optional learned and COLMAP stages run only when available.
 echo Details: %INSTALL_DIR%\logs\localization_dependencies_install.log
-pause
+rem Pause is handled by the outer entrypoint after mutex release.
 exit /b 0
 
 :pathfail
 echo Could not resolve the permanent application folder. Check the path resolver log.
-pause
+rem Pause is handled by the outer entrypoint after mutex release.
 exit /b 1
 
 :venvfail
 echo Run Launch_Solar_PV_Thermography_Detection_App.bat first to create the private venv.
-pause
+rem Pause is handled by the outer entrypoint after mutex release.
 exit /b 1
 
 :installfail
 echo Optional localization installation failed. Base SIFT registration remains available.
 echo Check: %INSTALL_DIR%\logs\localization_dependencies_install.log
-pause
+rem Pause is handled by the outer entrypoint after mutex release.
 exit /b 1
 
 :gitmissing
 echo Git for Windows is required to install the upstream LightGlue package.
 echo Install Git, then rerun this script. Base SIFT localization remains available.
-pause
+rem Pause is handled by the outer entrypoint after mutex release.
 exit /b 1
