@@ -1149,8 +1149,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                     "phase": item.get("phase"), "message": item.get("message"), "progress": progress,
                     "error": error, "updated_at": item.get("updated_at")}
         if name == "list_detections":
-            job = store.get_job(str(arguments.get("job_id", "")))
-            if not job or job.get("kind") != "inference" or not job.get("run_id"):
+            job = store.get_raw_job_result(str(arguments.get("job_id", "")))
+            if not job or job.get("kind") != "inference" or job.get("status") != "completed" or not job.get("run_id"):
                 raise ValueError("Completed inference job not found.")
             limit = min(100, max(1, int(arguments.get("limit", 100))))
             cursor = arguments.get("cursor")
