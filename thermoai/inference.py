@@ -15,7 +15,7 @@ import logging
 import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from .ingest import IngestError, inspect_asset
+from .ingest import IngestError, inspect_asset, _validated_window
 from .manifest import new_manifest
 from .obb import (
     OBBDetection,
@@ -362,15 +362,17 @@ def _open_asset_window_reader(asset: Path, info, *, model_profile=None):
                 raise InferenceError("Raster dimensions changed after asset inspection.")
             if info.transform is not None and tuple(ds.transform)[:6] != tuple(info.transform):
                 raise InferenceError("Raster geotransform changed after asset inspection.")
-            if (ds.crs.to_string() if ds.crs else None) != info.crs:
+            from rasterio.crs import CRS
+            expected_crs = CRS.from_user_input(info.crs_wkt or info.crs) if (info.crs_wkt or info.crs) else None
+            if ds.crs != expected_crs:
                 raise InferenceError("Raster CRS changed after asset inspection.")
             if model_profile is not None and (
                 not indexes or any(index < 1 or index > ds.count for index in indexes)
             ):
                 raise InferenceError("Raster does not contain the ONNX model's declared input bands.")
             def read_window(x_off: int, y_off: int, width: int, height: int):
-                if (x_off < 0 or y_off < 0 or width < 1 or height < 1
-                        or x_off + width > ds.width or y_off + height > ds.height):
+                x_off, y_off, width, height = _validated_window(x_off, y_off, width, height)
+                if x_off + width > ds.width or y_off + height > ds.height:
                     raise InferenceError("Requested inference window is outside the raster bounds.")
                 win = Window(x_off, y_off, width, height)
                 dataset_valid = ds.dataset_mask(window=win) > 0
