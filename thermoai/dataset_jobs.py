@@ -116,7 +116,7 @@ class DatasetJobService:
                 raise
         return {"job_id": job_id, "project_id": project["id"], "kind": "dataset",
                 "status": "queued", "message": "Make Data queued.",
-                "status_url": f"/api/v1/jobs/{job_id}"}
+                "status_url": f"/api/v1/jobs/{job_id}/status"}
 
     def _run(self, job_id: str, payload: dict[str, Any], folder: bool,
              owner_metadata: dict[str, Any]) -> None:
@@ -197,7 +197,7 @@ class DatasetJobService:
                                   result=result)
         except DatasetBuildCancelled:
             self.store.update_job(job_id, status="cancelled", phase="cancelled",
-                                  message="Make Data cancelled; unpublished staging removed.")
+                                  message="Make Data cancelled; unfinished staging removed. Completed site datasets remain.")
         except Exception as exc:
             logging.getLogger(__name__).exception("Make Data job %s failed", job_id)
             self.store.update_job(job_id, status="failed", phase="failed",
