@@ -480,3 +480,6 @@ R1 API modularization is deferred by user direction. F01 authenticated image/dow
 
 ### R11/R12 connected-source checkpoint
 1be7a10: revalidate index directories, retry failed metadata, persist unexpected traversal failure. 374b024: remove generated backup download after response. eb7a35b: fence superseded scan publication and root failure updates. Inspected index service and routes, store recovery/backup, maintenance routes and backup retention helper inventory. Remaining source gaps: scan publication failure reporting, cross-process admission, POSIX case-sensitive root key migration, training metadata/history and retention reconciliation. Tenant isolation deferred; no runtime tests performed. R11/R12 remain partial.
+
+### User-directed R11/R12 scope closure
+Remaining POSIX case-sensitive root-key migration, stronger cross-process indexing admission, publication-failure status recovery, and further training metadata/job-history/retention reconciliation are explicitly deferred by user direction. Tenant isolation remains deferred. R11/R12 are closed for the current implementation scope, with these exceptions recorded as deferred, not fixed or verified. Existing implementations and commits 1be7a10, 374b024, eb7a35b retained. Runtime acceptance remains C15; no tests run. R1 remains deferred.
