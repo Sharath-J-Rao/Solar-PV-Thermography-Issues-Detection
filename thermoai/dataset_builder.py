@@ -19,6 +19,7 @@ from shapely.geometry import Polygon, box, shape
 from shapely.strtree import STRtree
 
 from .dataset_control import DatasetBuildCancelled
+from .filesystem import is_link_or_reparse_point
 from .geo import GeoError
 from .georeference import write_png_georeference
 from .ingest import IngestError, inspect_asset
@@ -997,7 +998,7 @@ def discover_orthomosaic_geojson_pairs(source_root: str | Path, *,
                 resolved_child = child.resolve(strict=True)
             except OSError:
                 continue
-            if child.is_symlink() or resolved_child.is_symlink():
+            if is_link_or_reparse_point(child) or is_link_or_reparse_point(resolved_child):
                 continue
             if excluded is not None and (resolved_child == excluded or excluded in resolved_child.parents):
                 continue
@@ -1008,10 +1009,10 @@ def discover_orthomosaic_geojson_pairs(source_root: str | Path, *,
 
         tif_files = sorted((folder / name for name in filenames
                             if Path(name).suffix.casefold() in _RASTER_SUFFIXES
-                            and not (folder / name).is_symlink()), key=lambda p: p.name.casefold())
+                            and not is_link_or_reparse_point(folder / name)), key=lambda p: p.name.casefold())
         json_files = sorted((folder / name for name in filenames
                              if Path(name).suffix.casefold() in _JSON_SUFFIXES
-                             and not (folder / name).is_symlink()), key=lambda p: p.name.casefold())
+                             and not is_link_or_reparse_point(folder / name)), key=lambda p: p.name.casefold())
         geojson_files = [path for path in json_files if _is_issue_geojson(path)]
         if not tif_files and not geojson_files:
             continue
