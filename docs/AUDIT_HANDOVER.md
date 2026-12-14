@@ -823,3 +823,7 @@ Three-component versions accepted by source installer; all seven batch entrypoin
 - Preserve application 2.9.2 version string, 41-class taxonomy, model/training data, permanent application folder and all existing features.
 
 - Python 3.10 CI exposed an additional startup dependency regression: `filelock>=4.3,<5` excludes 3.10. Requirements now select `filelock>=3.32.7,<4` on 3.10 and `filelock>=4.3,<5` on 3.11+, and runtime marker advanced to 8. Confirmed by the Python 3.10 install failure log, not inferred from version syntax alone. Fresh post-fix CI still required.
+
+
+### V2.9.3
+Patch increment for Python 3.10 startup fixes and optional component CI coverage. Windows and GPU acceptance pending.

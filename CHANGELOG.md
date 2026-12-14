@@ -1,3 +1,7 @@
+## V2.9.3 — Python 3.10 startup compatibility
+
+Restored Python 3.10 startup and expanded optional component CI. Windows and GPU acceptance pending.
+
 # Changelog
 
 ## 2.1.10.69.4
