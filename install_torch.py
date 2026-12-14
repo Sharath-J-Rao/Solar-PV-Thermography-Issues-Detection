@@ -38,7 +38,7 @@ def detect_driver() -> str | None:
 def install(channel: str, log_path: Path) -> int:
     index = "cpu" if channel == "cpu" else channel
     command = [
-        sys.executable, "-m", "pip", "install", "--force-reinstall", f"torch=={TORCH_VERSION}",
+        sys.executable, "-m", "pip", "install", "--no-deps", f"torch=={TORCH_VERSION}",
         "--index-url", f"https://download.pytorch.org/whl/{index}", "--disable-pip-version-check",
         "--no-input", "--progress-bar", "on", "--log", str(log_path),
     ]
@@ -47,7 +47,10 @@ def install(channel: str, log_path: Path) -> int:
         Path(cache_dir).mkdir(parents=True, exist_ok=True)
         command.extend(["--cache-dir", cache_dir])
     print(f"Installing the {channel.upper()} PyTorch wheel from the official PyTorch wheel index.")
-    return subprocess.run(command, check=False).returncode
+    # Resolve shared dependencies from PyPI, not the hardware wheel index.
+    dependencies = [sys.executable, "-m", "pip", "install", "filelock>=3.32.7,<4; python_version < '3.11'", "filelock>=4.3,<5; python_version >= '3.11'", "sympy>=1.13.3", "setuptools>=77.0.3", "fsspec>=0.8.5", "jinja2>=3.1.6", "networkx>=2.5.1", "typing-extensions>=4.10.0", "--index-url", "https://pypi.org/simple", "--no-input", "--log", str(log_path)]
+    code = subprocess.run(dependencies, check=False).returncode
+    return code or subprocess.run(command, check=False).returncode
 
 
 def verify(channel: str) -> bool:

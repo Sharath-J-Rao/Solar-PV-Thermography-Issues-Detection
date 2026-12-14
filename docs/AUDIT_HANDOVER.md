@@ -827,3 +827,6 @@ Three-component versions accepted by source installer; all seven batch entrypoin
 
 ### V2.9.3
 Patch increment for Python 3.10 startup fixes and optional component CI coverage. Windows and GPU acceptance pending.
+
+
+V2.9.3 startup hotfix: corrected dataset_builder version marker; isolated PyTorch hardware wheel installation from shared dependency resolution on PyPI. User Windows retest pending.
