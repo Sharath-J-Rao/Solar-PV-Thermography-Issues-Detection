@@ -116,10 +116,16 @@ button,input,select,textarea{font:inherit;color:inherit}
 /* ---------- workspace shell ---------- */
 #workspaceShell{display:flex;min-height:0;min-width:0;overflow:hidden}
 #stage{flex:1;min-width:0;min-height:0;position:relative}
-#vlmReviewPanel{width:clamp(340px,28vw,450px);flex:none;border-left:1px solid var(--line);background:var(--panel);display:flex;flex-direction:column;padding:10px;overflow:auto;min-height:0}
-#vlmReviewPanel .cardx{display:flex;flex-direction:column;flex:1;min-height:0;margin:0;padding:12px}
-#vlmReviewPanel .ai-transcript{flex:1;min-height:180px;max-height:none}
-@media(max-width:960px){#vlmReviewPanel{position:fixed;right:0;top:48px;bottom:26px;z-index:40;width:min(92vw,420px);box-shadow:var(--shadow)}}
+#vlmReviewPanel{width:clamp(300px,24vw,370px);flex:none;border-left:1px solid var(--line);background:var(--panel);display:flex;flex-direction:column;min-height:0;overflow:hidden}
+.vlm-head{display:flex;align-items:center;gap:6px;height:40px;padding:0 10px;border-bottom:1px solid var(--line);flex:none;white-space:nowrap}
+.vlm-head h2{margin:0;font-size:13px;font-weight:700;letter-spacing:.02em}
+.vlm-head .ai-status{font-size:11px;max-width:110px;overflow:hidden;text-overflow:ellipsis}
+.vlm-body{display:flex;flex-direction:column;flex:1;min-height:0}
+#vlmReviewPanel .ai-transcript{flex:1;min-height:140px;max-height:none;border:0;border-top:1px solid var(--line);border-bottom:1px solid var(--line);border-radius:0;padding:10px;background:var(--deep)}
+.vlm-foot{padding:8px 10px;display:flex;flex-direction:column;gap:6px;flex:none;background:var(--panel)}
+.vlm-foot .ai-compose{margin:0;align-items:flex-end}
+.vlm-foot textarea{min-height:38px;max-height:96px;resize:vertical}
+@media(max-width:960px){#vlmReviewPanel{position:fixed;right:0;top:48px;bottom:26px;z-index:40;width:min(92vw,370px);box-shadow:var(--shadow)}}
 .ws{display:none;height:100%;min-height:0;flex-direction:column}
 .ws.active{display:flex}
 .layout{flex:1;min-height:0;display:grid;grid-template-columns:var(--lw,264px) minmax(0,1fr) var(--rw,322px)}
@@ -706,11 +712,7 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
        <details><summary>Active jobs</summary><div id="gpuQueueJobs" aria-label="Current accelerator jobs" style="max-height:165px;overflow:auto"></div></details>
      </div>
    </div>
-  <div class="subtabs" role="tablist" aria-label="Detection review views" style="padding:8px 10px 0;margin:0">
-    <button class="subtab" id="detStandardTab" role="tab" aria-selected="true" onclick="showDetectionSubtab('standard')">Detection Review</button>
-    <button class="subtab" id="detVlmTab" role="tab" aria-selected="false" onclick="showDetectionSubtab('vlm')">VLM Review <span id="vlmBadge" class="badge"></span></button>
-  </div>
-  <div id="vlmAutoPrompt" class="banner warn" hidden style="margin:8px 10px" aria-live="polite">
+  <div id="vlmAutoPrompt" class="banner warn" hidden style="margin:6px 10px" aria-live="polite">
     <div class="row"><span id="vlmAutoPromptText" style="flex:1">Repeated issue patterns found.</span>
       <button class="btn primary sm" type="button" onclick="startVLMPatternReview()">Compare issue patterns with VLM</button></div>
   </div>
@@ -993,25 +995,33 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
 </section>
 
 </div>
-<aside id="vlmReviewPanel" class="page-in" hidden aria-label="Interactive VLM Review Sidebar">
-  <div class="cardx">
-    <div class="row" style="gap:6px;flex-wrap:wrap"><h2 style="margin:0">VLM Sidebar</h2><span id="vlmJobBadge" class="ai-status">No run</span><span class="grow"></span><button class="btn sm" id="btnVlmTestConn" type="button" onclick="testVLMConnection('vlmConnStatus', 'vlm')">Test VLM</button><button class="btn sm" type="button" onclick="showTab('settings')" title="Configure dedicated VLM provider">VLM settings</button><button class="btn sm" type="button" onclick="toggleVLMSidebar(false)" title="Close VLM sidebar">Hide</button></div>
-    <div id="vlmConnStatus" class="hint" aria-live="polite" style="margin:4px 0"></div>
-    <div id="vlmFocusedCard" class="row" style="gap:10px;align-items:center;margin:8px 0;padding:8px;border:1px solid var(--line);border-radius:8px;background:var(--bg)">
-      <img id="vlmFocusedCrop" alt="Selected detection crop" hidden style="width:84px;height:84px;object-fit:contain;border-radius:6px;border:1px solid var(--line);background:#000" />
-      <div style="flex:1;min-width:140px">
-        <div id="vlmFocusedTitle" style="font-weight:600">No issue selected</div>
-        <div id="vlmFocusedMeta" class="hint" style="margin:2px 0 0">Click any box or row in Detect &amp; Review to load its 20%-padded thermal crop here.</div>
+<aside id="vlmReviewPanel" hidden aria-label="Interactive VLM Review Sidebar">
+  <div class="vlm-head">
+    <h2>VLM Review</h2>
+    <span id="vlmJobBadge" class="ai-status">No run</span>
+    <span class="grow"></span>
+    <button class="btn sm ghost" id="btnVlmTestConn" type="button" onclick="testVLMConnection('vlmConnStatus', 'vlm')" title="Test dedicated VLM connection">Test</button>
+    <button class="btn icon sm ghost" type="button" onclick="showTab('settings')" title="VLM settings" aria-label="VLM settings"><svg class="ic"><use href="#i-gear"/></svg></button>
+    <button class="btn icon sm ghost" type="button" onclick="toggleVLMSidebar(false)" title="Close VLM sidebar" aria-label="Close VLM sidebar">✕</button>
+  </div>
+  <div id="vlmConnStatus" class="hint" aria-live="polite" style="padding:4px 10px;margin:0;border-bottom:1px solid var(--line)" hidden></div>
+  <div class="vlm-body">
+    <div id="vlmFocusedCard" class="row" style="gap:8px;align-items:center;margin:8px 10px;padding:8px;border:1px solid var(--line);border-radius:8px;background:var(--bg);flex:none">
+      <img id="vlmFocusedCrop" alt="Selected detection crop" hidden style="width:64px;height:64px;object-fit:contain;border-radius:6px;border:1px solid var(--line);background:#000;flex:none" />
+      <div style="flex:1;min-width:0">
+        <div id="vlmFocusedTitle" style="font-weight:600;font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">No issue selected</div>
+        <div id="vlmFocusedMeta" class="hint" style="margin:2px 0 0;font-size:11.5px;line-height:1.3">Click any issue in Detect &amp; Review to load its 20%-padded thermal crop.</div>
       </div>
       <button class="btn primary sm" id="btnVlmAnalyzeFocused" type="button" onclick="analyzeFocusedDetectionWithVLM()" disabled>Analyze</button>
     </div>
-    <p class="hint" style="margin:0 0 6px">Linked to the active window. Ask about the focused issue or compare thermal patterns across the run.</p>
     <div id="vlmTranscript" class="ai-transcript" role="log" aria-live="polite" aria-label="VLM review conversation">
       <div class="ai-msg assistant">Click any detection in Detect &amp; Review to load its crop here, or ask a question about the active workspace.</div>
     </div>
-    <div class="ai-compose"><textarea id="vlmChatInput" rows="2" maxlength="1500" placeholder="Ask about the focused issue or describe a pattern…" aria-label="Instructions for VLM review"></textarea>
-      <button class="btn primary" id="btnVlmSend" type="button" onclick="sendVLMChat()">Send to VLM</button></div>
-    <div id="vlmStatus" class="ai-disclosure" aria-live="polite">No VLM review requested yet.</div>
+    <div class="vlm-foot">
+      <div class="ai-compose"><textarea id="vlmChatInput" rows="2" maxlength="1500" placeholder="Ask about the focused issue or pattern…" aria-label="Instructions for VLM review"></textarea>
+        <button class="btn primary sm" id="btnVlmSend" type="button" onclick="sendVLMChat()">Send</button></div>
+      <div id="vlmStatus" class="ai-disclosure" aria-live="polite" style="margin:0">Linked to active window.</div>
+    </div>
   </div>
 </aside>
 </div>
@@ -4326,7 +4336,7 @@ async function restoreApplicationBackup(file) {
 }
 async function testVLMConnection(targetId = 'vlmConnStatus', targetKind = 'vlm') {
   const target = $(targetId);
-  if (target) target.textContent = 'Testing ' + (targetKind === 'copilot' ? 'AI Co-Pilot' : 'VLM') + ' provider connection…';
+  if (target) { target.hidden = false; target.textContent = 'Testing ' + (targetKind === 'copilot' ? 'AI Co-Pilot' : 'VLM') + ' provider connection…'; }
   try {
     const res = await post('/api/v1/train/ai/test', {target: targetKind});
     const sourceNote = res.source === 'copilot_fallback' ? ' [using AI Co-Pilot fallback]' : '';
@@ -4903,7 +4913,7 @@ function updateVlmFocusedIssue(d = selDet()) {
   if (!titleEl || !metaEl || !imgEl || !btnEl) return;
   if (!d || !D.jobId) {
     titleEl.textContent = 'No issue selected';
-    metaEl.textContent = 'Click any box or row in the Detection Review window above to load its 20%-padded thermal crop and link it to VLM Review.';
+    metaEl.textContent = 'Click any issue in Detect & Review to load its 20%-padded thermal crop.';
     imgEl.hidden = true;
     imgEl.removeAttribute('src');
     btnEl.disabled = true;
