@@ -590,6 +590,21 @@ class SolarPVMCPService:
             raise MCPServiceError("Invalid review mutation response.")
         return _sanitize_mcp_value(result)
 
+    def batch_review_detections(self, job_id: str, conversation_id: str, proposal_id: str,
+                                changes: list[dict[str, Any]], *, confirmed: bool) -> dict[str, Any]:
+        """Apply a bounded set of previously proposed VLM corrections."""
+        if confirmed is not True:
+            raise PermissionError("Batch review requires explicit approval.")
+        payload = {"confirmed": True, "job_id": _safe_id(job_id, "job_id"),
+                   "conversation_id": _safe_id(conversation_id, "conversation_id"),
+                   "proposal_id": _safe_id(proposal_id, "proposal_id"), "changes": changes}
+        result = self.client.request("POST", "/api/v1/train/ai/review/batch",
+                                     payload=payload, tool="batch_reclassify_detections",
+                                     resource_id=job_id, sensitive=True)
+        if not isinstance(result, dict):
+            raise MCPServiceError("Invalid batch review response.")
+        return _sanitize_mcp_value(result)
+
     def copilot_chat(self, message: str, *, conversation_id: str | None = None) -> dict[str, Any]:
         """Send one user turn to the API Co-Pilot; all mutations remain staged for approval."""
         message = _bounded_text(message, "message", 2000)
@@ -952,6 +967,34 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
     def solarpv_get_inference_summary(job_id: str) -> dict[str, Any]:
         """Read a compact inference result summary without detections or imagery."""
         return service.get_inference_summary(job_id)
+
+    @server.tool()
+    async def solarpv_batch_reclassify_detections(ctx: Context, job_id: str, conversation_id: str,
+                                                 proposal_id: str, changes: list[dict[str, Any]]) -> dict[str, Any]:
+        """Apply selected VLM-proposed corrections only after explicit approval."""
+        job_id = _safe_id(job_id, "job_id")
+        _safe_id(conversation_id, "conversation_id")
+        _safe_id(proposal_id, "proposal_id")
+        if not 1 <= len(changes) <= 100:
+            raise ValueError("Select 1–100 proposed changes.")
+        seen = set()
+        counts: dict[tuple[int, int], int] = {}
+        for item in changes:
+            if set(item) != {"detection_id", "class_index", "expected_class_index"}:
+                raise ValueError("Invalid batch change.")
+            identifier = _safe_id(item["detection_id"], "detection_id")
+            if identifier in seen:
+                raise ValueError("Duplicate detection ID.")
+            seen.add(identifier)
+            source, target = item["expected_class_index"], item["class_index"]
+            if any(type(value) is not int or not 0 <= value <= 40 for value in (source, target)):
+                raise ValueError("Invalid canonical class index.")
+            counts[(source, target)] = counts.get((source, target), 0) + 1
+        summary = "; ".join(f"{source} to {target}: {count}" for (source, target), count in sorted(counts.items()))
+        if not await _approved(ctx, f"Apply {len(changes)} VLM-proposed corrections to job {job_id}, proposal {proposal_id}? Model class transitions: {summary}"):
+            _record_declined("batch_reclassify_detections", job_id)
+            return {"status": "cancelled"}
+        return service.batch_review_detections(job_id, conversation_id, proposal_id, changes, confirmed=True)
 
     @server.tool()
     async def solarpv_reclassify_detection(ctx: Context, job_id: str, detection_id: str,
