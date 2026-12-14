@@ -124,3 +124,8 @@ Supersedes previous R13 exclusion: user requires Geo-NMS and ground-coordinate d
 
 ### 2026-12-14 — Legacy 27-item matrix current-source reconciliation
 See docs/ROADMAP_27_CURRENT_RECONCILIATION.md for all 27 statuses and the scope exclusions. New commits: c5e091f (run-scoped native CRS/WGS84 coordinate lookup), 014a4e3/2603ba0 (XYZ layer controls and filter sync), abd7bd0 (Co-Pilot active-job isolation, 12 concurrent tile fetches), 44e77ee (dynamic 128–256 decoded tile cache and spreadsheet-safe review CSV), 5087a78/fad2cca (hosted data-root checks on image and tile/coordinate routes), 35d3cfc/4571c4b (regression tests), a4043e2 (overlay layout), 5f6cba9 (raster errors), and prior f412f78 (MCP approved experiment comparison). Current source status is distinct from runtime acceptance; the latest-head CI and real browser/GPU/site checks are not certified. R1, R8–10, extra R11/R12 refinements and non-required R13 features remain excluded/deferred.
+
+### Hosted 401 refresh follow-up
+- fe958c61df8081e30ebd449e9d142c9117258253: when an initial hosted request receives 401 with a cached token, invalidate only that attempted token before prompting so the cached token is not silently reused; parallel requests share the existing prompt.
+- b7ba264b0b9d628587f01e3ff49d569463f9475e: a rejected retry clears only the token it used, preserving a newer concurrently refreshed token.
+- Frontend JavaScript compiled with the function parser; isolated stale-token 401 retry was executed with a mocked fetch and verified the old token was removed before retry with the new token. Full browser and ASGI runtime acceptance remain C15.

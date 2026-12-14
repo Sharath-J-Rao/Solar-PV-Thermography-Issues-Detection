@@ -48,3 +48,8 @@ Status: **S** scope-closed with explicit exclusions; **P** partially implemented
 - R1 modularization is deferred; R8–R10 multi-host/cloud/tenant integrations are deferred; extra R11/R12 improvements deferred; R13 limited to ground Geo-NMS, other expansions not required. M-01 and M-02 explicitly excluded.
 - Static browser script parse was checked after frontend edits. Full browser automation, ASGI/FastAPI route-table, real Windows/Linux CUDA, Docker and site benchmarking are **not** certified by these source commits. Record them under C15.
 - CI for rapid push commits may be cancelled or pending; only a successful workflow on the final head can validate this snapshot. Do not equate a historical green workflow to current code.
+
+### Hosted 401 refresh follow-up
+- fe958c61df8081e30ebd449e9d142c9117258253: when an initial hosted request receives 401 with a cached token, invalidate only that attempted token before prompting so the cached token is not silently reused; parallel requests share the existing prompt.
+- b7ba264b0b9d628587f01e3ff49d569463f9475e: a rejected retry clears only the token it used, preserving a newer concurrently refreshed token.
+- Frontend JavaScript compiled with the function parser; isolated stale-token 401 retry was executed with a mocked fetch and verified the old token was removed before retry with the new token. Full browser and ASGI runtime acceptance remain C15.
