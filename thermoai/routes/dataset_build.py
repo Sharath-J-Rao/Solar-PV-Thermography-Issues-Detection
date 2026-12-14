@@ -18,6 +18,8 @@ def build_router(service: DatasetJobService | None = None) -> APIRouter:
         from ..dataset_builder import build_dataset_from_geojson
 
         try:
+            if service is not None:
+                service._validate_paths(request.model_dump(), folder=False)
             from ..module_types import module_type_folder_name
             technology_folder = module_type_folder_name(request.module_type)
             technology_output = Path(request.out_dir).expanduser() / technology_folder
@@ -45,6 +47,8 @@ def build_router(service: DatasetJobService | None = None) -> APIRouter:
         from ..dataset_builder import build_datasets_from_folder
 
         try:
+            if service is not None:
+                service._validate_paths(request.model_dump(), folder=True)
             return build_datasets_from_folder(
                 request.source_root, request.out_dir,
                 tile_width=request.tile_width, tile_height=request.tile_height,
