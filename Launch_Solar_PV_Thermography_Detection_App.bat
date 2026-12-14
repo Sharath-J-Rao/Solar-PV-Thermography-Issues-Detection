@@ -101,6 +101,9 @@ echo [4/6] Verifying application runtime dependencies...
 "%PYTHON%" -c "from importlib.metadata import distributions; names={d.metadata['Name'].lower() for d in distributions() if d.metadata['Name']}; providers=names.intersection({'onnxruntime','onnxruntime-gpu','onnxruntime-directml'}); print('ONNX distributions:',sorted(providers)); raise SystemExit(1 if len(providers)>1 else 0)"
 if errorlevel 1 goto :ortconflict
 if not exist "%RUNTIME_MARKER%" goto :install_runtime
+rem Validate installed package requirements against the current source, not only the marker.
+"%PYTHON%" -c "import tomllib,sys; from importlib.metadata import version; from packaging.requirements import Requirement; from pathlib import Path; p=tomllib.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))['project']; reqs=p['dependencies']+p['optional-dependencies']['raster']+p['optional-dependencies']['image']; rs=[Requirement(x) for x in reqs]; raise SystemExit(0 if all(r.specifier.contains(version(r.name),prereleases=True) for r in rs if not r.marker or r.marker.evaluate()) else 1)" "%APP_DIR%\pyproject.toml" >nul 2>nul
+if errorlevel 1 goto :install_runtime
 "%PYTHON%" -c "import fastapi,uvicorn,yaml,numpy,shapely,pyproj,rasterio,PIL,cv2,onnxruntime" >nul 2>nul
 if errorlevel 1 goto :install_runtime
 echo       Runtime dependencies are already installed; installation skipped.
