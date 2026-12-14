@@ -1517,6 +1517,29 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         except (ValueError, StoreError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    @app.post("/api/v1/train/ai/review/add")
+    def add_review_detection(request: dict[str, Any]) -> dict[str, Any]:
+        """Save an approved missed issue through the existing training feedback service."""
+        if request.get("confirmed") is not True:
+            raise HTTPException(status_code=400, detail="Explicit missed-issue approval is required.")
+        if set(request) - {"confirmed", "job_id", "asset_path", "class_index", "polygon", "notes"}:
+            raise HTTPException(status_code=422, detail="Unsupported missed-issue argument.")
+        index = request.get("class_index")
+        if type(index) is not int or not 0 <= index <= 40:
+            raise HTTPException(status_code=422, detail="Invalid canonical class index.")
+        for key, maximum in (("job_id", 128), ("asset_path", 4096)):
+            value = request.get(key)
+            if not isinstance(value, str) or not 1 <= len(value.strip()) <= maximum:
+                raise HTTPException(status_code=422, detail=f"Invalid {key}.")
+        notes = request.get("notes", "")
+        if not isinstance(notes, str) or len(notes) > 2000:
+            raise HTTPException(status_code=422, detail="Invalid review notes.")
+        try:
+            result = execute_copilot_action("add_detection", request)
+            return {"tool": "add_detection", "result": result}
+        except (ValueError, StoreError, OSError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @app.post("/api/v1/train/ai/review/mutate")
     def mutate_review_detection(request: dict[str, Any]) -> dict[str, Any]:
         """Apply an explicitly approved single-detection edit through the shared review service."""
