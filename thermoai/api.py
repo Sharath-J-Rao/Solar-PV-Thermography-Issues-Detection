@@ -240,12 +240,17 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
     ) if recover_jobs else 0
     # Temporary compatibility host while worker execution closures are being moved
     # into framework-independent application services. It does not build ASGI routes.
+    from .raster_cache import RasterCacheLifecycle
+    raster_cache = RasterCacheLifecycle()
+
     @asynccontextmanager
     async def app_lifespan(live_app):
         """Own application-level background worker cleanup using FastAPI lifespan."""
         try:
             yield
         finally:
+            import asyncio
+            await asyncio.to_thread(raster_cache.close)
             dataset_service = getattr(live_app.state, "dataset_job_service", None)
             if dataset_service is not None:
                 dataset_service.shutdown()
@@ -2472,7 +2477,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
     app.include_router(build_detection_metadata_router())
 
     from .routes.raster_preview import build_router as build_raster_preview_router
-    app.include_router(build_raster_preview_router(store=store))
+    app.include_router(build_raster_preview_router(store=store, raster_cache=raster_cache))
 
     def _raw_image_paths(folder_value: str | None) -> list[Path]:
         if not folder_value:
