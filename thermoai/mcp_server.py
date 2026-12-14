@@ -734,6 +734,29 @@ class SolarPVMCPService:
                 "rationale", "quality_warnings"))
         return result
 
+    def compare_ai_experiments(self, job_ids: list[str]) -> dict[str, Any]:
+        """Compare completed approved experiments through the existing validation API."""
+        ids = [_safe_id(value, "job_id") for value in job_ids]
+        if not 2 <= len(ids) <= 12 or len(set(ids)) != len(ids):
+            raise ValueError("Provide 2 to 12 unique training job IDs.")
+        payload = self.client.request(
+            "POST", "/api/v1/train/ai/experiments/compare",
+            payload={"job_ids": ids}, tool="compare_ai_experiments", sensitive=True,
+        )
+        if not isinstance(payload, dict):
+            raise MCPServiceError("Invalid experiment comparison response.")
+        def candidate(value):
+            result = _select(value, ("job_id", "run_id", "model_id", "validation_image_count"))
+            if isinstance(value, dict):
+                result["metrics"] = _metric_numbers(value.get("metrics"))
+            return result
+        return {
+            "status": payload.get("status"),
+            "ranking": [candidate(item) for item in payload.get("ranking", [])[:12]],
+            "recommended_candidate": candidate(payload.get("recommended_candidate")),
+            "deployment_allowed": False,
+        }
+
     def start_ai_recommended_training(self, recommendation_id: str, *, confirmed: bool) -> dict[str, Any]:
         recommendation_id = _safe_id(recommendation_id, "recommendation_id")
         if confirmed is not True:
@@ -1300,6 +1323,14 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
                   "imgsz_h": imgsz_h, "imgsz_w": imgsz_w}.items() if value is not None}
         return service.create_ai_training_recommendation(project_id=safe_project_id,
                                                          data_yaml=data_yaml, current_config=config)
+
+    @server.tool()
+    async def solarpv_compare_ai_experiments(ctx: Context, job_ids: list[str]) -> dict[str, Any]:
+        """Compare approved completed training runs; never deploy a model."""
+        if not await _approved(ctx, "Compare validation metrics and verified model artifacts for the selected training jobs?"):
+            _record_declined("compare_ai_experiments")
+            return {"status": "declined"}
+        return service.compare_ai_experiments(job_ids)
 
     @server.tool()
     async def solarpv_start_ai_recommended_training(ctx: Context, recommendation_id: str) -> dict[str, Any]:
