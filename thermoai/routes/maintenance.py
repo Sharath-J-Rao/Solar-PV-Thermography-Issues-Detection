@@ -29,7 +29,8 @@ def build_router(*, store: SQLiteStore, app_home: Path, backup_lock: Any, versio
             with backup_lock:
                 created = create_backup_file(store, app_home, destination)
             return FileResponse(created, media_type="application/zip", filename=filename,
-                                headers={"Cache-Control": "no-store"})
+                                headers={"Cache-Control": "no-store"},
+                                background=BackgroundTask(lambda: Path(created).unlink(missing_ok=True)))
         except BackupError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except (OSError, StoreError) as exc:
