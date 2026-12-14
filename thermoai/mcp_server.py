@@ -377,7 +377,7 @@ class SolarPVApiClient:
         if sensitive:
             self.audit.write(tool, "started", resource_id=resource_id)
         try:
-            with self._opener.open(request, timeout=self.timeout) as response:
+            with self._opener.open(request, timeout=max(self.timeout, 120.0) if method == "POST" and path == "/api/v1/train/ai/review/analyze" else self.timeout) as response:
                 status = int(response.status)
                 body = response.read(_MAX_RESPONSE_BYTES + 1)
             if len(body) > _MAX_RESPONSE_BYTES:
@@ -517,7 +517,10 @@ class SolarPVMCPService:
         result = _select(payload, ("id", "job_id", "project_id", "run_id", "kind", "status", "phase", "message", "created_at", "updated_at"))
         summary = payload.get("summary") if isinstance(payload, dict) else None
         if isinstance(summary, dict):
-            result["summary"] = _select(summary, ("detection_count", "asset_count", "class_counts", "review_counts"))
+            result["summary"] = _select(summary, ("detection_count", "asset_count"))
+            for key in ("class_counts", "review_counts"):
+                if isinstance(summary.get(key), dict):
+                    result["summary"][key] = _metric_numbers(summary[key])
         return result
 
     def list_detections(self, job_id: str, *, limit: int = 100,
