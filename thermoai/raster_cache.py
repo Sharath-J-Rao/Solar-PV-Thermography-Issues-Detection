@@ -30,10 +30,14 @@ class RasterCacheLifecycle:
                 raise RuntimeError("Raster cache is unavailable during shutdown")
             self._active += 1
         try:
-            dataset = get_thread_raster(path, _local=self._local)
+            # Register the cache before opening so failed opens remain tracked.
             with self._condition:
+                if not hasattr(self._local, "datasets"):
+                    self._local.datasets = OrderedDict()
+                    self._local.pid = self._pid
                 cache = self._local.datasets
                 self._caches[id(cache)] = cache
+            dataset = get_thread_raster(path, _local=self._local)
             yield dataset
         except Exception:
             # Release failed readers before decrementing active admission.
