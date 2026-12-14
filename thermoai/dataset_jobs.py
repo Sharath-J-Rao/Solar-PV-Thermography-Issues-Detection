@@ -74,6 +74,8 @@ class DatasetJobService:
 
     def start(self, request: MakeDatasetRequest | MakeDatasetFolderRequest, *, folder: bool) -> dict[str, Any]:
         """Atomically claim the local worker slot and persist the request before dispatch."""
+        if folder != isinstance(request, MakeDatasetFolderRequest):
+            raise ValueError("Make Data job mode and request type do not match.")
         if self._shutdown.is_set():
             raise DatasetJobBusy("Make Data worker is stopping.")
         payload = request.model_dump()
