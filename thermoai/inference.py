@@ -788,7 +788,17 @@ class InferencePipeline:
             # Each task owns a Rasterio/Pillow reader context; no dataset handle is
             # shared across threads. A four-batch queue overlaps decoding with GPU work.
             from concurrent.futures import ThreadPoolExecutor
-            batch_queue: queue.Queue = queue.Queue(maxsize=min(4, max(1, int(self.config.tile_prefetch_batches))))
+            # Bound prepared image buffers independently of model/GDAL memory.
+            channels = 3 if self.multiband_profile is None else len(self.multiband_profile[0])
+            bytes_per_channel = 1 if self.multiband_profile is None else 4
+            tile_bytes = self.config.tile_width * self.config.tile_height * channels * bytes_per_channel
+            buffer_budget = 256 * 1024 * 1024
+            # Reserve one batch for the consumer and one for the producer.
+            memory_batch_limit = max(1, buffer_budget // max(1, 3 * tile_bytes))
+            effective_batch_size = min(self.config.tile_batch_size, memory_batch_limit)
+            queue_limit = max(1, min(self.config.tile_prefetch_batches,
+                                     buffer_budget // max(1, effective_batch_size * tile_bytes) - 2))
+            batch_queue: queue.Queue = queue.Queue(maxsize=queue_limit)
             producer_stop = threading.Event()
             producer_done = object()
 
@@ -853,7 +863,7 @@ class InferencePipeline:
                     with ThreadPoolExecutor(max_workers=reader_count, thread_name_prefix="solar-tile-reader",
                                             initializer=initialize_reader) as readers:
                         while offset < len(windows) and not producer_stop.is_set():
-                            batch_size = max(1, min(self.config.tile_batch_size, self._adaptive_tile_batch_size))
+                            batch_size = max(1, min(effective_batch_size, self._adaptive_tile_batch_size))
                             batch_windows = windows[offset:offset + batch_size]
                             # Keep each worker on a deterministic subset and retain order
                             # when the chunk results are merged for inference.
