@@ -649,3 +649,8 @@ Commit ee8008364a8bf487965ac99d21bc385ed920c1cf streams job result fields from t
 - Committed 0dca5868b4d4269292ed65c8b78cab6c5c7c49ca: validation now checks generated PNG dimensions and format before Image.verify() in a single image-open context instead of opening every tile twice. Integrity checks and the error contract remain unchanged.
 - Manually inspected dataset-builder staging, image/label writing, pre-promotion validation and associated tiling/index call paths. No taxonomy, masks, model, paths or output formats changed. No new runtime tests executed. Continue auditing Make Data geometry preflight and repeated decode work. Section 7 remains open.
 - Incremental release label: SolarPV_v2.1.10.72. Archive validation is independent of the source commit.
+
+### Training audit A-series continuation
+- A10/A13: 7c8b23a2e43ad6568fbc0e7184965bedd0b52f65 — atomic run metadata publication, reuse initial metadata, remove redundant mkdir.
+- A11: 8ca45073b5c54d9ca5d981155f8326d7adf0d209 — cache validated group mask templates, copy per image to preserve mutation isolation. CPU optimization, not a claimed VRAM reduction.
+- A01–A05/A09 already addressed in inspected main source. A06–A08/A12/A14 remain open pending worker, pinned loader and database verification. No runtime tests executed in this pass.
