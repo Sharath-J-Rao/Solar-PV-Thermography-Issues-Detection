@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from .config import inference_display_name
 
-from contextlib import contextmanager, closing
+from contextlib import contextmanager, closing, nullcontext
 from pathlib import Path
 import hashlib
 import base64
@@ -1039,7 +1039,7 @@ class SQLiteStore:
 
     def register_dataset(self, project_id: str, name: str, path: str | Path, *,
                          taxonomy_profile: str = CURRENT_TAXONOMY_PROFILE,
-                         sha256: str | None = None, summary: dict[str, Any] | None = None) -> str:
+                         sha256: str | None = None, summary: dict[str, Any] | None = None, connection: sqlite3.Connection | None = None) -> str:
         """Register dataset metadata and a path; dataset files remain outside SQLite."""
         clean_name = str(name).strip() or Path(path).name or "Dataset"
         resolved = str(Path(path).expanduser().resolve())
@@ -1047,7 +1047,7 @@ class SQLiteStore:
             raise StoreError(f"Dataset path does not exist: {resolved}")
         digest = str(sha256 or "").strip() or (self._file_sha256(resolved) if Path(resolved).is_file() else None)
         now = _now()
-        with self.transaction() as conn:
+        with (nullcontext(connection) if connection is not None else self.transaction()) as conn:
             if conn.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone() is None:
                 raise StoreError(f"Unknown project: {project_id}")
             row = conn.execute("SELECT id FROM datasets WHERE project_id=? AND path=? ORDER BY created_at DESC LIMIT 1",
@@ -1063,14 +1063,14 @@ class SQLiteStore:
             return dataset_id
 
     def link_run_dataset(self, run_id: str, dataset_id: str, *, role: str = "training",
-                         metadata: dict[str, Any] | None = None) -> None:
+                         metadata: dict[str, Any] | None = None, connection: sqlite3.Connection | None = None) -> None:
         """Attach a dataset to a run with a validated, queryable lineage role."""
         allowed_roles = {"training", "validation", "source", "reviewed_missed_issues",
                          "negative_samples", "model_dataset"}
         if role not in allowed_roles:
             raise ValueError(f"Unsupported run/dataset lineage role: {role}")
         now = _now()
-        with self.transaction() as conn:
+        with (nullcontext(connection) if connection is not None else self.transaction()) as conn:
             run = conn.execute("SELECT project_id FROM runs WHERE id=?", (run_id,)).fetchone()
             dataset = conn.execute("SELECT project_id FROM datasets WHERE id=?", (dataset_id,)).fetchone()
             if run is None:
@@ -1090,7 +1090,7 @@ class SQLiteStore:
                                taxonomy_profile: str = CURRENT_TAXONOMY_PROFILE,
                                class_map_sha256: str | None = None, sha256: str | None = None,
                                metadata: dict[str, Any] | None = None,
-                               taxonomy_path: str | Path | None = None) -> str:
+                               taxonomy_path: str | Path | None = None, connection: sqlite3.Connection | None = None) -> str:
         """Register a model artifact using its verified file hash and stable lineage metadata."""
         resolved_path = Path(weights_path).expanduser().resolve(strict=True)
         if not resolved_path.is_file():
@@ -1129,7 +1129,7 @@ class SQLiteStore:
                 "classes": [dict(class_map.model_by_index[i]) for i in range(len(class_map.model_by_index))],
             }
         now = _now()
-        with self.transaction() as conn:
+        with (nullcontext(connection) if connection is not None else self.transaction()) as conn:
             if conn.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone() is None:
                 raise StoreError(f"Unknown project: {project_id}")
             if dataset_id and conn.execute(
@@ -1196,8 +1196,8 @@ class SQLiteStore:
             )
             return model_id
 
-    def link_run_model(self, run_id: str, model_id: str, *, output_path: str | Path | None = None) -> None:
-        with self.transaction() as conn:
+    def link_run_model(self, run_id: str, model_id: str, *, output_path: str | Path | None = None, connection: sqlite3.Connection | None = None) -> None:
+        with (nullcontext(connection) if connection is not None else self.transaction()) as conn:
             run = conn.execute("SELECT project_id FROM runs WHERE id=?", (run_id,)).fetchone()
             model = conn.execute("SELECT project_id FROM model_versions WHERE id=?", (model_id,)).fetchone()
             if run is None:
@@ -1230,7 +1230,7 @@ class SQLiteStore:
                             refs.append(str(cfg[key]))
         return refs
 
-    def list_project_records(self, project_id: str, record_type: str) -> list[dict[str, Any]]:
+    def list_project_records(self, project_id: str, record_type: str, *, connection: sqlite3.Connection | None = None) -> list[dict[str, Any]]:
         """List project datasets, model versions, jobs, runs or exports with decoded metadata."""
         table_columns = {
             "assets": ("assets", "metadata_json"),
@@ -1244,7 +1244,7 @@ class SQLiteStore:
         if record_type not in table_columns:
             raise ValueError(f"Unsupported project record type: {record_type}")
         table, json_column = table_columns[record_type]
-        with closing(self.connect()) as conn, conn:
+        with (nullcontext(connection) if connection is not None else closing(self.connect())) as conn:
             if conn.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone() is None:
                 raise StoreError(f"Unknown project: {project_id}")
             if record_type == "run_datasets":
@@ -1557,7 +1557,7 @@ class SQLiteStore:
             )
             return {"job_id": job_id, "status": row["status"], "progress": progress}
 
-    def update_job(self, job_id: str, *, dispatch_owner: str | None = None, **updates: Any) -> None:
+    def update_job(self, job_id: str, *, dispatch_owner: str | None = None, connection: sqlite3.Connection | None = None, **updates: Any) -> None:
         """Persist a valid job transition and append its lifecycle/progress event."""
         now = _now()
         allowed = {"status", "phase", "message", "progress", "result", "error"}
@@ -1566,7 +1566,7 @@ class SQLiteStore:
             raise ValueError(f"Unsupported job fields: {sorted(unknown)}")
         valid_statuses = {"queued", "running", "completed", "failed", "cancelled", "interrupted"}
         terminal_statuses = {"completed", "failed", "cancelled", "interrupted"}
-        with self.transaction() as conn:
+        with (nullcontext(connection) if connection is not None else self.transaction()) as conn:
             current = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
             if current is None:
                 raise StoreError(f"Unknown job: {job_id}")
