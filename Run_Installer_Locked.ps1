@@ -10,7 +10,9 @@ try {
     try { $owned = $mutex.WaitOne(0) }
     catch [System.Threading.AbandonedMutexException] { $owned = $true }
     if (-not $owned) {
-        Write-Host 'Another SolarPV installer or launcher is active. Close it before retrying.'
+        Write-Host 'SolarPV is running or another installation is in progress.'
+        Write-Host 'Close the SolarPV application and its launcher window, or wait for the other installer to finish.'
+        Write-Host 'The shared Python environment cannot safely be modified while in use.'
         exit 1
     }
     $env:SOLARPV_INSTALL_LOCK_HELD = '1'
