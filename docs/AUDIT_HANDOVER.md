@@ -821,3 +821,5 @@ Three-component versions accepted by source installer; all seven batch entrypoin
 - Python 3.10 TOML parsing uses tomli; Pillow uses 12.x on 3.10 and 13.x on 3.11+; explicit packaging dependency added. Bumped runtime dependency marker to 7 to trigger compatible dependency refresh without deleting any existing venv or project data.
 - Added Python 3.10 Ubuntu/Windows CI matrix jobs, retained 3.11/3.12 and added startup regression assertions. Full live Windows start and Python 3.10 CI acceptance must be confirmed from workflow results; code commits alone do not establish runtime success.
 - Preserve application 2.9.2 version string, 41-class taxonomy, model/training data, permanent application folder and all existing features.
+
+- Python 3.10 CI exposed an additional startup dependency regression: `filelock>=4.3,<5` excludes 3.10. Requirements now select `filelock>=3.32.7,<4` on 3.10 and `filelock>=4.3,<5` on 3.11+, and runtime marker advanced to 8. Confirmed by the Python 3.10 install failure log, not inferred from version syntax alone. Fresh post-fix CI still required.
