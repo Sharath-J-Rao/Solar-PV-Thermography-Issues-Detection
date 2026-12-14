@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import json
 import urllib.request
+import urllib.error
 import os
 import smtplib
 import sqlite3
@@ -76,7 +77,11 @@ def enqueue_failure(home: Path, job_id: str) -> str:
     return key
 
 
-class PartialDeliveryError(RuntimeError):
+class UncertainDeliveryError(RuntimeError):
+    """Provider may have accepted the message before connection loss."""
+
+
+class PartialDeliveryError(UncertainDeliveryError):
     """Some recipients accepted the message; automatic retry risks duplicates."""
 
 
@@ -105,9 +110,16 @@ def send(payload: bytes | None, job_id: str, key: str) -> None:
         class NoRedirect(urllib.request.HTTPRedirectHandler):
             def redirect_request(self, *args, **kwargs):
                 return None
-        with urllib.request.build_opener(NoRedirect()).open(request, timeout=20) as response:
-            if response.status != 202:
-                raise RuntimeError("Email API did not accept the message")
+        try:
+            with urllib.request.build_opener(NoRedirect()).open(request, timeout=20) as response:
+                if response.status != 202:
+                    raise UncertainDeliveryError("Unexpected provider response")
+        except urllib.error.HTTPError as exc:
+            if exc.code >= 500:
+                raise UncertainDeliveryError("Provider outcome unknown") from exc
+            raise
+        except OSError as exc:
+            raise UncertainDeliveryError("Provider outcome unknown") from exc
         return
     host = {"gmail": "smtp.gmail.com", "outlook": "smtp.office365.com"}.get(mode) or os.environ["SOLARPV_SMTP_HOST"]
     port = int(os.getenv("SOLARPV_SMTP_PORT", "465" if mode == "gmail" else "587"))
@@ -128,7 +140,10 @@ def send(payload: bytes | None, job_id: str, key: str) -> None:
             smtp.starttls(context=context)
         password = os.environ["SOLARPV_SMTP_PASSWORD"]
         smtp.login(os.environ["SOLARPV_SMTP_USER"], password.replace(" ", "") if mode == "gmail" else password)
-        refused = smtp.send_message(msg, to_addrs=list(dict.fromkeys(to + cc + bcc)))
+        try:
+            refused = smtp.send_message(msg, to_addrs=list(dict.fromkeys(to + cc + bcc)))
+        except (OSError, smtplib.SMTPServerDisconnected) as exc:
+            raise UncertainDeliveryError("SMTP outcome unknown") from exc
         if refused:
             raise PartialDeliveryError("Some recipients were refused")
 
@@ -149,7 +164,7 @@ def process_one(home: Path) -> None:
     except Exception as exc:
         # Never expose credentials or SMTP server response text.
         with connect(home) as db:
-            db.execute("UPDATE deliveries SET state=?,next_at=?,error=? WHERE id=?", ("uncertain" if isinstance(exc, PartialDeliveryError) else "failed" if attempts >= 4 else "queued", time.time()+min(3600,60*2**attempts), type(exc).__name__, key))
+            db.execute("UPDATE deliveries SET state=?,next_at=?,error=? WHERE id=?", ("uncertain" if isinstance(exc, UncertainDeliveryError) else "failed" if attempts >= 4 else "queued", time.time()+min(3600,60*2**attempts), type(exc).__name__, key))
     else:
         with connect(home) as db:
             db.execute("UPDATE deliveries SET state='sent',payload=NULL,error=NULL WHERE id=?", (key,))
