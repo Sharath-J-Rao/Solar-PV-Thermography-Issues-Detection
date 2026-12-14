@@ -846,19 +846,17 @@ def build_dataset_from_geojson(
     # A unique staging parent is on the same filesystem so folder promotion is atomic.
     staging_parent = output_parent / f".{final_dir.name}.{uuid4().hex}.building"
     # Reserve the output name across cooperating processes before building.
-    reservation = output_parent / f".{final_dir.name}.publish-lock"
+    from filelock import FileLock, Timeout
+    # OS-backed locks release on process exit; retain the lock file to avoid inode races.
+    reservation = FileLock(str(output_parent / f".{final_dir.name}.publish.lock"))
     staging_parent.mkdir(parents=False, exist_ok=False)
     promoted = False
     reserved = False
     try:
         try:
-            reservation.mkdir(exist_ok=False)
-        except FileExistsError as exc:
-            raise DatasetBuildError(
-                f"Dataset output is reserved by another build: {final_dir}. "
-                "If the previous process terminated unexpectedly, verify no build is active "
-                f"before removing the reservation directory: {reservation}"
-            ) from exc
+            reservation.acquire(timeout=0)
+        except Timeout as exc:
+            raise DatasetBuildError(f"Dataset output is reserved by another build: {final_dir}") from exc
         reserved = True
         if final_dir.exists():
             raise FileExistsError(f"Output folder already exists: {final_dir}")
@@ -913,7 +911,7 @@ def build_dataset_from_geojson(
         shutil.rmtree(staging_parent, ignore_errors=True)
         if reserved:
             try:
-                reservation.rmdir()
+                reservation.release()
             except OSError:
                 # Cleanup failure must not mask the build error or invalidate a published dataset.
                 logging.getLogger(__name__).warning(
