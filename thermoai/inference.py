@@ -651,14 +651,10 @@ def _map_tile_detection_to_parent(det: OBBDetection, win: TileWindow) -> OBBDete
     if _valid_polygon(points) is None:
         return None
     shifted = tuple((float(x) + win.x_off, float(y) + win.y_off) for x, y in points)
-    return OBBDetection(
-        polygon=shifted,
-        confidence=float(det.confidence),
-        class_index=int(det.class_index),
-        source_id=det.source_id or win.tile_id,
-        source_detection_id=det.source_detection_id,
-        source_detection_aliases=det.source_detection_aliases,
-    )
+    # Preserve all detector provenance (frame IDs, consensus, view weights and
+    # stitched identity) while changing only the tile-local polygon and source ID.
+    # Reconstructing an OBBDetection here silently dropped these fields.
+    return replace(det, polygon=shifted, source_id=det.source_id or win.tile_id)
 
 
 def apply_multiview_consensus(
