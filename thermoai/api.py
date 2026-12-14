@@ -38,7 +38,7 @@ from .training_models import TrainRequest
 from .schemas import (
     AICopilotActionRequest, AICopilotDeclineRequest, AITrainingChatRequest, AITrainingExperimentCompareRequest, AITrainingExperimentPlanRequest, AITrainingRecommendationRequest, AITrainingStartRequest,
     BrowseRequest, ChangeFolderRequest, CreateProjectRequest, CreateRunRequest,
-    DetectRequest, ExportExcludedHardNegativesRequest,
+    DetectRequest,
     GeoJSONAssetInput, GeoJSONDetectionInput, GeoJSONExportRequest,
     ModuleDimensionSet,
     MakeDatasetRequest, MakeDatasetFolderRequest,
@@ -766,47 +766,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         from .negative_samples import NegativeSampleStore
         return NegativeSampleStore(app_home / "negative_samples" / "negative_samples.json")
 
-    @app.post("/api/v1/train/negative-samples/export-excluded")
-    def export_excluded_hard_negatives(request: ExportExcludedHardNegativesRequest) -> dict[str, Any]:
-        """Create technology-separated crops from explicitly reviewer-excluded detections."""
-        try:
-            from .negative_samples import export_excluded_detection_crops
-            from .module_types import module_type_folder_name
-            selected_ids = list(dict.fromkeys(str(value).strip() for value in request.detection_ids if str(value).strip()))
-            if len(selected_ids) != len(request.detection_ids):
-                raise ValueError("Detection IDs must be non-empty and unique")
-            detections = store.list_detections_by_ids(request.run_id, selected_ids)
-            by_id = {str(item.get("id")): item for item in detections}
-            missing = [value for value in selected_ids if value not in by_id]
-            if missing:
-                raise HTTPException(status_code=404, detail=f"Unknown detection IDs in this run: {', '.join(missing[:10])}")
-            records = [by_id[value] for value in selected_ids]
-            not_excluded = [str(item.get("id")) for item in records if not item.get("excluded")]
-            if not_excluded:
-                raise HTTPException(status_code=409, detail="Only detections explicitly excluded by a reviewer can be exported as hard negatives")
-            technology_folder = module_type_folder_name(request.module_type)
-            output_root = reject_linked_path_components(
-                app_home, app_home / "negative_samples" / "hard_negatives" / technology_folder,
-                label="Hard-negative output folder",
-            )
-            output_root.mkdir(parents=True, exist_ok=True)
-            safe_run = re.sub(r"[^A-Za-z0-9_-]+", "_", request.run_id)[:64] or "run"
-            output_dir = reject_linked_path_components(
-                app_home, output_root / f"{safe_run}_{uuid.uuid4().hex[:8]}", label="Hard-negative batch folder"
-            )
-            result = export_excluded_detection_crops(
-                records, output_dir, run_id=request.run_id, module_type=request.module_type
-            )
-            result["training_data_path"] = f"Training Data/Datasets/{technology_folder}"
-            result["note"] = "Export is kept separate by PV technology and is not automatically added to another technology's training dataset."
-            return result
-        except HTTPException:
-            raise
-        except (StoreError, ValueError, OSError, RuntimeError) as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-
     from .routes.negative_samples import build_router as build_negative_samples_router
-    app.include_router(build_negative_samples_router(negative_sample_store=negative_sample_store))
+    app.include_router(build_negative_samples_router(negative_sample_store=negative_sample_store, store=store, app_home=app_home))
 
     if ai_copilot_enabled:
         from .routes.copilot_support import build_router as build_copilot_support_router
