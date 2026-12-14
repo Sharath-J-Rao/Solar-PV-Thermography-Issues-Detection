@@ -629,8 +629,9 @@ def decode_yolo26_obb_onnx_output(
         # Filter padded/zero-confidence rows in NumPy before converting survivors.
         finite_rows = np.isfinite(preds).all(axis=1)
         candidate_mask = finite_rows & (preds[:, 4] >= float(conf_thresh)) & (preds[:, 2] > 0) & (preds[:, 3] > 0)
-        candidate_mask &= np.abs(preds[:, 5] - np.rint(preds[:, 5])) <= 1e-3
-        candidate_mask &= (preds[:, 5] >= 0) & (preds[:, 5] < nc)
+        rounded_cls = np.rint(preds[:, 5])
+        candidate_mask &= np.abs(preds[:, 5] - rounded_cls) <= 1e-3
+        candidate_mask &= (rounded_cls >= 0) & (rounded_cls < nc)
         for row in preds[candidate_mask]:
             cx, cy, w, h, score, raw_cls, angle_rad = (float(value) for value in row)
             cls_id = int(round(raw_cls))

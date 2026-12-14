@@ -14,7 +14,7 @@ import tempfile
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from .filesystem import PathBoundaryError, resolve_within_root
 from .settings import FIELDS, SettingsError, resolve_training_workers, training_overrides
@@ -109,7 +109,7 @@ def execute_training_job(
     request = normalize_legacy_virtual_dataset_request(request)
     from .yolo26_obb import YOLO26OBBAdapter, YOLO26OBBConfig, YOLO26OBBError
     from .training import (TrainingDataError, read_run_metrics, prepare_virtual_dataset,
-                           infer_dataset_parent_from_prepared_summary, _safe_yaml_load, _class_names)
+                           _safe_yaml_load, _class_names)
     from .config import class_map_from_names, validate_class_names
 
     if not services.training_run_lock.acquire(blocking=False):
@@ -602,7 +602,7 @@ def execute_training_job(
         if saved["ResumeFromLast"]:
             candidates = [
                 item for item in runs_dir.iterdir()
-                if item.is_dir() and item.name.startswith(base_name)
+                if item.is_dir() and (item.name == base_name or item.name.startswith(f"{base_name}_"))
                 and (item / "weights" / "last.pt").is_file()
             ]
             if not candidates:
@@ -628,6 +628,7 @@ def execute_training_job(
             else "settings_fallback_checkpoint_args_unavailable"
         )
 
+        configured_seed = int(over.get("seed", 42))
         weights = None
         if resume_dir is not None:
             weights = resume_dir / "weights" / "last.pt"
@@ -642,7 +643,7 @@ def execute_training_job(
             variant=variant,
             imgsz=(request.imgsz_h, request.imgsz_w),
             rect=bool(saved["Rect"]),
-            seed=int(over.get("seed", 42)),
+            seed=configured_seed,
         )
         adapter = YOLO26OBBAdapter(
             cfg,
@@ -771,33 +772,7 @@ def execute_training_job(
             except Exception:
                 logging.exception("Could not persist training pause state %s for %s", state, training_job_id)
 
-        try:
-            with log_path.open("a", encoding="utf-8") as log_handle, redirect_stdout(log_handle), redirect_stderr(log_handle):
-                adapter.train(
-                    data_yaml,
-                    epochs=epochs,
-                    batch=batch,
-                    project=str(runs_dir),
-                    name=run_name,
-                    # run_name contains microseconds and run_dir is pre-created for live metadata.
-                    # exist_ok=True keeps Ultralytics writing to the exact directory polled by the API.
-                    exist_ok=True,
-                    **over,
-                    amp=bool(saved.get("AMP", False)),
-                    workers=effective_workers,
-                    cancel_file=worker_context.get("cancel_file"),
-                    pause_file=worker_context.get("pause_file"),
-                    on_pause_state=publish_training_pause_state,
-                )
-        finally:
-            root_logger.removeHandler(file_handler)
-            file_handler.close()
-
-        if log_path.is_file():
-            shutil.copy2(log_path, run_dir / "training.log")
-        cancel_file_value = worker_context.get("cancel_file")
-        cancellation_requested = bool(cancel_file_value and Path(cancel_file_value).is_file())
-        if cancellation_requested:
+        def _handle_cancellation() -> dict[str, Any]:
             ended_utc = datetime.now(timezone.utc).isoformat(timespec="seconds")
             try:
                 partial_metrics = read_run_metrics(run_dir)
@@ -808,29 +783,57 @@ def execute_training_job(
                                   "cancellation_requested": True, "partial_metrics_available": bool(partial_metrics)}
             _write_run_metadata(run_dir / "run_metadata.json", cancelled_metadata)
             dataset_record_path = request.dataset_parent or str(data_yaml)
-            dataset_id = store.register_dataset(
-                training_project["id"], Path(dataset_record_path).name or "Training dataset",
-                dataset_record_path, taxonomy_profile=dataset_class_map.profile,
-                summary={**dataset_summary, "class_count": len(dataset_class_map.model_by_index),
-                         "class_map_hash": dataset_class_map.hash, "split_strategy": split_strategy_used},
-            )
-            store.link_run_dataset(training_run_id, dataset_id, role="training",
-                                   metadata={"split_strategy": split_strategy_used,
-                                             "cancelled": True, "data_yaml": str(data_yaml)})
-            dataset_lineage = persist_training_dataset_lineage()
-            cancelled_result = {"status": "cancelled", "run_name": run_name,
-                                "run_dir": str(run_dir.resolve()), "dataset_id": dataset_id,
-                                "partial_metrics": partial_metrics, "cache_cleanup": cache_cleanup,
-                                "dataset_lineage": dataset_lineage,
-                                "cancellation_requested": True}
-            store.update_job(training_job_id, status="cancelled", phase="cancelled",
-                             message="Training stopped at a safe batch/epoch boundary.", result=cancelled_result)
+            with store.transaction():
+                dataset_id = store.register_dataset(
+                    training_project["id"], Path(dataset_record_path).name or "Training dataset",
+                    dataset_record_path, taxonomy_profile=dataset_class_map.profile,
+                    summary={**dataset_summary, "class_count": len(dataset_class_map.model_by_index),
+                             "class_map_hash": dataset_class_map.hash, "split_strategy": split_strategy_used},
+                )
+                store.link_run_dataset(training_run_id, dataset_id, role="training",
+                                       metadata={"split_strategy": split_strategy_used,
+                                                 "cancelled": True, "data_yaml": str(data_yaml)})
+                dataset_lineage = persist_training_dataset_lineage()
+                cancelled_result = {"status": "cancelled", "run_name": run_name,
+                                    "run_dir": str(run_dir.resolve()), "dataset_id": dataset_id,
+                                    "partial_metrics": partial_metrics, "cache_cleanup": cache_cleanup,
+                                    "dataset_lineage": dataset_lineage,
+                                    "cancellation_requested": True}
+                store.update_job(training_job_id, status="cancelled", phase="cancelled",
+                                 message="Training stopped at a safe batch/epoch boundary.", result=cancelled_result)
             update_training_snapshot(status="cancelled", run_name=run_name, run_dir=str(run_dir.resolve()),
                                      ended_utc=ended_utc, metrics=partial_metrics,
                                      cache_cleanup=cache_cleanup, error=None)
             return {**cancelled_result, "job_id": training_job_id, "run_id": training_run_id,
                     "project_id": training_project["id"], "started_utc": started_utc,
                     "ended_utc": ended_utc}
+
+        root_logger.removeHandler(file_handler)
+        file_handler.close()
+        with log_path.open("a", encoding="utf-8") as log_handle, redirect_stdout(log_handle), redirect_stderr(log_handle):
+            adapter.train(
+                data_yaml,
+                epochs=epochs,
+                batch=batch,
+                project=str(runs_dir),
+                name=run_name,
+                # run_name contains microseconds and run_dir is pre-created for live metadata.
+                # exist_ok=True keeps Ultralytics writing to the exact directory polled by the API.
+                exist_ok=True,
+                **over,
+                amp=bool(saved.get("AMP", False)),
+                workers=effective_workers,
+                cancel_file=worker_context.get("cancel_file"),
+                pause_file=worker_context.get("pause_file"),
+                on_pause_state=publish_training_pause_state,
+            )
+
+        if log_path.is_file():
+            shutil.copy2(log_path, run_dir / "training.log")
+        cancel_file_value = worker_context.get("cancel_file")
+        cancellation_requested = bool(cancel_file_value and Path(cancel_file_value).is_file())
+        if cancellation_requested:
+            return _handle_cancellation()
         trainer = getattr(adapter.model, "trainer", None)
         optimizer_object = getattr(trainer, "optimizer", None)
         # Ultralytics keeps args.optimizer as the requested value (often "auto").
@@ -941,6 +944,15 @@ def execute_training_job(
             "ended_utc": ended_utc,
         }
     except Exception as exc:
+        cancel_file_value = worker_context.get("cancel_file") if isinstance(worker_context, dict) else None
+        if (cancel_file_value and Path(cancel_file_value).is_file()
+                and initial_metadata is not None and run_dir is not None and data_yaml is not None):
+            try:
+                if log_path is not None and log_path.is_file():
+                    shutil.copy2(log_path, run_dir / "training.log")
+                return _handle_cancellation()
+            except Exception:
+                logging.exception("Could not finalize cancelled training job %s", training_job_id)
         cache_cleanup = cleanup_virtual_dataset_cache()
         if initial_metadata is not None and run_dir is not None:
             try:

@@ -6,7 +6,7 @@ import math
 from functools import lru_cache
 import numpy as np
 from pyproj import CRS, Transformer
-from shapely.geometry import Polygon, mapping
+from shapely.geometry import Polygon
 
 
 class GeoError(ValueError):

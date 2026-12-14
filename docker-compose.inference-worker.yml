@@ -22,6 +22,10 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    # The base image's HTTP healthcheck is for the API server, not this worker.
+    # Verify SQLite access and the independent worker heartbeat file.
     healthcheck:
-      disable: true
+      test: ["CMD", "python", "-m", "thermoai.inference_worker", "--database", "/data/app.sqlite3", "--healthcheck"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3

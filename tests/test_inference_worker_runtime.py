@@ -260,3 +260,58 @@ def test_independent_worker_poll_claims_job_and_stops_without_api(monkeypatch):
 def test_independent_worker_poll_rejects_busy_loop_interval():
     with pytest.raises(ValueError, match="polling interval"):
         inference_worker.poll_persisted_jobs(object(), poll_seconds=0)
+
+
+def test_worker_healthcheck_verifies_db_and_fresh_heartbeat(tmp_path):
+    from thermoai.store import SQLiteStore
+
+    db_path = tmp_path / "app.sqlite3"
+    SQLiteStore(db_path)
+    report = inference_worker.check_worker_health(db_path)
+    assert report["status"] == "healthy"
+    assert report["heartbeat"] == "not_present"
+
+    runtime = SimpleNamespace(state=SimpleNamespace(home_dir=tmp_path))
+    inference_worker._write_heartbeat(runtime, mode="poll_queue", state="idle")
+    live_report = inference_worker.check_worker_health(db_path)
+    assert live_report["status"] == "healthy"
+    assert live_report["heartbeat"]["mode"] == "poll_queue"
+    inference_worker._clear_heartbeat(runtime)
+
+
+def test_inference_worker_timeout_creates_cancel_marker_and_records_timeout(tmp_path, monkeypatch):
+    import time
+
+    from thermoai.store import SQLiteStore
+
+    db_path = tmp_path / "app.sqlite3"
+    store = SQLiteStore(db_path)
+    project = store.ensure_default_project()
+    store.create_job("job-timeout-1", project["id"], None, "inference", {"mode": "orthomosaic_only"})
+    store.update_job("job-timeout-1", status="running", phase="running")
+
+    monkeypatch.setenv("SOLARPV_INFERENCE_JOB_TIMEOUT_SECONDS", "0.1")
+    seen_cancel = {"triggered": False}
+
+    def slow_executor(job_id):
+        cancel_file = tmp_path / "cache" / "inference_workers" / f"{job_id}.cancel"
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if cancel_file.exists():
+                seen_cancel["triggered"] = True
+                return
+            time.sleep(0.02)
+
+    runtime = SimpleNamespace(
+        state=SimpleNamespace(
+            home_dir=tmp_path,
+            store=store,
+            execute_persisted_inference_job=slow_executor,
+        )
+    )
+    rc = inference_worker.execute_one_job(runtime, "job-timeout-1")
+    assert rc == 0
+    assert seen_cancel["triggered"] is True
+    job = store.get_job_status("job-timeout-1")
+    assert job["status"] == "cancelled"
+    assert job["phase"] == "timeout"

@@ -24,7 +24,7 @@ from . import __version__ as APP_VERSION
 from .filesystem import (copy_regular_file_verified, is_link_or_reparse_point, is_real_directory,
                          is_regular_nonsymlink_file, open_regular_file_verified,
                          reject_linked_path_components)
-from .store import SCHEMA_VERSION, SQLiteStore, StoreError
+from .store import SCHEMA_VERSION, SQLiteStore
 
 BACKUP_FORMAT = "solarpv-thermography-app-backup"
 BACKUP_VERSION = 1

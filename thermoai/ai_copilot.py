@@ -475,6 +475,7 @@ UI_CONTEXT_KEYS = (
     "active_tab", "weights_path", "module_type", "mode", "asset_path", "raw_folder_path",
     "calibration_path", "calibration_crs", "module_footprints_path", "conf", "iou",
     "dataset_parent", "use_module_dimensions", "multiple_module_dimensions", "module_dimensions_json",
+    "selected_detection_id", "selected_class_name", "selected_confidence", "selected_review_status",
 )
 _MODULE_TYPES = {"crystalline_silicon", "thin_film", "mixed", "other"}
 _MODES = {"orthomosaic_only", "orthomosaic_with_raw_fallback", "standalone_thermal_batch"}
@@ -510,7 +511,8 @@ def describe_ui_context(context: dict[str, str]) -> str:
                 "module_footprints_path", "dataset_parent"):
         if context.get(key):
             parts.append(f"{key.replace('_path', '')}: {name(context[key])}")
-    for key in ("module_type", "mode", "conf", "iou", "calibration_crs", "use_module_dimensions", "active_tab"):
+    for key in ("module_type", "mode", "conf", "iou", "calibration_crs", "use_module_dimensions", "active_tab",
+                "selected_detection_id", "selected_class_name", "selected_confidence", "selected_review_status"):
         if context.get(key):
             parts.append(f"{key}: {context[key][:60]}")
     return ("Operator's current UI selections (full paths are applied automatically by the server; "

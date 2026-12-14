@@ -2,16 +2,99 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
+import signal
+import sys
+import threading
+import uuid
 from pathlib import Path
 
 from thermoai.training_worker_service import TrainingWorkerContext, TrainingWorkerService
 
 
+def _check_training_worker_health(database_path: str) -> dict[str, str]:
+    from thermoai.store import SQLiteStore
+
+    db = Path(database_path).expanduser().resolve()
+    store = SQLiteStore(db)
+    with store.connect() as conn:
+        conn.execute("SELECT 1").fetchone()
+    return {"status": "ok", "database": str(db)}
+
+
+def _poll_training_queue(database_path: str, app_home_path: str, poll_seconds: float, stop_event: threading.Event) -> int:
+    from thermoai.diagnostics import configure_app_logging
+    from thermoai.settings import SettingsStore
+    from thermoai.store import SQLiteStore
+    from thermoai.training_job_runner import execute_training_job
+    from thermoai.training_models import TrainRequest
+    from thermoai.training_worker_services import TrainingWorkerServices
+
+    app_home = Path(app_home_path).expanduser().resolve()
+    os.environ["SOLARPV_HOME"] = str(app_home)
+    configure_app_logging(app_home)
+    db_path = Path(database_path).expanduser().resolve()
+    store = SQLiteStore(db_path)
+    settings = SettingsStore(app_home / "user_settings.json")
+    owner = f"training-worker:{uuid.uuid4().hex}"
+    interval = max(0.2, min(60.0, float(poll_seconds)))
+
+    while not stop_event.is_set():
+        job_id = store.claim_queued_worker_job("training", owner)
+        if not job_id:
+            stop_event.wait(interval)
+            continue
+        raw_job = store.get_raw_job_result(job_id) or {}
+        req_payload = raw_job.get("request") or {}
+        try:
+            train_req = TrainRequest.model_validate(req_payload)
+            ctx = TrainingWorkerContext(
+                job_id=job_id,
+                project_id=str(raw_job.get("project_id") or ""),
+                app_home=str(app_home),
+                database_path=str(db_path),
+                dispatch_owner=owner,
+                request=req_payload,
+            )
+            services = TrainingWorkerServices(context=ctx, app_home=app_home, store=store, settings=settings)
+            execute_training_job(train_req, services=services, http_exception_cls=RuntimeError)
+        except Exception as exc:
+            store.update_job(
+                job_id,
+                dispatch_owner=owner,
+                status="failed",
+                phase="failed",
+                message=f"Queued training job failed: {exc}",
+                error={"type": type(exc).__name__, "message": str(exc)},
+            )
+    return 0
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run one persisted Solar PV training job")
-    parser.add_argument("--context", required=True, help="Application-created JSON worker context")
+    parser = argparse.ArgumentParser(description="Run one persisted Solar PV training job or poll the queue")
+    parser.add_argument("--context", help="Application-created JSON worker context")
+    parser.add_argument("--database", default="app.sqlite3", help="SQLite database path for queue polling/healthcheck")
+    parser.add_argument("--app-home", default=".", help="Application home directory for queue polling")
+    parser.add_argument("--poll-queue", action="store_true", help="Poll and execute queued training jobs")
+    parser.add_argument("--poll-seconds", type=float, default=1.0, help="Queue polling interval (0.2-60s)")
+    parser.add_argument("--healthcheck", action="store_true", help="Verify training worker SQLite connectivity")
     args = parser.parse_args()
+    if args.healthcheck:
+        try:
+            print(json.dumps(_check_training_worker_health(args.database)))
+            return 0
+        except Exception as exc:
+            print(f"Training worker healthcheck failed: {exc}", file=sys.stderr)
+            return 1
+    if args.poll_queue:
+        stop = threading.Event()
+        if threading.current_thread() is threading.main_thread():
+            signal.signal(signal.SIGTERM, lambda _s, _f: stop.set())
+            signal.signal(signal.SIGINT, lambda _s, _f: stop.set())
+        return _poll_training_queue(args.database, args.app_home, args.poll_seconds, stop)
+    if not args.context:
+        parser.error("--context is required unless --poll-queue or --healthcheck is specified")
     context_path = Path(args.context).expanduser().absolute()
     context = TrainingWorkerContext.read_file(context_path)
     # Keep the un-resolved lexical path until the runtime can reject symlinks and

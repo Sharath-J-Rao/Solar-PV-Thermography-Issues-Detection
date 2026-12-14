@@ -187,7 +187,7 @@ def send(payload: bytes | None, job_id: str, key: str) -> None:
         # A failed QUIT after accepted DATA must not trigger another delivery.
         try:
             smtp.close()
-        except OSError:
+        except (OSError, smtplib.SMTPException):
             pass
 
 

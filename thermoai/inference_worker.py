@@ -2,9 +2,13 @@
 from __future__ import annotations
 
 import argparse
+import json
 import signal
+import tempfile
 import threading
+import time
 import uuid
+from datetime import datetime, timezone
 import logging
 import os
 import re
@@ -44,6 +48,126 @@ def _cleanup_cancel_path(cancel_path: Path) -> None:
         logging.warning("Could not remove inference cancellation marker %s", cancel_path, exc_info=True)
 
 
+def _write_cancel_marker(cancel_path: Path) -> None:
+    """Atomically create a regular, non-linked cancellation marker."""
+    from .filesystem import is_link_or_reparse_point
+
+    if is_link_or_reparse_point(cancel_path):
+        raise RuntimeError("Inference worker cancellation signal cannot be a link or reparse point.")
+    if cancel_path.exists():
+        return
+    flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0))
+    descriptor = os.open(str(cancel_path), flags, 0o600)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            descriptor = -1
+            stream.write(datetime.now(timezone.utc).isoformat(timespec="seconds"))
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+
+
+def _job_timeout_seconds() -> float:
+    raw = os.environ.get("SOLARPV_INFERENCE_JOB_TIMEOUT_SECONDS", "").strip()
+    if not raw:
+        return 0.0
+    try:
+        value = float(raw)
+        return value if value > 0 else 0.0
+    except ValueError:
+        return 0.0
+
+
+def _heartbeat_path(app_home: Path) -> Path:
+    from .filesystem import is_link_or_reparse_point, reject_linked_path_components
+
+    cache_root = app_home / "cache"
+    worker_directory = cache_root / "inference_workers"
+    if is_link_or_reparse_point(cache_root) or is_link_or_reparse_point(worker_directory):
+        raise RuntimeError("Inference worker heartbeat directory cannot be a link or reparse point.")
+    worker_directory.mkdir(parents=True, exist_ok=True)
+    reject_linked_path_components(app_home, worker_directory, label="Inference worker heartbeat directory")
+    heartbeat = worker_directory / "worker_heartbeat.json"
+    if is_link_or_reparse_point(heartbeat):
+        raise RuntimeError("Inference worker heartbeat file cannot be a link or reparse point.")
+    return heartbeat
+
+
+def _write_heartbeat(runtime: Any, *, mode: str, state: str, active_job_id: str | None = None) -> None:
+    from .store import process_identity_for_pid
+
+    home_dir = getattr(getattr(runtime, "state", None), "home_dir", None)
+    if not home_dir:
+        return
+    try:
+        target = _heartbeat_path(Path(home_dir))
+        payload = {
+            "pid": os.getpid(),
+            "process_identity": process_identity_for_pid(os.getpid()),
+            "mode": mode,
+            "state": state,
+            "active_job_id": active_job_id,
+            "monotonic": time.monotonic(),
+            "updated_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+        encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        descriptor, temp_name = tempfile.mkstemp(prefix=".heartbeat-", suffix=".tmp", dir=target.parent)
+        temp_path = Path(temp_name)
+        try:
+            with os.fdopen(descriptor, "wb") as stream:
+                descriptor = -1
+                stream.write(encoded)
+            os.replace(temp_path, target)
+        finally:
+            if descriptor >= 0:
+                os.close(descriptor)
+            temp_path.unlink(missing_ok=True)
+    except Exception:
+        logging.debug("Could not write inference worker heartbeat", exc_info=True)
+
+
+def _clear_heartbeat(runtime: Any) -> None:
+    from .filesystem import is_regular_nonsymlink_file
+
+    home_dir = getattr(getattr(runtime, "state", None), "home_dir", None)
+    if not home_dir:
+        return
+    try:
+        target = Path(home_dir) / "cache" / "inference_workers" / "worker_heartbeat.json"
+        if is_regular_nonsymlink_file(target):
+            target.unlink(missing_ok=True)
+    except OSError:
+        logging.debug("Could not remove inference worker heartbeat", exc_info=True)
+
+
+def check_worker_health(database_path: str | Path, *, max_age_seconds: float = 120.0) -> dict[str, Any]:
+    """Verify database connectivity and, when present, an active worker heartbeat."""
+    from .filesystem import open_regular_file_verified
+    from .store import SQLiteStore, process_identity_for_pid
+    from .worker_runtime import _resolve_worker_paths
+
+    app_home, resolved_db = _resolve_worker_paths(database_path)
+    store = SQLiteStore(resolved_db)
+    with store.connect() as conn:
+        conn.execute("SELECT 1").fetchone()
+    heartbeat_file = app_home / "cache" / "inference_workers" / "worker_heartbeat.json"
+    if not heartbeat_file.exists():
+        return {"status": "healthy", "database": "ok", "heartbeat": "not_present"}
+    with open_regular_file_verified(heartbeat_file) as stream:
+        record = json.loads(stream.read(8192).decode("utf-8"))
+    pid = int(record.get("pid") or 0)
+    expected_identity = str(record.get("process_identity") or "")
+    actual_identity = process_identity_for_pid(pid) if pid > 0 else None
+    if pid <= 0 or (expected_identity and actual_identity != expected_identity):
+        raise RuntimeError("Inference worker heartbeat process is no longer running.")
+    updated_raw = str(record.get("updated_utc") or "")
+    if updated_raw:
+        age = (datetime.now(timezone.utc) - datetime.fromisoformat(updated_raw)).total_seconds()
+        if age > max(10.0, float(max_age_seconds)):
+            raise RuntimeError(f"Inference worker heartbeat is stale ({age:.1f}s old).")
+    return {"status": "healthy", "database": "ok", "heartbeat": record}
+
+
 def execute_one_job(runtime: Any, job_id: str, dispatch_owner: str | None = None) -> int:
     """Execute one persisted job and leave the runtime/model cache available for reuse."""
     if not _JOB_ID_RE.fullmatch(str(job_id)):
@@ -51,6 +175,8 @@ def execute_one_job(runtime: Any, job_id: str, dispatch_owner: str | None = None
         return 2
 
     cancel_path: Path | None = None
+    timeout_timer: threading.Timer | None = None
+    timeout_triggered = threading.Event()
     store = runtime.state.store
     try:
         item = store.get_job(job_id)
@@ -62,6 +188,17 @@ def execute_one_job(runtime: Any, job_id: str, dispatch_owner: str | None = None
             logging.error("Dispatch owner does not match job %s", job_id)
             return 2
         cancel_path = _get_cancel_path(runtime, job_id)
+        timeout_seconds = _job_timeout_seconds()
+        if timeout_seconds > 0:
+            def _on_timeout() -> None:
+                timeout_triggered.set()
+                try:
+                    _write_cancel_marker(cancel_path)
+                except Exception:
+                    logging.warning("Could not write timeout cancel marker for job %s", job_id, exc_info=True)
+            timeout_timer = threading.Timer(timeout_seconds, _on_timeout)
+            timeout_timer.daemon = True
+            timeout_timer.start()
         executor = getattr(runtime.state, "execute_persisted_inference_job", None)
         if not callable(executor):
             raise RuntimeError("The headless runtime did not expose the inference execution handler.")
@@ -71,14 +208,18 @@ def execute_one_job(runtime: Any, job_id: str, dispatch_owner: str | None = None
         if latest and latest.get("status") in {"queued", "running"}:
             # A successful Python return without a terminal DB state is not a
             # successful job; persist a visible failure instead of leaving it stuck.
-            cancelling = latest.get("phase") == "cancelling"
+            cancelling = latest.get("phase") == "cancelling" or timeout_triggered.is_set()
             store.update_job(
                 job_id,
                 status="cancelled" if cancelling else "failed",
-                phase="cancelled" if cancelling else "worker_incomplete",
-                message=("Inference worker stopped after a cancellation request." if cancelling else
+                phase=("timeout" if timeout_triggered.is_set() else "cancelled" if cancelling else "worker_incomplete"),
+                message=(f"Inference job exceeded the {timeout_seconds:g}s timeout and was cancelled safely."
+                         if timeout_triggered.is_set() else
+                         "Inference worker stopped after a cancellation request." if cancelling else
                          "Inference execution returned without recording a terminal job state."),
-                error=None if cancelling else {"type": "WorkerIncomplete", "pid": os.getpid()},
+                error=({"type": "JobTimeout", "timeout_seconds": timeout_seconds, "pid": os.getpid()}
+                       if timeout_triggered.is_set() else
+                       None if cancelling else {"type": "WorkerIncomplete", "pid": os.getpid()}),
                 **({"dispatch_owner": dispatch_owner} if dispatch_owner else {}),
             )
             latest = store.get_job_status(job_id)
@@ -116,6 +257,8 @@ def execute_one_job(runtime: Any, job_id: str, dispatch_owner: str | None = None
             logging.exception("Could not persist inference worker failure for job %s", job_id)
         return 1
     finally:
+        if timeout_timer is not None:
+            timeout_timer.cancel()
         if cancel_path is not None:
             _cleanup_cancel_path(cancel_path)
 
@@ -195,6 +338,7 @@ def poll_persisted_jobs(runtime: Any, *, poll_seconds: float = 1.0,
     logging.info("Independent inference worker ready (pid=%s)", os.getpid())
     try:
         while not stop.is_set():
+            _write_heartbeat(runtime, mode="poll_queue", state="idle")
             try:
                 job_id = store.claim_queued_worker_job("inference", owner)
             except Exception:
@@ -205,9 +349,11 @@ def poll_persisted_jobs(runtime: Any, *, poll_seconds: float = 1.0,
                 stop.wait(poll_seconds)
                 continue
             # Failures are persisted by execute_one_job; no automatic replay.
+            _write_heartbeat(runtime, mode="poll_queue", state="running", active_job_id=job_id)
             execute_one_job(runtime, job_id, dispatch_owner=owner)
         return 0
     finally:
+        _clear_heartbeat(runtime)
         _shutdown_runtime(runtime)
 
 
@@ -218,9 +364,19 @@ def main() -> int:
     mode.add_argument("--job-id", help="Execute one persisted job and exit (compatibility mode)")
     mode.add_argument("--serve", action="store_true", help="Read job ids and optional owner tokens from stdin")
     mode.add_argument("--poll-queue", action="store_true", help="Claim persisted jobs as an independent service")
+    mode.add_argument("--healthcheck", action="store_true", help="Verify database and active worker heartbeat health")
     parser.add_argument("--poll-seconds", type=float, default=1.0, help="Queue polling interval, 0.2–60 seconds")
     parser.add_argument("--dispatch-owner", help="Exact persisted dispatch owner for a claimed single job")
     args = parser.parse_args()
+
+    if args.healthcheck:
+        try:
+            report = check_worker_health(args.database)
+            print(json.dumps(report))
+            return 0
+        except Exception as exc:
+            print(f"Inference worker healthcheck failed: {exc}", file=sys.stderr)
+            return 1
 
     from .worker_runtime import create_inference_runtime
 

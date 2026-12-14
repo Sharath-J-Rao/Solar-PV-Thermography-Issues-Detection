@@ -492,19 +492,23 @@ def _read_tiff_metadata_with_tifffile(path: Path) -> dict[str, Any]:
 def _read_embedded_image_metadata(path: Path) -> dict[str, Any]:
     """Read camera metadata, with a GDAL fallback for unsupported TIFF containers."""
     if path.suffix.lower() in {".tif", ".tiff", ".btf", ".bigtiff"}:
+        is_bigtiff_container = path.suffix.lower() in {".btf", ".bigtiff"}
         try:
             import tifffile
             with tifffile.TiffFile(path) as tif:
-                if tif.is_bigtiff:
+                is_bigtiff_container = bool(tif.is_bigtiff)
+                if is_bigtiff_container:
                     # Do not silently accept a Pillow read that omits nested BigTIFF
                     # camera IFDs; fail closed if the independent parser cannot verify them.
                     return _read_tiff_metadata_with_tifffile(path)
         except ImportError as exc:
-            raise ExportError("tifffile is required to verify embedded BigTIFF camera metadata.") from exc
+            if is_bigtiff_container:
+                raise ExportError("tifffile is required to verify embedded BigTIFF camera metadata.") from exc
         except ExportError:
             raise
         except Exception as exc:
-            raise ExportError(f"BigTIFF embedded camera metadata could not be verified: {exc}") from exc
+            if is_bigtiff_container:
+                raise ExportError(f"BigTIFF embedded camera metadata could not be verified: {exc}") from exc
     try:
         return _read_pillow_metadata(path)
     except Exception as exc:
@@ -982,6 +986,7 @@ def _create_image_detection_zip_impl(
     archive_root_name: str,
     metadata: dict[str, Any] | None = None,
     class_map: ClassMap | None = None,
+    allowed_anomaly_output_root: str | Path | None = None,
     _render_directory: Path,
 ) -> dict[str, Any]:
     """Create a ZIP with untouched originals, annotated copies and full metadata inventories.
@@ -1010,11 +1015,21 @@ def _create_image_detection_zip_impl(
             anomaly_root = candidate_root.resolve(strict=True)
         except OSError:
             anomaly_root = None
-        if anomaly_root is not None and (
-            not anomaly_root.is_dir() or anomaly_root.name != "images detected with anomaly"
-            or anomaly_root.parent != source.parent
-        ):
-            raise ExportError("The anomaly-image folder is not the expected sibling of the selected source folder.")
+        if anomaly_root is not None:
+            sibling_root = source.parent / "images detected with anomaly"
+            is_sibling = (
+                anomaly_root == sibling_root
+                or (anomaly_root.parent == sibling_root and anomaly_root.name.startswith("run-"))
+            )
+            in_allowed_root = False
+            if allowed_anomaly_output_root is not None:
+                try:
+                    allowed_root_resolved = Path(allowed_anomaly_output_root).expanduser().resolve(strict=False)
+                    in_allowed_root = anomaly_root == allowed_root_resolved or allowed_root_resolved in anomaly_root.parents
+                except (OSError, RuntimeError, ValueError):
+                    in_allowed_root = False
+            if not anomaly_root.is_dir() or (not is_sibling and not in_allowed_root):
+                raise ExportError("The anomaly-image folder is not the expected sibling of the selected source folder.")
 
     root_name = re.sub(r"[^A-Za-z0-9._ -]+", "_", str(archive_root_name or "").strip())
     root_name = root_name.strip(" ._-")[:100] or "image_detections"
@@ -1406,6 +1421,7 @@ def create_image_detection_zip(
     archive_root_name: str,
     metadata: dict[str, Any] | None = None,
     class_map: ClassMap | None = None,
+    allowed_anomaly_output_root: str | Path | None = None,
 ) -> dict[str, Any]:
     """Public API used by the inference worker to build its downloadable image ZIP."""
     archive_path = Path(output_path).expanduser()
@@ -1446,6 +1462,7 @@ def create_image_detection_zip(
                 archive_root_name=archive_root_name,
                 metadata=metadata,
                 class_map=class_map,
+                allowed_anomaly_output_root=allowed_anomaly_output_root,
                 _render_directory=Path(render_dir),
             )
     except ExportError:
@@ -1489,14 +1506,18 @@ class ExportService:
         if result.status in ("decode_error", "inference_error"):
             raise ExportError(f"Cannot export failed asset (status={result.status})")
 
+        from affine import Affine
+        affine_transform = transform if isinstance(transform, Affine) else Affine(*tuple(transform)[:6])
         features: list[dict[str, Any]] = []
         for idx, det in enumerate(result.detections):
-            map_pts = [transform * (float(x), float(y)) for x, y in det.polygon]
-            area_m2 = polygon_area_m2(map_pts, crs)
+            map_pts = [affine_transform * (float(x), float(y)) for x, y in det.polygon]
+            try:
+                area_m2: float | None = float(polygon_area_m2(map_pts, crs))
+            except Exception:
+                area_m2 = None
             wgs84_pts = polygon_to_wgs84(map_pts, crs)
-            ring = [[float(lon), float(lat)] for lon, lat in wgs84_pts]
-            if ring[0] != ring[-1]:
-                ring.append(ring[0])
+            poly = orient(Polygon(wgs84_pts), sign=1.0)
+            ring = [[float(lon), float(lat)] for lon, lat in poly.exterior.coords]
             cls_info = self.class_map.model_class(det.class_index)
             features.append(
                 {
@@ -1509,7 +1530,7 @@ class ExportService:
                         "class_name": cls_info["name"],
                         "class_display_name": inference_display_name(cls_info),
                         "confidence": float(det.confidence),
-                        "area_m2": float(area_m2),
+                        "area_m2": area_m2,
                         "review_status": "needs_review",
                         "source_id": det.source_id,
                         "logical_defect_id": getattr(det, "logical_defect_id", None),

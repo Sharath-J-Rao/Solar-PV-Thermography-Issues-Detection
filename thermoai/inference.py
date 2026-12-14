@@ -9,7 +9,6 @@ from pathlib import Path
 from typing import Any, Callable
 
 import numpy as np
-import math
 import hashlib
 import logging
 import os
@@ -227,7 +226,6 @@ def _cached_raster_display_profile(
     """Cache stable display bands, palette and asset-wide stretch by file identity."""
     try:
         import rasterio
-        from rasterio.windows import Window
     except ImportError as exc:
         raise InferenceError("rasterio is required for GeoTIFF inference") from exc
 
@@ -932,6 +930,7 @@ class InferencePipeline:
                 name=f"ortho-tile-prefetch-{asset.stem[:24]}",
             )
             producer.start()
+            pending_batch_tiles = 0
             try:
                 while True:
                     self._check_cancelled()
@@ -954,6 +953,8 @@ class InferencePipeline:
 
                     batch_start, batch_windows, batch_images, valid_windows, batch_errors = item
                     tile_errors.extend(batch_errors)
+                    tile_offset = batch_start + len(batch_windows)
+                    pending_batch_tiles = len(valid_windows)
                     if batch_images:
                         self._progress(
                             phase="detecting_tiles", asset_path=str(asset),
@@ -964,6 +965,7 @@ class InferencePipeline:
                         predictions = self._predict_tile_batch(batch_images)
                         for win, (tile_dets, prediction_error) in zip(valid_windows, predictions):
                             self._check_cancelled()
+                            pending_batch_tiles = max(0, pending_batch_tiles - 1)
                             if prediction_error or tile_dets is None:
                                 tile_errors.append(f"{win.tile_id}: inference failed: {prediction_error or 'no result'}")
                                 continue
@@ -974,7 +976,7 @@ class InferencePipeline:
                                     mapped = _map_tile_detection_to_parent(det, win)
                                     if mapped is not None:
                                         all_dets.append(mapped)
-                    tile_offset = batch_start + len(batch_windows)
+                    pending_batch_tiles = 0
                     self._progress(
                         phase="detecting_tiles", asset_path=str(asset), tile_current=tile_offset,
                         tile_total=len(windows), batch_size=len(batch_windows),
@@ -992,7 +994,7 @@ class InferencePipeline:
                 detections=(), tile_count=len(windows),
                 error=f"Tile processing failed for {asset.name}: {exc}", sha256=digest,
                 processed_tile_count=processed_tile_count,
-                failed_tile_count=len(tile_errors) + max(0, len(windows) - tile_offset),
+                failed_tile_count=len(tile_errors) + pending_batch_tiles + max(0, len(windows) - tile_offset),
                 skipped_nodata_tile_count=skipped_nodata_tile_count,
                 width=info.width, height=info.height, crs=info.crs, transform=info.transform, crs_wkt=info.crs_wkt,
             )
@@ -1010,6 +1012,27 @@ class InferencePipeline:
         # class-aware pass reconstructs one logical defect from adjacent tile fragments
         # for the explicitly configured string/tracker/table classes only.
         merged = stitch_tile_spanning_detections(merged)
+        if coordinate_space == "georeferenced" and info.crs and info.transform and len(merged) > 1:
+            from .geo_nms import GeoNMSConfig, geospatial_nms
+
+            a, b, c, d, e, f = info.transform[:6]
+            geo_inputs = [
+                {
+                    "_idx": idx,
+                    "class_index": det.class_index,
+                    "confidence": det.confidence,
+                    "geo_polygon": [[a * x + b * y + c, d * x + e * y + f] for x, y in det.polygon],
+                }
+                for idx, det in enumerate(merged)
+            ]
+            kept_geo = geospatial_nms(
+                geo_inputs,
+                config=GeoNMSConfig(
+                    iou_threshold=self.config.iou_thresh,
+                    class_agnostic=self.config.class_agnostic_nms,
+                ),
+            )
+            merged = [merged[item["_idx"]] for item in kept_geo]
         error = None
         if tile_errors:
             error = f"{len(tile_errors)} tile(s) could not be processed. First issue: {tile_errors[0]}"
@@ -1094,64 +1117,6 @@ class InferencePipeline:
             width=info.width, height=info.height, crs=None, transform=None,
             processing_unit="full_image",
         )
-
-    @staticmethod
-    def _clear_previous_anomaly_copies(output_folder: Path) -> None:
-        """Remove only manifest-listed regular files inside the managed output directory."""
-        import json
-
-        if output_folder.is_symlink():
-            raise InferenceError("The anomaly output folder cannot be a symbolic link.")
-        root = output_folder.resolve()
-        manifest_path = root / ".solar_pv_anomaly_manifest.json"
-        if manifest_path.is_symlink() or not manifest_path.is_file():
-            return
-        try:
-            payload = json.loads(manifest_path.read_text(encoding="utf-8"))
-            generated = payload.get("generated_files", []) if isinstance(payload, dict) else []
-            if not isinstance(generated, list):
-                return
-        except Exception as exc:
-            # Do not overwrite a malformed manifest: the app cannot safely identify
-            # which files belong to a previous run and must preserve the directory.
-            raise InferenceError(
-                f"The previous anomaly-output manifest is unreadable; no files were changed: {exc}"
-            ) from exc
-        for relative_value in generated:
-            try:
-                relative = Path(str(relative_value))
-                if relative.is_absolute() or ".." in relative.parts:
-                    continue
-                candidate_raw = root / relative
-                # Do not traverse a user-created symlink inside the output tree.
-                parent = root
-                blocked = False
-                for part in relative.parts[:-1]:
-                    parent = parent / part
-                    if parent.is_symlink():
-                        blocked = True
-                        break
-                if blocked or candidate_raw.is_symlink() or not candidate_raw.is_file():
-                    continue
-                candidate = candidate_raw.resolve()
-                if root not in candidate.parents:
-                    continue
-                candidate.unlink()
-                parent = candidate.parent
-                while parent != root:
-                    try:
-                        parent.rmdir()
-                    except OSError:
-                        break
-                    parent = parent.parent
-            except (OSError, ValueError):
-                continue
-        # Only remove the manifest itself when it is a regular file under this root.
-        try:
-            if not manifest_path.is_symlink() and manifest_path.is_file():
-                manifest_path.unlink()
-        except OSError:
-            logging.warning("Could not remove the previous anomaly manifest %s", manifest_path, exc_info=True)
 
     @staticmethod
     def _copy_anomaly_image(source: Path, source_root: Path, output_folder: Path, *, anomaly_root: Path | None = None) -> Path:
@@ -1265,6 +1230,8 @@ class InferencePipeline:
             except InferenceCancelled:
                 raise
             except Exception as exc:
+                if self._is_fatal_provider_error(exc):
+                    raise InferenceError(f"Inference provider/session failed: {exc}") from exc
                 if self._is_memory_error(exc) and len(images) > 1:
                     self._release_cuda_cache()
                     midpoint = max(1, len(images) // 2)
@@ -1282,9 +1249,11 @@ class InferencePipeline:
                 except InferenceCancelled:
                     raise
                 except Exception as exc:
+                    if self._is_fatal_provider_error(exc):
+                        raise InferenceError(f"Inference provider/session failed: {exc}") from exc
                     output.append((None, str(exc)))
                     consecutive_failures += 1
-                    if self._is_fatal_provider_error(exc) or consecutive_failures >= 3:
+                    if consecutive_failures >= 3:
                         logging.warning("Stopping raw-image inference retries after repeated provider/tile failure: %s", exc, exc_info=True)
                         output.extend([(None, f"Aborted after repeated inference failures: {exc}")] * (len(images) - len(output)))
                         break
@@ -1299,6 +1268,8 @@ class InferencePipeline:
                 )
             return [(list(detections), None) for detections in batch_results]
         except Exception as exc:
+            if self._is_fatal_provider_error(exc):
+                raise InferenceError(f"Inference provider/session failed: {exc}") from exc
             if self._is_memory_error(exc) and len(images) > 1:
                 self._release_cuda_cache()
                 midpoint = max(1, len(images) // 2)
@@ -1320,9 +1291,11 @@ class InferencePipeline:
                 except InferenceCancelled:
                     raise
                 except Exception as single_exc:
+                    if self._is_fatal_provider_error(single_exc):
+                        raise InferenceError(f"Inference provider/session failed: {single_exc}") from single_exc
                     output.append((None, str(single_exc)))
                     consecutive_failures += 1
-                    if self._is_fatal_provider_error(single_exc) or consecutive_failures >= 3:
+                    if consecutive_failures >= 3:
                         remaining = len(images) - len(output)
                         reason = f"Aborted after repeated tile inference failures: {single_exc}"
                         output.extend([(None, reason)] * remaining)

@@ -48,15 +48,40 @@ def build_router(store: Any) -> APIRouter:
         asset_path: str | None = Query(default=None, max_length=4096),
         model_index: int | None = Query(default=None, ge=0, le=40),
         review_status: str | None = Query(default=None, max_length=32),
+        min_confidence: float | None = Query(default=None, ge=0.0, le=1.0),
+        search: str | None = Query(default=None, max_length=128),
     ) -> dict[str, Any]:
         try:
             if store.get_run(run_id) is None:
                 raise HTTPException(status_code=404, detail="Run not found.")
-            return store.list_detections_page(
+            page = store.list_detections_page(
                 run_id, limit=limit, cursor=cursor,
                 include_retired=include_retired, include_excluded=include_excluded,
                 asset_path=asset_path, model_index=model_index, review_status=review_status,
             )
+            items = list(page.get("items") or [])
+            if min_confidence is not None:
+                items = [
+                    item for item in items
+                    if item.get("confidence") is None or float(item.get("confidence") or 0.0) >= min_confidence
+                ]
+            if search and search.strip():
+                needle = search.strip().casefold()
+                items = [
+                    item for item in items
+                    if (
+                        needle in str(item.get("id") or "").casefold()
+                        or needle in str(item.get("class_id") or "").casefold()
+                        or needle in str(item.get("class_name") or "").casefold()
+                        or needle in str(item.get("display_name") or "").casefold()
+                        or needle in str(item.get("module_id") or "").casefold()
+                        or needle in str(item.get("notes") or "").casefold()
+                    )
+                ]
+            if min_confidence is not None or (search and search.strip()):
+                page["items"] = items
+                page["filtered_count"] = len(items)
+            return page
         except HTTPException:
             raise
         except Exception as exc:

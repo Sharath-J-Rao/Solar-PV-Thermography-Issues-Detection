@@ -1,0 +1,115 @@
+"""Workspace, hosted file-picker, native browse, and folder-path routes."""
+from __future__ import annotations
+
+import tempfile
+from pathlib import Path
+from typing import Any, Callable
+
+from fastapi import APIRouter, HTTPException
+
+from ..filesystem import reject_linked_path_components, resolve_within_root
+from ..schemas import BrowseRequest, ChangeFolderRequest, ModuleFootprintsInspectRequest
+
+
+def build_router(
+    *,
+    app_home: Path,
+    deploy_mode: str,
+    hosted_data_root: Path | None,
+    run_native_dialog: Callable[[str, str, str], str],
+    dialog_unavailable_cls: type[Exception],
+    installation_path_state_files: Callable[[], tuple[Path, Path]],
+    atomic_write_path: Callable[[Path, str], None],
+) -> APIRouter:
+    """Register workspace, hosted file-picker, and footprint-inspection endpoints."""
+    router = APIRouter(tags=["workspace"])
+
+    @router.get("/api/v1/hosted/files")
+    def hosted_files(path: str = "") -> dict[str, Any]:
+        """List only real entries within the configured hosted data root."""
+        if deploy_mode != "hosted" or hosted_data_root is None:
+            raise HTTPException(status_code=404, detail="Hosted picker is unavailable.")
+        try:
+            root = hosted_data_root
+            directory = Path(path) if path else root
+            directory = directory.resolve(strict=True)
+            directory.relative_to(root)
+            if not directory.is_dir():
+                raise ValueError("Not a directory")
+            entries = []
+            for child in directory.iterdir():
+                if child.is_symlink():
+                    continue
+                try:
+                    child.resolve(strict=True).relative_to(root)
+                    if child.is_dir() or child.is_file():
+                        entries.append({"name": child.name, "path": str(child), "directory": child.is_dir()})
+                except (OSError, ValueError):
+                    continue
+                if len(entries) >= 2000:
+                    break
+            return {
+                "path": str(directory),
+                "parent": str(directory.parent) if directory != root else None,
+                "entries": sorted(entries, key=lambda entry: (not entry["directory"], entry["name"].casefold())),
+            }
+        except (OSError, ValueError):
+            raise HTTPException(status_code=400, detail="Directory is unavailable within the hosted data root.")
+
+    @router.post("/api/v1/browse")
+    def browse_path(request: BrowseRequest) -> dict[str, str]:
+        if deploy_mode == "hosted":
+            raise HTTPException(status_code=403, detail="Native file dialogs are disabled in hosted mode.")
+        start = request.initial_dir if request.initial_dir and Path(request.initial_dir).is_dir() else ""
+        try:
+            return {"path": run_native_dialog(request.kind, request.title, start)}
+        except dialog_unavailable_cls as exc:
+            raise HTTPException(status_code=500, detail=f"Browse dialog failed: {exc}") from exc
+
+    @router.post("/api/v1/system/module-footprints/inspect")
+    def inspect_module_footprints(request: ModuleFootprintsInspectRequest) -> dict[str, Any]:
+        """Validate an individual-PV-module polygon layer before starting inference."""
+        try:
+            target_path = request.path
+            if hosted_data_root is not None:
+                raw = Path(target_path).expanduser()
+                reject_linked_path_components(hosted_data_root, raw, label="module_footprints_path")
+                target_path = str(resolve_within_root(hosted_data_root, raw, label="module_footprints_path", must_exist=True))
+            from ..module_association import inspect_module_footprint_file
+            return inspect_module_footprint_file(target_path)
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"Module-footprint layer is invalid: {exc}") from exc
+
+    @router.get("/api/v1/system/folder-path")
+    def get_application_folder_path() -> dict[str, Any]:
+        return {"path": str(app_home), "restart_required": False}
+
+    @router.post("/api/v1/system/folder-path")
+    def change_application_folder_path(request: ChangeFolderRequest) -> dict[str, Any]:
+        """Save a manually entered data/environment path for the next launch."""
+        if deploy_mode == "hosted":
+            raise HTTPException(status_code=403, detail="Application folder changes are disabled in hosted mode.")
+        selected = request.path.strip()
+        if not selected:
+            raise HTTPException(status_code=422, detail="Enter an application folder path")
+        target = Path(selected).expanduser()
+        if not target.is_absolute():
+            raise HTTPException(status_code=422, detail="The application folder must be an absolute path")
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(prefix=".solarpv-write-check-", dir=target, delete=True):
+                pass
+            version_file, shared_file = installation_path_state_files()
+            atomic_write_path(version_file, str(target.resolve()))
+            atomic_write_path(shared_file, str(target.resolve()))
+        except OSError as exc:
+            raise HTTPException(status_code=422, detail=f"The application folder is not writable: {exc}") from exc
+        return {
+            "path": str(target.resolve()),
+            "restart_required": True,
+            "current_path": str(app_home),
+            "data_moved": False,
+            "message": "The folder path is saved for the next launch. Existing data was not moved; keep the previous folder until you have copied anything you still need.",
+        }
+
+    return router

@@ -129,8 +129,10 @@ def clean_out_of_bounds_pairs(
             image_path.unlink()
             images_removed += 1
             removed_images.append(str(image_path.resolve()))
-            for suffix in SIDECAR_SUFFIXES:
-                sidecar = image_path.with_suffix(suffix)
+            sidecars = [image_path.with_suffix(suffix) for suffix in SIDECAR_SUFFIXES]
+            # GDAL PAM sidecars append .aux.xml after the image extension (e.g. tile.png.aux.xml).
+            sidecars.append(image_path.with_name(image_path.name + ".aux.xml"))
+            for sidecar in dict.fromkeys(sidecars):
                 if sidecar.is_file():
                     backup_paths.append(_copy_backup(backup_root, stamp, "removed_sidecars", sidecar))
                     sidecar.unlink()

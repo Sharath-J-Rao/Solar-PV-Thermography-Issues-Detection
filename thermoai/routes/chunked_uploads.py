@@ -1005,10 +1005,17 @@ def build_router(upload_root: str | Path) -> APIRouter:
                         ),
                     )
                 # Hard-link promotion is atomic and refuses to overwrite an existing
-                # folder file. A same-content retry is idempotent; conflicting bytes fail.
+                # folder file. On Windows, if hard-link creation is denied by policy/FS,
+                # os.rename() is atomic and also refuses to overwrite an existing target.
+                # A same-content retry is idempotent; conflicting bytes fail.
                 try:
-                    os.link(temporary, destination)
-                    temporary.unlink()
+                    try:
+                        os.link(temporary, destination)
+                        temporary.unlink()
+                    except PermissionError:
+                        if os.name != "nt":
+                            raise
+                        os.rename(temporary, destination)
                 except FileExistsError:
                     if (is_link_or_reparse_point(destination)
                             or not is_regular_nonsymlink_file(destination)

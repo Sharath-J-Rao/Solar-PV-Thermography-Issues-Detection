@@ -1,0 +1,258 @@
+"""Unified object storage abstraction for local, Amazon S3 (s3://), and GCS (gs://)."""
+from __future__ import annotations
+
+import shutil
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Protocol
+from urllib.parse import urlsplit
+
+from .filesystem import is_link_or_reparse_point, is_regular_nonsymlink_file, resolve_within_root
+
+
+class ObjectStorageError(RuntimeError):
+    """Raised when an object URI, credential, or transfer operation fails."""
+
+
+@dataclass(frozen=True)
+class ObjectLocation:
+    """Parsed local or cloud object location."""
+
+    scheme: str
+    bucket: str
+    key: str
+    raw_uri: str
+
+    @property
+    def is_remote(self) -> bool:
+        return self.scheme in {"s3", "gs"}
+
+
+def parse_object_uri(uri: str | Path) -> ObjectLocation:
+    """Parse ``s3://``, ``gs://``, ``file://``, or local filesystem paths."""
+    raw = str(uri or "").strip()
+    if not raw:
+        raise ObjectStorageError("Object storage URI cannot be empty.")
+    parsed = urlsplit(raw)
+    scheme = parsed.scheme.casefold()
+    if scheme in {"s3", "gs"}:
+        bucket = parsed.netloc.strip()
+        key = parsed.path.lstrip("/")
+        if not bucket or not key or ".." in Path(key).parts:
+            raise ObjectStorageError(f"Invalid {scheme}:// object URI: {raw}")
+        return ObjectLocation(scheme=scheme, bucket=bucket, key=key, raw_uri=raw)
+    if scheme in {"", "file"} or (len(raw) >= 2 and raw[1] == ":" and raw[0].isalpha()):
+        local_path = parsed.path if scheme == "file" else raw
+        return ObjectLocation(scheme="local", bucket="", key=local_path, raw_uri=raw)
+    raise ObjectStorageError(f"Unsupported object storage scheme {scheme!r}; use local paths, s3://, or gs://.")
+
+
+class ObjectStorageBackend(Protocol):
+    """Storage backend contract for staging, publishing, metadata, and presigned URLs."""
+
+    def exists(self, location: ObjectLocation) -> bool: ...
+    def head(self, location: ObjectLocation) -> dict[str, Any]: ...
+    def download_file(self, location: ObjectLocation, destination: Path) -> Path: ...
+    def upload_file(self, source: Path, location: ObjectLocation) -> str: ...
+    def presign_url(self, location: ObjectLocation, *, method: str = "GET", expires_seconds: int = 3600) -> str: ...
+
+
+class LocalObjectStorage:
+    """Path-jailed local filesystem backend."""
+
+    def __init__(self, root: str | Path) -> None:
+        self.root = Path(root).expanduser().resolve()
+
+    def _resolve(self, location: ObjectLocation, *, must_exist: bool = False) -> Path:
+        return resolve_within_root(self.root, location.key, label="Local object storage", must_exist=must_exist)
+
+    def exists(self, location: ObjectLocation) -> bool:
+        try:
+            target = self._resolve(location, must_exist=True)
+            return is_regular_nonsymlink_file(target)
+        except Exception:
+            return False
+
+    def head(self, location: ObjectLocation) -> dict[str, Any]:
+        target = self._resolve(location, must_exist=True)
+        if not is_regular_nonsymlink_file(target):
+            raise ObjectStorageError(f"Local object is not a regular file: {target}")
+        stat = target.stat()
+        return {"scheme": "local", "path": str(target), "size_bytes": int(stat.st_size), "mtime": float(stat.st_mtime)}
+
+    def download_file(self, location: ObjectLocation, destination: Path) -> Path:
+        source = self._resolve(location, must_exist=True)
+        if not is_regular_nonsymlink_file(source):
+            raise ObjectStorageError("Source object must be a regular, non-linked file.")
+        dest = Path(destination)
+        if is_link_or_reparse_point(dest):
+            raise ObjectStorageError("Destination path cannot be a link or reparse point.")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if source != dest.resolve(strict=False):
+            shutil.copy2(source, dest)
+        return dest
+
+    def upload_file(self, source: Path, location: ObjectLocation) -> str:
+        src = Path(source)
+        if not is_regular_nonsymlink_file(src):
+            raise ObjectStorageError("Upload source must be a regular, non-linked file.")
+        target = self._resolve(location, must_exist=False)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if src.resolve(strict=True) != target:
+            shutil.copy2(src, target)
+        return str(target)
+
+    def presign_url(self, location: ObjectLocation, *, method: str = "GET", expires_seconds: int = 3600) -> str:
+        target = self._resolve(location, must_exist=(method.upper() == "GET"))
+        return target.as_uri()
+
+
+class S3ObjectStorage:
+    """Amazon S3 backend via optional ``boto3``."""
+
+    def __init__(self, client: Any | None = None) -> None:
+        self._client = client
+
+    def _s3(self) -> Any:
+        if self._client is not None:
+            return self._client
+        try:
+            import boto3
+        except ImportError as exc:
+            raise ObjectStorageError("Amazon S3 (s3://) requires the optional 'boto3' package.") from exc
+        self._client = boto3.client("s3")
+        return self._client
+
+    def exists(self, location: ObjectLocation) -> bool:
+        try:
+            self.head(location)
+            return True
+        except ObjectStorageError:
+            return False
+
+    def head(self, location: ObjectLocation) -> dict[str, Any]:
+        try:
+            meta = self._s3().head_object(Bucket=location.bucket, Key=location.key)
+            return {
+                "scheme": "s3",
+                "bucket": location.bucket,
+                "key": location.key,
+                "size_bytes": int(meta.get("ContentLength", 0)),
+                "etag": meta.get("ETag"),
+            }
+        except Exception as exc:
+            raise ObjectStorageError(f"S3 head_object failed for {location.raw_uri}: {exc}") from exc
+
+    def download_file(self, location: ObjectLocation, destination: Path) -> Path:
+        dest = Path(destination)
+        if is_link_or_reparse_point(dest):
+            raise ObjectStorageError("Destination path cannot be a link or reparse point.")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            self._s3().download_file(location.bucket, location.key, str(dest))
+            return dest
+        except Exception as exc:
+            raise ObjectStorageError(f"S3 download failed for {location.raw_uri}: {exc}") from exc
+
+    def upload_file(self, source: Path, location: ObjectLocation) -> str:
+        src = Path(source)
+        if not is_regular_nonsymlink_file(src):
+            raise ObjectStorageError("Upload source must be a regular, non-linked file.")
+        try:
+            self._s3().upload_file(str(src), location.bucket, location.key)
+            return location.raw_uri
+        except Exception as exc:
+            raise ObjectStorageError(f"S3 upload failed for {location.raw_uri}: {exc}") from exc
+
+    def presign_url(self, location: ObjectLocation, *, method: str = "GET", expires_seconds: int = 3600) -> str:
+        op = "get_object" if method.upper() == "GET" else "put_object"
+        ttl = max(60, min(604800, int(expires_seconds)))
+        try:
+            return str(self._s3().generate_presigned_url(
+                op, Params={"Bucket": location.bucket, "Key": location.key}, ExpiresIn=ttl
+            ))
+        except Exception as exc:
+            raise ObjectStorageError(f"S3 presign failed for {location.raw_uri}: {exc}") from exc
+
+
+class GCSObjectStorage:
+    """Google Cloud Storage backend via optional ``google-cloud-storage``."""
+
+    def __init__(self, client: Any | None = None) -> None:
+        self._client = client
+
+    def _gcs(self) -> Any:
+        if self._client is not None:
+            return self._client
+        try:
+            from google.cloud import storage
+        except ImportError as exc:
+            raise ObjectStorageError(
+                "Google Cloud Storage (gs://) requires the optional 'google-cloud-storage' package."
+            ) from exc
+        self._client = storage.Client()
+        return self._client
+
+    def _blob(self, location: ObjectLocation) -> Any:
+        return self._gcs().bucket(location.bucket).blob(location.key)
+
+    def exists(self, location: ObjectLocation) -> bool:
+        try:
+            return bool(self._blob(location).exists())
+        except Exception:
+            return False
+
+    def head(self, location: ObjectLocation) -> dict[str, Any]:
+        try:
+            blob = self._blob(location)
+            blob.reload()
+            return {
+                "scheme": "gs",
+                "bucket": location.bucket,
+                "key": location.key,
+                "size_bytes": int(blob.size or 0),
+                "etag": blob.etag,
+            }
+        except Exception as exc:
+            raise ObjectStorageError(f"GCS metadata lookup failed for {location.raw_uri}: {exc}") from exc
+
+    def download_file(self, location: ObjectLocation, destination: Path) -> Path:
+        dest = Path(destination)
+        if is_link_or_reparse_point(dest):
+            raise ObjectStorageError("Destination path cannot be a link or reparse point.")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            self._blob(location).download_to_filename(str(dest))
+            return dest
+        except Exception as exc:
+            raise ObjectStorageError(f"GCS download failed for {location.raw_uri}: {exc}") from exc
+
+    def upload_file(self, source: Path, location: ObjectLocation) -> str:
+        src = Path(source)
+        if not is_regular_nonsymlink_file(src):
+            raise ObjectStorageError("Upload source must be a regular, non-linked file.")
+        try:
+            self._blob(location).upload_from_filename(str(src))
+            return location.raw_uri
+        except Exception as exc:
+            raise ObjectStorageError(f"GCS upload failed for {location.raw_uri}: {exc}") from exc
+
+    def presign_url(self, location: ObjectLocation, *, method: str = "GET", expires_seconds: int = 3600) -> str:
+        from datetime import timedelta
+
+        ttl = max(60, min(604800, int(expires_seconds)))
+        try:
+            return str(self._blob(location).generate_signed_url(
+                version="v4", expiration=timedelta(seconds=ttl), method=method.upper()
+            ))
+        except Exception as exc:
+            raise ObjectStorageError(f"GCS signed URL generation failed for {location.raw_uri}: {exc}") from exc
+
+
+def get_storage_backend(location: ObjectLocation, *, local_root: str | Path = ".") -> ObjectStorageBackend:
+    """Select the appropriate backend for a parsed ``ObjectLocation``."""
+    if location.scheme == "s3":
+        return S3ObjectStorage()
+    if location.scheme == "gs":
+        return GCSObjectStorage()
+    return LocalObjectStorage(local_root)

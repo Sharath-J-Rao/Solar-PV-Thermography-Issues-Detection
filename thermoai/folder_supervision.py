@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import copy
-import json
 import random
 from pathlib import Path
 from typing import Any
@@ -503,12 +502,13 @@ class FolderMaskOBBTrainer(OBBTrainer):
         else:
             torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=10.0)
         snapshots = self._snapshot_inactive_rows(self.model, self.optimizer, active)
-        ema_snapshots = self._snapshot_inactive_rows(self.ema.ema, self.optimizer, active) if self.ema else []
+        has_ema = bool(self.ema and getattr(self.ema, "ema", None) is not None)
+        ema_snapshots = self._snapshot_inactive_rows(self.ema.ema, None, active) if has_ema else []
         self.scaler.step(self.optimizer)
         self.scaler.update()
         self._restore_inactive_rows(snapshots, self.optimizer)
         self.optimizer.zero_grad()
-        if self.ema:
+        if has_ema:
             self.ema.update(self.model)
             # EMA averages can otherwise move a class row even when its model row is frozen.
             self._restore_ema_rows(ema_snapshots)

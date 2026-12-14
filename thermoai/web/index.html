@@ -382,6 +382,7 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
     <button class="tab" role="tab" data-tab="settings"><svg class="ic"><use href="#i-gear"/></svg>Settings</button>
   </nav>
   <div class="hdr-right">
+    <span class="chip hide-s" id="authBadge" title="Current caller identity">Local</span>
     <span class="dot" id="healthDot"></span><span id="healthTxt" class="hide-s">Connecting…</span>
     <button class="btn icon ghost" id="btnSettingsQuick" onclick="showTab('settings')" title="Open Global Settings" aria-label="Open Global Settings"><svg class="ic"><use href="#i-gear"/></svg></button>
     <button class="btn icon ghost" id="btnTheme" onclick="toggleTheme()" title="Switch dark / light theme" aria-label="Switch theme"><svg class="ic"><use href="#i-sun"/></svg></button>
@@ -416,8 +417,8 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
       <div class="in-row"><input id="projName" placeholder="e.g. Site_Alpha_PV_2026" maxlength="160" /><button class="btn primary" id="btnCreateProj" onclick="createProject()">Create</button></div>
       <div class="hint">Projects keep runs and settings in the local database.</div></div>
     <div class="cardx"><h2>Your projects <span class="sp"><button class="btn sm ghost" onclick="loadProjects()"><svg class="ic"><use href="#i-refresh"/></svg>Refresh</button></span></h2>
-      <div class="scroll" style="max-height:340px"><table><thead><tr><th>Name</th><th>Profile</th><th>Created</th><th>ID</th></tr></thead>
-      <tbody id="projectsTable"><tr><td colspan="4" class="empty">Loading…</td></tr></tbody></table></div></div>
+      <div class="scroll" style="max-height:340px"><table><thead><tr><th>Name</th><th>Profile</th><th>Created</th><th>ID</th><th>Reports</th></tr></thead>
+      <tbody id="projectsTable"><tr><td colspan="5" class="empty">Loading…</td></tr></tbody></table></div></div>
   </div>
  </div>
 </section>
@@ -716,9 +717,9 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
         <select id="inferMode" onchange="modeHint()"><option value="orthomosaic_only">1. Orthomosaic only</option><option value="orthomosaic_with_raw_fallback">2. Raw images primary + orthomosaic gap-fill</option><option value="standalone_thermal_batch">3. Standalone raw-image batch</option></select>
         <div class="banner" id="modeHint" style="margin-top:8px"></div>
         <div id="orthoInputGroup">
-          <label for="assetPath">Orthomosaic GeoTIFF file</label>
-          <div class="in-row"><input id="assetPath" placeholder="Select one .tif / .tiff orthomosaic file…" /><button class="btn icon" onclick="browseInto('assetPath','file','Select Orthomosaic GeoTIFF')" title="Browse for orthomosaic file" aria-label="Browse for orthomosaic"><svg class="ic"><use href="#i-folder"/></svg></button></div>
-          <div class="hint">Select one georeferenced GeoTIFF. The app reads it window-by-window; it does not load the full orthomosaic into RAM.</div>
+          <label for="assetPath">Orthomosaic GeoTIFF file (local, s3://, or gs://)</label>
+          <div class="in-row"><input id="assetPath" placeholder="Select .tif / .tiff or enter s3:// / gs:// URI…" /><button class="btn icon" onclick="browseInto('assetPath','file','Select Orthomosaic GeoTIFF')" title="Browse for orthomosaic file" aria-label="Browse for orthomosaic"><svg class="ic"><use href="#i-folder"/></svg></button><button class="btn" type="button" onclick="inspectCloudObjectUri('assetPath')" title="Verify local, s3://, or gs:// object metadata">Check URI</button></div>
+          <div class="hint" id="assetUriStatus">Select one georeferenced GeoTIFF or cloud object URI. The app reads local GeoTIFFs window-by-window without loading the full raster into RAM.</div>
         </div>
         <div id="rawInputGroup" hidden>
           <label for="rawFolderPath">Raw thermal images folder</label>
@@ -790,11 +791,13 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
     </div>
     <aside class="dock r" aria-label="Detections">
       <details class="pn grow-pn" open><summary>Detections</summary><div class="pn-b" style="display:flex;flex-direction:column;min-height:0">
-        <div class="row" style="margin-bottom:6px">
+        <div class="row" style="margin-bottom:6px;flex-wrap:wrap">
           <label class="chip" style="display:flex;align-items:center;gap:5px;white-space:nowrap"><input id="showExcluded" type="checkbox" onchange="changeDetectionFilter()" style="width:auto">Show excluded</label>
           <select id="fStatus" onchange="changeDetectionFilter()" style="flex:1;min-width:90px" aria-label="Filter by status"><option value="">All statuses</option><option value="needs_review">needs_review</option><option value="confirmed">confirmed</option><option value="rejected">rejected</option><option value="unclassified">unclassified</option></select>
           <select id="fClass" onchange="changeDetectionFilter()" style="flex:1;min-width:90px" aria-label="Filter by class"><option value="">All classes</option></select>
-          <select id="fSort" onchange="renderDetectTable(true)" style="flex:1;min-width:90px" aria-label="Sort"><option value="id">Sort: ID</option></select>
+          <select id="fSort" onchange="renderDetectTable(true)" style="flex:1;min-width:90px" aria-label="Sort"><option value="id">Sort: ID</option><option value="conf">Sort: Confidence</option></select>
+          <input id="fSearch" oninput="renderDetectTable(true);drawDetect()" placeholder="Search ID, class, module…" style="flex:1;min-width:120px" aria-label="Search detections" />
+          <input id="fMinConf" type="number" min="0" max="1" step="0.05" oninput="renderDetectTable(true);drawDetect()" placeholder="Min conf" style="width:84px" aria-label="Minimum confidence" />
         </div>
         <div class="scroll" style="flex:1;min-height:120px"><table><thead><tr><th>ID</th><th>Class</th><th>Module</th><th>Source</th><th>Conf</th><th>Status</th></tr></thead>
         <tbody id="detectTable"><tr><td colspan="6" class="empty">No detections loaded.</td></tr></tbody></table></div>
@@ -805,15 +808,23 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
       </div></details>
     </aside>
   </div>
-  <section id="vlmReviewPanel" class="page-in" hidden style="padding:10px;overflow:auto">
-    <div class="cardx" style="max-width:1200px;margin:0 auto">
+  <section id="vlmReviewPanel" class="page-in" hidden style="padding:10px;border-top:1px solid var(--line);background:var(--panel);overflow:auto">
+    <div class="cardx" style="max-width:1280px;margin:0 auto">
       <div class="row"><h2 style="margin:0">VLM Review</h2><span id="vlmJobBadge" class="ai-status">No completed inference run</span><span class="grow"></span><button class="btn sm" type="button" onclick="showTab('settings')" title="Configure a vision-capable AI provider">AI provider settings</button>
-        <button class="btn sm" type="button" onclick="showDetectionSubtab('standard')">Back to Detection Review</button></div>
-      <p class="hint">Describe a visual issue pattern in ordinary language. The VLM analyses only selected 20%-padded detection crops from the current inference run. It proposes findings; it cannot change detections without an explicitly approved batch action.</p>
-      <div id="vlmTranscript" class="ai-transcript" role="log" aria-live="polite" aria-label="VLM review conversation" style="min-height:260px;max-height:48vh">
-        <div class="ai-msg assistant">I can compare repeated thermal patterns across selected detections, identify likely misclassifications, and prepare batch corrections for your approval.</div>
+        <button class="btn sm" type="button" onclick="showDetectionSubtab('standard')">Hide VLM Panel</button></div>
+      <div id="vlmFocusedCard" class="row" style="gap:12px;align-items:center;margin:8px 0;padding:8px;border:1px solid var(--line);border-radius:8px;background:var(--bg)">
+        <img id="vlmFocusedCrop" alt="Selected detection crop" hidden style="width:96px;height:96px;object-fit:contain;border-radius:6px;border:1px solid var(--line);background:#000" />
+        <div style="flex:1;min-width:180px">
+          <div id="vlmFocusedTitle" style="font-weight:600">No issue selected</div>
+          <div id="vlmFocusedMeta" class="hint" style="margin:2px 0 0">Click any box or row in the Detection Review window above to load its 20%-padded thermal crop and link it to VLM Review.</div>
+        </div>
+        <button class="btn primary sm" id="btnVlmAnalyzeFocused" type="button" onclick="analyzeFocusedDetectionWithVLM()" disabled>Analyze Focused Issue</button>
       </div>
-      <div class="ai-compose"><textarea id="vlmChatInput" rows="2" maxlength="1500" placeholder="Describe the pattern to find, or ask me to compare recurring issue patterns…" aria-label="Instructions for VLM review"></textarea>
+      <p class="hint">Describe a visual issue pattern or ask about the clicked issue above. The VLM analyses only selected 20%-padded detection crops and proposes findings for your approval.</p>
+      <div id="vlmTranscript" class="ai-transcript" role="log" aria-live="polite" aria-label="VLM review conversation" style="min-height:200px;max-height:36vh">
+        <div class="ai-msg assistant">Click any detection in the window above to load its crop here, then ask about it or compare repeated thermal patterns across the run.</div>
+      </div>
+      <div class="ai-compose"><textarea id="vlmChatInput" rows="2" maxlength="1500" placeholder="Ask about the focused issue or describe a pattern to find…" aria-label="Instructions for VLM review"></textarea>
         <button class="btn primary" id="btnVlmSend" type="button" onclick="sendVLMChat()">Send to VLM</button></div>
       <div id="vlmStatus" class="ai-disclosure" aria-live="polite">No VLM review requested yet.</div>
     </div>
@@ -1704,10 +1715,33 @@ async function loadProjects() {
   const tb = $('projectsTable');
   try {
     const rows = await api('/api/v1/projects');
-    tb.innerHTML = rows.length ? rows.map(p => '<tr><td><strong>' + esc(p.name) + '</strong></td><td>' + esc(p.profile) + '</td><td>' + esc(String(p.created_at).slice(0, 19).replace('T', ' ')) + '</td><td class="mono" style="color:var(--faint)">' + esc(String(p.id).slice(0, 8)) + ' <button class="btn sm ghost" onclick="navigator.clipboard&&navigator.clipboard.writeText(\'' + esc(p.id) + '\').then(()=>toast(\'ID copied\',\'ok\'))">copy</button></td></tr>').join('')
-      : '<tr><td colspan="4" class="empty">No projects yet — create your first one.</td></tr>';
-  } catch (e) { tb.innerHTML = '<tr><td colspan="4" class="empty">' + esc(e.message) + '</td></tr>'; }
+    tb.innerHTML = rows.length ? rows.map(p => '<tr><td><strong>' + esc(p.name) + '</strong></td><td>' + esc(p.profile) + '</td><td>' + esc(String(p.created_at).slice(0, 19).replace('T', ' ')) + '</td><td class="mono" style="color:var(--faint)">' + esc(String(p.id).slice(0, 8)) + ' <button class="btn sm ghost" onclick="navigator.clipboard&&navigator.clipboard.writeText(\'' + esc(p.id) + '\').then(()=>toast(\'ID copied\',\'ok\'))">copy</button></td><td><a class="btn sm ghost" href="/api/v1/projects/' + encodeURIComponent(p.id) + '/report?format=json" download>JSON</a> <a class="btn sm ghost" href="/api/v1/projects/' + encodeURIComponent(p.id) + '/report?format=csv" download>CSV</a></td></tr>').join('')
+      : '<tr><td colspan="5" class="empty">No projects yet — create your first one.</td></tr>';
+  } catch (e) { tb.innerHTML = '<tr><td colspan="5" class="empty">' + esc(e.message) + '</td></tr>'; }
 }
+async function inspectCloudObjectUri(inputId) {
+  const uri = ($(inputId) && $(inputId).value || '').trim();
+  const statusEl = $('assetUriStatus');
+  if (!uri) { toast('Enter a file path or s3:// / gs:// URI first.', 'warn'); return; }
+  try {
+    const meta = await post('/api/v1/storage/head', {uri});
+    const bytes = Number(meta.size_bytes || 0);
+    const label = (meta.scheme || 'local').toUpperCase() + ' object verified (' + bytes.toLocaleString() + ' bytes)';
+    if (statusEl) statusEl.textContent = label;
+    toast(label, 'ok');
+  } catch (e) {
+    if (statusEl) statusEl.textContent = 'URI check failed: ' + e.message;
+    toast(e.message, 'err');
+  }
+}
+(async function loadAuthBadge() {
+  const el = $('authBadge');
+  if (!el) return;
+  try {
+    const me = await api('/api/v1/auth/me');
+    el.textContent = me.auth_method === 'desktop' ? 'Local' : (me.subject + ' · ' + me.role);
+  } catch (_e) {}
+})();
 async function createProject() {
   const name = $('projName').value.trim();
   if (!name) { toast('Enter a project name first.', 'warn'); $('projName').focus(); return; }
@@ -3401,8 +3435,20 @@ function rotateSelectedDetection(degrees) {
   renderDetectTable();
 }
 function visibleDets() {
-  let values = D.list.filter(d => (D.showExcluded || !d.excluded) && (!$('fStatus').value || d.review_status === $('fStatus').value));
-  if ($('fSort').value === 'conf') values = [...values].sort((a, b) => b.confidence - a.confidence);
+  const needle = ($('fSearch') && $('fSearch').value || '').trim().toLowerCase();
+  const minConfRaw = $('fMinConf') ? $('fMinConf').value : '';
+  const minConf = minConfRaw !== '' && Number.isFinite(Number(minConfRaw)) ? Number(minConfRaw) : null;
+  let values = D.list.filter(d => {
+    if (!(D.showExcluded || !d.excluded)) return false;
+    if ($('fStatus').value && d.review_status !== $('fStatus').value) return false;
+    if (minConf !== null && d.confidence != null && Number(d.confidence) < minConf) return false;
+    if (needle) {
+      const hay = [d.id, d.class_name, d.class_id, d.module_id, d.notes].filter(Boolean).join(' ').toLowerCase();
+      if (!hay.includes(needle)) return false;
+    }
+    return true;
+  });
+  if ($('fSort').value === 'conf') values = [...values].sort((a, b) => (b.confidence || 0) - (a.confidence || 0));
   return values;
 }
 function renderStats() {
@@ -3487,7 +3533,7 @@ async function refreshDefectGuidance(d) {
     if (requestId === defectGuidanceRequest) panel.textContent = 'Field guidance is unavailable: ' + error.message;
   }
 }
-function fillForm() { const d = selDet(); $('detId').value = d ? d.id : ''; if (d) { setStatusUI(d.review_status); $('reviewNotes').value = d.notes || ''; } else { setStatusUI(''); $('reviewNotes').value = ''; } refreshDefectGuidance(d); const association = d && d.module_association ? d.module_association : {}; const associationState = association.state || (d && d.module_id ? 'matched' : 'not_configured'); const associationLabel = associationState === 'not_configured' ? 'not configured' : (d && d.module_id ? d.module_id : associationState); $('detModuleInfo').textContent = d ? ('Module: ' + associationLabel + (association.overlap_ratio != null ? ' · overlap ' + (Number(association.overlap_ratio) * 100).toFixed(1) + '%' : '') + (association.reason ? ' · ' + association.reason : '')) : 'Module association: —'; const excludeButton = $('btnExcludeDetection'); if (excludeButton) { excludeButton.disabled = !d || !!d.excluded || !!d.manual; excludeButton.textContent = d && d.excluded ? 'Excluded' : 'Exclude'; } const hardNegative = $('btnExportHardNegative'); if (hardNegative) hardNegative.disabled = !(d && d.excluded && !d.manual && D.runId && D.moduleType); const undoButton = $('btnUndoReviewAction'); if (undoButton) undoButton.disabled = !d; const missed = $('btnSaveMissedIssue'); if (missed) { const eligible = !!(d && d.manual && String(d.id).startsWith('man-') && D.jobId && D.currentAssetPath && !d.saved_to_training); missed.disabled = !eligible; missed.textContent = d && d.saved_to_training ? 'Already added to Reviewed Missed Issues' : 'Add existing drawn box to Reviewed Missed Issues'; } const canRotate = !!(d && !d.manual && Array.isArray(d.polygon) && d.polygon.length === 4); ['btnRotateDetectionLeft','btnRotateDetectionRight'].forEach(id => { const button = $(id); if (button) button.disabled = !canRotate; }); }
+function fillForm() { const d = selDet(); $('detId').value = d ? d.id : ''; if (d) { setStatusUI(d.review_status); $('reviewNotes').value = d.notes || ''; } else { setStatusUI(''); $('reviewNotes').value = ''; } refreshDefectGuidance(d); const association = d && d.module_association ? d.module_association : {}; const associationState = association.state || (d && d.module_id ? 'matched' : 'not_configured'); const associationLabel = associationState === 'not_configured' ? 'not configured' : (d && d.module_id ? d.module_id : associationState); $('detModuleInfo').textContent = d ? ('Module: ' + associationLabel + (association.overlap_ratio != null ? ' · overlap ' + (Number(association.overlap_ratio) * 100).toFixed(1) + '%' : '') + (association.reason ? ' · ' + association.reason : '')) : 'Module association: —'; const excludeButton = $('btnExcludeDetection'); if (excludeButton) { excludeButton.disabled = !d || !!d.excluded || !!d.manual; excludeButton.textContent = d && d.excluded ? 'Excluded' : 'Exclude'; } const hardNegative = $('btnExportHardNegative'); if (hardNegative) hardNegative.disabled = !(d && d.excluded && !d.manual && D.runId && D.moduleType); const undoButton = $('btnUndoReviewAction'); if (undoButton) undoButton.disabled = !d; const missed = $('btnSaveMissedIssue'); if (missed) { const eligible = !!(d && d.manual && String(d.id).startsWith('man-') && D.jobId && D.currentAssetPath && !d.saved_to_training); missed.disabled = !eligible; missed.textContent = d && d.saved_to_training ? 'Already added to Reviewed Missed Issues' : 'Add existing drawn box to Reviewed Missed Issues'; } const canRotate = !!(d && !d.manual && Array.isArray(d.polygon) && d.polygon.length === 4); ['btnRotateDetectionLeft','btnRotateDetectionRight'].forEach(id => { const button = $(id); if (button) button.disabled = !canRotate; }); if (typeof updateVlmFocusedIssue === 'function') updateVlmFocusedIssue(d); }
 function selectDetection(id, fromList) {
   // A selection is always a member of the currently loaded server page.
   const selected = D.list.find(item => item.id === id);
@@ -4703,19 +4749,52 @@ async function loadVLMConversation() {
   })();
   return vlmConversationLoadPromise;
 }
+function updateVlmFocusedIssue(d = selDet()) {
+  const titleEl = $('vlmFocusedTitle'), metaEl = $('vlmFocusedMeta'), imgEl = $('vlmFocusedCrop'), btnEl = $('btnVlmAnalyzeFocused');
+  if (!titleEl || !metaEl || !imgEl || !btnEl) return;
+  if (!d || !D.jobId) {
+    titleEl.textContent = 'No issue selected';
+    metaEl.textContent = 'Click any box or row in the Detection Review window above to load its 20%-padded thermal crop and link it to VLM Review.';
+    imgEl.hidden = true;
+    imgEl.removeAttribute('src');
+    btnEl.disabled = true;
+    return;
+  }
+  const className = String(d.class_name || ('Class ' + d.class_index));
+  const confText = d.confidence != null ? (Number(d.confidence) * 100).toFixed(1) + '%' : 'manual';
+  titleEl.textContent = 'Focused issue: ' + d.id + ' (' + className + ')';
+  metaEl.textContent = 'Confidence: ' + confText + ' · Status: ' + (d.review_status || 'needs_review') +
+    (d.module_id ? ' · Module: ' + d.module_id : '');
+  imgEl.src = '/api/v1/detect/' + encodeURIComponent(D.jobId) + '/detections/' + encodeURIComponent(d.id) + '/crop';
+  imgEl.hidden = false;
+  btnEl.disabled = false;
+}
 function showDetectionSubtab(view) {
   const vlm = view === 'vlm';
-  $('lay-det').hidden = vlm;
+  $('lay-det').hidden = false;
   $('vlmReviewPanel').hidden = !vlm;
   $('detStandardTab').setAttribute('aria-selected', String(!vlm));
   $('detVlmTab').setAttribute('aria-selected', String(vlm));
+  updateVlmFocusedIssue();
   if (vlm) {
     $('vlmJobBadge').textContent = D.jobId ? 'Job ' + D.jobId : 'No completed inference run';
     loadVLMConversation();
     $('vlmChatInput').focus();
+    requestAnimationFrame(() => { VD.refresh(true); drawDetect(); });
   } else {
     requestAnimationFrame(() => { VD.refresh(true); drawDetect(); renderStats(); });
   }
+}
+async function analyzeFocusedDetectionWithVLM() {
+  const d = selDet();
+  if (!D.jobId || !D.runId || !d) { toast('Select a detection in the Detection Review window first.', 'warn'); return; }
+  showDetectionSubtab('vlm');
+  $('vlmChatInput').value = 'Inspect the currently focused detection ID ' + d.id +
+    ' (current class: ' + (d.class_name || d.class_index) + ', confidence: ' +
+    (d.confidence != null ? Number(d.confidence).toFixed(3) : 'manual') +
+    '). Call analyze_detection_patterns on exact detection ID ["' + d.id +
+    '"] so you view its 20%-padded thermal crop, describe what you see, and say whether the current classification looks accurate or uncertain. Do not load 50 unrelated detections.';
+  await sendVLMChat();
 }
 async function updateVlmPatternPrompt() {
   const host = $('vlmAutoPrompt');
@@ -4795,11 +4874,25 @@ async function sendVLMChat() {
   addAIChatMessage('user', content, false, 'vlmTranscript');
   $('vlmStatus').textContent = 'Checking the project pattern library and detection candidates…';
   try {
+    const focused = selDet();
+    const focusedText = focused
+      ? (' Focused detection in Detection Review: ' + focused.id +
+         ' (class: ' + (focused.class_name || focused.class_index) +
+         ', confidence: ' + (focused.confidence != null ? Number(focused.confidence).toFixed(3) : 'manual') +
+         ', status: ' + (focused.review_status || 'needs_review') + ').')
+      : '';
     const scopedContent = 'Current completed inference job ID: ' + D.jobId + '. Current run ID: ' + D.runId +
-      '. Use only this run unless I explicitly name another job.\n\n' + content;
+      '. Use only this run unless I explicitly name another job.' + focusedText + '\n\n' + content;
+    const uiContext = {active_tab:'detection'};
+    if (focused) {
+      uiContext.selected_detection_id = String(focused.id);
+      uiContext.selected_class_name = String(focused.class_name || focused.class_index);
+      if (focused.confidence != null) uiContext.selected_confidence = Number(focused.confidence).toFixed(4);
+      if (focused.review_status) uiContext.selected_review_status = String(focused.review_status);
+    }
     const first = await post('/api/v1/train/ai/chat', {
       conversation_id: vlmConversationId, messages: [{role:'user',content:scopedContent}],
-      attachment_ids: [], ui_context: {active_tab:'detection'}
+      attachment_ids: [], ui_context: uiContext
     });
     const showResult = (result, labelPrefix = '') => {
       const reply = result.reply || '';

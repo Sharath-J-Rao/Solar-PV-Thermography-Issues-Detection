@@ -15,7 +15,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-import numpy as np
 from pyproj import CRS, Transformer
 from shapely import make_valid
 from shapely.geometry import Polygon, box, shape
@@ -23,7 +22,6 @@ from shapely.strtree import STRtree
 
 from .dataset_control import DatasetBuildCancelled
 from .filesystem import is_link_or_reparse_point, reject_linked_path_components, is_regular_nonsymlink_file
-from .geo import GeoError
 from .georeference import write_png_georeference
 from .ingest import IngestError, inspect_asset
 from .inference import _open_asset_window_reader, _pad_tile, _to_rgb_uint8
@@ -449,6 +447,9 @@ def _build_dataset_from_geojson_impl(
             clipped_partial_source_classes: set[str] = set()
             defect_fragments: list[dict[str, Any]] = []
             partial_issue_in_tile = False
+            tile_clipped_labels = 0
+            tile_clipped_feature_ids: set[str] = set()
+            tile_clipped_source_classes: set[str] = set()
             # Shapely 2 STRtree returns indices; sort to retain source-feature order deterministically.
             candidate_indices = sorted(int(index) for index in spatial_index.query(tile_extent, predicate="intersects"))
             for index in candidate_indices:
@@ -467,9 +468,9 @@ def _build_dataset_from_geojson_impl(
                     # This is an intentionally clipped fragment of a tracker/string-level
                     # annotation crossing an internal tile seam. Keep it labelled in the
                     # current tile instead of omitting all tiles containing that issue.
-                    clipped_partial_tile_labels += 1
-                    clipped_partial_feature_ids.add(feature_id)
-                    clipped_partial_source_classes.add(source_class_name)
+                    tile_clipped_labels += 1
+                    tile_clipped_feature_ids.add(feature_id)
+                    tile_clipped_source_classes.add(source_class_name)
                 for component in components:
                     minimum_rectangle = component.minimum_rotated_rectangle
                     if minimum_rectangle.geom_type != "Polygon":
@@ -511,7 +512,7 @@ def _build_dataset_from_geojson_impl(
                         "source_class_name": source_class_name,
                         "training_class_name": names[class_index],
                         "fragment_index": len(defect_fragments),
-                        "clipped_at_tile_seam": feature_id in clipped_partial_feature_ids,
+                        "clipped_at_tile_seam": feature_id in tile_clipped_feature_ids,
                         "polygon_tile_norm": [float(value) for value in normalized],
                     })
 
@@ -522,6 +523,9 @@ def _build_dataset_from_geojson_impl(
                 continue
             if not lines:
                 continue
+            clipped_partial_tile_labels += tile_clipped_labels
+            clipped_partial_feature_ids.update(tile_clipped_feature_ids)
+            clipped_partial_source_classes.update(tile_clipped_source_classes)
             raw, valid = read_window(window.x_off, window.y_off, window.width, window.height)
             rgb = _pad_tile(_to_rgb_uint8(raw, valid, value_range=value_range, channel_first=(info.kind == "raster")), window)
             image_name = f"{stem}_{window.tile_id}.png"

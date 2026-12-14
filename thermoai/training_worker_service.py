@@ -8,8 +8,11 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sys
+import threading
 import traceback
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -129,6 +132,30 @@ class TrainingWorkerService:
 
     def run(self) -> int:
         """Run once, persist uncaught errors, clean worker files, and verify status."""
+        timeout_timer: threading.Timer | None = None
+        raw_timeout = os.environ.get("SOLARPV_TRAINING_JOB_TIMEOUT_SECONDS", "").strip()
+        try:
+            timeout_seconds = float(raw_timeout) if raw_timeout else 0.0
+        except ValueError:
+            timeout_seconds = 0.0
+        if timeout_seconds > 0:
+            def _on_timeout() -> None:
+                try:
+                    app_home = Path(self.context.app_home).expanduser().absolute()
+                    cancel_target = reject_linked_path_components(
+                        app_home, Path(self.context.cancel_file).expanduser(),
+                        label="training cancellation marker",
+                    )
+                    if not cancel_target.exists():
+                        cancel_target.write_text(
+                            datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                            encoding="utf-8",
+                        )
+                except Exception:
+                    logging.warning("Could not write training timeout cancel marker for %s", self.context.job_id, exc_info=True)
+            timeout_timer = threading.Timer(timeout_seconds, _on_timeout)
+            timeout_timer.daemon = True
+            timeout_timer.start()
         try:
             if not callable(self.executor):
                 raise RuntimeError("Training worker execution handler is unavailable")
@@ -152,6 +179,8 @@ class TrainingWorkerService:
             print(f"TRAINING WORKER FAILED: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
             return 1
         finally:
+            if timeout_timer is not None:
+                timeout_timer.cancel()
             self._cleanup_owned_file(self.context.cancel_file, label="training cancellation marker")
             self._cleanup_owned_file(self.context.pause_file, label="training pause marker")
             self._cleanup_owned_file(self.context_path, label="training context")

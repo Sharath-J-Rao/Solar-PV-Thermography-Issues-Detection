@@ -1,0 +1,221 @@
+"""Hosted JWT/OIDC-compatible authentication, RBAC, rate limiting, and audit logging."""
+from __future__ import annotations
+
+import hmac
+import logging
+import os
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+_AUTH_LOG = logging.getLogger("thermoai.auth")
+_JWKS_LOCK = threading.Lock()
+_JWKS_CLIENTS: dict[str, Any] = {}
+
+ROLE_LEVELS: dict[str, int] = {
+    "viewer": 10,
+    "reviewer": 20,
+    "operator": 30,
+    "admin": 40,
+}
+
+
+class AuthError(PermissionError):
+    """Raised when bearer authentication or authorization fails."""
+
+    def __init__(self, status_code: int, detail: str) -> None:
+        super().__init__(detail)
+        self.status_code = int(status_code)
+        self.detail = detail
+
+
+@dataclass(frozen=True)
+class AuthenticatedPrincipal:
+    """Verified caller identity attached to hosted requests."""
+
+    subject: str
+    role: str = "admin"
+    tenant_id: str = "default"
+    auth_method: str = "static_token"
+    claims: dict[str, Any] = field(default_factory=dict)
+
+
+class SlidingWindowRateLimiter:
+    """Bounded per-key sliding-window rate limiter for hosted endpoints."""
+
+    def __init__(self, max_requests: int = 0, window_seconds: float = 60.0) -> None:
+        self.max_requests = max(0, int(max_requests))
+        self.window_seconds = max(1.0, float(window_seconds))
+        self._lock = threading.Lock()
+        self._buckets: dict[str, list[float]] = {}
+
+    def allow(self, key: str, *, now: float | None = None) -> tuple[bool, int]:
+        """Return ``(allowed, retry_after_seconds)``."""
+        if self.max_requests <= 0:
+            return True, 0
+        timestamp = time.monotonic() if now is None else float(now)
+        cutoff = timestamp - self.window_seconds
+        with self._lock:
+            if len(self._buckets) > 4096:
+                stale_keys = [
+                    k for k, stamps in self._buckets.items()
+                    if not stamps or stamps[-1] <= cutoff
+                ]
+                for k in stale_keys:
+                    self._buckets.pop(k, None)
+            timestamps = [t for t in self._buckets.get(key, ()) if t > cutoff]
+            if len(timestamps) >= self.max_requests:
+                retry_after = max(1, int(self.window_seconds - (timestamp - timestamps[0])) + 1)
+                self._buckets[key] = timestamps
+                return False, retry_after
+            timestamps.append(timestamp)
+            self._buckets[key] = timestamps
+            return True, 0
+
+
+def _normalize_role(raw_role: Any) -> str:
+    if isinstance(raw_role, (list, tuple)):
+        candidates = [str(item).strip().casefold() for item in raw_role if str(item).strip()]
+        valid = [c for c in candidates if c in ROLE_LEVELS]
+        if valid:
+            return max(valid, key=lambda name: ROLE_LEVELS[name])
+        return "viewer"
+    text = str(raw_role or "").strip().casefold()
+    return text if text in ROLE_LEVELS else "viewer"
+
+
+def authenticate_bearer_token(
+    token: str,
+    *,
+    static_token: str | None = None,
+) -> AuthenticatedPrincipal:
+    """Verify a bearer token against the static service token or configured JWT key."""
+    supplied = str(token or "").strip()
+    if not supplied:
+        raise AuthError(401, "A valid bearer token is required.")
+
+    if static_token and hmac.compare_digest(supplied, static_token):
+        return AuthenticatedPrincipal(
+            subject="service-token",
+            role="admin",
+            tenant_id="default",
+            auth_method="static_token",
+        )
+
+    jwt_secret = os.environ.get("SOLARPV_JWT_SECRET", "").strip()
+    jwt_public_key = os.environ.get("SOLARPV_JWT_PUBLIC_KEY", "").strip()
+    jwt_jwks_url = os.environ.get("SOLARPV_JWT_JWKS_URL", "").strip()
+    if not jwt_secret and not jwt_public_key and not jwt_jwks_url:
+        raise AuthError(401, "A valid bearer token is required.")
+
+    try:
+        import jwt
+    except ImportError as exc:
+        raise AuthError(401, "JWT authentication is configured but PyJWT is unavailable.") from exc
+
+    if jwt_jwks_url and not jwt_public_key:
+        try:
+            with _JWKS_LOCK:
+                jwk_client = _JWKS_CLIENTS.get(jwt_jwks_url)
+                if jwk_client is None:
+                    jwk_client = jwt.PyJWKClient(jwt_jwks_url)
+                    _JWKS_CLIENTS[jwt_jwks_url] = jwk_client
+            key = jwk_client.get_signing_key_from_jwt(supplied).key
+        except Exception as exc:
+            raise AuthError(401, f"Unable to resolve OIDC signing key: {type(exc).__name__}") from exc
+        default_algs = "RS256,ES256"
+    elif jwt_public_key:
+        key = jwt_public_key
+        default_algs = "RS256,ES256"
+    else:
+        key = jwt_secret
+        default_algs = "HS256"
+    algorithms = [a.strip() for a in os.environ.get("SOLARPV_JWT_ALGORITHMS", default_algs).split(",") if a.strip()]
+    issuer = os.environ.get("SOLARPV_JWT_ISSUER", "").strip() or None
+    audience = os.environ.get("SOLARPV_JWT_AUDIENCE", "").strip() or None
+    decode_kwargs: dict[str, Any] = {
+        "algorithms": algorithms,
+        "options": {"require": ["exp", "sub"]},
+    }
+    if issuer:
+        decode_kwargs["issuer"] = issuer
+    if audience:
+        decode_kwargs["audience"] = audience
+    else:
+        decode_kwargs["options"]["verify_aud"] = False
+
+    try:
+        claims = jwt.decode(supplied, key, **decode_kwargs)
+    except jwt.ExpiredSignatureError as exc:
+        raise AuthError(401, "Bearer token has expired.") from exc
+    except jwt.InvalidTokenError as exc:
+        raise AuthError(401, f"Invalid bearer token: {type(exc).__name__}") from exc
+
+    subject = str(claims.get("sub") or "").strip()
+    if not subject:
+        raise AuthError(401, "Token is missing a subject claim.")
+    role = _normalize_role(claims.get("role") or claims.get("roles"))
+    tenant_id = str(claims.get("tenant_id") or claims.get("org_id") or "default").strip() or "default"
+    return AuthenticatedPrincipal(
+        subject=subject[:128],
+        role=role,
+        tenant_id=tenant_id[:128],
+        auth_method="jwt",
+        claims=dict(claims),
+    )
+
+
+def required_role_for_request(method: str, path: str) -> str:
+    """Return the minimum RBAC role required for a hosted API route."""
+    norm_method = str(method or "GET").upper()
+    norm_path = str(path or "").rstrip("/")
+    if norm_method in {"GET", "HEAD", "OPTIONS"}:
+        if norm_path in {"/api/v1/backup", "/api/v1/support/bundle"}:
+            return "admin"
+        return "viewer"
+    if norm_path == "/api/v1/storage/head":
+        return "viewer"
+    if norm_path in {"/api/v1/backup/restore", "/api/v1/settings/reset", "/api/v1/system/folder-path"}:
+        return "admin"
+    if (
+        norm_path.startswith("/api/v1/detections/")
+        or norm_path.endswith("/edit")
+        or norm_path.endswith("/reviewed-missed-issues")
+        or norm_path.endswith("/export-geojson")
+        or norm_path.endswith("/refresh-image-zip")
+    ):
+        return "reviewer"
+    return "operator"
+
+
+def role_allows(actual_role: str, required_role: str) -> bool:
+    """Return True when ``actual_role`` satisfies ``required_role``."""
+    return ROLE_LEVELS.get(actual_role, 0) >= ROLE_LEVELS.get(required_role, 999)
+
+
+def record_auth_event(
+    event: str,
+    *,
+    path: str,
+    method: str,
+    client_ip: str | None = None,
+    subject: str | None = None,
+    role: str | None = None,
+    tenant_id: str | None = None,
+    status_code: int = 200,
+    reason: str | None = None,
+) -> None:
+    """Emit a structured security audit record without ever logging raw credentials."""
+    _AUTH_LOG.info(
+        "auth_event=%s method=%s path=%s status=%d ip=%s subject=%s role=%s tenant=%s reason=%s",
+        event,
+        method,
+        path,
+        int(status_code),
+        client_ip or "unknown",
+        subject or "-",
+        role or "-",
+        tenant_id or "-",
+        reason or "-",
+    )

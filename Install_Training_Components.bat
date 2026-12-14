@@ -68,7 +68,7 @@ echo This installs ONNX and pinned Ultralytics plus exactly one PyTorch build: C
 echo The install can take time because PyTorch is large; keep this window open.
 "%PYTHON%" "%APP_DIR%\install_torch.py" --log "%INSTALL_DIR%\logs\training_dependencies_install.log"
 if errorlevel 1 goto :installfail
-"%PYTHON%" -m pip install "%APP_DIR%[training]" --disable-pip-version-check --no-input --progress-bar on --log "%INSTALL_DIR%\logs\training_dependencies_install.log"
+"%PYTHON%" -m pip install --upgrade "%APP_DIR%[training]" --disable-pip-version-check --no-input --progress-bar on --cache-dir "%PIP_CACHE_DIR%" --log "%INSTALL_DIR%\logs\training_dependencies_install.log"
 if errorlevel 1 goto :installfail
 "%PYTHON%" -m pip check
 if errorlevel 1 goto :installfail

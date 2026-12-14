@@ -1277,6 +1277,52 @@ class SQLiteStore:
             output.append(item)
         return output
 
+    def get_project_summary(self, project_id: str) -> dict[str, Any]:
+        """Return aggregated project counts, job status breakdown, and detection review stats."""
+        with closing(self.connect()) as conn, conn:
+            project = conn.execute(
+                "SELECT id,name,created_at FROM projects WHERE id=?", (project_id,)
+            ).fetchone()
+            if project is None:
+                raise StoreError(f"Unknown project: {project_id}")
+            counts = {
+                "assets": int(conn.execute("SELECT COUNT(*) FROM assets WHERE project_id=?", (project_id,)).fetchone()[0]),
+                "datasets": int(conn.execute("SELECT COUNT(*) FROM datasets WHERE project_id=?", (project_id,)).fetchone()[0]),
+                "models": int(conn.execute("SELECT COUNT(*) FROM model_versions WHERE project_id=?", (project_id,)).fetchone()[0]),
+                "runs": int(conn.execute("SELECT COUNT(*) FROM runs WHERE project_id=?", (project_id,)).fetchone()[0]),
+                "jobs": int(conn.execute("SELECT COUNT(*) FROM jobs WHERE project_id=?", (project_id,)).fetchone()[0]),
+                "exports": int(conn.execute("SELECT COUNT(*) FROM exports WHERE project_id=?", (project_id,)).fetchone()[0]),
+            }
+            jobs_by_status = {
+                str(row["status"]): int(row["total"])
+                for row in conn.execute(
+                    "SELECT status, COUNT(*) AS total FROM jobs WHERE project_id=? GROUP BY status",
+                    (project_id,),
+                ).fetchall()
+            }
+            det_row = conn.execute(
+                "SELECT COUNT(*) AS total, "
+                "SUM(CASE WHEN d.excluded_at IS NOT NULL THEN 1 ELSE 0 END) AS excluded, "
+                "SUM(CASE WHEN d.excluded_at IS NULL AND d.review_status='confirmed' THEN 1 ELSE 0 END) AS confirmed, "
+                "SUM(CASE WHEN d.excluded_at IS NULL AND d.review_status='rejected' THEN 1 ELSE 0 END) AS rejected, "
+                "SUM(CASE WHEN d.excluded_at IS NULL AND d.review_status IN ('needs_review','unclassified') THEN 1 ELSE 0 END) AS needs_review "
+                "FROM detections d JOIN runs r ON r.id=d.run_id "
+                "WHERE r.project_id=? AND d.retired_at IS NULL",
+                (project_id,),
+            ).fetchone()
+        return {
+            "project": dict(project),
+            "counts": counts,
+            "jobs_by_status": jobs_by_status,
+            "detections": {
+                "total_active": int((det_row["total"] if det_row else 0) or 0),
+                "confirmed": int((det_row["confirmed"] if det_row else 0) or 0),
+                "rejected": int((det_row["rejected"] if det_row else 0) or 0),
+                "needs_review": int((det_row["needs_review"] if det_row else 0) or 0),
+                "excluded": int((det_row["excluded"] if det_row else 0) or 0),
+            },
+        }
+
     def create_job(self, job_id: str, project_id: str, run_id: str | None, kind: str,
                    request: dict[str, Any], *, phase: str = "queued", message: str = "Queued",
                    exclusive_kind: str | None = None) -> None:
@@ -2055,7 +2101,10 @@ class SQLiteStore:
                             if isinstance(geometry, dict) and geometry.get("polygon"):
                                 detection["polygon"] = geometry["polygon"]
                 asset["detections"] = existing
-                asset["detection_count"] = int(asset.get("detection_count") or len(existing))
+                if existing or not result.get("detections_compacted"):
+                    asset["detection_count"] = len(existing)
+                else:
+                    asset["detection_count"] = int(asset.get("detection_count") or 0)
 
             for asset in result.get("assets") or []:
                 if isinstance(asset, dict):
@@ -2185,9 +2234,13 @@ class SQLiteStore:
         return self.get_job(row["id"]) if row else None
 
     def register_asset(self, project_id: str, asset: dict[str, Any]) -> str:
-        path = str(asset.get("asset_path") or asset.get("path") or "").strip()
-        if not path:
+        raw_path = str(asset.get("asset_path") or asset.get("path") or "").strip()
+        if not raw_path:
             raise ValueError("Asset path is required")
+        try:
+            path = str(Path(raw_path).expanduser().resolve())
+        except (OSError, RuntimeError):
+            path = os.path.abspath(os.path.expanduser(raw_path))
         digest = str(asset.get("sha256") or "").strip() or None
         now = _now()
         metadata = {k: v for k, v in asset.items() if k not in {"asset_path", "path", "sha256", "asset_id", "detections"}}
@@ -2629,8 +2682,11 @@ class SQLiteStore:
             target_path = str(Path(asset_path_row["path"]).expanduser().resolve())
             target_asset = None
             for item in assets:
+                raw_item_path = str(item.get("asset_path") or item.get("path") or "").strip()
+                if not raw_item_path:
+                    continue
                 try:
-                    if str(Path(item.get("asset_path", "")).expanduser().resolve()) == target_path:
+                    if str(Path(raw_item_path).expanduser().resolve()) == target_path:
                         target_asset = item
                         break
                 except (OSError, RuntimeError):
@@ -3170,6 +3226,7 @@ class SQLiteStore:
 
             sync_updates = dict(restored)
             sync_updates.pop("action", None)
+            sync_updates.pop("polygon", None)
             self._sync_job_detection_payload(
                 conn, str(row["run_id"]), detection_id, sync_updates,
                 source_asset_path=row["asset_path"], polygon=polygon_to_sync,

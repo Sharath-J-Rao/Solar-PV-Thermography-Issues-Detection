@@ -204,7 +204,7 @@ def run_preflight(app_root: str | Path, app_home: str | Path, *, create_director
     if profile:
         try:
             import torch
-            expected_cuda = {"cu126": "12.6", "cu130": "13.0"}.get(profile)
+            expected_cuda = {"cu126": "12.6", "cu130": "13.0", "cu132": "13.2"}.get(profile)
             compatible = (profile == "cpu" and torch.version.cuda is None) or (
                 expected_cuda is not None and torch.version.cuda == expected_cuda
                 and torch.cuda.is_available())

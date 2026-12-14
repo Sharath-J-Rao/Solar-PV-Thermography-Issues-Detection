@@ -1,0 +1,19 @@
+# Development override for multi-service Compose:
+# Usage: docker compose -f docker-compose.multi.yml -f docker-compose.dev.yml up --build
+services:
+  api:
+    environment:
+      SOLARPV_ALLOWED_HOSTS: "localhost,127.0.0.1"
+      SOLARPV_RATE_LIMIT_RPM: "0"
+      SOLARPV_ENABLE_AI_COPILOT: "1"
+    volumes:
+      - .:/app
+      - solarpv_data:/data
+  inference-worker:
+    volumes:
+      - .:/app
+      - solarpv_data:/data
+  training-worker:
+    volumes:
+      - .:/app
+      - solarpv_data:/data

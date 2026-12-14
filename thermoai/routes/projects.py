@@ -1,9 +1,12 @@
 """Project and run registry routes with explicit store injection."""
 from __future__ import annotations
 
-from typing import Any
+import csv
+import io
+from typing import Any, Literal
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
+from fastapi.responses import Response
 
 from ..schemas import CreateProjectRequest, CreateRunRequest
 from ..store import StoreError
@@ -52,6 +55,51 @@ def build_router(store: Any) -> APIRouter:
     @router.get("/api/v1/projects/{project_id}/exports")
     def list_project_exports(project_id: str) -> list[dict[str, Any]]:
         return list_records(project_id, "exports")
+
+    @router.get("/api/v1/projects/{project_id}/summary")
+    def get_project_summary(project_id: str) -> dict[str, Any]:
+        try:
+            return store.get_project_summary(project_id)
+        except StoreError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.get("/api/v1/projects/{project_id}/report")
+    def download_project_report(
+        project_id: str,
+        format: Literal["json", "csv"] = Query(default="json"),
+    ) -> Response:
+        try:
+            summary = store.get_project_summary(project_id)
+            runs = store.list_project_records(project_id, "runs")
+            jobs = store.list_project_records(project_id, "jobs")
+        except StoreError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        if format == "csv":
+            buf = io.StringIO()
+            writer = csv.writer(buf)
+            writer.writerow(["run_id", "mode", "status", "created_at", "detection_count"])
+            for run in runs:
+                writer.writerow([
+                    run.get("id", ""),
+                    run.get("mode", ""),
+                    run.get("status", ""),
+                    run.get("created_at", ""),
+                    run.get("detection_count", 0),
+                ])
+            return Response(
+                content=buf.getvalue(),
+                media_type="text/csv; charset=utf-8",
+                headers={"Content-Disposition": f'attachment; filename="project-{project_id}-report.csv"'},
+            )
+
+        import json
+        payload = {"project_id": project_id, "summary": summary, "runs": runs, "jobs_count": len(jobs)}
+        return Response(
+            content=json.dumps(payload, indent=2),
+            media_type="application/json",
+            headers={"Content-Disposition": f'attachment; filename="project-{project_id}-report.json"'},
+        )
 
     @router.post("/api/v1/projects/{project_id}/runs", status_code=202)
     def create_run(project_id: str, request: CreateRunRequest) -> dict[str, str]:

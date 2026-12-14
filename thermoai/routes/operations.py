@@ -57,6 +57,13 @@ def build_router(*, state: Any, store: Any, version: str, deploy_mode: str,
         except Exception as exc:
             raise HTTPException(status_code=503, detail=f"Application is not ready: {exc}") from exc
 
+    @router.get("/queue/accelerator")
+    def get_accelerator_queue(limit: int = 100) -> dict[str, Any]:
+        """Return bounded GPU queue positions without request payloads or paths."""
+        if not 1 <= limit <= 250:
+            raise HTTPException(status_code=422, detail="Queue limit must be between 1 and 250.")
+        return store.get_accelerator_queue(limit=limit)
+
     @router.get("/health")
     def health() -> dict[str, Any]:
         return {"status": "ok", "profile": "solar_pv_qc_full_taxonomy_v1", "class_count": 41,

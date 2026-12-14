@@ -48,6 +48,7 @@ include = ["thermoai*"]
 thermoai = ["web/*.html"]
 
 [tool.pytest.ini_options]
+pythonpath = ["."]
 testpaths = ["tests"]
 addopts = "-ra"
 

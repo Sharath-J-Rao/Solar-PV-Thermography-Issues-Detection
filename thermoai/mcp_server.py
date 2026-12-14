@@ -497,6 +497,21 @@ class SolarPVMCPService:
             raise MCPServiceError("SolarPV API returned an invalid project list.")
         return [_select(item, ("id", "name", "profile", "created_at", "updated_at")) for item in payload[:_MAX_LIST_ITEMS]]
 
+    def get_project_summary(self, project_id: str) -> dict[str, Any]:
+        project_id = _safe_id(project_id, "project_id")
+        payload = self.client.request("GET", f"/api/v1/projects/{project_id}/summary", tool="get_project_summary", resource_id=project_id)
+        return _sanitize_mcp_value(payload)
+
+    def get_accelerator_queue(self, limit: int = 100) -> dict[str, Any]:
+        safe_limit = max(1, min(250, int(limit)))
+        payload = self.client.request("GET", f"/api/v1/queue/accelerator?limit={safe_limit}", tool="get_accelerator_queue")
+        return _sanitize_mcp_value(payload)
+
+    def head_object(self, uri: str) -> dict[str, Any]:
+        safe_uri = _bounded_text(uri, "uri", maximum=2048)
+        payload = self.client.request("POST", "/api/v1/storage/head", json_body={"uri": safe_uri}, tool="head_object")
+        return _sanitize_mcp_value(payload)
+
     def list_datasets(self, project_id: str) -> list[dict[str, Any]]:
         project_id = _safe_id(project_id, "project_id")
         payload = self.client.request("GET", f"/api/v1/projects/{project_id}/datasets", tool="list_datasets", resource_id=project_id)
@@ -1039,6 +1054,21 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
     def solarpv_list_projects() -> list[dict[str, Any]]:
         """List up to 100 SolarPV projects using path-free summary fields."""
         return service.list_projects()
+
+    @server.tool()
+    def solarpv_get_project_summary(project_id: str) -> dict[str, Any]:
+        """Return project-level run and detection summary statistics."""
+        return service.get_project_summary(project_id)
+
+    @server.tool()
+    def solarpv_get_accelerator_queue(limit: int = 100) -> dict[str, Any]:
+        """Inspect the bounded GPU/accelerator queue status."""
+        return service.get_accelerator_queue(limit=limit)
+
+    @server.tool()
+    def solarpv_head_object(uri: str) -> dict[str, Any]:
+        """Inspect metadata for a local, s3://, or gs:// object URI."""
+        return service.head_object(uri)
 
     @server.tool()
     def solarpv_list_datasets(project_id: str) -> list[dict[str, Any]]:

@@ -6,7 +6,6 @@ Opening a dataset is read-only. Explicit label edits retain the existing backup 
 from __future__ import annotations
 
 import math
-import re
 import shutil
 import threading
 from datetime import datetime

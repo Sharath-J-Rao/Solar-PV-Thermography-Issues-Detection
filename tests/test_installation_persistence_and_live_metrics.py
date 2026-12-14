@@ -34,7 +34,7 @@ def test_mcp_installer_targets_the_application_venv_and_checks_the_sdk() -> None
     assert 'pip install -e "%APP_ROOT%[mcp]"' not in installer
     assert "Install_Application_Source.ps1" in installer
     assert 'set "PYTHONPATH=%APP_DIR%"' in installer
-    assert '"%PYTHON%" -c "import mcp; print(' in installer
+    assert "print('MCP SDK verified:',version('mcp'))" in installer
     assert r"%INSTALL_DIR%\logs\mcp_dependencies_install.log" in installer
 
 
@@ -134,7 +134,7 @@ def test_pytorch_installer_passes_the_persistent_cache_to_pip(tmp_path: Path, mo
 
     monkeypatch.setattr(install_torch.subprocess, "run", fake_run)
     log_path = tmp_path / "install.log"
-    assert install_torch.install("cpu", log_path) == 0
+    assert install_torch.install("cu130", log_path) == 0
     assert "--cache-dir" in captured
     assert str(cache_dir) in captured
     assert cache_dir.is_dir()

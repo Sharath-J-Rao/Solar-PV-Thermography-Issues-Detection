@@ -58,7 +58,7 @@ echo Pip download cache:
 echo %PIP_CACHE_DIR%
 "%PYTHON%" -c "import mcp; from importlib.metadata import version; from packaging.version import Version; assert Version('1.28') <= Version(version('mcp')) < Version('2'); from mcp.server.fastmcp import FastMCP" >nul 2>nul
 if not errorlevel 1 goto :verify_mcp
-"%PYTHON%" -m pip install "%APP_DIR%[mcp]" --disable-pip-version-check --no-input --progress-bar on --cache-dir "%PIP_CACHE_DIR%" --log "%INSTALL_DIR%\logs\mcp_dependencies_install.log"
+"%PYTHON%" -m pip install --upgrade "%APP_DIR%[mcp]" --disable-pip-version-check --no-input --progress-bar on --cache-dir "%PIP_CACHE_DIR%" --log "%INSTALL_DIR%\logs\mcp_dependencies_install.log"
 if errorlevel 1 goto :installfail
 rem Repair damaged SDK files only when ordinary dependency resolution did not fix imports.
 "%PYTHON%" -c "from mcp.server.fastmcp import FastMCP" >nul 2>nul

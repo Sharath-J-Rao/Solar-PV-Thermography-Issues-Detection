@@ -51,7 +51,7 @@ if not exist "%PIP_CACHE_DIR%" goto :pathfail
 if not exist "%INSTALL_DIR%\logs" mkdir "%INSTALL_DIR%\logs" >nul 2>nul
 echo Installing the optional Fiona vector reader for Shapefile and GeoPackage support.
 echo GeoJSON module-footprint layers do not require this optional component.
-"%PYTHON%" -m pip install --upgrade "%APP_DIR%[vector]" --disable-pip-version-check --no-input --progress-bar on --log "%INSTALL_DIR%\logs\module_vector_dependencies_install.log"
+"%PYTHON%" -m pip install --upgrade "%APP_DIR%[vector]" --disable-pip-version-check --no-input --progress-bar on --cache-dir "%PIP_CACHE_DIR%" --log "%INSTALL_DIR%\logs\module_vector_dependencies_install.log"
 if errorlevel 1 goto :installfail
 "%PYTHON%" -m pip check
 if errorlevel 1 goto :installfail

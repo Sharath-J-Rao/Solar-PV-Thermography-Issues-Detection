@@ -223,11 +223,9 @@ class InferenceJobRunner:
                 worker_progress.update({"worker_type": "inference_process", "worker_pid": os.getpid(),
                                         "worker_identity": process_identity_for_pid(os.getpid()),
                                         "worker_started_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                                        "module_type": request.module_type})
-                if request.module_type == "mixed":
-                    worker_progress["module_type_warning"] = (
-                        "Mixed site selected: detections may vary by module technology; review all findings."
-                    )
+                                        "module_type": module_type})
+                if module_warning:
+                    worker_progress["module_type_warning"] = module_warning
                 _job_update(job_id, status="running", phase="validating_input", message="Inference child process started; validating inputs…", progress=worker_progress)
                 from .config import load_class_map
                 from .inference import InferenceConfig, InferenceMode, InferencePipeline
@@ -658,6 +656,7 @@ class InferenceJobRunner:
                             anomaly_output_folder=(raw_manifest or {}).get("anomaly_output_folder"),
                             output_path=archive_path, archive_root_name=safe_base,
                             metadata=image_zip_metadata, class_map=load_class_map(),
+                            allowed_anomaly_output_root=self.app_home / "projects" / project_id / "anomaly_images",
                         )
                         export_id = store.register_export(
                             project_id, "image_detection_zip", archive_path, run_id=run_id,

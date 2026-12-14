@@ -72,7 +72,7 @@ for /f "usebackq delims=" %%P in ("%ORT_ROLLBACK_DIR%\providers.txt") do (
 if errorlevel 1 goto :ort_rollback
 "%PYTHON%" -m pip install --no-index --find-links "%ORT_WHEEL_DIR%" --no-deps "onnxruntime-gpu>=1.17"
 if errorlevel 1 goto :ort_rollback
-"%PYTHON%" -m pip install "%APP_DIR%[cuda]" --disable-pip-version-check --no-input --progress-bar on --log "%INSTALL_DIR%\logs\cuda_install.log"
+"%PYTHON%" -m pip install "%APP_DIR%[cuda]" --disable-pip-version-check --no-input --progress-bar on --cache-dir "%PIP_CACHE_DIR%" --log "%INSTALL_DIR%\logs\cuda_install.log"
 if errorlevel 1 goto :ort_rollback
 "%PYTHON%" -m pip check
 if errorlevel 1 goto :ort_rollback
@@ -91,11 +91,6 @@ rem Pause is handled by the outer entrypoint after mutex release.
 exit /b 1
 :venvfail
 echo Launch the application once to create its private Python environment.
-rem Pause is handled by the outer entrypoint after mutex release.
-exit /b 1
-:providerfail
-echo The CUDA provider was not detected. CPU inference may remain available if ONNX Runtime installed correctly.
-echo Review the NVIDIA driver/CUDA/cuDNN requirements and: %INSTALL_DIR%\logs\cuda_install.log
 rem Pause is handled by the outer entrypoint after mutex release.
 exit /b 1
 :ort_rollback

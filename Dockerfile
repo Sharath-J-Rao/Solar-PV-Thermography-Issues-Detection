@@ -26,7 +26,7 @@ RUN python -c "import sys; extras=sys.argv[1].split(chr(44)); providers=set(extr
     && python -m pip install --upgrade pip \
     && case ",${SOLARPV_EXTRAS}," in \
          *,training,*|*,localization,*) \
-           case "${SOLARPV_TORCH_CHANNEL}" in cpu|cu126|cu130) ;; *) exit 2 ;; esac; \
+           case "${SOLARPV_TORCH_CHANNEL}" in cpu|cu126|cu130|cu132) ;; *) exit 2 ;; esac; \
            python -m pip install "torch==2.14.1" --index-url "https://download.pytorch.org/whl/${SOLARPV_TORCH_CHANNEL}" ;; \
          *) true ;; \
        esac \

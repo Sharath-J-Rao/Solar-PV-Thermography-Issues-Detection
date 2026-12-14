@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from .filesystem import normalized_path_key as _path_key, open_regular_file_verified, is_regular_nonsymlink_file
-from .module_types import MODULE_TYPE_EXCLUDED_CLASS_NAMES, module_type_folder_name, normalize_module_type
+from .module_types import MODULE_TYPE_EXCLUDED_CLASS_NAMES, normalize_module_type
 
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
@@ -134,9 +134,10 @@ def _validate_obb_labels(label_paths: Iterable[Path], class_count: int, yaml_pat
         except OSError as exc:
             raise TrainingDataError(f"Cannot read label file {label_path}: {exc}") from exc
         for line_no, line in enumerate(lines, 1):
-            if not line.strip():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
                 continue
-            fields = line.split()
+            fields = stripped.split()
             if len(fields) != 9:
                 raise TrainingDataError(
                     f"Expected YOLO-OBB rows with 9 values (class + 4 XY corners), found {len(fields)} "
@@ -812,12 +813,18 @@ def prepare_virtual_dataset(
     parent = Path(parent_dir).expanduser().resolve()
     yaml_files = discover_dataset_yamls(parent)
     if expected_dataset_yamls is not None:
-        expected = {Path(value).expanduser().resolve(strict=True) for value in expected_dataset_yamls}
+        try:
+            expected = {Path(value).expanduser().resolve(strict=True) for value in expected_dataset_yamls}
+        except OSError as exc:
+            raise TrainingDataError(f"Expected dataset YAML is missing or unreadable: {exc}") from exc
         if not expected or set(yaml_files) != expected:
             raise TrainingDataError("Dataset membership changed after Make Data completion.")
     extra_yaml_files: list[Path] = []
     for value in training_only_yamls or []:
-        candidate = Path(value).expanduser().resolve(strict=True)
+        try:
+            candidate = Path(value).expanduser().resolve(strict=True)
+        except OSError as exc:
+            raise TrainingDataError(f"Invalid additional training-only dataset YAML: {value}: {exc}") from exc
         if not candidate.is_file() or candidate.name.casefold() != "data.yaml":
             raise TrainingDataError(f"Invalid additional training-only dataset YAML: {candidate}")
         if candidate not in yaml_files and candidate not in extra_yaml_files:
@@ -1322,14 +1329,27 @@ def read_run_metrics(run_dir: str | Path, *, summary_only: bool = False) -> dict
     columns: list[str] = []
     epoch_count = 0
     if is_regular_nonsymlink_file(csv_path):
-        try:
-            info = csv_path.lstat()
-            cached_columns, cached_rows = _read_epoch_csv(str(csv_path.absolute()), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-            columns = list(cached_columns)
-            epoch_count = len(cached_rows)
-            rows = [dict(cached_rows[-1])] if summary_only and cached_rows else [dict(row) for row in cached_rows]
-        except (OSError, UnicodeError, csv.Error) as exc:
-            raise TrainingDataError(f"Cannot read training metrics {csv_path}: {exc}") from exc
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            try:
+                info = csv_path.lstat()
+                cached_columns, cached_rows = _read_epoch_csv(
+                    str(csv_path.absolute()), info.st_dev, info.st_ino,
+                    info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+                )
+                columns = list(cached_columns)
+                epoch_count = len(cached_rows)
+                rows = [dict(cached_rows[-1])] if summary_only and cached_rows else [dict(row) for row in cached_rows]
+                last_exc = None
+                break
+            except OSError as exc:
+                last_exc = exc
+                if attempt == 2:
+                    raise TrainingDataError(f"Cannot read training metrics {csv_path}: {exc}") from exc
+            except (UnicodeError, csv.Error) as exc:
+                raise TrainingDataError(f"Cannot read training metrics {csv_path}: {exc}") from exc
+        if last_exc is not None:
+            raise TrainingDataError(f"Cannot read training metrics {csv_path}: {last_exc}") from last_exc
     live_batch: dict[str, Any] = {}
     live_path = folder / "live_metrics.json"
     if not summary_only and is_regular_nonsymlink_file(live_path):

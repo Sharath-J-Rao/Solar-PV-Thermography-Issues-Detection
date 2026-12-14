@@ -12,13 +12,12 @@ import json
 import shutil
 import subprocess
 import logging
-import tempfile
 import threading
 import uuid
 import time
 import asyncio
 import math
-from contextlib import asynccontextmanager, redirect_stdout, redirect_stderr, contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 from . import __version__
@@ -28,7 +27,7 @@ from .filesystem import (PathBoundaryError, is_link_or_reparse_point, is_real_di
                          reject_linked_path_components, resolve_within_root)
 from .diagnostics import configure_app_logging
 from .secret_store import SecretStore
-from .settings import FIELDS, SettingsError, SettingsStore, training_overrides, resolve_training_workers
+from .settings import FIELDS, SettingsError, SettingsStore
 from .ui_state import UIStateStore
 from .worker_control import PersistentWorkerChannel, WorkerDispatchError
 from .worker_host import HeadlessWorkerHost
@@ -37,13 +36,9 @@ from .training_models import TrainRequest
 
 from .schemas import (
     AICopilotActionRequest, AICopilotDeclineRequest, AITrainingChatRequest, AITrainingExperimentCompareRequest, AITrainingExperimentPlanRequest, AITrainingRecommendationRequest, AITrainingStartRequest,
-    BrowseRequest, ChangeFolderRequest, CreateProjectRequest, CreateRunRequest,
     DetectRequest,
-    GeoJSONAssetInput, GeoJSONDetectionInput, GeoJSONExportRequest,
-    ModuleDimensionSet,
     MakeDatasetRequest, MakeDatasetFolderRequest,
-    ModuleFootprintsInspectRequest, PrepareDatasetRequest, ReviewedMissedIssueRequest,
-    SettingsPatch, SettingsReset, UIStatePatch,
+    PrepareDatasetRequest, ReviewedMissedIssueRequest,
 )
 # Tk must own the process main thread, but FastAPI runs sync handlers in a worker thread
 # ("main thread is not in main loop"). The dialog therefore runs in a short-lived child process.
@@ -116,10 +111,9 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         from .worker_runtime import create_inference_runtime
         return create_inference_runtime(database_path)
 
-    from fastapi import FastAPI, HTTPException, Query, Request
-    from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
+    from fastapi import FastAPI, HTTPException, Request
+    from fastapi.responses import Response
     from starlette.requests import ClientDisconnect
-    from starlette.background import BackgroundTask
 
     def _bind_fastapi_request_type(handler):
         """Resolve Request from this factory's local FastAPI import before route registration.
@@ -160,12 +154,17 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
     if deploy_mode == "hosted":
         configured_root = os.environ.get("SOLARPV_DATA_ROOT", "").strip()
         hosted_token = os.environ.get("SOLARPV_API_TOKEN", "").strip()
+        jwt_configured = bool(
+            os.environ.get("SOLARPV_JWT_SECRET", "").strip()
+            or os.environ.get("SOLARPV_JWT_PUBLIC_KEY", "").strip()
+            or os.environ.get("SOLARPV_JWT_JWKS_URL", "").strip()
+        )
         hosted_allowed_hosts = {item.strip().casefold() for item in
                                 os.environ.get("SOLARPV_ALLOWED_HOSTS", "").split(",") if item.strip()}
-        if not configured_root or len(hosted_token) < 32 or not hosted_allowed_hosts:
+        if not configured_root or (len(hosted_token) < 32 and not jwt_configured) or not hosted_allowed_hosts:
             raise RuntimeError(
-                "Hosted mode requires SOLARPV_DATA_ROOT, a SOLARPV_API_TOKEN of at least 32 characters, "
-                "and comma-separated SOLARPV_ALLOWED_HOSTS."
+                "Hosted mode requires SOLARPV_DATA_ROOT, a SOLARPV_API_TOKEN of at least 32 characters "
+                "(or JWT configuration), and comma-separated SOLARPV_ALLOWED_HOSTS."
             )
         hosted_data_input = Path(configured_root).expanduser().absolute()
         if is_link_or_reparse_point(hosted_data_input):
@@ -294,6 +293,19 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 live_app.state.inference_worker_process = None
 
     app = FastAPI(title="Solar PV Thermography Detection App", version=__version__, lifespan=app_lifespan)
+    from .auth import (
+        AuthError,
+        SlidingWindowRateLimiter,
+        authenticate_bearer_token,
+        record_auth_event,
+        required_role_for_request,
+        role_allows,
+    )
+    try:
+        rate_limit_rpm = int(os.environ.get("SOLARPV_RATE_LIMIT_RPM", "0") or 0)
+    except ValueError:
+        rate_limit_rpm = 0
+    app.state.rate_limiter = SlidingWindowRateLimiter(max_requests=rate_limit_rpm, window_seconds=60.0)
     app.state.http_metrics_lock = threading.RLock()
     app.state.http_requests_total = 0
     app.state.http_duration_seconds_sum = 0.0
@@ -323,13 +335,39 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         path = request.url.path
         public_health = path in {"/api/v1/health", "/api/v1/healthz", "/api/v1/readyz"}
         if deploy_mode == "hosted" and path.startswith("/api/v1/") and not public_health:
-            import hmac
+            client_ip = request.client.host if request.client else None
             authorization = request.headers.get("authorization", "")
             scheme, _, supplied = authorization.partition(" ")
-            if scheme.casefold() != "bearer" or not hmac.compare_digest(supplied.strip(), hosted_token):
+            if scheme.casefold() != "bearer":
+                record_auth_event("auth_failed", path=path, method=request.method, client_ip=client_ip,
+                                  status_code=401, reason="missing_bearer_scheme")
                 return Response(content='{"detail":"A valid bearer token is required."}',
                                 status_code=401, media_type="application/json",
                                 headers={"WWW-Authenticate": "Bearer"})
+            try:
+                principal = authenticate_bearer_token(supplied, static_token=hosted_token or None)
+            except AuthError as exc:
+                record_auth_event("auth_failed", path=path, method=request.method, client_ip=client_ip,
+                                  status_code=exc.status_code, reason=exc.detail)
+                return Response(content=json.dumps({"detail": exc.detail}),
+                                status_code=exc.status_code, media_type="application/json",
+                                headers={"WWW-Authenticate": "Bearer"})
+            allowed, retry_after = app.state.rate_limiter.allow(f"{client_ip or 'unknown'}:{principal.subject}")
+            if not allowed:
+                record_auth_event("rate_limited", path=path, method=request.method, client_ip=client_ip,
+                                  subject=principal.subject, role=principal.role, tenant_id=principal.tenant_id,
+                                  status_code=429, reason="rate_limit_exceeded")
+                return Response(content='{"detail":"Rate limit exceeded. Retry later."}',
+                                status_code=429, media_type="application/json",
+                                headers={"Retry-After": str(retry_after)})
+            needed_role = required_role_for_request(request.method, path)
+            if not role_allows(principal.role, needed_role):
+                record_auth_event("rbac_denied", path=path, method=request.method, client_ip=client_ip,
+                                  subject=principal.subject, role=principal.role, tenant_id=principal.tenant_id,
+                                  status_code=403, reason=f"requires_{needed_role}")
+                return Response(content=json.dumps({"detail": f"Insufficient role ({principal.role}); requires {needed_role}."}),
+                                status_code=403, media_type="application/json")
+            request.state.principal = principal
 
         # Authorize hosted callers before reporting disabled feature availability.
         # This prevents a disabled endpoint from bypassing the usual API auth check.
@@ -612,37 +650,6 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
     if active_training:
         app.state.active_training_job_id = active_training["job_id"]
 
-    def update_training_snapshot(**values: Any) -> None:
-        with app.state.training_snapshot_lock:
-            app.state.training_snapshot.update(values)
-            snapshot = dict(app.state.training_snapshot)
-        # The database is authoritative. In a child worker, preserve its PID/type
-        # in the progress document so the API can distinguish a live process from
-        # an abandoned in-process thread after restart.
-        job_id = getattr(app.state, "active_training_job_id", None)
-        if job_id:
-            status_value = str(values.get("status", snapshot.get("status", "running")))
-            status_map = {"preparing": "running", "running": "running", "completed": "completed", "failed": "failed", "cancelled": "cancelled"}
-            mapped_status = status_map.get(status_value)
-            if mapped_status:
-                progress = {key: value for key, value in snapshot.items()
-                            if key not in {"status", "error", "metrics"}}
-                try:
-                    existing = store.get_job_status(job_id)
-                    if existing:
-                        progress = {**(existing.get("progress") or {}), **progress}
-                    worker_context = getattr(app.state, "training_worker_context", None)
-                    if worker_context:
-                        progress.update({"worker_type": "training_process", "worker_pid": os.getpid(),
-                                         "worker_identity": process_identity_for_pid(os.getpid()),
-                                         "worker_run_id": worker_context.get("run_id")})
-                    store.update_job(job_id, status=mapped_status, phase=status_value,
-                                     message=str(values.get("message") or f"Training {status_value}…"),
-                                     progress=progress,
-                                     error=values.get("error") if mapped_status == "failed" else None)
-                except Exception:
-                    logging.exception("Could not persist training job %s", job_id)
-
     def get_training_snapshot() -> dict[str, Any]:
         with app.state.training_snapshot_lock:
             snapshot = dict(app.state.training_snapshot)
@@ -759,10 +766,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
     app.include_router(build_chunked_upload_router(upload_root))
 
 
-    @app.get("/", response_class=HTMLResponse)
-    def index() -> str:
-        from .ui import render_ui_html
-        return render_ui_html(ai_copilot_enabled=ai_copilot_enabled)
+    from .routes.ui_root import build_router as build_ui_root_router
+    app.include_router(build_ui_root_router(ai_copilot_enabled=ai_copilot_enabled))
 
     from .routes.maintenance import build_router as build_maintenance_router
     app.include_router(build_maintenance_router(
@@ -1234,7 +1239,9 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                   "start_make_data": "Create one training dataset",
                   "start_batch_make_data": "Create training datasets from paired source folders",
                   "train_from_make_data_job": "Start training on completed Make Data job",
-                  "start_detection": "Start detection", "cancel_job": "Stop job", "reclassify_detection": "Reclassify detection",
+                  "start_detection": "Start detection", "cancel_job": "Stop job",
+                  "pause_job": "Pause training job", "resume_job": "Resume training job",
+                  "reclassify_detection": "Reclassify detection",
                   "batch_reclassify_detections": "Batch reclassify matching detections",
                   "save_visual_pattern": "Save visual pattern to this project's memory",
                   "remove_detection": "Exclude detection", "add_detection": "Add detection and training sample",
@@ -1369,7 +1376,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             if not matches:
                 raise ValueError("Detection is no longer available.")
             item = matches[0]
-            poly = _validate_obb_polygon(item.get("polygon"))
+            raw_polygon = (item.get("geometry") or {}).get("polygon") or item.get("polygon")
+            poly = _validate_obb_polygon(raw_polygon)
             from .routes.detection_actions import edit_detection_action
             from .schemas import DetectionEditRequest
             return edit_detection_action(
@@ -1719,9 +1727,12 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                     "experiment_index": candidate["index"],
                     "experiment_rationale": candidate["rationale"], "plan_rationale": plan["rationale"],
                 }
+                from .ai_provider import configured_providers
+                providers = configured_providers()
+                active_model = os.environ.get("SOLARPV_AI_MODEL", "").strip() or (providers[0].model if providers else "")
                 record = store.create_ai_training_recommendation(
                     uuid.uuid4().hex, default_project["id"], summary["dataset_fingerprint"],
-                    "openai-compatible", os.environ.get("SOLARPV_AI_MODEL", ""), recommendation,
+                    "openai-compatible", active_model, recommendation,
                 )
                 candidates.append({
                     "recommendation_id": record["id"], "status": record["status"],
@@ -1865,10 +1876,13 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             summary, recommendation = create_training_recommendation(
                 data_yaml, request.current_config, allowed_root=hosted_data_root,
             )
+            from .ai_provider import configured_providers
+            providers = configured_providers()
+            active_model = os.environ.get("SOLARPV_AI_MODEL", "").strip() or (providers[0].model if providers else "")
             recommendation_id = uuid.uuid4().hex
             record = store.create_ai_training_recommendation(
                 recommendation_id, default_project["id"], summary["dataset_fingerprint"],
-                "openai-compatible", os.environ.get("SOLARPV_AI_MODEL", ""),
+                "openai-compatible", active_model,
                 {"data_yaml": str(data_yaml), "configuration": recommendation, "dataset_summary": summary},
             )
         except AITrainingError as exc:
@@ -2371,86 +2385,16 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         return {**started, "source_dataset_job_id": job_id}
 
 
-    @app.get("/api/v1/hosted/files")
-    def hosted_files(path: str = ""):
-        """List only real entries within the configured hosted data root."""
-        if deploy_mode != "hosted":
-            raise HTTPException(status_code=404, detail="Hosted picker is unavailable.")
-        try:
-            root = hosted_data_root
-            directory = Path(path) if path else root
-            directory = directory.resolve(strict=True)
-            directory.relative_to(root)
-            if not directory.is_dir():
-                raise ValueError("Not a directory")
-            entries = []
-            for child in directory.iterdir():
-                if child.is_symlink():
-                    continue
-                try:
-                    child.resolve(strict=True).relative_to(root)
-                    if child.is_dir() or child.is_file():
-                        entries.append({"name": child.name, "path": str(child), "directory": child.is_dir()})
-                except (OSError, ValueError):
-                    continue
-                if len(entries) >= 2000:
-                    break
-            return {"path": str(directory), "parent": str(directory.parent) if directory != root else None,
-                    "entries": sorted(entries, key=lambda entry: (not entry["directory"], entry["name"].casefold()))}
-        except (OSError, ValueError):
-            raise HTTPException(status_code=400, detail="Directory is unavailable within the hosted data root.")
-
-    @app.post("/api/v1/browse")
-    def browse_path(request: BrowseRequest) -> dict[str, str]:
-        if deploy_mode == "hosted":
-            raise HTTPException(status_code=403, detail="Native file dialogs are disabled in hosted mode.")
-        start = request.initial_dir if request.initial_dir and Path(request.initial_dir).is_dir() else ""
-        try:
-            return {"path": run_native_dialog(request.kind, request.title, start)}
-        except DialogUnavailable as exc:
-            raise HTTPException(status_code=500, detail=f"Browse dialog failed: {exc}") from exc
-
-    @app.post("/api/v1/system/module-footprints/inspect")
-    def inspect_module_footprints(request: ModuleFootprintsInspectRequest) -> dict[str, Any]:
-        """Validate an individual-PV-module polygon layer before starting inference."""
-        try:
-            from .module_association import inspect_module_footprint_file
-            return inspect_module_footprint_file(request.path)
-        except Exception as exc:
-            raise HTTPException(status_code=422, detail=f"Module-footprint layer is invalid: {exc}") from exc
-
-    @app.get("/api/v1/system/folder-path")
-    def get_application_folder_path() -> dict[str, Any]:
-        return {"path": str(app_home), "restart_required": False}
-
-    @app.post("/api/v1/system/folder-path")
-    def change_application_folder_path(request: ChangeFolderRequest) -> dict[str, Any]:
-        """Save a manually entered data/environment path for the next launch."""
-        if deploy_mode == "hosted":
-            raise HTTPException(status_code=403, detail="Application folder changes are disabled in hosted mode.")
-        selected = request.path.strip()
-        if not selected:
-            raise HTTPException(status_code=422, detail="Enter an application folder path")
-        target = Path(selected).expanduser()
-        if not target.is_absolute():
-            raise HTTPException(status_code=422, detail="The application folder must be an absolute path")
-        try:
-            target.mkdir(parents=True, exist_ok=True)
-            # Verify that the chosen folder can store app data and a private Python environment.
-            with tempfile.NamedTemporaryFile(prefix=".solarpv-write-check-", dir=target, delete=True):
-                pass
-            version_file, shared_file = installation_path_state_files()
-            atomic_write_path(version_file, str(target.resolve()))
-            atomic_write_path(shared_file, str(target.resolve()))
-        except OSError as exc:
-            raise HTTPException(status_code=422, detail=f"The application folder is not writable: {exc}") from exc
-        return {
-            "path": str(target.resolve()),
-            "restart_required": True,
-            "current_path": str(app_home),
-            "data_moved": False,
-            "message": "The folder path is saved for the next launch. Existing data was not moved; keep the previous folder until you have copied anything you still need.",
-        }
+    from .routes.workspace import build_router as build_workspace_router
+    app.include_router(build_workspace_router(
+        app_home=app_home,
+        deploy_mode=deploy_mode,
+        hosted_data_root=hosted_data_root,
+        run_native_dialog=run_native_dialog,
+        dialog_unavailable_cls=DialogUnavailable,
+        installation_path_state_files=installation_path_state_files,
+        atomic_write_path=atomic_write_path,
+    ))
 
     from .routes.detection_metadata import build_router as build_detection_metadata_router
     app.include_router(build_detection_metadata_router())
@@ -2543,16 +2487,30 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         started = run_detection(selected)
         return {**started, "source_training_job_id": job_id, "source_model_id": result["model_id"]}
 
-    @app.get("/api/v1/queue/accelerator")
-    def get_accelerator_queue(limit: int = 100) -> dict[str, Any]:
-        """Return bounded GPU queue positions without request payloads or paths."""
-        if not 1 <= limit <= 250:
-            raise HTTPException(status_code=422, detail="Queue limit must be between 1 and 250.")
-        return store.get_accelerator_queue(limit=limit)
-
     @app.post("/api/v1/detect", status_code=202)
     def run_detection(request: DetectRequest) -> dict[str, Any]:
         from .inference import InferenceMode
+        from .object_storage import ObjectStorageError, get_storage_backend, parse_object_uri
+        # Stage remote s3:// or gs:// inputs locally before hosted path validation and inference.
+        object_cache_root = (hosted_data_root if hosted_data_root is not None else app_home) / ".object_cache"
+        for field in ("asset_path", "calibration_path", "module_footprints_path", "weights_path"):
+            raw_val = getattr(request, field)
+            if not raw_val:
+                continue
+            try:
+                loc = parse_object_uri(raw_val)
+            except ObjectStorageError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            if loc.is_remote:
+                safe_rel = Path(*[part for part in Path(loc.key).parts if part not in {"", ".", ".."}])
+                staged_dest = object_cache_root / loc.scheme / loc.bucket / safe_rel
+                try:
+                    backend = get_storage_backend(loc)
+                    backend.download_file(loc, staged_dest)
+                except ObjectStorageError as exc:
+                    raise HTTPException(status_code=422, detail=str(exc)) from exc
+                setattr(request, field, str(staged_dest))
+
         # Internal Co-Pilot calls bypass HTTP middleware; enforce the same source boundary here.
         if hosted_data_root is not None:
             try:
@@ -2611,7 +2569,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             if mode == InferenceMode.STANDALONE_THERMAL_BATCH:
                 raise HTTPException(status_code=422, detail="Module-footprint association requires a georeferenced orthomosaic workflow.")
             try:
-                from .module_association import inspect_module_footprint_file, ModuleAssociationError
+                from .module_association import inspect_module_footprint_file
                 module_source_info = inspect_module_footprint_file(request.module_footprints_path)
                 request.module_footprints_path = module_source_info["source_path"]
             except Exception as exc:
@@ -2792,7 +2750,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             process = channel.dispatch(job_id, dispatch_owner=dispatch_owner,
                                        before_send=attach_before_dispatch)
             app.state.inference_worker_process = process
-        except (OSError, BrokenPipeError, WorkerDispatchError) as exc:
+        except (OSError, BrokenPipeError, WorkerDispatchError, RuntimeError, StoreError) as exc:
             # A broken warm process is discarded. The active job is not silently
             # retried: the supervisor will persist a clear start/dispatch failure.
             failed_worker = channel.process
@@ -2871,349 +2829,10 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 "phase": latest_job.get("phase"), "worker_mode": "persistent_headless",
                 "gsd_comparison": gsd_comparison}
 
-    def _persist_review_zip_task(job_id: str, task_id: str, status: str, *,
-                                 descriptor: dict[str, Any] | None = None,
-                                 error: str | None = None) -> dict[str, Any]:
-        """Persist reviewed-ZIP lifecycle without changing the inference job's terminal status."""
-        current = store.get_raw_job_result(job_id)
-        if current is None or current.get("kind") != "inference":
-            raise StoreError("Inference job disappeared while refreshing its reviewed image ZIP.")
-        result = dict(current.get("result") or {})
-        task = {"task_id": task_id, "status": status, "updated_at": datetime.now(timezone.utc).isoformat()}
-        if descriptor is not None:
-            result["image_detection_zip"] = descriptor
-            task["descriptor"] = descriptor
-        if error:
-            task["error"] = str(error)
-        result["review_image_zip_task"] = task
-        progress = dict(current.get("progress") or {})
-        progress["review_image_zip"] = task
-        store.update_job(job_id, result=result, progress=progress,
-                         message=("Reviewed image ZIP refreshed." if status == "completed" else
-                                  f"Reviewed image ZIP {status}."))
-        return task
-
-    def _build_reviewed_image_detection_zip(job_id: str, task_id: str) -> dict[str, Any]:
-        """Build an updated annotated-image ZIP away from the HTTP request thread."""
-        from .config import load_class_map
-        from .export import ExportError, create_image_detection_zip
-
-        job = store.get_raw_job_result(job_id)
-        if job is None or job.get("kind") != "inference":
-            raise StoreError("Inference job not found.")
-        if job.get("status") != "completed" or not isinstance(job.get("result"), dict):
-            raise StoreError("The reviewed image ZIP is available after inference completes.")
-        result = dict(job["result"])
-        image_assets = result.get("image_detection_assets")
-        source_root_value = result.get("image_zip_source_root")
-        metadata = dict(result.get("image_zip_metadata") or {})
-        if not isinstance(image_assets, list) or not image_assets:
-            evidence_ref = result.get("image_detection_evidence_ref")
-            if evidence_ref:
-                try:
-                    from .inference_evidence import read_image_detection_evidence
-                    image_assets = read_image_detection_evidence(
-                        app_home, str(job.get("project_id") or ""), job_id, str(evidence_ref)
-                    )
-                except Exception as evidence_exc:
-                    raise StoreError(f"Persisted source-image evidence is unavailable: {evidence_exc}") from evidence_exc
-        if not isinstance(image_assets, list) or not image_assets or not source_root_value:
-            raise StoreError("This inference run has no persisted source-image evidence for ZIP regeneration.")
-        detections = {item["id"]: item for item in store.list_detections(
-            str(job.get("run_id") or ""), include_retired=False, include_excluded=True
-        )}
-        class_map = load_class_map()
-        regenerated_assets = []
-        excluded_count = 0
-        for asset in image_assets:
-            if not isinstance(asset, dict):
-                continue
-            cloned = dict(asset)
-            rows = []
-            for detection in asset.get("detections") or []:
-                if not isinstance(detection, dict):
-                    continue
-                canonical_id = str(detection.get("canonical_review_detection_id") or detection.get("id") or "")
-                persisted = detections.get(canonical_id)
-                if persisted and persisted.get("excluded"):
-                    excluded_count += 1
-                    continue
-                item = dict(detection)
-                if persisted:
-                    index = int(persisted["model_index"])
-                    class_info = class_map.model_by_index.get(index)
-                    item.update({
-                        "class_index": index, "class_id": int(persisted["class_id"]),
-                        "review_status": persisted["review_status"], "notes": persisted.get("notes") or "",
-                        "excluded": False,
-                        "module_id": persisted.get("module_id"),
-                        "module_association": persisted.get("module_association"),
-                    })
-                    if class_info:
-                        item["class_name"] = class_info["name"]
-                        item["class_display_name"] = class_info["display_name"]
-                rows.append(item)
-            cloned["detections"] = rows
-            if rows:
-                regenerated_assets.append(cloned)
-        if not regenerated_assets:
-            raise StoreError("All source-image detections are excluded; there is nothing left to annotate in the ZIP.")
-
-        export_dir = app_home / "projects" / str(job["project_id"]) / "exports"
-        export_dir.mkdir(parents=True, exist_ok=True)
-        previous = dict(result.get("image_detection_zip") or {})
-        previous_name = Path(str(previous.get("storage_name") or f"{job_id[:12]}_image_detections.zip")).stem
-        storage_name = f"{previous_name}_reviewed_{uuid.uuid4().hex[:8]}.zip"
-        archive_path = export_dir / storage_name
-        archive_result = create_image_detection_zip(
-            regenerated_assets, source_root=source_root_value,
-            anomaly_output_folder=(result.get("anomaly_output_folder") or None),
-            output_path=archive_path, archive_root_name=str(metadata.get("archive_root_name") or previous_name),
-            metadata={**metadata, "reviewed_export": True,
-                      "excluded_detection_count": excluded_count,
-                      "reviewed_from_job": job_id},
-            class_map=class_map,
-        )
-        export_id = store.register_export(
-            str(job["project_id"]), "image_detection_zip", archive_path,
-            run_id=job.get("run_id"), job_id=job_id, sha256=archive_result["sha256"],
-            metadata={"file_name": archive_result["file_name"],
-                      "image_count": archive_result["image_count"],
-                      "annotated_image_count": archive_result["annotated_image_count"],
-                      "detection_count": archive_result["detection_count"],
-                      "excluded_detection_count": excluded_count, "reviewed": True},
-        )
-        descriptor = {
-            "export_id": export_id, "file_name": archive_result["file_name"],
-            "storage_name": storage_name,
-            "download_url": f"/api/v1/detect/{job_id}/export-image-zip",
-            "image_count": archive_result["image_count"],
-            "annotated_image_count": archive_result["annotated_image_count"],
-            "metadata_inventory_count": archive_result["metadata_inventory_count"],
-            "detection_count": archive_result["detection_count"],
-            "omitted_image_count": archive_result["omitted_image_count"],
-            "sha256": archive_result["sha256"],
-            "file_size_bytes": archive_result["file_size_bytes"],
-            "reviewed": True, "excluded_detection_count": excluded_count,
-        }
-        latest = store.get_raw_job_result(job_id)
-        if latest is None:
-            raise StoreError("Inference job disappeared before reviewed ZIP completion could be recorded.")
-        latest_result = dict(latest.get("result") or {})
-        latest_result["image_detection_zip"] = descriptor
-        completed_task = {"task_id": task_id, "status": "completed",
-                          "descriptor": descriptor,
-                          "updated_at": datetime.now(timezone.utc).isoformat()}
-        latest_result["review_image_zip_task"] = completed_task
-        latest_progress = dict(latest.get("progress") or {})
-        latest_progress["review_image_zip"] = completed_task
-        store.update_job(job_id, result=latest_result, progress=latest_progress,
-                         message="Inference completed; reviewed image ZIP refreshed.")
-        return descriptor
-
-    def _run_reviewed_image_zip_task(job_id: str, task_id: str) -> None:
-        try:
-            _persist_review_zip_task(job_id, task_id, "running")
-            descriptor = _build_reviewed_image_detection_zip(job_id, task_id)
-            logging.info("Reviewed image ZIP task %s completed for inference job %s", task_id, job_id)
-        except Exception as exc:
-            logging.exception("Reviewed image ZIP task %s failed for inference job %s", task_id, job_id)
-            try:
-                _persist_review_zip_task(job_id, task_id, "failed", error=f"{type(exc).__name__}: {exc}")
-            except Exception:
-                logging.exception("Could not persist reviewed image ZIP failure for job %s", job_id)
-        finally:
-            with app.state.review_zip_tasks_lock:
-                app.state.review_zip_tasks.pop(job_id, None)
-
-    @app.post("/api/v1/detect/{job_id}/refresh-image-zip", status_code=202)
-    def refresh_reviewed_image_detection_zip(job_id: str) -> dict[str, Any]:
-        """Queue an updated reviewed-image ZIP and return immediately."""
-        job = store.get_raw_job_result(job_id)
-        if job is None or job.get("kind") != "inference":
-            raise HTTPException(status_code=404, detail="Inference job not found.")
-        if job.get("status") != "completed" or not isinstance(job.get("result"), dict):
-            raise HTTPException(status_code=409, detail="The reviewed image ZIP is available after inference completes.")
-        image_assets = job["result"].get("image_detection_assets")
-        evidence_ref = job["result"].get("image_detection_evidence_ref")
-        source_root_value = job["result"].get("image_zip_source_root")
-        if (not isinstance(image_assets, list) or not image_assets) and not evidence_ref:
-            raise HTTPException(status_code=409, detail="This inference run has no persisted source-image evidence for ZIP regeneration.")
-        if not source_root_value:
-            raise HTTPException(status_code=409, detail="This inference run has no source folder for ZIP regeneration.")
-        with app.state.review_zip_tasks_lock:
-            active = app.state.review_zip_tasks.get(job_id)
-            if active:
-                return {"job_id": job_id, "task_id": active["task_id"], "status": active["status"],
-                        "status_url": f"/api/v1/detect/{job_id}/refresh-image-zip/status"}
-            task_id = uuid.uuid4().hex
-            task = {"task_id": task_id, "status": "queued"}
-            app.state.review_zip_tasks[job_id] = task
-        try:
-            _persist_review_zip_task(job_id, task_id, "queued")
-            thread = threading.Thread(target=_run_reviewed_image_zip_task, args=(job_id, task_id),
-                                      daemon=True, name=f"reviewed-image-zip-{job_id[:8]}")
-            thread.start()
-            with app.state.review_zip_tasks_lock:
-                if app.state.review_zip_tasks.get(job_id, {}).get("task_id") == task_id:
-                    app.state.review_zip_tasks[job_id]["status"] = "running"
-            return {"job_id": job_id, "task_id": task_id, "status": "queued",
-                    "status_url": f"/api/v1/detect/{job_id}/refresh-image-zip/status"}
-        except Exception as exc:
-            with app.state.review_zip_tasks_lock:
-                app.state.review_zip_tasks.pop(job_id, None)
-            try:
-                _persist_review_zip_task(job_id, task_id, "failed", error=f"{type(exc).__name__}: {exc}")
-            except Exception:
-                logging.exception("Could not persist reviewed image ZIP queue failure for %s", job_id)
-            raise HTTPException(status_code=500, detail=f"Could not queue reviewed image ZIP: {exc}") from exc
-
-    @app.get("/api/v1/detect/{job_id}/refresh-image-zip/status")
-    def get_reviewed_image_zip_status(job_id: str) -> dict[str, Any]:
-        """Poll only the small reviewed-ZIP task record, never the inference detections."""
-        persisted = store.get_job_status(job_id)
-        if persisted is None or persisted.get("kind") != "inference":
-            raise HTTPException(status_code=404, detail="Inference job not found.")
-        task = (persisted.get("progress") or {}).get("review_image_zip") or {}
-        if not task:
-            raise HTTPException(status_code=404, detail="No reviewed image ZIP task exists for this job.")
-        if task.get("status") in {"queued", "running"}:
-            with app.state.review_zip_tasks_lock:
-                active = app.state.review_zip_tasks.get(job_id)
-            if not active or active.get("task_id") != task.get("task_id"):
-                # A process restart or unexpected worker loss interrupted the task.
-                try:
-                    _persist_review_zip_task(job_id, str(task.get("task_id") or "unknown"), "failed",
-                                             error="Reviewed ZIP worker is no longer attached; request a new refresh.")
-                except Exception:
-                    logging.exception("Could not persist interrupted reviewed ZIP task for %s", job_id)
-                return {"job_id": job_id, **task, "status": "failed",
-                        "error": "Reviewed ZIP worker is no longer attached; request a new refresh."}
-        return {"job_id": job_id, **task}
-
-    @app.get("/api/v1/detect/{job_id}/export-image-zip")
-    def download_image_detection_zip(job_id: str):
-        """Download the immutable per-image detection package created by this inference job."""
-        job = store.get_job(job_id)
-        if job is None or job.get("kind") != "inference":
-            raise HTTPException(status_code=404, detail="Inference job not found.")
-        if job.get("status") != "completed":
-            raise HTTPException(status_code=409, detail="Image-detection ZIP is available after inference has completed.")
-        descriptor = ((job.get("result") or {}).get("image_detection_zip") or {})
-        storage_name = str(descriptor.get("storage_name") or "")
-        if not storage_name or Path(storage_name).name != storage_name:
-            raise HTTPException(status_code=404, detail="This inference job has no image-detection ZIP export.")
-        exports_root = app_home / "projects" / str(job["project_id"]) / "exports"
-        try:
-            export_path = resolve_within_root(exports_root, storage_name,
-                                              label="Image-detection ZIP", must_exist=True)
-        except PathBoundaryError as exc:
-            raise HTTPException(status_code=404, detail="The registered image-detection ZIP is unavailable.") from exc
-        if not export_path.is_file() or export_path.suffix.lower() != ".zip":
-            raise HTTPException(status_code=404, detail="The registered image-detection ZIP is unavailable.")
-        return FileResponse(export_path, media_type="application/zip",
-                            filename=str(descriptor.get("file_name") or f"{job_id[:8]}_images.zip"),
-                            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
-
-    @app.post("/api/v1/detect/{job_id}/export-geojson")
-    def export_detection_geojson(job_id: str, request: GeoJSONExportRequest) -> dict[str, Any]:
-        """Export reviewed orthomosaic detections as a compact WGS84 FeatureCollection."""
-        from .config import load_class_map
-        from .export import ExportError, build_inference_geojson
-
-        job = store.get_job(job_id)
-        if job is None or job.get("kind") != "inference":
-            raise HTTPException(status_code=404, detail="Inference job not found.")
-        if job.get("status") != "completed" or not isinstance(job.get("result"), dict):
-            raise HTTPException(status_code=409, detail="GeoJSON export is available after inference has completed.")
-        stored_assets = list(job["result"].get("assets") or [])
-
-        stored_by_id = {str(asset.get("asset_id")): asset for asset in stored_assets}
-        export_assets: list[dict[str, Any]] = []
-        seen_asset_ids: set[str] = set()
-        for submitted in request.assets:
-            asset_id = submitted.asset_id
-            if asset_id in seen_asset_ids:
-                raise HTTPException(status_code=422, detail=f"Duplicate asset submitted for GeoJSON export: {asset_id}")
-            seen_asset_ids.add(asset_id)
-            stored = stored_by_id.get(asset_id)
-            if stored is None:
-                raise HTTPException(status_code=404, detail=f"Asset does not belong to this inference job: {asset_id}")
-            if stored.get("coordinate_space") != "georeferenced":
-                raise HTTPException(status_code=422, detail="Raw-image pixel detections cannot be exported as geographic GeoJSON.")
-            stored_detections = {str(item.get("id")): item for item in (stored.get("detections") or [])}
-            submitted_detections = []
-            for item in submitted.detections:
-                original = stored_detections.get(item.id)
-                if original is None:
-                    raise HTTPException(status_code=422, detail=f"Detection does not belong to the selected inference asset: {item.id}")
-                detection_payload = item.model_dump()
-                # Preserve source provenance from the server-side inference record.
-                detection_payload["detection_source"] = original.get("detection_source")
-                detection_payload["source_image"] = original.get("source_image")
-                detection_payload["review_status"] = original.get("review_status", "needs_review")
-                detection_payload["notes"] = original.get("notes", "")
-                detection_payload["excluded"] = bool(original.get("excluded", False))
-                detection_payload["module_id"] = original.get("module_id")
-                detection_payload["module_association"] = original.get("module_association")
-                if not detection_payload["excluded"]:
-                    submitted_detections.append(detection_payload)
-            export_assets.append({
-                "run_id": job.get("run_id") or stored.get("run_id"),
-                "measurement_state": stored.get("measurement_state"),
-                "source_type": stored.get("source_type"),
-                "asset_id": asset_id,
-                "asset_path": stored.get("asset_path"),
-                "asset_name": stored.get("asset_name"),
-                "coordinate_space": stored.get("coordinate_space"),
-                "crs": stored.get("crs"),
-                "transform": stored.get("transform"),
-                "width": stored.get("width"),
-                "height": stored.get("height"),
-                "detections": submitted_detections,
-            })
-
-        try:
-            request_record = job.get("request") or {}
-            module_dimension_metadata = {
-                "runtime_provider": (job.get("progress") or {}).get("runtime_provider", "unknown"),
-                "module_dimensions_enabled": bool(request_record.get("use_module_dimensions", False)),
-                "multiple_module_dimensions": bool(request_record.get("multiple_module_dimensions", False)),
-                "module_dimensions": request_record.get("module_dimensions", []) or [],
-                "module_dimension_unit": "m",
-                "module_type": request_record.get("module_type", "other"),
-                "module_type_warning": request_record.get("module_type_warning"),
-                "module_association_enabled": bool(request_record.get("module_footprints_path")),
-                "module_footprints_source": (Path(request_record["module_footprints_path"]).name
-                                             if request_record.get("module_footprints_path") else None),
-            }
-            payload = build_inference_geojson(
-                export_assets, class_map=load_class_map(), metadata=module_dimension_metadata
-            )
-            # Preserve the exact RFC 7946 payload returned to the browser and also
-            # save an immutable copy linked to project/run/job for future adapters.
-            export_dir = app_home / "projects" / job["project_id"] / "exports"
-            export_dir.mkdir(parents=True, exist_ok=True)
-            export_path = export_dir / f"{job_id}_{uuid.uuid4().hex[:8]}_reviewed.geojson"
-            temp_path = export_path.with_suffix(export_path.suffix + ".tmp")
-            export_bytes = (json.dumps(payload, ensure_ascii=False, allow_nan=False, indent=2) + "\n").encode("utf-8")
-            temp_path.write_bytes(export_bytes)
-            os.replace(temp_path, export_path)
-            export_sha256 = __import__("hashlib").sha256(export_bytes).hexdigest()
-            export_id = store.register_export(
-                job["project_id"], "geojson", export_path, run_id=job.get("run_id"),
-                job_id=job_id, sha256=export_sha256,
-                metadata={"feature_count": len(payload.get("features", [])),
-                          "coordinate_reference_system": "EPSG:4326",
-                          "reviewed": True, "source_job_id": job_id,
-                          **module_dimension_metadata},
-            )
-        except ExportError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        except Exception as exc:
-            raise HTTPException(status_code=500, detail=f"Could not save/register GeoJSON export: {exc}") from exc
-        return payload
-
+    from .routes.detection_exports import build_router as build_detection_exports_router
+    app.include_router(build_detection_exports_router(store=store, app_home=app_home, state=app.state))
+    from .routes.storage import build_storage_router
+    app.include_router(build_storage_router(app_home=app_home, hosted_data_root=hosted_data_root))
 
     app.state.training_executor = start_training
 

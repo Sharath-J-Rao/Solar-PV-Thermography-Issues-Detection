@@ -64,13 +64,13 @@ echo Installing the pinned hardware-compatible PyTorch build.
 if errorlevel 1 goto :installfail
 
 :install_pycolmap
-"%PYTHON%" -m pip install "%APP_DIR%[localization]" --disable-pip-version-check --no-input --progress-bar on --log "%INSTALL_DIR%\logs\localization_dependencies_install.log"
+"%PYTHON%" -m pip install --upgrade "%APP_DIR%[localization]" --disable-pip-version-check --no-input --progress-bar on --cache-dir "%PIP_CACHE_DIR%" --log "%INSTALL_DIR%\logs\localization_dependencies_install.log"
 if errorlevel 1 goto :installfail
 "%PYTHON%" -c "from lightglue import ALIKED,LightGlue" >nul 2>nul
 if not errorlevel 1 goto :verify_localization
 where git >nul 2>nul
 if errorlevel 1 goto :gitmissing
-"%PYTHON%" -m pip install "git+https://github.com/cvg/LightGlue.git@5a650c444718caffc2669dc0094cde908f42dd73" --disable-pip-version-check --no-input --progress-bar on --log "%INSTALL_DIR%\logs\localization_dependencies_install.log"
+"%PYTHON%" -m pip install "git+https://github.com/cvg/LightGlue.git@5a650c444718caffc2669dc0094cde908f42dd73" --disable-pip-version-check --no-input --progress-bar on --cache-dir "%PIP_CACHE_DIR%" --log "%INSTALL_DIR%\logs\localization_dependencies_install.log"
 if errorlevel 1 goto :installfail
 :verify_localization
 "%PYTHON%" -m pip check

@@ -149,7 +149,8 @@ def _read_tiff_crop(path: Path, polygon: list[list[float]]) -> tuple[Any, CropBo
         return Image.fromarray(rgb, mode="RGB"), bounds
 
 
-def _encode_crop(path: str | Path, geometry: dict[str, Any]) -> tuple[str, CropBounds]:
+def encode_crop_jpeg_bytes(path: str | Path, geometry: dict[str, Any]) -> tuple[bytes, CropBounds]:
+    """Read and encode a 20%-padded detection crop as bounded JPEG bytes."""
     try:
         from PIL import Image
     except ImportError as exc:
@@ -180,6 +181,11 @@ def _encode_crop(path: str | Path, geometry: dict[str, Any]) -> tuple[str, CropB
         payload = output.getvalue()
     if len(payload) > MAX_CROP_BYTES:
         raise VLMReviewError("A padded detection crop exceeds the VLM image size limit.")
+    return payload, bounds
+
+
+def _encode_crop(path: str | Path, geometry: dict[str, Any]) -> tuple[str, CropBounds]:
+    payload, bounds = encode_crop_jpeg_bytes(path, geometry)
     uri = "data:image/jpeg;base64," + base64.b64encode(payload).decode("ascii")
     return uri, bounds
 
