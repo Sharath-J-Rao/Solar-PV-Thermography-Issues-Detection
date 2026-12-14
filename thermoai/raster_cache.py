@@ -61,6 +61,9 @@ def get_thread_raster(path: str | Path):
 
 def close_thread_rasters() -> None:
     """Close every dataset owned by the current worker/request thread."""
+    # A child process must not explicitly close its parent's GDAL handles.
+    if getattr(_LOCAL, "pid", None) != os.getpid():
+        return
     cache = getattr(_LOCAL, "datasets", None)
     if not cache:
         return
