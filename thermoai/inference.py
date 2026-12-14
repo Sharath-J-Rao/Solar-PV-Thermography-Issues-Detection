@@ -834,12 +834,12 @@ class InferencePipeline:
                         break
                     try:
                         raw_win, valid_mask = read_window(win.x_off, win.y_off, win.width, win.height)
-                        if valid_mask is not None and self.config.nodata_skip_fraction > 0.0:
+                        if valid_mask is not None:
                             valid = np.asarray(valid_mask, dtype=bool)
                             # A pixel is usable if at least one selected display band is valid.
                             pixel_valid = np.any(valid, axis=0) if valid.ndim == 3 else valid
                             valid_fraction = float(pixel_valid.mean()) if pixel_valid.size else 0.0
-                            if valid_fraction < self.config.nodata_skip_fraction:
+                            if valid_fraction == 0.0 or valid_fraction < self.config.nodata_skip_fraction:
                                 prepared.append((win, None, None, True))
                                 continue
                         tile_data = (
