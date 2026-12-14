@@ -2253,6 +2253,16 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         # not a replacement for the worker-side trust boundary.
         if getattr(app.state, "training_worker_context", None) is None:
             request = normalize_legacy_virtual_dataset_request(request)
+            if hosted_data_root is not None:
+                try:
+                    for field in ("dataset_parent", "data_yaml"):
+                        value = getattr(request, field)
+                        if value:
+                            raw = Path(value).expanduser()
+                            reject_linked_path_components(hosted_data_root, raw, label=field)
+                            setattr(request, field, str(resolve_within_root(hosted_data_root, raw, label=field, must_exist=True)))
+                except (OSError, RuntimeError, ValueError) as exc:
+                    raise HTTPException(status_code=422, detail="Training dataset is unavailable within the hosted data root.") from exc
             if not request.dataset_parent and request.data_yaml:
                 from .training import TrainingDataError, _safe_yaml_load, _class_names
                 from .config import ConfigError, validate_class_names
