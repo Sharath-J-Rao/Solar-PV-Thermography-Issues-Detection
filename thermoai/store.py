@@ -2830,7 +2830,7 @@ class SQLiteStore:
             return
         jobs = conn.execute(
             "SELECT id,result_json FROM jobs WHERE run_id=? AND kind='inference'", (run_id,)
-        ).fetchall()
+        )
         for job in jobs:
             result = _load(job["result_json"], {})
             if not isinstance(result, dict):
