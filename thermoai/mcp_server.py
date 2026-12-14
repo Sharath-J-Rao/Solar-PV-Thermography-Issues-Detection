@@ -558,7 +558,8 @@ class SolarPVMCPService:
             raise ValueError("Select 1–100 unique detection IDs.")
         payload = {"confirmed": True, "job_id": job_id,
                    "detection_ids": [_safe_id(item, "detection_id") for item in detection_ids],
-                   "instruction": _bounded_text(instruction, "instruction", 2000)}
+                   "instruction": _bounded_text(instruction, "instruction", 2000),
+                   "conversation_id": _conversation_id(None)}
         if pattern_id is not None:
             payload["pattern_id"] = _safe_id(pattern_id, "pattern_id")
         result = self.client.request("POST", "/api/v1/train/ai/review/analyze",
