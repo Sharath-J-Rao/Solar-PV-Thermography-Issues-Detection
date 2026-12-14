@@ -5,10 +5,12 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 
 from ..schemas import MakeDatasetRequest, MakeDatasetFolderRequest
+from ..dataset_jobs import DatasetJobBusy, DatasetJobService
+from ..filesystem import PathBoundaryError
 
 
-def build_router() -> APIRouter:
-    """Register dataset construction using existing builders."""
+def build_router(service: DatasetJobService | None = None) -> APIRouter:
+    """Register synchronous desktop endpoints and optional persisted Make Data jobs."""
     router = APIRouter()
 
     @router.post("/api/v1/dataset/make")
@@ -54,5 +56,26 @@ def build_router() -> APIRouter:
             )
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    if service is not None:
+        @router.post("/api/v1/dataset/make-job", status_code=202)
+        def make_dataset_job(request: MakeDatasetRequest) -> dict[str, Any]:
+            """Queue one dataset while preserving its orthomosaic's native CRS."""
+            try:
+                return service.start(request, folder=False)
+            except DatasetJobBusy as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            except (ValueError, PathBoundaryError) as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        @router.post("/api/v1/dataset/make-folder-job", status_code=202)
+        def make_folder_job(request: MakeDatasetFolderRequest) -> dict[str, Any]:
+            """Queue paired site folders using the existing independent-CRS builder."""
+            try:
+                return service.start(request, folder=True)
+            except DatasetJobBusy as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            except (ValueError, PathBoundaryError) as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     return router
