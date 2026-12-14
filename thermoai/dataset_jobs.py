@@ -88,22 +88,31 @@ class DatasetJobService:
                                       message="Make Data queued.", exclusive_kind="dataset")
             except StoreError as exc:
                 raise DatasetJobBusy(str(exc)) from exc
-            owner_metadata = {"worker_type": "dataset_process",
-                              "worker_pid": os.getpid(),
-                              "worker_identity": process_identity_for_pid(os.getpid())}
-            self.store.update_job(job_id, progress=owner_metadata)
-            worker = threading.Thread(target=self._run, args=(job_id, payload, folder, owner_metadata),
-                                      name=f"make-data-{job_id[:8]}", daemon=True)
-            self._active_id = job_id
-            self._worker = worker
             try:
+                owner_metadata = {"worker_type": "dataset_process",
+                                  "worker_pid": os.getpid(),
+                                  "worker_identity": process_identity_for_pid(os.getpid())}
+                self.store.update_job(job_id, progress=owner_metadata)
+                worker = threading.Thread(
+                    target=self._run, args=(job_id, payload, folder, owner_metadata),
+                    name=f"make-data-{job_id[:8]}", daemon=True,
+                )
+                self._active_id = job_id
+                self._worker = worker
                 worker.start()
             except Exception as exc:
                 self._active_id = None
                 self._worker = None
-                self.store.update_job(job_id, status="failed", phase="startup",
-                                      message="Make Data worker could not start.",
-                                      error={"type": type(exc).__name__, "message": str(exc)})
+                try:
+                    self.store.update_job(
+                        job_id, status="failed", phase="startup",
+                        message="Make Data worker could not start.",
+                        error={"type": type(exc).__name__, "message": str(exc)},
+                    )
+                except Exception:
+                    logging.getLogger(__name__).exception(
+                        "Could not mark Make Data startup failure; job %s may need recovery.", job_id,
+                    )
                 raise
         return {"job_id": job_id, "project_id": project["id"], "kind": "dataset",
                 "status": "queued", "message": "Make Data queued.",
