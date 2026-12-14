@@ -77,3 +77,26 @@ def test_permanent_source_installer_runs_with_windows_paths_containing_spaces_an
     actual_output = os.path.normcase(output_file.read_text(encoding="utf-8").strip())
     expected_output = os.path.normcase(str(installed_source.resolve()))
     assert actual_output == expected_output
+
+
+@pytest.mark.parametrize("exit_code", [0, 7])
+def test_locked_launcher_preserves_spaced_path_and_exit_code(tmp_path: Path, exit_code: int) -> None:
+    if os.name != "nt":
+        pytest.skip("Windows CMD and PowerShell required.")
+    powershell = shutil.which("powershell.exe")
+    if not powershell:
+        pytest.skip("Windows PowerShell unavailable.")
+    folder = tmp_path / "Sharath Solar PV (release)"
+    folder.mkdir()
+    batch = folder / "launch test.bat"
+    batch.write_text(
+        '@echo off\nif not "%SOLARPV_INSTALL_LOCK_HELD%"=="1" exit /b 99\n'
+        f'exit /b {exit_code}\n', encoding="ascii"
+    )
+    helper = Path(__file__).resolve().parents[1] / "Run_Installer_Locked.ps1"
+    result = subprocess.run(
+        [powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+         "-File", str(helper), "-Installer", str(batch)],
+        capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert result.returncode == exit_code, result.stdout + result.stderr
