@@ -593,6 +593,59 @@ class SolarPVMCPService:
         return _select(payload, ("job_id", "run_id", "project_id", "status", "message",
                                   "recommendation_id", "ai_recommendation_status"))
 
+    def start_make_data(self, *, confirmed: bool, tif_path: str, geojson_path: str,
+                        out_dir: str, module_type: str = "other",
+                        tile_width: int = 1024, tile_height: int = 1024,
+                        overlap: float = 0.2, min_area_px: float = 4.0,
+                        geojson_crs: str | None = None,
+                        create_grayscale_mirror: bool = False) -> dict[str, Any]:
+        """Queue the existing native-CRS Make Data builder, without waiting for tile generation."""
+        if confirmed is not True:
+            raise PermissionError("Make Data requires explicit host-user approval.")
+        payload = {
+            "tif_path": _bounded_text(tif_path, "tif_path"),
+            "geojson_path": _bounded_text(geojson_path, "geojson_path"),
+            "out_dir": _bounded_text(out_dir, "out_dir"),
+            "module_type": _bounded_text(module_type, "module_type", 40),
+            "tile_width": tile_width, "tile_height": tile_height,
+            "overlap": overlap, "min_area_px": min_area_px,
+            "geojson_crs": geojson_crs,
+            "create_grayscale_mirror": bool(create_grayscale_mirror),
+        }
+        response = self.client.request(
+            "POST", "/api/v1/dataset/make-job", payload=payload,
+            tool="start_make_data", sensitive=True,
+        )
+        if not isinstance(response, dict) or not isinstance(response.get("job_id"), str):
+            raise MCPServiceError("Make Data API returned an invalid job reservation.")
+        return _select(response, ("job_id", "project_id", "kind", "status", "message", "status_url"))
+
+    def start_batch_make_data(self, *, confirmed: bool, source_root: str,
+                              out_dir: str, module_type: str | None = None,
+                              tile_width: int = 1024, tile_height: int = 1024,
+                              overlap: float = 0.2, min_area_px: float = 4.0,
+                              geojson_crs: str | None = None,
+                              create_grayscale_mirror: bool = False) -> dict[str, Any]:
+        """Queue folder-pair discovery and build using the existing site-specific CRS logic."""
+        if confirmed is not True:
+            raise PermissionError("Batch Make Data requires explicit host-user approval.")
+        payload = {
+            "source_root": _bounded_text(source_root, "source_root"),
+            "out_dir": _bounded_text(out_dir, "out_dir"),
+            "module_type": _bounded_text(module_type, "module_type", 40) if module_type else None,
+            "tile_width": tile_width, "tile_height": tile_height,
+            "overlap": overlap, "min_area_px": min_area_px,
+            "geojson_crs": geojson_crs,
+            "create_grayscale_mirror": bool(create_grayscale_mirror),
+        }
+        response = self.client.request(
+            "POST", "/api/v1/dataset/make-folder-job", payload=payload,
+            tool="start_batch_make_data", sensitive=True,
+        )
+        if not isinstance(response, dict) or not isinstance(response.get("job_id"), str):
+            raise MCPServiceError("Batch Make Data API returned an invalid job reservation.")
+        return _select(response, ("job_id", "project_id", "kind", "status", "message", "status_url"))
+
     def start_training(self, *, confirmed: bool, data_yaml: str | None = None,
                        dataset_parent: str | None = None, variant: str | None = None,
                        epochs: int | None = None, batch: int | None = None,
@@ -794,6 +847,44 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
     def solarpv_get_inference_summary(job_id: str) -> dict[str, Any]:
         """Read a compact inference result summary without detections or imagery."""
         return service.get_inference_summary(job_id)
+
+    @server.tool()
+    async def solarpv_start_make_data(
+        ctx: Context, tif_path: str, geojson_path: str, out_dir: str,
+        module_type: str = "other", tile_width: int = 1024, tile_height: int = 1024,
+        overlap: float = 0.2, min_area_px: float = 4.0,
+        geojson_crs: str | None = None, create_grayscale_mirror: bool = False,
+    ) -> dict[str, Any]:
+        """Approve one asynchronous Make Data job; preserve the source orthomosaic CRS."""
+        name = _display_basename(_bounded_text(tif_path, "tif_path"), fallback="orthomosaic")
+        if not await _approved(ctx, f"Create a training dataset from {name} and its GeoJSON? This writes training tiles to the configured API data folder."):
+            _record_declined("start_make_data")
+            return {"status": "cancelled", "message": "User did not approve Make Data."}
+        return service.start_make_data(
+            confirmed=True, tif_path=tif_path, geojson_path=geojson_path,
+            out_dir=out_dir, module_type=module_type, tile_width=tile_width,
+            tile_height=tile_height, overlap=overlap, min_area_px=min_area_px,
+            geojson_crs=geojson_crs, create_grayscale_mirror=create_grayscale_mirror,
+        )
+
+    @server.tool()
+    async def solarpv_start_batch_make_data(
+        ctx: Context, source_root: str, out_dir: str, module_type: str | None = None,
+        tile_width: int = 1024, tile_height: int = 1024,
+        overlap: float = 0.2, min_area_px: float = 4.0,
+        geojson_crs: str | None = None, create_grayscale_mirror: bool = False,
+    ) -> dict[str, Any]:
+        """Approve asynchronous per-site Make Data; each orthomosaic keeps its own CRS."""
+        source = _display_basename(_bounded_text(source_root, "source_root"), fallback="selected source folder")
+        if not await _approved(ctx, f"Build independently georeferenced training datasets from paired images and GeoJSON files under {source}?"):
+            _record_declined("start_batch_make_data")
+            return {"status": "cancelled", "message": "User did not approve batch Make Data."}
+        return service.start_batch_make_data(
+            confirmed=True, source_root=source_root, out_dir=out_dir,
+            module_type=module_type, tile_width=tile_width,
+            tile_height=tile_height, overlap=overlap, min_area_px=min_area_px,
+            geojson_crs=geojson_crs, create_grayscale_mirror=create_grayscale_mirror,
+        )
 
     @server.tool()
     async def solarpv_start_training(ctx: Context, data_yaml: str | None = None, dataset_parent: str | None = None,
