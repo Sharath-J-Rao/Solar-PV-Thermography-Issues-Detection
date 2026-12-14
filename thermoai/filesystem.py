@@ -30,7 +30,10 @@ def is_link_or_reparse_stat(info: os.stat_result) -> bool:
         return False
     # Python 3.10+ exposes st_reparse_tag on Windows. Do not reject all reparse
     # points: cloud hydration/placeholder tags are ordinary OneDrive storage.
-    return int(getattr(info, "st_reparse_tag", 0) or 0) in _LINK_REPARSE_TAGS
+    # All name-surrogate tags redirect name resolution, including future tags.
+    # Non-surrogate cloud placeholders remain supported.
+    tag = int(getattr(info, "st_reparse_tag", 0) or 0)
+    return tag in _LINK_REPARSE_TAGS or bool(tag & 0x20000000)
 
 
 def is_link_or_reparse_point(path: str | Path) -> bool:
