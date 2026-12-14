@@ -49,3 +49,5 @@ H-02, H-03 and H-04 are CLOSED for implementation tracking. Hardware/runtime val
 - C01: 3aca335 preserves installed ONNX profile during launcher repair; launcher now rejects multiple installed ONNX distributions before reuse. Existing optional installers stage replacement and rollback wheels; concurrency and full dependency rollback remain to audit. No Windows execution verified.
 
 - C01 Unicode: c68a62d explicit UTF-8 Python discovery and saved path decoding; 314a80a/0c6550d/7d6eb82/74c32ff/9b704e7/babcb2e/00e8247 align all seven CMD entrypoints with UTF-8 and disable delayed expansion. Windows Unicode path acceptance pending; do not claim full Unicode certification. Next dependency concurrency, rollback and marker validation. H02–H04 closure unchanged.
+
+- C01: 23ba9a0 checks installed core/raster/image requirements against current pyproject before trusting runtime marker. Selected ONNX extra version check and dependency transaction concurrency/rollback remain open. No runtime tests executed. H02–H04 closed unchanged.
