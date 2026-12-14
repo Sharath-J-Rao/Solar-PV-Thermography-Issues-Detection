@@ -2316,7 +2316,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
     def train_from_make_data_job(job_id: str, request: TrainRequest) -> dict[str, Any]:
         """Start existing training on a verified completed Make Data job, without path handoff."""
         if any((request.data_yaml, request.dataset_parent, request.prepared_dataset_dir,
-                request.prepared_dataset_summary, request.params)):
+                request.prepared_dataset_summary, request.params, request.expected_dataset_yamls)):
             raise HTTPException(status_code=422, detail="Dataset source is fixed by the completed Make Data job.")
         source = store.get_raw_job_result(job_id)
         if source is None or source.get("kind") != "dataset":
@@ -2360,7 +2360,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 dataset_parent, data_yaml = None, str(verified_source(result.get("data_yaml")))
         except (OSError, RuntimeError, ValueError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
-        selected = request.model_copy(update={"dataset_parent": dataset_parent, "data_yaml": data_yaml})
+        selected = request.model_copy(update={"dataset_parent": dataset_parent, "data_yaml": data_yaml,
+                                              "expected_dataset_yamls": sorted(map(str, expected)) if dataset_parent else None})
         started = start_training(selected)
         return {**started, "source_dataset_job_id": job_id}
 
