@@ -105,6 +105,50 @@ def build_router(*, store: Any, raster_cache: RasterCacheLifecycle | None = None
         except Exception as exc:
             raise HTTPException(status_code=422, detail=f"Could not inspect raster for tiled viewing: {exc}") from exc
 
+    @router.get("/api/v1/runs/{run_id}/tiles/{asset_id}/coordinates")
+    def get_native_pixel_coordinates(
+        run_id: str, asset_id: str,
+        pixel_x: float = Query(...), pixel_y: float = Query(...),
+    ) -> dict[str, Any]:
+        """Resolve a clicked source pixel to its native CRS and WGS84 coordinates.
+
+        Reuse the run/asset authorization boundary of the tile endpoint. A
+        non-georeferenced image has native pixel coordinates but no lon/lat.
+        """
+        if not all(math.isfinite(value) for value in (pixel_x, pixel_y)):
+            raise HTTPException(status_code=422, detail="Pixel coordinates must be finite.")
+        asset_record = store.get_run_asset(run_id, asset_id)
+        if asset_record is None:
+            raise HTTPException(status_code=404, detail="The raster is not linked to this inference run.")
+        source = Path(asset_record["asset_path"]).expanduser()
+        if is_link_or_reparse_point(source) or not source.is_file():
+            raise HTTPException(status_code=404, detail="The linked raster is no longer available.")
+        try:
+            with raster_cache.borrow(source) as dataset:
+                if not (0 <= pixel_x < dataset.width and 0 <= pixel_y < dataset.height):
+                    raise HTTPException(status_code=422, detail="Pixel location is outside the source raster.")
+                native_x, native_y = dataset.transform * (pixel_x, pixel_y)
+                if not all(math.isfinite(float(value)) for value in (native_x, native_y)):
+                    raise ValueError("Raster transform returned non-finite map coordinates.")
+                result = {
+                    "pixel_x": pixel_x, "pixel_y": pixel_y,
+                    "native_x": float(native_x), "native_y": float(native_y),
+                    "crs": str(dataset.crs) if dataset.crs else None,
+                    "longitude": None, "latitude": None,
+                }
+                if dataset.crs:
+                    from rasterio.warp import transform as transform_coords
+                    lons, lats = transform_coords(dataset.crs, "EPSG:4326", [native_x], [native_y])
+                    lon, lat = float(lons[0]), float(lats[0])
+                    if not (math.isfinite(lon) and math.isfinite(lat) and -90 <= lat <= 90):
+                        raise ValueError("Raster CRS transformation returned invalid geographic coordinates.")
+                    result["longitude"], result["latitude"] = lon, lat
+                return result
+        except HTTPException:
+            raise
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=422, detail=f"Could not locate pixel: {exc}") from exc
+
     @router.get("/api/v1/runs/{run_id}/tiles/{asset_id}/{z}/{x}/{y}.png")
     def get_native_raster_tile(run_id: str, asset_id: str, z: int, x: int, y: int) -> Response:
         """Render one bounded 256px tile from the run-linked raster at native-pixel XYZ coordinates."""
