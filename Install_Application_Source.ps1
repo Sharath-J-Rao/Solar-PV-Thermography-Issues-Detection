@@ -77,7 +77,7 @@ if (-not (Test-Path -LiteralPath $source -PathType Container)) { throw "Source r
 if (-not (Test-Path -LiteralPath $appHomePath -PathType Container)) { throw "Permanent application folder does not exist: $appHomePath" }
 Assert-RealDirectory $source 'ZIP source folder'
 Assert-RealDirectory $appHomePath 'Permanent application folder'
-if ($AppVersion -notmatch '^[0-9]+(?:\.[0-9]+){3,4}$') { throw "Invalid application version: $AppVersion" }
+if ($AppVersion -notmatch '^[0-9]+(?:\.[0-9]+){2,4}$') { throw "Invalid application version: $AppVersion" }
 $appParent = Join-Path $appHomePath 'app'
 if (-not (Test-Path -LiteralPath $appParent)) { New-Item -ItemType Directory -Path $appParent -Force | Out-Null }
 Assert-RealDirectory $appParent 'Permanent application source parent'
