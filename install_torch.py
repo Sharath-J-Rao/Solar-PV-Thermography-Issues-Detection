@@ -1,4 +1,4 @@
-"""Install one compatible PyTorch wheel: CUDA for a supported NVIDIA driver, CPU otherwise."""
+"""Install compatible PyTorch and TorchVision wheels from the same hardware channel."""
 from __future__ import annotations
 
 import argparse
@@ -38,7 +38,7 @@ def detect_driver() -> str | None:
 def install(channel: str, log_path: Path) -> int:
     index = "cpu" if channel == "cpu" else channel
     command = [
-        sys.executable, "-m", "pip", "install", "--no-deps", f"torch=={TORCH_VERSION}",
+        sys.executable, "-m", "pip", "install", "--upgrade", "--force-reinstall", f"torch=={TORCH_VERSION}", "torchvision",
         "--index-url", f"https://download.pytorch.org/whl/{index}", "--disable-pip-version-check",
         "--no-input", "--progress-bar", "on", "--log", str(log_path),
     ]
@@ -57,7 +57,7 @@ def verify(channel: str) -> bool:
     # Probe in a fresh interpreter: a failed CUDA import or CPU fallback must
     # never reuse torch modules or native libraries loaded before reinstalling.
     probe = (
-        "import json, torch; print(json.dumps({'version': torch.__version__, "
+        "import json, torch, torchvision; device = " + repr("cpu" if channel == "cpu" else "cuda") + "; boxes = torch.tensor([[0.,0.,2.,2.]], device=device); scores = torch.tensor([0.9], device=device); assert torchvision.ops.nms(boxes, scores, 0.5).tolist() == [0]; print(json.dumps({'version': torch.__version__, "
         "'cuda': torch.version.cuda, 'available': torch.cuda.is_available()}))"
     )
     try:
