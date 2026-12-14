@@ -36,3 +36,5 @@ R1–R31 refer to SolarPV Pending Implementation Roadmap Status.pdf (304 checks,
 ### C02 follow-up
 - bdc18f9: detached worker reuses API image rather than rebuilding conflicting profiles; waits for API health.
 - ff9f397: optional detached GPU worker overlay. H02/H04 source changes recorded separately from hardware/container acceptance; no runtime verification in this pass. Check actual overlay merge and health configuration during C15; continue C01/C02 outstanding source work.
+
+- C02: e1cab1e aligns container health probe with allowed hosts and disables proxy use; da7b5ca adds missing .env.example. No runtime acceptance executed. Next inspect source installer lock/recovery and hosted proxy/AI settings contracts.
