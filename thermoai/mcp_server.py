@@ -621,6 +621,35 @@ class SolarPVMCPService:
             raise MCPServiceError("Invalid missed-issue response.")
         return _sanitize_mcp_value(result)
 
+    def list_visual_patterns(self, job_id: str) -> dict[str, Any]:
+        job_id = _safe_id(job_id, "job_id")
+        result = self.client.request("GET", f"/api/v1/detect/{job_id}/vlm-patterns",
+                                     tool="list_visual_patterns", resource_id=job_id)
+        if not isinstance(result, dict):
+            raise MCPServiceError("Invalid visual pattern response.")
+        return _sanitize_mcp_value(result)
+
+    def save_visual_pattern(self, job_id: str, detection_ids: list[str], name: str,
+                            description: str, *, confirmed: bool,
+                            target_class_index: int | None = None) -> dict[str, Any]:
+        if confirmed is not True:
+            raise PermissionError("Visual pattern saving requires explicit approval.")
+        if not 1 <= len(detection_ids) <= 8 or len(set(detection_ids)) != len(detection_ids):
+            raise ValueError("Select 1–8 unique reference detections.")
+        if target_class_index is not None and (type(target_class_index) is not int or not 0 <= target_class_index <= 40):
+            raise ValueError("Invalid target class.")
+        payload = {"confirmed": True, "job_id": _safe_id(job_id, "job_id"),
+                   "detection_ids": [_safe_id(item, "detection_id") for item in detection_ids],
+                   "name": _bounded_text(name, "name", 120),
+                   "description": _bounded_text(description, "description", 2000),
+                   "target_class_index": target_class_index}
+        result = self.client.request("POST", "/api/v1/train/ai/review/pattern",
+                                     payload=payload, tool="save_visual_pattern",
+                                     resource_id=job_id, sensitive=True)
+        if not isinstance(result, dict):
+            raise MCPServiceError("Invalid visual pattern response.")
+        return _sanitize_mcp_value(result)
+
     def copilot_chat(self, message: str, *, conversation_id: str | None = None) -> dict[str, Any]:
         """Send one user turn to the API Co-Pilot; all mutations remain staged for approval."""
         message = _bounded_text(message, "message", 2000)
@@ -983,6 +1012,31 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
     def solarpv_get_inference_summary(job_id: str) -> dict[str, Any]:
         """Read a compact inference result summary without detections or imagery."""
         return service.get_inference_summary(job_id)
+
+    @server.tool()
+    def solarpv_list_visual_patterns(job_id: str) -> dict[str, Any]:
+        """List saved visual patterns for the inference job's project."""
+        return service.list_visual_patterns(job_id)
+
+    @server.tool()
+    async def solarpv_save_visual_pattern(ctx: Context, job_id: str, detection_ids: list[str],
+                                          name: str, description: str,
+                                          target_class_index: int | None = None) -> dict[str, Any]:
+        """Save selected reference detections as a reusable project pattern after approval."""
+        job_id = _safe_id(job_id, "job_id")
+        if not 1 <= len(detection_ids) <= 8 or len(set(detection_ids)) != len(detection_ids):
+            raise ValueError("Select 1–8 unique reference detections.")
+        for item in detection_ids:
+            _safe_id(item, "detection_id")
+        name = _bounded_text(name, "name", 120)
+        description = _bounded_text(description, "description", 2000)
+        if target_class_index is not None and (type(target_class_index) is not int or not 0 <= target_class_index <= 40):
+            raise ValueError("Invalid target class.")
+        if not await _approved(ctx, f"Save project visual pattern {name!r} from job {job_id}, references {', '.join(detection_ids)}, target model class {target_class_index}? Description: {description}"):
+            _record_declined("save_visual_pattern", job_id)
+            return {"status": "cancelled"}
+        return service.save_visual_pattern(job_id, detection_ids, name, description,
+                                           confirmed=True, target_class_index=target_class_index)
 
     @server.tool()
     async def solarpv_add_detection(ctx: Context, job_id: str, asset_path: str, class_index: int,
