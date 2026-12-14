@@ -875,6 +875,8 @@ def execute_training_job(
         metrics = read_run_metrics(run_dir)
         cache_cleanup = cleanup_virtual_dataset_cache()
         ended_utc = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        model_artifact = Path(model_copy)
+        precomputed_model_sha256 = store._file_sha256(model_artifact)
         # Commit model, dataset lineage and terminal job state together.
         with store.transaction() as connection:
             dataset_record_path = request.dataset_parent or str(data_yaml)
@@ -893,10 +895,10 @@ def execute_training_job(
                           "data_yaml": str(Path(data_yaml).resolve())},
             )
             dataset_lineage = persist_training_dataset_lineage(connection)
-            model_artifact = Path(model_copy)
             model_id = store.register_model_version(
                 training_project["id"], model_artifact.stem, model_artifact,
                 connection=connection,
+                sha256=precomputed_model_sha256,
                 framework="ultralytics-yolo26-obb", variant=variant, dataset_id=dataset_id,
                 taxonomy_profile=dataset_class_map.profile, class_map_sha256=dataset_class_map.hash,
                 metadata={"training_run_id": training_run_id, "training_job_id": training_job_id,

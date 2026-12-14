@@ -504,13 +504,17 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
             files.extend(["-f", "docker-compose.https.yml"])
         return files
 
+    docker_probe_cache: dict[str, Any] = {"ts": 0.0, "engine_running": False, "running": False}
+    tunnel_state: dict[str, Any] = {"active": False, "url": "", "error": "", "proc": None}
+
     @router.get("/api/v1/system/docker-host")
-    def get_docker_host_status() -> dict[str, Any]:
+    def get_docker_host_status(refresh: bool = False) -> dict[str, Any]:
         """Inspect local Docker Hosted container status and auto-generated .env access details."""
         if deploy_mode != "desktop":
             raise HTTPException(status_code=403, detail="Docker host launcher is only available in local desktop mode.")
         import shutil
         import subprocess
+        import time
         env_path = repo_root / ".env"
         parsed = _parse_env_file(env_path)
         port = parsed.get("PORT") or "8000"
@@ -519,31 +523,41 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         domain = parsed.get("SOLARPV_DOMAIN", "")
         token = parsed.get("SOLARPV_API_TOKEN", "")
         url = f"https://{domain}" if domain else f"http://127.0.0.1:{port}"
+        tunnel_info = {
+            "available": bool(shutil.which("cloudflared")),
+            "active": bool(tunnel_state["active"] and tunnel_state["proc"] is not None and tunnel_state["proc"].poll() is None),
+            "url": tunnel_state["url"] if (tunnel_state["proc"] is not None and tunnel_state["proc"].poll() is None) else "",
+            "error": tunnel_state["error"],
+        }
         compose_path = repo_root / "docker-compose.yml"
         if not compose_path.is_file():
-            return {"available": False, "engine_running": False, "running": False, "port": port, "bind_address": bind_address, "allowed_hosts": allowed_hosts, "domain": domain, "url": url, "token": token, "detail": "docker-compose.yml not found.", **docker_op_state}
+            return {"available": False, "engine_running": False, "running": False, "port": port, "bind_address": bind_address, "allowed_hosts": allowed_hosts, "domain": domain, "url": url, "token": token, "tunnel": tunnel_info, "detail": "docker-compose.yml not found.", **docker_op_state}
         docker_bin = shutil.which("docker")
         if not docker_bin:
-            return {"available": False, "engine_running": False, "running": False, "port": port, "bind_address": bind_address, "allowed_hosts": allowed_hosts, "domain": domain, "url": url, "token": token, "detail": "Docker Desktop / CLI is not installed on PATH.", **docker_op_state}
-        try:
-            info = subprocess.run([docker_bin, "info"], cwd=str(repo_root), capture_output=True, text=True, timeout=6)
-            engine_running = info.returncode == 0
-        except Exception:
-            engine_running = False
-        running = False
-        if engine_running:
+            return {"available": False, "engine_running": False, "running": False, "port": port, "bind_address": bind_address, "allowed_hosts": allowed_hosts, "domain": domain, "url": url, "token": token, "tunnel": tunnel_info, "detail": "Docker Desktop / CLI is not installed on PATH.", **docker_op_state}
+
+        now = time.monotonic()
+        if refresh or docker_op_state["busy"] or (now - docker_probe_cache["ts"] > 15.0):
             try:
-                ps = subprocess.run(
-                    [docker_bin, "compose", "ps", "--status", "running", "--services"],
-                    cwd=str(repo_root), capture_output=True, text=True, timeout=8,
-                )
-                running = ps.returncode == 0 and "solarpv" in (ps.stdout or "").splitlines()
+                info = subprocess.run([docker_bin, "info"], cwd=str(repo_root), capture_output=True, text=True, timeout=2.5)
+                engine_running = info.returncode == 0
             except Exception:
-                running = False
+                engine_running = False
+            running = False
+            if engine_running:
+                try:
+                    ps = subprocess.run(
+                        [docker_bin, "compose", "ps", "--status", "running", "--services"],
+                        cwd=str(repo_root), capture_output=True, text=True, timeout=3.0,
+                    )
+                    running = ps.returncode == 0 and "solarpv" in (ps.stdout or "").splitlines()
+                except Exception:
+                    running = False
+            docker_probe_cache.update({"ts": now, "engine_running": engine_running, "running": running})
         return {
             "available": True,
-            "engine_running": engine_running,
-            "running": running,
+            "engine_running": bool(docker_probe_cache["engine_running"]),
+            "running": bool(docker_probe_cache["running"]),
             "env_ready": len(token) >= 32 and bool(allowed_hosts),
             "url": url,
             "token": token,
@@ -551,6 +565,7 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
             "bind_address": bind_address,
             "allowed_hosts": allowed_hosts,
             "domain": domain,
+            "tunnel": tunnel_info,
             **docker_op_state,
         }
 
@@ -729,6 +744,26 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         {"id": "module_vector", "name": "Module Vector Footprints", "script": "Install_Module_Vector_Components.bat", "desc": "Installs vector geometry libraries for PV module footprint mapping."},
     )
 
+    ort_provider_cache: dict[str, Any] = {"ts": 0.0, "providers": None, "error": ""}
+
+    def _get_ort_providers() -> tuple[list[str] | None, str]:
+        import importlib.util
+        import time
+        now = time.monotonic()
+        if ort_provider_cache["ts"] > 0 and (now - ort_provider_cache["ts"] < 60.0):
+            return ort_provider_cache["providers"], ort_provider_cache["error"]
+        if importlib.util.find_spec("onnxruntime") is None:
+            ort_provider_cache.update({"ts": now, "providers": None, "error": "onnxruntime not installed"})
+            return None, "onnxruntime not installed"
+        try:
+            import onnxruntime as ort
+            provs = list(ort.get_available_providers())
+            ort_provider_cache.update({"ts": now, "providers": provs, "error": ""})
+            return provs, ""
+        except Exception as exc:
+            ort_provider_cache.update({"ts": now, "providers": None, "error": str(exc)})
+            return None, str(exc)
+
     def _component_installed(comp_id: str) -> tuple[bool, str]:
         import importlib.util
         if comp_id == "training":
@@ -736,25 +771,17 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
             has_yolo = importlib.util.find_spec("ultralytics") is not None
             return (has_torch and has_yolo), ("Installed" if (has_torch and has_yolo) else "Missing torch/ultralytics")
         if comp_id == "onnx_cuda":
-            if importlib.util.find_spec("onnxruntime") is None:
-                return False, "onnxruntime not installed"
-            try:
-                import onnxruntime as ort
-                provs = ort.get_available_providers()
-                ok = "CUDAExecutionProvider" in provs
-                return ok, ("CUDAExecutionProvider ready" if ok else f"Providers: {', '.join(provs)}")
-            except Exception as exc:
-                return False, str(exc)
+            provs, err = _get_ort_providers()
+            if provs is None:
+                return False, err
+            ok = "CUDAExecutionProvider" in provs
+            return ok, ("CUDAExecutionProvider ready" if ok else f"Providers: {', '.join(provs)}")
         if comp_id == "onnx_dml":
-            if importlib.util.find_spec("onnxruntime") is None:
-                return False, "onnxruntime not installed"
-            try:
-                import onnxruntime as ort
-                provs = ort.get_available_providers()
-                ok = "DmlExecutionProvider" in provs
-                return ok, ("DmlExecutionProvider ready" if ok else f"Providers: {', '.join(provs)}")
-            except Exception as exc:
-                return False, str(exc)
+            provs, err = _get_ort_providers()
+            if provs is None:
+                return False, err
+            ok = "DmlExecutionProvider" in provs
+            return ok, ("DmlExecutionProvider ready" if ok else f"Providers: {', '.join(provs)}")
         if comp_id == "mcp":
             ok = importlib.util.find_spec("mcp") is not None
             return ok, ("Installed" if ok else "Not installed")
@@ -823,6 +850,7 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
                         "message": f"{comp['name']} installer failed.", "error": " | ".join(tail),
                     })
                 else:
+                    ort_provider_cache["ts"] = 0.0
                     setup_op_state.update({
                         "busy": False, "phase": "completed",
                         "message": f"{comp['name']} finished installing.", "error": "",
@@ -835,5 +863,92 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
 
         threading.Thread(target=_worker, name=f"solarpv-setup-{component_id}", daemon=True).start()
         return {"ok": True, "started": True, **setup_op_state}
+
+    @router.post("/api/v1/system/docker-host/tunnel/start")
+    def start_docker_tunnel() -> dict[str, Any]:
+        """Start a Cloudflare Quick Tunnel pointing at the local hosted port and allowlist its hostname."""
+        if deploy_mode != "desktop":
+            raise HTTPException(status_code=403, detail="Quick tunnel is only available in local desktop mode.")
+        import re
+        import shutil
+        import subprocess
+        import threading
+        import urllib.parse
+        cf_bin = shutil.which("cloudflared")
+        if not cf_bin:
+            raise HTTPException(status_code=503, detail="cloudflared CLI was not found on PATH. Install Cloudflare Tunnel (cloudflared) to use one-click public HTTPS tunnels.")
+        if tunnel_state["proc"] is not None and tunnel_state["proc"].poll() is None and tunnel_state["url"]:
+            return {"ok": True, "active": True, "url": tunnel_state["url"]}
+        _, parsed = _ensure_hosted_docker_env()
+        port = parsed.get("PORT") or "8000"
+        proc = subprocess.Popen(
+            [cf_bin, "tunnel", "--url", f"http://127.0.0.1:{port}", "--no-autoupdate"],
+            cwd=str(repo_root), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        )
+        tunnel_state.update({"active": True, "url": "", "error": "", "proc": proc})
+
+        def _reader() -> None:
+            pattern = re.compile(r"https://[a-zA-Z0-9.-]+\.trycloudflare\.com")
+            if proc.stdout is None:
+                return
+            for line in proc.stdout:
+                m = pattern.search(line)
+                if m:
+                    public_url = m.group(0)
+                    tunnel_state["url"] = public_url
+                    host = urllib.parse.urlsplit(public_url).hostname or ""
+                    if host:
+                        cur = _parse_env_file(repo_root / ".env").get("SOLARPV_ALLOWED_HOSTS", "localhost,127.0.0.1")
+                        hosts = [h.strip() for h in cur.split(",") if h.strip()]
+                        if host not in hosts:
+                            hosts.append(host)
+                            _write_env_updates({"SOLARPV_ALLOWED_HOSTS": ",".join(hosts)})
+                if proc.poll() is not None:
+                    break
+            if proc.poll() is not None and not tunnel_state["url"]:
+                tunnel_state.update({"active": False, "error": "cloudflared exited before producing a tunnel URL."})
+
+        threading.Thread(target=_reader, name="solarpv-cloudflared", daemon=True).start()
+        return {"ok": True, "active": True, "url": tunnel_state["url"], "message": "Starting Cloudflare Quick Tunnel…"}
+
+    @router.post("/api/v1/system/docker-host/tunnel/stop")
+    def stop_docker_tunnel() -> dict[str, Any]:
+        """Stop the active Cloudflare Quick Tunnel."""
+        if deploy_mode != "desktop":
+            raise HTTPException(status_code=403, detail="Quick tunnel is only available in local desktop mode.")
+        proc = tunnel_state.get("proc")
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                proc.kill()
+        tunnel_state.update({"active": False, "url": "", "error": "", "proc": None})
+        return {"ok": True, "active": False}
+
+    @router.get("/api/v1/system/worker-logs")
+    def get_worker_logs(kind: str = "train", tail: int = 120) -> dict[str, Any]:
+        """Return the tail of the newest training or inference worker log file."""
+        safe_tail = max(10, min(500, int(tail)))
+        log_root = app_home / "logs"
+        search_dir = (log_root / "inference_workers") if kind == "detect" and (log_root / "inference_workers").is_dir() else log_root
+        if not search_dir.is_dir():
+            return {"ok": True, "log_file": "", "content": "(no log directory created yet)"}
+        candidates = sorted(
+            [p for p in search_dir.glob("*.log") if p.is_file()],
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        if not candidates and search_dir != log_root and log_root.is_dir():
+            candidates = sorted(
+                [p for p in log_root.glob("*.log") if p.is_file()],
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+        if not candidates:
+            return {"ok": True, "log_file": "", "content": "(no worker log files found yet)"}
+        newest = candidates[0]
+        lines = newest.read_text(encoding="utf-8", errors="replace").splitlines()
+        return {"ok": True, "log_file": newest.name, "content": "\n".join(lines[-safe_tail:]) or "(log file is empty)"}
 
     return router

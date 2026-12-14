@@ -445,6 +445,15 @@ def test_ui_setup_components_and_docker_host_endpoints(tmp_path, monkeypatch):
     assert "port" in d_data
     assert "bind_address" in d_data
     assert "allowed_hosts" in d_data
+    assert "tunnel" in d_data
+
+    logs_dir = tmp_path / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    (logs_dir / "train_test.log").write_text("line1\nline2\nline3\n", encoding="utf-8")
+    wl_resp = client.get("/api/v1/system/worker-logs?kind=train&tail=2")
+    assert wl_resp.status_code == 200
+    assert wl_resp.json()["log_file"] == "train_test.log"
+    assert "line3" in wl_resp.json()["content"]
 
     bad_cfg = client.post("/api/v1/system/docker-host/config", json={"port": 99999})
     assert bad_cfg.status_code == 422
@@ -460,6 +469,11 @@ def test_ui_setup_components_and_docker_host_endpoints(tmp_path, monkeypatch):
         "saveHostedDockerConfig",
         "runHostedDockerPreflight",
         "viewHostedDockerLogs",
+        "startQuickTunnel",
+        "stopQuickTunnel",
+        "viewWorkerLog",
+        "trainWorkerLogBox",
+        "detectWorkerLogBox",
         "dockerPortInput",
         "dockerBindSelect",
         "dockerAllowedHostsInput",

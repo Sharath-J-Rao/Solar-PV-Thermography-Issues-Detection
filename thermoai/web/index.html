@@ -613,8 +613,9 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
      <button class="btn block" id="btnCancelTraining" onclick="cancelTraining()" disabled style="margin-top:7px">Cancel training safely</button>
     </div>
     <div>
-     <div class="cardx"><h2><span class="num pill s-ok">3</span>Run console <span class="sp"><span id="trainElapsed" class="mono"></span> <span class="pill s-ok" id="trainState">Idle</span></span></h2>
-      <div class="bar" id="trainBar"><i></i></div><div class="console" id="trainLog" role="log" aria-live="polite"></div></div>
+     <div class="cardx"><h2><span class="num pill s-ok">3</span>Run console <span class="sp"><span id="trainElapsed" class="mono"></span> <span class="pill s-ok" id="trainState">Idle</span> <button class="btn ghost sm" type="button" onclick="viewWorkerLog('train','trainWorkerLogBox')">Worker log</button></span></h2>
+      <div class="bar" id="trainBar"><i></i></div><div class="console" id="trainLog" role="log" aria-live="polite"></div>
+      <pre id="trainWorkerLogBox" class="mono" hidden style="margin-top:8px;max-height:180px;overflow:auto;padding:8px;border:1px solid var(--line);border-radius:8px;background:var(--bg);font-size:11px;white-space:pre-wrap"></pre></div>
      <div class="banner">Epoch metrics refresh every four seconds from results.csv. The current batch loss and learning rate are also published after each training batch, including after a page reload or when a job was started from AI Co-Pilot/MCP. Pause/resume takes effect at a safe batch boundary; cancellation interrupts a pause. Runs, checkpoints, best models and logs are saved under the permanent Files folder. PyTorch and Ultralytics are installed separately with Install_Training_Components.bat.</div>
     </div>
    </div>
@@ -731,8 +732,10 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
        <span id="gpuQueueSummary" role="status" aria-live="polite">GPU queue status not loaded</span>
        <span class="sp"></span>
        <button class="btn sm" type="button" onclick="refreshGpuQueue()">Refresh GPU queue</button>
+       <button class="btn ghost sm" type="button" onclick="viewWorkerLog('detect','detectWorkerLogBox')">Worker log</button>
        <details><summary>Active jobs</summary><div id="gpuQueueJobs" aria-label="Current accelerator jobs" style="max-height:165px;overflow:auto"></div></details>
      </div>
+     <pre id="detectWorkerLogBox" class="mono" hidden style="width:100%;margin-top:6px;max-height:160px;overflow:auto;padding:8px;border:1px solid var(--line);border-radius:8px;background:var(--bg);font-size:11px;white-space:pre-wrap"></pre>
    </div>
   <div id="vlmAutoPrompt" class="banner warn" hidden style="margin:6px 10px" aria-live="polite">
     <div class="row"><span id="vlmAutoPromptText" style="flex:1">Repeated issue patterns found.</span>
@@ -1044,7 +1047,10 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
       <button class="btn sm" type="button" id="btnStopDockerHost" onclick="stopHostedDocker()">Stop Hosted Docker</button>
       <button class="btn sm" type="button" id="btnPreflightDockerHost" onclick="runHostedDockerPreflight()">Run Preflight</button>
       <button class="btn sm" type="button" id="btnLogsDockerHost" onclick="viewHostedDockerLogs()">View Logs</button>
-      <button class="btn ghost sm" type="button" onclick="loadDockerHostStatus()">Refresh</button>
+      <button class="btn sm" type="button" id="btnStartTunnel" onclick="startQuickTunnel()" title="Expose hosted port over a free Cloudflare Quick Tunnel (requires cloudflared)">Start Public Tunnel</button>
+      <button class="btn sm" type="button" id="btnStopTunnel" onclick="stopQuickTunnel()" hidden>Stop Tunnel</button>
+      <a class="btn sm" id="tunnelUrlLink" href="#" target="_blank" rel="noopener" hidden>Open Tunnel URL</a>
+      <button class="btn ghost sm" type="button" onclick="loadDockerHostStatus(true)">Refresh</button>
       <a class="btn sm" id="btnOpenDockerHost" href="http://127.0.0.1:8000" target="_blank" rel="noopener" hidden>Open Hosted UI</a>
       <button class="btn sm" type="button" id="btnCopyDockerToken" onclick="copyDockerHostToken()" hidden>Copy API Token</button>
     </div>
@@ -5334,11 +5340,11 @@ async function sendSideAIChat() {
   }
 }
 let dockerHostPollTimer = null, cachedDockerToken = '';
-async function loadDockerHostStatus() {
+async function loadDockerHostStatus(forceRefresh = false) {
   const card = $('dockerHostCard'), badge = $('dockerHostBadge'), statusEl = $('dockerHostStatus');
   if (!card || !badge || !statusEl) return;
   try {
-    const res = await api('/api/v1/system/docker-host');
+    const res = await api('/api/v1/system/docker-host' + (forceRefresh ? '?refresh=true' : ''));
     cachedDockerToken = res.token || '';
     if ($('dockerPortInput') && res.port && document.activeElement !== $('dockerPortInput')) $('dockerPortInput').value = res.port;
     if ($('dockerBindSelect') && res.bind_address && document.activeElement !== $('dockerBindSelect')) $('dockerBindSelect').value = res.bind_address;
@@ -5372,6 +5378,22 @@ async function loadDockerHostStatus() {
       if (res.url) $('btnOpenDockerHost').href = res.url;
     }
     if ($('btnCopyDockerToken')) $('btnCopyDockerToken').hidden = !res.token;
+    const tun = res.tunnel || {};
+    if ($('btnStartTunnel')) {
+      $('btnStartTunnel').hidden = !!tun.active;
+      $('btnStartTunnel').disabled = !tun.available;
+    }
+    if ($('btnStopTunnel')) $('btnStopTunnel').hidden = !tun.active;
+    if ($('tunnelUrlLink')) {
+      $('tunnelUrlLink').hidden = !tun.url;
+      if (tun.url) {
+        $('tunnelUrlLink').href = tun.url;
+        $('tunnelUrlLink').textContent = 'Open Tunnel (' + tun.url.replace('https://', '') + ')';
+      }
+    }
+    if (tun.active && !tun.url && !dockerHostPollTimer) {
+      dockerHostPollTimer = setTimeout(() => { dockerHostPollTimer = null; loadDockerHostStatus(); }, 2000);
+    }
   } catch (e) {
     if (String(e.message || '').includes('403')) {
       card.hidden = true;
@@ -5427,6 +5449,31 @@ async function viewHostedDockerLogs() {
     const res = await withBusy($('btnLogsDockerHost'), 'Loading…', () => api('/api/v1/system/docker-host/logs?tail=120'));
     if (box) { box.hidden = false; box.textContent = res.logs || '(no logs yet)'; }
   } catch (e) { toast('Could not load Docker logs: ' + e.message, 'err'); }
+}
+async function startQuickTunnel() {
+  try {
+    const res = await withBusy($('btnStartTunnel'), 'Starting…', () => post('/api/v1/system/docker-host/tunnel/start', {}));
+    toast(res.url ? ('Tunnel ready: ' + res.url) : (res.message || 'Starting Cloudflare Quick Tunnel…'), 'ok');
+    await loadDockerHostStatus(true);
+  } catch (e) { toast('Could not start tunnel: ' + e.message, 'err'); }
+}
+async function stopQuickTunnel() {
+  try {
+    await withBusy($('btnStopTunnel'), 'Stopping…', () => post('/api/v1/system/docker-host/tunnel/stop', {}));
+    toast('Quick Tunnel stopped.', 'ok');
+    await loadDockerHostStatus(true);
+  } catch (e) { toast('Could not stop tunnel: ' + e.message, 'err'); }
+}
+async function viewWorkerLog(kind, boxId) {
+  const box = $(boxId);
+  if (!box) return;
+  if (!box.hidden && box.dataset.loaded === '1') { box.hidden = true; return; }
+  try {
+    const res = await api('/api/v1/system/worker-logs?kind=' + encodeURIComponent(kind) + '&tail=120');
+    box.hidden = false;
+    box.dataset.loaded = '1';
+    box.textContent = (res.log_file ? '[' + res.log_file + ']\n' : '') + (res.content || '(empty)');
+  } catch (e) { toast('Could not load worker log: ' + e.message, 'err'); }
 }
 let setupPollTimer = null;
 async function loadSetupComponents() {

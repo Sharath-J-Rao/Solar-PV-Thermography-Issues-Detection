@@ -1108,8 +1108,8 @@ class SQLiteStore:
         clean_framework = str(framework).strip()
         if not clean_name or not clean_framework:
             raise ValueError("Model name and framework are required")
-        computed_digest = self._file_sha256(resolved_path)
         supplied_digest = str(sha256 or "").strip().lower() or None
+        computed_digest = supplied_digest if (supplied_digest and connection is not None) else self._file_sha256(resolved_path)
         if supplied_digest and computed_digest and supplied_digest != computed_digest:
             raise StoreError("Model checkpoint checksum does not match the file on disk")
         digest = computed_digest or supplied_digest
