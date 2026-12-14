@@ -2159,6 +2159,49 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
     )
     app.include_router(build_dataset_router(app.state.dataset_job_service))
 
+    @app.post("/api/v1/dataset/jobs/{job_id}/train", status_code=202)
+    def train_from_make_data_job(job_id: str, request: TrainRequest) -> dict[str, Any]:
+        """Start existing training on a verified completed Make Data job, without path handoff."""
+        if any((request.data_yaml, request.dataset_parent, request.prepared_dataset_dir,
+                request.prepared_dataset_summary, request.params)):
+            raise HTTPException(status_code=422, detail="Dataset source is fixed by the completed Make Data job.")
+        source = store.get_raw_job_result(job_id)
+        if source is None or source.get("kind") != "dataset":
+            raise HTTPException(status_code=404, detail="Make Data job was not found.")
+        if source.get("status") != "completed":
+            raise HTTPException(status_code=409, detail="Make Data must complete before training.")
+        result = source.get("result") or {}
+        if not isinstance(result, dict) or result.get("status") in {"partial", "failed"}:
+            raise HTTPException(status_code=409, detail="Review incomplete Make Data outputs before training.")
+        source_request = source.get("request") or {}
+        # Lightweight source accessor does not expose the original request; use
+        # the authoritative output contract instead of reconstructing user input.
+        batch_output = result.get("out_dir") if isinstance(result.get("datasets"), list) else None
+        if batch_output:
+            datasets = result.get("datasets") or []
+            if not datasets or any(item.get("status") != "completed" for item in datasets):
+                raise HTTPException(status_code=409, detail="Make Data batch has incomplete datasets.")
+            for item in datasets:
+                if not Path(str(item.get("data_yaml") or "")).is_file():
+                    raise HTTPException(status_code=409, detail="A completed Make Data YAML is missing.")
+            dataset_parent = str(Path(str(batch_output)).expanduser().resolve(strict=True))
+            data_yaml = None
+        else:
+            yaml_path = Path(str(result.get("data_yaml") or "")).expanduser()
+            if not yaml_path.is_file() or yaml_path.name != "data.yaml":
+                raise HTTPException(status_code=409, detail="Completed Make Data YAML is missing.")
+            data_yaml = str(yaml_path.resolve(strict=True))
+            dataset_parent = None
+        if hosted_data_root is not None:
+            for value in ([dataset_parent] if dataset_parent else [data_yaml]):
+                raw = Path(str(value))
+                reject_linked_path_components(hosted_data_root, raw, label="Make Data training source")
+                resolve_within_root(hosted_data_root, raw, label="Make Data training source", must_exist=True)
+        selected = request.model_copy(update={"dataset_parent": dataset_parent, "data_yaml": data_yaml})
+        started = start_training(selected)
+        return {**started, "source_dataset_job_id": job_id}
+
+
     @app.get("/api/v1/hosted/files")
     def hosted_files(path: str = ""):
         """List only real entries within the configured hosted data root."""
