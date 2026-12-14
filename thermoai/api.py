@@ -245,6 +245,9 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         try:
             yield
         finally:
+            dataset_service = getattr(live_app.state, "dataset_job_service", None)
+            if dataset_service is not None:
+                dataset_service.shutdown()
             stop_event = getattr(live_app.state, "worker_reaper_stop", None)
             if stop_event is not None:
                 stop_event.set()
@@ -2143,8 +2146,12 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
 
     app.state.start_training_handler = start_training
 
+    from .dataset_jobs import DatasetJobService
     from .routes.dataset_build import build_router as build_dataset_router
-    app.include_router(build_dataset_router())
+    app.state.dataset_job_service = DatasetJobService(
+        store, app_home, allowed_root=hosted_data_root if deploy_mode == "hosted" else None,
+    )
+    app.include_router(build_dataset_router(app.state.dataset_job_service))
 
     @app.get("/api/v1/hosted/files")
     def hosted_files(path: str = ""):
