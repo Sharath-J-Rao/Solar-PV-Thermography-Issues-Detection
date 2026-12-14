@@ -75,8 +75,9 @@ def verify(channel: str) -> bool:
         return False
     if channel == "cpu":
         return cuda is None and not available
-    if cuda is None or not available:
-        print("CUDA wheel installed but CUDA is not usable; replacing it with the CPU wheel.", file=sys.stderr)
+    expected_cuda = {name: f'{major}.{minor}' for major, minor, name in CUDA_INDEXES}.get(channel)
+    if expected_cuda is None or cuda != expected_cuda or not available:
+        print("CUDA wheel does not match the requested channel or CUDA is unavailable.", file=sys.stderr)
         return False
     return True
 
