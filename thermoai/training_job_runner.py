@@ -229,7 +229,7 @@ def execute_training_job(
             "reason": "; ".join(errors) if errors else None,
         }
 
-    def persist_training_dataset_lineage() -> dict[str, Any]:
+    def persist_training_dataset_lineage(connection=None) -> dict[str, Any]:
         """Link verified source folders, reviewed corrections and negative samples to this run."""
         linked_sources = 0
         linked_reviewed = 0
@@ -241,15 +241,17 @@ def execute_training_job(
             source_yaml = Path(str(source_record.get("yaml") or "")).expanduser().resolve()
             if source_record.get("reviewed_missed_issues"):
                 # Reuse the existing project-level Reviewed Missed Issues record.
-                existing = next((item for item in store.list_project_records(training_project["id"], "datasets")
+                existing = next((item for item in store.list_project_records(training_project["id"], "datasets", connection=connection)
                                  if Path(str(item.get("path") or "")).resolve() == review_root), None)
                 review_dataset_id = (str(existing["id"]) if existing else store.register_dataset(
                     training_project["id"], "Reviewed Missed Issues", review_root,
+                    connection=connection,
                     taxonomy_profile=dataset_class_map.profile,
                     summary={"kind": "reviewed_missed_issues", "training_only": True},
                 ))
                 store.link_run_dataset(
                     training_run_id, review_dataset_id, role="reviewed_missed_issues",
+                    connection=connection,
                     metadata={"training_only": True, "source_dataset": str(source_dir),
                               "source_yaml": str(source_yaml),
                               "image_count": int(source_record.get("images", 0) or 0),
@@ -259,6 +261,7 @@ def execute_training_job(
             else:
                 source_dataset_id = store.register_dataset(
                     training_project["id"], source_dir.name or "Training source dataset", source_dir,
+                    connection=connection,
                     taxonomy_profile=dataset_class_map.profile,
                     summary={"source_yaml": str(source_yaml),
                              "training_only": bool(source_record.get("training_only", False)),
@@ -268,6 +271,7 @@ def execute_training_job(
                 )
                 store.link_run_dataset(
                     training_run_id, source_dataset_id, role="source",
+                    connection=connection,
                     metadata={"source_yaml": str(source_yaml), "split": source_record.get("split"),
                               "active_classes": list(source_record.get("active_classes") or []),
                               "image_count": int(source_record.get("images", 0) or 0)},
@@ -286,12 +290,14 @@ def execute_training_job(
                     continue
                 negative_dataset_id = store.register_dataset(
                     training_project["id"], negative_dir.name or "Negative Samples", negative_dir,
+                    connection=connection,
                     taxonomy_profile=dataset_class_map.profile,
                     summary={"kind": "negative_samples", "category": negative_source.get("category"),
                              "image_count": int(negative_source.get("images", 0) or 0)},
                 )
                 store.link_run_dataset(
                     training_run_id, negative_dataset_id, role="negative_samples",
+                    connection=connection,
                     metadata={"category": negative_source.get("category"),
                               "image_count": int(negative_source.get("images", 0) or 0)},
                 )
@@ -847,44 +853,49 @@ def execute_training_job(
         metrics = read_run_metrics(run_dir)
         cache_cleanup = cleanup_virtual_dataset_cache()
         ended_utc = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        dataset_record_path = request.dataset_parent or str(data_yaml)
-        dataset_id = store.register_dataset(
-            training_project["id"], Path(dataset_record_path).name or "Training dataset",
-            dataset_record_path, taxonomy_profile=dataset_class_map.profile,
-            summary={**dataset_summary, "class_count": len(dataset_class_map.model_by_index),
-                     "class_map_hash": dataset_class_map.hash,
-                     "split_strategy": split_strategy_used},
-        )
-        store.link_run_dataset(
-            training_run_id, dataset_id, role="training",
-            metadata={"split_strategy": split_strategy_used,
-                      "class_map_hash": dataset_class_map.hash,
-                      "data_yaml": str(Path(data_yaml).resolve())},
-        )
-        dataset_lineage = persist_training_dataset_lineage()
-        model_artifact = Path(model_copy)
-        model_id = store.register_model_version(
-            training_project["id"], model_artifact.stem, model_artifact,
-            framework="ultralytics-yolo26-obb", variant=variant, dataset_id=dataset_id,
-            taxonomy_profile=dataset_class_map.profile, class_map_sha256=dataset_class_map.hash,
-            metadata={"training_run_id": training_run_id, "training_job_id": training_job_id,
-                      "optimizer_requested": str(over.get("optimizer", saved.get("Optimizer", "auto"))),
-                      "optimizer_resolved": actual_optimizer, "split_strategy": split_strategy_used,
-                      "num_classes": len(dataset_class_map.model_by_index),
-                      "training_gsd": dataset_summary.get("training_gsd"),
-                      "run_metadata_path": str((run_dir / "run_metadata.json").resolve())},
-        )
-        store.link_run_model(training_run_id, model_id, output_path=run_dir)
-        metadata["ended_utc"] = ended_utc
-        _write_run_metadata(run_dir / "run_metadata.json", metadata)
-        training_result = {"run_name": run_name, "run_dir": str(run_dir.resolve()),
-                           "model_id": model_id, "dataset_id": dataset_id,
-                           "model_path": model_copy, "metrics": metrics,
-                           "variant": variant, "optimizer_requested": str(over.get("optimizer", saved.get("Optimizer", "auto"))),
-                           "optimizer_resolved": actual_optimizer, "split_strategy": split_strategy_used,
-                           "dataset_lineage": dataset_lineage}
-        store.update_job(training_job_id, status="completed", phase="completed",
-                         message="Training completed.", result=training_result)
+        # Commit model, dataset lineage and terminal job state together.
+        with store.transaction() as connection:
+            dataset_record_path = request.dataset_parent or str(data_yaml)
+            dataset_id = store.register_dataset(
+                training_project["id"], Path(dataset_record_path).name or "Training dataset",
+                connection=connection,
+                dataset_record_path, taxonomy_profile=dataset_class_map.profile,
+                summary={**dataset_summary, "class_count": len(dataset_class_map.model_by_index),
+                         "class_map_hash": dataset_class_map.hash,
+                         "split_strategy": split_strategy_used},
+            )
+            store.link_run_dataset(
+                training_run_id, dataset_id, role="training",
+                connection=connection,
+                metadata={"split_strategy": split_strategy_used,
+                          "class_map_hash": dataset_class_map.hash,
+                          "data_yaml": str(Path(data_yaml).resolve())},
+            )
+            dataset_lineage = persist_training_dataset_lineage(connection)
+            model_artifact = Path(model_copy)
+            model_id = store.register_model_version(
+                training_project["id"], model_artifact.stem, model_artifact,
+                connection=connection,
+                framework="ultralytics-yolo26-obb", variant=variant, dataset_id=dataset_id,
+                taxonomy_profile=dataset_class_map.profile, class_map_sha256=dataset_class_map.hash,
+                metadata={"training_run_id": training_run_id, "training_job_id": training_job_id,
+                          "optimizer_requested": str(over.get("optimizer", saved.get("Optimizer", "auto"))),
+                          "optimizer_resolved": actual_optimizer, "split_strategy": split_strategy_used,
+                          "num_classes": len(dataset_class_map.model_by_index),
+                          "training_gsd": dataset_summary.get("training_gsd"),
+                          "run_metadata_path": str((run_dir / "run_metadata.json").resolve())},
+            )
+            store.link_run_model(training_run_id, model_id, output_path=run_dir, connection=connection)
+            metadata["ended_utc"] = ended_utc
+            _write_run_metadata(run_dir / "run_metadata.json", metadata)
+            training_result = {"run_name": run_name, "run_dir": str(run_dir.resolve()),
+                               "model_id": model_id, "dataset_id": dataset_id,
+                               "model_path": model_copy, "metrics": metrics,
+                               "variant": variant, "optimizer_requested": str(over.get("optimizer", saved.get("Optimizer", "auto"))),
+                               "optimizer_resolved": actual_optimizer, "split_strategy": split_strategy_used,
+                               "dataset_lineage": dataset_lineage}
+            store.update_job(training_job_id, status="completed", phase="completed",
+                             message="Training completed.", result=training_result, connection=connection)
         update_training_snapshot(
             status="completed", run_name=run_name, run_dir=str(run_dir.resolve()),
             ended_utc=ended_utc, metrics=metrics, cache_cleanup=cache_cleanup, error=None,
