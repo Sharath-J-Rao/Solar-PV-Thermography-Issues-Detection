@@ -8,16 +8,32 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import Response
 
-from ..filesystem import is_link_or_reparse_point
+from ..filesystem import (PathBoundaryError, is_link_or_reparse_point,
+                         is_regular_nonsymlink_file, reject_linked_path_components,
+                         resolve_within_root)
 
 
 from ..raster_cache import RasterCacheLifecycle
 
 
-def build_router(*, store: Any, raster_cache: RasterCacheLifecycle | None = None) -> APIRouter:
+def build_router(*, store: Any, raster_cache: RasterCacheLifecycle | None = None,
+                 allowed_root: str | Path | None = None) -> APIRouter:
+    """Build image endpoints with the hosted-data-root path boundary."""
     raster_cache = raster_cache if raster_cache is not None else RasterCacheLifecycle()
-    """Build image endpoints using the application's persistent run store."""
     router = APIRouter()
+
+    def linked_raster_source(value: str | Path) -> Path:
+        """Refuse paths outside the hosted root and linked/reparse ancestors."""
+        source = Path(value).expanduser()
+        if allowed_root is not None:
+            try:
+                reject_linked_path_components(allowed_root, source, label="Raster preview")
+                source = resolve_within_root(allowed_root, source, label="Raster preview", must_exist=True)
+            except PathBoundaryError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+        if not is_regular_nonsymlink_file(source):
+            raise HTTPException(status_code=404, detail="The raster is not available as a regular file.")
+        return source
 
     @router.get("/api/v1/image")
     def preview_image(path: str = Query(..., min_length=1), max_edge: int = Query(default=4096, ge=256, le=8192)) -> Response:
@@ -28,7 +44,7 @@ def build_router(*, store: Any, raster_cache: RasterCacheLifecycle | None = None
         from ..inference import raster_window_to_rgb, get_raster_display_profile, _apply_raster_display_scaling
 
         try:
-            asset = Path(path).expanduser()
+            asset = linked_raster_source(path)
             info = inspect_asset(asset, calculate_hash=False)
             scale = min(1.0, float(max_edge) / max(info.width, info.height))
             out_w = max(1, int(round(info.width * scale)))
@@ -66,6 +82,8 @@ def build_router(*, store: Any, raster_cache: RasterCacheLifecycle | None = None
                 "Cache-Control": "no-store",
             }
             return Response(content=buf.getvalue(), media_type="image/jpeg", headers=headers)
+        except HTTPException:
+            raise
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -83,9 +101,7 @@ def build_router(*, store: Any, raster_cache: RasterCacheLifecycle | None = None
         asset_record = store.get_run_asset_by_path(run_id, asset_path)
         if asset_record is None:
             raise HTTPException(status_code=404, detail="The requested raster is not linked to this inference run.")
-        source = Path(asset_record["asset_path"]).expanduser()
-        if is_link_or_reparse_point(source) or not source.is_file():
-            raise HTTPException(status_code=404, detail="The linked raster is no longer available as a regular file.")
+        source = linked_raster_source(asset_record["asset_path"])
         try:
             with rasterio.open(source) as dataset:
                 if not dataset.count or dataset.width < 1 or dataset.height < 1:
@@ -120,9 +136,7 @@ def build_router(*, store: Any, raster_cache: RasterCacheLifecycle | None = None
         asset_record = store.get_run_asset(run_id, asset_id)
         if asset_record is None:
             raise HTTPException(status_code=404, detail="The raster is not linked to this inference run.")
-        source = Path(asset_record["asset_path"]).expanduser()
-        if is_link_or_reparse_point(source) or not source.is_file():
-            raise HTTPException(status_code=404, detail="The linked raster is no longer available.")
+        source = linked_raster_source(asset_record["asset_path"])
         try:
             with raster_cache.borrow(source) as dataset:
                 if not (0 <= pixel_x < dataset.width and 0 <= pixel_y < dataset.height):
@@ -173,9 +187,7 @@ def build_router(*, store: Any, raster_cache: RasterCacheLifecycle | None = None
         asset_record = store.get_run_asset(run_id, asset_id)
         if asset_record is None:
             raise HTTPException(status_code=404, detail="The requested raster is not linked to this inference run.")
-        source = Path(asset_record["asset_path"]).expanduser()
-        if is_link_or_reparse_point(source) or not source.is_file():
-            raise HTTPException(status_code=404, detail="The linked raster is no longer available as a regular file.")
+        source = linked_raster_source(asset_record["asset_path"])
         try:
             with raster_cache.borrow(source) as dataset:
                 indexes, value_range, palette_values = get_raster_display_profile(source)
