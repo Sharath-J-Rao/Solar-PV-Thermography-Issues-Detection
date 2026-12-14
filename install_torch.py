@@ -41,7 +41,7 @@ def install(channel: str, log_path: Path, *, vision_only: bool = False) -> int:
         return 1
     index = channel
     command = [
-        sys.executable, "-m", "pip", "install", "--no-deps", "--force-reinstall", *([] if vision_only else [f"torch=={TORCH_VERSION}"]), f"torchvision=={VISION_VERSION}",
+        sys.executable, "-m", "pip", "install", "--no-deps", "--force-reinstall", *([] if vision_only else [f"torch=={TORCH_VERSION}+{channel}"]), f"torchvision=={VISION_VERSION}+{channel}",
         "--index-url", f"https://download.pytorch.org/whl/{index}", "--disable-pip-version-check",
         "--no-input", "--progress-bar", "on", "--log", str(log_path),
     ]
@@ -100,11 +100,6 @@ def main() -> int:
         if verify(existing):
             print("Compatible CUDA PyTorch and TorchVision already installed; no download.")
             return 0
-    channel, reason = choose_index(detect_driver())
-    print(reason)
-    if channel == "cpu":
-        print("CUDA is required; CPU wheels will not be installed.", file=sys.stderr)
-        return 1
     args.log.parent.mkdir(parents=True, exist_ok=True)
     # Keep a healthy pinned CUDA torch wheel even if TorchVision is broken.
     probe = "import torch; assert torch.__version__.split('+')[0]==" + repr(TORCH_VERSION) + "; assert torch.cuda.is_available(); torch.ones(1,device='cuda').cpu(); print(torch.version.cuda)"
@@ -118,6 +113,11 @@ def main() -> int:
         channel = existing
         code = install(channel, args.log, vision_only=True)
     else:
+        channel, reason = choose_index(detect_driver())
+        print(reason)
+        if channel == "cpu":
+            print("CUDA is required; CPU wheels will not be installed.", file=sys.stderr)
+            return 1
         code = install(channel, args.log)
     if code:
         return code
