@@ -16,7 +16,7 @@ title Solar PV Thermography Detection App v2.9.2
 for %%I in ("%~dp0.") do set "APP_ROOT=%%~fI"
 cd /d "%APP_ROOT%"
 set "APP_VERSION=2.9.2"
-set "RUNTIME_DEPS_REV=7"
+set "RUNTIME_DEPS_REV=8"
 set "INSTALL_DIR="
 
 rem Resolve only a valid absolute saved folder; reject stale values such as "ECHO is off".
