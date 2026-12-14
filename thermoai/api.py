@@ -1480,6 +1480,21 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             raise ValueError("Code patch generation is not enabled in this build.")
         raise ValueError("This action is not available.")
 
+    @app.post("/api/v1/train/ai/review/analyze")
+    def analyze_review_crops(request: dict[str, Any]) -> dict[str, Any]:
+        """Reuse the existing VLM review service for explicitly approved MCP requests."""
+        if request.get("confirmed") is not True:
+            raise HTTPException(status_code=400, detail="Explicit crop-sharing approval is required.")
+        if set(request) - {"confirmed", "job_id", "detection_ids", "instruction", "pattern_id"}:
+            raise HTTPException(status_code=422, detail="Unsupported VLM review argument.")
+        instruction = request.get("instruction")
+        if not isinstance(instruction, str) or not 1 <= len(instruction.strip()) <= 2000:
+            raise HTTPException(status_code=422, detail="Provide a review instruction of 1–2000 characters.")
+        try:
+            return execute_copilot_read("analyze_detection_patterns", request)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @app.post("/api/v1/train/ai/actions/execute")
     def execute_copilot_action_route(request: AICopilotActionRequest) -> dict[str, Any]:
         from .ai_copilot import consume_pending_action
