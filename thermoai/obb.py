@@ -296,6 +296,7 @@ def deduplicate_tile_detections(
     iou_threshold: float = 0.45,
     center_distance_ratio: float = 0.25,
     class_agnostic: bool = False,
+    ground_transform: Iterable[float] | None = None,
 ) -> list[OBBDetection]:
     """Remove cross-tile repeats without relying on mutable object identities.
 
@@ -308,6 +309,19 @@ def deduplicate_tile_detections(
     if not math.isfinite(center_distance_ratio) or center_distance_ratio < 0:
         raise OBBError("center_distance_ratio must be finite and non-negative")
 
+    # Use the native raster affine for ground-space comparisons, retaining
+    # original pixel geometry and provenance for review/export. Translation
+    # cancels in all overlap and distance tests; omit it for numeric stability.
+    linear = None
+    if ground_transform is not None:
+        coefficients = np.asarray(tuple(ground_transform)[:6], dtype=float)
+        if coefficients.shape != (6,) or not np.isfinite(coefficients).all():
+            raise OBBError("Ground transform must contain six finite affine coefficients")
+        linear = coefficients[[0, 1, 3, 4]].reshape(2, 2)
+        determinant = float(np.linalg.det(linear))
+        if not math.isfinite(determinant) or determinant == 0:
+            raise OBBError("Ground transform must be invertible")
+
     valid_items: list[OBBDetection] = []
     polygons: list[Polygon | None] = []
     metadata: list[tuple[float, float, float] | None] = []
@@ -316,6 +330,10 @@ def deduplicate_tile_detections(
             logging.warning("Skipping tile detection %d with invalid confidence", index)
             continue
         poly = _valid_polygon(det.polygon)
+        if poly is not None and linear is not None:
+            poly = _valid_polygon(np.asarray(det.polygon, dtype=float) @ linear.T)
+            if poly is None:
+                raise OBBError("Ground transformation produced invalid detection geometry")
         if poly is None:
             logging.warning("Skipping invalid/zero-area tile detection %d (source=%s)", index, det.source_id)
             continue
