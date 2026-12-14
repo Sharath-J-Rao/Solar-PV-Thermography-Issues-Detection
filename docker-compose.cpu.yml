@@ -6,3 +6,5 @@ services:
       args:
         SOLARPV_EXTRAS: raster,image,inference,mcp,vector,training,localization
         SOLARPV_TORCH_CHANNEL: cpu
+    environment:
+      SOLARPV_TORCH_CHANNEL: cpu
