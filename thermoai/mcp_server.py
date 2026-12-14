@@ -199,6 +199,12 @@ def _copilot_approval_message(action: dict[str, Any]) -> str:
         destinations = ", ".join(f"class {index}: {count}" for index, count in sorted(grouped.items()))
         summary = (f"Batch reclassify {len(changes)} detections in job {str(args.get('job_id', ''))[:128]} "
                    f"to {destinations}; each source class will be checked before the atomic update")
+    elif name in {"start_make_data", "start_batch_make_data"}:
+        label = "source_root" if name == "start_batch_make_data" else "tif_path"
+        source = _display_basename(args.get(label), fallback="selected source")
+        summary = (f"Create SolarPV training datasets using {source}, "
+                   f"module type {str(args.get('module_type') or 'auto')[:40]}; "
+                   "write training tiles to the approved Make Data output folder")
     elif name == "save_visual_pattern":
         ids = args.get("detection_ids") if isinstance(args.get("detection_ids"), list) else []
         summary = (f"Save visual pattern '{str(args.get('name', ''))[:100]}' with {len(ids)} reference crop(s) "
@@ -209,7 +215,7 @@ def _copilot_approval_message(action: dict[str, Any]) -> str:
 
 
 COPILOT_ACTIONS = {
-    "change_setting", "start_training", "start_detection", "cancel_job", "pause_job",
+    "change_setting", "start_training", "start_detection", "start_make_data", "start_batch_make_data", "cancel_job", "pause_job",
     "resume_job", "reclassify_detection", "batch_reclassify_detections", "save_visual_pattern", "remove_detection", "add_detection",
 }
 
