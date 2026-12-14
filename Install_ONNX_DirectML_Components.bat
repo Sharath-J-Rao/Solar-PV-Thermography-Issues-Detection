@@ -7,8 +7,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0Run_Installer_Locked.p
 set "LAUNCH_EXIT=%errorlevel%"
 if not "%LAUNCH_EXIT%"=="0" (
     echo ERROR: SolarPV entrypoint failed with exit code %LAUNCH_EXIT%.
-    pause
 )
+pause
 exit /b %LAUNCH_EXIT%
 :installer_locked
 set "SOLARPV_INSTALL_LOCK_HELD="
@@ -81,15 +81,15 @@ echo.
 echo DirectML provider detected. Select DmlExecutionProvider under Global Settings.
 echo Validate output parity on your target hardware before production inference.
 echo Log: %INSTALL_DIR%\logs\directml_install.log
-pause
+rem Pause is handled by the outer entrypoint after mutex release.
 exit /b 0
 :pathfail
 echo Could not resolve the permanent application folder.
-pause
+rem Pause is handled by the outer entrypoint after mutex release.
 exit /b 1
 :venvfail
 echo Launch the application once to create its private Python environment.
-pause
+rem Pause is handled by the outer entrypoint after mutex release.
 exit /b 1
 :ort_rollback
 echo WARNING: Restoring previous ONNX provider packages.
@@ -104,5 +104,5 @@ goto :installfail
 :installfail
 echo DirectML installation or provider verification failed. CPU inference remains available only if a compatible runtime was restored.
 echo Check: %INSTALL_DIR%\logs\directml_install.log
-pause
+rem Pause is handled by the outer entrypoint after mutex release.
 exit /b 1
