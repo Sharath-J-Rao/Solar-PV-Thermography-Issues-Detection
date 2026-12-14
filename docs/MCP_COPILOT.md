@@ -29,3 +29,16 @@ The AI training planner uses aggregate data summaries and records a source finge
 ## Hosted and security boundaries
 
 The MCP bridge inherits the API's authentication and storage boundaries. It does not add user identity, role-based access control or multi-tenant isolation. Use it only with a trusted local API or an appropriately secured hosted deployment. Do not place provider keys or bearer tokens in source control or this document.
+
+
+### Make Data workflow tools (interim v2.1.10.73)
+The MCP server now exposes:
+- solarpv_start_make_data: queues a single GeoTIFF/issue GeoJSON into the existing dataset builder. Requires host-user approval.
+- solarpv_start_batch_make_data: queues folder-based pairing and independent datasets. Each raster keeps its native CRS. Requires host-user approval.
+- solarpv_get_job_status: polls the persisted Make Data job with its returned job_id (existing tool).
+- solarpv_cancel_job: requests cooperative stop through the existing lifecycle endpoint (existing tool, approval required).
+- solarpv_train_from_make_data_job: starts the existing training service from a **fully completed** Make Data job without disclosing a YAML/path to the MCP model. Requires approval.
+
+The Co-Pilot allows the corresponding start_make_data, start_batch_make_data, train_from_make_data_job tools, each staged for explicit approval. The browser uses asynchronous Make Data POST /api/v1/dataset/make-job or /api/v1/dataset/make-folder-job; job status at GET /api/v1/jobs/{job_id}/status; job result at GET /api/v1/jobs/{job_id}; cancellation at POST /api/v1/jobs/{job_id}/cancel; and approved training handoff at POST /api/v1/dataset/jobs/{job_id}/train.
+
+The full autonomous training -> inference -> review workflow is **not yet implemented**. Dataset job workers are currently in-process and not resumable after API process loss. Treat this as an interim source implementation pending real-data and runtime acceptance.
