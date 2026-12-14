@@ -38,3 +38,5 @@ R1–R31 refer to SolarPV Pending Implementation Roadmap Status.pdf (304 checks,
 - ff9f397: optional detached GPU worker overlay. H02/H04 source changes recorded separately from hardware/container acceptance; no runtime verification in this pass. Check actual overlay merge and health configuration during C15; continue C01/C02 outstanding source work.
 
 - C02: e1cab1e aligns container health probe with allowed hosts and disables proxy use; da7b5ca adds missing .env.example. No runtime acceptance executed. Next inspect source installer lock/recovery and hosted proxy/AI settings contracts.
+
+- C01 critical regression: 7e49fee repairs malformed PowerShell recovery regex and duplicated publication/cleanup block introduced in 3a5b745, retains lock and rollback, warns on post-publication backup cleanup failure, excludes private .env files. Source-only verification; Windows parser and installer acceptance pending. Inspect all callers and stale staging recovery next.
