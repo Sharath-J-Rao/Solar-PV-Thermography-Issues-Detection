@@ -62,7 +62,6 @@ for /f "usebackq delims=" %%P in ("%ORT_ROLLBACK_DIR%\providers.txt") do (
 if errorlevel 1 goto :ort_rollback
 "%PYTHON%" -m pip install --no-index --find-links "%ORT_WHEEL_DIR%" --no-deps "onnxruntime-gpu>=1.17"
 if errorlevel 1 goto :ort_rollback
-if errorlevel 1 goto :ort_rollback
 "%PYTHON%" -m pip install "%APP_DIR%[cuda]" --disable-pip-version-check --no-input --progress-bar on --log "%INSTALL_DIR%\logs\cuda_install.log"
 if errorlevel 1 goto :ort_rollback
 "%PYTHON%" -m pip check
