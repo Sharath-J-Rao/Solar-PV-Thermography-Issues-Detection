@@ -17,15 +17,15 @@ CUDA_INDEXES = ((13, 2, "cu132"), (13, 0, "cu130"), (12, 6, "cu126"))
 def choose_index(nvidia_smi_output: str | None) -> tuple[str, str]:
     """Return (wheel channel, reason), preferring the newest wheel supported by driver."""
     if not nvidia_smi_output:
-        return "cpu", "NVIDIA driver not detected; selecting CPU-only PyTorch."
+        return "cpu", "NVIDIA driver not detected; CUDA installation unavailable."
     match = re.search(r"CUDA Version:\s*(\d+)\.(\d+)", nvidia_smi_output, re.IGNORECASE)
     if not match:
-        return "cpu", "NVIDIA GPU detected but driver CUDA capability is unknown; selecting CPU-only PyTorch."
+        return "cpu", "NVIDIA GPU detected but driver CUDA capability is unknown; CUDA installation unavailable."
     driver = (int(match.group(1)), int(match.group(2)))
     for required, minor, channel in CUDA_INDEXES:
         if driver >= (required, minor):
             return channel, f"NVIDIA driver supports CUDA {driver[0]}.{driver[1]}; selecting PyTorch {TORCH_VERSION} {channel}."
-    return "cpu", f"NVIDIA driver CUDA {driver[0]}.{driver[1]} is too old for supported PyTorch {TORCH_VERSION} CUDA wheels; selecting CPU-only PyTorch."
+    return "cpu", f"NVIDIA driver CUDA {driver[0]}.{driver[1]} is too old for supported PyTorch {TORCH_VERSION} CUDA wheels; CUDA installation unavailable."
 
 
 def detect_driver() -> str | None:
@@ -36,10 +36,12 @@ def detect_driver() -> str | None:
     return result.stdout if result.returncode == 0 else None
 
 
-def install(channel: str, log_path: Path) -> int:
-    index = "cpu" if channel == "cpu" else channel
+def install(channel: str, log_path: Path, *, vision_only: bool = False) -> int:
+    if channel not in {item[2] for item in CUDA_INDEXES}:
+        return 1
+    index = channel
     command = [
-        sys.executable, "-m", "pip", "install", "--upgrade", "--force-reinstall", f"torch=={TORCH_VERSION}", f"torchvision=={VISION_VERSION}",
+        sys.executable, "-m", "pip", "install", "--no-deps", "--force-reinstall", *([] if vision_only else [f"torch=={TORCH_VERSION}"]), f"torchvision=={VISION_VERSION}",
         "--index-url", f"https://download.pytorch.org/whl/{index}", "--disable-pip-version-check",
         "--no-input", "--progress-bar", "on", "--log", str(log_path),
     ]
@@ -50,7 +52,7 @@ def install(channel: str, log_path: Path) -> int:
     print(f"Installing the {channel.upper()} PyTorch wheel from the official PyTorch wheel index.")
     # Resolve shared dependencies from PyPI, not the hardware wheel index.
     dependencies = [sys.executable, "-m", "pip", "install", "filelock>=3.32.7,<4; python_version < '3.11'", "filelock>=4.3,<5; python_version >= '3.11'", "sympy>=1.13.3", "setuptools>=77.0.3", "fsspec>=0.8.5", "jinja2>=3.1.6", "networkx>=2.5.1", "typing-extensions>=4.10.0", "--index-url", "https://pypi.org/simple", "--no-input", "--log", str(log_path)]
-    code = subprocess.run(dependencies, check=False).returncode
+    code = 0 if vision_only else subprocess.run(dependencies, check=False).returncode
     return code or subprocess.run(command, check=False).returncode
 
 
@@ -93,30 +95,33 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--log", type=Path, required=True)
     args = parser.parse_args()
-    output = detect_driver()
-    channel, reason = choose_index(output)
-    if output and channel == "cpu":
-        print("NVIDIA GPU/driver probe output detected.")
+    # Accept any already-working supported CUDA channel before driver discovery.
+    for _, _, existing in CUDA_INDEXES:
+        if verify(existing):
+            print("Compatible CUDA PyTorch and TorchVision already installed; no download.")
+            return 0
+    channel, reason = choose_index(detect_driver())
     print(reason)
+    if channel == "cpu":
+        print("CUDA is required; CPU wheels will not be installed.", file=sys.stderr)
+        return 1
     args.log.parent.mkdir(parents=True, exist_ok=True)
-    # Reuse a working, correctly pinned wheel instead of reinstalling gigabytes.
-    if verify(channel):
-        print("Compatible PyTorch is already installed; skipping wheel installation.")
-        return 0
-    code = install(channel, args.log)
-    if code and channel != "cpu":
-        print("CUDA PyTorch installation failed; falling back to the CPU wheel so training remains available.", file=sys.stderr)
-        channel = "cpu"
+    # Keep a healthy pinned CUDA torch wheel even if TorchVision is broken.
+    probe = "import torch; assert torch.__version__.split('+')[0]==" + repr(TORCH_VERSION) + "; assert torch.cuda.is_available(); torch.ones(1,device='cuda').cpu(); print(torch.version.cuda)"
+    try:
+        result = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, timeout=120, check=True)
+        runtime = result.stdout.strip().splitlines()[-1]
+        existing = next((name for major, minor, name in CUDA_INDEXES if runtime == f"{major}.{minor}"), None)
+    except (OSError, subprocess.SubprocessError, IndexError):
+        existing = None
+    if existing:
+        channel = existing
+        code = install(channel, args.log, vision_only=True)
+    else:
         code = install(channel, args.log)
     if code:
         return code
-    if verify(channel):
-        return 0
-    if channel != "cpu":
-        if install("cpu", args.log):
-            return 1
-        return 0 if verify("cpu") else 1
-    return 1
+    return 0 if verify(channel) else 1
 
 
 if __name__ == "__main__":
