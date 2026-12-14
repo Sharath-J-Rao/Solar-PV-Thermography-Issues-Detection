@@ -17,7 +17,7 @@ from .filesystem import (PathBoundaryError, is_link_or_reparse_point,
                          reject_linked_path_components, resolve_within_root)
 from .module_types import module_type_folder_name
 from .schemas import MakeDatasetFolderRequest, MakeDatasetRequest
-from .store import SQLiteStore
+from .store import SQLiteStore, StoreError
 
 
 class DatasetJobBusy(RuntimeError):
@@ -66,8 +66,11 @@ class DatasetJobService:
                 raise DatasetJobBusy("Another Make Data job is active; inspect its status first.")
             job_id = uuid.uuid4().hex
             project = self.store.ensure_default_project()
-            self.store.create_job(job_id, project["id"], None, "dataset", payload,
-                                  message="Make Data queued.")
+            try:
+                self.store.create_job(job_id, project["id"], None, "dataset", payload,
+                                      message="Make Data queued.", exclusive_kind="dataset")
+            except StoreError as exc:
+                raise DatasetJobBusy(str(exc)) from exc
             worker = threading.Thread(target=self._run, args=(job_id, payload, folder),
                                       name=f"make-data-{job_id[:8]}", daemon=True)
             self._active_id = job_id
