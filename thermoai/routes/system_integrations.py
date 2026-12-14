@@ -560,6 +560,21 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         torch_channel = parsed.get("SOLARPV_TORCH_CHANNEL") or "cpu"
         compose_profile = parsed.get("SOLARPV_COMPOSE_PROFILE") or "standard"
         token = parsed.get("SOLARPV_API_TOKEN", "")
+        cloud_storage_configured = bool(parsed.get("AWS_ACCESS_KEY_ID") or parsed.get("GOOGLE_APPLICATION_CREDENTIALS"))
+        aws_region = parsed.get("AWS_DEFAULT_REGION", "")
+        s3_endpoint_url = parsed.get("S3_ENDPOINT_URL", "")
+        startup_cmd = (
+            Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup" / "SolarPV_Thermography.cmd"
+            if os.name == "nt" and os.environ.get("APPDATA")
+            else None
+        )
+        try:
+            startup_enabled = bool(startup_cmd and startup_cmd.is_file())
+            startup_avail = bool(startup_cmd)
+        except OSError:
+            startup_enabled = False
+            startup_avail = False
+        windows_startup = {"available": startup_avail, "enabled": startup_enabled}
         url = f"https://{domain}" if domain else f"http://127.0.0.1:{port}"
         lan_ip = _detect_lan_ip()
         lan_url = f"http://{lan_ip}:{port}" if lan_ip else ""
@@ -573,10 +588,10 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         }
         compose_path = repo_root / "docker-compose.yml"
         if not compose_path.is_file():
-            return {"available": False, "engine_running": False, "running": False, "healthy": False, "port": port, "bind_address": bind_address, "allowed_hosts": allowed_hosts, "domain": domain, "torch_channel": torch_channel, "compose_profile": compose_profile, "url": url, "lan_ip": lan_ip, "lan_url": lan_url, "disk_free_gb": disk_free_gb, "disk_total_gb": disk_total_gb, "token": token, "tunnel": tunnel_info, "detail": "docker-compose.yml not found.", **docker_op_state}
+            return {"available": False, "engine_running": False, "running": False, "healthy": False, "port": port, "bind_address": bind_address, "allowed_hosts": allowed_hosts, "domain": domain, "torch_channel": torch_channel, "compose_profile": compose_profile, "cloud_storage_configured": cloud_storage_configured, "aws_region": aws_region, "s3_endpoint_url": s3_endpoint_url, "windows_startup": windows_startup, "url": url, "lan_ip": lan_ip, "lan_url": lan_url, "disk_free_gb": disk_free_gb, "disk_total_gb": disk_total_gb, "token": token, "tunnel": tunnel_info, "detail": "docker-compose.yml not found.", **docker_op_state}
         docker_bin = shutil.which("docker")
         if not docker_bin:
-            return {"available": False, "engine_running": False, "running": False, "healthy": False, "port": port, "bind_address": bind_address, "allowed_hosts": allowed_hosts, "domain": domain, "torch_channel": torch_channel, "compose_profile": compose_profile, "url": url, "lan_ip": lan_ip, "lan_url": lan_url, "disk_free_gb": disk_free_gb, "disk_total_gb": disk_total_gb, "token": token, "tunnel": tunnel_info, "detail": "Docker Desktop / CLI is not installed on PATH.", **docker_op_state}
+            return {"available": False, "engine_running": False, "running": False, "healthy": False, "port": port, "bind_address": bind_address, "allowed_hosts": allowed_hosts, "domain": domain, "torch_channel": torch_channel, "compose_profile": compose_profile, "cloud_storage_configured": cloud_storage_configured, "aws_region": aws_region, "s3_endpoint_url": s3_endpoint_url, "windows_startup": windows_startup, "url": url, "lan_ip": lan_ip, "lan_url": lan_url, "disk_free_gb": disk_free_gb, "disk_total_gb": disk_total_gb, "token": token, "tunnel": tunnel_info, "detail": "Docker Desktop / CLI is not installed on PATH.", **docker_op_state}
 
         now = time.monotonic()
         if refresh or docker_op_state["busy"] or (now - docker_probe_cache["ts"] > 15.0):
@@ -622,6 +637,10 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
             "domain": domain,
             "torch_channel": torch_channel,
             "compose_profile": compose_profile,
+            "cloud_storage_configured": cloud_storage_configured,
+            "aws_region": aws_region,
+            "s3_endpoint_url": s3_endpoint_url,
+            "windows_startup": windows_startup,
             "tunnel": tunnel_info,
             **docker_op_state,
         }
@@ -1117,5 +1136,55 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         if proc.returncode != 0:
             raise HTTPException(status_code=500, detail=(proc.stderr or proc.stdout or "git pull failed").strip())
         return {"ok": True, "output": (proc.stdout or "Updated.").strip(), "restart_recommended": True}
+
+    @router.post("/api/v1/system/docker-host/cloud-storage")
+    def save_cloud_storage_env(payload: dict[str, Any]) -> dict[str, Any]:
+        """Save S3/GCS object-storage credentials into .env for hosted orthomosaic staging."""
+        if deploy_mode != "desktop":
+            raise HTTPException(status_code=403, detail="Cloud storage configuration is only available in local desktop mode.")
+        updates: dict[str, str] = {}
+        for payload_key, env_key in (
+            ("aws_access_key_id", "AWS_ACCESS_KEY_ID"),
+            ("aws_secret_access_key", "AWS_SECRET_ACCESS_KEY"),
+            ("aws_region", "AWS_DEFAULT_REGION"),
+            ("s3_endpoint_url", "S3_ENDPOINT_URL"),
+            ("gcs_credentials_path", "GOOGLE_APPLICATION_CREDENTIALS"),
+        ):
+            val = str(payload.get(payload_key, "") or "").strip()
+            if val:
+                updates[env_key] = val
+        if not updates:
+            raise HTTPException(status_code=422, detail="Provide at least one cloud storage setting to save.")
+        parsed = _write_env_updates(updates)
+        return {
+            "ok": True,
+            "cloud_storage_configured": bool(parsed.get("AWS_ACCESS_KEY_ID") or parsed.get("GOOGLE_APPLICATION_CREDENTIALS")),
+            "aws_region": parsed.get("AWS_DEFAULT_REGION", ""),
+            "s3_endpoint_url": parsed.get("S3_ENDPOINT_URL", ""),
+        }
+
+    @router.post("/api/v1/system/startup")
+    def toggle_windows_startup(payload: dict[str, Any]) -> dict[str, Any]:
+        """Enable or disable launching SolarPV automatically on Windows login."""
+        if deploy_mode != "desktop":
+            raise HTTPException(status_code=403, detail="Startup toggle is only available in local desktop mode.")
+        if os.name != "nt" or not os.environ.get("APPDATA"):
+            raise HTTPException(status_code=400, detail="Windows startup shortcut is only supported on Windows.")
+        startup_dir = Path(os.environ["APPDATA"]) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
+        startup_cmd = startup_dir / "SolarPV_Thermography.cmd"
+        enable = bool(payload.get("enabled", False))
+        if enable:
+            startup_dir.mkdir(parents=True, exist_ok=True)
+            launcher = repo_root / "Launch_Solar_PV_Thermography_Detection_App.bat"
+            if getattr(sys, "frozen", False):
+                target_cmd = f'@echo off\r\nstart "" "{sys.executable}"\r\n'
+            elif launcher.is_file():
+                target_cmd = f'@echo off\r\ncd /d "{repo_root}"\r\ncall "{launcher}"\r\n'
+            else:
+                target_cmd = f'@echo off\r\ncd /d "{repo_root}"\r\n"{sys.executable}" run_api.py\r\n'
+            startup_cmd.write_text(target_cmd, encoding="utf-8")
+        else:
+            startup_cmd.unlink(missing_ok=True)
+        return {"ok": True, "enabled": startup_cmd.is_file()}
 
     return router

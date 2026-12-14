@@ -451,6 +451,19 @@ def test_ui_setup_components_and_docker_host_endpoints(tmp_path, monkeypatch):
     assert "torch_channel" in d_data
     assert "compose_profile" in d_data
     assert "healthy" in d_data
+    assert "cloud_storage_configured" in d_data
+    assert "windows_startup" in d_data
+
+    import os
+    fake_appdata = tmp_path / "appdata"
+    monkeypatch.setenv("APPDATA", str(fake_appdata))
+    st_on = client.post("/api/v1/system/startup", json={"enabled": True})
+    if os.name == "nt":
+        assert st_on.status_code == 200
+        assert st_on.json()["enabled"] is True
+        st_off = client.post("/api/v1/system/startup", json={"enabled": False})
+        assert st_off.status_code == 200
+        assert st_off.json()["enabled"] is False
 
     logs_dir = tmp_path / "logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
@@ -488,6 +501,10 @@ def test_ui_setup_components_and_docker_host_endpoints(tmp_path, monkeypatch):
         "runONNXParityCheck",
         "checkForAppUpdates",
         "applyAppUpdates",
+        "saveCloudStorageEnv",
+        "toggleWindowsStartup",
+        "cloudStorageBadge",
+        "chkWindowsStartup",
         "dockerTorchChannelSelect",
         "dockerComposeProfileSelect",
         "dockerPortInput",

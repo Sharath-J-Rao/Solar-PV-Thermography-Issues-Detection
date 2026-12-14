@@ -1060,7 +1060,19 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
       <button class="btn sm" type="button" id="btnCopyDockerToken" onclick="copyDockerHostToken()" hidden>Copy API Token</button>
       <button class="btn sm" type="button" id="btnCopyDockerConn" onclick="copyDockerConnectionInfo()" hidden>Copy Connection Info</button>
       <button class="btn ghost sm" type="button" id="btnRotateDockerToken" onclick="rotateDockerHostToken()">Rotate Token</button>
+      <label class="check" id="windowsStartupWrap" style="margin:0 0 0 6px" hidden><input type="checkbox" id="chkWindowsStartup" onchange="toggleWindowsStartup(this.checked)"> Auto-start on Windows login</label>
     </div>
+    <details style="margin-top:10px">
+      <summary class="hint" style="cursor:pointer">Cloud Storage Credentials (<code>s3://</code> / <code>gs://</code>) <span class="chip" id="cloudStorageBadge">Not configured</span></summary>
+      <div class="grid2" style="margin-top:8px">
+        <div><label for="csAwsKeyId" style="margin-top:0">AWS Access Key ID</label><input id="csAwsKeyId" type="text" placeholder="AKIA…"></div>
+        <div><label for="csAwsSecret" style="margin-top:0">AWS Secret Access Key</label><input id="csAwsSecret" type="password" placeholder="Leave blank to keep existing"></div>
+        <div><label for="csAwsRegion" style="margin-top:4px">AWS Region</label><input id="csAwsRegion" type="text" placeholder="us-east-1"></div>
+        <div><label for="csS3Endpoint" style="margin-top:4px">Custom S3 Endpoint (MinIO / R2, optional)</label><input id="csS3Endpoint" type="text" placeholder="https://s3.example.com"></div>
+        <div style="grid-column:1/-1"><label for="csGcsPath" style="margin-top:4px">GCS Service Account JSON Path (optional)</label><input id="csGcsPath" type="text" placeholder="C:\keys\gcs-service-account.json"></div>
+      </div>
+      <div class="row" style="margin-top:8px"><button class="btn sm" type="button" id="btnSaveCloudStorage" onclick="saveCloudStorageEnv()">Save Cloud Storage Credentials</button></div>
+    </details>
     <pre id="dockerOutputBox" class="mono" hidden style="margin-top:10px;max-height:220px;overflow:auto;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);font-size:11.5px;white-space:pre-wrap"></pre>
   </div>
   <div id="settingsRoot"><div class="hint">Loading settings…</div></div>
@@ -5380,6 +5392,13 @@ async function loadDockerHostStatus(forceRefresh = false) {
     if ($('dockerDomainInput') && res.domain != null && document.activeElement !== $('dockerDomainInput')) $('dockerDomainInput').value = res.domain;
     if ($('dockerTorchChannelSelect') && res.torch_channel && document.activeElement !== $('dockerTorchChannelSelect')) $('dockerTorchChannelSelect').value = res.torch_channel;
     if ($('dockerComposeProfileSelect') && res.compose_profile && document.activeElement !== $('dockerComposeProfileSelect')) $('dockerComposeProfileSelect').value = res.compose_profile;
+    if ($('cloudStorageBadge')) $('cloudStorageBadge').textContent = res.cloud_storage_configured ? 'Configured' : 'Not configured';
+    if ($('csAwsRegion') && res.aws_region != null && document.activeElement !== $('csAwsRegion')) $('csAwsRegion').value = res.aws_region;
+    if ($('csS3Endpoint') && res.s3_endpoint_url != null && document.activeElement !== $('csS3Endpoint')) $('csS3Endpoint').value = res.s3_endpoint_url;
+    if ($('windowsStartupWrap') && res.windows_startup) {
+      $('windowsStartupWrap').hidden = !res.windows_startup.available;
+      if ($('chkWindowsStartup')) $('chkWindowsStartup').checked = !!res.windows_startup.enabled;
+    }
     updateDockerLanHelper();
     if (!res.available) {
       badge.textContent = 'Unavailable';
@@ -5581,6 +5600,30 @@ async function applyAppUpdates() {
     if ($('appUpdateStatus')) $('appUpdateStatus').textContent = (res.output || 'Updated.') + ' Restart app to apply backend changes.';
     if ($('btnApplyAppUpdate')) $('btnApplyAppUpdate').hidden = true;
   } catch (e) { toast('Update failed: ' + e.message, 'err'); }
+}
+async function saveCloudStorageEnv() {
+  const payload = {
+    aws_access_key_id: ($('csAwsKeyId') && $('csAwsKeyId').value.trim()) || '',
+    aws_secret_access_key: ($('csAwsSecret') && $('csAwsSecret').value.trim()) || '',
+    aws_region: ($('csAwsRegion') && $('csAwsRegion').value.trim()) || '',
+    s3_endpoint_url: ($('csS3Endpoint') && $('csS3Endpoint').value.trim()) || '',
+    gcs_credentials_path: ($('csGcsPath') && $('csGcsPath').value.trim()) || '',
+  };
+  try {
+    const res = await withBusy($('btnSaveCloudStorage'), 'Saving…', () => post('/api/v1/system/docker-host/cloud-storage', payload));
+    if ($('csAwsSecret')) $('csAwsSecret').value = '';
+    if ($('cloudStorageBadge')) $('cloudStorageBadge').textContent = res.cloud_storage_configured ? 'Configured' : 'Not configured';
+    toast('Saved cloud storage credentials to .env.', 'ok');
+  } catch (e) { toast('Could not save cloud storage credentials: ' + e.message, 'err'); }
+}
+async function toggleWindowsStartup(enabled) {
+  try {
+    const res = await post('/api/v1/system/startup', {enabled: !!enabled});
+    toast(res.enabled ? 'Enabled SolarPV auto-start on Windows login.' : 'Disabled SolarPV auto-start on Windows login.', 'ok');
+  } catch (e) {
+    if ($('chkWindowsStartup')) $('chkWindowsStartup').checked = !enabled;
+    toast('Could not update Windows startup setting: ' + e.message, 'err');
+  }
 }
 let setupPollTimer = null;
 async function loadSetupComponents() {
