@@ -91,6 +91,10 @@ def main() -> int:
         print("NVIDIA GPU/driver probe output detected.")
     print(reason)
     args.log.parent.mkdir(parents=True, exist_ok=True)
+    # Reuse a working, correctly pinned wheel instead of reinstalling gigabytes.
+    if verify(channel):
+        print("Compatible PyTorch is already installed; skipping wheel installation.")
+        return 0
     code = install(channel, args.log)
     if code and channel != "cpu":
         print("CUDA PyTorch installation failed; falling back to the CPU wheel so training remains available.", file=sys.stderr)
