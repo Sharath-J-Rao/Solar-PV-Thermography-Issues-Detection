@@ -186,14 +186,16 @@ class DatasetJobService:
                         if request.create_grayscale_mirror else None),
                     cancel_check=check_cancel, progress_callback=on_progress,
                 )
-            # A successful publication is authoritative even when a late cancel arrives.
-            status = "completed" if result.get("status", "completed") == "completed" else "failed"
-            if result.get("status") == "partial":
-                status = "completed"  # Persist partial batch details for the operator.
+            # Report partial batches accurately; never treat failed/skipped pairs as complete.
+            outcome = result.get("status", "completed")
+            status = "completed" if outcome in {"completed", "partial"} else "failed"
+            message = ("Make Data completed." if outcome == "completed" else
+                       "Make Data partially completed; review failed or skipped folders."
+                       if outcome == "partial" else
+                       "Make Data finished without successful datasets.")
             self.store.update_job(job_id, status=status, phase="finished",
-                                  message=("Make Data finished." if status == "completed"
-                                           else "Make Data finished with failed inputs."),
-                                  progress={"stage": "finished", "percent": 100},
+                                  message=message,
+                                  progress={**owner_metadata, "stage": "finished", "percent": 100},
                                   result=result)
         except DatasetBuildCancelled:
             self.store.update_job(job_id, status="cancelled", phase="cancelled",
