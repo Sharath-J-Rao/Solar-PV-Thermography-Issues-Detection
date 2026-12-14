@@ -213,14 +213,22 @@ def test_hosted_queue_endpoint_dedup_and_cancel(tmp_path, monkeypatch):
         assert different.status_code == 202, different.text
         assert different.json()["job_id"] != first_job
 
+        # A new checkpoint at the same path is NOT the same inference request,
+        # even if all visible input settings are identical.
+        weights.write_bytes(b"new validated model version from a subsequent run")
+        new_model = client.post("/api/v1/detect", json=submission, headers=token)
+        assert new_model.status_code == 202, new_model.text
+        assert new_model.json()["duplicate"] is False
+        assert new_model.json()["job_id"] not in {first_job, different.json()["job_id"]}
+
         response = client.get("/api/v1/queue/accelerator", headers=token)
         assert response.status_code == 200, response.text
         queue = response.json()
-        assert queue["queued_count"] == 2
+        assert queue["queued_count"] == 3
         assert queue["running_count"] == 0
-        assert [row["queue_position"] for row in queue["jobs"]] == [1, 2]
+        assert [row["queue_position"] for row in queue["jobs"]] == [1, 2, 3]
         assert [row["job_id"] for row in queue["jobs"]] == [
-            first_job, different.json()["job_id"]
+            first_job, different.json()["job_id"], new_model.json()["job_id"]
         ]
         assert "request" not in queue["jobs"][0]
         assert "weights_path" not in str(queue)
@@ -231,7 +239,7 @@ def test_hosted_queue_endpoint_dedup_and_cancel(tmp_path, monkeypatch):
         assert cancelled.status_code == 200, cancelled.text
         assert cancelled.json()["status"] == "cancelled"
         after = client.get("/api/v1/queue/accelerator", headers=token).json()
-        assert after["queued_count"] == 1
+        assert after["queued_count"] == 2
         assert after["jobs"][0]["job_id"] == different.json()["job_id"]
         assert after["jobs"][0]["queue_position"] == 1
 
