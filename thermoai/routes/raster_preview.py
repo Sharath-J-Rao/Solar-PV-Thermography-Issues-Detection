@@ -167,6 +167,13 @@ def build_router(*, store: Any) -> APIRouter:
                     window=window, out_shape=(256, 256), boundless=True,
                     resampling=Resampling.nearest,
                 ) > 0
+                # Explicitly exclude boundless padding even when a source has
+                # no nodata metadata or its driver returns an all-valid mask.
+                pixel_centers = (np.arange(256, dtype=np.float64) + 0.5) * (tile_span / 256)
+                dataset_valid &= (
+                    (row_off + pixel_centers[:, None] < dataset.height)
+                    & (col_off + pixel_centers[None, :] < dataset.width)
+                )
                 valid = ~np.ma.getmaskarray(data)
                 valid &= dataset_valid[None, :, :]
                 values = np.asarray(data.data)
