@@ -1349,16 +1349,17 @@ class SQLiteStore:
             if conn.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone() is None:
                 raise StoreError(f"Unknown project: {project_id}")
             rows = conn.execute(
-                "SELECT id,run_id,request_json FROM jobs WHERE project_id=? "
-                "AND kind='inference' AND status IN ('queued','running') "
-                "ORDER BY created_at,rowid", (project_id,),
+                "SELECT j.id,j.run_id,j.request_json,r.model_id FROM jobs AS j "
+                "LEFT JOIN runs AS r ON r.id=j.run_id WHERE j.project_id=? "
+                "AND j.kind='inference' AND j.status IN ('queued','running') "
+                "ORDER BY j.created_at,j.rowid", (project_id,),
             ).fetchall()
             for row in rows:
                 try:
                     same_request = _load(row["request_json"], None) == request
                 except (ValueError, TypeError):
                     same_request = False
-                if same_request and row["run_id"]:
+                if same_request and row["run_id"] and row["model_id"] == model_id:
                     return str(row["id"]), str(row["run_id"]), True
             run_id = str(uuid.uuid4())
             conn.execute(
