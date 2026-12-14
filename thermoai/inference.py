@@ -200,10 +200,15 @@ def _apply_raster_display_scaling(
         raise InferenceError("Raster band scale/offset metadata must be finite")
     if np.all(selected_scales == 1.0) and np.all(selected_offsets == 0.0):
         return array
-    scaled = array.astype(np.float32, copy=True)
+    # Evaluate metadata in its native precision before deciding whether the
+    # result can safely use the compact display dtype.
+    scaled = array.astype(np.float64, copy=True)
     with np.errstate(over="ignore", invalid="ignore"):
-        scaled *= selected_scales.astype(np.float32)[:, None, None]
-        scaled += selected_offsets.astype(np.float32)[:, None, None]
+        scaled *= selected_scales[:, None, None]
+        scaled += selected_offsets[:, None, None]
+    limit = np.finfo(np.float32).max
+    if array.dtype.itemsize <= 4 and not np.any(np.abs(scaled) > limit):
+        return scaled.astype(np.float32)
     return scaled
 
 
