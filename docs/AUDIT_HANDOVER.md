@@ -676,3 +676,6 @@ Commit ee8008364a8bf487965ac99d21bc385ed920c1cf streams job result fields from t
 - 32cec596d1a456ba4fae39e018763d9a8cfd03b4: reuse polygon coverage predicate.
 - b33e19cf451ca73d31de86b10e71d14f585d8afb: reconstruct rasterio CRS from inspected metadata without reopening raster; custom CRS WKT equivalence requires acceptance.
 - Remaining: repeated nonempty intersections, concurrent publication, connected callers and runtime acceptance. No tests or benchmarks run.
+
+### Native CRS preservation correction
+Supersedes b33e19cf451ca73d31de86b10e71d14f585d8afb: e64f762bbdf20cd12c5e88671f4204e0d81e5ed2 captures native rasterio WKT in AssetInspection; 19331ce8b7fdb4f0d4569f31d581ae23e8b13f9e reuses it in Make Data. Each orthomosaic retains independent CRS. Existing coordinate transformation unchanged. Additive optional inspection field; connected serialization and runtime acceptance pending. No tests run.
