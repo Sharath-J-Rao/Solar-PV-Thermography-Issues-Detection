@@ -211,6 +211,32 @@ def run_preflight(app_root: str | Path, app_home: str | Path, *, create_director
             if compatible and expected_cuda:
                 # Exercise a real allocation, not merely a provider name.
                 torch.ones(1, device="cuda").add_(1).cpu()
+                # Verify ONNX CUDA execution with a tiny in-memory model and no CPU fallback.
+                import numpy as np
+                import onnx
+                import onnxruntime as ort
+                if hasattr(ort, "preload_dlls"):
+                    ort.preload_dlls()
+                helper = onnx.helper
+                inputs = [helper.make_tensor_value_info(name, onnx.TensorProto.FLOAT, [1, 1])
+                          for name in ("a", "b")]
+                output = helper.make_tensor_value_info("c", onnx.TensorProto.FLOAT, [1, 1])
+                graph = helper.make_graph([helper.make_node("MatMul", ["a", "b"], ["c"])],
+                                          "cuda_preflight", inputs, [output])
+                model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)], ir_version=8)
+                options = ort.SessionOptions()
+                options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+                session = ort.InferenceSession(model.SerializeToString(), sess_options=options,
+                                               providers=["CUDAExecutionProvider"])
+                session.disable_fallback()
+                if "CUDAExecutionProvider" not in session.get_providers():
+                    raise RuntimeError("ONNX CUDA session silently fell back to CPU")
+                value = np.ones((1, 1), dtype=np.float32)
+                result = session.run(["c"], {"a": value, "b": value})[0]
+                if not np.array_equal(result, value):
+                    raise RuntimeError("ONNX CUDA smoke inference returned an incorrect result")
+                del session
+
             add("torch_profile", compatible,
                 f"Requested {profile}; PyTorch {torch.__version__}; CUDA {torch.version.cuda}")
         except Exception as exc:
