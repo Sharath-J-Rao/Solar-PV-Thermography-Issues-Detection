@@ -597,6 +597,7 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
     <label for="mdThermalContrastMethod" style="margin-top:12px">Thermal contrast normalization (optional, orthomosaic-based)</label>
     <select id="mdThermalContrastMethod">
       <option value="none" selected>Off (raw orthomosaic)</option>
+      <option value="auto">Auto (CLAHE when low contrast)</option>
       <option value="clahe">CLAHE (LAB-L local contrast)</option>
       <option value="wallis">Wallis (local mean/std normalization)</option>
       <option value="both">Wallis + CLAHE (combined)</option>
@@ -910,6 +911,7 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
           <label for="detectThermalContrastMethod">Thermal contrast normalization (optional, runtime)</label>
           <select id="detectThermalContrastMethod" onchange="store('p.detectThermalContrastMethod', this.value)">
             <option value="none" selected>Off (raw orthomosaic)</option>
+            <option value="auto">Auto (CLAHE when low contrast)</option>
             <option value="clahe">CLAHE (LAB-L local contrast)</option>
             <option value="wallis">Wallis (local mean/std normalization)</option>
             <option value="both">Wallis + CLAHE (combined)</option>

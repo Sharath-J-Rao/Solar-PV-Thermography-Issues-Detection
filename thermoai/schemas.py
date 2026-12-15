@@ -158,7 +158,7 @@ class MakeDatasetRequest(BaseModel):
     include_background_tiles: bool = False
     map_selected_classes_to_hotspot: bool = False
     thermal_contrast_normalization: bool = False
-    thermal_contrast_method: str = Field(default="none", pattern="^(none|clahe|wallis|both)$")
+    thermal_contrast_method: str = Field(default="none", pattern="^(none|auto|clahe|wallis|both)$")
     thermal_contrast_tables_only: bool = False
     module_type: str = Field(default="other", pattern="^(crystalline_silicon|thin_film|other)$")
 
@@ -174,7 +174,7 @@ class MakeDatasetFolderRequest(BaseModel):
     geojson_crs: str | None = Field(default=None, max_length=128)
     map_selected_classes_to_hotspot: bool = False
     thermal_contrast_normalization: bool = False
-    thermal_contrast_method: str = Field(default="none", pattern="^(none|clahe|wallis|both)$")
+    thermal_contrast_method: str = Field(default="none", pattern="^(none|auto|clahe|wallis|both)$")
     thermal_contrast_tables_only: bool = False
     # Optional fallback for incoming folders that do not encode technology in
     # their path. Explicit poly/thin_film path markers are detected automatically.
@@ -240,7 +240,7 @@ class DetectRequest(BaseModel):
     iou: float = Field(default=0.45, ge=0.05, le=1.0)
     class_agnostic_nms: bool = False
     thermal_contrast_normalization: bool = False
-    thermal_contrast_method: str = Field(default="none", pattern="^(none|clahe|wallis|both)$")
+    thermal_contrast_method: str = Field(default="none", pattern="^(none|auto|clahe|wallis|both)$")
     thermal_contrast_tables_only: bool = False
     tile_profile: str | None = Field(default=None, pattern=r"^\d+x\d+$")
     overlap_pct: float | None = Field(default=None, ge=0.0, le=60.0)

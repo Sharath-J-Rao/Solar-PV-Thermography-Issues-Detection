@@ -9,7 +9,7 @@ import numpy as np
 
 DEFAULT_PROFILE = "percentile_1_99"
 SUPPORTED_PROFILES = frozenset({DEFAULT_PROFILE, "mad_4"})
-SUPPORTED_CONTRAST_METHODS = frozenset({"none", "clahe", "wallis", "both"})
+SUPPORTED_CONTRAST_METHODS = frozenset({"none", "auto", "clahe", "wallis", "both"})
 
 
 def resolve_contrast_method(method: str | None = None, legacy_enabled: bool = False) -> str:
@@ -360,6 +360,46 @@ def _composite_table_only(
     return out
 
 
+def select_auto_contrast_method(
+    rgb_uint8: np.ndarray,
+    valid_mask: np.ndarray | None = None,
+) -> str:
+    """Automatically choose 'clahe' when thermal contrast is compressed/dark, else 'none'."""
+    rgb, pixel_valid, is_empty = _validate_rgb_and_mask(rgb_uint8, valid_mask)
+    if is_empty:
+        return "none"
+    try:
+        import cv2  # type: ignore
+
+        h, w = rgb.shape[:2]
+        max_dim = max(h, w)
+        if max_dim > 1024:
+            scale = 1024.0 / float(max_dim)
+            sw = max(32, int(round(w * scale)))
+            sh = max(32, int(round(h * scale)))
+            rgb_s = cv2.resize(rgb, (sw, sh), interpolation=cv2.INTER_AREA)
+            if pixel_valid is not None:
+                valid_s = cv2.resize(pixel_valid.astype(np.uint8), (sw, sh), interpolation=cv2.INTER_NEAREST) > 0
+            else:
+                valid_s = None
+        else:
+            rgb_s = rgb
+            valid_s = pixel_valid
+
+        l_chan = cv2.cvtColor(rgb_s, cv2.COLOR_RGB2LAB)[:, :, 0]
+        vals = l_chan[valid_s] if valid_s is not None else l_chan.reshape(-1)
+        if vals.size < 64:
+            return "none"
+        p5, p25, p50, p75, p95 = np.percentile(vals, (5.0, 25.0, 50.0, 75.0, 95.0))
+        iqr = float(p75 - p25)
+        span = float(p95 - p5)
+        if iqr < 35.0 or span < 95.0 or float(p50) < 85.0:
+            return "clahe"
+        return "none"
+    except ImportError:
+        return "clahe"
+
+
 def apply_thermal_contrast_normalization(
     rgb_uint8: np.ndarray,
     valid_mask: np.ndarray | None = None,
@@ -381,6 +421,8 @@ def apply_thermal_contrast_normalization(
         return rgb
 
     normalized_method = resolve_contrast_method(method, legacy_enabled=False)
+    if normalized_method == "auto":
+        normalized_method = select_auto_contrast_method(rgb, pixel_valid)
     if normalized_method == "none":
         return rgb
 
