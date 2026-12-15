@@ -671,8 +671,8 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         if any(c in domain for c in (" ", "/", ":", "\n", "\r")):
             raise HTTPException(status_code=422, detail="Domain must be a bare hostname without protocol or port.")
         torch_channel = str(payload.get("torch_channel", "cpu")).strip().lower()
-        if torch_channel not in {"cpu", "cu124"}:
-            raise HTTPException(status_code=422, detail="Torch channel must be 'cpu' or 'cu124'.")
+        if torch_channel not in {"cpu", "cu126", "cu130", "cu132"}:
+            raise HTTPException(status_code=422, detail="Torch channel must be 'cpu', 'cu126', 'cu130', or 'cu132'.")
         compose_profile = str(payload.get("compose_profile", "standard")).strip().lower()
         if compose_profile not in {"standard", "gpu-worker", "inference-worker"}:
             raise HTTPException(status_code=422, detail="Compose profile must be 'standard', 'gpu-worker', or 'inference-worker'.")

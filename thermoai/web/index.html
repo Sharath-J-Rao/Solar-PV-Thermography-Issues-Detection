@@ -1042,7 +1042,7 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
       <div><label for="dockerBindSelect" style="margin-top:0">Bind address</label><select id="dockerBindSelect" onchange="updateDockerLanHelper()"><option value="127.0.0.1">127.0.0.1 (This PC only / reverse proxy)</option><option value="0.0.0.0">0.0.0.0 (LAN / external interfaces)</option></select></div>
       <div><label for="dockerAllowedHostsInput" style="margin-top:4px">Allowed hosts (comma-separated)</label><input id="dockerAllowedHostsInput" type="text" placeholder="localhost,127.0.0.1"></div>
       <div><label for="dockerDomainInput" style="margin-top:4px">HTTPS Domain (optional, enables Caddy TLS)</label><input id="dockerDomainInput" type="text" placeholder="solar.example.com"></div>
-      <div><label for="dockerTorchChannelSelect" style="margin-top:4px">Docker PyTorch build</label><select id="dockerTorchChannelSelect"><option value="cpu">CPU (smaller image, works everywhere)</option><option value="cu124">CUDA 12.4 GPU (NVIDIA host)</option></select></div>
+      <div><label for="dockerTorchChannelSelect" style="margin-top:4px">Docker PyTorch build</label><select id="dockerTorchChannelSelect"><option value="cpu">CPU (smaller image, works everywhere)</option><option value="cu126">CUDA 12.6 GPU (NVIDIA host)</option></select></div>
       <div><label for="dockerComposeProfileSelect" style="margin-top:4px">Docker Compose profile</label><select id="dockerComposeProfileSelect"><option value="standard">Main Web + API Server</option><option value="gpu-worker">Standalone GPU Worker</option><option value="inference-worker">Standalone Inference Worker</option></select></div>
     </div>
     <div class="row" style="gap:8px;flex-wrap:wrap">
