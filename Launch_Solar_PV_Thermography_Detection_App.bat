@@ -12,10 +12,10 @@ if not "%LAUNCH_EXIT%"=="0" (
 exit /b %LAUNCH_EXIT%
 :installer_locked
 set "SOLARPV_INSTALL_LOCK_HELD="
-title Solar PV Thermography Detection App v2.9.3
+title Solar PV Thermography Detection App v2.9.4
 for %%I in ("%~dp0.") do set "APP_ROOT=%%~fI"
 cd /d "%APP_ROOT%"
-set "APP_VERSION=2.9.3"
+set "APP_VERSION=2.9.4"
 set "RUNTIME_DEPS_REV=8"
 set "INSTALL_DIR="
 
@@ -244,7 +244,7 @@ exit /b 1
 
 :preflightfail
 echo.
-echo ERROR: Deployment preflight failed. Review: %INSTALL_DIR%\logs\deployment_preflight_v2.9.3.json
+echo ERROR: Deployment preflight failed. Review: %INSTALL_DIR%\logs\deployment_preflight_v2.9.4.json
 rem Outer launcher displays the error prompt after mutex release.
 exit /b 1
 

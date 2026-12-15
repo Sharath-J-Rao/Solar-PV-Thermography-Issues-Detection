@@ -1,6 +1,6 @@
 """Build a full-taxonomy YOLO-OBB dataset from a georeferenced orthomosaic and issue GeoJSON.
 
-SolarPV version 2.9.3; persistent publication locks and transaction semantics.
+SolarPV version 2.9.4; persistent publication locks and transaction semantics.
 """
 from __future__ import annotations
 
