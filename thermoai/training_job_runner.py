@@ -403,6 +403,18 @@ def execute_training_job(
                         "Include Reviewed Missed Issues is enabled, but no reviewed missed-issue datasets are available. "
                         "Save the reviewed corrections first, then scan the dataset again."
                     )
+            from .config import canonical_class_entries
+            from .training import collect_replay_bank_yaml, update_replay_bank
+            canonical_names = [str(item["name"]) for item in canonical_class_entries()]
+            replay_bank_stage = app_home / "cache" / "datasets" / f"replay_{training_job_id}"
+            replay_yaml = collect_replay_bank_yaml(
+                app_home / "replay_bank",
+                replay_bank_stage,
+                canonical_names,
+                seed=request.split_seed,
+            )
+            if replay_yaml is not None:
+                review_yamls.append(replay_yaml)
             prepared = prepare_virtual_dataset(
                 dataset_parent_value,
                 app_home / "cache" / "datasets",
@@ -417,6 +429,10 @@ def execute_training_job(
             prepared["reviewed_missed_issues_included"] = bool(review_yamls)
             prepared["reviewed_missed_issue_dataset_yamls"] = [str(path) for path in review_yamls]
             data_yaml = Path(prepared["data_yaml"]).resolve()
+            try:
+                update_replay_bank(app_home / "replay_bank", data_yaml, seed=request.split_seed)
+            except Exception:
+                logging.exception("Could not update persistent replay bank for %s", training_job_id)
             virtual_dataset_dir = Path(prepared["dataset_dir"]).resolve()
             dataset_summary = prepared
             # Persist the durable source parent and the job-owned cache path so
@@ -813,22 +829,119 @@ def execute_training_job(
         root_logger.removeHandler(file_handler)
         file_handler.close()
         with log_path.open("a", encoding="utf-8") as log_handle, redirect_stdout(log_handle), redirect_stderr(log_handle):
-            adapter.train(
-                data_yaml,
-                epochs=epochs,
-                batch=batch,
-                project=str(runs_dir),
-                name=run_name,
-                # run_name contains microseconds and run_dir is pre-created for live metadata.
-                # exist_ok=True keeps Ultralytics writing to the exact directory polled by the API.
-                exist_ok=True,
-                **over,
-                amp=bool(saved.get("AMP", False)),
-                workers=effective_workers,
-                cancel_file=worker_context.get("cancel_file"),
-                pause_file=worker_context.get("pause_file"),
-                on_pause_state=publish_training_pause_state,
-            )
+            if getattr(request, "sequential_class_finetuning", False) and resume_dir is None:
+                from .training import discover_present_classes_in_dataset, stage_class_virtual_dataset
+
+                present_classes = discover_present_classes_in_dataset(data_yaml)
+                if getattr(request, "focus_classes", None):
+                    focus_set = {int(c) for c in request.focus_classes if 0 <= int(c) <= 40}
+                    present_classes = [c for c in present_classes if c in focus_set]
+                if not present_classes:
+                    raise TrainingDataError("Sequential per-class fine-tuning found no labelled classes in the training dataset.")
+                replay_frac = max(0.15, float(getattr(request, "focus_replay_fraction", 0.15) or 0.15))
+                current_weights = weights
+                total_stages = len(present_classes) + 1  # +1 for mandatory all-class consolidation pass
+                stage_cache_root = app_home / "cache" / "datasets" / f"seq_{training_job_id}"
+                last_stage_dir: Path | None = None
+                try:
+                    for stage_idx, cls_idx in enumerate(present_classes, start=1):
+                        cancel_file_value = worker_context.get("cancel_file")
+                        if cancel_file_value and Path(cancel_file_value).is_file():
+                            break
+                        stage_info = stage_class_virtual_dataset(
+                            data_yaml,
+                            cls_idx,
+                            stage_cache_root / f"stage_{stage_idx:02d}_cls_{cls_idx}",
+                            replay_fraction=replay_frac,
+                            seed=configured_seed + stage_idx,
+                        )
+                        store.update_job(
+                            training_job_id,
+                            phase="training",
+                            message=f"Stage {stage_idx}/{total_stages}: {stage_info['target_class_name']} (class {cls_idx}, {stage_info['focus_train_count']} focus + {stage_info['replay_train_count']} replay)",
+                        )
+                        stage_name = f"{run_name}/stage_{stage_idx:02d}_cls_{cls_idx}"
+                        stage_dir = runs_dir / stage_name
+                        stage_dir.mkdir(parents=True, exist_ok=True)
+                        adapter.build_model(weights=current_weights, allow_legacy_finetune=bool(saved["FineTune"]) and stage_idx == 1)
+                        adapter.train(
+                            Path(stage_info["data_yaml"]),
+                            epochs=epochs,
+                            batch=batch,
+                            project=str(runs_dir),
+                            name=stage_name,
+                            exist_ok=True,
+                            **over,
+                            amp=bool(saved.get("AMP", False)),
+                            workers=effective_workers,
+                            cancel_file=worker_context.get("cancel_file"),
+                            pause_file=worker_context.get("pause_file"),
+                            on_pause_state=publish_training_pause_state,
+                        )
+                        best_candidate = stage_dir / "weights" / "best.pt"
+                        last_candidate = stage_dir / "weights" / "last.pt"
+                        if best_candidate.is_file():
+                            current_weights = best_candidate
+                        elif last_candidate.is_file():
+                            current_weights = last_candidate
+                        last_stage_dir = stage_dir
+
+                    cancel_file_value = worker_context.get("cancel_file")
+                    if not (cancel_file_value and Path(cancel_file_value).is_file()):
+                        # Mandatory all-class consolidation pass so earlier classes stay sharp.
+                        consolidation_epochs = max(1, min(epochs, max(1, epochs // 3)))
+                        store.update_job(
+                            training_job_id,
+                            phase="training",
+                            message=f"Stage {total_stages}/{total_stages}: All-class consolidation pass ({consolidation_epochs} epoch(s))",
+                        )
+                        final_name = f"{run_name}/stage_final_consolidation"
+                        final_dir = runs_dir / final_name
+                        final_dir.mkdir(parents=True, exist_ok=True)
+                        adapter.build_model(weights=current_weights, allow_legacy_finetune=False)
+                        adapter.train(
+                            data_yaml,
+                            epochs=consolidation_epochs,
+                            batch=batch,
+                            project=str(runs_dir),
+                            name=final_name,
+                            exist_ok=True,
+                            **over,
+                            amp=bool(saved.get("AMP", False)),
+                            workers=effective_workers,
+                            cancel_file=worker_context.get("cancel_file"),
+                            pause_file=worker_context.get("pause_file"),
+                            on_pause_state=publish_training_pause_state,
+                        )
+                        last_stage_dir = final_dir
+
+                    if last_stage_dir is not None and (last_stage_dir / "weights").is_dir():
+                        (run_dir / "weights").mkdir(parents=True, exist_ok=True)
+                        for wf in ("best.pt", "last.pt"):
+                            src_w = last_stage_dir / "weights" / wf
+                            if src_w.is_file():
+                                shutil.copy2(src_w, run_dir / "weights" / wf)
+                        if (last_stage_dir / "results.csv").is_file():
+                            shutil.copy2(last_stage_dir / "results.csv", run_dir / "results.csv")
+                finally:
+                    shutil.rmtree(stage_cache_root, ignore_errors=True)
+            else:
+                adapter.train(
+                    data_yaml,
+                    epochs=epochs,
+                    batch=batch,
+                    project=str(runs_dir),
+                    name=run_name,
+                    # run_name contains microseconds and run_dir is pre-created for live metadata.
+                    # exist_ok=True keeps Ultralytics writing to the exact directory polled by the API.
+                    exist_ok=True,
+                    **over,
+                    amp=bool(saved.get("AMP", False)),
+                    workers=effective_workers,
+                    cancel_file=worker_context.get("cancel_file"),
+                    pause_file=worker_context.get("pause_file"),
+                    on_pause_state=publish_training_pause_state,
+                )
 
         if log_path.is_file():
             shutil.copy2(log_path, run_dir / "training.log")

@@ -140,6 +140,25 @@ TOOLS = [
           ["job_id", "proposal_id", "changes"]),
     _tool("remove_detection", "Exclude one detection from downstream results without deleting audit history; requires approval.",
           {"job_id": {"type": "string"}, "detection_id": {"type": "string"}}, ["job_id", "detection_id"]),
+    _tool("review_detection", "Set the review status (confirmed, rejected, or needs_review) and optional audit notes for one detection in a completed job; requires approval.",
+          {"job_id": {"type": "string", "minLength": 1, "maxLength": 128},
+           "detection_id": {"type": "string", "minLength": 1, "maxLength": 128},
+           "status": {"type": "string", "enum": ["confirmed", "rejected", "needs_review"]},
+           "notes": {"type": "string", "maxLength": 1000},
+           "exclude": {"type": "boolean"}},
+          ["job_id", "detection_id", "status"]),
+    _tool("batch_review_detections", "Apply operator-instructed audit review decisions (confirm, reject, needs_review, and optional exclusion/notes) to 1–250 detections in a completed inference job; requires approval.",
+          {"job_id": {"type": "string", "minLength": 1, "maxLength": 128},
+           "decisions": {"type": "array", "minItems": 1, "maxItems": 250, "items": {
+             "type": "object", "additionalProperties": False,
+             "properties": {
+               "detection_id": {"type": "string", "minLength": 1, "maxLength": 128},
+               "status": {"type": "string", "enum": ["confirmed", "rejected", "needs_review"]},
+               "notes": {"type": "string", "maxLength": 1000},
+               "exclude": {"type": "boolean"}},
+             "required": ["detection_id", "status"]}},
+           "rationale": {"type": "string", "maxLength": 1000}},
+          ["job_id", "decisions"]),
     _tool("add_detection", "Add a manually reviewed oriented box to a completed result and training feedback; requires approval.",
           {"job_id": {"type": "string"}, "asset_path": {"type": "string"},
            "class_index": {"type": "integer", "minimum": 0, "maximum": 40},
@@ -472,7 +491,7 @@ def consume_pending_action(token: str, *, ledger: PendingActionLedger | None = N
 
 # --------------------------------------------------------------------------- UI context
 UI_CONTEXT_KEYS = (
-    "active_tab", "weights_path", "module_type", "mode", "asset_path", "raw_folder_path",
+    "active_tab", "subtab", "vlm_sidebar", "weights_path", "module_type", "mode", "asset_path", "raw_folder_path",
     "calibration_path", "calibration_crs", "module_footprints_path", "conf", "iou",
     "dataset_parent", "use_module_dimensions", "multiple_module_dimensions", "module_dimensions_json",
     "selected_detection_id", "selected_class_name", "selected_confidence", "selected_review_status",

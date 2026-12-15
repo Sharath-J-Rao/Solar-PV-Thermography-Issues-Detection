@@ -958,20 +958,34 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             # Persist only the text the operator typed; attachment IDs and image bytes are not chat history.
             store.append_ai_chat_message(conversation_id, "user", user_text)
         try:
-            system = {"role": "system", "content": (
-                "You are SolarPV Co-Pilot. Use tools for real app state and actions; never claim an action happened "
-                "unless its tool result confirms it. Read-only tools execute immediately. For every state-changing "
-                "tool, SolarPV asks the operator to confirm before execution. Never invent IDs, paths, classes, "
-                "or results. Valid settings sections are TRAINING, DETECTION, AI_COPILOT, VLM, GENERAL, PATHS, and UI; "
-                "use list_settings or get_setting with section only (omit key) to inspect all settings in a section "
-                "(e.g. TRAINING keys include Variant, BaseModel, RunName, Epochs, Batch, LR0, Patience, Optimizer, Device). "
-                "For image changes, inspect detections first, identify exact boxes and classes, then propose specific edits. For visual pattern work, first call list_visual_patterns for the current job to retrieve saved, operator-approved patterns belonging to the same project/site. These persist across orthomosaics in that project; never use another project's pattern memory. Use list_detections with its next_cursor to page through relevant detection candidates, then call analyze_detection_patterns on at most 100 exact IDs per request. Crops are processed in sequential batches of at most 16. It sends only 20%-padded crops; never send a full orthomosaic or whole tile. When comparing a saved pattern, pass its exact pattern_id. Save a new pattern with save_visual_pattern only when the operator explicitly asks to remember it; the action requires explicit approval. Only use high-confidence, non-uncertain VLM suggested_changes to stage batch_reclassify_detections, carrying forward the exact proposal_id, source class and target class from the tool result. Never infer that every detection of a source class shares the same visual pattern. Never invent detection IDs or proposal IDs. Do not automatically start pattern analysis or save memory without the operator's instruction. "
-                "Explain that adding a detection also records it as reviewed training feedback. "
-                "Attached image previews are user-provided; local attachment IDs may be used by start_detection. "
-                "Training jobs can be paused or resumed cooperatively at safe batch boundaries after explicit operator approval; you cannot edit application code. "
-                + describe_ui_context(ui_context)
-            )}
             chat_target = "vlm" if (ui_context.get("subtab") == "vlm" or ui_context.get("vlm_sidebar") == "true") else "copilot"
+            if chat_target == "vlm":
+                system = {"role": "system", "content": (
+                    "You are the SolarPV VLM Detection Auditor & Reviewer working directly with the operator to audit YOLO26-OBB detections. "
+                    "Your role is to inspect YOLO detections visually via 20%-padded thermal crops, verify whether each detection is an accurate defect, misclassified defect, or false positive, and implement the operator's audit instructions. "
+                    "Always inspect real run state first: use list_detections (paginated via next_cursor) and analyze_detection_patterns (1–100 exact detection IDs, processed in batches of at most 16 padded crops; never request full orthomosaics or whole tiles). "
+                    "Check saved project/site patterns with list_visual_patterns when auditing recurring issues. "
+                    "When the operator instructs you to confirm, reject, mark needs_review, exclude, reclassify, or add detections: "
+                    "use review_detection or batch_review_detections (for confirming/rejecting/excluding/noting detections), "
+                    "reclassify_detection or batch_reclassify_detections (for fixing classes using a saved VLM proposal_id from analyze_detection_patterns), "
+                    "remove_detection (to exclude a single false positive), add_detection (to record a missed box), or save_visual_pattern (only when asked to remember a pattern). "
+                    "Every state-changing tool stages a clean approval card so the operator can confirm and apply it immediately to the active run. Never invent IDs, classes, or results. "
+                    + describe_ui_context(ui_context)
+                )}
+            else:
+                system = {"role": "system", "content": (
+                    "You are SolarPV Co-Pilot. Use tools for real app state and actions; never claim an action happened "
+                    "unless its tool result confirms it. Read-only tools execute immediately. For every state-changing "
+                    "tool, SolarPV asks the operator to confirm before execution. Never invent IDs, paths, classes, "
+                    "or results. Valid settings sections are TRAINING, DETECTION, AI_COPILOT, VLM, GENERAL, PATHS, and UI; "
+                    "use list_settings or get_setting with section only (omit key) to inspect all settings in a section "
+                    "(e.g. TRAINING keys include Variant, BaseModel, RunName, Epochs, Batch, LR0, Patience, Optimizer, Device). "
+                    "For image changes, inspect detections first, identify exact boxes and classes, then propose specific edits. For visual pattern work, first call list_visual_patterns for the current job to retrieve saved, operator-approved patterns belonging to the same project/site. These persist across orthomosaics in that project; never use another project's pattern memory. Use list_detections with its next_cursor to page through relevant detection candidates, then call analyze_detection_patterns on at most 100 exact IDs per request. Crops are processed in sequential batches of at most 16. It sends only 20%-padded crops; never send a full orthomosaic or whole tile. When comparing a saved pattern, pass its exact pattern_id. Save a new pattern with save_visual_pattern only when the operator explicitly asks to remember it; the action requires explicit approval. Only use high-confidence, non-uncertain VLM suggested_changes to stage batch_reclassify_detections, carrying forward the exact proposal_id, source class and target class from the tool result. Never infer that every detection of a source class shares the same visual pattern. Never invent detection IDs or proposal IDs. Do not automatically start pattern analysis or save memory without the operator's instruction. "
+                    "Explain that adding a detection also records it as reviewed training feedback. "
+                    "Attached image previews are user-provided; local attachment IDs may be used by start_detection. "
+                    "Training jobs can be paused or resumed cooperatively at safe batch boundaries after explicit operator approval; you cannot edit application code. "
+                    + describe_ui_context(ui_context)
+                )}
             response = chat([system, *messages], tools=TOOLS, max_tokens=1600, temperature=0.1, target=chat_target)
         except AIProviderError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -1272,9 +1286,23 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                   "pause_job": "Pause training job", "resume_job": "Resume training job",
                   "reclassify_detection": "Reclassify detection",
                   "batch_reclassify_detections": "Batch reclassify matching detections",
+                  "review_detection": "Audit review detection",
+                  "batch_review_detections": "Batch audit review detections",
                   "save_visual_pattern": "Save visual pattern to this project's memory",
                   "remove_detection": "Exclude detection", "add_detection": "Add detection and training sample",
                   }
+        if name == "batch_review_detections":
+            decisions = arguments.get("decisions") or []
+            status_counts: dict[str, int] = {}
+            excluded_count = 0
+            for item in decisions:
+                st = str(item.get("status") or "needs_review")
+                status_counts[st] = status_counts.get(st, 0) + 1
+                if item.get("exclude"):
+                    excluded_count += 1
+            parts = ", ".join(f"{k}: {v}" for k, v in sorted(status_counts.items()))
+            extra = f", exclude: {excluded_count}" if excluded_count else ""
+            return f"Apply VLM audit decisions to {len(decisions)} detection(s) ({parts}{extra}). Approval required."
         if name == "batch_reclassify_detections":
             changes = arguments.get("changes") or []
             class_counts: dict[int, int] = {}
@@ -1505,6 +1533,62 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             if not job or job.get("kind") != "inference" or job.get("status") != "completed" or not context or context["job_id"] != str(arguments.get("job_id", "")):
                 raise ValueError("Detection does not belong to this inference job.")
             return store.set_detection_excluded(detection_id, True)
+        if name == "review_detection":
+            job_id = str(arguments.get("job_id") or "").strip()
+            detection_id = str(arguments.get("detection_id") or "").strip()
+            status_val = str(arguments.get("status") or "").strip()
+            if status_val not in {"confirmed", "rejected", "needs_review"}:
+                raise ValueError("Review status must be confirmed, rejected, or needs_review.")
+            job = store.get_job_status(job_id)
+            context = store.get_detection_inference_context(detection_id)
+            if not job or job.get("kind") != "inference" or job.get("status") != "completed" or not context or context["job_id"] != job_id:
+                raise ValueError("Detection does not belong to this inference job.")
+            notes_val = str(arguments.get("notes") or "")[:1000]
+            reviewed = store.review_detection(detection_id, {"status": status_val, "notes": notes_val})
+            if arguments.get("exclude"):
+                excl = store.set_detection_excluded(detection_id, True)
+                reviewed["excluded"] = bool(excl.get("excluded", True))
+            return reviewed
+        if name == "batch_review_detections":
+            job_id = str(arguments.get("job_id") or "").strip()
+            job = store.get_job_status(job_id)
+            if not job or job.get("kind") != "inference" or job.get("status") != "completed" or not job.get("run_id"):
+                raise ValueError("Batch audit review requires a completed inference job.")
+            decisions = arguments.get("decisions")
+            if not isinstance(decisions, list) or not 1 <= len(decisions) <= 250:
+                raise ValueError("Batch audit review must contain 1–250 decisions.")
+            seen_ids: set[str] = set()
+            normalized_decisions: list[dict[str, Any]] = []
+            for raw in decisions:
+                if not isinstance(raw, dict):
+                    raise ValueError("Each batch review decision must be an object.")
+                det_id = str(raw.get("detection_id") or "").strip()
+                st = str(raw.get("status") or "").strip()
+                if not det_id or det_id in seen_ids:
+                    raise ValueError("Batch review detection IDs must be unique and non-empty.")
+                if st not in {"confirmed", "rejected", "needs_review"}:
+                    raise ValueError(f"Invalid review status for {det_id}: {st}")
+                seen_ids.add(det_id)
+                normalized_decisions.append({
+                    "detection_id": det_id,
+                    "status": st,
+                    "notes": str(raw.get("notes") or "")[:1000],
+                    "exclude": bool(raw.get("exclude", False)),
+                })
+            active_rows = store.list_detections_by_ids(job["run_id"], [d["detection_id"] for d in normalized_decisions])
+            active_ids = {str(r["id"]) for r in active_rows}
+            missing = [d["detection_id"] for d in normalized_decisions if d["detection_id"] not in active_ids]
+            if missing:
+                raise ValueError(f"Detection(s) do not belong to this inference run: {', '.join(missing[:5])}")
+            counts = {"confirmed": 0, "rejected": 0, "needs_review": 0, "excluded": 0}
+            for item in normalized_decisions:
+                store.review_detection(item["detection_id"], {"status": item["status"], "notes": item["notes"]})
+                counts[item["status"]] += 1
+                if item["exclude"]:
+                    excl = store.set_detection_excluded(item["detection_id"], True)
+                    if excl.get("excluded"):
+                        counts["excluded"] += 1
+            return {"job_id": job_id, "run_id": job["run_id"], "updated_count": len(normalized_decisions), **counts}
         if name == "add_detection":
             job_id = str(arguments.get("job_id", ""))
             job = store.get_job_status(job_id)
@@ -2522,6 +2606,93 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         started = run_detection(selected)
         return {**started, "source_training_job_id": job_id, "source_model_id": result["model_id"]}
 
+    @app.get("/api/v1/models")
+    def list_available_models() -> dict[str, Any]:
+        """List registered trained/uploaded models for the active project and current default weights."""
+        proj = store.ensure_default_project()
+        rows = store.list_project_records(proj["id"], "models")
+        try:
+            active_path = str(ui_state.get().get("weightsPath") or "").strip()
+        except Exception:
+            active_path = ""
+        seen_paths: set[str] = set()
+        items: list[dict[str, Any]] = []
+        for m in sorted(rows, key=lambda x: str(x.get("created_at") or ""), reverse=True):
+            wp = str(m.get("weights_path") or "").strip()
+            if not wp or wp in seen_paths:
+                continue
+            seen_paths.add(wp)
+            p = Path(wp).expanduser()
+            exists = not is_link_or_reparse_point(p) and p.is_file() and p.suffix.lower() in {".pt", ".onnx"}
+            items.append({
+                "id": m.get("id"),
+                "name": m.get("name") or p.stem,
+                "weights_path": wp,
+                "format": p.suffix.lower().lstrip("."),
+                "framework": m.get("framework"),
+                "created_at": m.get("created_at"),
+                "exists": exists,
+            })
+        return {"models": items, "active_weights_path": active_path}
+
+    @app.post("/api/v1/models/register-uploaded", status_code=201)
+    def register_uploaded_model(payload: dict[str, Any]) -> dict[str, Any]:
+        """Promote an uploaded .pt/.onnx model into permanent model storage and optionally set it as active."""
+        raw_path = str((payload or {}).get("weights_path") or "").strip()
+        if not raw_path:
+            raise HTTPException(status_code=422, detail="weights_path is required.")
+        source = Path(raw_path).expanduser()
+        if hosted_data_root is not None:
+            reject_linked_path_components(hosted_data_root, source, label="Uploaded model")
+            source = resolve_within_root(hosted_data_root, source, label="Uploaded model", must_exist=True)
+        suffix = source.suffix.lower()
+        if is_link_or_reparse_point(source) or not source.is_file() or suffix not in {".pt", ".onnx"} or source.stat().st_size == 0:
+            raise HTTPException(status_code=422, detail="Uploaded model must be a non-empty .pt or .onnx file.")
+        models_dir = app_home / "models"
+        models_dir.mkdir(parents=True, exist_ok=True)
+        safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", source.stem).strip("._-") or "model"
+        try:
+            source_resolved = source.resolve(strict=True)
+            models_resolved = models_dir.resolve(strict=True)
+            already_in_models = models_resolved in source_resolved.parents
+        except OSError:
+            already_in_models = False
+        if already_in_models:
+            dest = source_resolved
+        else:
+            dest = models_dir / f"{safe_stem}_{uuid.uuid4().hex[:8]}{suffix}"
+            shutil.copy2(source, dest)
+        proj = store.ensure_default_project()
+        display_name = str((payload or {}).get("name") or source.stem).strip()[:120] or safe_stem
+        model_id = store.register_model_version(
+            proj["id"], display_name, dest,
+            framework=("onnxruntime-yolo26-obb" if suffix == ".onnx" else "ultralytics-yolo26-obb"),
+            variant=None, taxonomy_profile="unverified", class_map_sha256=None,
+            metadata={"role": "uploaded_checkpoint", "format": suffix.lstrip(".")},
+        )
+        set_default = bool((payload or {}).get("set_default", True))
+        if set_default:
+            ui_state.update({"weightsPath": str(dest)})
+        return {
+            "model_id": model_id,
+            "name": display_name,
+            "weights_path": str(dest),
+            "format": suffix.lstrip("."),
+            "set_default": set_default,
+        }
+
+    @app.post("/api/v1/models/active")
+    def set_active_model(payload: dict[str, Any]) -> dict[str, Any]:
+        """Set the active default YOLO26-OBB model for detections."""
+        raw_path = str((payload or {}).get("weights_path") or "").strip()
+        if not raw_path:
+            raise HTTPException(status_code=422, detail="weights_path is required.")
+        candidate = Path(raw_path).expanduser()
+        if is_link_or_reparse_point(candidate) or not candidate.is_file() or candidate.suffix.lower() not in {".pt", ".onnx"}:
+            raise HTTPException(status_code=422, detail=f"Model file does not exist or is not .pt/.onnx: {candidate}")
+        ui_state.update({"weightsPath": str(candidate)})
+        return {"active_weights_path": str(candidate)}
+
     @app.post("/api/v1/detect", status_code=202)
     def run_detection(request: DetectRequest) -> dict[str, Any]:
         from .inference import InferenceMode
@@ -2638,9 +2809,33 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             if request.asset_path:
                 raise HTTPException(status_code=422, detail="Standalone thermal batch uses a folder of raw images, not an orthomosaic file.")
             raw_paths = _raw_image_paths(request.raw_folder_path)
-        if not request.weights_path:
-            raise HTTPException(status_code=422, detail="Select a trained YOLO26-OBB .pt checkpoint or validated .onnx export. The untrained default architecture must not be used for defect detection.")
-        weights = Path(request.weights_path).expanduser()
+        def _resolve_active_model_path() -> str | None:
+            try:
+                saved = str(ui_state.get().get("weightsPath") or "").strip()
+            except Exception:
+                saved = ""
+            if saved:
+                candidate = Path(saved).expanduser()
+                if not is_link_or_reparse_point(candidate) and candidate.is_file() and candidate.suffix.lower() in {".pt", ".onnx"}:
+                    return str(candidate)
+            try:
+                proj = store.ensure_default_project()
+                models = store.list_project_records(proj["id"], "models")
+                for m in sorted(models, key=lambda x: str(x.get("created_at") or ""), reverse=True):
+                    raw_p = str(m.get("weights_path") or "").strip()
+                    if not raw_p:
+                        continue
+                    candidate = Path(raw_p).expanduser()
+                    if not is_link_or_reparse_point(candidate) and candidate.is_file() and candidate.suffix.lower() in {".pt", ".onnx"}:
+                        return str(candidate)
+            except Exception:
+                pass
+            return None
+
+        resolved_weights_input = str(request.weights_path or "").strip() or _resolve_active_model_path()
+        if not resolved_weights_input:
+            raise HTTPException(status_code=422, detail="Select or upload a trained YOLO26-OBB .pt checkpoint or validated .onnx export. The untrained default architecture must not be used for defect detection.")
+        weights = Path(resolved_weights_input).expanduser()
         model_format = weights.suffix.lower()
         if not weights.is_file() or model_format not in {".pt", ".onnx"}:
             raise HTTPException(status_code=422, detail=f"Select an existing YOLO26-OBB .pt or .onnx model file: {weights}")

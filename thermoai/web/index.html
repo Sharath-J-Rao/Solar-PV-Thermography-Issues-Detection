@@ -612,6 +612,7 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
      </div>
      <div class="cardx"><h2><span class="num pill s-ok">2</span>Tile size &amp; run</h2>
       <label for="tileProfile" style="margin-top:0">Native tile profile</label><select id="tileProfile"><option value="512x640">640×512 (H20T profile)</option><option value="1024x1024" selected>1024×1024 (default square profile)</option><option value="1024x1280">1280×1024 (H30T native)</option></select>
+      <label style="margin-top:10px" title="Automatically runs one virtual class-filtered stage per present class sequentially (chaining best.pt) with built-in 15% replay and a final all-class consolidation pass, publishing one final best.pt."><input type="checkbox" id="sequentialClassFinetuning" /> Sequential per-class virtual fine-tuning <span class="hint" style="display:inline">(15% replay + final consolidation)</span></label>
       <div class="hint" id="trainSummary">Training settings are loaded from Training Parameters below and auto-saved.</div></div>
      <button class="btn primary lg block" id="btnTrain" onclick="startTraining()"><svg class="ic"><use href="#i-play"/></svg>Start training</button>
      <div class="row" style="margin-top:7px;gap:7px"><button class="btn" id="btnPauseTraining" onclick="pauseTraining()" disabled>Pause training</button><button class="btn" id="btnResumeTraining" onclick="resumeTraining()" disabled>Resume training</button></div>
@@ -782,8 +783,15 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
         </div>
         <div id="detAssetNav" hidden style="margin-top:10px"><label for="detAssetSelect">Result image / asset</label><select id="detAssetSelect" onchange="selectDetectionAsset(Number(this.value))"></select><div class="hint" id="detAssetInfo"></div></div>
         <label for="weightsPath">YOLO26-OBB model (.pt or validated .onnx) <span class="pill s-warn">Required</span></label>
-        <div class="in-row"><input id="weightsPath" placeholder="Select a trained .pt checkpoint or validated .onnx export…" /><button class="btn icon" onclick="browseInto('weightsPath','file','Select YOLO26-OBB Model')" title="Browse for model weights" aria-label="Browse for model weights"><svg class="ic"><use href="#i-folder"/></svg></button></div>
-        <div class="hint">The app will not run an untrained model architecture. Select the checkpoint produced by your training run.</div>
+        <div class="in-row" style="margin-bottom:6px">
+          <select id="savedModelSelect" onchange="selectSavedModel(this.value)" title="Select a trained or uploaded model" style="flex:1;min-width:0">
+            <option value="">Select a saved / uploaded model…</option>
+          </select>
+          <button class="btn sm" type="button" onclick="$('modelUploadFile').click()" title="Upload a .pt or .onnx model from your computer">Upload model</button>
+          <input id="modelUploadFile" type="file" accept=".pt,.onnx" hidden onchange="uploadModelWeight(this.files); this.value='';" />
+        </div>
+        <div class="in-row"><input id="weightsPath" placeholder="Select, upload, or paste a .pt / .onnx model path…" /><button class="btn icon" onclick="browseInto('weightsPath','file','Select YOLO26-OBB Model')" title="Browse server folder for model weights" aria-label="Browse for model weights"><svg class="ic"><use href="#i-folder"/></svg></button></div>
+        <div class="hint" id="modelUploadStatus" aria-live="polite">Upload a .pt/.onnx model once or pick a trained model above; the active model is saved automatically for detections.</div>
         <div class="module-dim-card" style="margin-top:12px">
           <label class="module-dim-toggle" for="useModuleDimensions"><input type="checkbox" id="useModuleDimensions" onchange="toggleModuleDimensions()"><span>Use module dimensions (optional for this release)</span></label>
           <div id="moduleDimensionsPanel" hidden>
@@ -1141,20 +1149,20 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
       <img id="vlmFocusedCrop" alt="Selected detection crop" hidden style="width:64px;height:64px;object-fit:contain;border-radius:6px;border:1px solid var(--line);background:#000;flex:none" />
       <div style="flex:1;min-width:0">
         <div id="vlmFocusedTitle" style="font-weight:600;font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">No issue selected</div>
-        <div id="vlmFocusedMeta" class="hint" style="margin:2px 0 0;font-size:11.5px;line-height:1.3">Click any issue in Detect &amp; Review or Label Inspector to load its crop and check/correct its label.</div>
+        <div id="vlmFocusedMeta" class="hint" style="margin:2px 0 0;font-size:11.5px;line-height:1.3">Click any YOLO detection to audit its thermal crop, or give instructions to confirm, reject, exclude, or reclassify detections.</div>
       </div>
       <div class="col" style="gap:4px;flex:none">
-        <button class="btn primary sm" id="btnVlmAnalyzeFocused" type="button" onclick="analyzeFocusedDetectionWithVLM()" disabled>Analyze</button>
-        <button class="btn sm" id="btnVlmSuggestLabel" type="button" onclick="suggestLabelFixWithVLM()" disabled title="Ask VLM to verify or correct the current label">Fix label</button>
+        <button class="btn primary sm" id="btnVlmAnalyzeFocused" type="button" onclick="analyzeFocusedDetectionWithVLM()" disabled>Audit</button>
+        <button class="btn sm" id="btnVlmSuggestLabel" type="button" onclick="suggestLabelFixWithVLM()" disabled title="Ask VLM to audit and fix the current label">Fix label</button>
       </div>
     </div>
-    <div id="vlmTranscript" class="ai-transcript" role="log" aria-live="polite" aria-label="VLM review conversation">
-      <div class="ai-msg assistant">Click any detection or label in Detect &amp; Review / Label Inspector to load its crop, verify the defect, or propose a label correction.</div>
+    <div id="vlmTranscript" class="ai-transcript" role="log" aria-live="polite" aria-label="VLM detection audit conversation">
+      <div class="ai-msg assistant">VLM Detection Auditor ready. Select any YOLO detection or give audit instructions (e.g., confirm real hotspots, reject false positives, or reclassify defects) and I will inspect the crops and apply your changes.</div>
     </div>
     <div class="vlm-foot">
-      <div class="ai-compose"><textarea id="vlmChatInput" rows="2" maxlength="1500" placeholder="Ask about the focused crop or label correction…" aria-label="Instructions for VLM review"></textarea>
+      <div class="ai-compose"><textarea id="vlmChatInput" rows="2" maxlength="1500" placeholder="Give audit instructions (e.g., 'confirm real hotspots', 'reject glare false positives', 'reclassify to bypass diode')…" aria-label="Audit instructions for VLM reviewer"></textarea>
         <button class="btn primary sm" id="btnVlmSend" type="button" onclick="sendVLMChat()">Send</button></div>
-      <div id="vlmStatus" class="ai-disclosure" aria-live="polite" style="margin:0">Scoped to Detection &amp; Label review.</div>
+      <div id="vlmStatus" class="ai-disclosure" aria-live="polite" style="margin:0">VLM Auditor · Inspects YOLO crops &amp; executes your review decisions.</div>
     </div>
   </div>
 </aside>
@@ -1636,7 +1644,7 @@ async function hostedBrowse(kind, title) {
     async function uploadFiles(fileList, preserveFolders) {
       const files = Array.from(fileList || []);
       if (!files.length) return;
-      const allowed = new Set(['.tif','.tiff','.btf','.jpg','.jpeg','.png','.geojson','.onnx','.csv','.txt','.xml','.xmp','.pos']);
+      const allowed = new Set(['.tif','.tiff','.btf','.jpg','.jpeg','.png','.geojson','.onnx','.pt','.csv','.txt','.xml','.xmp','.pos']);
       const selected = files.filter(file => allowed.has('.' + String(file.name).split('.').pop().toLowerCase()));
       let skipped = files.length - selected.length;
       if (!selected.length) { status.textContent = 'No supported files were found in the selection.'; return; }
@@ -2684,6 +2692,7 @@ async function startTraining() {
     prepared_dataset_dir,
     prepared_dataset_summary: {...preparedDataset, source_parent: preparedDataset.source_parent || dataset_parent},
     validation_fraction, split_seed, split_strategy: selectedSplit, include_reviewed_missed_issues,
+    sequential_class_finetuning: Boolean($('sequentialClassFinetuning') && $('sequentialClassFinetuning').checked),
     imgsz_h: h, imgsz_w: w
     });
   } catch (startError) {
@@ -3741,7 +3750,9 @@ async function runDetection() {
   if (mode === 'orthomosaic_with_raw_fallback') { store('p.calibrationPath', calibration_path); store('p.calibrationCrs', calibration_crs); }
   if (module_footprints_path) store('p.moduleFootprintsPath', module_footprints_path);
   const weights_path = $('weightsPath').value.trim() || null, conf = Number($('confThresh').value) || 0.25;
-  if (!weights_path) { toast('Select a YOLO26-OBB .pt checkpoint or validated .onnx model first.', 'warn'); $('weightsPath').focus(); return; }
+  if (!weights_path && !($('savedModelSelect') && $('savedModelSelect').options.length > 1)) {
+    toast('Select or upload a YOLO26-OBB .pt or .onnx model first.', 'warn'); $('weightsPath').focus(); return;
+  }
   let moduleDimensionConfig;
   try { moduleDimensionConfig = collectModuleDimensionConfig(); }
   catch (error) { toast(error.message, 'warn'); $('useModuleDimensions').focus(); return; }
@@ -5190,6 +5201,17 @@ function addCopilotAction(action, conversationId, transcriptId = 'aiTranscript')
       list.appendChild(li);
     });
     details.append(summary, list); card.appendChild(details);
+  } else if (action.tool === 'batch_review_detections' && action.arguments) {
+    const decisions = Array.isArray(action.arguments.decisions) ? action.arguments.decisions : [];
+    const counts = new Map();
+    decisions.forEach(item => {
+      const st = String(item.status || 'needs_review') + (item.exclude ? '+exclude' : '');
+      counts.set(st, (counts.get(st) || 0) + 1);
+    });
+    const preview = document.createElement('p'); preview.className = 'hint'; preview.style.margin = '7px 0';
+    preview.textContent = decisions.length + ' audit decision(s): ' +
+      Array.from(counts.entries()).map(([k, v]) => k + ' · ' + v).join(' | ');
+    card.appendChild(preview);
   } else if (action.tool === 'save_visual_pattern' && action.arguments) {
     const note = document.createElement('p'); note.className = 'hint'; note.style.margin = '7px 0';
     note.textContent = 'Save "' + String(action.arguments.name || 'Visual pattern') + '" with ' +
@@ -5216,11 +5238,20 @@ function addCopilotAction(action, conversationId, transcriptId = 'aiTranscript')
       const textResult = action.tool === 'batch_reclassify_detections'
         ? 'Batch reclassification applied: ' + Number(result.result.changed_count || 0) +
           ' changed, ' + Number(result.result.unchanged_count || 0) + ' unchanged.'
-        : action.tool === 'save_visual_pattern'
-          ? 'Visual pattern saved to this project: ' + String(result.result.name || action.arguments.name) + '.'
-          : action.tool + ' completed.';
+        : action.tool === 'batch_review_detections'
+          ? 'Audit decisions applied to ' + Number(result.result.updated_count || 0) + ' detection(s) (' +
+            Number(result.result.confirmed || 0) + ' confirmed, ' + Number(result.result.rejected || 0) + ' rejected' +
+            (result.result.excluded ? ', ' + Number(result.result.excluded) + ' excluded' : '') + ').'
+          : action.tool === 'review_detection'
+            ? 'Detection audit saved: ' + String(result.result.status || 'updated') + (result.result.excluded ? ' (excluded)' : '') + '.'
+            : action.tool === 'save_visual_pattern'
+              ? 'Visual pattern saved to this project: ' + String(result.result.name || action.arguments.name) + '.'
+              : action.tool + ' completed.';
       addAIChatMessage('assistant', textResult, false, transcriptId);
       if (transcriptId === 'aiTranscript') aiChatHistory.push({role:'assistant',content:textResult});
+      if (['reclassify_detection', 'batch_reclassify_detections', 'review_detection', 'batch_review_detections', 'remove_detection', 'add_detection'].includes(action.tool) && D.jobId && typeof loadJobDetections === 'function') {
+        loadJobDetections(D.jobId).catch(() => {});
+      }
       if (action.tool === 'start_training' && result.result && result.result.job_id && typeof monitorTrainingJob === 'function') {
         showTab('training'); monitorTrainingJob(result.result.job_id).catch(() => {});
       }
@@ -6166,12 +6197,77 @@ document.addEventListener('keydown', e => {
 window.addEventListener('beforeunload', e => { if (A.dirty || D.dirty || I.dirty) { e.preventDefault(); e.returnValue = ''; } });
 
 /* ---------- init ---------- */
+async function loadAvailableModels() {
+  const sel = $('savedModelSelect');
+  if (!sel) return;
+  try {
+    const data = await api('/api/v1/models');
+    const models = (data.models || []).filter(m => m.exists);
+    const active = data.active_weights_path || $('weightsPath').value.trim();
+    sel.innerHTML = '<option value="">Select a saved / uploaded model…</option>';
+    for (const m of models) {
+      const opt = document.createElement('option');
+      opt.value = m.weights_path;
+      opt.textContent = (m.name || 'model') + ' (' + String(m.format || '').toUpperCase() + ')';
+      if (active && m.weights_path === active) opt.selected = true;
+      sel.appendChild(opt);
+    }
+    if (!$('weightsPath').value.trim() && data.active_weights_path) {
+      $('weightsPath').value = data.active_weights_path;
+      store('p.weightsPath', data.active_weights_path);
+      loadDetClasses(data.active_weights_path);
+    }
+  } catch (_) {}
+}
+async function selectSavedModel(path) {
+  if (!path) return;
+  $('weightsPath').value = path;
+  store('p.weightsPath', path);
+  loadDetClasses(path);
+  try {
+    await post('/api/v1/models/active', {weights_path: path});
+    if ($('modelUploadStatus')) $('modelUploadStatus').textContent = 'Active detection model set: ' + path.split(/[\\/]/).pop();
+  } catch (e) { toast(e.message, 'err'); }
+}
+async function uploadModelWeight(fileList) {
+  const file = fileList && fileList[0];
+  if (!file) return;
+  const ext = '.' + String(file.name).split('.').pop().toLowerCase();
+  if (ext !== '.pt' && ext !== '.onnx') { toast('Only .pt or .onnx model files are supported.', 'warn'); return; }
+  const statusEl = $('modelUploadStatus');
+  if (statusEl) statusEl.textContent = 'Preparing model upload: ' + file.name + '…';
+  try {
+    const buf = await file.arrayBuffer();
+    const digestBuf = await crypto.subtle.digest('SHA-256', buf);
+    const digest = Array.from(new Uint8Array(digestBuf)).map(b => b.toString(16).padStart(2, '0')).join('');
+    const session = await post('/api/v1/uploads/chunked', {
+      filename: file.name, relative_path: file.name, total_size: file.size,
+      sha256: digest, chunk_size: 4 * 1024 * 1024, convert_to_cog: false
+    });
+    const endpoint = '/api/v1/uploads/chunked/' + encodeURIComponent(session.upload_id);
+    for (let c = 0; c < session.chunk_count; c++) {
+      if (statusEl) statusEl.textContent = 'Uploading model ' + file.name + ' · ' + Math.round((c + 1) * 100 / session.chunk_count) + '%';
+      await api(endpoint + '/' + c, {method: 'PUT', body: file.slice(c * session.chunk_size, (c + 1) * session.chunk_size)});
+    }
+    const done = await post(endpoint + '/complete', {});
+    const reg = await post('/api/v1/models/register-uploaded', {weights_path: done.path, name: file.name.replace(/\.(pt|onnx)$/i, ''), set_default: true});
+    $('weightsPath').value = reg.weights_path;
+    store('p.weightsPath', reg.weights_path);
+    await loadAvailableModels();
+    loadDetClasses(reg.weights_path);
+    if (statusEl) statusEl.textContent = 'Model uploaded & active: ' + reg.name + ' (' + reg.format.toUpperCase() + ')';
+    toast('Model uploaded and set as active for detections.', 'ok');
+  } catch (e) {
+    if (statusEl) statusEl.textContent = 'Model upload failed: ' + e.message;
+    toast('Model upload failed: ' + e.message, 'err');
+  }
+}
 function initializeApplicationUI() {
   setTheme(store('theme') === 'light' ? 'light' : 'dark');
   if (store('enhA') === '1') toggleA('enh'); if (store('enhD') === '1') toggleD('enh');
   ['annot', 'det'].forEach(ws => ['l', 'r'].forEach(s => { if (store('dock.' + ws + s) === '1') $(ws === 'annot' ? 'lay-annot' : 'lay-det').classList.add('hide-' + s); }));
   inspTool('select'); { const v = store('p.inspRoot'); if (v) $('inspRoot').value = v; }
-  loadDetClasses($('weightsPath').value.trim()); loadSettings(); modeHint(); renderStats(); fillForm(); loadProjects(); loadClasses(); pollHealth(); setInterval(pollHealth, 10000);
+  loadDetClasses($('weightsPath').value.trim()); loadAvailableModels(); loadSettings(); modeHint(); renderStats(); fillForm(); loadProjects(); loadClasses(); pollHealth(); setInterval(pollHealth, 10000);
   showTab(location.hash.slice(1) || store('tab') || 'projects');
   // Poll only while the Metrics sub-tab is visible; the active job monitor handles its own poll.
   setInterval(pollActiveTrainingMetricsTab, 4000);

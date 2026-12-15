@@ -1328,6 +1328,251 @@ def prepare_virtual_dataset(
     }
 
 
+def _classes_in_label_file(image_path: Path) -> set[int]:
+    label_path = _image_label_path(image_path)
+    if not label_path.is_file():
+        return set()
+    found: set[int] = set()
+    try:
+        for raw_line in label_path.read_text(encoding="utf-8-sig").splitlines():
+            parts = raw_line.strip().split()
+            if not parts:
+                continue
+            try:
+                cls_idx = int(float(parts[0]))
+            except ValueError:
+                continue
+            if 0 <= cls_idx <= 40:
+                found.add(cls_idx)
+    except OSError:
+        return set()
+    return found
+
+
+def _read_split_image_paths(data_yaml: Path, key: str) -> list[Path]:
+    import yaml
+
+    cfg = yaml.safe_load(data_yaml.read_text(encoding="utf-8")) or {}
+    raw_entry = cfg.get(key)
+    if not raw_entry:
+        return []
+    base = Path(cfg.get("path") or data_yaml.parent)
+    entry_path = Path(str(raw_entry))
+    if not entry_path.is_absolute():
+        entry_path = (base / entry_path).resolve()
+    if entry_path.is_file() and entry_path.suffix.lower() == ".txt":
+        return [Path(line.strip()) for line in entry_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    return []
+
+
+def discover_present_classes_in_dataset(data_yaml: str | Path) -> list[int]:
+    """Return sorted canonical class indices (0..40) present in the training split of data_yaml."""
+    yaml_path = Path(data_yaml).expanduser().resolve()
+    train_paths = _read_split_image_paths(yaml_path, "train")
+    present: set[int] = set()
+    for img in train_paths:
+        present.update(_classes_in_label_file(img))
+    return sorted(present)
+
+
+def stage_class_virtual_dataset(
+    base_data_yaml: str | Path,
+    target_class_index: int,
+    output_dir: str | Path,
+    *,
+    replay_fraction: float = 0.15,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Create a virtual class-filtered stage dataset with built-in replay, preserving canonical 0..40 indices."""
+    import yaml
+
+    base_yaml = Path(base_data_yaml).expanduser().resolve()
+    cfg = yaml.safe_load(base_yaml.read_text(encoding="utf-8")) or {}
+    names = cfg.get("names") or {}
+    train_paths = _read_split_image_paths(base_yaml, "train")
+    val_paths = _read_split_image_paths(base_yaml, "val")
+
+    focus_train: list[Path] = []
+    other_train: list[Path] = []
+    for img in train_paths:
+        if target_class_index in _classes_in_label_file(img):
+            focus_train.append(img)
+        else:
+            other_train.append(img)
+
+    if not focus_train:
+        raise TrainingDataError(f"No training images contain class index {target_class_index}.")
+
+    frac = max(0.0, min(0.5, float(replay_fraction)))
+    replay_count = min(len(other_train), max(1, int(round(len(other_train) * frac)))) if (other_train and frac > 0.0) else 0
+    rng = random.Random(int(seed) + int(target_class_index))
+    replay_train = rng.sample(other_train, replay_count) if replay_count > 0 else []
+    stage_train = focus_train + replay_train
+
+    focus_val = [img for img in val_paths if target_class_index in _classes_in_label_file(img)]
+    stage_val = focus_val if focus_val else list(val_paths)
+
+    stage_dir = Path(output_dir).expanduser().resolve()
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    train_txt = stage_dir / "train.txt"
+    val_txt = stage_dir / "val.txt"
+    train_txt.write_text("\n".join(p.as_posix() for p in stage_train) + "\n", encoding="utf-8")
+    val_txt.write_text("\n".join(p.as_posix() for p in stage_val) + "\n", encoding="utf-8")
+
+    stage_yaml = stage_dir / "data.yaml"
+    stage_cfg = {
+        "path": str(stage_dir),
+        "train": "train.txt",
+        "val": "val.txt",
+        "nc": int(cfg.get("nc") or len(names)),
+        "names": names,
+    }
+    base_manifest = base_yaml.parent / "supervision_manifest.json"
+    if base_manifest.is_file():
+        stage_manifest = stage_dir / "supervision_manifest.json"
+        shutil.copy2(base_manifest, stage_manifest)
+        stage_cfg["supervision_manifest"] = str(stage_manifest)
+    stage_yaml.write_text(yaml.safe_dump(stage_cfg, sort_keys=False), encoding="utf-8")
+
+    class_label = names.get(target_class_index, f"class_{target_class_index}") if isinstance(names, dict) else f"class_{target_class_index}"
+    return {
+        "data_yaml": str(stage_yaml),
+        "stage_dir": str(stage_dir),
+        "target_class_index": int(target_class_index),
+        "target_class_name": str(class_label),
+        "focus_train_count": len(focus_train),
+        "replay_train_count": len(replay_train),
+        "train_count": len(stage_train),
+        "val_count": len(stage_val),
+    }
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def update_replay_bank(
+    replay_bank_dir: str | Path,
+    data_yaml: str | Path,
+    *,
+    max_per_class: int = 24,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Maintain a diverse reservoir of up to max_per_class hash-deduplicated exemplars per canonical class."""
+    bank = Path(replay_bank_dir).expanduser().resolve()
+    bank.mkdir(parents=True, exist_ok=True)
+    train_paths = _read_split_image_paths(Path(data_yaml).expanduser().resolve(), "train")
+    rng = random.Random(int(seed))
+    shuffled_paths = list(train_paths)
+    rng.shuffle(shuffled_paths)
+    added = 0
+    for img in shuffled_paths:
+        if not img.is_file():
+            continue
+        lbl = _image_label_path(img)
+        if not lbl.is_file():
+            continue
+        classes = _classes_in_label_file(img)
+        if not classes:
+            continue
+        digest = _file_sha256(img)[:16]
+        for cls_idx in sorted(classes):
+            cls_img_dir = bank / f"class_{cls_idx:02d}" / "images"
+            cls_lbl_dir = bank / f"class_{cls_idx:02d}" / "labels"
+            cls_img_dir.mkdir(parents=True, exist_ok=True)
+            cls_lbl_dir.mkdir(parents=True, exist_ok=True)
+            existing = list(cls_img_dir.iterdir())
+            if any(p.name.startswith(f"{digest}_") for p in existing):
+                continue
+            if len(existing) >= max_per_class:
+                victim = rng.choice(existing)
+                victim_lbl = cls_lbl_dir / f"{victim.stem}.txt"
+                victim.unlink(missing_ok=True)
+                victim_lbl.unlink(missing_ok=True)
+            safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", img.stem)[:48] or "sample"
+            dest_name = f"{digest}_{safe_stem}"
+            shutil.copy2(img, cls_img_dir / f"{dest_name}{img.suffix.lower()}")
+            shutil.copy2(lbl, cls_lbl_dir / f"{dest_name}.txt")
+            added += 1
+    return {"replay_bank_dir": str(bank), "added_exemplars": added}
+
+
+def collect_replay_bank_yaml(
+    replay_bank_dir: str | Path,
+    output_dir: str | Path,
+    canonical_names: list[str],
+    *,
+    exclude_sha256: set[str] | None = None,
+    current_train_count: int = 0,
+    max_total_ratio: float = 0.12,
+    max_per_class_per_run: int = 3,
+    seed: int = 42,
+) -> Path | None:
+    """Build a training-only, anti-overfitting replay data.yaml sampled freshly per run."""
+    import yaml
+
+    bank = Path(replay_bank_dir).expanduser().resolve()
+    if not bank.is_dir():
+        return None
+    excluded = {str(h)[:16] for h in (exclude_sha256 or ()) if h}
+    seen_hashes: set[str] = set()
+    rng = random.Random(int(seed))
+    exemplars: list[Path] = []
+    for cls_dir in sorted(bank.glob("class_*")):
+        img_dir = cls_dir / "images"
+        if not img_dir.is_dir():
+            continue
+        candidates: list[Path] = []
+        for img in sorted(img_dir.iterdir()):
+            if not img.is_file():
+                continue
+            lbl = _image_label_path(img)
+            if not lbl.is_file():
+                continue
+            digest = img.name.split("_", 1)[0]
+            if digest in excluded or digest in seen_hashes:
+                continue
+            candidates.append(img)
+        rng.shuffle(candidates)
+        picked = 0
+        for img in candidates:
+            if picked >= max_per_class_per_run:
+                break
+            digest = img.name.split("_", 1)[0]
+            if digest in seen_hashes:
+                continue
+            seen_hashes.add(digest)
+            exemplars.append(img.resolve())
+            picked += 1
+    if not exemplars:
+        return None
+    if current_train_count > 0:
+        cap = max(1, int(math.floor(float(current_train_count) * float(max_total_ratio))))
+        if len(exemplars) > cap:
+            exemplars = rng.sample(exemplars, cap)
+    out = Path(output_dir).expanduser().resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    train_txt = out / "train.txt"
+    val_txt = out / "val.txt"
+    train_txt.write_text("\n".join(p.as_posix() for p in exemplars) + "\n", encoding="utf-8")
+    val_txt.write_text("", encoding="utf-8")
+    yaml_path = out / "data.yaml"
+    cfg = {
+        "path": str(out),
+        "train": "train.txt",
+        "val": "val.txt",
+        "nc": len(canonical_names),
+        "names": {i: name for i, name in enumerate(canonical_names)},
+        "training_only": True,
+    }
+    yaml_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+    return yaml_path
+
+
 def _numeric_row(row: dict[str, str]) -> dict[str, float | int | None]:
     output: dict[str, float | int | None] = {}
     for key, value in row.items():

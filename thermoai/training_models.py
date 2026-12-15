@@ -18,6 +18,9 @@ class TrainRequest(BaseModel):
     split_seed: int = Field(default=42, ge=0, le=2147483647)
     split_strategy: str = Field(default="image", pattern="^(image|source_folder|testing_dataset)$")
     validation_dataset_dir: str | None = Field(default=None, max_length=4096)
+    focus_classes: list[int] | None = None
+    focus_replay_fraction: float = Field(default=0.15, ge=0.0, le=0.5)
+    sequential_class_finetuning: bool = False
     include_reviewed_missed_issues: bool = False
     variant: str | None = None
     epochs: int | None = Field(default=None, ge=1, le=2000)
