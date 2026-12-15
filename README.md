@@ -1,75 +1,104 @@
 <div align="center">
 
-# Solar PV Thermography Detection App
+# 🔥 Solar PV Thermography Detection App
 
-**Turn gigapixel drone thermal orthomosaics and raw IR frames into geo-referenced, module-mapped, operator-reviewed defect reports — locally or in hosted production.**
+### Turn gigapixel drone thermal orthomosaics and raw IR frames into geo-referenced, module-mapped, operator-reviewed defect reports, locally or in hosted production.
 
-[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
-[![YOLO26-OBB](https://img.shields.io/badge/Detector-YOLO26--OBB-FF5722)](https://github.com/Sharath-J-Rao/Solar-PV-Thermography-Issues-Detection)
-[![FastAPI](https://img.shields.io/badge/Backend-FastAPI-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
-[![Docker Multi-Service](https://img.shields.io/badge/Deploy-Docker%20Multi--Service-2496ED?logo=docker&logoColor=white)](docker-compose.multi.yml)
-[![MCP Ready](https://img.shields.io/badge/AI-MCP%20%26%20Linked%20VLM-7C3AED)](docs/MCP_COPILOT.md)
+<br>
+
+![Release](https://img.shields.io/badge/release-v2.9.3-orange?style=for-the-badge)
+[![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
+[![FastAPI](https://img.shields.io/badge/Backend-FastAPI-009688?style=for-the-badge&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
+![Detector](https://img.shields.io/badge/Detector-YOLO26--OBB-FF5722?style=for-the-badge)
+[![Docker](https://img.shields.io/badge/Deploy-Docker%20Multi--Service-2496ED?style=for-the-badge&logo=docker&logoColor=white)](docker-compose.multi.yml)
+[![MCP](https://img.shields.io/badge/AI-MCP%20%26%20Linked%20VLM-7C3AED?style=for-the-badge)](docs/MCP_COPILOT.md)
+
+<br>
+
+**🛰️ Orthomosaic / Raw IR &nbsp;➜&nbsp; 🎯 Detect &nbsp;➜&nbsp; 🧩 Map to Modules &nbsp;➜&nbsp; 🧑‍🔬 Review &nbsp;➜&nbsp; 📦 Report**
+
+[Why](#-why-this-project-exists) · [Architecture](#-architecture) · [Capabilities](#-key-capabilities) · [Quick Start](#-quick-start) · [Docs](#-documentation) · [Scope](#-scope--boundaries)
 
 </div>
 
 ---
 
-## Why This Project Exists (The Pain Points It Solves)
+## 💡 Why This Project Exists
 
-Utility-scale solar O&M teams and thermography analysts run into the same bottlenecks when inspecting aerial infrared surveys:
+Utility-scale solar O&M teams and thermography analysts keep hitting the same bottlenecks when inspecting aerial infrared surveys. This app targets each one directly:
 
-| Pain Point in Traditional PV Thermography | How This App Solves It |
-| :--- | :--- |
-| **Gigapixel orthomosaics crash RAM** or lose rotated module alignment in axis-aligned boxes | Streams large GeoTIFFs **window-by-window** with **YOLO26-OBB** (41 canonical PV defect classes), then deduplicates across tiles using **Geo-NMS** and tile-spanning stitching |
-| **Raw thermal frames vs. orthomosaic seam artifacts** force an accuracy-vs-geolocalization tradeoff | Supports **3 workflows**: Orthomosaic-only, **Raw images primary + orthomosaic gap-fill** (with camera pose/calibration support), and Standalone raw-image batches |
-| **Detections without module IDs** leave field technicians guessing which physical panel failed | **Automatic PV Module Association** overlays GeoJSON / GeoPackage / Shapefile module footprints in the orthomosaic CRS |
-| **Blind AI / VLM chats** have no link to what you are actually looking at | **Linked VLM Review** inside the Detection Review window automatically loads the **20%-padded thermal crop** of whichever issue you click, and never mutates labels without explicit approval |
-| **Desktop-only scripts don't scale** for team or cloud deployments | Supports **Hosted Mode** with **JWT / OIDC JWKS**, **RBAC**, **sliding-window rate limiting**, **S3 (`s3://`) & GCS (`gs://`)** object staging/presigning, and **multi-service Docker** (`api`, `inference-worker`, `training-worker`) |
-| **Retraining requires manual dataset wrangling** | Built-in **Tile Annotator**, **Make Dataset** builder, **Hard-Negative Mining** from rejected detections, **Training Worker**, and **ONNX** export |
+| 🧱 Pain point in traditional PV thermography | ✅ How this app solves it |
+| --- | --- |
+| **Gigapixel orthomosaics crash RAM**, or lose rotated module alignment in axis-aligned boxes | Streams large GeoTIFFs **window by window** with **YOLO26-OBB** (41 canonical PV defect classes), then deduplicates across tiles using **Geo-NMS** and tile-spanning stitching |
+| **Raw thermal frames vs. orthomosaic seam artifacts** force an accuracy-vs-geolocalization tradeoff | Supports **3 workflows**: orthomosaic-only, **raw images primary + orthomosaic gap-fill** (with camera pose/calibration support), and standalone raw-image batches |
+| **Detections without module IDs** leave technicians guessing which physical panel failed | **Automatic PV module association** overlays GeoJSON / GeoPackage / Shapefile module footprints in the orthomosaic CRS |
+| **Blind AI / VLM chats** have no link to what you are actually looking at | **Linked VLM Review** loads the **20%-padded thermal crop** of whichever issue you click, and never changes labels without explicit approval |
+| **Desktop-only scripts don't scale** to team or cloud deployments | **Hosted Mode** with **JWT / OIDC JWKS**, **RBAC**, **sliding-window rate limiting**, **S3 (`s3://`) and GCS (`gs://`)** object staging and presigning, and **multi-service Docker** (`api`, `inference-worker`, `training-worker`) |
+| **Retraining needs manual dataset wrangling** | Built-in **Tile Annotator**, **Make Dataset** builder, **Hard-Negative Mining** from rejected detections, **Training Worker**, and **ONNX** export |
 
----
-
-## Architecture Overview
+## 🧭 Architecture
 
 ```mermaid
 flowchart LR
-    UI["Browser UI (Projects · Annotate · Train · Detect & Linked VLM)"] --> API["FastAPI App & Auth/RBAC Gateway"]
-    MCP["MCP Server (Co-Pilot & Automation)"] --> API
-    API --> DB[("SQLite Store & Artifact Ledger")]
-    API --> Obj["Object Storage (Local · s3:// · gs://)"]
-    API --> Inf["Isolated Inference Worker (Tiled GeoTIFF / Raw IR + Geo-NMS)"]
-    API --> Trn["Isolated Training Worker (YOLO26-OBB + Hard Negatives)"]
+    UI["🖥️ Browser UI<br/>Projects · Annotate · Train · Detect & Linked VLM"] --> API["⚙️ FastAPI App<br/>Auth / RBAC Gateway"]
+    MCP["🤖 MCP Server<br/>Co-Pilot & Automation"] --> API
+    API --> DB[("🗄️ SQLite Store<br/>& Artifact Ledger")]
+    API --> Obj["☁️ Object Storage<br/>Local · s3:// · gs://"]
+    API --> Inf["🎯 Isolated Inference Worker<br/>Tiled GeoTIFF / Raw IR + Geo-NMS"]
+    API --> Trn["🏋️ Isolated Training Worker<br/>YOLO26-OBB + Hard Negatives"]
 ```
 
----
+## ✨ Key Capabilities
 
-## Key Capabilities
+<table>
+<tr>
+<td width="50%" valign="top">
 
-- **41-Class PV Thermal Taxonomy & Technology Modes**: Supports **Poly / Crystalline Silicon**, **Thin-Film** (automatically suppresses inapplicable hotspot/bypass-diode classes), **Mixed**, and **Other / Unknown** sites with IEC-aligned advisory guidance.
-- **Interactive Detection Review & XYZ Map**: Filter by status, class, confidence, or text search; confirm/reject/reclassify boxes; rotate OBBs; inspect native-resolution tiles; export **GeoJSON**, **annotated image ZIPs**, and **project-level JSON/CSV reports**.
-- **Linked VLM Helper**: Click any detection box or table row in the Detection Review window to inspect its 20%-padded thermal crop and ask the VLM about that exact issue or recurring site patterns.
-- **Hosted Security & Cloud Storage**: Optional `SOLARPV_DEPLOY_MODE=hosted` enforces host allowlists, `SOLARPV_DATA_ROOT` path-jailing, static bearer tokens or **JWT / OIDC JWKS** (`viewer`, `reviewer`, `operator`, `admin` RBAC), audit logging, rate limiting, and `s3://` / `gs://` staging & presigned URLs.
-- **MCP Server Integration**: Exposes project, dataset, job, queue, storage, detection review, and Co-Pilot workflows to MCP clients with explicit confirmation for mutating actions.
+### 🌡️ 41-Class Thermal Taxonomy
+Supports **Poly / Crystalline Silicon**, **Thin-Film** (automatically suppresses inapplicable hotspot and bypass-diode classes), **Mixed**, and **Other / Unknown** sites, with IEC-aligned advisory guidance.
 
----
+### 🗺️ Interactive Review & XYZ Map
+Filter by status, class, confidence or text search. Confirm, reject or reclassify boxes, rotate OBBs, and inspect native-resolution tiles. Export **GeoJSON**, **annotated image ZIPs**, and **project-level JSON/CSV reports**.
 
-## Quick Start
+### 🔬 Linked VLM Helper
+Click any detection box or table row in the Detection Review window to inspect its 20%-padded thermal crop and ask the VLM about that exact issue or about recurring site patterns.
 
-### Option A — Windows Desktop Launcher (Recommended for Local Workstations)
+</td>
+<td width="50%" valign="top">
 
-1. Clone this repository or extract the release archive.
-2. Run **`Launch_Solar_PV_Thermography_Detection_App.bat`** — it creates the local virtual environment, initializes storage, and opens the browser UI.
-3. Install optional capabilities only if needed:
-   - **`Install_Training_Components.bat`** — YOLO26-OBB training dependencies.
-   - **`Install_Advanced_Localization_Components.bat`** — advanced raw-to-orthomosaic registration components.
-   - **`Install_Module_Vector_Components.bat`** — Shapefile / GeoPackage module-footprint support.
-   - **`Install_MCP_Components.bat`** — MCP server integration.
+### 🔐 Hosted Security & Cloud Storage
+Optional `SOLARPV_DEPLOY_MODE=hosted` enforces host allowlists, `SOLARPV_DATA_ROOT` path-jailing, static bearer tokens or **JWT / OIDC JWKS** (`viewer`, `reviewer`, `operator`, `admin` RBAC), audit logging, rate limiting, and `s3://` / `gs://` staging with presigned URLs.
 
-> **Note:** Model weights and project datasets are not committed to this repository.
+### 🔌 MCP Server Integration
+Exposes project, dataset, job, queue, storage, detection review and Co-Pilot workflows to MCP clients, with explicit confirmation for mutating actions.
 
-### Option B — Multi-Service Docker (Hosted Production)
+</td>
+</tr>
+</table>
 
-Run the API, inference worker, and training worker as separate containers sharing a persistent volume:
+## 🚀 Quick Start
+
+### 🪟 Option A: Windows Desktop Launcher *(recommended for local workstations)*
+
+1. **Clone** this repository or extract the release archive.
+2. **Run** `Launch_Solar_PV_Thermography_Detection_App.bat`. It creates the local virtual environment, initializes storage, and opens the browser UI.
+3. **Install optional capabilities** only if needed:
+
+| Installer | Adds |
+| --- | --- |
+| `Install_Training_Components.bat` | YOLO26-OBB training dependencies |
+| `Install_Advanced_Localization_Components.bat` | Advanced raw-to-orthomosaic registration components |
+| `Install_Module_Vector_Components.bat` | Shapefile / GeoPackage module-footprint support |
+| `Install_MCP_Components.bat` | MCP server integration |
+| `Install_ONNX_DirectML_Components.bat` | DirectML GPU inference (Windows) |
+| `Install_ONNX_CUDA_Components.bat` | NVIDIA CUDA inference (TensorRT is intentionally not installed) |
+
+> [!NOTE]
+> Model weights and project datasets are not committed to this repository.
+
+### 🐳 Option B: Multi-Service Docker *(hosted production)*
+
+Run the API, inference worker and training worker as separate containers sharing a persistent volume:
 
 ```bash
 docker compose -f docker-compose.multi.yml up --build
@@ -81,27 +110,41 @@ For local development overrides (hot-mounted source, relaxed rate limits, Co-Pil
 docker compose -f docker-compose.multi.yml -f docker-compose.dev.yml up --build
 ```
 
-See [Hosted Deployment](HOSTED_DEPLOYMENT.md) for required environment variables (`SOLARPV_DATA_ROOT`, `SOLARPV_ALLOWED_HOSTS`, `SOLARPV_API_TOKEN` / `SOLARPV_JWT_SECRET` / `SOLARPV_JWT_JWKS_URL`).
+On Windows, `Start_Hosted_Docker.bat` and `Stop_Hosted_Docker.bat` start and stop the hosted Docker stack. Copy `.env.example` to `.env` and set a token before startup (never commit `.env`). Additional compose overlays are included for HTTPS, GPU and a detached inference worker: `docker-compose.https.yml`, `docker-compose.gpu.yml`, `docker-compose.gpu-worker.yml` and `docker-compose.inference-worker.yml`.
 
----
+See [HOSTED_DEPLOYMENT.md](HOSTED_DEPLOYMENT.md) for the required environment variables: `SOLARPV_DATA_ROOT`, `SOLARPV_ALLOWED_HOSTS`, and `SOLARPV_API_TOKEN` / `SOLARPV_JWT_SECRET` / `SOLARPV_JWT_JWKS_URL`.
 
-## Documentation
+## 📚 Documentation
 
-| Document | Purpose |
-| :--- | :--- |
-| [CHANGELOG.md](CHANGELOG.md) | Release line summary (**2.1.10.70**) |
-| [STATUS.md](STATUS.md) | Current implementation & validation boundaries |
-| [HOSTED_DEPLOYMENT.md](HOSTED_DEPLOYMENT.md) | Hosted-mode configuration, auth, and security requirements |
+| 📄 Document | 🎯 Purpose |
+| --- | --- |
+| [CHANGELOG.md](CHANGELOG.md) | Release line summary |
+| [STATUS.md](STATUS.md) | Current implementation and validation boundaries |
+| [HOSTED_DEPLOYMENT.md](HOSTED_DEPLOYMENT.md) | Hosted-mode configuration, auth and security requirements |
 | [TRAINING_QUICKSTART.md](TRAINING_QUICKSTART.md) | Dataset preparation and YOLO26-OBB training guide |
 | [TRAINING_PERFORMANCE_DIAGNOSTICS.md](TRAINING_PERFORMANCE_DIAGNOSTICS.md) | GPU/CPU tuning and diagnostics |
-| [docs/MCP_COPILOT.md](docs/MCP_COPILOT.md) | MCP server & Co-Pilot setup |
+| [docs/MCP_COPILOT.md](docs/MCP_COPILOT.md) | MCP server and Co-Pilot setup |
 | [docs/VLM_REVIEW.md](docs/VLM_REVIEW.md) | Linked VLM pattern review workflow |
-| [docs/README.md](docs/README.md) | Full documentation index & archived logs |
+| [docs/CLOUD_HOSTING_QUICKSTART.md](docs/CLOUD_HOSTING_QUICKSTART.md) | Cloud hosting quickstart |
+| [docs/DETACHED_INFERENCE_DEPLOYMENT.md](docs/DETACHED_INFERENCE_DEPLOYMENT.md) | Detached inference worker deployment |
+| [docs/MULTIBAND_ONNX.md](docs/MULTIBAND_ONNX.md) | Multi-band ONNX raster input |
+| [docs/AI_TRAINING_ADVISOR.md](docs/AI_TRAINING_ADVISOR.md) | AI training advisor |
+| [docs/README.md](docs/README.md) | Full documentation index and archived logs |
+
+## 🎯 Scope & Boundaries
+
+- Inference uses the canonical **41-class thermal taxonomy** with **three-channel** model input by default.
+- Separately exported **4–6 channel** float32 ONNX OBB models are supported through a JSON metadata sidecar (see [docs/MULTIBAND_ONNX.md](docs/MULTIBAND_ONNX.md)). Training multi-band models is not supported, and multispectral accuracy is not certified.
+- **ONNX CUDA** and **DirectML** acceleration are optional. **TensorRT** is not installed by the default dependency scripts.
+- Historical audits and per-increment logs under `docs/history/` are kept for traceability and are superseded by the current source and top-level docs.
+
+> [!WARNING]
+> Full Windows / Linux / Docker / accelerator acceptance is **not yet certified** on the current head. Individual successful commits or earlier CI runs are not release acceptance. The raw-primary + orthomosaic gap-fill workflow has not been validated end to end on representative data. See [STATUS.md](STATUS.md) and [docs/AUDIT_HANDOVER.md](docs/AUDIT_HANDOVER.md).
 
 ---
 
-## Scope & Boundaries
+<div align="center">
 
-- Inference uses the canonical **41-class thermal taxonomy** and **three-channel** model input (`RGB` / multi-band reflectance fusion is deferred).
-- **ONNX CUDA** and **DirectML** acceleration are optional; **TensorRT** is not installed by the default dependency scripts.
-- Historical audits and per-increment logs under `docs/history/` are kept for traceability and are superseded by the current source and top-level docs.
+**Built with ☀️ by [Sharath J Rao](https://github.com/Sharath-J-Rao)** · v2.9.3
+
+</div>
