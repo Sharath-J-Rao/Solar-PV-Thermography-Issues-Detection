@@ -682,6 +682,7 @@ def execute_training_job(
             seed=configured_seed,
             se_attention=bool(getattr(request, "se_attention", False)),
             nwd_loss=bool(getattr(request, "nwd_loss", False)),
+            incomplete_label_ignore=bool(getattr(request, "incomplete_label_ignore", False)),
         )
         adapter = YOLO26OBBAdapter(
             cfg,

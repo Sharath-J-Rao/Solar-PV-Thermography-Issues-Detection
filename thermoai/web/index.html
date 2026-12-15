@@ -668,6 +668,7 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
       <label style="margin-top:8px" title="Optional lightweight Squeeze-and-Excitation channel attention on YOLO26-OBB neck features to boost subtle thermal hotspot channels. Preserves pretrained weights at epoch 0."><input type="checkbox" id="seAttention" /> SE channel attention <span class="hint" style="display:inline">(optional thermal hotspot boost)</span></label>
       <label style="margin-top:8px" title="Blends 25% Normalized Wasserstein Distance (NWD) with 75% ProbIoU loss during training for stronger gradients on tiny hotspots. Zero inference overhead."><input type="checkbox" id="nwdLoss" /> NWD + ProbIoU loss <span class="hint" style="display:inline">(small hotspot gradient boost)</span></label>
       <label style="margin-top:8px" title="Disables hue jitter (hsv_h=0) so thermal palettes stay accurate and enables full 180-degree rotation + vertical flip for aerial orthomosaics."><input type="checkbox" id="thermalAug" /> Thermal-safe augmentations <span class="hint" style="display:inline">(no hue shift, 180° rotation)</span></label>
+      <label style="margin-top:8px" title="Ignores negative BCE loss on high-confidence (>=0.65) unlabelled detections in partially annotated images so missed pattern defects are not punished as background. Explicit Negative Samples stay strict."><input type="checkbox" id="incompleteLabelIgnore" /> Incomplete-label ignore mask <span class="hint" style="display:inline">(ignore unmarked pattern defects)</span></label>
       <div id="focusClassesPanel" hidden style="margin-top:8px;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--deep)">
        <div class="row" style="gap:6px;align-items:center;margin-bottom:6px">
         <span style="font-size:12px;font-weight:700;color:var(--accent)">Focus classes (optional)</span>
@@ -2859,6 +2860,7 @@ async function startTraining() {
     se_attention: Boolean($('seAttention') && $('seAttention').checked),
     nwd_loss: Boolean($('nwdLoss') && $('nwdLoss').checked),
     thermal_aug: Boolean($('thermalAug') && $('thermalAug').checked),
+    incomplete_label_ignore: Boolean($('incompleteLabelIgnore') && $('incompleteLabelIgnore').checked),
     focus_classes: (Boolean($('sequentialClassFinetuning') && $('sequentialClassFinetuning').checked) && selectedFocusClasses.size > 0) ? [...selectedFocusClasses].sort((a, b) => a - b) : null,
     imgsz_h: h, imgsz_w: w
     });

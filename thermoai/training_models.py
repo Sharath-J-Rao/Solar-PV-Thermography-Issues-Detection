@@ -25,6 +25,7 @@ class TrainRequest(BaseModel):
     se_attention: bool = False
     nwd_loss: bool = False
     thermal_aug: bool = False
+    incomplete_label_ignore: bool = False
     include_reviewed_missed_issues: bool = False
     variant: str | None = None
     epochs: int | None = Field(default=None, ge=1, le=2000)

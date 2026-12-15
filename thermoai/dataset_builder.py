@@ -26,7 +26,7 @@ from .georeference import write_png_georeference
 from .ingest import IngestError, inspect_asset
 from .inference import _open_asset_window_reader, _pad_tile, _to_rgb_uint8
 from .thermal_contrast import active_profile_name, apply_thermal_contrast_normalization, resolve_contrast_method
-from .tiling import make_tile_windows
+from .tiling import TileWindow, make_tile_windows
 from .module_types import MODULE_TYPE_EXCLUDED_CLASS_NAMES, module_type_folder_name, normalize_module_type
 from .defect_stitching import build_parent_defect_groups
 
@@ -361,6 +361,7 @@ def _build_dataset_from_geojson_impl(
     candidate_tile_count = 0
     # Retain only empty-window IDs, not geometry objects or candidate arrays.
     empty_window_ids: set[str] = set()
+    covered_issue_indices: set[int] = set()
     for window_index, window in enumerate(windows):
         if cancel_check is not None and window_index % 32 == 0:
             cancel_check()
@@ -374,24 +375,90 @@ def _build_dataset_from_geojson_impl(
             continue
         tile_has_labelable_issue = False
         tile_has_unsafe_partial = False
+        tile_covered: list[int] = []
         for index in indices:
-            _, _, source_class_name, _, polygon = feature_polygons[int(index)]
+            idx_int = int(index)
+            _, _, source_class_name, _, polygon = feature_polygons[idx_int]
             # Fully contained indexed polygons need no component extraction in preflight.
             # The generation pass still performs the authoritative label validation.
             if tile_extent.covers(polygon) and polygon.geom_type == "Polygon":
-                tile_has_labelable_issue = tile_has_labelable_issue or polygon.area >= min_area_px
+                if polygon.area >= min_area_px:
+                    tile_has_labelable_issue = True
+                    tile_covered.append(idx_int)
                 continue
             components, unsafe_partial = _components_for_tile(
                 polygon, source_class_name, tile_extent,
                 min_area_px=min_area_px, source_width=width, source_height=height,
                 fully_covered=False if polygon.geom_type == "Polygon" else None,
             )
-            tile_has_labelable_issue = tile_has_labelable_issue or bool(components)
+            if components:
+                tile_has_labelable_issue = True
+                tile_covered.append(idx_int)
             tile_has_unsafe_partial = tile_has_unsafe_partial or unsafe_partial
             if tile_has_unsafe_partial:
                 break
         if tile_has_labelable_issue and not tile_has_unsafe_partial:
             candidate_tile_count += 1
+            covered_issue_indices.update(tile_covered)
+
+    # Generate centered recovery tiles for any defect omitted from all grid tiles
+    # because it sat across a grid seam (so neither it nor nearby defects are lost).
+    eps_bounds = 1e-7
+    for idx_int, (_, _, source_class_name, _, polygon) in enumerate(feature_polygons):
+        if idx_int in covered_issue_indices or polygon.area < min_area_px:
+            continue
+        min_x, min_y, max_x, max_y = polygon.bounds
+        if min_x < -eps_bounds or min_y < -eps_bounds or max_x > width + eps_bounds or max_y > height + eps_bounds:
+            continue
+        if (max_x - min_x) > tile_width or (max_y - min_y) > tile_height:
+            continue
+        cx = (min_x + max_x) / 2.0
+        cy = (min_y + max_y) / 2.0
+        x_off = int(round(max(0.0, min(float(max(0, width - tile_width)), cx - tile_width / 2.0))))
+        y_off = int(round(max(0.0, min(float(max(0, height - tile_height)), cy - tile_height / 2.0))))
+        w_win = min(tile_width, width - x_off)
+        h_win = min(tile_height, height - y_off)
+        rec_extent = box(x_off, y_off, x_off + w_win, y_off + h_win)
+        rec_indices = spatial_index.query(rec_extent, predicate="intersects")
+        rec_has_label = False
+        rec_unsafe = False
+        rec_covered: list[int] = []
+        for r_index in rec_indices:
+            r_int = int(r_index)
+            _, _, r_cls, _, r_poly = feature_polygons[r_int]
+            if rec_extent.covers(r_poly) and r_poly.geom_type == "Polygon":
+                if r_poly.area >= min_area_px:
+                    rec_has_label = True
+                    rec_covered.append(r_int)
+                continue
+            r_comps, r_unsafe = _components_for_tile(
+                r_poly, r_cls, rec_extent,
+                min_area_px=min_area_px, source_width=width, source_height=height,
+                fully_covered=False if r_poly.geom_type == "Polygon" else None,
+            )
+            if r_comps:
+                rec_has_label = True
+                rec_covered.append(r_int)
+            if r_unsafe:
+                rec_unsafe = True
+                break
+        if rec_has_label and not rec_unsafe and idx_int in rec_covered:
+            windows.append(
+                TileWindow(
+                    tile_id=f"c{idx_int:05d}",
+                    x_off=x_off,
+                    y_off=y_off,
+                    width=w_win,
+                    height=h_win,
+                    tile_width=tile_width,
+                    tile_height=tile_height,
+                    pad_right=max(0, tile_width - w_win),
+                    pad_bottom=max(0, tile_height - h_win),
+                    source_width=width,
+                )
+            )
+            candidate_tile_count += 1
+            covered_issue_indices.update(rec_covered)
     estimated_tile_bytes = (tile_width * tile_height * 3 + 65536) * candidate_tile_count
     estimated_metadata_bytes = 10 * 1024 * 1024
     estimated_output_bytes = estimated_tile_bytes + estimated_metadata_bytes

@@ -103,6 +103,7 @@ class YOLO26OBBConfig:
     device: str | int = "cpu"
     se_attention: bool = False
     nwd_loss: bool = False
+    incomplete_label_ignore: bool = False
 
 
 try:
@@ -373,6 +374,7 @@ class YOLO26OBBAdapter:
             attach_se_attention(self.model)
         if getattr(self.model, "model", None) is not None:
             self.model.model._nwd_loss_weight = 0.25 if self.config.nwd_loss else 0.0
+            self.model.model._incomplete_label_ignore = bool(self.config.incomplete_label_ignore)
         return self.model
 
     def predict_batch(

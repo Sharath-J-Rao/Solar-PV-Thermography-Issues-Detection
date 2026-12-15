@@ -58,7 +58,14 @@ class _MaskAwareBCE:
                 f"Invalid known_classes shape {tuple(known.shape)} for OBB class scores {tuple(prediction.shape)}"
             )
         raw = F.binary_cross_entropy_with_logits(prediction, target, reduction="none")
-        return raw * known[:, None, :].to(device=raw.device, dtype=raw.dtype)
+        mask = known[:, None, :].to(device=raw.device, dtype=raw.dtype)
+        if getattr(self.criterion, "_incomplete_label_ignore", False):
+            with torch.no_grad():
+                prob = prediction.detach().sigmoid()
+                has_pos = (target.amax(dim=(1, 2)) > 0.0)[:, None, None]
+                ignore_unmarked = (target <= 0.0) & (prob >= 0.65) & has_pos
+            mask = mask * (~ignore_unmarked).to(dtype=raw.dtype)
+        return raw * mask
 
 
 class _NWDProbIoUBboxLoss(RotatedBboxLoss):
@@ -109,6 +116,7 @@ class FolderMaskedOBBLoss(v8OBBLoss):
     def __init__(self, model: torch.nn.Module, tal_topk: int = 10, tal_topk2: int | None = None):
         super().__init__(model, tal_topk=tal_topk, tal_topk2=tal_topk2)
         self._active_known_classes: torch.Tensor | None = None
+        self._incomplete_label_ignore = bool(getattr(model, "_incomplete_label_ignore", False))
         self.bce = _MaskAwareBCE(self)
         nwd_weight = float(getattr(model, "_nwd_loss_weight", 0.0) or 0.0)
         if nwd_weight > 0.0:
