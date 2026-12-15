@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -112,19 +113,29 @@ class LocalObjectStorage:
 class S3ObjectStorage:
     """Amazon S3 backend via optional ``boto3``."""
 
+    _client_cache: dict[str | None, Any] = {}
+    _client_lock = threading.Lock()
+
     def __init__(self, client: Any | None = None) -> None:
         self._client = client
 
     def _s3(self) -> Any:
         if self._client is not None:
             return self._client
-        try:
-            import boto3
-        except ImportError as exc:
-            raise ObjectStorageError("Amazon S3 (s3://) requires the optional 'boto3' package.") from exc
         endpoint_url = (os.getenv("S3_ENDPOINT_URL") or "").strip() or None
-        self._client = boto3.client("s3", endpoint_url=endpoint_url) if endpoint_url else boto3.client("s3")
-        return self._client
+        with self._client_lock:
+            cached = self._client_cache.get(endpoint_url)
+            if cached is not None:
+                self._client = cached
+                return cached
+            try:
+                import boto3
+            except ImportError as exc:
+                raise ObjectStorageError("Amazon S3 (s3://) requires the optional 'boto3' package.") from exc
+            client = boto3.client("s3", endpoint_url=endpoint_url) if endpoint_url else boto3.client("s3")
+            self._client_cache[endpoint_url] = client
+            self._client = client
+            return client
 
     def exists(self, location: ObjectLocation) -> bool:
         try:
@@ -181,20 +192,29 @@ class S3ObjectStorage:
 class GCSObjectStorage:
     """Google Cloud Storage backend via optional ``google-cloud-storage``."""
 
+    _client_cache: Any | None = None
+    _client_lock = threading.Lock()
+
     def __init__(self, client: Any | None = None) -> None:
         self._client = client
 
     def _gcs(self) -> Any:
         if self._client is not None:
             return self._client
-        try:
-            from google.cloud import storage
-        except ImportError as exc:
-            raise ObjectStorageError(
-                "Google Cloud Storage (gs://) requires the optional 'google-cloud-storage' package."
-            ) from exc
-        self._client = storage.Client()
-        return self._client
+        with self._client_lock:
+            if GCSObjectStorage._client_cache is not None:
+                self._client = GCSObjectStorage._client_cache
+                return self._client
+            try:
+                from google.cloud import storage
+            except ImportError as exc:
+                raise ObjectStorageError(
+                    "Google Cloud Storage (gs://) requires the optional 'google-cloud-storage' package."
+                ) from exc
+            client = storage.Client()
+            GCSObjectStorage._client_cache = client
+            self._client = client
+            return client
 
     def _blob(self, location: ObjectLocation) -> Any:
         return self._gcs().bucket(location.bucket).blob(location.key)

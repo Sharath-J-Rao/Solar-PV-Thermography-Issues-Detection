@@ -529,6 +529,16 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
             # WAL files; Windows refuses to unlink an open SQLite sidecar.
             checkpoint_connection.close()
 
+        vlm_db_path = home / VLM_DB_NAME
+        if is_regular_nonsymlink_file(vlm_db_path):
+            vlm_checkpoint_conn = sqlite3.connect(str(vlm_db_path), timeout=5.0)
+            try:
+                vlm_checkpoint = vlm_checkpoint_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                if vlm_checkpoint is not None and vlm_checkpoint[0] != 0:
+                    raise BackupError("VLM pattern memory database is busy; restore aborted.")
+            finally:
+                vlm_checkpoint_conn.close()
+
         # Keep byte-for-byte rollback copies for each managed file.
         for path in managed_paths:
             if is_regular_nonsymlink_file(path):
@@ -564,6 +574,9 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
             for suffix in ("-wal", "-shm"):
                 Path(str(target) + suffix).unlink(missing_ok=True)
             os.replace(staged, target)
+        else:
+            # Pre-VLM backups must not leave stale local VLM memory behind.
+            (home / VLM_DB_NAME).unlink(missing_ok=True)
         for name in evidence_members:
             target = home / name
             staged = stage_dir / name

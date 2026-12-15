@@ -300,111 +300,87 @@ class SQLiteStore:
             if applied_v2 and applied_v2["checksum"] != v2_checksum:
                 raise StoreError("Schema migration v2 checksum mismatch; refusing to change an applied migration")
             if not applied_v2:
-                self._apply_v2(conn)
-                conn.execute("INSERT INTO schema_migrations(id,applied_at,checksum) VALUES(2,?,?)", (_now(), v2_checksum))
-                conn.commit()
+                self._apply_v2(conn, migration_record=(2, v2_checksum))
 
             v3_checksum = hashlib.sha256(_MIGRATION_V3.encode("utf-8")).hexdigest()
             applied_v3 = conn.execute("SELECT checksum FROM schema_migrations WHERE id=3").fetchone()
             if applied_v3 and applied_v3["checksum"] != v3_checksum:
                 raise StoreError("Schema migration v3 checksum mismatch; refusing to change an applied migration")
             if not applied_v3:
-                self._apply_v3(conn)
-                conn.execute("INSERT INTO schema_migrations(id,applied_at,checksum) VALUES(3,?,?)", (_now(), v3_checksum))
-                conn.commit()
+                self._apply_v3(conn, migration_record=(3, v3_checksum))
 
             v4_checksum = hashlib.sha256(_MIGRATION_V4.encode("utf-8")).hexdigest()
             applied_v4 = conn.execute("SELECT checksum FROM schema_migrations WHERE id=4").fetchone()
             if applied_v4 and applied_v4["checksum"] != v4_checksum:
                 raise StoreError("Schema migration v4 checksum mismatch; refusing to change an applied migration")
             if not applied_v4:
-                self._apply_v4(conn)
-                conn.execute("INSERT INTO schema_migrations(id,applied_at,checksum) VALUES(4,?,?)", (_now(), v4_checksum))
-                conn.commit()
+                self._apply_v4(conn, migration_record=(4, v4_checksum))
 
             v5_checksum = hashlib.sha256(_MIGRATION_V5.encode("utf-8")).hexdigest()
             applied_v5 = conn.execute("SELECT checksum FROM schema_migrations WHERE id=5").fetchone()
             if applied_v5 and applied_v5["checksum"] != v5_checksum:
                 raise StoreError("Schema migration v5 checksum mismatch; refusing to change an applied migration")
             if not applied_v5:
-                self._apply_v5(conn)
-                conn.execute("INSERT INTO schema_migrations(id,applied_at,checksum) VALUES(5,?,?)", (_now(), v5_checksum))
-                conn.commit()
+                self._apply_v5(conn, migration_record=(5, v5_checksum))
 
             v6_checksum = hashlib.sha256(_MIGRATION_V6.encode("utf-8")).hexdigest()
             applied_v6 = conn.execute("SELECT checksum FROM schema_migrations WHERE id=6").fetchone()
             if applied_v6 and applied_v6["checksum"] != v6_checksum:
                 raise StoreError("Schema migration v6 checksum mismatch; refusing to change an applied migration")
             if not applied_v6:
-                self._apply_v6(conn)
-                conn.execute("INSERT INTO schema_migrations(id,applied_at,checksum) VALUES(6,?,?)", (_now(), v6_checksum))
-                conn.commit()
+                self._apply_v6(conn, migration_record=(6, v6_checksum))
 
             v7_checksum = hashlib.sha256(_MIGRATION_V7.encode("utf-8")).hexdigest()
             applied_v7 = conn.execute("SELECT checksum FROM schema_migrations WHERE id=7").fetchone()
             if applied_v7 and applied_v7["checksum"] != v7_checksum:
                 raise StoreError("Schema migration v7 checksum mismatch; refusing to change an applied migration")
             if not applied_v7:
-                self._apply_v7(conn)
-                conn.execute("INSERT INTO schema_migrations(id,applied_at,checksum) VALUES(7,?,?)", (_now(), v7_checksum))
-                conn.commit()
+                self._apply_v7(conn, migration_record=(7, v7_checksum))
 
             v8_checksum = hashlib.sha256(_MIGRATION_V8.encode("utf-8")).hexdigest()
             applied_v8 = conn.execute("SELECT checksum FROM schema_migrations WHERE id=8").fetchone()
             if applied_v8 and applied_v8["checksum"] != v8_checksum:
                 raise StoreError("Schema migration v8 checksum mismatch; refusing to change an applied migration")
             if not applied_v8:
-                self._apply_v8(conn)
-                conn.execute("INSERT INTO schema_migrations(id,applied_at,checksum) VALUES(8,?,?)", (_now(), v8_checksum))
-                conn.commit()
+                self._apply_v8(conn, migration_record=(8, v8_checksum))
 
             v9_checksum = hashlib.sha256(_MIGRATION_V9.encode("utf-8")).hexdigest()
             applied_v9 = conn.execute("SELECT checksum FROM schema_migrations WHERE id=9").fetchone()
             if applied_v9 and applied_v9["checksum"] != v9_checksum:
                 raise StoreError("Schema migration v9 checksum mismatch; refusing to change an applied migration")
             if not applied_v9:
-                self._apply_v9(conn)
-                conn.execute("INSERT INTO schema_migrations(id,applied_at,checksum) VALUES(9,?,?)", (_now(), v9_checksum))
-                conn.commit()
+                self._apply_v9(conn, migration_record=(9, v9_checksum))
 
             v10_checksum = hashlib.sha256(_MIGRATION_V10.encode("utf-8")).hexdigest()
             applied_v10 = conn.execute("SELECT checksum FROM schema_migrations WHERE id=10").fetchone()
             if applied_v10 and applied_v10["checksum"] != v10_checksum:
                 raise StoreError("Schema migration v10 checksum mismatch; refusing to change an applied migration")
             if not applied_v10:
-                self._apply_v10(conn)
-                conn.execute("INSERT INTO schema_migrations(id,applied_at,checksum) VALUES(10,?,?)", (_now(), v10_checksum))
-                conn.commit()
+                self._apply_v10(conn, migration_record=(10, v10_checksum))
 
             v11_checksum = hashlib.sha256(_MIGRATION_V11.encode("utf-8")).hexdigest()
             applied_v11 = conn.execute("SELECT checksum FROM schema_migrations WHERE id=11").fetchone()
             if applied_v11 and applied_v11["checksum"] != v11_checksum:
                 raise StoreError("Schema migration v11 checksum mismatch; refusing to change an applied migration")
             if not applied_v11:
-                self._apply_v11(conn)
-                conn.execute("INSERT INTO schema_migrations(id,applied_at,checksum) VALUES(11,?,?)", (_now(), v11_checksum))
-                conn.commit()
+                self._apply_v11(conn, migration_record=(11, v11_checksum))
 
             v12_checksum = hashlib.sha256(_MIGRATION_V12.encode("utf-8")).hexdigest()
             applied_v12 = conn.execute("SELECT checksum FROM schema_migrations WHERE id=12").fetchone()
             if applied_v12 and applied_v12["checksum"] != v12_checksum:
                 raise StoreError("Schema migration v12 checksum mismatch; refusing to change an applied migration")
             if not applied_v12:
-                self._apply_v12(conn)
-                conn.execute("INSERT INTO schema_migrations(id,applied_at,checksum) VALUES(12,?,?)", (_now(), v12_checksum))
-                conn.commit()
+                self._apply_v12(conn, migration_record=(12, v12_checksum))
 
             v13_checksum = hashlib.sha256(_MIGRATION_V13.encode("utf-8")).hexdigest()
             applied_v13 = conn.execute("SELECT checksum FROM schema_migrations WHERE id=13").fetchone()
             if applied_v13 and applied_v13["checksum"] != v13_checksum:
                 raise StoreError("Schema migration v13 checksum mismatch; refusing to change an applied migration")
             if not applied_v13:
-                self._apply_v13(conn)
-                conn.execute("INSERT INTO schema_migrations(id,applied_at,checksum) VALUES(13,?,?)", (_now(), v13_checksum))
-                conn.commit()
+                self._apply_v13(conn, migration_record=(13, v13_checksum))
 
     @staticmethod
-    def _apply_v9(conn: sqlite3.Connection) -> None:
+    def _apply_v9(conn: sqlite3.Connection, migration_record: tuple[int, str] | None = None) -> None:
         """Add a composite index for stable keyset paging of a run's detections."""
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -412,13 +388,15 @@ class SQLiteStore:
                 "CREATE INDEX IF NOT EXISTS idx_detections_run_created "
                 "ON detections(run_id,created_at,id)"
             )
+            if migration_record is not None:
+                conn.execute("INSERT INTO schema_migrations(id,applied_at,checksum) VALUES(?,?,?)", (migration_record[0], _now(), migration_record[1]))
             conn.commit()
         except Exception:
             conn.rollback()
             raise
 
     @staticmethod
-    def _apply_v10(conn: sqlite3.Connection) -> None:
+    def _apply_v10(conn: sqlite3.Connection, migration_record: tuple[int, str] | None = None) -> None:
         """Persist AI-assisted training recommendations and their approval/job link."""
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -436,13 +414,15 @@ class SQLiteStore:
             )""")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_ai_recommendations_project_created "
                          "ON ai_training_recommendations(project_id,created_at,id)")
+            if migration_record is not None:
+                conn.execute("INSERT INTO schema_migrations(id,applied_at,checksum) VALUES(?,?,?)", (migration_record[0], _now(), migration_record[1]))
             conn.commit()
         except Exception:
             conn.rollback()
             raise
 
     @staticmethod
-    def _apply_v11(conn: sqlite3.Connection) -> None:
+    def _apply_v11(conn: sqlite3.Connection, migration_record: tuple[int, str] | None = None) -> None:
         """Persist bounded directory-index metadata and scan status, never file bytes."""
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -485,13 +465,15 @@ class SQLiteStore:
             )""")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_dataset_index_files_present "
                          "ON dataset_index_files(root_path,present,relative_path)")
+            if migration_record is not None:
+                conn.execute("INSERT INTO schema_migrations(id,applied_at,checksum) VALUES(?,?,?)", (migration_record[0], _now(), migration_record[1]))
             conn.commit()
         except Exception:
             conn.rollback()
             raise
 
     @staticmethod
-    def _apply_v12(conn: sqlite3.Connection) -> None:
+    def _apply_v12(conn: sqlite3.Connection, migration_record: tuple[int, str] | None = None) -> None:
         """Create compact, bounded conversation storage without retaining attachments."""
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -506,6 +488,8 @@ class SQLiteStore:
                          "ON ai_chat_messages(conversation_id,id)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_ai_chat_messages_created "
                          "ON ai_chat_messages(created_at)")
+            if migration_record is not None:
+                conn.execute("INSERT INTO schema_migrations(id,applied_at,checksum) VALUES(?,?,?)", (migration_record[0], _now(), migration_record[1]))
             conn.commit()
         except Exception:
             conn.rollback()
@@ -640,7 +624,7 @@ class SQLiteStore:
         return self.get_ai_training_recommendation(recommendation_id)
 
     @staticmethod
-    def _apply_v13(conn: sqlite3.Connection) -> None:
+    def _apply_v13(conn: sqlite3.Connection, migration_record: tuple[int, str] | None = None) -> None:
         """Store atomic one-time claims for AI-recommended training starts."""
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -651,13 +635,15 @@ class SQLiteStore:
                 "status TEXT NOT NULL CHECK(status IN ('starting','started','failed'))"
                 ")"
             )
+            if migration_record is not None:
+                conn.execute("INSERT INTO schema_migrations(id,applied_at,checksum) VALUES(?,?,?)", (migration_record[0], _now(), migration_record[1]))
             conn.commit()
         except Exception:
             conn.rollback()
             raise
 
     @staticmethod
-    def _apply_v3(conn: sqlite3.Connection) -> None:
+    def _apply_v3(conn: sqlite3.Connection, migration_record: tuple[int, str] | None = None) -> None:
         """Remove the unused severity feature while preserving review notes/history."""
         conn.commit()
         conn.execute("PRAGMA foreign_keys=OFF")
@@ -701,6 +687,8 @@ class SQLiteStore:
                     cleaned.append(_json(value) if value is not None else None)
                 conn.execute("UPDATE review_events SET old_value_json=?,new_value_json=? WHERE id=?",
                              (cleaned[0], cleaned[1], event["id"]))
+            if migration_record is not None:
+                conn.execute("INSERT INTO schema_migrations(id,applied_at,checksum) VALUES(?,?,?)", (migration_record[0], _now(), migration_record[1]))
             conn.commit()
         except Exception:
             conn.rollback()
@@ -709,7 +697,7 @@ class SQLiteStore:
             conn.execute("PRAGMA foreign_keys=ON")
 
     @staticmethod
-    def _apply_v2(conn: sqlite3.Connection) -> None:
+    def _apply_v2(conn: sqlite3.Connection, migration_record: tuple[int, str] | None = None) -> None:
         """Rebuild only constrained tables; preserve all existing row values."""
         conn.execute("PRAGMA foreign_keys=OFF")
         conn.execute("BEGIN IMMEDIATE")
@@ -787,6 +775,8 @@ class SQLiteStore:
                 metadata_json TEXT NOT NULL, created_at TEXT NOT NULL
             )""")
             conn.execute("CREATE INDEX idx_exports_project ON exports(project_id,created_at)")
+            if migration_record is not None:
+                conn.execute("INSERT INTO schema_migrations(id,applied_at,checksum) VALUES(?,?,?)", (migration_record[0], _now(), migration_record[1]))
             conn.commit()
         except Exception:
             conn.rollback()
@@ -795,7 +785,7 @@ class SQLiteStore:
             conn.execute("PRAGMA foreign_keys=ON")
 
     @staticmethod
-    def _apply_v4(conn: sqlite3.Connection) -> None:
+    def _apply_v4(conn: sqlite3.Connection, migration_record: tuple[int, str] | None = None) -> None:
         """Add persistent reviewer-created missed-issue annotations and history."""
         with conn:
             conn.execute("""CREATE TABLE IF NOT EXISTS review_annotations (
@@ -831,9 +821,11 @@ class SQLiteStore:
                 created_at TEXT NOT NULL
             )""")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_review_annotation_events_annotation ON review_annotation_events(annotation_id,created_at)")
+            if migration_record is not None:
+                conn.execute("INSERT INTO schema_migrations(id,applied_at,checksum) VALUES(?,?,?)", (migration_record[0], _now(), migration_record[1]))
 
     @staticmethod
-    def _apply_v5(conn: sqlite3.Connection) -> None:
+    def _apply_v5(conn: sqlite3.Connection, migration_record: tuple[int, str] | None = None) -> None:
         """Add explicit dataset lineage and durable job-event history without rebuilding records."""
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -883,13 +875,15 @@ class SQLiteStore:
                     (str(uuid.uuid4()), row["id"], "migration_snapshot", row["status"], row["phase"],
                      row["message"], row["progress_json"] or "{}", row["created_at"] or _now()),
                 )
+            if migration_record is not None:
+                conn.execute("INSERT INTO schema_migrations(id,applied_at,checksum) VALUES(?,?,?)", (migration_record[0], _now(), migration_record[1]))
             conn.commit()
         except Exception:
             conn.rollback()
             raise
 
     @staticmethod
-    def _apply_v6(conn: sqlite3.Connection) -> None:
+    def _apply_v6(conn: sqlite3.Connection, migration_record: tuple[int, str] | None = None) -> None:
         """Add soft-retirement metadata without deleting detections or review history.
 
         The migration is idempotent so an installation interrupted after ALTER TABLE
@@ -904,13 +898,15 @@ class SQLiteStore:
                 "CREATE INDEX IF NOT EXISTS idx_detections_run_asset_active "
                 "ON detections(run_id,asset_id,retired_at)"
             )
+            if migration_record is not None:
+                conn.execute("INSERT INTO schema_migrations(id,applied_at,checksum) VALUES(?,?,?)", (migration_record[0], _now(), migration_record[1]))
             conn.commit()
         except Exception:
             conn.rollback()
             raise
 
     @staticmethod
-    def _apply_v7(conn: sqlite3.Connection) -> None:
+    def _apply_v7(conn: sqlite3.Connection, migration_record: tuple[int, str] | None = None) -> None:
         """Allow run-input links to be reconciled without deleting lineage history."""
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -921,13 +917,15 @@ class SQLiteStore:
                 "CREATE INDEX IF NOT EXISTS idx_run_assets_run_active "
                 "ON run_assets(run_id,retired_at,asset_id)"
             )
+            if migration_record is not None:
+                conn.execute("INSERT INTO schema_migrations(id,applied_at,checksum) VALUES(?,?,?)", (migration_record[0], _now(), migration_record[1]))
             conn.commit()
         except Exception:
             conn.rollback()
             raise
 
     @staticmethod
-    def _apply_v8(conn: sqlite3.Connection) -> None:
+    def _apply_v8(conn: sqlite3.Connection, migration_record: tuple[int, str] | None = None) -> None:
         """Add reversible soft exclusion without deleting review or detection records."""
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -938,6 +936,8 @@ class SQLiteStore:
                 "CREATE INDEX IF NOT EXISTS idx_detections_run_excluded "
                 "ON detections(run_id,excluded_at,retired_at)"
             )
+            if migration_record is not None:
+                conn.execute("INSERT INTO schema_migrations(id,applied_at,checksum) VALUES(?,?,?)", (migration_record[0], _now(), migration_record[1]))
             conn.commit()
         except Exception:
             conn.rollback()
@@ -2508,6 +2508,12 @@ class SQLiteStore:
                         "source_frame_aliases": list(detection.get("source_frame_aliases") or []),
                         "consensus_frame_count": int(detection.get("consensus_frame_count") or 0),
                         "consensus_promoted": bool(detection.get("consensus_promoted", False)),
+                        "t_max_c": detection.get("t_max_c"),
+                        "t_hot_statistic_c": detection.get("t_hot_statistic_c"),
+                        "t_ref_c": detection.get("t_ref_c"),
+                        "delta_t_c": detection.get("delta_t_c"),
+                        "measurement_state": detection.get("measurement_state"),
+                        "measurement_quality": detection.get("measurement_quality"),
                         "source_type": asset.get("source_type"),
                         "coordinate_space": asset.get("coordinate_space"),
                         "registration_method": asset.get("registration_method"),
@@ -3419,6 +3425,12 @@ class SQLiteStore:
                 "source_frame_aliases": measurement.get("source_frame_aliases", []),
                 "consensus_frame_count": int(measurement.get("consensus_frame_count", 0) or 0),
                 "consensus_promoted": bool(measurement.get("consensus_promoted", False)),
+                "t_max_c": measurement.get("t_max_c"),
+                "t_hot_statistic_c": measurement.get("t_hot_statistic_c"),
+                "t_ref_c": measurement.get("t_ref_c"),
+                "delta_t_c": measurement.get("delta_t_c"),
+                "measurement_state": measurement.get("measurement_state"),
+                "measurement_quality": measurement.get("measurement_quality"),
                 "notes": row["notes"], "review_status": row["review_status"],
                 "created_at": row["created_at"], "retired_at": row["retired_at"],
                 "excluded_at": row["excluded_at"], "excluded": row["excluded_at"] is not None,

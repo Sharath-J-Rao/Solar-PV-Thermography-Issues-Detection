@@ -364,7 +364,10 @@ def cleanup_managed_artifacts(
                         continue
                     try:
                         with open_regular_file_verified(ownership_marker) as marker_stream:
-                            if marker_stream.read(80) != b"SolarPV completed browser-folder upload v1\\n":
+                            if marker_stream.read(80) not in (
+                                b"SolarPV completed browser-folder upload v1\n",
+                                b"SolarPV completed browser-folder upload v1\\n",
+                            ):
                                 continue
                     except OSError:
                         continue

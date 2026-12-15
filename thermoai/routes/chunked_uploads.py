@@ -1076,14 +1076,14 @@ def build_router(upload_root: str | Path) -> APIRouter:
                     if not marker.exists():
                         try:
                             with marker.open("xb") as marker_stream:
-                                marker_stream.write(b"SolarPV completed browser-folder upload v1\\n")
+                                marker_stream.write(b"SolarPV completed browser-folder upload v1\n")
                                 marker_stream.flush()
                                 os.fsync(marker_stream.fileno())
                         except FileExistsError:
                             pass
                     try:
                         with open_regular_file_verified(marker) as marker_stream:
-                            marker_valid = marker_stream.read(80) == b"SolarPV completed browser-folder upload v1\\n"
+                            marker_valid = marker_stream.read(80) == b"SolarPV completed browser-folder upload v1\n"
                     except OSError as exc:
                         raise HTTPException(status_code=409, detail="Could not verify completed folder ownership.") from exc
                     if not marker_valid:

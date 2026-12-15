@@ -1529,12 +1529,18 @@ async function fetchWithHostedAuth(path, opts = {}, allowPrompt = true) {
 // have a token in sessionStorage yet, and fetchWithHostedAuth prompts/retries on 401.
 async function loadProtectedImage(image, path, signal) {
   try {
+    if (image._protectedBlobUrl) {
+      URL.revokeObjectURL(image._protectedBlobUrl);
+      image._protectedBlobUrl = null;
+    }
     const response = await fetchWithHostedAuth(path, {signal});
     if (!response.ok) throw new Error('Image request failed (' + response.status + ')');
     const blob = await response.blob();
     if (signal?.aborted) return;
     const url = URL.createObjectURL(blob);
+    image._protectedBlobUrl = url;
     const release = () => {
+      if (image._protectedBlobUrl === url) image._protectedBlobUrl = null;
       URL.revokeObjectURL(url);
       image.removeEventListener('load', release);
       image.removeEventListener('error', release);
@@ -1586,11 +1592,87 @@ async function api(path, opts) {
 function waitForJobEvents(jobId, onUpdate) {
   // Prefer durable server-sent events; callers retain the existing status-poll fallback.
   return new Promise((resolve, reject) => {
-    if (!window.EventSource) { reject(new Error('This browser does not support EventSource.')); return; }
-    if (hostedApiToken) { reject(new Error('Hosted event streams use authenticated status polling.')); return; }
-    const source = new EventSource('/api/v1/jobs/' + encodeURIComponent(jobId) + '/events/stream');
-    let watchdog = null, settled = false;
     const terminal = new Set(['completed', 'failed', 'cancelled', 'interrupted']);
+    const streamUrl = '/api/v1/jobs/' + encodeURIComponent(jobId) + '/events/stream';
+    if (hostedApiToken) {
+      const controller = new AbortController();
+      let watchdog = null, settled = false;
+      const finish = (error, result) => {
+        if (settled) return;
+        settled = true;
+        if (watchdog) clearTimeout(watchdog);
+        controller.abort();
+        error ? reject(error) : resolve(result);
+      };
+      const armWatchdog = () => {
+        if (watchdog) clearTimeout(watchdog);
+        watchdog = setTimeout(() => finish(new Error('No job events received; falling back to status polling.')), 45000);
+      };
+      const handle = (item) => {
+        armWatchdog();
+        try { if (onUpdate) onUpdate(item); } catch (error) { console.debug('Job event UI update:', error.message); }
+        if (terminal.has(String(item.status || '').toLowerCase())) finish(null, item);
+      };
+      const dispatchEvent = (eventName, dataText) => {
+        if (eventName === 'heartbeat') { armWatchdog(); return; }
+        if (!dataText) return;
+        if (eventName === 'snapshot') {
+          try { handle(JSON.parse(dataText)); }
+          catch (error) { finish(new Error('Invalid job snapshot from the server: ' + error.message)); }
+        } else if (eventName === 'job') {
+          try {
+            const record = JSON.parse(dataText);
+            handle({job_id: jobId, status: record.status, phase: record.phase, message: record.message,
+              progress: record.payload && record.payload.progress ? record.payload.progress : {},
+              error: record.payload && record.payload.error ? record.payload.error : null});
+          } catch (error) { finish(new Error('Invalid job event from the server: ' + error.message)); }
+        }
+      };
+      armWatchdog();
+      fetchWithHostedAuth(streamUrl, {headers: {'Accept': 'text/event-stream'}, signal: controller.signal})
+        .then(async response => {
+          if (!response.ok || !response.body) {
+            throw new Error('The job event stream is unavailable (' + response.status + ').');
+          }
+          armWatchdog();
+          const reader = response.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = '';
+          let currentEvent = 'message';
+          let dataLines = [];
+          while (!settled) {
+            const {value, done} = await reader.read();
+            if (done) break;
+            armWatchdog();
+            buffer += decoder.decode(value, {stream: true});
+            const lines = buffer.split(/\r?\n/);
+            buffer = lines.pop() || '';
+            for (const line of lines) {
+              if (!line) {
+                if (dataLines.length || currentEvent === 'heartbeat') {
+                  dispatchEvent(currentEvent, dataLines.join('\n'));
+                }
+                currentEvent = 'message';
+                dataLines = [];
+              } else if (line.startsWith(':')) {
+                armWatchdog();
+              } else if (line.startsWith('event:')) {
+                currentEvent = line.slice(6).trim() || 'message';
+              } else if (line.startsWith('data:')) {
+                dataLines.push(line.slice(5).replace(/^ /, ''));
+              }
+            }
+          }
+          if (!settled) finish(new Error('The job event stream closed unexpectedly.'));
+        })
+        .catch(error => {
+          if (!settled) finish(error instanceof Error ? error : new Error(String(error)));
+        });
+      return;
+    }
+    if (!window.EventSource) { reject(new Error('This browser does not support EventSource.')); return; }
+    const source = new EventSource(streamUrl);
+    let watchdog = null, settled = false;
     const finish = (error, result) => {
       if (settled) return;
       settled = true;

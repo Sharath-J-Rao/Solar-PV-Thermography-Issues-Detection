@@ -111,16 +111,24 @@ def enqueue(home: Path, job_id: str, result: dict[str, Any], *, manual: bool = F
     from .export import build_inference_geojson
     primary = [a for a in result.get("assets", []) if not a.get("detail_only")]
     assets = [a for a in primary if a.get("coordinate_space") == "georeferenced"]
-    if not assets or len(assets) != len(primary) or result.get("error") or any(a.get("error") or a.get("failed_tile_count") for a in primary):
-        raise ValueError("Only complete georeferenced inference results can be emailed.")
-    collection = build_inference_geojson(assets)
-    expected = sum(len(a.get("detections") or []) for a in assets)
-    if collection.get("type") != "FeatureCollection" or len(collection.get("features", [])) != expected:
-        raise ValueError("GeoJSON feature count does not match inference detections.")
-    payload = json.dumps(collection, allow_nan=False, ensure_ascii=False).encode("utf-8")
     limit = min(20, max(1, int(os.getenv("SOLARPV_EMAIL_MAX_MIB", "10")))) * 1024 * 1024
-    if len(payload) > limit:
-        raise ValueError("GeoJSON exceeds the configured email attachment limit.")
+    if assets and len(assets) == len(primary) and not result.get("error") and not any(a.get("error") or a.get("failed_tile_count") for a in primary):
+        collection = build_inference_geojson(assets)
+        expected = sum(len(a.get("detections") or []) for a in assets)
+        if collection.get("type") != "FeatureCollection" or len(collection.get("features", [])) != expected:
+            raise ValueError("GeoJSON feature count does not match inference detections.")
+        payload = json.dumps(collection, allow_nan=False, ensure_ascii=False).encode("utf-8")
+        if len(payload) > limit:
+            raise ValueError("GeoJSON exceeds the configured email attachment limit.")
+    elif primary and not result.get("error") and not any(a.get("error") for a in primary) and result.get("image_zip_path"):
+        zip_path = Path(str(result["image_zip_path"]))
+        if not zip_path.is_file():
+            raise ValueError("Option 3 annotated images ZIP is missing.")
+        payload = zip_path.read_bytes()
+        if len(payload) > limit:
+            raise ValueError("Images ZIP exceeds the configured email attachment limit.")
+    else:
+        raise ValueError("Only complete georeferenced inference results can be emailed.")
     key = uuid.uuid4().hex if manual else "auto-" + job_id
     with connect(home) as db:
         db.execute("INSERT OR IGNORE INTO deliveries(id,job_id,payload,state,next_at) VALUES(?,?,?,'queued',?)", (key, job_id, payload, time.time()))
@@ -252,11 +260,33 @@ class PartialDeliveryError(UncertainDeliveryError):
 
 
 def send(payload: bytes | None, job_id: str, key: str, *, home: Path | None = None) -> None:
-    mode = provider(home)
-    if not configured(home):
+    stored_cfg = load_email_config(home)
+
+    def _local_cfg(name: str, default: str = "") -> str:
+        env_val = os.getenv(name)
+        if env_val is not None and env_val != "":
+            return env_val
+        val = stored_cfg.get(name)
+        return val if val not in (None, "") else default
+
+    mode = _local_cfg("SOLARPV_EMAIL_PROVIDER", "smtp").strip().lower()
+    if mode not in {"smtp", "gmail", "outlook", "sendgrid"}:
+        mode = "smtp"
+    to_raw = _local_cfg("SOLARPV_EMAIL_TO")
+    to = [item.strip() for item in to_raw.replace(";", ",").split(",") if item.strip()]
+    if _local_cfg("SOLARPV_EMAIL_ENABLED", "0") != "1" or not to:
         raise ValueError("Email provider is not configured")
-    sender = _cfg("SOLARPV_EMAIL_FROM", home) or _cfg("SOLARPV_SMTP_USER", home)
-    to, cc, bcc = (recipients("SOLARPV_EMAIL_" + field, home) for field in ("TO", "CC", "BCC"))
+    if mode == "sendgrid":
+        if not _local_cfg("SOLARPV_EMAIL_API_KEY") or not _local_cfg("SOLARPV_EMAIL_FROM"):
+            raise ValueError("Email provider is not configured")
+    elif not _local_cfg("SOLARPV_SMTP_USER") or not (_local_cfg("SOLARPV_SMTP_PASSWORD") or _local_cfg("SOLARPV_GMAIL_REFRESH_TOKEN")):
+        raise ValueError("Email provider is not configured")
+    elif mode == "smtp" and not _local_cfg("SOLARPV_SMTP_HOST"):
+        raise ValueError("Email provider is not configured")
+
+    sender = _local_cfg("SOLARPV_EMAIL_FROM") or _local_cfg("SOLARPV_SMTP_USER")
+    cc = [item.strip() for item in _local_cfg("SOLARPV_EMAIL_CC").replace(";", ",").split(",") if item.strip()]
+    bcc = [item.strip() for item in _local_cfg("SOLARPV_EMAIL_BCC").replace(";", ",").split(",") if item.strip()]
     subject = "SolarPV inference failed" if payload == b"" else ("SolarPV detection result" if payload is not None else "SolarPV test email")
     body = f"SolarPV job: {job_id}. " + ("Inference failed. Inspect job status in SolarPV." if payload == b"" else "Automated detections require review.")
     if mode == "sendgrid":
@@ -267,10 +297,14 @@ def send(payload: bytes | None, job_id: str, key: str, *, home: Path | None = No
         data = {"personalizations": [personal], "from": {"email": sender},
                 "subject": subject, "content": [{"type": "text/plain", "value": body}]}
         if payload:
-            data["attachments"] = [{"content": base64.b64encode(payload).decode("ascii"),
-                                    "type": "application/geo+json", "filename": "detections.geojson"}]
+            is_zip = payload[:4] == b"PK\x03\x04"
+            data["attachments"] = [{
+                "content": base64.b64encode(payload).decode("ascii"),
+                "type": "application/zip" if is_zip else "application/geo+json",
+                "filename": "detections_images.zip" if is_zip else "detections.geojson",
+            }]
         request = urllib.request.Request("https://api.sendgrid.com/v3/mail/send",
-            data=json.dumps(data).encode("utf-8"), headers={"Authorization": "Bearer " + _cfg("SOLARPV_EMAIL_API_KEY", home),
+            data=json.dumps(data).encode("utf-8"), headers={"Authorization": "Bearer " + _local_cfg("SOLARPV_EMAIL_API_KEY"),
             "Content-Type": "application/json"}, method="POST")
         # Reject redirects so the provider credential cannot be forwarded.
         class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -287,9 +321,9 @@ def send(payload: bytes | None, job_id: str, key: str, *, home: Path | None = No
         except OSError as exc:
             raise UncertainDeliveryError("Provider outcome unknown") from exc
         return
-    host = {"gmail": "smtp.gmail.com", "outlook": "smtp.office365.com"}.get(mode) or _cfg("SOLARPV_SMTP_HOST", home)
-    port = int(_cfg("SOLARPV_SMTP_PORT", home, "465" if mode == "gmail" else "587"))
-    security = _cfg("SOLARPV_SMTP_SECURITY", home, "ssl" if port == 465 else "starttls").lower()
+    host = {"gmail": "smtp.gmail.com", "outlook": "smtp.office365.com"}.get(mode) or _local_cfg("SOLARPV_SMTP_HOST")
+    port = int(_local_cfg("SOLARPV_SMTP_PORT", "465" if mode == "gmail" else "587"))
+    security = _local_cfg("SOLARPV_SMTP_SECURITY", "ssl" if port == 465 else "starttls").lower()
     if security not in {"ssl", "starttls"} or not 1 <= port <= 65535:
         raise ValueError("SMTP requires TLS and a valid port")
     msg = EmailMessage()
@@ -299,7 +333,13 @@ def send(payload: bytes | None, job_id: str, key: str, *, home: Path | None = No
     msg["Message-ID"] = f"<{key}@solarpv.local>"
     msg.set_content(body)
     if payload:
-        msg.add_attachment(payload, maintype="application", subtype="geo+json", filename="detections.geojson")
+        is_zip = payload[:4] == b"PK\x03\x04"
+        msg.add_attachment(
+            payload,
+            maintype="application",
+            subtype="zip" if is_zip else "geo+json",
+            filename="detections_images.zip" if is_zip else "detections.geojson",
+        )
     context = ssl.create_default_context()
     smtp = smtplib.SMTP_SSL(host, port, timeout=20, context=context) if security == "ssl" else smtplib.SMTP(host, port, timeout=20)
     try:
@@ -307,11 +347,11 @@ def send(payload: bytes | None, job_id: str, key: str, *, home: Path | None = No
             smtp.starttls(context=context)
         if mode == "gmail" and gmail_oauth_configured(home):
             token = gmail_access_token(home)
-            user = _cfg("SOLARPV_SMTP_USER", home)
+            user = _local_cfg("SOLARPV_SMTP_USER")
             smtp.auth("XOAUTH2", lambda challenge=None: f"user={user}\x01auth=Bearer {token}\x01\x01" if challenge is None else "")
         else:
-            password = _cfg("SOLARPV_SMTP_PASSWORD", home)
-            smtp.login(_cfg("SOLARPV_SMTP_USER", home), password.replace(" ", "") if mode == "gmail" else password)
+            password = _local_cfg("SOLARPV_SMTP_PASSWORD")
+            smtp.login(_local_cfg("SOLARPV_SMTP_USER"), password.replace(" ", "") if mode == "gmail" else password)
         try:
             refused = smtp.send_message(msg, to_addrs=list(dict.fromkeys(to + cc + bcc)))
         except (OSError, smtplib.SMTPServerDisconnected) as exc:
