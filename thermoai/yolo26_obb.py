@@ -149,16 +149,20 @@ def _apply_head_se_pre_hook(module: Any, args: tuple[Any, ...]) -> tuple[Any, ..
     return (enhanced, *args[1:])
 
 
-def attach_se_attention(yolo_model: Any, *, reduction: int = 16) -> bool:
-    """Attach optional residual SE channel attention to the YOLO26-OBB head inputs."""
+def attach_se_attention_to_nn_model(inner: Any, *, reduction: int = 16) -> bool:
+    """Attach (or re-register) optional residual SE channel attention on an inner YOLO OBB module."""
     import torch.nn as nn
 
-    inner = getattr(yolo_model, "model", None)
     layers = getattr(inner, "model", None)
     if not layers:
         return False
     head = layers[-1]
     if hasattr(head, "se_blocks"):
+        hooks = getattr(head, "_forward_pre_hooks", None)
+        if not hooks:
+            head.register_forward_pre_hook(_apply_head_se_pre_hook)
+        if isinstance(getattr(inner, "yaml", None), dict):
+            inner.yaml["se_attention"] = True
         return True
     cv3 = getattr(head, "cv3", None)
     if not cv3:
@@ -175,7 +179,15 @@ def attach_se_attention(yolo_model: Any, *, reduction: int = 16) -> bool:
         device = "cpu"
     head.se_blocks = nn.ModuleList([SEChannelAttention(ch, reduction=reduction) for ch in channels_list]).to(device)
     head.register_forward_pre_hook(_apply_head_se_pre_hook)
+    if isinstance(getattr(inner, "yaml", None), dict):
+        inner.yaml["se_attention"] = True
     return True
+
+
+def attach_se_attention(yolo_model: Any, *, reduction: int = 16) -> bool:
+    """Attach optional residual SE channel attention to the YOLO26-OBB head inputs."""
+    inner = getattr(yolo_model, "model", None)
+    return attach_se_attention_to_nn_model(inner, reduction=reduction) if inner is not None else False
 
 
 @dataclass(frozen=True)
@@ -382,7 +394,9 @@ class YOLO26OBBAdapter:
             self.model.model.names = {
                 idx: info["name"] for idx, info in self.class_map.model_by_index.items()
             }
-        if self.config.se_attention:
+        layers = getattr(getattr(self.model, "model", None), "model", None)
+        inner_head = getattr(layers[-1], "se_blocks", None) if hasattr(layers, "__getitem__") and len(layers) > 0 else None
+        if self.config.se_attention or inner_head is not None:
             attach_se_attention(self.model)
         if getattr(self.model, "model", None) is not None:
             self.model.model._nwd_loss_weight = 0.25 if self.config.nwd_loss else 0.0
@@ -520,7 +534,10 @@ class YOLO26OBBAdapter:
         kwargs["imgsz"] = list(self.config.imgsz)
         # Always use the app's folder-mask-aware trainer. A stock trainer would silently
         # interpret every unlabelled class as absent and invalidate partial supervision.
-        from .folder_supervision import get_folder_supervision_trainer
+        from contextlib import nullcontext
+        from . import folder_supervision as _fs
+        get_folder_supervision_trainer = _fs.get_folder_supervision_trainer
+        active_training_model_options = getattr(_fs, "active_training_model_options", None)
         cancel_path = Path(cancel_file).expanduser().resolve() if cancel_file else None
         pause_path = Path(pause_file).expanduser().resolve() if pause_file else None
         callbacks = []
@@ -588,7 +605,17 @@ class YOLO26OBBAdapter:
                     register_callback(event, callback)
             elif cancel_path is not None or pause_path is not None or on_pause_state is not None:
                 raise YOLO26OBBError("Training model does not support control callbacks")
-            return self.model.train(trainer=get_folder_supervision_trainer(), **kwargs)
+            ctx_mgr = (
+                active_training_model_options(
+                    se_attention=self.config.se_attention,
+                    nwd_loss=self.config.nwd_loss,
+                    incomplete_label_ignore=self.config.incomplete_label_ignore,
+                )
+                if callable(active_training_model_options)
+                else nullcontext()
+            )
+            with ctx_mgr:
+                return self.model.train(trainer=get_folder_supervision_trainer(), **kwargs)
         finally:
             callback_registry = getattr(self.model, "callbacks", None)
             if isinstance(callback_registry, dict):

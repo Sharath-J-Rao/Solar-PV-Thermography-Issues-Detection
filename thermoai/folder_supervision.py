@@ -3,8 +3,33 @@ from __future__ import annotations
 
 import copy
 import random
+import threading
+import weakref
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+
+_TRAIN_MODEL_OPTIONS_LOCAL = threading.local()
+
+
+@contextmanager
+def active_training_model_options(
+    *,
+    se_attention: bool = False,
+    nwd_loss: bool = False,
+    incomplete_label_ignore: bool = False,
+):
+    """Bind optional training-time model flags for FolderMaskOBBTrainer.get_model()."""
+    prev = getattr(_TRAIN_MODEL_OPTIONS_LOCAL, "options", None)
+    _TRAIN_MODEL_OPTIONS_LOCAL.options = {
+        "se_attention": bool(se_attention),
+        "nwd_loss": bool(nwd_loss),
+        "incomplete_label_ignore": bool(incomplete_label_ignore),
+    }
+    try:
+        yield
+    finally:
+        _TRAIN_MODEL_OPTIONS_LOCAL.options = prev
 
 from .config import canonical_class_entries
 from .filesystem import normalized_path_key as _path_key
@@ -60,11 +85,16 @@ class _MaskAwareBCE:
         raw = F.binary_cross_entropy_with_logits(prediction, target, reduction="none")
         mask = known[:, None, :].to(device=raw.device, dtype=raw.dtype)
         if getattr(self.criterion, "_incomplete_label_ignore", False):
-            with torch.no_grad():
-                prob = prediction.detach().sigmoid()
-                has_pos = (target.amax(dim=(1, 2)) > 0.0)[:, None, None]
-                ignore_unmarked = (target <= 0.0) & (prob >= 0.65) & has_pos
-            mask = mask * (~ignore_unmarked).to(dtype=raw.dtype)
+            model_ref = getattr(self.criterion, "_model_ref", None)
+            live_model = model_ref() if callable(model_ref) else None
+            cur_epoch = int(getattr(live_model, "_current_epoch", 0) or 0) if live_model is not None else 0
+            warmup_epochs = int(getattr(self.criterion, "_incomplete_label_warmup_epochs", 15) or 15)
+            if cur_epoch >= warmup_epochs:
+                with torch.no_grad():
+                    prob = prediction.detach().sigmoid()
+                    has_pos = (target.amax(dim=(1, 2)) > 0.0)[:, None, None]
+                    ignore_unmarked = (target <= 0.0) & (prob >= 0.65) & has_pos
+                mask = mask * (~ignore_unmarked).to(dtype=raw.dtype)
         return raw * mask
 
 
@@ -88,26 +118,60 @@ class _NWDProbIoUBboxLoss(RotatedBboxLoss):
         imgsz: torch.Tensor,
         stride: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        loss_iou, loss_dfl = super().forward(
-            pred_dist, pred_bboxes, anchor_points, target_bboxes,
-            target_scores, target_scores_sum, fg_mask, imgsz, stride,
-        )
-        if self.nwd_weight <= 0.0 or not torch.any(fg_mask):
-            return loss_iou, loss_dfl
         weight = target_scores[fg_mask].sum(-1, keepdim=True)
         iou = probiou(pred_bboxes[fg_mask], target_bboxes[fg_mask], floor=self.floor)
-        fg_stride = stride[fg_mask]
-        p_px = pred_bboxes[fg_mask][..., :4] * fg_stride
-        t_px = target_bboxes[fg_mask][..., :4] * fg_stride
-        w2_sq = (
-            (p_px[..., 0] - t_px[..., 0]).pow(2)
-            + (p_px[..., 1] - t_px[..., 1]).pow(2)
-            + 0.25 * ((p_px[..., 2] - t_px[..., 2]).pow(2) + (p_px[..., 3] - t_px[..., 3]).pow(2))
-        )
-        nwd = torch.exp(-torch.sqrt(w2_sq.clamp_min(0.0) + 1e-7) / self.nwd_constant).unsqueeze(-1)
-        blended = (1.0 - self.nwd_weight) * iou + self.nwd_weight * nwd
-        blended_loss_iou = ((1.0 - blended) * weight).sum() / target_scores_sum
-        return blended_loss_iou, loss_dfl
+        if self.nwd_weight > 0.0 and torch.any(fg_mask):
+            fg_stride = stride[fg_mask]
+            p_rbox = pred_bboxes[fg_mask]
+            t_rbox = target_bboxes[fg_mask]
+            p_xywh = p_rbox[..., :4] * fg_stride
+            t_xywh = t_rbox[..., :4] * fg_stride
+            p_cos, p_sin = torch.cos(p_rbox[..., 4]), torch.sin(p_rbox[..., 4])
+            t_cos, t_sin = torch.cos(t_rbox[..., 4]), torch.sin(t_rbox[..., 4])
+            pw2 = 0.25 * p_xywh[..., 2].pow(2)
+            ph2 = 0.25 * p_xywh[..., 3].pow(2)
+            tw2 = 0.25 * t_xywh[..., 2].pow(2)
+            th2 = 0.25 * t_xywh[..., 3].pow(2)
+            ap = pw2 * p_cos.pow(2) + ph2 * p_sin.pow(2)
+            bp = pw2 * p_sin.pow(2) + ph2 * p_cos.pow(2)
+            cp = (pw2 - ph2) * p_sin * p_cos
+            at = tw2 * t_cos.pow(2) + th2 * t_sin.pow(2)
+            bt = tw2 * t_sin.pow(2) + th2 * t_cos.pow(2)
+            ct = (tw2 - th2) * t_sin * t_cos
+            tr_prod = ap * at + bp * bt + 2.0 * cp * ct
+            det_prod = (pw2 * ph2) * (tw2 * th2)
+            tr_sqrt = torch.sqrt((tr_prod + 2.0 * torch.sqrt(det_prod.clamp_min(0.0))).clamp_min(0.0))
+            w2_sq = (
+                (p_xywh[..., 0] - t_xywh[..., 0]).pow(2)
+                + (p_xywh[..., 1] - t_xywh[..., 1]).pow(2)
+                + (ap + bp + at + bt - 2.0 * tr_sqrt).clamp_min(0.0)
+            )
+            nwd = torch.exp(-torch.sqrt(w2_sq + 1e-7) / self.nwd_constant).unsqueeze(-1)
+            blended = (1.0 - self.nwd_weight) * iou + self.nwd_weight * nwd
+            loss_iou = ((1.0 - blended) * weight).sum() / target_scores_sum
+        else:
+            loss_iou = ((1.0 - iou) * weight).sum() / target_scores_sum
+
+        if self.dfl_loss:
+            target_ltrb = rbox2dist(
+                target_bboxes[..., :4], anchor_points, target_bboxes[..., 4:5], reg_max=self.dfl_loss.reg_max - 1
+            )
+            loss_dfl = self.dfl_loss(pred_dist[fg_mask].view(-1, self.dfl_loss.reg_max), target_ltrb[fg_mask]) * weight
+            loss_dfl = loss_dfl.sum() / target_scores_sum
+        else:
+            target_ltrb = rbox2dist(target_bboxes[..., :4], anchor_points, target_bboxes[..., 4:5])
+            target_ltrb = target_ltrb * stride
+            target_ltrb[..., 0::2].div_(imgsz[1])
+            target_ltrb[..., 1::2].div_(imgsz[0])
+            pred_dist = pred_dist * stride
+            pred_dist[..., 0::2].div_(imgsz[1])
+            pred_dist[..., 1::2].div_(imgsz[0])
+            loss_dfl = (
+                F.l1_loss(pred_dist[fg_mask], target_ltrb[fg_mask], reduction="none").mean(-1, keepdim=True) * weight
+            )
+            loss_dfl = loss_dfl.sum() / target_scores_sum
+
+        return loss_iou, loss_dfl
 
 
 class FolderMaskedOBBLoss(v8OBBLoss):
@@ -116,7 +180,9 @@ class FolderMaskedOBBLoss(v8OBBLoss):
     def __init__(self, model: torch.nn.Module, tal_topk: int = 10, tal_topk2: int | None = None):
         super().__init__(model, tal_topk=tal_topk, tal_topk2=tal_topk2)
         self._active_known_classes: torch.Tensor | None = None
+        self._model_ref = weakref.ref(model)
         self._incomplete_label_ignore = bool(getattr(model, "_incomplete_label_ignore", False))
+        self._incomplete_label_warmup_epochs = int(getattr(model, "_incomplete_label_warmup_epochs", 15) or 15)
         self.bce = _MaskAwareBCE(self)
         nwd_weight = float(getattr(model, "_nwd_loss_weight", 0.0) or 0.0)
         if nwd_weight > 0.0:
@@ -491,8 +557,23 @@ class FolderMaskOBBTrainer(OBBTrainer):
                 cfg, nc=self.data["nc"], ch=self.data["channels"], verbose=verbose and RANK == -1
             )
         )
+        opts = getattr(_TRAIN_MODEL_OPTIONS_LOCAL, "options", None) or {}
+        se_enabled = bool(opts.get("se_attention", False))
+        if not se_enabled and isinstance(getattr(model, "yaml", None), dict):
+            se_enabled = bool(model.yaml.get("se_attention", False))
+        if se_enabled:
+            from .yolo26_obb import attach_se_attention_to_nn_model
+            attach_se_attention_to_nn_model(model)
+        model._nwd_loss_weight = 0.25 if opts.get("nwd_loss", False) else 0.0
+        model._incomplete_label_ignore = bool(opts.get("incomplete_label_ignore", False))
+        total_epochs = int(getattr(self.args, "epochs", 0) or 0)
+        model._incomplete_label_warmup_epochs = min(15, max(1, total_epochs // 4)) if total_epochs > 0 else 15
+        model._current_epoch = 0
         if weights:
             model.load(weights)
+            if se_enabled or (isinstance(getattr(model, "yaml", None), dict) and model.yaml.get("se_attention")):
+                from .yolo26_obb import attach_se_attention_to_nn_model
+                attach_se_attention_to_nn_model(model)
         return model
 
     def get_validator(self):
@@ -502,6 +583,8 @@ class FolderMaskOBBTrainer(OBBTrainer):
         )
 
     def preprocess_batch(self, batch):
+        if getattr(self, "model", None) is not None:
+            self.model._current_epoch = int(getattr(self, "epoch", 0) or 0)
         batch = super().preprocess_batch(batch)
         known = batch.get("known_classes")
         if known is None:
