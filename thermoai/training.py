@@ -1471,7 +1471,7 @@ def update_replay_bank(
     rng.shuffle(shuffled_paths)
     added = 0
     for img in shuffled_paths:
-        if not img.is_file():
+        if not img.is_file() or img.suffix.lower() not in IMAGE_EXTENSIONS:
             continue
         lbl = _image_label_path(img)
         if not lbl.is_file():
@@ -1485,7 +1485,7 @@ def update_replay_bank(
             cls_lbl_dir = bank / f"class_{cls_idx:02d}" / "labels"
             cls_img_dir.mkdir(parents=True, exist_ok=True)
             cls_lbl_dir.mkdir(parents=True, exist_ok=True)
-            existing = list(cls_img_dir.iterdir())
+            existing = [p for p in cls_img_dir.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS]
             if any(p.name.startswith(f"{digest}_") for p in existing):
                 continue
             if len(existing) >= max_per_class:
@@ -1528,7 +1528,7 @@ def collect_replay_bank_yaml(
             continue
         candidates: list[Path] = []
         for img in sorted(img_dir.iterdir()):
-            if not img.is_file():
+            if not img.is_file() or img.suffix.lower() not in IMAGE_EXTENSIONS:
                 continue
             lbl = _image_label_path(img)
             if not lbl.is_file():
