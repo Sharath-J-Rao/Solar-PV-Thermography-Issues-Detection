@@ -813,24 +813,26 @@ def execute_training_job(
                                   "cancellation_requested": True, "partial_metrics_available": bool(partial_metrics)}
             _write_run_metadata(run_dir / "run_metadata.json", cancelled_metadata)
             dataset_record_path = request.dataset_parent or str(data_yaml)
-            with store.transaction():
+            with store.transaction() as connection:
                 dataset_id = store.register_dataset(
                     training_project["id"], Path(dataset_record_path).name or "Training dataset",
-                    dataset_record_path, taxonomy_profile=dataset_class_map.profile,
+                    dataset_record_path, connection=connection, taxonomy_profile=dataset_class_map.profile,
                     summary={**dataset_summary, "class_count": len(dataset_class_map.model_by_index),
                              "class_map_hash": dataset_class_map.hash, "split_strategy": split_strategy_used},
                 )
                 store.link_run_dataset(training_run_id, dataset_id, role="training",
+                                       connection=connection,
                                        metadata={"split_strategy": split_strategy_used,
                                                  "cancelled": True, "data_yaml": str(data_yaml)})
-                dataset_lineage = persist_training_dataset_lineage()
+                dataset_lineage = persist_training_dataset_lineage(connection)
                 cancelled_result = {"status": "cancelled", "run_name": run_name,
                                     "run_dir": str(run_dir.resolve()), "dataset_id": dataset_id,
                                     "partial_metrics": partial_metrics, "cache_cleanup": cache_cleanup,
                                     "dataset_lineage": dataset_lineage,
                                     "cancellation_requested": True}
                 store.update_job(training_job_id, status="cancelled", phase="cancelled",
-                                 message="Training stopped at a safe batch/epoch boundary.", result=cancelled_result)
+                                 message="Training stopped at a safe batch/epoch boundary.",
+                                 result=cancelled_result, connection=connection)
             update_training_snapshot(status="cancelled", run_name=run_name, run_dir=str(run_dir.resolve()),
                                      ended_utc=ended_utc, metrics=partial_metrics,
                                      cache_cleanup=cache_cleanup, error=None)

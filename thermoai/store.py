@@ -273,6 +273,7 @@ class SQLiteStore:
         # All in-process mutations and backup/restore maintenance share this lock.
         # SQLite still provides cross-process locking through its own transaction layer.
         self.maintenance_lock = threading.RLock()
+        self._tx_local = threading.local()
         self.initialize()
 
     def connect(self) -> sqlite3.Connection:
@@ -967,9 +968,16 @@ class SQLiteStore:
     def transaction(self) -> Iterator[sqlite3.Connection]:
         # Prevent a restore from replacing the database while an application write
         # transaction is active, and prevent new writes during the replacement.
+        # Reuse an active transaction connection on the same thread so nested
+        # store calls cannot self-deadlock on SQLite's write lock.
         import time
         with self.maintenance_lock:
+            existing = getattr(self._tx_local, "conn", None)
+            if existing is not None:
+                yield existing
+                return
             conn = self.connect()
+            self._tx_local.conn = conn
             try:
                 for attempt in range(4):
                     try:
@@ -986,6 +994,7 @@ class SQLiteStore:
                     conn.rollback()
                 raise
             finally:
+                self._tx_local.conn = None
                 conn.close()
 
     def create_project(self, name: str, settings: dict[str, Any] | None = None) -> dict[str, Any]:
