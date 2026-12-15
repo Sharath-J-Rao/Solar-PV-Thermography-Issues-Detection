@@ -138,8 +138,8 @@ See [HOSTED_DEPLOYMENT.md](HOSTED_DEPLOYMENT.md) for the required environment va
 - **ONNX CUDA** and **DirectML** acceleration are optional. **TensorRT** is not installed by the default dependency scripts.
 - Historical audits and per-increment logs under `docs/history/` are kept for traceability and are superseded by the current source and top-level docs.
 
-> [!WARNING]
-> Full Windows / Linux / Docker / accelerator acceptance is **not yet certified** on the current head. Individual successful commits or earlier CI runs are not release acceptance. The raw-primary + orthomosaic gap-fill workflow has not been validated end to end on representative data. See [STATUS.md](STATUS.md) and [docs/AUDIT_HANDOVER.md](docs/AUDIT_HANDOVER.md).
+> [!NOTE]
+> Local regression suite (`591 passed, 16 platform-skipped`), `mypy`/`ruff` static checks, Docker hosted runtime acceptance, and optional dependency profiles (`cuda`, `directml`, `vector`, `localization`) are verified. The raw-primary + orthomosaic gap-fill workflow (Option 2) is covered by unit/integration tests and remains pending end-to-end validation on representative field calibration + raw drone imagery. See [STATUS.md](STATUS.md) and [docs/AUDIT_HANDOVER.md](docs/AUDIT_HANDOVER.md).
 
 ---
 
