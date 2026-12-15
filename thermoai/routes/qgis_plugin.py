@@ -86,6 +86,7 @@ def build_qgis_plugin_router(
                 "detect": "/api/v1/plugin/detect",
                 "job_status": "/api/v1/plugin/jobs/{job_id}",
                 "job_geojson": "/api/v1/plugin/jobs/{job_id}/geojson",
+                "job_image_zip": "/api/v1/plugin/jobs/{job_id}/image-zip",
                 "asset_image": "/api/v1/plugin/jobs/{job_id}/assets/{asset_index}/image",
                 "detection_crop": "/api/v1/detect/{job_id}/detections/{detection_id}/crop",
                 "detection_review": "/api/v1/plugin/detections/{detection_id}/review",
@@ -182,6 +183,7 @@ def build_qgis_plugin_router(
             "progress": job.get("progress") or {},
             "error": job.get("error"),
             "geojson_url": f"/api/v1/plugin/jobs/{job_id}/geojson" if job.get("status") == "completed" else None,
+            "image_zip_url": f"/api/v1/plugin/jobs/{job_id}/image-zip" if job.get("status") == "completed" else None,
             "assets": assets_summary,
         }
 
@@ -224,6 +226,34 @@ def build_qgis_plugin_router(
         except ExportError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return JSONResponse(content=geojson)
+
+    @router.get("/jobs/{job_id}/image-zip")
+    def plugin_send_image_zip(job_id: str) -> FileResponse:
+        """Send the annotated image-detection ZIP archive for a completed job to QGIS."""
+        job = store.get_job(job_id)
+        if job is None or job.get("kind") != "inference":
+            raise HTTPException(status_code=404, detail="Inference job not found.")
+        if job.get("status") != "completed":
+            raise HTTPException(status_code=409, detail="Image-detection ZIP is available after inference completes.")
+        descriptor = ((job.get("result") or {}).get("image_detection_zip") or {})
+        storage_name = str(descriptor.get("storage_name") or "")
+        if not storage_name or Path(storage_name).name != storage_name:
+            raise HTTPException(status_code=404, detail="This inference job has no image-detection ZIP export.")
+        exports_root = app_home / "projects" / str(job["project_id"]) / "exports"
+        try:
+            export_path = resolve_within_root(
+                exports_root, storage_name, label="Image-detection ZIP", must_exist=True
+            )
+        except PathBoundaryError as exc:
+            raise HTTPException(status_code=404, detail="The registered image-detection ZIP is unavailable.") from exc
+        if not export_path.is_file() or export_path.suffix.lower() != ".zip":
+            raise HTTPException(status_code=404, detail="The registered image-detection ZIP is unavailable.")
+        return FileResponse(
+            export_path,
+            media_type="application/zip",
+            filename=str(descriptor.get("file_name") or f"{job_id[:8]}_images.zip"),
+            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+        )
 
     @router.get("/jobs/{job_id}/assets/{asset_index}/image")
     def plugin_send_asset_image(job_id: str, asset_index: int) -> FileResponse:
