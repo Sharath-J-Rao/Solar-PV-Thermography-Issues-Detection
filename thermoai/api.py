@@ -288,7 +288,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             # already inside a DB query without making shutdown unbounded.
             reaper_thread = getattr(live_app.state, "worker_reaper_thread", None)
             if isinstance(reaper_thread, threading.Thread) and reaper_thread.is_alive():
-                reaper_thread.join(timeout=4.0)
+                await asyncio.to_thread(reaper_thread.join, timeout=4.0)
                 if reaper_thread.is_alive():
                     logging.getLogger(__name__).warning(
                         "Worker reaper did not stop within the 4-second shutdown grace period"
@@ -299,7 +299,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             channel = getattr(live_app.state, "inference_worker_channel", None)
             try:
                 if channel is not None:
-                    channel.stop(grace_seconds=2.0)
+                    await asyncio.to_thread(channel.stop, grace_seconds=2.0)
             except Exception:
                 logging.getLogger(__name__).warning(
                     "Could not stop persistent inference worker cleanly during app shutdown", exc_info=True
@@ -826,7 +826,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             saved = {}
         fallback: dict[str, str] = {
             "active_tab": saved.get("tab", ""),
-            "weights_path": saved.get("p.weightsPath", ""),
+            "weights_path": saved.get("p.weightsPath") or saved.get("weightsPath", ""),
             "module_type": saved.get("p.moduleType", ""),
             "mode": saved.get("p.inferMode", ""),
             "asset_path": saved.get("p.assetPath", ""),
@@ -2643,8 +2643,11 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             raise HTTPException(status_code=422, detail="weights_path is required.")
         source = Path(raw_path).expanduser()
         if hosted_data_root is not None:
-            reject_linked_path_components(hosted_data_root, source, label="Uploaded model")
-            source = resolve_within_root(hosted_data_root, source, label="Uploaded model", must_exist=True)
+            try:
+                reject_linked_path_components(hosted_data_root, source, label="Uploaded model")
+                source = resolve_within_root(hosted_data_root, source, label="Uploaded model", must_exist=True)
+            except PathBoundaryError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
         suffix = source.suffix.lower()
         if is_link_or_reparse_point(source) or not source.is_file() or suffix not in {".pt", ".onnx"} or source.stat().st_size == 0:
             raise HTTPException(status_code=422, detail="Uploaded model must be a non-empty .pt or .onnx file.")

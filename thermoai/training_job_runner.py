@@ -236,9 +236,12 @@ def execute_training_job(
         linked_negatives = 0
         source_metadata: list[dict[str, Any]] = []
         review_root = (app_home / "reviewed_missed_issues" / training_project["id"]).resolve()
+        replay_cache_root = (app_home / "cache" / "datasets").resolve()
         for source_record in lineage_source_records:
             source_dir = Path(str(source_record.get("dataset") or "")).expanduser().resolve()
             source_yaml = Path(str(source_record.get("yaml") or "")).expanduser().resolve()
+            if source_dir.name.startswith("replay_") and source_dir.parent == replay_cache_root:
+                continue
             if source_record.get("reviewed_missed_issues"):
                 # Reuse the existing project-level Reviewed Missed Issues record.
                 existing = next((item for item in store.list_project_records(training_project["id"], "datasets", connection=connection)
@@ -532,9 +535,13 @@ def execute_training_job(
                 raise TrainingDataError("Prepared virtual dataset manifest has no valid source lineage list.")
             lineage_source_records = [item for item in virtual_dataset_manifest["sources"] if isinstance(item, dict)]
             review_root = (app_home / "reviewed_missed_issues" / training_project["id"]).resolve()
+            replay_cache_root = (app_home / "cache" / "datasets").resolve()
             for source_record in lineage_source_records:
                 source_dir = Path(str(source_record.get("dataset") or "")).expanduser().resolve()
                 source_yaml = Path(str(source_record.get("yaml") or "")).expanduser().resolve()
+                is_ephemeral_replay = source_dir.name.startswith("replay_") and source_dir.parent == replay_cache_root
+                if is_ephemeral_replay:
+                    continue
                 if not source_dir.is_dir() or not source_yaml.is_file():
                     raise TrainingDataError(
                         f"A source dataset referenced by the prepared manifest is missing: {source_record.get('dataset')}"
@@ -839,7 +846,7 @@ def execute_training_job(
 
                 present_classes = discover_present_classes_in_dataset(data_yaml)
                 if getattr(request, "focus_classes", None):
-                    focus_set = {int(c) for c in request.focus_classes if 0 <= int(c) <= 40}
+                    focus_set = {int(c) for c in request.focus_classes if 0 <= int(c) < len(dataset_class_names)}
                     present_classes = [c for c in present_classes if c in focus_set]
                 if not present_classes:
                     raise TrainingDataError("Sequential per-class fine-tuning found no labelled classes in the training dataset.")

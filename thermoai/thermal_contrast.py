@@ -380,7 +380,7 @@ def apply_thermal_contrast_normalization(
     if is_empty:
         return rgb
 
-    normalized_method = resolve_contrast_method(method, legacy_enabled=True)
+    normalized_method = resolve_contrast_method(method, legacy_enabled=False)
     if normalized_method == "none":
         return rgb
 

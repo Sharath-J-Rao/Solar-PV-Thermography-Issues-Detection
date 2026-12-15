@@ -201,13 +201,12 @@ class InferenceJobRunner:
         )
         # Call the module-level _asset_result_payload helper directly.
         get_module_catalog = self.get_module_catalog
-        from .module_types import module_type_warning, normalize_module_type
-        module_type = normalize_module_type(request.module_type)
-        module_warning = module_type_warning(module_type)
-
         # Only one GPU inference run at a time; avoids simultaneous model loads and VRAM spikes.
         with self.detection_run_lock:
             try:
+                from .module_types import module_type_warning, normalize_module_type
+                module_type = normalize_module_type(request.module_type)
+                module_warning = module_type_warning(module_type)
                 from .inference import InferenceCancelled
                 existing_job = store.get_job(job_id) or {}
                 persisted_owner = str((existing_job.get("progress") or {}).get("dispatch_owner") or "")
