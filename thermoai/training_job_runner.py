@@ -668,12 +668,20 @@ def execute_training_job(
                 raise YOLO26OBBError("Fine-tune is on but no Base model weights file is set")
             weights = saved["BaseModel"]
 
+        if resume_dir is None and bool(getattr(request, "thermal_aug", False)):
+            over.setdefault("hsv_h", 0.0)
+            over.setdefault("hsv_s", 0.15)
+            over.setdefault("degrees", 180.0)
+            over.setdefault("flipud", 0.5)
+
         cfg = YOLO26OBBConfig(
             device=training_device,
             variant=variant,
             imgsz=(request.imgsz_h, request.imgsz_w),
             rect=bool(saved["Rect"]),
             seed=configured_seed,
+            se_attention=bool(getattr(request, "se_attention", False)),
+            nwd_loss=bool(getattr(request, "nwd_loss", False)),
         )
         adapter = YOLO26OBBAdapter(
             cfg,

@@ -36,7 +36,9 @@ from ultralytics.data.utils import get_split_fraction
 from ultralytics.models.yolo.obb import OBBTrainer, OBBValidator
 from ultralytics.nn.tasks import E2ELoss, OBBModel
 from ultralytics.utils import LOGGER, RANK, colorstr
-from ultralytics.utils.loss import v8OBBLoss
+from ultralytics.utils.loss import RotatedBboxLoss, v8OBBLoss
+from ultralytics.utils.metrics import probiou
+from ultralytics.utils.tal import rbox2dist
 from ultralytics.utils.torch_utils import unwrap_model
 
 
@@ -59,6 +61,48 @@ class _MaskAwareBCE:
         return raw * known[:, None, :].to(device=raw.device, dtype=raw.dtype)
 
 
+class _NWDProbIoUBboxLoss(RotatedBboxLoss):
+    """Blend ProbIoU with Normalized Wasserstein Distance (NWD) for tiny rotated hotspots."""
+
+    def __init__(self, reg_max: int, *, nwd_weight: float = 0.25, nwd_constant: float = 12.8) -> None:
+        super().__init__(reg_max)
+        self.nwd_weight = max(0.0, min(0.30, float(nwd_weight)))
+        self.nwd_constant = max(1.0, float(nwd_constant))
+
+    def forward(
+        self,
+        pred_dist: torch.Tensor,
+        pred_bboxes: torch.Tensor,
+        anchor_points: torch.Tensor,
+        target_bboxes: torch.Tensor,
+        target_scores: torch.Tensor,
+        target_scores_sum: torch.Tensor,
+        fg_mask: torch.Tensor,
+        imgsz: torch.Tensor,
+        stride: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        loss_iou, loss_dfl = super().forward(
+            pred_dist, pred_bboxes, anchor_points, target_bboxes,
+            target_scores, target_scores_sum, fg_mask, imgsz, stride,
+        )
+        if self.nwd_weight <= 0.0 or not torch.any(fg_mask):
+            return loss_iou, loss_dfl
+        weight = target_scores[fg_mask].sum(-1, keepdim=True)
+        iou = probiou(pred_bboxes[fg_mask], target_bboxes[fg_mask], floor=self.floor)
+        fg_stride = stride[fg_mask]
+        p_px = pred_bboxes[fg_mask][..., :4] * fg_stride
+        t_px = target_bboxes[fg_mask][..., :4] * fg_stride
+        w2_sq = (
+            (p_px[..., 0] - t_px[..., 0]).pow(2)
+            + (p_px[..., 1] - t_px[..., 1]).pow(2)
+            + 0.25 * ((p_px[..., 2] - t_px[..., 2]).pow(2) + (p_px[..., 3] - t_px[..., 3]).pow(2))
+        )
+        nwd = torch.exp(-torch.sqrt(w2_sq.clamp_min(0.0) + 1e-7) / self.nwd_constant).unsqueeze(-1)
+        blended = (1.0 - self.nwd_weight) * iou + self.nwd_weight * nwd
+        blended_loss_iou = ((1.0 - blended) * weight).sum() / target_scores_sum
+        return blended_loss_iou, loss_dfl
+
+
 class FolderMaskedOBBLoss(v8OBBLoss):
     """Pinned v8OBBLoss with class-selective BCE for both YOLO26 E2E branches."""
 
@@ -66,6 +110,10 @@ class FolderMaskedOBBLoss(v8OBBLoss):
         super().__init__(model, tal_topk=tal_topk, tal_topk2=tal_topk2)
         self._active_known_classes: torch.Tensor | None = None
         self.bce = _MaskAwareBCE(self)
+        nwd_weight = float(getattr(model, "_nwd_loss_weight", 0.0) or 0.0)
+        if nwd_weight > 0.0:
+            reg_max = getattr(getattr(self, "bbox_loss", None), "reg_max", 1)
+            self.bbox_loss = _NWDProbIoUBboxLoss(reg_max, nwd_weight=nwd_weight).to(self.device)
 
     def loss(self, preds: dict[str, torch.Tensor], batch: dict[str, torch.Tensor]):
         known = batch.get("known_classes")

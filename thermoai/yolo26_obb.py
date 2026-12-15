@@ -101,6 +101,80 @@ class YOLO26OBBConfig:
     max_det: int = 1000
     seed: int = 42
     device: str | int = "cpu"
+    se_attention: bool = False
+    nwd_loss: bool = False
+
+
+try:
+    import torch as _torch
+    import torch.nn as _nn
+    _SEModuleBase: type[Any] = _nn.Module
+except ImportError:  # pragma: no cover - lightweight import fallback without torch
+    _torch = None  # type: ignore[assignment]
+    _nn = None  # type: ignore[assignment]
+    _SEModuleBase = object
+
+
+class SEChannelAttention(_SEModuleBase):  # type: ignore[misc]
+    """Residual Squeeze-and-Excitation channel attention for thermal feature maps."""
+
+    def __init__(self, channels: int, reduction: int = 16) -> None:
+        if _torch is None or _nn is None:
+            raise YOLO26OBBError("PyTorch is required to instantiate SEChannelAttention.")
+        super().__init__()
+        reduced = max(4, int(channels) // max(1, int(reduction)))
+        self.fc = _nn.Sequential(
+            _nn.AdaptiveAvgPool2d(1),
+            _nn.Conv2d(int(channels), reduced, 1, bias=True),
+            _nn.SiLU(inplace=True),
+            _nn.Conv2d(reduced, int(channels), 1, bias=True),
+            _nn.Sigmoid(),
+        )
+        # Zero-initialized residual gate preserves pretrained YOLO26-OBB weights at epoch 0.
+        self.alpha = _nn.Parameter(_torch.zeros(1))
+
+    def forward(self, x: Any) -> Any:
+        return x * (1.0 + self.alpha * (2.0 * self.fc(x) - 1.0))
+
+
+def _apply_head_se_pre_hook(module: Any, args: tuple[Any, ...]) -> tuple[Any, ...] | None:
+    se_blocks = getattr(module, "se_blocks", None)
+    if se_blocks is None or not args:
+        return None
+    feats = args[0]
+    if not isinstance(feats, (list, tuple)) or len(feats) != len(se_blocks):
+        return None
+    enhanced = [se(xi) for se, xi in zip(se_blocks, feats)]
+    return (enhanced, *args[1:])
+
+
+def attach_se_attention(yolo_model: Any, *, reduction: int = 16) -> bool:
+    """Attach optional residual SE channel attention to the YOLO26-OBB head inputs."""
+    import torch.nn as nn
+
+    inner = getattr(yolo_model, "model", None)
+    layers = getattr(inner, "model", None)
+    if not layers:
+        return False
+    head = layers[-1]
+    if hasattr(head, "se_blocks"):
+        return True
+    cv3 = getattr(head, "cv3", None)
+    if not cv3:
+        return False
+    channels_list: list[int] = []
+    for branch in cv3:
+        in_ch = next((m.in_channels for m in branch.modules() if isinstance(m, nn.Conv2d)), None)
+        if not isinstance(in_ch, int) or in_ch <= 0:
+            return False
+        channels_list.append(in_ch)
+    try:
+        device = next(head.parameters()).device
+    except StopIteration:
+        device = "cpu"
+    head.se_blocks = nn.ModuleList([SEChannelAttention(ch, reduction=reduction) for ch in channels_list]).to(device)
+    head.register_forward_pre_hook(_apply_head_se_pre_hook)
+    return True
 
 
 @dataclass(frozen=True)
@@ -295,6 +369,10 @@ class YOLO26OBBAdapter:
             self.model.model.names = {
                 idx: info["name"] for idx, info in self.class_map.model_by_index.items()
             }
+        if self.config.se_attention:
+            attach_se_attention(self.model)
+        if getattr(self.model, "model", None) is not None:
+            self.model.model._nwd_loss_weight = 0.25 if self.config.nwd_loss else 0.0
         return self.model
 
     def predict_batch(

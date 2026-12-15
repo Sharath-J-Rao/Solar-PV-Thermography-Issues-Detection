@@ -22,6 +22,9 @@ class TrainRequest(BaseModel):
     focus_classes: list[int] | None = None
     focus_replay_fraction: float = Field(default=0.15, ge=0.0, le=0.5)
     sequential_class_finetuning: bool = False
+    se_attention: bool = False
+    nwd_loss: bool = False
+    thermal_aug: bool = False
     include_reviewed_missed_issues: bool = False
     variant: str | None = None
     epochs: int | None = Field(default=None, ge=1, le=2000)
