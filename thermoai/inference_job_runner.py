@@ -410,6 +410,8 @@ class InferenceJobRunner:
                                     raw_batch_size=raw_batch_size,
                                     raw_workers=raw_workers, tile_batch_size=tile_batch_size,
                                     thermal_contrast_normalization=bool(request.thermal_contrast_normalization),
+                                    thermal_contrast_method=str(getattr(request, "thermal_contrast_method", "none") or "none"),
+                                    thermal_contrast_tables_only=bool(getattr(request, "thermal_contrast_tables_only", False)),
                                     tile_raw_images=bool(request.tile_raw_images)),
                     progress_callback=report_progress,
                     batch_detector_fn=predict_batch_for_module,

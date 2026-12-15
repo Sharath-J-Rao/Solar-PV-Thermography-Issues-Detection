@@ -25,7 +25,7 @@ from .filesystem import is_link_or_reparse_point, reject_linked_path_components,
 from .georeference import write_png_georeference
 from .ingest import IngestError, inspect_asset
 from .inference import _open_asset_window_reader, _pad_tile, _to_rgb_uint8
-from .thermal_contrast import active_profile_name, apply_thermal_contrast_normalization
+from .thermal_contrast import active_profile_name, apply_thermal_contrast_normalization, resolve_contrast_method
 from .tiling import make_tile_windows
 from .module_types import MODULE_TYPE_EXCLUDED_CLASS_NAMES, module_type_folder_name, normalize_module_type
 from .defect_stitching import build_parent_defect_groups
@@ -148,6 +148,8 @@ def _build_dataset_from_geojson_impl(
     include_background_tiles: bool = False,
     map_selected_classes_to_hotspot: bool = False,
     thermal_contrast_normalization: bool = False,
+    thermal_contrast_method: str = "none",
+    thermal_contrast_tables_only: bool = False,
     module_type: str = "other",
     cancel_check: Callable[[], None] | None = None,
     progress_callback: Callable[[str, int, int], None] | None = None,
@@ -429,7 +431,23 @@ def _build_dataset_from_geojson_impl(
     all_feature_ids = {item[3] for item in feature_polygons}
     # Reuse the inference reader so every tile uses one asset-wide display range.
     # It also applies embedded palettes and handles one/two/three/four-band inputs consistently.
+    effective_contrast_method = resolve_contrast_method(
+        thermal_contrast_method,
+        legacy_enabled=thermal_contrast_normalization,
+    )
+    normalized_orthomosaic_rgb = None
     with _open_asset_window_reader(tif_path, info) as (read_window, value_range):
+        if effective_contrast_method != "none" and info.kind == "raster" and (width * height) <= 120_000_000:
+            full_raw, full_valid = read_window(0, 0, width, height)
+            full_rgb = _to_rgb_uint8(full_raw, full_valid, value_range=value_range, channel_first=True)
+            del full_raw
+            normalized_orthomosaic_rgb = apply_thermal_contrast_normalization(
+                full_rgb,
+                full_valid,
+                method=effective_contrast_method,
+                tables_only=thermal_contrast_tables_only,
+            )
+            del full_valid, full_rgb
         for window_index, window in enumerate(windows):
             if cancel_check is not None and window_index % 32 == 0:
                 cancel_check()
@@ -527,10 +545,21 @@ def _build_dataset_from_geojson_impl(
             clipped_partial_tile_labels += tile_clipped_labels
             clipped_partial_feature_ids.update(tile_clipped_feature_ids)
             clipped_partial_source_classes.update(tile_clipped_source_classes)
-            raw, valid = read_window(window.x_off, window.y_off, window.width, window.height)
-            tile_rgb = _to_rgb_uint8(raw, valid, value_range=value_range, channel_first=(info.kind == "raster"))
-            if thermal_contrast_normalization:
-                tile_rgb = apply_thermal_contrast_normalization(tile_rgb, valid)
+            if normalized_orthomosaic_rgb is not None:
+                tile_rgb = normalized_orthomosaic_rgb[
+                    window.y_off : window.y_off + window.height,
+                    window.x_off : window.x_off + window.width,
+                ].copy()
+            else:
+                raw, valid = read_window(window.x_off, window.y_off, window.width, window.height)
+                tile_rgb = _to_rgb_uint8(raw, valid, value_range=value_range, channel_first=(info.kind == "raster"))
+                if effective_contrast_method != "none":
+                    tile_rgb = apply_thermal_contrast_normalization(
+                        tile_rgb,
+                        valid,
+                        method=effective_contrast_method,
+                        tables_only=thermal_contrast_tables_only,
+                    )
             rgb = _pad_tile(tile_rgb, window)
             image_name = f"{stem}_{window.tile_id}.png"
             image_path = images_dir / image_name
@@ -659,7 +688,9 @@ def _build_dataset_from_geojson_impl(
         "tile_rgb_conversion": "Shared inference asset-wide display range; embedded single-band palettes are expanded to RGB; source pixels are not resampled.",
         "tile_display_value_range": list(value_range) if value_range is not None else None,
         "thermal_contrast_profile": active_profile_name(),
-        "thermal_contrast_normalization": bool(thermal_contrast_normalization),
+        "thermal_contrast_normalization": effective_contrast_method != "none",
+        "thermal_contrast_method": effective_contrast_method,
+        "thermal_contrast_tables_only": bool(thermal_contrast_tables_only),
         "thermal_contrast_policy": "shared valid-sample profile used by inference raster preprocessing; source radiometry is never modified",
     }
     (dataset_dir / "export_manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -678,7 +709,9 @@ def _build_dataset_from_geojson_impl(
         "classes_used": [item["name"] for item in taxonomy_classes if item["name"] in classes_used],
         "source_classes_used": [item["name"] for item in taxonomy_classes if item["name"] in source_classes_used],
         "hotspot_remap_enabled": bool(map_selected_classes_to_hotspot),
-        "thermal_contrast_normalization": bool(thermal_contrast_normalization),
+        "thermal_contrast_normalization": effective_contrast_method != "none",
+        "thermal_contrast_method": effective_contrast_method,
+        "thermal_contrast_tables_only": bool(thermal_contrast_tables_only),
         "module_type": module_type,
         "known_absent_classes": sorted(excluded_class_names),
         "orthomosaic_gsd": gsd,
@@ -858,6 +891,8 @@ def build_dataset_from_geojson(
     include_background_tiles: bool = False,
     map_selected_classes_to_hotspot: bool = False,
     thermal_contrast_normalization: bool = False,
+    thermal_contrast_method: str = "none",
+    thermal_contrast_tables_only: bool = False,
     dataset_name: str | None = None,
     module_type: str = "other",
     grayscale_mirror_parent: str | Path | None = None,
@@ -912,6 +947,8 @@ def build_dataset_from_geojson(
             include_background_tiles=include_background_tiles,
             map_selected_classes_to_hotspot=map_selected_classes_to_hotspot,
             thermal_contrast_normalization=thermal_contrast_normalization,
+            thermal_contrast_method=thermal_contrast_method,
+            thermal_contrast_tables_only=thermal_contrast_tables_only,
             module_type=module_type,
             cancel_check=cancel_check,
             progress_callback=progress_callback,
@@ -1143,6 +1180,8 @@ def build_datasets_from_folder(source_root: str | Path, out_dir: str | Path, *,
                                geojson_crs: str | None = None,
                                map_selected_classes_to_hotspot: bool = False,
                                thermal_contrast_normalization: bool = False,
+                               thermal_contrast_method: str = "none",
+                               thermal_contrast_tables_only: bool = False,
                                module_type: str | None = None,
                                create_grayscale_mirror: bool = False,
                                cancel_check: Callable[[], None] | None = None,
@@ -1242,6 +1281,8 @@ def build_datasets_from_folder(source_root: str | Path, out_dir: str | Path, *,
                 geojson_crs=geojson_crs,
                 map_selected_classes_to_hotspot=map_selected_classes_to_hotspot,
                 thermal_contrast_normalization=thermal_contrast_normalization,
+                thermal_contrast_method=thermal_contrast_method,
+                thermal_contrast_tables_only=thermal_contrast_tables_only,
                 dataset_name=dataset_name,
                 module_type=module_type,
                 grayscale_mirror_parent=(output_root / "gray scale" / bucket.name if create_grayscale_mirror else None),

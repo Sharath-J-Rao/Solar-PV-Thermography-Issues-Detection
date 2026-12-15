@@ -116,6 +116,8 @@ class InferenceConfig:
     raw_consensus_floor: float = 0.15
     multi_view_consensus_min_frames: int = 3
     thermal_contrast_normalization: bool = False
+    thermal_contrast_method: str = "none"
+    thermal_contrast_tables_only: bool = False
     tile_raw_images: bool = True
 
     def __post_init__(self) -> None:
@@ -845,6 +847,30 @@ class InferencePipeline:
                 with reader_contexts_lock:
                     reader_contexts.append(context)
 
+            from .thermal_contrast import apply_thermal_contrast_normalization, resolve_contrast_method
+
+            effective_contrast_method = resolve_contrast_method(
+                self.config.thermal_contrast_method,
+                legacy_enabled=self.config.thermal_contrast_normalization,
+            )
+            normalized_orthomosaic_rgb = None
+            normalized_orthomosaic_valid = None
+            if effective_contrast_method != "none" and self.multiband_profile is None and info.kind == "raster" and (info.width * info.height) <= 120_000_000:
+                with _open_asset_window_reader(asset, info) as (full_read_window, full_value_range):
+                    full_raw, full_valid = full_read_window(0, 0, info.width, info.height)
+                    full_rgb = _to_rgb_uint8(full_raw, full_valid, value_range=full_value_range, channel_first=True)
+                    del full_raw
+                    normalized_orthomosaic_rgb = apply_thermal_contrast_normalization(
+                        full_rgb,
+                        full_valid,
+                        method=effective_contrast_method,
+                        tables_only=self.config.thermal_contrast_tables_only,
+                    )
+                    if full_valid is not None:
+                        v = np.asarray(full_valid, dtype=bool)
+                        normalized_orthomosaic_valid = np.any(v, axis=0) if v.ndim == 3 else v
+                    del full_valid, full_rgb
+
             def _read_tile_chunk(chunk: list[TileWindow]):
                 """Read a lane using the calling pool thread's persistent reader handle."""
                 prepared: list[tuple[TileWindow, np.ndarray | None, str | None, bool]] = []
@@ -853,24 +879,40 @@ class InferencePipeline:
                     if producer_stop.is_set():
                         break
                     try:
-                        raw_win, valid_mask = read_window(win.x_off, win.y_off, win.width, win.height)
-                        if valid_mask is not None:
-                            valid = np.asarray(valid_mask, dtype=bool)
-                            # A pixel is usable if at least one selected display band is valid.
-                            pixel_valid = np.any(valid, axis=0) if valid.ndim == 3 else valid
-                            valid_fraction = float(pixel_valid.mean()) if pixel_valid.size else 0.0
-                            if valid_fraction == 0.0 or valid_fraction < self.config.nodata_skip_fraction:
-                                prepared.append((win, None, None, True))
-                                continue
-                        tile_data = (
-                            _to_rgb_uint8(raw_win, valid_mask, value_range=value_range,
-                                          channel_first=(info.kind == "raster"))
-                            if self.multiband_profile is None else
-                            _to_multiband_float(raw_win, valid_mask, self.multiband_profile[1])
-                        )
-                        if self.config.thermal_contrast_normalization and self.multiband_profile is None:
-                            from .thermal_contrast import apply_thermal_contrast_normalization
-                            tile_data = apply_thermal_contrast_normalization(tile_data, valid_mask)
+                        if normalized_orthomosaic_rgb is not None:
+                            if normalized_orthomosaic_valid is not None:
+                                v_slice = normalized_orthomosaic_valid[win.y_off:win.y_off + win.height, win.x_off:win.x_off + win.width]
+                                valid_fraction = float(v_slice.mean()) if v_slice.size else 0.0
+                                if valid_fraction == 0.0 or valid_fraction < self.config.nodata_skip_fraction:
+                                    prepared.append((win, None, None, True))
+                                    continue
+                            tile_data = normalized_orthomosaic_rgb[
+                                win.y_off:win.y_off + win.height,
+                                win.x_off:win.x_off + win.width,
+                            ].copy()
+                        else:
+                            raw_win, valid_mask = read_window(win.x_off, win.y_off, win.width, win.height)
+                            if valid_mask is not None:
+                                valid = np.asarray(valid_mask, dtype=bool)
+                                # A pixel is usable if at least one selected display band is valid.
+                                pixel_valid = np.any(valid, axis=0) if valid.ndim == 3 else valid
+                                valid_fraction = float(pixel_valid.mean()) if pixel_valid.size else 0.0
+                                if valid_fraction == 0.0 or valid_fraction < self.config.nodata_skip_fraction:
+                                    prepared.append((win, None, None, True))
+                                    continue
+                            tile_data = (
+                                _to_rgb_uint8(raw_win, valid_mask, value_range=value_range,
+                                              channel_first=(info.kind == "raster"))
+                                if self.multiband_profile is None else
+                                _to_multiband_float(raw_win, valid_mask, self.multiband_profile[1])
+                            )
+                            if effective_contrast_method != "none" and self.multiband_profile is None:
+                                tile_data = apply_thermal_contrast_normalization(
+                                    tile_data,
+                                    valid_mask,
+                                    method=effective_contrast_method,
+                                    tables_only=self.config.thermal_contrast_tables_only,
+                                )
                         tile_rgb = _pad_tile(tile_data, win)
                         prepared.append((win, tile_rgb, None, False))
                     except Exception as read_exc:
@@ -1175,6 +1217,8 @@ class InferencePipeline:
         multiband_profile=None,
         *,
         thermal_contrast_normalization: bool = False,
+        thermal_contrast_method: str = "none",
+        thermal_contrast_tables_only: bool = False,
     ) -> tuple[Path, Any, np.ndarray | None, str | None]:
         """Decode and normalize one complete raw image; this runs in a CPU worker."""
         asset = Path(path)
@@ -1192,9 +1236,18 @@ class InferencePipeline:
                     if multiband_profile is None else
                     _to_multiband_float(image_array, valid_mask, multiband_profile[1])
                 )
-                if thermal_contrast_normalization and multiband_profile is None:
-                    from .thermal_contrast import apply_thermal_contrast_normalization
-                    image_rgb = apply_thermal_contrast_normalization(image_rgb, valid_mask)
+                from .thermal_contrast import apply_thermal_contrast_normalization, resolve_contrast_method
+                effective_contrast_method = resolve_contrast_method(
+                    thermal_contrast_method,
+                    legacy_enabled=thermal_contrast_normalization,
+                )
+                if effective_contrast_method != "none" and multiband_profile is None:
+                    image_rgb = apply_thermal_contrast_normalization(
+                        image_rgb,
+                        valid_mask,
+                        method=effective_contrast_method,
+                        tables_only=thermal_contrast_tables_only,
+                    )
             return asset, info, image_rgb, None
         except Exception as exc:
             return asset, None, None, str(exc)
@@ -1388,6 +1441,8 @@ class InferencePipeline:
                     path,
                     self.multiband_profile,
                     thermal_contrast_normalization=self.config.thermal_contrast_normalization,
+                    thermal_contrast_method=self.config.thermal_contrast_method,
+                    thermal_contrast_tables_only=self.config.thermal_contrast_tables_only,
                 ),
                 stable_paths,
             )))

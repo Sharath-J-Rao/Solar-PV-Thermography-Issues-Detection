@@ -9,7 +9,12 @@ from PIL import Image
 
 from thermoai.dataset_builder import build_dataset_from_geojson
 from thermoai.inference import InferenceConfig, InferenceMode, InferencePipeline, OBBDetection
-from thermoai.thermal_contrast import apply_thermal_contrast_normalization
+from thermoai.thermal_contrast import (
+    apply_thermal_contrast_normalization,
+    apply_wallis_contrast_normalization,
+    estimate_pv_table_mask,
+    resolve_contrast_method,
+)
 
 
 def test_apply_thermal_contrast_normalization_preserves_shape_and_mask() -> None:
@@ -26,6 +31,48 @@ def test_apply_thermal_contrast_normalization_preserves_shape_and_mask() -> None
     assert out.dtype == np.uint8
     assert np.all(out[:, :8, :] == 0)
     assert int(out[28, 28].mean()) > int(out[12, 12].mean())
+
+
+def test_apply_wallis_contrast_normalization_preserves_shape_and_mask() -> None:
+    rng = np.random.default_rng(11)
+    img = rng.integers(70, 115, size=(64, 64, 3), dtype=np.uint8)
+    img[28:33, 28:33, 0] = 155
+    img[28:33, 28:33, 1] = 140
+    mask = np.ones((64, 64), dtype=bool)
+    mask[:, :8] = False
+
+    out = apply_wallis_contrast_normalization(img, mask, window_size=31)
+    assert out.shape == img.shape
+    assert out.dtype == np.uint8
+    assert np.all(out[:, :8, :] == 0)
+    assert float(out[28:33, 28:33].mean()) > float(out[10:20, 10:20].mean())
+
+    via_dispatch = apply_thermal_contrast_normalization(img, mask, method="wallis")
+    assert via_dispatch.shape == img.shape
+    assert np.all(via_dispatch[:, :8, :] == 0)
+
+    both = apply_thermal_contrast_normalization(img, mask, method="both")
+    assert both.shape == img.shape
+    assert np.all(both[:, :8, :] == 0)
+
+    assert resolve_contrast_method("none", False) == "none"
+    assert resolve_contrast_method("none", True) == "clahe"
+    assert resolve_contrast_method("wallis_clahe", False) == "both"
+
+    explicit_table_mask = np.zeros((64, 64), dtype=bool)
+    explicit_table_mask[16:48, 16:48] = True
+    tables_only_out = apply_thermal_contrast_normalization(
+        img, mask, method="both", tables_only=True, table_mask=explicit_table_mask
+    )
+    assert tables_only_out.shape == img.shape
+    assert np.all(tables_only_out[:, :8, :] == 0)
+    # Ground pixels well outside the feathered table boundary remain untouched.
+    assert np.array_equal(tables_only_out[2:10, 10:14], img[2:10, 10:14])
+
+    auto_mask = estimate_pv_table_mask(img, mask)
+    assert auto_mask.shape == (64, 64)
+    assert auto_mask.dtype == bool
+    assert not np.any(auto_mask[:, :8])
 
 
 def test_make_dataset_thermal_contrast_normalization_toggle(tmp_path: Path) -> None:
