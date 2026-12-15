@@ -102,7 +102,7 @@ def _box_sum_2d(arr: np.ndarray, radius: int) -> np.ndarray:
     """Fast 2D box sum over (2*radius+1)x(2*radius+1) window using reflect padding."""
     k = 2 * radius + 1
     try:
-        import cv2  # type: ignore
+        import cv2
 
         return cv2.boxFilter(arr, ddepth=cv2.CV_32F, ksize=(k, k), normalize=False, borderType=cv2.BORDER_REFLECT_101)
     except ImportError:
@@ -175,7 +175,7 @@ def apply_wallis_contrast_normalization(
         return out
 
     try:
-        import cv2  # type: ignore
+        import cv2
 
         lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)
         l_chan, a_chan, b_chan = cv2.split(lab)
@@ -240,7 +240,7 @@ def estimate_pv_table_mask(
     valid = pixel_valid if pixel_valid is not None else np.ones((h, w), dtype=bool)
 
     try:
-        import cv2  # type: ignore
+        import cv2
 
         max_dim = max(h, w)
         scale = min(1.0, 1400.0 / float(max_dim)) if max_dim > 1400 else 1.0
@@ -268,8 +268,8 @@ def estimate_pv_table_mask(
         if v_l.size < 64:
             return valid.copy()
 
-        l_low, l_high = np.percentile(v_l, (10.0, 86.0))
-        hf_high = np.percentile(v_hf, 68.0)
+        l_low, l_high = np.percentile(np.asarray(v_l, dtype=np.float64), (10.0, 86.0))
+        hf_high = np.percentile(np.asarray(v_hf, dtype=np.float64), 68.0)
 
         cand = valid_s & (l_smooth >= l_low) & (l_smooth <= l_high) & (hf_smooth <= hf_high)
         mask_u8 = cand.astype(np.uint8) * 255
@@ -342,11 +342,11 @@ def _composite_table_only(
                 out[y0:y1, x0:x1] = sub_out[(y0 - sy0):(y1 - sy0), (x0 - sx0):(x1 - sx0)]
         return out
 
-    alpha = table_mask.astype(np.float32)
+    alpha: np.ndarray = table_mask.astype(np.float32)
     try:
-        import cv2  # type: ignore
+        import cv2
 
-        alpha = cv2.GaussianBlur(alpha, (9, 9), 0)
+        alpha = np.asarray(cv2.GaussianBlur(alpha, (9, 9), 0), dtype=np.float32)
     except ImportError:
         pass
     alpha = np.clip(alpha, 0.0, 1.0)[:, :, None]
@@ -369,7 +369,7 @@ def select_auto_contrast_method(
     if is_empty:
         return "none"
     try:
-        import cv2  # type: ignore
+        import cv2
 
         h, w = rgb.shape[:2]
         max_dim = max(h, w)
@@ -390,7 +390,7 @@ def select_auto_contrast_method(
         vals = l_chan[valid_s] if valid_s is not None else l_chan.reshape(-1)
         if vals.size < 64:
             return "none"
-        p5, p25, p50, p75, p95 = np.percentile(vals, (5.0, 25.0, 50.0, 75.0, 95.0))
+        p5, p25, p50, p75, p95 = np.percentile(np.asarray(vals, dtype=np.float64), (5.0, 25.0, 50.0, 75.0, 95.0))
         iqr = float(p75 - p25)
         span = float(p95 - p5)
         if iqr < 35.0 or span < 95.0 or float(p50) < 85.0:
@@ -452,13 +452,13 @@ def apply_thermal_contrast_normalization(
         del wallis_rgb
     else:
         try:
-            import cv2  # type: ignore
+            import cv2
 
             lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)
             l_chan, a_chan, b_chan = cv2.split(lab)
             l_samples = l_chan[calc_mask] if calc_mask is not None else l_chan.reshape(-1)
             if l_samples.size >= 4:
-                lo, hi = np.percentile(l_samples, (1.0, 99.0))
+                lo, hi = np.percentile(np.asarray(l_samples, dtype=np.float64), (1.0, 99.0))
                 if np.isfinite(lo) and np.isfinite(hi) and hi > lo + 1.0:
                     l_stretched = np.clip((l_chan.astype(np.float32) - lo) / (hi - lo) * 255.0, 0.0, 255.0).astype(np.uint8)
                 else:
