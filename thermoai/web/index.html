@@ -5887,7 +5887,7 @@ function updateVlmFocusedIssue(d = selDet()) {
   titleEl.textContent = 'Focused issue: ' + d.id + ' (' + className + ')';
   metaEl.textContent = 'Confidence: ' + confText + ' · Status: ' + (d.review_status || 'needs_review') +
     (d.module_id ? ' · Module: ' + d.module_id : '');
-  imgEl.src = '/api/v1/detect/' + encodeURIComponent(D.jobId) + '/detections/' + encodeURIComponent(d.id) + '/crop';
+  loadProtectedImage(imgEl, '/api/v1/detect/' + encodeURIComponent(D.jobId) + '/detections/' + encodeURIComponent(d.id) + '/crop');
   imgEl.hidden = false;
   btnEl.disabled = false;
   if ($('btnVlmSuggestLabel')) $('btnVlmSuggestLabel').disabled = false;

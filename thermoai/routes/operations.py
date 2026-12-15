@@ -66,7 +66,8 @@ def build_router(*, state: Any, store: Any, version: str, deploy_mode: str,
 
     @router.get("/health")
     def health() -> dict[str, Any]:
-        return {"status": "ok", "profile": "solar_pv_qc_full_taxonomy_v1", "class_count": 41,
+        from ..config import load_class_map
+        return {"status": "ok", "profile": load_class_map().profile, "class_count": 41,
                 "storage": "sqlite", "schema_version": schema_version,
                 "recovered_interrupted_jobs": recovered_jobs}
 

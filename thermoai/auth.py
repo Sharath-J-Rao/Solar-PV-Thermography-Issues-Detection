@@ -191,6 +191,8 @@ def required_role_for_request(method: str, path: str) -> str:
     if (
         norm_path.endswith("/review")
         or norm_path.endswith("/vlm-review")
+        or norm_path.endswith("/exclude")
+        or norm_path.endswith("/undo")
         or norm_path.endswith("/edit")
         or norm_path.endswith("/reviewed-missed-issues")
         or norm_path.endswith("/export-geojson")

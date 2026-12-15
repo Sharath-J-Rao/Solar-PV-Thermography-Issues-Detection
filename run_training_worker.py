@@ -56,7 +56,7 @@ def _poll_training_queue(database_path: str, app_home_path: str, poll_seconds: f
         def _heartbeat() -> None:
             while not hb_stop.wait(10.0):
                 try:
-                    store.heartbeat_worker_job(job_id, owner)
+                    store.heartbeat_worker_claim(job_id, owner)
                 except Exception:
                     break
 
@@ -64,11 +64,16 @@ def _poll_training_queue(database_path: str, app_home_path: str, poll_seconds: f
         hb_thread.start()
         try:
             train_req = TrainRequest.model_validate(req_payload)
+            worker_dir = app_home / "cache" / "training_workers"
+            worker_dir.mkdir(parents=True, exist_ok=True)
             ctx = TrainingWorkerContext(
                 job_id=job_id,
+                run_id=str(raw_job.get("run_id") or ""),
                 project_id=str(raw_job.get("project_id") or ""),
                 app_home=str(app_home),
                 database_path=str(db_path),
+                cancel_file=str(worker_dir / f"{job_id}.cancel"),
+                pause_file=str(worker_dir / f"{job_id}.pause"),
                 dispatch_owner=owner,
                 request=req_payload,
             )

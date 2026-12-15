@@ -396,7 +396,9 @@ class YOLO26OBBAdapter:
             }
         layers = getattr(getattr(self.model, "model", None), "model", None)
         inner_head = getattr(layers[-1], "se_blocks", None) if hasattr(layers, "__getitem__") and len(layers) > 0 else None
-        if self.config.se_attention or inner_head is not None:
+        loaded_yaml = getattr(getattr(self.model, "model", None), "yaml", {}) or {}
+        yaml_se = bool(loaded_yaml.get("se_attention")) if isinstance(loaded_yaml, dict) else False
+        if self.config.se_attention or inner_head is not None or yaml_se:
             attach_se_attention(self.model)
         if getattr(self.model, "model", None) is not None:
             self.model.model._nwd_loss_weight = 0.25 if self.config.nwd_loss else 0.0
