@@ -226,7 +226,9 @@ def _copilot_approval_message(action: dict[str, Any]) -> str:
 COPILOT_ACTIONS = {
     "change_setting", "start_training", "start_detection", "start_make_data", "start_batch_make_data",
     "train_from_make_data_job", "detect_from_training_job", "cancel_job", "pause_job",
-    "resume_job", "reclassify_detection", "batch_reclassify_detections", "save_visual_pattern", "remove_detection", "add_detection",
+    "resume_job", "reclassify_detection", "batch_reclassify_detections",
+    "review_detection", "batch_review_detections",
+    "save_visual_pattern", "remove_detection", "add_detection",
 }
 
 

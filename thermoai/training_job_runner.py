@@ -407,27 +407,32 @@ def execute_training_job(
             from .training import collect_replay_bank_yaml, update_replay_bank
             canonical_names = [str(item["name"]) for item in canonical_class_entries()]
             replay_bank_stage = app_home / "cache" / "datasets" / f"replay_{training_job_id}"
-            replay_yaml = collect_replay_bank_yaml(
-                app_home / "replay_bank",
-                replay_bank_stage,
-                canonical_names,
-                seed=request.split_seed,
-            )
-            if replay_yaml is not None:
-                review_yamls.append(replay_yaml)
-            prepared = prepare_virtual_dataset(
-                dataset_parent_value,
-                app_home / "cache" / "datasets",
-                expected_dataset_yamls=request.expected_dataset_yamls,
-                validation_fraction=request.validation_fraction,
-                seed=request.split_seed,
-                split_strategy=request.split_strategy,
-                validation_dataset_dir=request.validation_dataset_dir,
-                negative_samples=negative_sample_store().collect_images(),
-                training_only_yamls=review_yamls,
-            )
+            replay_yamls: list[Path] = []
+            try:
+                replay_yaml = collect_replay_bank_yaml(
+                    app_home / "replay_bank",
+                    replay_bank_stage,
+                    canonical_names,
+                    seed=request.split_seed,
+                )
+                if replay_yaml is not None:
+                    replay_yamls.append(replay_yaml)
+                prepared = prepare_virtual_dataset(
+                    dataset_parent_value,
+                    app_home / "cache" / "datasets",
+                    expected_dataset_yamls=request.expected_dataset_yamls,
+                    validation_fraction=request.validation_fraction,
+                    seed=request.split_seed,
+                    split_strategy=request.split_strategy,
+                    validation_dataset_dir=request.validation_dataset_dir,
+                    negative_samples=negative_sample_store().collect_images(),
+                    training_only_yamls=[*review_yamls, *replay_yamls],
+                )
+            finally:
+                shutil.rmtree(replay_bank_stage, ignore_errors=True)
             prepared["reviewed_missed_issues_included"] = bool(review_yamls)
             prepared["reviewed_missed_issue_dataset_yamls"] = [str(path) for path in review_yamls]
+            prepared["replay_bank_included"] = bool(replay_yamls)
             data_yaml = Path(prepared["data_yaml"]).resolve()
             try:
                 update_replay_bank(app_home / "replay_bank", data_yaml, seed=request.split_seed)
