@@ -796,6 +796,7 @@ def prepare_virtual_dataset(
     validation_fraction: float = 0.2,
     seed: int = 42,
     split_strategy: str = "image",
+    validation_dataset_dir: str | Path | None = None,
     negative_samples: list[dict[str, str]] | None = None,
     training_only_yamls: list[str | Path] | None = None,
     expected_dataset_yamls: list[str] | None = None,
@@ -804,12 +805,14 @@ def prepare_virtual_dataset(
 
     ``image`` preserves the existing per-folder image split. ``source_folder`` assigns each
     entire dataset folder to train or validation and protects classes that have only one source.
+    ``testing_dataset`` uses all datasets in ``parent_dir`` for training and all datasets in
+    ``validation_dataset_dir`` for validation.
     Positive sources remain in place; curated negatives are staged into the temporary cache.
     """
     if not 0.05 <= float(validation_fraction) <= 0.5:
         raise TrainingDataError("Validation fraction must be between 0.05 and 0.50")
-    if split_strategy not in {"image", "source_folder"}:
-        raise TrainingDataError("Split strategy must be 'image' or 'source_folder'")
+    if split_strategy not in {"image", "source_folder", "testing_dataset"}:
+        raise TrainingDataError("Split strategy must be 'image', 'source_folder', or 'testing_dataset'")
     parent = Path(parent_dir).expanduser().resolve()
     yaml_files = discover_dataset_yamls(parent)
     if expected_dataset_yamls is not None:
@@ -832,7 +835,32 @@ def prepare_virtual_dataset(
     yaml_files = list(yaml_files) + extra_yaml_files
     if not yaml_files:
         raise TrainingDataError(f"No data.yaml files were found inside: {parent}")
-    sources = [_load_source(path) for path in yaml_files]
+
+    validation_yaml_files: list[Path] = []
+    if split_strategy == "testing_dataset":
+        val_dir_text = str(validation_dataset_dir or "").strip()
+        if not val_dir_text:
+            raise TrainingDataError("Select a testing dataset folder to use for validation.")
+        val_parent = Path(val_dir_text).expanduser().resolve()
+        validation_yaml_files = discover_dataset_yamls(val_parent)
+        if not validation_yaml_files:
+            raise TrainingDataError(f"No data.yaml files were found inside testing dataset folder: {val_parent}")
+        val_yaml_set = set(validation_yaml_files)
+        # If the user placed the testing folder inside parent_dir, keep it validation-only.
+        yaml_files = [path for path in yaml_files if path not in val_yaml_set]
+        if not yaml_files:
+            raise TrainingDataError(
+                "No training data.yaml files remain after excluding the testing dataset folder."
+            )
+        all_yaml_files = list(yaml_files) + [path for path in validation_yaml_files if path not in set(yaml_files)]
+    else:
+        all_yaml_files = list(yaml_files)
+
+    sources = [_load_source(path) for path in all_yaml_files]
+    explicit_validation_source_indices = {
+        idx for idx, src in enumerate(sources)
+        if split_strategy == "testing_dataset" and src["yaml_path"] in set(validation_yaml_files)
+    }
     # Additional review-derived sources are explicitly training-only. Do not accept
     # arbitrary YAML files through this optional API parameter.
     extra_set = set(extra_yaml_files)
@@ -925,6 +953,11 @@ def prepare_virtual_dataset(
             validation = shuffled[:validation_count]
             training = shuffled[validation_count:]
             split_label = "image-level"
+        elif split_strategy == "testing_dataset":
+            is_val = source_index in explicit_validation_source_indices
+            validation = list(images) if is_val else []
+            training = [] if is_val else list(images)
+            split_label = "validation (testing dataset)" if validation else "train"
         else:
             # Source-folder mode assigns each ordinary folder to exactly one split.
             validation = images if source_index in validation_source_indices else []
@@ -1064,7 +1097,15 @@ def prepare_virtual_dataset(
         negative_labels_dir.mkdir(parents=True)
         negative_training: list[dict[str, Any]] = []
         negative_validation: list[dict[str, Any]] = []
-        if split_strategy == "source_folder":
+        if split_strategy == "testing_dataset":
+            negative_training = list(negative_records)
+            negative_validation = []
+            for category in sorted({str(record["category"]) for record in negative_records}):
+                negative_category_splits[category] = {
+                    "train": sum(1 for record in negative_training if str(record["category"]) == category),
+                    "validation": 0,
+                }
+        elif split_strategy == "source_folder":
             # Keep crops from the same registered negative source folder together.
             negative_training, negative_validation, negative_split_warnings = _split_negative_records_by_source_folder(
                 negative_records, validation_fraction, int(seed)
@@ -1169,23 +1210,31 @@ def prepare_virtual_dataset(
         "validation_fraction": float(validation_fraction),
         "seed": int(seed),
         "split_strategy": split_strategy,
-        "split_strategy_label": "Image-level (within source folders)" if split_strategy == "image" else "Source-folder holdout",
+        "validation_dataset_dir": str(Path(validation_dataset_dir).expanduser().resolve()) if split_strategy == "testing_dataset" and validation_dataset_dir else None,
+        "split_strategy_label": (
+            "Image-level (within source folders)"
+            if split_strategy == "image"
+            else ("Testing dataset as validation" if split_strategy == "testing_dataset" else "Source-folder holdout")
+        ),
         "training_only_images": sum(len(unique_source_images[index]) for index, source in enumerate(sources) if source.get("training_only", False)),
         "reviewed_missed_issues_images": sum(len(unique_source_images[index]) for index, source in enumerate(sources) if source.get("reviewed_missed_issues", False)),
         "split_policy": (
             "deterministic, independently shuffled image-level split within each source dataset folder"
             if split_strategy == "image" else
-            "deterministic whole-source-folder holdout; folders containing active classes with no other active source are kept in training"
+            ("all training source folders are used for training and all testing dataset folders are used for validation"
+             if split_strategy == "testing_dataset" else
+             "deterministic whole-source-folder holdout; folders containing active classes with no other active source are kept in training")
         ),
         "source_folder_split": source_split_details if split_strategy == "source_folder" else None,
         "validation_warning": (
             "Validation images are split within each source dataset folder. Neighbouring tiles from an orthomosaic may "
             "therefore occur in both sets; use independent held-out orthomosaics or sites for final generalisation claims."
             if split_strategy == "image" else
-            ("Source-folder holdout kept the complete folders separate. Some folders were retained in training because "
-             "they contain active classes not represented in any other folder. A folder holdout is not necessarily a site holdout "
-             "when multiple folders belong to the same site." if source_split_details.get("selected_validation_folders", 0) < source_split_details.get("requested_validation_folders", 0) else
-             "Entire source folders are held out. Confirm that the selected folders represent independent sites or flight areas before treating the metrics as site-level generalisation.")
+            (None if split_strategy == "testing_dataset" else
+             ("Source-folder holdout kept the complete folders separate. Some folders were retained in training because "
+              "they contain active classes not represented in any other folder. A folder holdout is not necessarily a site holdout "
+              "when multiple folders belong to the same site." if source_split_details.get("selected_validation_folders", 0) < source_split_details.get("requested_validation_folders", 0) else
+              "Entire source folders are held out. Confirm that the selected folders represent independent sites or flight areas before treating the metrics as site-level generalisation."))
         ),
         "negative_split_warnings": negative_split_warnings,
         "classes": canonical_names,
@@ -1270,17 +1319,12 @@ def prepare_virtual_dataset(
         "seed": int(seed),
         "validation_fraction": float(validation_fraction),
         "split_strategy": split_strategy,
-        "split_strategy_label": "Image-level (within source folders)" if split_strategy == "image" else "Source-folder holdout",
+        "validation_dataset_dir": manifest["validation_dataset_dir"],
+        "split_strategy_label": manifest["split_strategy_label"],
         "training_only_images": sum(len(unique_source_images[index]) for index, source in enumerate(sources) if source.get("training_only", False)),
         "reviewed_missed_issues_images": sum(len(unique_source_images[index]) for index, source in enumerate(sources) if source.get("reviewed_missed_issues", False)),
         "source_folder_split": source_split_details if split_strategy == "source_folder" else None,
-        "validation_warning": (
-            "Validation images are split within each source dataset folder. Neighbouring tiles from an orthomosaic may occur in both sets; use independent held-out orthomosaics or sites for generalisation claims."
-            if split_strategy == "image" else
-            ("Source-folder holdout kept complete folders separate. Some folders remained in training because they contain active classes not represented in any other folder. A folder holdout is not necessarily a site holdout when multiple folders belong to the same site."
-             if source_split_details.get("selected_validation_folders", 0) < source_split_details.get("requested_validation_folders", 0) else
-             "Entire source folders are held out. Confirm that the selected folders represent independent sites or flight areas before treating the metrics as site-level generalisation.")
-        ),
+        "validation_warning": manifest["validation_warning"],
     }
 
 

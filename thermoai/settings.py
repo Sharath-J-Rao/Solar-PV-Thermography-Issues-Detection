@@ -201,8 +201,8 @@ SCHEMA: list[dict[str, Any]] = [
         "groups": [
             {"title": "Folder paths (persist across sessions)", "fields": [
                 F("TrainingInputFolder", "Training input", "path", "", "Source folder for dataset preparation", pathkind="dir", wired=True),
-                F("TestingDataFolder", "Testing data (independent held-out set)", "path", "",
-                  "Separate dataset folder reserved for independent evaluation; never merged into training or validation data.", pathkind="dir", wired=False),
+                F("TestingDataFolder", "Testing dataset (validation set)", "path", "",
+                  "Separate dataset folder used for validation when 'Testing dataset as validation' is selected in Train.", pathkind="dir", wired=True),
                 F("DetectInputFolder", "Detect input", "path", "", "Source folder for detection runs", pathkind="dir", wired=True),
                 F("ExportDatasetFolder", "Export dataset", "path", "", "YOLO-OBB dataset export root (Annotate)", pathkind="dir", wired=True),
                 F("WeightsFolder", "Model weights", "path", "", "Default folder for .pt / .onnx weights", pathkind="dir", wired=True),

@@ -45,7 +45,8 @@ class AITrainingExperimentPlanRequest(BaseModel):
     current_config: dict[str, Any] = Field(default_factory=dict)
     validation_fraction: float = Field(default=0.2, ge=0.05, le=0.5)
     split_seed: int = Field(default=42, ge=0, le=2147483647)
-    split_strategy: str = Field(default="image", pattern="^(image|source_folder)$")
+    split_strategy: str = Field(default="image", pattern="^(image|source_folder|testing_dataset)$")
+    validation_dataset_dir: str | None = Field(default=None, max_length=4096)
     include_reviewed_missed_issues: bool = False
     previous_comparison: dict[str, Any] | None = None
 
@@ -97,7 +98,8 @@ class PrepareDatasetRequest(BaseModel):
     parent_dir: str = Field(min_length=1)
     validation_fraction: float = Field(default=0.2, ge=0.05, le=0.5)
     seed: int = Field(default=42, ge=0, le=2147483647)
-    split_strategy: str = Field(default="image", pattern="^(image|source_folder)$")
+    split_strategy: str = Field(default="image", pattern="^(image|source_folder|testing_dataset)$")
+    validation_dataset_dir: str | None = Field(default=None, max_length=4096)
     include_reviewed_missed_issues: bool = False
 
 

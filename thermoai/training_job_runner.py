@@ -410,6 +410,7 @@ def execute_training_job(
                 validation_fraction=request.validation_fraction,
                 seed=request.split_seed,
                 split_strategy=request.split_strategy,
+                validation_dataset_dir=request.validation_dataset_dir,
                 negative_samples=negative_sample_store().collect_images(),
                 training_only_yamls=review_yamls,
             )
@@ -424,6 +425,7 @@ def execute_training_job(
             job_progress = dict(current_job.get("progress") or {})
             job_progress.update({
                 "dataset_source_parent": str(dataset_parent_value),
+                "validation_dataset_dir": str(request.validation_dataset_dir) if request.validation_dataset_dir else None,
                 "virtual_dataset_dir": str(virtual_dataset_dir),
                 "virtual_dataset_yaml": str(data_yaml),
                 "virtual_dataset_owner_job_id": training_job_id,

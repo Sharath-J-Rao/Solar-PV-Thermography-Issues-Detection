@@ -1712,6 +1712,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                     parent, allowed_root=hosted_data_root,
                     validation_fraction=request.validation_fraction,
                     split_strategy=request.split_strategy, split_seed=request.split_seed,
+                    validation_dataset_dir=request.validation_dataset_dir,
                     negative_samples=negative_samples,
                 )
                 saved_source = {
@@ -1719,6 +1720,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                     "validation_fraction": request.validation_fraction,
                     "split_seed": request.split_seed,
                     "split_strategy": request.split_strategy,
+                    "validation_dataset_dir": request.validation_dataset_dir,
                     "include_reviewed_missed_issues": False,
                 }
             else:
@@ -1820,6 +1822,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                         validation_fraction=float(saved.get("validation_fraction", 0.2)),
                         split_strategy=str(saved.get("split_strategy", "image")),
                         split_seed=int(saved.get("split_seed", 42)),
+                        validation_dataset_dir=saved.get("validation_dataset_dir"),
                         negative_samples=negative_samples,
                     )
                     expected_parent = str(saved.get("dataset_parent") or "")
@@ -1948,6 +1951,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                     validation_fraction=float(saved.get("validation_fraction", 0.2)),
                     split_strategy=str(saved.get("split_strategy", "image")),
                     split_seed=int(saved.get("split_seed", 42)),
+                    validation_dataset_dir=saved.get("validation_dataset_dir"),
                     negative_samples=negative_samples,
                 )
                 if summary["dataset_fingerprint"] != record.get("dataset_fingerprint"):
@@ -1957,6 +1961,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                     validation_fraction=float(saved.get("validation_fraction", 0.2)),
                     split_seed=int(saved.get("split_seed", 42)),
                     split_strategy=str(saved.get("split_strategy", "image")),
+                    validation_dataset_dir=saved.get("validation_dataset_dir"),
                     include_reviewed_missed_issues=False,
                     **train_fields,
                 )
@@ -2044,6 +2049,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 validation_fraction=request.validation_fraction,
                 seed=request.seed,
                 split_strategy=request.split_strategy,
+                validation_dataset_dir=request.validation_dataset_dir,
                 negative_samples=negative_images,
                 training_only_yamls=review_yamls,
             )
@@ -2303,7 +2309,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             request = normalize_legacy_virtual_dataset_request(request)
             if hosted_data_root is not None:
                 try:
-                    for field in ("dataset_parent", "data_yaml"):
+                    for field in ("dataset_parent", "data_yaml", "validation_dataset_dir"):
                         value = getattr(request, field)
                         if value:
                             raw = Path(value).expanduser()

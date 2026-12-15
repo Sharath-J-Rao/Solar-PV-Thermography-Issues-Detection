@@ -439,6 +439,7 @@ def summarize_training_sources(
     dataset_parent: str | Path, *, allowed_root: str | Path | None = None,
     include_training_only: bool = False, validation_fraction: float = 0.2,
     split_strategy: str = "image", split_seed: int = 42,
+    validation_dataset_dir: str | Path | None = None,
     negative_samples: list[dict[str, str]] | None = None,
     max_images: int = 100_000,
 ) -> dict[str, Any]:
@@ -476,8 +477,26 @@ def summarize_training_sources(
         raise AITrainingError(f"Could not discover source datasets: {exc}") from exc
     if not yaml_paths:
         raise AITrainingError("No source data.yaml files were found under the selected dataset parent.")
-    if split_strategy not in {"image", "source_folder"}:
-        raise AITrainingError("Split strategy must be image or source_folder.")
+    if split_strategy not in {"image", "source_folder", "testing_dataset"}:
+        raise AITrainingError("Split strategy must be image, source_folder, or testing_dataset.")
+    if split_strategy == "testing_dataset":
+        val_dir_text = str(validation_dataset_dir or "").strip()
+        if not val_dir_text:
+            raise AITrainingError("Select a testing dataset folder to use for validation.")
+        val_input = Path(val_dir_text).expanduser()
+        if is_link_or_reparse_point(val_input):
+            raise AITrainingError("Testing dataset folder must not be a symbolic link or Windows reparse point.")
+        try:
+            val_parent = val_input.resolve(strict=True)
+        except OSError as exc:
+            raise AITrainingError(f"Testing dataset folder is unavailable: {exc}") from exc
+        if root_guard is not None and not val_parent.is_relative_to(root_guard):
+            raise AITrainingError("Testing dataset folder is outside the authorized data root.")
+        val_yamls = discover_dataset_yamls(val_parent)
+        if not val_yamls:
+            raise AITrainingError("No data.yaml files were found inside the selected testing dataset folder.")
+        val_set = set(val_yamls)
+        yaml_paths = [p for p in yaml_paths if p not in val_set] + val_yamls
     if isinstance(split_seed, bool) or not isinstance(split_seed, int) or not 0 <= split_seed <= 2147483647:
         raise AITrainingError("Split seed is outside the supported range.")
     if negative_samples is not None and (

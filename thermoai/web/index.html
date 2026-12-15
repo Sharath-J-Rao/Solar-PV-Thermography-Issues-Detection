@@ -598,7 +598,12 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
       <label for="datasetParent" style="margin-top:0">Parent folder containing dataset folders</label>
       <div class="in-row"><input id="datasetParent" placeholder="Select the parent folder…" /><button class="btn" onclick="browseInto('datasetParent','dir','Select Dataset Parent Folder')"><svg class="ic"><use href="#i-folder"/></svg>Browse…</button></div>
       <div class="hint">Select the original <b>Training Data\Datasets</b> folder or a specific site dataset folder. Do not select <code>Files\cache\datasets\virtual_merge_...</code>; those folders are temporary and are rebuilt automatically for each training run.</div>
-      <div class="row" style="margin-top:10px;align-items:end"><div style="min-width:130px"><label for="valFraction" style="margin:0">Validation fraction</label><select id="valFraction" style="max-width:130px"><option value="0.2" selected>20% validation</option><option value="0.15">15% validation</option><option value="0.1">10% validation</option></select></div><div style="min-width:220px;flex:1"><label for="splitStrategy" style="margin:0">Virtual split strategy</label><select id="splitStrategy"><option value="image" selected>Image-level (within folders)</option><option value="source_folder">Source-folder holdout</option></select></div><button class="btn" id="btnScanDatasets" onclick="prepareTrainingDataset()">Scan &amp; prepare</button></div>
+      <div class="row" style="margin-top:10px;align-items:end"><div style="min-width:130px"><label for="valFraction" style="margin:0">Validation fraction</label><select id="valFraction" style="max-width:130px"><option value="0.2" selected>20% validation</option><option value="0.15">15% validation</option><option value="0.1">10% validation</option></select></div><div style="min-width:220px;flex:1"><label for="splitStrategy" style="margin:0">Virtual split strategy</label><select id="splitStrategy" onchange="onSplitStrategyChanged()"><option value="image" selected>Image-level (within folders)</option><option value="source_folder">Source-folder holdout</option><option value="testing_dataset">Testing dataset as validation</option></select></div><button class="btn" id="btnScanDatasets" onclick="prepareTrainingDataset()">Scan &amp; prepare</button></div>
+      <div id="validationDatasetRow" style="display:none;margin-top:10px">
+       <label for="validationDatasetDir" style="margin-top:0">Testing / validation dataset folder</label>
+       <div class="in-row"><input id="validationDatasetDir" placeholder="Select the testing dataset folder to use for validation…" /><button class="btn" onclick="browseInto('validationDatasetDir','dir','Select Testing / Validation Dataset Folder')"><svg class="ic"><use href="#i-folder"/></svg>Browse…</button></div>
+       <div class="hint">All datasets in the parent folder above will be used for training, and all datasets in this testing folder will be used for validation.</div>
+      </div>
       <label class="check" style="margin-top:10px"><input id="includeReviewedMissedIssues" type="checkbox" /> Include Reviewed Missed Issues in training (training-only; never validation)</label>
       <div class="hint">This opt-in adds reviewer-drawn missed issues from Detect &amp; Review using the existing annotation exporter and dataset builder. Changing it requires a new Scan &amp; prepare so the virtual split is rebuilt.</div>
       <div class="hint">Choose separately for each run. <b>Image-level:</b> each source folder contributes images to both train and validation; useful when you have only one source folder, but overlapping tiles can leak spatial context. <b>Source-folder holdout:</b> entire dataset folders go to either train or validation; stronger separation, but requires at least two eligible folders. The app keeps any folder with an active class not represented in another folder in training. Folder-level class masks are still derived automatically and work with either split. Mosaic/MixUp/CutMix only mix sources with matching masks.</div>
@@ -1279,7 +1284,7 @@ async function restorePersistentUIState() {
     console.warn('Persistent UI-state restore unavailable; using browser fallback:', e.message);
   }
   // Reapply saved browse paths because the input elements were populated before the API restore.
-  for (const id of ['annotPath', 'assetPath', 'rawFolderPath', 'calibrationPath', 'calibrationCrs', 'moduleFootprintsPath', 'weightsPath', 'datasetParent', 'mdRaster', 'mdGeojson', 'mdOut', 'inspRoot']) {
+  for (const id of ['annotPath', 'assetPath', 'rawFolderPath', 'calibrationPath', 'calibrationCrs', 'moduleFootprintsPath', 'weightsPath', 'datasetParent', 'validationDatasetDir', 'mdRaster', 'mdGeojson', 'mdOut', 'inspRoot']) {
     const value = UI_STATE_CACHE['p.' + id];
     if (value && $(id)) $(id).value = value;
   }
@@ -1529,7 +1534,7 @@ function showTab(name) {
     if (name === 'projects') updatePipeline();
     if (name === 'training') loadTrainingRuns();
     if (name === 'ai') { loadIntegrationStatus(); loadAIConversation(); }
-    if (name === 'settings') { loadDockerHostStatus(); loadSetupComponents(); }
+    if (name === 'settings') { loadDockerHostStatus(true); loadSetupComponents(); }
   });
 }
 const curTab = () => (TABS.find(t => $('tab-' + t).classList.contains('active')) || 'projects');
@@ -1546,7 +1551,7 @@ function updatePipeline() {
   $('pipeDet').textContent = D.list.length ? D.list.length + ' detections · ' + n('needs_review') + ' need review' : 'No detections yet';
 }
 
-const BROWSE_START = {mdSourceRoot: 'DetectInputFolder', negativeCropSource: 'DetectInputFolder', negativeFolder: 'TrainingInputFolder', rawFolderPath: 'DetectInputFolder', calibrationPath: 'DetectInputFolder', moduleFootprintsPath: 'DetectInputFolder', datasetParent: 'TrainingInputFolder', mdRaster: 'DetectInputFolder', mdGeojson: 'DetectInputFolder', mdOut: 'ExportDatasetFolder', assetPath: 'DetectInputFolder', annotPath: 'DetectInputFolder', weightsPath: 'WeightsFolder', inspRoot: 'ExportDatasetFolder', onnxWeightsPath: 'WeightsFolder', onnxOutputFolder: 'WeightsFolder'};
+const BROWSE_START = {mdSourceRoot: 'DetectInputFolder', negativeCropSource: 'DetectInputFolder', negativeFolder: 'TrainingInputFolder', rawFolderPath: 'DetectInputFolder', calibrationPath: 'DetectInputFolder', moduleFootprintsPath: 'DetectInputFolder', datasetParent: 'TrainingInputFolder', validationDatasetDir: 'TestingDataFolder', mdRaster: 'DetectInputFolder', mdGeojson: 'DetectInputFolder', mdOut: 'ExportDatasetFolder', assetPath: 'DetectInputFolder', annotPath: 'DetectInputFolder', weightsPath: 'WeightsFolder', inspRoot: 'ExportDatasetFolder', onnxWeightsPath: 'WeightsFolder', onnxOutputFolder: 'WeightsFolder'};
 const browseStart = id => ((typeof SET !== 'undefined' && SET.PATHS) ? SET.PATHS[BROWSE_START[id]] : '') || '';
 // Incremental SHA-256: bounded memory even for multi-gigabyte local files.
 async function hashUploadFile(file, progress, signal) {
@@ -1725,7 +1730,7 @@ async function browseInto(inputId, kind, title) {
   try { const res = await choosePath({kind, title, initial_dir: browseStart(inputId)}); if (res.path) { $(inputId).value = res.path; store('p.' + inputId, res.path); updatePipeline(); $(inputId).dispatchEvent(new Event('change')); } }
   catch (e) { toast('File dialog unavailable: ' + e.message + ' — paste the path instead.', 'warn'); }
 }
-['annotPath', 'assetPath', 'rawFolderPath', 'calibrationPath', 'calibrationCrs', 'moduleFootprintsPath', 'weightsPath', 'datasetParent', 'mdRaster', 'mdGeojson', 'mdSourceRoot', 'mdOut', 'onnxWeightsPath', 'onnxOutputFolder'].forEach(id => { const v = store('p.' + id); if (v && $(id)) $(id).value = v; $(id).addEventListener('change', () => { store('p.' + id, $(id).value); if (id === 'weightsPath') loadDetClasses($(id).value.trim()); if (id === 'moduleFootprintsPath' && $('moduleFootprintsStatus')) $('moduleFootprintsStatus').textContent = 'Path changed. Validate the selected module-footprint layer again.'; if (id === 'datasetParent') { preparedDataset = null; $('datasetScan').textContent = 'Dataset folder changed. Scan again before training.'; updateAIRecommendationState(); } updatePipeline(); }); });
+['annotPath', 'assetPath', 'rawFolderPath', 'calibrationPath', 'calibrationCrs', 'moduleFootprintsPath', 'weightsPath', 'datasetParent', 'validationDatasetDir', 'mdRaster', 'mdGeojson', 'mdSourceRoot', 'mdOut', 'onnxWeightsPath', 'onnxOutputFolder'].forEach(id => { const v = store('p.' + id); if (v && $(id)) $(id).value = v; $(id).addEventListener('change', () => { store('p.' + id, $(id).value); if (id === 'weightsPath') loadDetClasses($(id).value.trim()); if (id === 'moduleFootprintsPath' && $('moduleFootprintsStatus')) $('moduleFootprintsStatus').textContent = 'Path changed. Validate the selected module-footprint layer again.'; if (id === 'datasetParent' || id === 'validationDatasetDir') { preparedDataset = null; $('datasetScan').textContent = 'Dataset folder changed. Scan again before training.'; updateAIRecommendationState(); } updatePipeline(); }); });
 const savedModuleType = store('p.moduleType');
 if (savedModuleType && $('moduleType') && [...$('moduleType').options].some(option => option.value === savedModuleType)) $('moduleType').value = savedModuleType;
 if ($('moduleType')) $('moduleType').addEventListener('change', () => { store('p.moduleType', $('moduleType').value); moduleTypeHint(); });
@@ -2381,15 +2386,29 @@ $('includeReviewedMissedIssues').addEventListener('change', () => {
   $('datasetScan').textContent = 'Reviewed Missed Issues selection changed. Click Scan & prepare to rebuild the training-only virtual split.';
 });
 
+function onSplitStrategyChanged() {
+  const split = $('splitStrategy').value || 'image';
+  const isTesting = split === 'testing_dataset';
+  if ($('validationDatasetRow')) $('validationDatasetRow').style.display = isTesting ? 'block' : 'none';
+  if (isTesting && $('validationDatasetDir') && !$('validationDatasetDir').value.trim() && SET.PATHS && SET.PATHS.TestingDataFolder) {
+    $('validationDatasetDir').value = SET.PATHS.TestingDataFolder;
+  }
+  preparedDataset = null;
+}
+
 async function prepareTrainingDataset() {
   const parent_dir = $('datasetParent').value.trim();
   if (!parent_dir) { toast('Select a dataset parent folder first.', 'warn'); return; }
   const T = SET.TRAINING || {}, seed = Math.max(0, Number(T.Seed) || 42), validation_fraction = Number($('valFraction').value) || 0.2;
   const split_strategy = $('splitStrategy').value || 'image';
+  const configuredTesting = (SET.PATHS && SET.PATHS.TestingDataFolder) ? String(SET.PATHS.TestingDataFolder).trim() : '';
+  const validation_dataset_dir = split_strategy === 'testing_dataset' ? ($('validationDatasetDir').value.trim() || configuredTesting || null) : null;
+  if (split_strategy === 'testing_dataset' && validation_dataset_dir && !$('validationDatasetDir').value.trim()) $('validationDatasetDir').value = validation_dataset_dir;
+  if (split_strategy === 'testing_dataset' && !validation_dataset_dir) { toast('Select the testing / validation dataset folder first.', 'warn'); return; }
   const include_reviewed_missed_issues = $('includeReviewedMissedIssues').checked;
   preparedDataset = null; $('datasetScan').textContent = 'Scanning dataset folders and preparing the selected virtual split…';
   try {
-    const res = await withBusy($('btnScanDatasets'), 'Scanning…', () => post('/api/v1/train/prepare', {parent_dir, validation_fraction, seed, split_strategy, include_reviewed_missed_issues}));
+    const res = await withBusy($('btnScanDatasets'), 'Scanning…', () => post('/api/v1/train/prepare', {parent_dir, validation_fraction, seed, split_strategy, validation_dataset_dir, include_reviewed_missed_issues}));
     preparedDataset = res; updateAIRecommendationState();
     // Keep the durable source folder in the visible field. The generated
     // virtual_merge cache is only a disposable preview and is never the training source.
@@ -2652,6 +2671,7 @@ async function startTraining() {
     return;
   }
   const prepared_dataset_dir = preparedDataset.dataset_dir || null;
+  const validation_dataset_dir = selectedSplit === 'testing_dataset' ? ($('validationDatasetDir').value.trim() || preparedDataset.validation_dataset_dir || null) : null;
   const include_reviewed_missed_issues = $('includeReviewedMissedIssues').checked;
   trainBusy = true; activeTrainingJobId = null; $('btnCancelTraining').disabled = true; $('btnCancelTraining').textContent = 'Cancel training safely';
   $('trainLog').innerHTML = ''; const t0 = Date.now(), timer = setInterval(() => { $('trainElapsed').textContent = Math.floor((Date.now() - t0) / 1000) + ' s'; }, 1000);
@@ -2660,6 +2680,7 @@ async function startTraining() {
   try {
     started = await post('/api/v1/train', {
     dataset_parent,
+    validation_dataset_dir,
     prepared_dataset_dir,
     prepared_dataset_summary: {...preparedDataset, source_parent: preparedDataset.source_parent || dataset_parent},
     validation_fraction, split_seed, split_strategy: selectedSplit, include_reviewed_missed_issues,
@@ -5371,9 +5392,11 @@ function updateDockerLanHelper() {
   const hosts = (($('dockerAllowedHostsInput') && $('dockerAllowedHostsInput').value) || '').split(',').map(s => s.trim());
   if (btn) btn.hidden = hosts.includes(lanIp);
 }
+let dockerHostStatusInFlight = false;
 async function loadDockerHostStatus(forceRefresh = false) {
   const card = $('dockerHostCard'), badge = $('dockerHostBadge'), statusEl = $('dockerHostStatus');
-  if (!card || !badge || !statusEl) return;
+  if (!card || !badge || !statusEl || dockerHostStatusInFlight) return;
+  dockerHostStatusInFlight = true;
   try {
     const res = await api('/api/v1/system/docker-host' + (forceRefresh ? '?refresh=true' : ''));
     cachedDockerInfo = res;
@@ -5447,8 +5470,8 @@ async function loadDockerHostStatus(forceRefresh = false) {
         $('tunnelUrlLink').textContent = 'Open Tunnel (' + tun.url.replace('https://', '') + ')';
       }
     }
-    if ((tun.installing || (tun.active && !tun.url)) && !dockerHostPollTimer) {
-      dockerHostPollTimer = setTimeout(() => { dockerHostPollTimer = null; loadDockerHostStatus(); }, 2000);
+    if ((res.busy || (res.running && !res.healthy) || tun.installing || (tun.active && !tun.url)) && !dockerHostPollTimer) {
+      dockerHostPollTimer = setTimeout(() => { dockerHostPollTimer = null; loadDockerHostStatus(true); }, 2500);
     }
   } catch (e) {
     if (String(e.message || '').includes('403')) {
@@ -5457,6 +5480,8 @@ async function loadDockerHostStatus(forceRefresh = false) {
       badge.textContent = 'Error';
       statusEl.textContent = e.message;
     }
+  } finally {
+    dockerHostStatusInFlight = false;
   }
 }
 async function startHostedDocker() {
@@ -5967,6 +5992,7 @@ async function planAIExperiments() {
       validation_fraction: Number($('valFraction').value) || 0.2,
       split_seed: Math.max(0, Number(training.Seed) || 42),
       split_strategy: $('splitStrategy').value || 'image',
+      validation_dataset_dir: ($('splitStrategy').value === 'testing_dataset') ? ($('validationDatasetDir').value.trim() || (SET.PATHS && SET.PATHS.TestingDataFolder) || null) : null,
       include_reviewed_missed_issues: false
     });
     aiExperimentPlan = response;
@@ -6150,6 +6176,7 @@ function initializeApplicationUI() {
   // Poll only while the Metrics sub-tab is visible; the active job monitor handles its own poll.
   setInterval(pollActiveTrainingMetricsTab, 4000);
   setInterval(() => { if (curTab() === 'ai') refreshMcpConnectionStatus(); }, 5000);
+  setInterval(() => { if (curTab() === 'settings' && document.visibilityState === 'visible') loadDockerHostStatus(true); }, 5000);
 }
 restorePersistentUIState().finally(() => { restoreModuleDimensionPreferences(); initializeApplicationUI(); });
 </script>

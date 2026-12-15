@@ -372,3 +372,28 @@ def test_virtual_dataset_disk_preflight_rejects_before_creating_cache(tmp_path: 
             parent, output, negative_samples=[{"path": str(negative), "category": "tracker_shadow"}],
         )
     assert not output.exists()
+
+
+def test_testing_dataset_used_as_validation(tmp_path: Path) -> None:
+    taxonomy = load_annotation_classes()
+    names = [item["name"] for item in sorted(taxonomy["classes"], key=lambda item: item["model_index"])]
+    train_parent = tmp_path / "train_datasets"
+    test_parent = tmp_path / "test_datasets"
+    _write_dataset(train_parent / "site_train", names, "tr")
+    _write_dataset(test_parent / "site_test", names, "te")
+
+    result = prepare_virtual_dataset(
+        train_parent,
+        tmp_path / "cache",
+        split_strategy="testing_dataset",
+        validation_dataset_dir=test_parent,
+    )
+
+    assert result["split_strategy"] == "testing_dataset"
+    assert result["split_strategy_label"] == "Testing dataset as validation"
+    assert result["train_images"] == 4
+    assert result["val_images"] == 4
+    train_lines = Path(result["train_list"]).read_text(encoding="utf-8").splitlines()
+    val_lines = Path(result["val_list"]).read_text(encoding="utf-8").splitlines()
+    assert len(train_lines) == 4 and all("site_train" in line for line in train_lines)
+    assert len(val_lines) == 4 and all("site_test" in line for line in val_lines)

@@ -859,7 +859,8 @@ class SolarPVMCPService:
                        dataset_parent: str | None = None, variant: str | None = None,
                        epochs: int | None = None, batch: int | None = None,
                        validation_fraction: float = 0.2, split_seed: int = 42,
-                       split_strategy: str = "image", include_reviewed_missed_issues: bool = False) -> dict[str, Any]:
+                       split_strategy: str = "image", validation_dataset_dir: str | None = None,
+                       include_reviewed_missed_issues: bool = False) -> dict[str, Any]:
         if confirmed is not True:
             raise PermissionError("Training requires an explicit confirmed=true approval from the MCP host user.")
         if bool(data_yaml) == bool(dataset_parent):
@@ -873,6 +874,7 @@ class SolarPVMCPService:
             "validation_fraction": validation_fraction,
             "split_seed": split_seed,
             "split_strategy": split_strategy,
+            "validation_dataset_dir": _bounded_text(validation_dataset_dir, "validation_dataset_dir") if validation_dataset_dir else None,
             "include_reviewed_missed_issues": bool(include_reviewed_missed_issues),
         }
         # The API owns full Pydantic, path, dataset and worker-side validation.
@@ -1263,6 +1265,7 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
                                variant: str | None = None, epochs: int | None = None,
                                batch: int | None = None, validation_fraction: float = 0.2,
                                split_seed: int = 42, split_strategy: str = "image",
+                               validation_dataset_dir: str | None = None,
                                include_reviewed_missed_issues: bool = False) -> dict[str, Any]:
         """Request user confirmation, then start training with these settings."""
         if not await _approved(ctx, f"Start SolarPV training (variant={variant or 'default'}, epochs={epochs or 'default'})? Dataset paths are sent to the configured SolarPV API."):
@@ -1272,6 +1275,7 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
                                      variant=variant, epochs=epochs, batch=batch,
                                      validation_fraction=validation_fraction, split_seed=split_seed,
                                      split_strategy=split_strategy,
+                                     validation_dataset_dir=validation_dataset_dir,
                                      include_reviewed_missed_issues=include_reviewed_missed_issues)
 
     @server.tool()
