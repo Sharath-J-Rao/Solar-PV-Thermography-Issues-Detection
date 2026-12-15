@@ -635,7 +635,20 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
      </div>
      <div class="cardx"><h2><span class="num pill s-ok">2</span>Tile size &amp; run</h2>
       <label for="tileProfile" style="margin-top:0">Native tile profile</label><select id="tileProfile"><option value="512x640">640×512 (H20T profile)</option><option value="1024x1024" selected>1024×1024 (default square profile)</option><option value="1024x1280">1280×1024 (H30T native)</option></select>
-      <label style="margin-top:10px" title="Automatically runs one virtual class-filtered stage per present class sequentially (chaining best.pt) with built-in 15% replay and a final all-class consolidation pass, publishing one final best.pt."><input type="checkbox" id="sequentialClassFinetuning" /> Sequential per-class virtual fine-tuning <span class="hint" style="display:inline">(15% replay + final consolidation)</span></label>
+      <label for="technologyFilter">Module technology</label><select id="technologyFilter"><option value="all" selected>All technologies (combined 41-class)</option><option value="crystalline_silicon">Poly / Crystalline Silicon only</option><option value="thin_film">Thin-film only</option></select>
+      <label style="margin-top:10px" title="Automatically runs one virtual class-filtered stage per present class sequentially (chaining best.pt) with built-in 15% replay and a final all-class consolidation pass, publishing one final best.pt."><input type="checkbox" id="sequentialClassFinetuning" onchange="toggleFocusClassesPanel()" /> Sequential per-class virtual fine-tuning <span class="hint" style="display:inline">(15% replay + final consolidation)</span></label>
+      <div id="focusClassesPanel" hidden style="margin-top:8px;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--deep)">
+       <div class="row" style="gap:6px;align-items:center;margin-bottom:6px">
+        <span style="font-size:12px;font-weight:700;color:var(--accent)">Focus classes (optional)</span>
+        <span class="sp"></span>
+        <label class="check" style="margin:0;font-size:11px"><input type="checkbox" id="focusClassesShowAll" onchange="renderFocusClassesList()"> Show all 41</label>
+        <button type="button" class="btn ghost sm" onclick="selectAllFocusClasses(true)">All</button>
+        <button type="button" class="btn ghost sm" onclick="selectAllFocusClasses(false)">Clear</button>
+       </div>
+       <input id="focusClassesSearch" type="search" placeholder="Filter classes (e.g. bypass, tracker)…" oninput="renderFocusClassesList()" style="margin-bottom:6px" />
+       <div id="focusClassesList" class="scroll" style="max-height:150px;display:grid;grid-template-columns:repeat(auto-fill,minmax(175px,1fr));gap:4px 8px"></div>
+       <div class="hint" id="focusClassesHint" style="margin-top:6px">Leave all unchecked to fine-tune every class present in the dataset.</div>
+      </div>
       <div class="hint" id="trainSummary">Training settings are loaded from Training Parameters below and auto-saved.</div></div>
      <button class="btn primary lg block" id="btnTrain" onclick="startTraining()"><svg class="ic"><use href="#i-play"/></svg>Start training</button>
      <div class="row" style="margin-top:7px;gap:7px"><button class="btn" id="btnPauseTraining" onclick="pauseTraining()" disabled>Pause training</button><button class="btn" id="btnResumeTraining" onclick="resumeTraining()" disabled>Resume training</button></div>
@@ -2749,7 +2762,9 @@ async function startTraining() {
     prepared_dataset_dir,
     prepared_dataset_summary: {...preparedDataset, source_parent: preparedDataset.source_parent || dataset_parent},
     validation_fraction, split_seed, split_strategy: selectedSplit, include_reviewed_missed_issues,
+    technology_filter: $('technologyFilter') ? $('technologyFilter').value : 'all',
     sequential_class_finetuning: Boolean($('sequentialClassFinetuning') && $('sequentialClassFinetuning').checked),
+    focus_classes: (Boolean($('sequentialClassFinetuning') && $('sequentialClassFinetuning').checked) && selectedFocusClasses.size > 0) ? [...selectedFocusClasses].sort((a, b) => a - b) : null,
     imgsz_h: h, imgsz_w: w
     });
   } catch (startError) {
@@ -2768,6 +2783,50 @@ async function startTraining() {
   await monitorTrainingJob(started.job_id, {clearCacheOnFail: Boolean(prepared_dataset_dir)});
 }
 
+const selectedFocusClasses = new Set();
+function toggleFocusClassesPanel() {
+  const checked = Boolean($('sequentialClassFinetuning') && $('sequentialClassFinetuning').checked);
+  if ($('focusClassesPanel')) $('focusClassesPanel').hidden = !checked;
+  if (checked) renderFocusClassesList();
+}
+function selectAllFocusClasses(selectAll) {
+  const list = Array.isArray(window.CLASSES) ? window.CLASSES : (typeof CLASSES !== 'undefined' && Array.isArray(CLASSES) ? CLASSES : []);
+  selectedFocusClasses.clear();
+  if (selectAll) list.forEach((c, idx) => selectedFocusClasses.add(Number(c.id ?? idx)));
+  renderFocusClassesList();
+}
+function toggleFocusClassItem(clsId, checked) {
+  const id = Number(clsId);
+  if (checked) selectedFocusClasses.add(id);
+  else selectedFocusClasses.delete(id);
+  if ($('focusClassesHint')) {
+    $('focusClassesHint').textContent = selectedFocusClasses.size
+      ? selectedFocusClasses.size + ' focus class(es) selected — only these classes will be fine-tuned sequentially.'
+      : 'Leave all unchecked to fine-tune every class present in the dataset.';
+  }
+}
+function renderFocusClassesList() {
+  const host = $('focusClassesList');
+  if (!host) return;
+  const list = Array.isArray(window.CLASSES) ? window.CLASSES : (typeof CLASSES !== 'undefined' && Array.isArray(CLASSES) ? CLASSES : []);
+  const q = String($('focusClassesSearch') ? $('focusClassesSearch').value : '').trim().toLowerCase();
+  const showAll = Boolean($('focusClassesShowAll') && $('focusClassesShowAll').checked);
+  const counts = (typeof preparedDataset !== 'undefined' && preparedDataset && preparedDataset.class_counts) ? preparedDataset.class_counts : null;
+  const filtered = list.map((c, idx) => {
+    const id = Number(c.id ?? idx);
+    const name = String(c.name || ('class_' + idx));
+    const count = counts ? Number(counts[name] ?? counts[String(id)] ?? 0) : null;
+    return { id, name, count };
+  }).filter(item => {
+    if (!showAll && counts && (!item.count || item.count <= 0)) return false;
+    return !q || item.name.toLowerCase().includes(q);
+  });
+  host.innerHTML = filtered.map(item =>
+    '<label style="margin:0;display:flex;align-items:center;gap:6px;font-size:12px;font-weight:500;cursor:pointer">'
+    + '<input type="checkbox"' + (selectedFocusClasses.has(item.id) ? ' checked' : '') + ' onchange="toggleFocusClassItem(' + item.id + ', this.checked)">'
+    + '<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(item.name) + (item.count !== null ? ' <span class="hint">(' + item.count + ')</span>' : '') + '</span></label>'
+  ).join('') || '<span class="hint">No matching classes in the scanned dataset.</span>';
+}
 let currentMetrics = null;
 function formatMetricCell(value, key) {
   if (value === null || value === undefined || value === '') return '—';
