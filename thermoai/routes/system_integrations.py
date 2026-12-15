@@ -493,8 +493,9 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         if profile == "inference-worker" and (repo_root / "docker-compose.inference-worker.yml").is_file():
             return ["-f", "docker-compose.yml", "-f", "docker-compose.inference-worker.yml"]
         files = ["-f", "docker-compose.yml"]
+        torch_channel = env_map.get("SOLARPV_TORCH_CHANNEL", "cpu").strip().lower() or "cpu"
         gpu_compose = repo_root / "docker-compose.gpu.yml"
-        if gpu_compose.is_file() and shutil.which("nvidia-smi"):
+        if torch_channel != "cpu" and gpu_compose.is_file() and shutil.which("nvidia-smi"):
             try:
                 info = subprocess.run(
                     ["docker", "info", "--format", "{{.Runtimes}}"],

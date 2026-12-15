@@ -225,10 +225,8 @@ def run_preflight(app_root: str | Path, app_home: str | Path, *, create_director
                                           "cuda_preflight", inputs, [output])
                 model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)], ir_version=8)
                 options = ort.SessionOptions()
-                options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
                 session = ort.InferenceSession(model.SerializeToString(), sess_options=options,
                                                providers=["CUDAExecutionProvider"])
-                session.disable_fallback()
                 if "CUDAExecutionProvider" not in session.get_providers():
                     raise RuntimeError("ONNX CUDA session silently fell back to CPU")
                 value = np.ones((1, 1), dtype=np.float32)
