@@ -202,6 +202,13 @@ class OBBDetection:
     stitched_fragment_count: int = 1
     stitched_source_ids: tuple[str, ...] = ()
     stitch_method: str | None = None
+    # Optional radiometric measurements extracted from calibrated raw frames.
+    t_max_c: float | None = None
+    t_hot_statistic_c: float | None = None
+    t_ref_c: float | None = None
+    delta_t_c: float | None = None
+    measurement_state: str | None = None
+    measurement_quality: str | None = None
 
     def __post_init__(self) -> None:
         """Reject class IDs outside the canonical model taxonomy at the boundary.

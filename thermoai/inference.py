@@ -1599,6 +1599,18 @@ class InferencePipeline:
                                 )
                                 for det_index, det in enumerate(accepted, start=1)
                             )
+                            if kept:
+                                try:
+                                    from .radiometry import measure_raw_frame_temperatures
+
+                                    temp_metrics = measure_raw_frame_temperatures(asset, kept)
+                                    if len(temp_metrics) == len(kept):
+                                        kept = tuple(
+                                            replace(det, **tm) if tm else det
+                                            for det, tm in zip(kept, temp_metrics)
+                                        )
+                                except Exception:
+                                    logging.debug("Raw-frame temperature extraction skipped for %s", asset, exc_info=True)
                             result = AssetInferenceResult(
                                 asset_path=str(asset), coordinate_space="image_pixels",
                                 status="needs_review" if kept else "clean", detections=kept,
@@ -1742,6 +1754,12 @@ class InferencePipeline:
                 source_frame_aliases=det.source_frame_aliases,
                 consensus_frame_count=det.consensus_frame_count,
                 consensus_promoted=det.consensus_promoted,
+                t_max_c=det.t_max_c,
+                t_hot_statistic_c=det.t_hot_statistic_c,
+                t_ref_c=det.t_ref_c,
+                delta_t_c=det.delta_t_c,
+                measurement_state=det.measurement_state,
+                measurement_quality=det.measurement_quality,
             )
         except Exception:
             logging.debug("Could not map a raw-frame detection into the orthomosaic; retaining it in image pixels.", exc_info=True)

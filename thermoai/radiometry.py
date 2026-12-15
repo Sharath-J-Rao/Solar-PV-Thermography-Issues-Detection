@@ -145,3 +145,163 @@ def measure_delta_t(
         float(irradiance_w_m2) if irradiance_w_m2 is not None else None,
         tuple(warnings),
     )
+
+
+def _find_dji_irp_executable(explicit_path: str | Path | None = None) -> Path | None:
+    import os
+    import shutil
+    from pathlib import Path
+
+    candidates: list[Path] = []
+    if explicit_path:
+        candidates.append(Path(explicit_path))
+    env_path = os.environ.get("SOLARPV_DJI_IRP_PATH", "").strip()
+    if env_path:
+        candidates.append(Path(env_path))
+    which_hit = shutil.which("dji_irp.exe") or shutil.which("dji_irp")
+    if which_hit:
+        candidates.append(Path(which_hit))
+    candidates.append(Path(__file__).resolve().parent / "dji_thermal_sdk" / "dji_irp.exe")
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def extract_celsius_map(
+    image_path: str | Path,
+    *,
+    dji_irp_path: str | Path | None = None,
+) -> tuple[np.ndarray, MeasurementState] | None:
+    """Extract a 2D Celsius array from a radiometric FLIR, DJI R-JPEG, or 16-bit thermal TIFF.
+
+    Returns ``None`` on standard 8-bit pseudo-color JPEGs without radiometric metadata.
+    """
+    import subprocess
+    import tempfile
+    from pathlib import Path
+
+    path = Path(image_path)
+    if not path.is_file():
+        return None
+    suffix = path.suffix.lower()
+
+    # 1. 16-bit radiometric thermal TIFF (Sentera / Kelvin-scaled DN: C = DN/100 - 273.15).
+    if suffix in {".tif", ".tiff"}:
+        try:
+            from PIL import Image
+
+            with Image.open(path) as img:
+                raw = np.asarray(img)
+            if raw.ndim == 3:
+                raw = raw[:, :, 0]
+            if raw.dtype == np.uint16:
+                valid = raw[(raw > 0) & (raw < 65535)]
+                if valid.size >= 64 and float(np.median(valid)) >= 20000.0:
+                    celsius = (raw.astype(np.float32) / 100.0) - 273.15
+                    celsius[raw >= 65535] = np.nan
+                    return celsius, "radiometric_calibrated"
+        except Exception:
+            pass
+        return None
+
+    # 2. FLIR radiometric JPEG via flyr.
+    if suffix in {".jpg", ".jpeg"}:
+        try:
+            import flyr  # type: ignore
+
+            thermogram = flyr.unpack(str(path))
+            celsius = np.asarray(thermogram.celsius, dtype=np.float32)
+            if celsius.ndim == 2 and celsius.size >= 64 and np.isfinite(celsius).any():
+                return celsius, "radiometric_calibrated"
+        except Exception:
+            pass
+
+        # 3. DJI radiometric R-JPEG via dji_irp.exe (matching QGIS thermliteQc).
+        irp = _find_dji_irp_executable(dji_irp_path)
+        if irp is not None:
+            try:
+                from PIL import Image
+
+                with Image.open(path) as img:
+                    img_w, img_h = img.size
+                with tempfile.TemporaryDirectory() as td:
+                    raw_out = Path(td) / f"{path.stem}_temp.raw"
+                    subprocess.run(
+                        [str(irp), "-s", str(path), "-a", "measure", "-o", str(raw_out)],
+                        shell=False,
+                        check=True,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=30,
+                    )
+                    raw_data = np.fromfile(raw_out, dtype=np.int16)
+                if raw_data.size == img_h * img_w:
+                    return (raw_data.reshape((img_h, img_w)).astype(np.float32) / 10.0), "radiometric_calibrated"
+                if raw_data.size == 512 * 640:
+                    return (raw_data.reshape((512, 640)).astype(np.float32) / 10.0), "radiometric_calibrated"
+                if raw_data.size == 1024 * 1280:
+                    return (raw_data.reshape((1024, 1280)).astype(np.float32) / 10.0), "radiometric_calibrated"
+            except Exception:
+                pass
+    return None
+
+
+def measure_raw_frame_temperatures(
+    image_path: str | Path,
+    detections: list | tuple,
+    *,
+    dji_irp_path: str | Path | None = None,
+    ring_px: int = 30,
+) -> list[dict[str, object]]:
+    """Measure Tmax, Tref (peer ring excluding defects), and Delta-T for each raw detection."""
+    if not detections:
+        return []
+    extracted = extract_celsius_map(image_path, dji_irp_path=dji_irp_path)
+    if extracted is None:
+        return []
+    celsius_map, state = extracted
+    h, w = celsius_map.shape
+    det_masks: list[np.ndarray] = []
+    all_dets_mask = np.zeros((h, w), dtype=bool)
+    for det in detections:
+        poly = np.asarray(getattr(det, "polygon", ()), dtype=float)
+        if poly.ndim != 2 or len(poly) < 3:
+            det_masks.append(np.zeros((h, w), dtype=bool))
+            continue
+        m = polygon_mask((h, w), poly)
+        det_masks.append(m)
+        all_dets_mask |= m
+
+    results: list[dict[str, object]] = []
+    for det, dmask in zip(detections, det_masks):
+        poly = np.asarray(getattr(det, "polygon", ()), dtype=float)
+        if not np.any(dmask) or poly.ndim != 2 or len(poly) < 3:
+            results.append({})
+            continue
+        x0 = max(0, int(np.floor(np.min(poly[:, 0]))) - ring_px)
+        x1 = min(w, int(np.ceil(np.max(poly[:, 0]))) + ring_px)
+        y0 = max(0, int(np.floor(np.min(poly[:, 1]))) - ring_px)
+        y1 = min(h, int(np.ceil(np.max(poly[:, 1]))) + ring_px)
+        baseline_mask = np.zeros((h, w), dtype=bool)
+        baseline_mask[y0:y1, x0:x1] = True
+        baseline_mask &= ~all_dets_mask
+        try:
+            res = measure_delta_t(
+                celsius_map,
+                poly,
+                baseline_mask,
+                measurement_state=state,
+                baseline_method="surrounding_peer_ring",
+            )
+            results.append({
+                "t_max_c": round(res.t_max_c, 2) if res.t_max_c is not None else None,
+                "t_hot_statistic_c": round(res.t_hot_statistic_c, 2) if res.t_hot_statistic_c is not None else None,
+                "t_ref_c": round(res.t_ref_c, 2) if res.t_ref_c is not None else None,
+                "delta_t_c": round(res.delta_t_c, 2) if res.delta_t_c is not None else None,
+                "measurement_state": res.measurement_state,
+                "measurement_quality": res.measurement_quality,
+            })
+        except Exception:
+            results.append({})
+    return results

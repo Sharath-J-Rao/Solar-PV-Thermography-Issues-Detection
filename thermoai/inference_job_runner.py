@@ -61,6 +61,12 @@ def _asset_result_payload(asset_number: int, result: Any, class_entries: list[di
             "stitch_method": getattr(detection, "stitch_method", None),
             "consensus_frame_count": int(getattr(detection, "consensus_frame_count", 0)),
             "consensus_promoted": bool(getattr(detection, "consensus_promoted", False)),
+            "t_max_c": getattr(detection, "t_max_c", None),
+            "t_hot_statistic_c": getattr(detection, "t_hot_statistic_c", None),
+            "t_ref_c": getattr(detection, "t_ref_c", None),
+            "delta_t_c": getattr(detection, "delta_t_c", None),
+            "measurement_state": getattr(detection, "measurement_state", None),
+            "measurement_quality": getattr(detection, "measurement_quality", None),
             "class_index": index,
             "class_name": entry["name"],
             "class_display_name": inference_display_name(entry),
@@ -421,6 +427,8 @@ class InferenceJobRunner:
                 results = []
                 image_source_results = []
                 raw_source_root = Path(request.raw_folder_path).expanduser().resolve() if request.raw_folder_path else None
+                if raw_source_root is not None and raw_source_root.is_file() and raw_source_root.suffix.lower() == ".zip":
+                    raw_source_root = (raw_source_root.parent / f"{raw_source_root.stem}_extracted").resolve()
                 anomaly_mode = str(detection_settings.get("AnomalyOutputMode", "sibling"))
                 if anomaly_mode not in {"sibling", "application"}:
                     raise ValueError("Invalid anomaly output mode in saved settings.")
@@ -436,25 +444,39 @@ class InferenceJobRunner:
                     # Preflight above has already confirmed raster, CRS and affine transform.
                     results = [pipeline.run_orthomosaic(request.asset_path, inspection=orthomosaic_info)]
                 elif mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK:
-                    fallback = pipeline.run_orthomosaic_with_raw_fallback(
-                        request.asset_path, raw_paths, batch_id=uuid.uuid4().hex[:12],
-                        orthomosaic_inspection=orthomosaic_info,
-                        orthomosaic_error=orthomosaic_error,
-                        raw_source_root=raw_source_root,
-                        anomaly_output_folder=anomaly_output_folder,
-                        allowed_anomaly_output_root=managed_anomaly_root,
-                        calibration_path=request.calibration_path,
-                        calibration_crs=request.calibration_crs,
-                    )
-                    results = ([fallback["primary_map"]] if fallback.get("primary_map") is not None
-                               else [fallback["orthomosaic"]])
-                    if fallback.get("raw_batch"):
-                        results.extend(fallback["raw_batch"]["results"])
-                        # The image_results collection retains original full-frame
-                        # pixel polygons even where registered map copies are the
-                        # authoritative editable layer in Option 2.
-                        image_source_results = list(fallback["raw_batch"].get("image_results") or [])
-                        raw_manifest = fallback["raw_batch"]["manifest"]
+                    try:
+                        fallback = pipeline.run_orthomosaic_with_raw_fallback(
+                            request.asset_path, raw_paths, batch_id=uuid.uuid4().hex[:12],
+                            orthomosaic_inspection=orthomosaic_info,
+                            orthomosaic_error=orthomosaic_error,
+                            raw_source_root=raw_source_root,
+                            anomaly_output_folder=anomaly_output_folder,
+                            allowed_anomaly_output_root=managed_anomaly_root,
+                            calibration_path=request.calibration_path,
+                            calibration_crs=request.calibration_crs,
+                        )
+                        results = ([fallback["primary_map"]] if fallback.get("primary_map") is not None
+                                   else [fallback["orthomosaic"]])
+                        if fallback.get("raw_batch"):
+                            results.extend(fallback["raw_batch"]["results"])
+                            image_source_results = list(fallback["raw_batch"].get("image_results") or [])
+                            raw_manifest = fallback["raw_batch"]["manifest"]
+                    except Exception as opt2_exc:
+                        if orthomosaic_info is not None and orthomosaic_error is None:
+                            report_progress({"phase": "option2_fallback", "message": f"Option 2 failed ({opt2_exc}); falling back to Option 1 (orthomosaic-only)."})
+                            results = [pipeline.run_orthomosaic(request.asset_path, inspection=orthomosaic_info)]
+                        elif raw_paths:
+                            report_progress({"phase": "option2_fallback", "message": f"Option 2 failed ({opt2_exc}); falling back to Option 3 (raw images batch)."})
+                            raw_batch = pipeline.run_raw_images(
+                                raw_paths, batch_id=uuid.uuid4().hex[:12],
+                                source_root=raw_source_root,
+                                anomaly_output_folder=anomaly_output_folder,
+                                allowed_anomaly_output_root=managed_anomaly_root,
+                            )
+                            results = list(raw_batch["results"])
+                            raw_manifest = raw_batch["manifest"]
+                        else:
+                            raise
                 elif mode == InferenceMode.STANDALONE_THERMAL_BATCH:
                     report_progress({"phase": "processing_images", "message": f"Processing {len(raw_paths)} raw images…", "asset_current": 0, "asset_total": len(raw_paths)})
                     results, raw_manifest = pipeline.run_standalone_batch(

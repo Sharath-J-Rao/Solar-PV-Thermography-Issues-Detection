@@ -148,12 +148,13 @@ def build_inference_geojson(
                     "class_display_name": inference_display_name(class_info),
                     "confidence": confidence,
                     "review_status": review_status,
-                    "t_max_c": None,
-                    "t_ref_c": None,
-                    "delta_t_c": None,
+                    "t_max_c": detection.get("t_max_c"),
+                    "t_hot_statistic_c": detection.get("t_hot_statistic_c"),
+                    "t_ref_c": detection.get("t_ref_c"),
+                    "delta_t_c": detection.get("delta_t_c"),
                     "delta_t_norm_c": None,
-                    "measurement_state": measurement_state,
-                    "measurement_quality": None,
+                    "measurement_state": str(detection.get("measurement_state") or measurement_state),
+                    "measurement_quality": detection.get("measurement_quality"),
                     "irradiance_w_m2": None,
                     "area_m2": area_m2,
                     "area_crs": area_crs,
@@ -722,7 +723,14 @@ def _render_annotated_image(
         if not math.isfinite(confidence) or not 0.0 <= confidence <= 1.0:
             raise ExportError("Cannot draw a detection with invalid confidence.")
         detection_id = str(detection.get("detection_id") or detection.get("id") or "")
-        label = f"{inference_display_name(class_info)}  {confidence:.1%}  [{review_status.upper()}]  {detection_id}"
+        t_max_val = detection.get("t_max_c")
+        delta_t_val = detection.get("delta_t_c")
+        temp_suffix = (
+            f"  Tmax:{float(t_max_val):.1f}C" + (f" dT:{float(delta_t_val):+.1f}C" if delta_t_val is not None else "")
+            if t_max_val is not None
+            else ""
+        )
+        label = f"{inference_display_name(class_info)}  {confidence:.1%}{temp_suffix}  [{review_status.upper()}]  {detection_id}"
         render_records.append({
             "points": points, "class_color": class_color,
             "review_color": _review_overlay_color(review_status), "label": label,
@@ -1131,6 +1139,12 @@ def _create_image_detection_zip_impl(
                     "module_id": (str(detection.get("module_id")) if detection.get("module_id") else None),
                     "module_association": (detection.get("module_association")
                                             if isinstance(detection.get("module_association"), dict) else None),
+                    "t_max_c": detection.get("t_max_c"),
+                    "t_hot_statistic_c": detection.get("t_hot_statistic_c"),
+                    "t_ref_c": detection.get("t_ref_c"),
+                    "delta_t_c": detection.get("delta_t_c"),
+                    "measurement_state": detection.get("measurement_state"),
+                    "measurement_quality": detection.get("measurement_quality"),
                     "coordinate_space": "image_pixels",
                 }
             except ExportError:
@@ -1298,7 +1312,8 @@ def _create_image_detection_zip_impl(
 
     csv_buffer = io.StringIO(newline="")
     fieldnames = ["image", "detection_id", "source_detection_id", "canonical_review_detection_id", "class_index", "class_id", "class_name",
-                  "class_display_name", "confidence", "review_status", "notes", "module_id", "module_association", "polygon_px"]
+                  "class_display_name", "confidence", "t_max_c", "t_hot_statistic_c", "t_ref_c", "delta_t_c",
+                  "measurement_state", "measurement_quality", "review_status", "notes", "module_id", "module_association", "polygon_px"]
     writer = csv.DictWriter(csv_buffer, fieldnames=fieldnames, extrasaction="ignore")
     writer.writeheader()
     for row in all_detection_rows:
