@@ -1610,7 +1610,35 @@ def _read_epoch_csv(path: str, device: int, inode: int, size: int, modified: int
     return columns, rows
 
 
-def read_run_metrics(run_dir: str | Path, *, summary_only: bool = False) -> dict[str, Any]:
+def compute_class_subset_metrics(
+    classwise_classes: list[dict[str, Any]],
+    selected_classes: list[str] | set[str] | None = None,
+) -> dict[str, Any]:
+    """Compute mAP50, mAP50-95, precision, and recall over only the selected classes.
+
+    When ``selected_classes`` is ``None``, defaults to classes with ``instances > 0`` so
+    absent/unlabelled taxonomy classes never penalize classes with datasets.
+    """
+    from .training_live_metrics import summarize_classwise_rows
+
+    if selected_classes is None:
+        filtered = [row for row in classwise_classes if int(row.get("instances") or 0) > 0]
+        return summarize_classwise_rows(filtered)
+    wanted = {str(item).strip().casefold() for item in selected_classes if str(item).strip()}
+    filtered = [
+        row for row in classwise_classes
+        if str(row.get("class_name") or "").strip().casefold() in wanted
+        or str(row.get("class_index")) in wanted
+    ]
+    return summarize_classwise_rows(filtered)
+
+
+def read_run_metrics(
+    run_dir: str | Path,
+    *,
+    summary_only: bool = False,
+    classes: list[str] | None = None,
+) -> dict[str, Any]:
     """Read Ultralytics results.csv and run metadata for the Metrics sub-tab."""
     folder = Path(run_dir)
     csv_path = folder / "results.csv"
@@ -1662,6 +1690,26 @@ def read_run_metrics(run_dir: str | Path, *, summary_only: bool = False) -> dict
                 }
         except (OSError, ValueError, TypeError, OverflowError):
             live_batch = {}
+    classwise: dict[str, Any] | None = None
+    classwise_path = folder / "classwise_metrics.json"
+    if not summary_only and is_regular_nonsymlink_file(classwise_path):
+        try:
+            with open_regular_file_verified(classwise_path) as stream:
+                raw_classwise = json.loads(stream.read(2 * 1024 * 1024 + 1).decode("utf-8"))
+            if isinstance(raw_classwise, dict) and isinstance(raw_classwise.get("classes"), list):
+                cw_rows = [item for item in raw_classwise["classes"] if isinstance(item, dict)]
+                summary_active = compute_class_subset_metrics(cw_rows, None)
+                summary_selected = compute_class_subset_metrics(cw_rows, classes) if classes is not None else summary_active
+                classwise = {
+                    "epoch": raw_classwise.get("epoch"),
+                    "updated_utc": str(raw_classwise.get("updated_utc", ""))[:40],
+                    "classes": cw_rows,
+                    "summary_all": raw_classwise.get("summary_all") or compute_class_subset_metrics(cw_rows, [str(r.get("class_name") or "") for r in cw_rows]),
+                    "summary_active": summary_active,
+                    "summary_selected": summary_selected,
+                }
+        except (OSError, ValueError, TypeError, OverflowError):
+            classwise = None
     metadata_path = folder / "run_metadata.json"
     metadata: dict[str, Any] = {}
     if is_regular_nonsymlink_file(metadata_path):
@@ -1679,8 +1727,9 @@ def read_run_metrics(run_dir: str | Path, *, summary_only: bool = False) -> dict
         "epochs_recorded": epoch_count,
         "final": rows[-1] if rows else {},
         "metadata": metadata,
-        "metrics_available": bool(rows or live_batch),
+        "metrics_available": bool(rows or live_batch or classwise),
         "live_batch": live_batch,
+        "classwise": classwise,
     }
 
 

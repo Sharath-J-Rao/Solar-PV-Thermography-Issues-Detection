@@ -470,12 +470,24 @@ class YOLO26OBBAdapter:
         def publish_epoch_metrics(trainer: Any) -> None:
             publish_live_batch_metrics(trainer, force=True)
 
+        def publish_classwise_validation_metrics(trainer: Any) -> None:
+            try:
+                from .training_live_metrics import format_classwise_log, write_classwise_metrics
+                payload = write_classwise_metrics(trainer)
+                if payload is not None:
+                    import logging
+                    logging.getLogger("thermoai.training").info("%s", format_classwise_log(payload))
+            except Exception:
+                import logging
+                logging.getLogger(__name__).debug("Could not publish classwise validation metrics", exc_info=True)
+
         callbacks.append(("on_pretrain_routine_end", request_safe_stop))
         callbacks.append(("on_train_batch_start", wait_at_safe_boundary))
         callbacks.append(("on_train_batch_end", publish_live_batch_metrics))
         callbacks.append(("on_train_batch_end", request_safe_stop))
         callbacks.append(("on_train_epoch_end", publish_epoch_metrics))
         callbacks.append(("on_train_epoch_end", request_safe_stop))
+        callbacks.append(("on_fit_epoch_end", publish_classwise_validation_metrics))
         # Remove only callbacks installed by this invocation, even on failure.
         try:
             register_callback = getattr(self.model, "add_callback", None)

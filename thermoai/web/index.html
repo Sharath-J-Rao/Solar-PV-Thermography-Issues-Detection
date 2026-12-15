@@ -16,10 +16,16 @@
 --btn:#cbd5e0;--btn-h:#b8c4d3;--sel:#0077a81f;--shadow:0 10px 30px #1a202c33}
 *{box-sizing:border-box}
 html,body{height:100%}
-body{margin:0;font:14px/1.4 "Segoe UI",system-ui,-apple-system,Roboto,sans-serif;background:var(--bg);color:var(--text);display:grid;grid-template-rows:48px minmax(0,1fr) 26px;overflow:hidden}
+body{margin:0;font:14px/1.45 "Segoe UI",system-ui,-apple-system,Roboto,sans-serif;background:var(--bg);color:var(--text);display:grid;grid-template-rows:50px minmax(0,1fr) 26px;overflow:hidden}
 button,input,select,textarea{font:inherit;color:inherit}
 :focus-visible{outline:2px solid var(--accent);outline-offset:1px}
-.mono,kbd,code,.infobar,.statusbar{font-family:Consolas,"SF Mono",ui-monospace,Menlo,monospace}
+input:focus,select:focus,textarea:focus{border-color:var(--accent);box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 22%,transparent);outline:none}
+.mono,kbd,code,.infobar,.statusbar{font-family:Consolas,"SF Mono",ui-monospace,Menlo,monospace;font-variant-numeric:tabular-nums}
+*{scrollbar-width:thin;scrollbar-color:var(--line2) transparent}
+::-webkit-scrollbar{width:8px;height:8px}
+::-webkit-scrollbar-track{background:transparent}
+::-webkit-scrollbar-thumb{background:var(--line2);border-radius:99px;border:2px solid transparent;background-clip:padding-box}
+::-webkit-scrollbar-thumb:hover{background:var(--faint);border:2px solid transparent;background-clip:padding-box}
 [hidden]{display:none!important}
 .ic{width:16px;height:16px;flex:none;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
 .ic.lg{width:22px;height:22px}
@@ -31,7 +37,7 @@ button,input,select,textarea{font:inherit;color:inherit}
 .brand small{font-weight:600;font-size:9px;color:var(--orange);border:1px solid color-mix(in srgb,var(--orange) 45%,transparent);border-radius:99px;padding:1px 7px}
 .excluded-row{opacity:.62}.excluded-row td:nth-child(5){text-decoration:line-through}
 .tabs{display:flex;align-items:stretch;gap:2px;min-width:0;overflow-x:auto;scrollbar-width:none}
-.tab{display:flex;align-items:center;gap:8px;padding:0 16px;background:transparent;border:0;border-bottom:3px solid transparent;color:var(--muted);cursor:pointer;font-weight:600;white-space:nowrap;flex:0 0 auto}
+.tab{display:flex;align-items:center;gap:8px;padding:0 15px;background:transparent;border:0;border-bottom:3px solid transparent;color:var(--muted);cursor:pointer;font-weight:600;white-space:nowrap;flex:0 0 auto;transition:background-color .15s ease,color .15s ease,border-color .15s ease}
 .tab:hover{color:var(--text);background:color-mix(in srgb,var(--card) 45%,transparent)}
 .tab[aria-selected=true]{color:var(--accent);background:var(--card);border-bottom-color:var(--accent)}
 [data-theme=light] .tab[aria-selected=true]{background:var(--bg)}
@@ -44,7 +50,8 @@ button,input,select,textarea{font:inherit;color:inherit}
 .dot.ok{background:var(--green);box-shadow:0 0 8px var(--green)}.dot.bad{background:var(--red);box-shadow:0 0 8px var(--red)}
 
 /* ---------- buttons ---------- */
-.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:30px;padding:0 11px;border-radius:6px;border:1px solid transparent;background:var(--btn);color:var(--text);cursor:pointer;font-size:13px;font-weight:600;white-space:nowrap}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:30px;padding:0 11px;border-radius:6px;border:1px solid transparent;background:var(--btn);color:var(--text);cursor:pointer;font-size:13px;font-weight:600;white-space:nowrap;transition:background-color .15s ease,border-color .15s ease,color .15s ease,transform .08s ease}
+.btn:active:not(:disabled){transform:translateY(1px)}
 .btn:hover:not(:disabled){background:var(--btn-h)}
 .btn:disabled{opacity:.45;cursor:not-allowed}
 .btn.icon{width:30px;padding:0}
@@ -171,7 +178,7 @@ canvas.enh{filter:contrast(1.35) brightness(1.06) saturate(1.15)}
 label,.lab{display:block;font-size:12px;color:var(--muted);margin:10px 0 4px;font-weight:600}
 .pn-b>label:first-child,.pn-b>.lab:first-child{margin-top:4px}
 .hint{font-size:12px;color:var(--faint);margin-top:5px;line-height:1.4}
-input,select,textarea{width:100%;height:32px;padding:0 9px;border-radius:6px;border:1px solid var(--line2);background:var(--input);color:var(--text);font-size:13px}
+input,select,textarea{width:100%;height:32px;padding:0 9px;border-radius:6px;border:1px solid var(--line2);background:var(--input);color:var(--text);font-size:13px;transition:border-color .15s ease,box-shadow .15s ease}
 textarea{height:auto;padding:7px 9px}
 input::placeholder{color:var(--faint)}
 input[type=range]{padding:0;height:22px;accent-color:var(--accent);background:transparent;border:0}
@@ -204,6 +211,7 @@ kbd{font-size:11px;background:var(--deep);border:1px solid var(--line2);border-b
 table{width:100%;border-collapse:collapse;font-size:12.5px}
 th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:middle}
 th{color:var(--faint);font-weight:700;font-size:11px;text-transform:uppercase;letter-spacing:.05em;position:sticky;top:0;background:var(--panel);z-index:1}
+tbody tr:hover td{background:color-mix(in srgb,var(--card) 26%,transparent)}
 tr.clickable{cursor:pointer}tr.clickable:hover td{background:color-mix(in srgb,var(--card) 50%,transparent)}
 tr.selected td{background:var(--sel);box-shadow:inset 2px 0 0 var(--accent)}
 tr.selected td:not(:first-child){box-shadow:none}
@@ -231,11 +239,26 @@ tr.selected td:not(:first-child){box-shadow:none}
 .legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px;vertical-align:-1px}
 
 /* ---------- training sub-tabs and metrics ---------- */
-.subtabs{display:flex;gap:6px;border-bottom:1px solid var(--line);margin:0 0 14px;padding-bottom:8px}
-.subtab{border:1px solid var(--line);border-radius:6px;background:var(--panel);color:var(--muted);padding:6px 12px;cursor:pointer;font-weight:600}
+.subtabs{display:flex;gap:6px;flex-wrap:wrap;border-bottom:1px solid var(--line);margin:0 0 14px;padding-bottom:10px}
+.subtab{border:1px solid var(--line);border-radius:7px;background:var(--panel);color:var(--muted);padding:6px 13px;cursor:pointer;font-weight:600;transition:background-color .15s ease,border-color .15s ease,color .15s ease}
+.subtab:hover{color:var(--text);border-color:var(--line2)}
 .subtab[aria-selected=true]{background:var(--sel);border-color:var(--accent);color:var(--accent)}
 .metric-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
 .metric-canvas{width:100%;height:230px;display:block;background:var(--deep);border:1px solid var(--line);border-radius:8px}
+.cw-kpi-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin:10px 0}
+.cw-kpi{background:color-mix(in srgb,var(--deep) 70%,transparent);border:1px solid var(--line);border-radius:8px;padding:10px 12px}
+.cw-kpi-label{font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);font-weight:700}
+.cw-kpi-val{font-size:20px;font-weight:800;font-family:Consolas,monospace;color:var(--text);margin-top:3px;line-height:1.15}
+.cw-kpi.accent .cw-kpi-val{color:var(--accent)}
+.cw-kpi-sub{font-size:11px;color:var(--faint);margin-top:3px}
+.cw-bar-wrap{display:flex;align-items:center;gap:8px}
+.cw-bar-track{flex:1;min-width:48px;height:6px;border-radius:99px;background:color-mix(in srgb,var(--line) 75%,transparent);overflow:hidden}
+.cw-bar-fill{height:100%;border-radius:99px;transition:width .2s ease}
+.cw-bar-fill.good{background:#22c55e}
+.cw-bar-fill.mid{background:#f59e0b}
+.cw-bar-fill.low{background:#ef4444}
+@media(max-width:900px){.cw-kpi-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:520px){.cw-kpi-grid{grid-template-columns:1fr}}
 .dataset-summary{max-height:220px;overflow:auto}
 @media(max-width:780px){.metric-grid{grid-template-columns:1fr}}
 
@@ -244,12 +267,12 @@ tr.selected td:not(:first-child){box-shadow:none}
 .page-in{max-width:1380px;width:100%;margin:0 auto;padding:20px 24px 40px}
 .page h1{margin:0 0 4px;font-size:22px;letter-spacing:-.01em}
 .page .lead{margin:0 0 18px;color:var(--muted);max-width:820px}
-.cardx{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin-bottom:14px;box-shadow:0 2px 10px color-mix(in srgb,var(--deep) 35%,transparent)}
+.cardx{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:15px 17px;margin-bottom:14px;box-shadow:0 2px 10px color-mix(in srgb,var(--deep) 35%,transparent),inset 0 1px 0 color-mix(in srgb,#fff 4%,transparent)}
 .cardx h2{margin:0 0 10px;font-size:13px;letter-spacing:.06em;text-transform:uppercase;color:var(--accent);display:flex;align-items:center;gap:8px}
 .cardx h2 .sp{margin-left:auto;text-transform:none;letter-spacing:0;font-weight:500;color:var(--faint);font-size:12px}
 .pipeline{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin-bottom:14px;position:relative}
-.step-card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px;display:flex;flex-direction:column;gap:8px;position:relative}
-.step-card:hover{border-color:var(--accent)}
+.step-card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px;display:flex;flex-direction:column;gap:8px;position:relative;transition:border-color .15s ease,transform .15s ease,box-shadow .15s ease}
+.step-card:hover{border-color:var(--accent);transform:translateY(-1px);box-shadow:0 6px 20px color-mix(in srgb,var(--deep) 55%,transparent)}
 .step-card .num{width:28px;height:28px;border-radius:50%;background:var(--accent);color:var(--on-accent);display:grid;place-items:center;font-weight:800}
 .step-card h3{margin:2px 0 0;font-size:16px;display:flex;align-items:center;gap:8px}
 .step-card p{margin:0;color:var(--muted);font-size:13px;flex:1}
@@ -666,6 +689,40 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
     <div class="cardx"><h2>Validation quality</h2><canvas id="qualityChart" class="metric-canvas" width="900" height="360"></canvas></div>
    </div>
    <div class="cardx"><h2>Epoch metrics · live updates</h2><div class="scroll" style="max-height:440px"><table><thead id="metricsTableHead"><tr><th>Epoch</th><th class="empty">Waiting for the first recorded epoch…</th></tr></thead><tbody id="metricsTableBody"><tr><td colspan="2" class="empty">No metrics loaded.</td></tr></tbody></table></div></div>
+   <div class="cardx" id="classwiseMetricsCard">
+    <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center">
+     <h2 style="margin:0">Classwise accuracy log &amp; class-filtered mAP</h2>
+     <span class="sp"></span>
+     <button class="btn ghost" onclick="selectClasswiseMode('active')">Classes with instances</button>
+     <button class="btn ghost" onclick="selectClasswiseMode('all')">All evaluated</button>
+     <button class="btn ghost" onclick="selectClasswiseMode('none')">Clear</button>
+     <button class="btn" onclick="downloadClasswiseMetricsCsv()">Export CSV</button>
+    </div>
+    <p class="hint" style="margin:6px 0 0">mAP@50 and mAP@50–95 are computed dynamically over your checked classes only, so classes without accurate datasets do not dilute the classes you trained on.</p>
+    <div id="classwiseKpiGrid" class="cw-kpi-grid">
+     <div class="cw-kpi accent"><div class="cw-kpi-label">Selected mAP@50</div><div class="cw-kpi-val" id="cwKpiMap50">—</div><div class="cw-kpi-sub" id="cwKpiMap50Sub">No classes selected</div></div>
+     <div class="cw-kpi accent"><div class="cw-kpi-label">Selected mAP@50–95</div><div class="cw-kpi-val" id="cwKpiMap95">—</div><div class="cw-kpi-sub" id="cwKpiMap95Sub">Mean across selected</div></div>
+     <div class="cw-kpi"><div class="cw-kpi-label">Selected Precision</div><div class="cw-kpi-val" id="cwKpiPrec">—</div><div class="cw-kpi-sub" id="cwKpiPrecSub">Macro average</div></div>
+     <div class="cw-kpi"><div class="cw-kpi-label">Selected Recall</div><div class="cw-kpi-val" id="cwKpiRec">—</div><div class="cw-kpi-sub" id="cwKpiRecSub">0 instances</div></div>
+    </div>
+    <div id="classwiseSummaryBar" class="banner info" style="margin-top:0">Waiting for validation classwise metrics…</div>
+    <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px">
+     <input id="classwiseSearch" type="search" placeholder="Filter classes by name…" aria-label="Filter classes" style="max-width:240px" oninput="renderClasswiseMetrics(currentMetrics ? currentMetrics.classwise : null)">
+     <select id="classwiseSort" aria-label="Sort classwise metrics" style="max-width:210px" onchange="renderClasswiseMetrics(currentMetrics ? currentMetrics.classwise : null)">
+      <option value="index">Sort: Class index</option>
+      <option value="map50_desc">Sort: mAP@50 (high → low)</option>
+      <option value="map50_asc">Sort: mAP@50 (low → high)</option>
+      <option value="instances_desc">Sort: Instances (high → low)</option>
+     </select>
+     <label class="check" style="margin:0"><input type="checkbox" id="classwiseHideEmpty" checked onchange="renderClasswiseMetrics(currentMetrics ? currentMetrics.classwise : null)"> Hide 0-instance classes</label>
+    </div>
+    <div class="scroll" style="max-height:440px;margin-top:10px">
+     <table>
+      <thead id="classwiseTableHead"><tr><th style="width:42px"><input type="checkbox" id="classwiseSelectAllCb" title="Toggle all visible evaluated classes" onchange="toggleVisibleClasswise(this.checked)"></th><th>Class</th><th>Images</th><th>Instances</th><th>Precision</th><th>Recall</th><th style="min-width:150px">mAP@50</th><th style="min-width:150px">mAP@50–95</th></tr></thead>
+      <tbody id="classwiseTableBody"><tr><td colspan="8" class="empty">No classwise validation metrics recorded for this run yet.</td></tr></tbody>
+     </table>
+    </div>
+   </div>
   </div>
   <div id="negativeView" hidden>
    <div class="cardx"><h2>Clip clean regions from any image or orthomosaic</h2>
@@ -2769,6 +2826,177 @@ function renderTrainingMetrics(metrics, state = {}) {
   } else {
     $('metricsLiveBatch').textContent = 'Waiting for the first training batch snapshot…';
   }
+  renderClasswiseMetrics(currentMetrics.classwise || null);
+}
+let selectedClasswiseSet = null;
+let lastClasswiseRunKey = null;
+let lastClasswiseRenderKey = null;
+function selectClasswiseMode(mode) {
+  const cw = currentMetrics && currentMetrics.classwise;
+  const rows = (cw && Array.isArray(cw.classes)) ? cw.classes : [];
+  if (mode === 'none') {
+    selectedClasswiseSet = new Set();
+  } else if (mode === 'all') {
+    selectedClasswiseSet = new Set(rows.filter(r => r.map50 !== null && r.map50 !== undefined).map(r => String(r.class_name)));
+  } else {
+    selectedClasswiseSet = new Set(rows.filter(r => Number(r.instances || 0) > 0 && r.map50 !== null && r.map50 !== undefined).map(r => String(r.class_name)));
+  }
+  renderClasswiseMetrics(cw || null);
+}
+function toggleClasswiseItem(className, checked) {
+  if (!selectedClasswiseSet) selectedClasswiseSet = new Set();
+  if (checked) selectedClasswiseSet.add(String(className));
+  else selectedClasswiseSet.delete(String(className));
+  renderClasswiseMetrics(currentMetrics ? currentMetrics.classwise : null);
+}
+function _fmtPct(val) {
+  if (val === null || val === undefined || !Number.isFinite(Number(val))) return '—';
+  return (Number(val) * 100).toFixed(2) + '%';
+}
+function _cwBarHtml(val) {
+  if (val === null || val === undefined || !Number.isFinite(Number(val))) return '<span class="hint">—</span>';
+  const n = Math.max(0, Math.min(1, Number(val)));
+  const pct = (n * 100).toFixed(1);
+  const tone = n >= 0.7 ? 'good' : (n >= 0.4 ? 'mid' : 'low');
+  return '<div class="cw-bar-wrap"><div class="cw-bar-track"><div class="cw-bar-fill ' + tone + '" style="width:' + pct + '%"></div></div><span class="mono" style="min-width:56px;text-align:right">' + esc((n * 100).toFixed(2) + '%') + '</span></div>';
+}
+function _getVisibleClasswiseRows(rows) {
+  const hideEmpty = Boolean($('classwiseHideEmpty') && $('classwiseHideEmpty').checked);
+  const query = String($('classwiseSearch') ? $('classwiseSearch').value : '').trim().toLowerCase();
+  const sortMode = $('classwiseSort') ? $('classwiseSort').value : 'index';
+  let visible = hideEmpty ? rows.filter(r => Number(r.instances || 0) > 0 || (r.map50 !== null && r.map50 !== undefined)) : rows.slice();
+  if (query) {
+    visible = visible.filter(r => String(r.class_name || '').toLowerCase().includes(query));
+  }
+  if (sortMode === 'map50_desc') {
+    visible.sort((a, b) => (b.map50 ?? -1) - (a.map50 ?? -1));
+  } else if (sortMode === 'map50_asc') {
+    visible.sort((a, b) => (a.map50 ?? 2) - (b.map50 ?? 2));
+  } else if (sortMode === 'instances_desc') {
+    visible.sort((a, b) => Number(b.instances || 0) - Number(a.instances || 0));
+  } else {
+    visible.sort((a, b) => Number(a.class_index || 0) - Number(b.class_index || 0));
+  }
+  return visible;
+}
+function toggleVisibleClasswise(checked) {
+  const cw = currentMetrics && currentMetrics.classwise;
+  const rows = (cw && Array.isArray(cw.classes)) ? cw.classes : [];
+  if (!selectedClasswiseSet) selectedClasswiseSet = new Set();
+  for (const r of _getVisibleClasswiseRows(rows)) {
+    if (r.map50 !== null && r.map50 !== undefined) {
+      if (checked) selectedClasswiseSet.add(String(r.class_name));
+      else selectedClasswiseSet.delete(String(r.class_name));
+    }
+  }
+  renderClasswiseMetrics(cw || null);
+}
+function downloadClasswiseMetricsCsv() {
+  const cw = currentMetrics && currentMetrics.classwise;
+  const rows = (cw && Array.isArray(cw.classes)) ? cw.classes : [];
+  if (!rows.length) { toast('No classwise metrics recorded for the selected run yet.', 'warn'); return; }
+  const headers = ['class_index', 'class_name', 'images', 'instances', 'precision', 'recall', 'map50', 'map50_95', 'selected'];
+  const quote = v => '"' + String(v ?? '').replace(/"/g, '""') + '"';
+  const lines = [headers.join(','), ...rows.map(r => [
+    r.class_index, r.class_name, r.images ?? 0, r.instances ?? 0,
+    r.precision ?? '', r.recall ?? '', r.map50 ?? '', r.map50_95 ?? '',
+    selectedClasswiseSet && selectedClasswiseSet.has(String(r.class_name)) ? 'true' : 'false'
+  ].map(quote).join(','))];
+  const url = URL.createObjectURL(new Blob([lines.join('\r\n') + '\r\n'], {type: 'text/csv;charset=utf-8'}));
+  const link = document.createElement('a');
+  const runName = (currentMetrics && currentMetrics.run_name) ? currentMetrics.run_name : 'training';
+  link.href = url; link.download = runName.replace(/[^a-zA-Z0-9_.-]/g, '_') + '_classwise_metrics.csv';
+  document.body.appendChild(link); link.click(); link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+function renderClasswiseMetrics(classwise) {
+  const summaryEl = $('classwiseSummaryBar');
+  const bodyEl = $('classwiseTableBody');
+  if (!summaryEl || !bodyEl) return;
+  const rows = (classwise && Array.isArray(classwise.classes)) ? classwise.classes : [];
+  const setKpi = (m50, m50Sub, m95, m95Sub, p, pSub, r, rSub) => {
+    if ($('cwKpiMap50')) $('cwKpiMap50').textContent = m50;
+    if ($('cwKpiMap50Sub')) $('cwKpiMap50Sub').textContent = m50Sub;
+    if ($('cwKpiMap95')) $('cwKpiMap95').textContent = m95;
+    if ($('cwKpiMap95Sub')) $('cwKpiMap95Sub').textContent = m95Sub;
+    if ($('cwKpiPrec')) $('cwKpiPrec').textContent = p;
+    if ($('cwKpiPrecSub')) $('cwKpiPrecSub').textContent = pSub;
+    if ($('cwKpiRec')) $('cwKpiRec').textContent = r;
+    if ($('cwKpiRecSub')) $('cwKpiRecSub').textContent = rSub;
+  };
+  if (!rows.length) {
+    if (lastClasswiseRenderKey !== 'empty') {
+      setKpi('—', 'No classes selected', '—', 'Mean across selected', '—', 'Macro average', '—', '0 instances');
+      summaryEl.textContent = 'No classwise validation metrics recorded for this run yet. Run validation/training to populate per-class accuracy.';
+      bodyEl.innerHTML = '<tr><td colspan="8" class="empty">No classwise validation metrics recorded for this run yet.</td></tr>';
+      if ($('classwiseSelectAllCb')) $('classwiseSelectAllCb').checked = false;
+      lastClasswiseRenderKey = 'empty';
+    }
+    return;
+  }
+  const runKey = (currentMetrics && currentMetrics.run_dir ? currentMetrics.run_dir : '') + '::' + rows.length;
+  if (runKey !== lastClasswiseRunKey || selectedClasswiseSet === null) {
+    selectedClasswiseSet = new Set(rows.filter(r => Number(r.instances || 0) > 0 && r.map50 !== null && r.map50 !== undefined).map(r => String(r.class_name)));
+    lastClasswiseRunKey = runKey;
+  }
+  const hideEmpty = Boolean($('classwiseHideEmpty') && $('classwiseHideEmpty').checked);
+  const query = String($('classwiseSearch') ? $('classwiseSearch').value : '').trim().toLowerCase();
+  const sortMode = $('classwiseSort') ? $('classwiseSort').value : 'index';
+  const renderKey = JSON.stringify([runKey, classwise.epoch, classwise.updated_utc, hideEmpty, query, sortMode, [...selectedClasswiseSet].sort()]);
+  if (renderKey === lastClasswiseRenderKey) return;
+  lastClasswiseRenderKey = renderKey;
+
+  const evaluatedSelected = rows.filter(r => selectedClasswiseSet.has(String(r.class_name)) && r.map50 !== null && r.map50 !== undefined && r.map50_95 !== null && r.map50_95 !== undefined);
+  const meanOf = (list, key) => {
+    const vals = list.map(r => Number(r[key])).filter(Number.isFinite);
+    return vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : null;
+  };
+  const selMap50 = meanOf(evaluatedSelected, 'map50');
+  const selMap95 = meanOf(evaluatedSelected, 'map50_95');
+  const selP = meanOf(evaluatedSelected, 'precision');
+  const selR = meanOf(evaluatedSelected, 'recall');
+  const selInst = evaluatedSelected.reduce((acc, r) => acc + Number(r.instances || 0), 0);
+  const epochLabel = classwise.epoch ? 'Epoch ' + classwise.epoch + ' · ' : '';
+  const activeSummary = classwise.summary_active || {};
+  if (evaluatedSelected.length) {
+    const clsWord = evaluatedSelected.length + ' class' + (evaluatedSelected.length === 1 ? '' : 'es');
+    setKpi(
+      _fmtPct(selMap50), clsWord + ' selected',
+      _fmtPct(selMap95), activeSummary.map50_95 != null ? 'Active-all: ' + _fmtPct(activeSummary.map50_95) : 'Mean across selected',
+      _fmtPct(selP), 'Macro average',
+      _fmtPct(selR), selInst + ' validation instances'
+    );
+    summaryEl.innerHTML = '<strong>' + esc(epochLabel) + 'Filtered to ' + esc(clsWord) + ' (' + selInst + ' instances)</strong>'
+      + (activeSummary.class_count ? ' · Active-classes baseline (' + activeSummary.class_count + ' classes): mAP@50 ' + esc(_fmtPct(activeSummary.map50)) + ', mAP@50–95 ' + esc(_fmtPct(activeSummary.map50_95)) : '');
+  } else {
+    setKpi('—', 'No classes selected', '—', 'Mean across selected', '—', 'Macro average', '—', '0 instances');
+    summaryEl.textContent = epochLabel + 'Check one or more evaluated classes below to compute class-filtered mAP@50 and mAP@50–95.';
+  }
+  const visible = _getVisibleClasswiseRows(rows);
+  const visibleEvaluated = visible.filter(r => r.map50 !== null && r.map50 !== undefined);
+  if ($('classwiseSelectAllCb')) {
+    $('classwiseSelectAllCb').checked = visibleEvaluated.length > 0 && visibleEvaluated.every(r => selectedClasswiseSet.has(String(r.class_name)));
+  }
+  if (!visible.length) {
+    bodyEl.innerHTML = '<tr><td colspan="8" class="empty">No matching classes in this view. Clear the search filter or uncheck "Hide 0-instance classes".</td></tr>';
+    return;
+  }
+  bodyEl.innerHTML = visible.map(row => {
+    const clsName = String(row.class_name || ('class_' + row.class_index));
+    const hasMetrics = row.map50 !== null && row.map50 !== undefined;
+    const checked = selectedClasswiseSet.has(clsName) && hasMetrics ? ' checked' : '';
+    const disabled = hasMetrics ? '' : ' disabled';
+    return '<tr' + (hasMetrics ? ' style="cursor:pointer" onclick="if(event.target.type!==\'checkbox\'){const cb=this.querySelector(\'input[type=checkbox]\');if(cb&&!cb.disabled){cb.checked=!cb.checked;toggleClasswiseItem(' + esc(JSON.stringify(clsName)) + ',cb.checked);}}"' : '') + '>'
+      + '<td><input type="checkbox"' + checked + disabled + ' onchange="toggleClasswiseItem(' + esc(JSON.stringify(clsName)) + ', this.checked)"></td>'
+      + '<td><strong>' + esc(clsName) + '</strong>' + (Number(row.instances || 0) === 0 ? ' <span class="pill" style="background:var(--line);color:var(--muted)">0 inst</span>' : '') + '</td>'
+      + '<td class="mono">' + esc(row.images ?? 0) + '</td>'
+      + '<td class="mono">' + esc(row.instances ?? 0) + '</td>'
+      + '<td class="mono">' + esc(_fmtPct(row.precision)) + '</td>'
+      + '<td class="mono">' + esc(_fmtPct(row.recall)) + '</td>'
+      + '<td>' + _cwBarHtml(row.map50) + '</td>'
+      + '<td>' + _cwBarHtml(row.map50_95) + '</td>'
+      + '</tr>';
+  }).join('');
 }
 async function refreshLiveTrainingMetrics() {
   const live = await api('/api/v1/train/live-metrics');
@@ -2819,7 +3047,7 @@ async function loadTrainingRuns() {
     }
     if (live && live.run_name === select.value && live.metrics) renderTrainingMetrics(live.metrics, live);
     else if (options.length) await loadSelectedMetrics();
-    else { currentMetrics = null; lastEpochRenderKey = null; $('metricsRunInfo').textContent = 'No training runs with recorded metrics were found in the selected installation folder.'; $('metricsTableHead').innerHTML = '<tr><th>Epoch</th><th>Metrics</th></tr>'; $('metricsTableBody').innerHTML = '<tr><td colspan="2" class="empty">No metrics loaded.</td></tr>'; drawMetricChart($('lossChart'), [], [], 'No metrics'); drawMetricChart($('qualityChart'), [], [], 'No metrics'); }
+    else { currentMetrics = null; lastEpochRenderKey = null; $('metricsRunInfo').textContent = 'No training runs with recorded metrics were found in the selected installation folder.'; $('metricsTableHead').innerHTML = '<tr><th>Epoch</th><th>Metrics</th></tr>'; $('metricsTableBody').innerHTML = '<tr><td colspan="2" class="empty">No metrics loaded.</td></tr>'; drawMetricChart($('lossChart'), [], [], 'No metrics'); drawMetricChart($('qualityChart'), [], [], 'No metrics'); renderClasswiseMetrics(null); }
   } catch (e) { $('metricsRunInfo').textContent = 'Could not load training runs: ' + e.message; }
 }
 let metricsShareId = null;
@@ -5819,12 +6047,12 @@ async function updateVlmPatternPrompt() {
       $('vlmAutoPromptText').textContent = 'This completed run contains ' + total +
         ' detection(s)' + (summaryText ? '. Repeated issue classes: ' + summaryText : '') +
         memoryText + '. Ask the VLM to compare recurring visual patterns and search across the other classes.';
-      $('vlmBadge').textContent = String(total);
-      $('vlmAutoPrompt').hidden = false;
-      $('vlmJobBadge').textContent = 'Job ' + D.jobId;
+      if ($('vlmBadge')) $('vlmBadge').textContent = String(total);
+      if ($('vlmAutoPrompt')) $('vlmAutoPrompt').hidden = false;
+      if ($('vlmJobBadge')) $('vlmJobBadge').textContent = 'Job ' + D.jobId;
     } else {
-      $('vlmBadge').textContent = '';
-      $('vlmAutoPrompt').hidden = true;
+      if ($('vlmBadge')) $('vlmBadge').textContent = '';
+      if ($('vlmAutoPrompt')) $('vlmAutoPrompt').hidden = true;
     }
   } catch (_error) {
     // A missing summary must not block ordinary detection review.

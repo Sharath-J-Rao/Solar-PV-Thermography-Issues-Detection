@@ -928,6 +928,8 @@ def execute_training_job(
                                 shutil.copy2(src_w, run_dir / "weights" / wf)
                         if (last_stage_dir / "results.csv").is_file():
                             shutil.copy2(last_stage_dir / "results.csv", run_dir / "results.csv")
+                        if (last_stage_dir / "classwise_metrics.json").is_file():
+                            shutil.copy2(last_stage_dir / "classwise_metrics.json", run_dir / "classwise_metrics.json")
                 finally:
                     shutil.rmtree(stage_cache_root, ignore_errors=True)
             else:

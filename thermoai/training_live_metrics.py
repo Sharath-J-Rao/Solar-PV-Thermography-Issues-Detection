@@ -46,18 +46,40 @@ def _named_values(names: Any, values: Any, prefix: str) -> dict[str, float]:
     }
 
 
+def _atomic_write_json(target: Path, payload: dict[str, Any], *, prefix: str) -> None:
+    """Atomically write JSON payload to target without following links/reparse points."""
+    folder = target.parent
+    if is_link_or_reparse_point(folder):
+        raise OSError("Training run directory cannot be a link or reparse point.")
+    folder.mkdir(parents=True, exist_ok=True)
+    if is_link_or_reparse_point(target):
+        raise OSError(f"Metrics file cannot be a link or reparse point: {target.name}")
+    encoded = json.dumps(payload, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
+    descriptor, temporary_name = tempfile.mkstemp(prefix=prefix, suffix=".tmp", dir=folder)
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            descriptor = -1
+            stream.write(encoded)
+        if is_link_or_reparse_point(temporary):
+            raise OSError("Metrics temp file became a link or reparse point.")
+        os.replace(temporary, target)
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def write_live_batch_metrics(trainer: Any, run_dir: str | Path | None = None) -> dict[str, Any] | None:
     """Atomically publish the latest batch's moving loss and optimizer learning rates."""
     raw_dir = run_dir or getattr(trainer, "save_dir", None)
     if not raw_dir:
         return None
     folder = Path(raw_dir).expanduser().absolute()
-    if is_link_or_reparse_point(folder):
-        raise OSError("Training run directory cannot be a link or reparse point.")
-    folder.mkdir(parents=True, exist_ok=True)
     target = folder / "live_metrics.json"
-    if is_link_or_reparse_point(target):
-        raise OSError("Live training metrics file cannot be a link or reparse point.")
 
     epoch = max(1, int(getattr(trainer, "epoch", 0) or 0) + 1)
     batch_index = getattr(trainer, "batch_i", None)
@@ -84,24 +106,177 @@ def write_live_batch_metrics(trainer: Any, run_dir: str | Path | None = None) ->
         "learning_rates": learning_rates,
         "updated_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
-    encoded = json.dumps(payload, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
-    descriptor, temporary_name = tempfile.mkstemp(prefix=".live_metrics-", suffix=".tmp", dir=folder)
-    temporary = Path(temporary_name)
+    _atomic_write_json(target, payload, prefix=".live_metrics-")
+    return payload
+
+
+def _safe_finite_float(value: Any, decimals: int = 5) -> float | None:
     try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            descriptor = -1
-            stream.write(encoded)
-            # This is an ephemeral dashboard snapshot, not durable training state.
-            # Closing the file flushes userspace buffers; an fsync on every batch
-            # would synchronously stall the training process and GPU input pipeline.
-        if is_link_or_reparse_point(temporary):
-            raise OSError("Live training metrics temp file became a link or reparse point.")
-        os.replace(temporary, target)
-    finally:
-        if descriptor >= 0:
-            os.close(descriptor)
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(number):
+        return None
+    return round(number, decimals)
+
+
+def summarize_classwise_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Compute macro-averaged precision, recall, mAP50, and mAP50-95 over evaluated rows."""
+    evaluated = [
+        row for row in rows
+        if row.get("map50") is not None and row.get("map50_95") is not None
+    ]
+    if not evaluated:
+        return {
+            "class_count": 0,
+            "total_instances": 0,
+            "precision": None,
+            "recall": None,
+            "map50": None,
+            "map50_95": None,
+            "classes": [],
+        }
+
+    def _mean(key: str) -> float | None:
+        vals = [float(r[key]) for r in evaluated if r.get(key) is not None and math.isfinite(float(r[key]))]
+        return round(sum(vals) / len(vals), 5) if vals else None
+
+    return {
+        "class_count": len(evaluated),
+        "total_instances": sum(int(r.get("instances") or 0) for r in evaluated),
+        "precision": _mean("precision"),
+        "recall": _mean("recall"),
+        "map50": _mean("map50"),
+        "map50_95": _mean("map50_95"),
+        "classes": [str(r.get("class_name") or r.get("class_index")) for r in evaluated],
+    }
+
+
+def extract_classwise_metrics(source: Any, *, epoch: int | None = None) -> dict[str, Any] | None:
+    """Extract per-class P, R, mAP50, mAP50-95, and instance counts from Ultralytics metrics."""
+    validator = getattr(source, "validator", None) or source
+    metrics = getattr(validator, "metrics", None) or validator
+    ap_indices_raw = getattr(metrics, "ap_class_index", None)
+    if ap_indices_raw is None:
+        return None
+    ap_indices = [int(x) for x in _plain_numbers(ap_indices_raw) if math.isfinite(x)]
+
+    raw_names = getattr(metrics, "names", None) or getattr(validator, "names", None) or {}
+    if isinstance(raw_names, (list, tuple)):
+        names_map = {idx: str(name) for idx, name in enumerate(raw_names)}
+    elif isinstance(raw_names, dict):
+        names_map = {int(k): str(v) for k, v in raw_names.items()}
+    else:
+        names_map = {}
+
+    nt_per_class = [int(x) if math.isfinite(x) else 0 for x in _plain_numbers(getattr(metrics, "nt_per_class", None))]
+    nt_per_image = [int(x) if math.isfinite(x) else 0 for x in _plain_numbers(getattr(metrics, "nt_per_image", None))]
+
+    class_result_fn = getattr(metrics, "class_result", None)
+    box_metric = getattr(metrics, "box", None)
+    if not callable(class_result_fn) and box_metric is not None:
+        class_result_fn = getattr(box_metric, "class_result", None)
+    if not callable(class_result_fn):
+        return None
+
+    evaluated_by_index: dict[int, dict[str, Any]] = {}
+    for pos, cls_idx in enumerate(ap_indices):
         try:
-            temporary.unlink(missing_ok=True)
-        except OSError:
-            pass
+            vals = class_result_fn(pos)
+        except Exception:
+            continue
+        if not isinstance(vals, (tuple, list)) or len(vals) < 4:
+            continue
+        instances = nt_per_class[cls_idx] if cls_idx < len(nt_per_class) else 0
+        images = nt_per_image[cls_idx] if cls_idx < len(nt_per_image) else 0
+        evaluated_by_index[cls_idx] = {
+            "class_index": cls_idx,
+            "class_name": names_map.get(cls_idx, f"class_{cls_idx}"),
+            "images": images,
+            "instances": instances,
+            "present": instances > 0,
+            "precision": _safe_finite_float(vals[0]),
+            "recall": _safe_finite_float(vals[1]),
+            "map50": _safe_finite_float(vals[2]),
+            "map50_95": _safe_finite_float(vals[3]),
+        }
+
+    if not evaluated_by_index:
+        return None
+
+    all_indices = sorted(set(names_map.keys()) | set(evaluated_by_index.keys()))
+    rows: list[dict[str, Any]] = []
+    for cls_idx in all_indices:
+        if cls_idx in evaluated_by_index:
+            rows.append(evaluated_by_index[cls_idx])
+        else:
+            instances = nt_per_class[cls_idx] if cls_idx < len(nt_per_class) else 0
+            images = nt_per_image[cls_idx] if cls_idx < len(nt_per_image) else 0
+            rows.append({
+                "class_index": cls_idx,
+                "class_name": names_map.get(cls_idx, f"class_{cls_idx}"),
+                "images": images,
+                "instances": instances,
+                "present": instances > 0,
+                "precision": None,
+                "recall": None,
+                "map50": None,
+                "map50_95": None,
+            })
+
+    evaluated_rows = [row for row in rows if row["map50"] is not None]
+    active_rows = [row for row in evaluated_rows if int(row.get("instances") or 0) > 0]
+    resolved_epoch = epoch
+    if resolved_epoch is None and hasattr(source, "epoch"):
+        resolved_epoch = max(1, int(getattr(source, "epoch", 0) or 0) + 1)
+
+    return {
+        "epoch": resolved_epoch,
+        "updated_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "classes": rows,
+        "summary_all": summarize_classwise_rows(evaluated_rows),
+        "summary_active": summarize_classwise_rows(active_rows),
+    }
+
+
+def format_classwise_log(payload: dict[str, Any]) -> str:
+    """Format a compact per-class validation accuracy log table."""
+    epoch = payload.get("epoch")
+    header = f"Classwise validation accuracy (epoch {epoch})" if epoch is not None else "Classwise validation accuracy"
+    active = [row for row in (payload.get("classes") or []) if row.get("map50") is not None]
+    lines = [
+        header,
+        f"{'Class':<28} {'Img':>5} {'Inst':>6} {'P':>7} {'R':>7} {'mAP50':>7} {'mAP50-95':>8}",
+    ]
+    for row in active:
+        p = f"{row['precision']:.4f}" if row.get("precision") is not None else "   n/a"
+        r = f"{row['recall']:.4f}" if row.get("recall") is not None else "   n/a"
+        m50 = f"{row['map50']:.4f}" if row.get("map50") is not None else "   n/a"
+        m95 = f"{row['map50_95']:.4f}" if row.get("map50_95") is not None else "    n/a"
+        lines.append(
+            f"{str(row['class_name'])[:28]:<28} {int(row.get('images') or 0):>5} "
+            f"{int(row.get('instances') or 0):>6} {p:>7} {r:>7} {m50:>7} {m95:>8}"
+        )
+    s_act = payload.get("summary_active") or {}
+    if s_act.get("class_count"):
+        def _fmt(val: Any) -> str:
+            return f"{float(val):.4f}" if val is not None else "n/a"
+        lines.append(
+            f"Active-classes mean ({s_act['class_count']} classes, {s_act['total_instances']} inst): "
+            f"P={_fmt(s_act.get('precision'))} R={_fmt(s_act.get('recall'))} "
+            f"mAP50={_fmt(s_act.get('map50'))} mAP50-95={_fmt(s_act.get('map50_95'))}"
+        )
+    return "\n".join(lines)
+
+
+def write_classwise_metrics(trainer: Any, run_dir: str | Path | None = None) -> dict[str, Any] | None:
+    """Atomically write classwise_metrics.json beside the run artifacts."""
+    raw_dir = run_dir or getattr(trainer, "save_dir", None)
+    if not raw_dir:
+        return None
+    payload = extract_classwise_metrics(trainer)
+    if payload is None:
+        return None
+    folder = Path(raw_dir).expanduser().absolute()
+    _atomic_write_json(folder / "classwise_metrics.json", payload, prefix=".classwise_metrics-")
     return payload

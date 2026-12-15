@@ -98,8 +98,14 @@ def build_router(*, settings: SettingsStore,
             return Response(buffer.getvalue(), media_type='text/csv', headers=headers)
         return JSONResponse(payload, headers=headers)
 
+    def _parse_class_filter(raw_classes: str | None) -> list[str] | None:
+        if raw_classes is None:
+            return None
+        parsed = [item.strip() for item in raw_classes.split(",") if item.strip()]
+        return parsed
+
     @router.get("/api/v1/train/live-metrics")
-    def live_training_metrics() -> dict[str, Any]:
+    def live_training_metrics(classes: str | None = Query(None, max_length=2000)) -> dict[str, Any]:
         """Return the current run state and latest results.csv rows while Ultralytics is training."""
         from ..training import TrainingDataError, read_run_metrics
 
@@ -108,10 +114,10 @@ def build_router(*, settings: SettingsStore,
         if not run_dir:
             return snapshot
         try:
-            metrics = read_run_metrics(run_dir)
+            metrics = read_run_metrics(run_dir, classes=_parse_class_filter(classes))
         except (TrainingDataError, OSError):
             metrics = {"run_name": snapshot.get("run_name"), "run_dir": run_dir,
-                       "columns": [], "rows": [], "final": {}, "metadata": {}, "metrics_available": False}
+                       "columns": [], "rows": [], "final": {}, "metadata": {}, "metrics_available": False, "classwise": None}
         return {**snapshot, "metrics": metrics}
 
     @router.get("/api/v1/train/runs")
@@ -126,12 +132,15 @@ def build_router(*, settings: SettingsStore,
         return list_training_runs(runs_dir)
 
     @router.get("/api/v1/train/metrics")
-    def training_metrics(run_name: str = Query(..., min_length=1, max_length=160)) -> dict[str, Any]:
+    def training_metrics(
+        run_name: str = Query(..., min_length=1, max_length=160),
+        classes: str | None = Query(None, max_length=2000),
+    ) -> dict[str, Any]:
         from ..training import TrainingDataError, read_run_metrics
 
         candidate = resolve_run(run_name)
         try:
-            return read_run_metrics(candidate)
+            return read_run_metrics(candidate, classes=_parse_class_filter(classes))
         except TrainingDataError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
