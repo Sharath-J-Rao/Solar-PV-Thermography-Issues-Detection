@@ -57,13 +57,18 @@ class SlidingWindowRateLimiter:
         timestamp = time.monotonic() if now is None else float(now)
         cutoff = timestamp - self.window_seconds
         with self._lock:
-            if len(self._buckets) > 4096:
+            if len(self._buckets) >= 4096 and key not in self._buckets:
                 stale_keys = [
                     k for k, stamps in self._buckets.items()
                     if not stamps or stamps[-1] <= cutoff
                 ]
                 for k in stale_keys:
                     self._buckets.pop(k, None)
+                if len(self._buckets) >= 4096:
+                    # Evict oldest-seen keys so memory stays strictly bounded under IP floods.
+                    excess = len(self._buckets) - 4095
+                    for k in list(self._buckets.keys())[:excess]:
+                        self._buckets.pop(k, None)
             timestamps = [t for t in self._buckets.get(key, ()) if t > cutoff]
             if len(timestamps) >= self.max_requests:
                 retry_after = max(1, int(self.window_seconds - (timestamp - timestamps[0])) + 1)
@@ -184,7 +189,8 @@ def required_role_for_request(method: str, path: str) -> str:
     } or norm_path.startswith("/api/v1/system/email/") or norm_path.startswith("/api/v1/system/mcp/") or norm_path.startswith("/api/v1/system/docker-host") or norm_path.startswith("/api/v1/system/setup/"):
         return "admin"
     if (
-        norm_path.startswith("/api/v1/detections/")
+        norm_path.endswith("/review")
+        or norm_path.endswith("/vlm-review")
         or norm_path.endswith("/edit")
         or norm_path.endswith("/reviewed-missed-issues")
         or norm_path.endswith("/export-geojson")

@@ -545,6 +545,7 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
 
         for suffix in ("-wal", "-shm"):
             Path(str(store.path) + suffix).unlink(missing_ok=True)
+            Path(str(home / VLM_DB_NAME) + suffix).unlink(missing_ok=True)
 
         os.replace(staged_db, store.path)
         apply_started = True
@@ -560,6 +561,8 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
             staged = stage_dir / VLM_DB_NAME
             reject_linked_path_components(home, target, label="Restored VLM pattern memory")
             _check_vlm_memory_database(staged)
+            for suffix in ("-wal", "-shm"):
+                Path(str(target) + suffix).unlink(missing_ok=True)
             os.replace(staged, target)
         for name in evidence_members:
             target = home / name
@@ -588,6 +591,7 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
         # A WAL belonging to the failed incoming DB must never be replayed over the rollback copy.
         for suffix in ("-wal", "-shm"):
             Path(str(store.path) + suffix).unlink(missing_ok=True)
+            Path(str(home / VLM_DB_NAME) + suffix).unlink(missing_ok=True)
         # Roll back each managed file if any apply/validation step failed.
         for path in managed_paths:
             try:

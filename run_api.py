@@ -71,7 +71,7 @@ def _probe_existing_instance(port: int = DEFAULT_PORT, timeout: float = 1.5) -> 
                 return None
             payload = json.loads(response.read(8192).decode("utf-8"))
         if not (isinstance(payload, dict) and payload.get("status") == "ok"
-                and payload.get("profile") == "solar_pv_qc_full_taxonomy_v1"
+                and str(payload.get("profile") or "").startswith("solar_pv_qc_full_taxonomy_v")
                 and payload.get("class_count") == 41 and payload.get("storage") == "sqlite"):
             return None
         with opener.open(urllib.request.Request(url, headers={"Cache-Control": "no-cache"}),

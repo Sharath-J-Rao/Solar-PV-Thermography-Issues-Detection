@@ -32,7 +32,7 @@ services:
     volumes:
       - solarpv_data:/data
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/healthz', timeout=3)"]
+      test: ["CMD", "python", "-c", "import os, urllib.request; urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:8000/api/v1/healthz', headers={'Host': next((h.strip() for h in os.environ.get('SOLARPV_ALLOWED_HOSTS','').split(',') if h.strip()), '127.0.0.1')}), timeout=3)"]
       interval: 15s
       timeout: 5s
       start_period: 10s
@@ -74,7 +74,13 @@ services:
       - ALL
 
   training-worker:
-    image: solarpv:hosted
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        SOLARPV_EXTRAS: ${SOLARPV_TRAINING_EXTRAS:-raster,image,inference,training,mcp,vector}
+        SOLARPV_TORCH_CHANNEL: ${SOLARPV_TORCH_CHANNEL:-cpu}
+    image: solarpv:training
     depends_on:
       api:
         condition: service_healthy
@@ -86,7 +92,7 @@ services:
     volumes:
       - solarpv_data:/data
     healthcheck:
-      test: ["CMD", "python", "run_training_worker.py", "--database", "/data/app.sqlite3", "--healthcheck"]
+      test: ["CMD", "python", "-c", "import torch, ultralytics, subprocess, sys; sys.exit(subprocess.call([sys.executable, 'run_training_worker.py', '--database', '/data/app.sqlite3', '--healthcheck']))"]
       interval: 30s
       timeout: 5s
       start_period: 15s

@@ -5,7 +5,8 @@ import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
+from urllib.request import url2pathname
 
 from .filesystem import is_link_or_reparse_point, is_regular_nonsymlink_file, resolve_within_root
 
@@ -42,7 +43,7 @@ def parse_object_uri(uri: str | Path) -> ObjectLocation:
             raise ObjectStorageError(f"Invalid {scheme}:// object URI: {raw}")
         return ObjectLocation(scheme=scheme, bucket=bucket, key=key, raw_uri=raw)
     if scheme in {"", "file"} or (len(raw) >= 2 and raw[1] == ":" and raw[0].isalpha()):
-        local_path = parsed.path if scheme == "file" else raw
+        local_path = url2pathname(unquote(parsed.path)) if scheme == "file" else raw
         return ObjectLocation(scheme="local", bucket="", key=local_path, raw_uri=raw)
     raise ObjectStorageError(f"Unsupported object storage scheme {scheme!r}; use local paths, s3://, or gs://.")
 
@@ -94,7 +95,7 @@ class LocalObjectStorage:
 
     def upload_file(self, source: Path, location: ObjectLocation) -> str:
         src = Path(source)
-        if not is_regular_nonsymlink_file(src):
+        if is_link_or_reparse_point(src) or not is_regular_nonsymlink_file(src):
             raise ObjectStorageError("Upload source must be a regular, non-linked file.")
         target = self._resolve(location, must_exist=False)
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -120,7 +121,8 @@ class S3ObjectStorage:
             import boto3
         except ImportError as exc:
             raise ObjectStorageError("Amazon S3 (s3://) requires the optional 'boto3' package.") from exc
-        self._client = boto3.client("s3")
+        endpoint_url = (os.getenv("S3_ENDPOINT_URL") or "").strip() or None
+        self._client = boto3.client("s3", endpoint_url=endpoint_url) if endpoint_url else boto3.client("s3")
         return self._client
 
     def exists(self, location: ObjectLocation) -> bool:
@@ -156,7 +158,7 @@ class S3ObjectStorage:
 
     def upload_file(self, source: Path, location: ObjectLocation) -> str:
         src = Path(source)
-        if not is_regular_nonsymlink_file(src):
+        if is_link_or_reparse_point(src) or not is_regular_nonsymlink_file(src):
             raise ObjectStorageError("Upload source must be a regular, non-linked file.")
         try:
             self._s3().upload_file(str(src), location.bucket, location.key)
@@ -229,7 +231,7 @@ class GCSObjectStorage:
 
     def upload_file(self, source: Path, location: ObjectLocation) -> str:
         src = Path(source)
-        if not is_regular_nonsymlink_file(src):
+        if is_link_or_reparse_point(src) or not is_regular_nonsymlink_file(src):
             raise ObjectStorageError("Upload source must be a regular, non-linked file.")
         try:
             self._blob(location).upload_from_filename(str(src))

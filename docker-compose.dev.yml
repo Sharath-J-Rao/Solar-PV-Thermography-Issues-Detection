@@ -7,13 +7,13 @@ services:
       SOLARPV_RATE_LIMIT_RPM: "0"
       SOLARPV_ENABLE_AI_COPILOT: "1"
     volumes:
-      - .:/app
+      - .:/opt/solarpv
       - solarpv_data:/data
   inference-worker:
     volumes:
-      - .:/app
+      - .:/opt/solarpv
       - solarpv_data:/data
   training-worker:
     volumes:
-      - .:/app
+      - .:/opt/solarpv
       - solarpv_data:/data

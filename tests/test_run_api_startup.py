@@ -55,7 +55,7 @@ def test_existing_instance_probe_requires_solarpv_health_contract(monkeypatch):
                 return FakeResponse(self.payload)
             return FakeResponse(b"<html></html>")
 
-    good = b'{"status":"ok","profile":"solar_pv_qc_full_taxonomy_v1","class_count":41,"storage":"sqlite"}'
+    good = b'{"status":"ok","profile":"solar_pv_qc_full_taxonomy_v2","class_count":41,"storage":"sqlite"}'
     monkeypatch.setattr(run_api.urllib.request, "build_opener", lambda *_args: FakeOpener(good))
     assert run_api._probe_existing_instance(8765) == "http://127.0.0.1:8765/"
 

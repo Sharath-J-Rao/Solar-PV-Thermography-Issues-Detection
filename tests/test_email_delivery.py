@@ -1,4 +1,5 @@
 """Gmail outbox regression coverage without network access."""
+from unittest.mock import create_autospec
 from thermoai import email_delivery as mail
 
 
@@ -8,7 +9,8 @@ def test_retry_and_delivery(tmp_path, monkeypatch):
         db.execute("INSERT INTO deliveries(id,job_id,payload,state,next_at) VALUES(?,?,?,?,?)",
                    ("test", "job", b"{}", "queued", 0))
     calls = []
-    monkeypatch.setattr(mail, "send", lambda *args: calls.append(args))
+    mock_send = create_autospec(mail.send, spec_set=True, side_effect=lambda payload, job_id, key, *, home=None: calls.append((payload, job_id, key, home)))
+    monkeypatch.setattr(mail, "send", mock_send)
     mail.process_one(tmp_path)
     mail.process_one(tmp_path)
     assert len(calls) == 1
@@ -42,11 +44,11 @@ def test_uncertain_provider_outcome_not_retried(tmp_path, monkeypatch):
     key = mail.enqueue_failure(tmp_path, "job")
     calls = []
 
-    def send(*args):
-        calls.append(args)
+    def _send(payload, job_id, delivery_key, *, home=None):
+        calls.append((payload, job_id, delivery_key, home))
         raise mail.UncertainDeliveryError("unknown")
 
-    monkeypatch.setattr(mail, "send", send)
+    monkeypatch.setattr(mail, "send", create_autospec(mail.send, spec_set=True, side_effect=_send))
     mail.process_one(tmp_path)
     mail.process_one(tmp_path)
     assert len(calls) == 1
@@ -73,11 +75,11 @@ def test_expired_delivery_cannot_overwrite_new_attempt(tmp_path, monkeypatch):
     monkeypatch.setenv("SOLARPV_EMAIL_ENABLED", "1")
     key = mail.enqueue_failure(tmp_path, "job")
 
-    def send(*args):
+    def _send(payload, job_id, delivery_key, *, home=None):
         with mail.connect(tmp_path) as db:
             db.execute("UPDATE deliveries SET state='uncertain', next_at=0 WHERE id=?", (key,))
         assert mail.retry(tmp_path, key)
 
-    monkeypatch.setattr(mail, "send", send)
+    monkeypatch.setattr(mail, "send", create_autospec(mail.send, spec_set=True, side_effect=_send))
     mail.process_one(tmp_path)
     assert mail.history(tmp_path)[0]["state"] == "queued"

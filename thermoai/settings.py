@@ -366,10 +366,13 @@ class SettingsStore:
             return data
 
     def _write(self, data: dict[str, dict[str, Any]]) -> None:
+        import tempfile
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}.tmp")
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{self.path.name}.", suffix=".tmp", dir=str(self.path.parent))
+        tmp = Path(tmp_name)
         try:
-            tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(json.dumps(data, indent=2, ensure_ascii=False))
             os.replace(tmp, self.path)
         except OSError as exc:
             raise SettingsError(f"Could not save settings to {self.path}: {exc}") from exc
@@ -498,5 +501,5 @@ def training_overrides(train: dict[str, Any]) -> dict[str, Any]:
         out["time"] = tl
     dev = train.get("TrainDevice", "auto")
     out["device"] = resolve_device(dev if dev != "auto" else train.get("Device", "auto"))
-    out["workers"] = int(train.get("Workers", 0))
+    out["workers"] = resolve_training_workers(train, out["device"])
     return out

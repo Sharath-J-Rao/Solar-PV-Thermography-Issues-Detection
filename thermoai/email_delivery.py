@@ -96,7 +96,10 @@ def connect(home: Path):
     path = home / "email_outbox.sqlite3"
     reject_linked_path_components(home, path, label="Email outbox")
     db = sqlite3.connect(path, timeout=10)
+    db.execute("PRAGMA busy_timeout=10000")
+    db.execute("PRAGMA journal_mode=WAL")
     db.execute("CREATE TABLE IF NOT EXISTS deliveries (id TEXT PRIMARY KEY, job_id TEXT NOT NULL, payload BLOB, state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_at REAL NOT NULL, error TEXT)")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_deliveries_due ON deliveries(state, next_at)")
     try:
         with db:
             yield db
@@ -336,7 +339,7 @@ def process_one(home: Path) -> None:
         lease = time.time() + 600
         db.execute("UPDATE deliveries SET state='sending',attempts=attempts+1,next_at=? WHERE id=?", (lease, key))
     try:
-        send(payload, job, key, home)
+        send(payload, job, key, home=home)
     except Exception as exc:
         # Never expose credentials or SMTP server response text.
         with connect(home) as db:

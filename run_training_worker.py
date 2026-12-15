@@ -25,16 +25,20 @@ def _check_training_worker_health(database_path: str) -> dict[str, str]:
 
 def _poll_training_queue(database_path: str, app_home_path: str, poll_seconds: float, stop_event: threading.Event) -> int:
     from thermoai.diagnostics import configure_app_logging
+    from thermoai.filesystem import is_link_or_reparse_point, reject_linked_path_components
     from thermoai.settings import SettingsStore
     from thermoai.store import SQLiteStore
     from thermoai.training_job_runner import execute_training_job
     from thermoai.training_models import TrainRequest
     from thermoai.training_worker_services import TrainingWorkerServices
 
-    app_home = Path(app_home_path).expanduser().resolve()
+    app_home = Path(app_home_path).expanduser().absolute()
+    if is_link_or_reparse_point(app_home):
+        raise ValueError("Application home cannot be a symbolic link or reparse point.")
     os.environ["SOLARPV_HOME"] = str(app_home)
     configure_app_logging(app_home)
-    db_path = Path(database_path).expanduser().resolve()
+    db_path = Path(database_path).expanduser().absolute()
+    reject_linked_path_components(app_home, db_path, label="Training worker database")
     store = SQLiteStore(db_path)
     settings = SettingsStore(app_home / "user_settings.json")
     owner = f"training-worker:{uuid.uuid4().hex}"
@@ -45,8 +49,19 @@ def _poll_training_queue(database_path: str, app_home_path: str, poll_seconds: f
         if not job_id:
             stop_event.wait(interval)
             continue
-        raw_job = store.get_raw_job_result(job_id) or {}
+        raw_job = store.get_job_request(job_id) or {}
         req_payload = raw_job.get("request") or {}
+        hb_stop = threading.Event()
+
+        def _heartbeat() -> None:
+            while not hb_stop.wait(10.0):
+                try:
+                    store.heartbeat_worker_job(job_id, owner)
+                except Exception:
+                    break
+
+        hb_thread = threading.Thread(target=_heartbeat, name=f"train-hb-{job_id[:8]}", daemon=True)
+        hb_thread.start()
         try:
             train_req = TrainRequest.model_validate(req_payload)
             ctx = TrainingWorkerContext(
@@ -68,6 +83,9 @@ def _poll_training_queue(database_path: str, app_home_path: str, poll_seconds: f
                 message=f"Queued training job failed: {exc}",
                 error={"type": type(exc).__name__, "message": str(exc)},
             )
+        finally:
+            hb_stop.set()
+            hb_thread.join(timeout=2.0)
     return 0
 
 

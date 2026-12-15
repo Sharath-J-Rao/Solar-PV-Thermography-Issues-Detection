@@ -60,7 +60,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "  $lines += 'SOLARPV_ALLOWED_HOSTS=localhost,127.0.0.1'; " ^
   "  $changed = $true; " ^
   "} " ^
-  "if ($changed) { Set-Content -Path $envPath -Value $lines -Encoding UTF8 }"
+  "if ($changed) { [System.IO.File]::WriteAllLines((Join-Path (Get-Location).Path $envPath), [string[]]$lines, [System.Text.UTF8Encoding]::new($false)) }"
 
 for /f "tokens=1,* delims==" %%A in ('findstr /b /c:"SOLARPV_API_TOKEN=" ".env"') do set "APP_TOKEN=%%B"
 set "APP_PORT=8000"

@@ -950,19 +950,21 @@ class SQLiteStore:
         *, created_at: str | None = None,
     ) -> None:
         """Append a compact durable job event within the caller's transaction."""
+        event_uid = uuid.uuid4()
         conn.execute(
             "INSERT INTO job_events(id,job_id,event_type,status,phase,message,payload_json,created_at) "
             "VALUES(?,?,?,?,?,?,?,?)",
-            (str(uuid.uuid4()), job_id, str(event_type), str(status), str(phase), str(message),
+            (str(event_uid), job_id, str(event_type), str(status), str(phase), str(message),
              _json(payload or {}), created_at or _now()),
         )
-        event_count = conn.execute("SELECT COUNT(*) FROM job_events WHERE job_id=?", (job_id,)).fetchone()[0]
-        if int(event_count or 0) > 10000:
-            conn.execute(
-                "DELETE FROM job_events WHERE job_id=? AND id NOT IN ("
-                "SELECT id FROM job_events WHERE job_id=? ORDER BY created_at DESC,id DESC LIMIT 9000)",
-                (job_id, job_id),
-            )
+        if (event_uid.int & 63) == 0:
+            event_count = conn.execute("SELECT COUNT(*) FROM job_events WHERE job_id=?", (job_id,)).fetchone()[0]
+            if int(event_count or 0) > 10000:
+                conn.execute(
+                    "DELETE FROM job_events WHERE job_id=? AND id NOT IN ("
+                    "SELECT id FROM job_events WHERE job_id=? ORDER BY created_at DESC,id DESC LIMIT 9000)",
+                    (job_id, job_id),
+                )
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
@@ -1984,6 +1986,23 @@ class SQLiteStore:
             "updated_at": row["updated_at"],
             "started_at": row["started_at"],
             "ended_at": row["ended_at"],
+        }
+
+    def get_job_request(self, job_id: str) -> dict[str, Any] | None:
+        """Load stored job metadata and request payload for detached worker hydration."""
+        with closing(self.connect()) as conn, conn:
+            row = conn.execute(
+                "SELECT id,run_id,project_id,kind,status,progress_json,request_json,result_json "
+                "FROM jobs WHERE id=?", (job_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "job_id": row["id"], "run_id": row["run_id"],
+            "project_id": row["project_id"], "kind": row["kind"],
+            "status": row["status"], "progress": _load(row["progress_json"], {}),
+            "request": _load(row["request_json"], {}),
+            "result": _load(row["result_json"]),
         }
 
     def get_raw_job_result(self, job_id: str) -> dict[str, Any] | None:

@@ -126,7 +126,7 @@ try {
     $excludedDirectories = @(
         '.git', '.venv', 'venv', '__pycache__', '.pytest_cache', '.mypy_cache',
         '.ruff_cache', 'node_modules', 'app', 'data', 'datasets', 'models', 'runs',
-        'logs', 'cache', 'temp', 'tmp', 'output', 'outputs', 'test-results'
+        'logs', 'cache', 'temp', 'tmp', 'output', 'outputs', 'test-results', 'tests', 'docs'
     )
     try {
         Copy-SourceTree -From $source -To $staging
