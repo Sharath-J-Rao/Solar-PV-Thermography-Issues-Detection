@@ -272,7 +272,7 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         if not job or job.get("kind") != "inference" or job.get("status") != "completed":
             raise HTTPException(404, "Completed inference job not found.")
         try:
-            key = enqueue(app_home, job_id, job.get("result") or {}, manual=True)
+            key = enqueue(app_home, job_id, job.get("result") or {}, manual=True, project_id=str(job.get("project_id") or ""))
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         return {"delivery_id": key, "status": "queued"}

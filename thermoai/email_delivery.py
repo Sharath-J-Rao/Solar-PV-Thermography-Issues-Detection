@@ -16,7 +16,7 @@ from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
 
-from .filesystem import reject_linked_path_components
+from .filesystem import is_regular_nonsymlink_file, open_regular_file_verified, reject_linked_path_components, resolve_within_root
 from .secret_store import SecretStore
 
 
@@ -107,7 +107,43 @@ def connect(home: Path):
         db.close()
 
 
-def enqueue(home: Path, job_id: str, result: dict[str, Any], *, manual: bool = False) -> str:
+def _resolve_result_image_zip(home: Path, result: dict[str, Any], project_id: str | None = None) -> Path | None:
+    descriptor = result.get("image_detection_zip")
+    if isinstance(descriptor, dict) and descriptor.get("storage_name"):
+        storage_name = str(descriptor["storage_name"]).strip()
+        if storage_name and Path(storage_name).name == storage_name:
+            proj = str(project_id or (result.get("image_zip_metadata") or {}).get("project_id") or "").strip()
+            candidate_dirs: list[Path] = []
+            if proj and Path(proj).name == proj:
+                candidate_dirs.append(home / "projects" / proj / "exports")
+            projects_root = home / "projects"
+            if projects_root.is_dir():
+                candidate_dirs.extend(p / "exports" for p in projects_root.iterdir() if p.is_dir())
+            for exports_dir in candidate_dirs:
+                if not exports_dir.is_dir():
+                    continue
+                try:
+                    resolved = resolve_within_root(exports_dir, storage_name, label="Image-detection ZIP", must_exist=True)
+                    if is_regular_nonsymlink_file(resolved) and resolved.suffix.lower() == ".zip":
+                        return resolved
+                except Exception:
+                    continue
+    raw_zip_path = result.get("image_zip_path")
+    if raw_zip_path:
+        cand = Path(str(raw_zip_path)).expanduser()
+        if is_regular_nonsymlink_file(cand) and cand.suffix.lower() == ".zip":
+            return cand
+    return None
+
+
+def enqueue(
+    home: Path,
+    job_id: str,
+    result: dict[str, Any],
+    *,
+    manual: bool = False,
+    project_id: str | None = None,
+) -> str:
     from .export import build_inference_geojson
     primary = [a for a in result.get("assets", []) if not a.get("detail_only")]
     assets = [a for a in primary if a.get("coordinate_space") == "georeferenced"]
@@ -120,15 +156,24 @@ def enqueue(home: Path, job_id: str, result: dict[str, Any], *, manual: bool = F
         payload = json.dumps(collection, allow_nan=False, ensure_ascii=False).encode("utf-8")
         if len(payload) > limit:
             raise ValueError("GeoJSON exceeds the configured email attachment limit.")
-    elif primary and not result.get("error") and not any(a.get("error") for a in primary) and result.get("image_zip_path"):
-        zip_path = Path(str(result["image_zip_path"]))
-        if not zip_path.is_file():
+    elif (
+        primary
+        and not assets
+        and not result.get("error")
+        and not any(a.get("error") or a.get("failed_tile_count") for a in primary)
+        and (result.get("image_detection_zip") or result.get("image_zip_path"))
+    ):
+        zip_path = _resolve_result_image_zip(home, result, project_id=project_id)
+        if zip_path is None:
             raise ValueError("Option 3 annotated images ZIP is missing.")
-        payload = zip_path.read_bytes()
+        with open_regular_file_verified(zip_path) as z_stream:
+            if os.fstat(z_stream.fileno()).st_size > limit:
+                raise ValueError("Images ZIP exceeds the configured email attachment limit.")
+            payload = z_stream.read(limit + 1)
         if len(payload) > limit:
             raise ValueError("Images ZIP exceeds the configured email attachment limit.")
     else:
-        raise ValueError("Only complete georeferenced inference results can be emailed.")
+        raise ValueError("Only complete georeferenced or annotated-ZIP inference results can be emailed.")
     key = uuid.uuid4().hex if manual else "auto-" + job_id
     with connect(home) as db:
         db.execute("INSERT OR IGNORE INTO deliveries(id,job_id,payload,state,next_at) VALUES(?,?,?,'queued',?)", (key, job_id, payload, time.time()))
@@ -269,17 +314,20 @@ def send(payload: bytes | None, job_id: str, key: str, *, home: Path | None = No
         val = stored_cfg.get(name)
         return val if val not in (None, "") else default
 
-    mode = _local_cfg("SOLARPV_EMAIL_PROVIDER", "smtp").strip().lower()
+    mode = _local_cfg("SOLARPV_EMAIL_PROVIDER", "gmail").strip().lower()
     if mode not in {"smtp", "gmail", "outlook", "sendgrid"}:
-        mode = "smtp"
-    to_raw = _local_cfg("SOLARPV_EMAIL_TO")
-    to = [item.strip() for item in to_raw.replace(";", ",").split(",") if item.strip()]
-    if _local_cfg("SOLARPV_EMAIL_ENABLED", "0") != "1" or not to:
         raise ValueError("Email provider is not configured")
+    to_raw = _local_cfg("SOLARPV_EMAIL_TO")
+    to = list(dict.fromkeys(item.strip() for item in to_raw.replace(";", ",").split(",") if item.strip()))
+    if not to:
+        raise ValueError("Email provider is not configured")
+    has_gmail_oauth = mode == "gmail" and all(
+        _local_cfg("SOLARPV_GMAIL_" + field) for field in ("CLIENT_ID", "CLIENT_SECRET", "REFRESH_TOKEN")
+    )
     if mode == "sendgrid":
         if not _local_cfg("SOLARPV_EMAIL_API_KEY") or not _local_cfg("SOLARPV_EMAIL_FROM"):
             raise ValueError("Email provider is not configured")
-    elif not _local_cfg("SOLARPV_SMTP_USER") or not (_local_cfg("SOLARPV_SMTP_PASSWORD") or _local_cfg("SOLARPV_GMAIL_REFRESH_TOKEN")):
+    elif not _local_cfg("SOLARPV_SMTP_USER") or not (_local_cfg("SOLARPV_SMTP_PASSWORD") or has_gmail_oauth):
         raise ValueError("Email provider is not configured")
     elif mode == "smtp" and not _local_cfg("SOLARPV_SMTP_HOST"):
         raise ValueError("Email provider is not configured")

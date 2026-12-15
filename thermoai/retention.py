@@ -97,8 +97,9 @@ def cleanup_managed_artifacts(
     jobs = _all_project_records(store, "jobs")
     exports = _all_project_records(store, "exports")
     completed_root = home / "uploads" / "complete"
+    plugin_upload_root = home / "uploads" / "plugin"
     upload_records = [row for _project, row in jobs + exports]
-    if completed_root.exists():
+    if completed_root.exists() or plugin_upload_root.exists():
         # Inspect every persisted path class before deleting anything; an unreadable
         # record must prevent deletion instead of making a referenced upload look orphaned.
         for record_type in ("assets", "datasets", "models", "runs", "run_datasets"):
@@ -407,6 +408,79 @@ def cleanup_managed_artifacts(
                     result["completed_uploads_removed"].append(str(managed))
                 except OSError as exc:
                     result["errors"].append(f"Completed upload {managed.name}: {exc}")
+
+    if plugin_upload_root.exists():
+        if not safe_root(plugin_upload_root):
+            result["errors"].append("Plugin upload root is unsafe; cleanup skipped.")
+        else:
+            plugin_resolved = plugin_upload_root.resolve(strict=True)
+            plugin_refs: set[str] = set()
+            preserve_plugin_uploads = any(
+                str(job.get("status") or "").casefold() in _ACTIVE_STATUSES
+                for _project, job in jobs
+            )
+
+            def inspect_plugin_refs(value: Any, depth: int = 0) -> None:
+                nonlocal preserve_plugin_uploads
+                if depth > 12:
+                    preserve_plugin_uploads = True
+                    return
+                if isinstance(value, dict):
+                    for key, item in value.items():
+                        if key in {"detections", "polygon", "metrics", "epoch_history"}:
+                            continue
+                        inspect_plugin_refs(item, depth + 1)
+                elif isinstance(value, (list, tuple)):
+                    for item in value:
+                        inspect_plugin_refs(item, depth + 1)
+                elif isinstance(value, str) and 0 < len(value) <= 4096:
+                    try:
+                        candidate = Path(value).expanduser()
+                        if not candidate.is_absolute():
+                            candidate = home / candidate
+                        resolved = candidate.resolve(strict=False)
+                        if resolved == plugin_resolved:
+                            preserve_plugin_uploads = True
+                        else:
+                            rel = resolved.relative_to(plugin_resolved)
+                            if rel.parts:
+                                plugin_refs.add(rel.parts[0])
+                    except (OSError, ValueError, RuntimeError):
+                        pass
+
+            for record in upload_records:
+                inspect_plugin_refs(record)
+
+            cutoff_plugin = current_ts - completed_upload_retention_days * 86400
+            for candidate in plugin_resolved.iterdir():
+                managed = _managed_direct_child(plugin_resolved, candidate, "")
+                if managed is None or not re.fullmatch(r"[0-9a-f]{32}", managed.name):
+                    continue
+                if not is_real_directory(managed) or is_link_or_reparse_point(managed):
+                    continue
+                marker = managed / ".solarpv-plugin-upload"
+                if not is_regular_nonsymlink_file(marker):
+                    continue
+                try:
+                    with open_regular_file_verified(marker) as m_stream:
+                        if m_stream.read(64) != b"SolarPV plugin upload v1\n":
+                            continue
+                    last_modified = max(
+                        (p.stat().st_mtime for p in [managed, *managed.rglob("*")] if not is_link_or_reparse_point(p)),
+                        default=managed.stat().st_mtime,
+                    )
+                except OSError:
+                    continue
+                if last_modified >= cutoff_plugin:
+                    continue
+                if preserve_plugin_uploads or managed.name in plugin_refs:
+                    result["completed_uploads_preserved"].append(str(managed))
+                    continue
+                try:
+                    shutil.rmtree(managed)
+                    result["completed_uploads_removed"].append(str(managed))
+                except OSError as exc:
+                    result["errors"].append(f"Plugin upload {managed.name}: {exc}")
 
     # Retain at least two most recent managed application backups regardless of
     # age. Never touch user-named ZIPs, linked entries, or backups outside /backups.

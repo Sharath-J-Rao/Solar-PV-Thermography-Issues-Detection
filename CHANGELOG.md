@@ -1,3 +1,10 @@
+## V2.9.5 — QGIS plugin streaming hardening, radiometric scaling & fallback fixes
+
+- Replaced `UploadFile`/`Form` dependency in `thermoai/routes/qgis_plugin.py` with a zero-RAM-buffering streaming `multipart/form-data` and raw-binary upload handler so `create_app()` starts cleanly without external multipart packages; fixed `ClassMap` class-count lookup, `.geotiff` normalization, and canonical `SQLiteStore` review/exclude/undo calls.
+- Fixed Option-2 fallback in `thermoai/inference_job_runner.py` to propagate `InferenceCancelled` immediately and invoke `pipeline.run_standalone_batch` when falling back to Option 3, and unified API/worker `.zip` raw-image archive discovery via bounded streaming extraction in `thermoai/inference_paths.py`.
+- Added super-resolution visual-to-thermal coordinate scaling in `thermoai/radiometry.py` (`measure_raw_frame_temperatures`) for DJI/FLIR R-JPEGs, explicit radiometry hydration in `SQLiteStore.get_job()`, and `v2` profile support in JSON export schemas.
+- Fixed automatic and Option-3 ZIP email outbox queuing, implicit Gmail default provider parity in `thermoai/email_delivery.py`, VLM database rollback protection on pre-VLM backup restore in `thermoai/backup.py`, and managed retention cleanup for `uploads/plugin`.
+
 ## V2.9.4 — Production audit & architecture hardening
 
 - Aligned release version metadata to `2.9.4` across package, preflight, and Windows launcher scripts.

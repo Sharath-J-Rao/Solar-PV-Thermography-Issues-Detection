@@ -2116,6 +2116,12 @@ class SQLiteStore:
                             "source_image": measurement.get("source_image"),
                             "module_id": measurement.get("module_id", provenance.get("module_id")),
                             "module_association": measurement.get("module_association", provenance.get("module_association")),
+                            "t_max_c": measurement.get("t_max_c", provenance.get("t_max_c")),
+                            "t_hot_statistic_c": measurement.get("t_hot_statistic_c", provenance.get("t_hot_statistic_c")),
+                            "t_ref_c": measurement.get("t_ref_c", provenance.get("t_ref_c")),
+                            "delta_t_c": measurement.get("delta_t_c", provenance.get("delta_t_c")),
+                            "measurement_state": measurement.get("measurement_state", provenance.get("measurement_state")),
+                            "measurement_quality": measurement.get("measurement_quality", provenance.get("measurement_quality")),
                         })
                         if class_info:
                             detection["class_name"] = class_info["name"]

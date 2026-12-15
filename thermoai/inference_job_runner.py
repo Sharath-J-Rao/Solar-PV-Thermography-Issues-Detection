@@ -461,20 +461,22 @@ class InferenceJobRunner:
                             results.extend(fallback["raw_batch"]["results"])
                             image_source_results = list(fallback["raw_batch"].get("image_results") or [])
                             raw_manifest = fallback["raw_batch"]["manifest"]
+                    except InferenceCancelled:
+                        raise
                     except Exception as opt2_exc:
                         if orthomosaic_info is not None and orthomosaic_error is None:
                             report_progress({"phase": "option2_fallback", "message": f"Option 2 failed ({opt2_exc}); falling back to Option 1 (orthomosaic-only)."})
                             results = [pipeline.run_orthomosaic(request.asset_path, inspection=orthomosaic_info)]
                         elif raw_paths:
                             report_progress({"phase": "option2_fallback", "message": f"Option 2 failed ({opt2_exc}); falling back to Option 3 (raw images batch)."})
-                            raw_batch = pipeline.run_raw_images(
+                            raw_results, raw_manifest = pipeline.run_standalone_batch(
                                 raw_paths, batch_id=uuid.uuid4().hex[:12],
                                 source_root=raw_source_root,
                                 anomaly_output_folder=anomaly_output_folder,
                                 allowed_anomaly_output_root=managed_anomaly_root,
                             )
-                            results = list(raw_batch["results"])
-                            raw_manifest = raw_batch["manifest"]
+                            results = list(raw_results)
+                            image_source_results = list(raw_results)
                         else:
                             raise
                 elif mode == InferenceMode.STANDALONE_THERMAL_BATCH:
@@ -736,10 +738,15 @@ class InferenceJobRunner:
                 cancel_path.unlink(missing_ok=True)
                 try:
                     from .email_delivery import enabled, enqueue
-                    if enabled() and os.getenv("SOLARPV_EMAIL_AUTO", "0") == "1":
+                    if enabled(app_home) and os.getenv("SOLARPV_EMAIL_AUTO", "0") == "1":
                         saved = store.get_job(job_id) or {}
                         if saved.get("status") == "completed":
-                            enqueue(app_home, job_id, completed_result)
+                            enqueue(
+                                app_home,
+                                job_id,
+                                saved.get("result") or completed_result,
+                                project_id=str(project_id),
+                            )
                 except Exception:
                     logging.exception("Could not queue email for completed inference job %s", job_id)
             except InferenceCancelled as exc:

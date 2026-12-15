@@ -29,7 +29,10 @@
           "type": "string"
         },
         "profile": {
-          "const": "solar_pv_qc_full_taxonomy_v1"
+          "enum": [
+            "solar_pv_qc_full_taxonomy_v1",
+            "solar_pv_qc_full_taxonomy_v2"
+          ]
         },
         "crs": {
           "const": "EPSG:4326"
@@ -200,6 +203,12 @@
                   "confirmed",
                   "rejected",
                   "unclassified"
+                ]
+              },
+              "t_hot_statistic_c": {
+                "type": [
+                  "number",
+                  "null"
                 ]
               }
             },

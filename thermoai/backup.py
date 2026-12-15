@@ -442,7 +442,7 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
     manifest = _validate_archive(archive_file)
     evidence_members = [name for name in manifest["files"] if _EVIDENCE_MEMBER.fullmatch(name)]
     includes_vlm_memory = VLM_DB_NAME in manifest["files"]
-    managed_relative_names = [*CONFIG_NAMES, *([VLM_DB_NAME] if includes_vlm_memory else []), *evidence_members]
+    managed_relative_names = [*CONFIG_NAMES, VLM_DB_NAME, *evidence_members]
     managed_paths = [Path(store.path), *(home / name for name in managed_relative_names)]
     for managed_path in managed_paths:
         try:
@@ -575,8 +575,10 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
                 Path(str(target) + suffix).unlink(missing_ok=True)
             os.replace(staged, target)
         else:
-            # Pre-VLM backups must not leave stale local VLM memory behind.
-            (home / VLM_DB_NAME).unlink(missing_ok=True)
+            # Pre-VLM backups must not leave stale local VLM memory or WAL sidecars behind.
+            vlm_target = home / VLM_DB_NAME
+            for suffix in ("", "-wal", "-shm"):
+                Path(str(vlm_target) + suffix).unlink(missing_ok=True)
         for name in evidence_members:
             target = home / name
             staged = stage_dir / name

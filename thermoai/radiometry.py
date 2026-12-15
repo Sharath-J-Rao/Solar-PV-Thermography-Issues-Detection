@@ -197,9 +197,13 @@ def extract_celsius_map(
                 raw = raw[:, :, 0]
             if raw.dtype == np.uint16:
                 valid = raw[(raw > 0) & (raw < 65535)]
-                if valid.size >= 64 and float(np.median(valid)) >= 20000.0:
+                if (
+                    valid.size >= 64
+                    and 23315.0 <= float(np.median(valid)) <= 42315.0
+                    and float(np.percentile(valid, 99.5)) <= 47315.0
+                ):
                     celsius = (raw.astype(np.float32) / 100.0) - 273.15
-                    celsius[raw >= 65535] = np.nan
+                    celsius[(raw == 0) | (raw >= 65535)] = np.nan
                     return celsius, "radiometric_calibrated"
         except Exception:
             pass
@@ -262,27 +266,47 @@ def measure_raw_frame_temperatures(
         return []
     celsius_map, state = extracted
     h, w = celsius_map.shape
+    scale_x, scale_y = 1.0, 1.0
+    try:
+        from PIL import Image
+
+        with Image.open(image_path) as img:
+            img_w, img_h = img.size
+        if img_w > 0 and img_h > 0 and (img_w != w or img_h != h):
+            scale_x = float(w) / float(img_w)
+            scale_y = float(h) / float(img_h)
+    except Exception:
+        scale_x, scale_y = 1.0, 1.0
+
+    ring_x = max(3, int(round(ring_px * scale_x)))
+    ring_y = max(3, int(round(ring_px * scale_y)))
+    scaled_polys: list[np.ndarray | None] = []
     det_masks: list[np.ndarray] = []
     all_dets_mask = np.zeros((h, w), dtype=bool)
     for det in detections:
         poly = np.asarray(getattr(det, "polygon", ()), dtype=float)
-        if poly.ndim != 2 or len(poly) < 3:
+        if poly.ndim != 2 or poly.shape[1] != 2 or len(poly) < 3 or not np.isfinite(poly).all():
+            scaled_polys.append(None)
             det_masks.append(np.zeros((h, w), dtype=bool))
             continue
-        m = polygon_mask((h, w), poly)
+        spoly = poly.copy()
+        spoly[:, 0] *= scale_x
+        spoly[:, 1] *= scale_y
+        m = polygon_mask((h, w), spoly)
+        scaled_polys.append(spoly)
         det_masks.append(m)
         all_dets_mask |= m
 
     results: list[dict[str, object]] = []
-    for det, dmask in zip(detections, det_masks):
-        poly = np.asarray(getattr(det, "polygon", ()), dtype=float)
-        if not np.any(dmask) or poly.ndim != 2 or len(poly) < 3:
+    for spoly, dmask in zip(scaled_polys, det_masks):
+        if spoly is None or not np.any(dmask):
             results.append({})
             continue
-        x0 = max(0, int(np.floor(np.min(poly[:, 0]))) - ring_px)
-        x1 = min(w, int(np.ceil(np.max(poly[:, 0]))) + ring_px)
-        y0 = max(0, int(np.floor(np.min(poly[:, 1]))) - ring_px)
-        y1 = min(h, int(np.ceil(np.max(poly[:, 1]))) + ring_px)
+        x0 = max(0, int(np.floor(np.min(spoly[:, 0]))) - ring_x)
+        x1 = min(w, int(np.ceil(np.max(spoly[:, 0]))) + ring_x)
+        y0 = max(0, int(np.floor(np.min(spoly[:, 1]))) - ring_y)
+        y1 = min(h, int(np.ceil(np.max(spoly[:, 1]))) + ring_y)
+        poly = spoly
         baseline_mask = np.zeros((h, w), dtype=bool)
         baseline_mask[y0:y1, x0:x1] = True
         baseline_mask &= ~all_dets_mask

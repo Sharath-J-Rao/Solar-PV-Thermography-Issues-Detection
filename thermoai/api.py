@@ -445,7 +445,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 # headerless streaming only for the explicitly raw-body endpoints.
                 route_path = request.url.path.rstrip("/")
                 raw_body_route = (
-                    route_path in {"/api/v1/backup/restore", "/api/v1/train/ai/attachments"}
+                    route_path in {"/api/v1/backup/restore", "/api/v1/train/ai/attachments", "/api/v1/plugin/upload"}
                     or (request.method.upper() == "PUT"
                         and route_path.startswith("/api/v1/uploads/chunked/")
                         and len(route_path.split("/")) == 7)
@@ -2522,40 +2522,12 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
     app.include_router(build_raster_preview_router(store=store, raster_cache=raster_cache, allowed_root=hosted_data_root))
 
     def _raw_image_paths(folder_value: str | None) -> list[Path]:
-        if not folder_value:
-            raise HTTPException(status_code=422, detail="Select a folder containing raw thermal images.")
-        folder = Path(folder_value).expanduser()
-        if folder.is_symlink() or not folder.is_dir():
-            raise HTTPException(status_code=422, detail=f"Raw-image folder does not exist or is a symbolic link: {folder}")
-        if folder.name.casefold() == "images detected with anomaly":
-            raise HTTPException(status_code=422, detail="Select the original raw-image folder, not the generated anomaly-output folder.")
-        folder = folder.resolve(strict=True)
-        supported = {".tif", ".tiff", ".btf", ".jpg", ".jpeg", ".png", ".bmp", ".webp"}
-        files: list[Path] = []
-        # Do not follow symlink directories/files: the user selected this folder,
-        # not arbitrary paths elsewhere on the machine.
-        for current, directories, filenames in os.walk(folder, topdown=True, followlinks=False):
-            current_path = Path(current)
-            directories[:] = [
-                name for name in directories
-                if name.casefold() != "images detected with anomaly"
-                and not (current_path / name).is_symlink()
-            ]
-            for filename in filenames:
-                candidate = current_path / filename
-                if candidate.is_symlink() or candidate.suffix.lower() not in supported:
-                    continue
-                try:
-                    resolved = candidate.resolve(strict=True)
-                    resolved.relative_to(folder)
-                except (OSError, RuntimeError, ValueError):
-                    continue
-                if resolved.is_file():
-                    files.append(resolved)
-        files.sort(key=lambda item: str(item).casefold())
-        if not files:
-            raise HTTPException(status_code=422, detail=f"No supported thermal images were found in: {folder}")
-        return files
+        from .inference_paths import discover_raw_image_paths
+
+        try:
+            return discover_raw_image_paths(folder_value)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 
@@ -3073,6 +3045,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         upload_root=upload_root,
         hosted_data_root=hosted_data_root,
         run_detection_fn=run_detection,
+        refresh_detection_module_association=refresh_detection_module_association,
     ))
 
     app.state.training_executor = start_training
