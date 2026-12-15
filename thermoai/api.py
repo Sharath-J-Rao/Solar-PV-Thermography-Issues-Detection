@@ -3066,6 +3066,14 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
     app.include_router(build_detection_exports_router(store=store, app_home=app_home, state=app.state))
     from .routes.storage import build_storage_router
     app.include_router(build_storage_router(app_home=app_home, hosted_data_root=hosted_data_root))
+    from .routes.qgis_plugin import build_qgis_plugin_router
+    app.include_router(build_qgis_plugin_router(
+        store=store,
+        app_home=app_home,
+        upload_root=upload_root,
+        hosted_data_root=hosted_data_root,
+        run_detection_fn=run_detection,
+    ))
 
     app.state.training_executor = start_training
 
