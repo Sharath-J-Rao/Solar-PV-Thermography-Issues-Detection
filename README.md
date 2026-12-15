@@ -145,6 +145,6 @@ See [HOSTED_DEPLOYMENT.md](HOSTED_DEPLOYMENT.md) for the required environment va
 
 <div align="center">
 
-**Built with ☀️ by [Sharath J Rao](https://github.com/Sharath-J-Rao)** · v2.9.3
+**Built with ☀️ by [Sharath J Rao](https://github.com/Sharath-J-Rao)** · v2.9.4
 
 </div>

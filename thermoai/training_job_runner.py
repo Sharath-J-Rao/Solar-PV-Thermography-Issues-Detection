@@ -689,7 +689,14 @@ def execute_training_job(
             class_map=dataset_class_map,
             model_yaml_dir=app_home / "cache" / "model_yamls",
         )
-        adapter.build_model(weights=weights, allow_legacy_finetune=bool(saved['FineTune']) and resume_dir is None)
+        adapter.build_model(
+            weights=weights,
+            allow_legacy_finetune=bool(saved['FineTune']) and resume_dir is None,
+            strict_variant=bool(request.variant and resume_dir is None),
+        )
+        if weights is not None and adapter.config.variant != variant:
+            variant = adapter.config.variant
+            cfg = adapter.config
         if weights is not None:
             checkpoint_names = adapter.class_names
             if checkpoint_names != dataset_class_names:

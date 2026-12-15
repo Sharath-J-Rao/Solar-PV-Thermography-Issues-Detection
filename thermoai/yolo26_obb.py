@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import os
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -304,7 +304,13 @@ class YOLO26OBBAdapter:
         # project fallback (1024x1024 for this release) rather than tile size.
         return tuple(int(v) for v in self.config.imgsz)
 
-    def build_model(self, weights: str | Path | None = None, *, allow_legacy_finetune: bool = False) -> Any:
+    def build_model(
+        self,
+        weights: str | Path | None = None,
+        *,
+        allow_legacy_finetune: bool = False,
+        strict_variant: bool = True,
+    ) -> Any:
         """Construct the official YOLO26 OBB model with the configured or checkpoint taxonomy."""
         try:
             from ultralytics import YOLO
@@ -327,11 +333,17 @@ class YOLO26OBBAdapter:
             checkpoint_scale = checkpoint_yaml.get("scale") if isinstance(checkpoint_yaml, dict) else None
             expected_scale = self.config.variant.replace("yolo26", "").replace("-obb", "")
             if checkpoint_scale and str(checkpoint_scale).lower() != expected_scale:
-                self.model = None
-                raise YOLO26OBBError(
-                    f"The selected checkpoint is YOLO26-{str(checkpoint_scale).upper()}-OBB, but the chosen run variant "
-                    f"is YOLO26-{expected_scale.upper()}-OBB. Select a matching checkpoint or start from the selected architecture."
-                )
+                norm_scale = str(checkpoint_scale).lower()
+                aligned_variant = f"yolo26{norm_scale}-obb"
+                if not strict_variant and aligned_variant in SUPPORTED_VARIANTS:
+                    self.config = replace(self.config, variant=aligned_variant)
+                    self.yaml_path, self.yaml_sha256 = resolve_yolo26_obb_yaml(self.config.variant)
+                else:
+                    self.model = None
+                    raise YOLO26OBBError(
+                        f"The selected checkpoint is YOLO26-{str(checkpoint_scale).upper()}-OBB, but the chosen run variant "
+                        f"is YOLO26-{expected_scale.upper()}-OBB. Select a matching checkpoint or start from the selected architecture."
+                    )
             # This release intentionally does not load the retired four-class model profile.
             checkpoint_names = self.class_names
             compatible_legacy = False

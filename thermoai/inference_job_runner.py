@@ -314,7 +314,7 @@ class InferenceJobRunner:
                             class_map=cmap,
                             model_yaml_dir=app_home / "cache" / "model_yamls",
                         )
-                        created.build_model(weights=str(model_path))
+                        created.build_model(weights=str(model_path), strict_variant=False)
                         return created, f"PyTorch / Ultralytics ({device})"
                     raise ValueError("Unsupported model file. Select a YOLO26-OBB .pt checkpoint or a validated 41-class .onnx export.")
 
