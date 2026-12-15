@@ -1,0 +1,120 @@
+"""Tests for toggleable thermal contrast normalization (CLAHE) and SAHI raw-image tiling."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+from thermoai.dataset_builder import build_dataset_from_geojson
+from thermoai.inference import InferenceConfig, InferenceMode, InferencePipeline, OBBDetection
+from thermoai.thermal_contrast import apply_thermal_contrast_normalization
+
+
+def test_apply_thermal_contrast_normalization_preserves_shape_and_mask() -> None:
+    rng = np.random.default_rng(7)
+    img = rng.integers(70, 120, size=(64, 64, 3), dtype=np.uint8)
+    # Inject a subtle hotspot in the center.
+    img[24:36, 24:36, 0] = 145
+    img[24:36, 24:36, 1] = 135
+    mask = np.ones((64, 64), dtype=bool)
+    mask[:, :8] = False  # Masked/nodata border
+
+    out = apply_thermal_contrast_normalization(img, mask)
+    assert out.shape == img.shape
+    assert out.dtype == np.uint8
+    assert np.all(out[:, :8, :] == 0)
+    assert int(out[28, 28].mean()) > int(out[12, 12].mean())
+
+
+def test_make_dataset_thermal_contrast_normalization_toggle(tmp_path: Path) -> None:
+    import rasterio
+    from rasterio.transform import from_origin
+
+    tif_path = tmp_path / "ortho.tif"
+    geojson_path = tmp_path / "issues.geojson"
+    out_dir = tmp_path / "out"
+
+    # Low-contrast 8-bit RGB ironbow-like orthomosaic (256x256).
+    data = np.full((3, 256, 256), 90, dtype=np.uint8)
+    data[0, 80:120, 80:120] = 125
+    data[1, 80:120, 80:120] = 105
+    transform = from_origin(500000.0, 4000000.0, 0.05, 0.05)
+    with rasterio.open(
+        tif_path, "w", driver="GTiff", height=256, width=256, count=3,
+        dtype="uint8", crs="EPSG:32643", transform=transform,
+    ) as ds:
+        ds.write(data)
+
+    # Polygon fully inside tile (500000+4..6, 4000000-4..-6) -> pixels (80..120, 80..120)
+    geojson = {
+        "type": "FeatureCollection",
+        "features": [{
+            "type": "Feature",
+            "properties": {"class_name": "hotspot"},
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [[
+                    [500004.0, 3999996.0],
+                    [500006.0, 3999996.0],
+                    [500006.0, 3999994.0],
+                    [500004.0, 3999994.0],
+                    [500004.0, 3999996.0],
+                ]],
+            },
+        }],
+    }
+    geojson_path.write_text(json.dumps(geojson), encoding="utf-8")
+
+    result = build_dataset_from_geojson(
+        tif_path, geojson_path, out_dir,
+        tile_width=128, tile_height=128, overlap=0.2,
+        geojson_crs="EPSG:32643",
+        thermal_contrast_normalization=True, module_type="crystalline_silicon",
+    )
+    assert result["thermal_contrast_normalization"] is True
+    manifest = json.loads(Path(result["manifest_path"]).read_text(encoding="utf-8"))
+    assert manifest["thermal_contrast_normalization"] is True
+
+
+def test_raw_image_sahi_tiling_and_contrast_normalization(tmp_path: Path) -> None:
+    raw_dir = tmp_path / "raw"
+    raw_dir.mkdir()
+    img_path = raw_dir / "h30t_sample.jpg"
+    arr = np.full((1024, 1280, 3), 85, dtype=np.uint8)
+    arr[500:540, 700:740] = (140, 110, 90)
+    Image.fromarray(arr).save(img_path)
+
+    seen_shapes: list[tuple[int, int]] = []
+
+    def fake_batch_detector(images: list[np.ndarray]) -> list[list[OBBDetection]]:
+        out: list[list[OBBDetection]] = []
+        for im in images:
+            seen_shapes.append(im.shape[:2])
+            # Emit a detection near the center of each tile.
+            out.append([
+                OBBDetection(
+                    class_index=0, confidence=0.9,
+                    polygon=((100.0, 100.0), (140.0, 100.0), (140.0, 140.0), (100.0, 140.0)),
+                )
+            ])
+        return out
+
+    pipeline = InferencePipeline(
+        lambda im: fake_batch_detector([im])[0],
+        InferenceConfig(
+            mode=InferenceMode.STANDALONE_THERMAL_BATCH,
+            tile_width=640, tile_height=512, overlap_fraction=0.2,
+            thermal_contrast_normalization=True, tile_raw_images=True,
+        ),
+        batch_detector_fn=fake_batch_detector,
+        raw_batch_detector_fn=lambda imgs, conf: fake_batch_detector(imgs),
+    )
+    results, manifest = pipeline.run_standalone_batch([img_path], batch_id="test-sahi", source_root=raw_dir)
+    assert len(results) == 1
+    assert results[0].processing_unit == "sahi_tiled"
+    assert results[0].tile_count >= 4
+    assert all(shape == (512, 640) for shape in seen_shapes)
+    assert len(results[0].detections) >= 1
+    assert manifest["items"][0]["processing_unit"] == "sahi_tiled"

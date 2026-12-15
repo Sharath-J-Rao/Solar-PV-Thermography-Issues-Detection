@@ -50,7 +50,7 @@ def _validate_crop_bounds(x: int, y: int, width: int, height: int, image_width: 
     return x, y, width, height
 
 
-def _raster_preview(path: Path, max_side: int = 1600) -> tuple[str, int, int, bool, dict[str, Any] | None]:
+def _raster_preview(path: Path, max_side: int = 2400) -> tuple[str, int, int, bool, dict[str, Any] | None]:
     """Create a small display preview from a raster without loading the full orthomosaic."""
     import numpy as np
     import rasterio
@@ -79,7 +79,7 @@ def _raster_preview(path: Path, max_side: int = 1600) -> tuple[str, int, int, bo
         rgb = raster_window_to_rgb(values, valid, value_range, palette_values, channel_first=True)
         from PIL import Image
         output = io.BytesIO()
-        Image.fromarray(rgb, mode="RGB").save(output, format="JPEG", quality=88, optimize=True)
+        Image.fromarray(rgb, mode="RGB").save(output, format="JPEG", quality=92, optimize=True)
         is_georeferenced = bool(dataset.crs)
         geo_ref: dict[str, Any] | None = None
         if is_georeferenced and dataset.transform is not None:
@@ -111,9 +111,12 @@ def preview_negative_source(path_value: str) -> dict[str, Any]:
         raise ValueError(f"Unsupported or missing image: {source}")
     if source.suffix.lower() in {".tif", ".tiff", ".btf"}:
         try:
+            import math
             data_uri, width, height, is_georeferenced, geo_ref = _raster_preview(source)
+            max_zoom = max(0, int(math.ceil(math.log2(max(width, height) / 256.0))))
             return {"preview": data_uri, "width": width, "height": height,
-                    "is_orthomosaic": is_georeferenced, "preview_kind": "raster", "geo_ref": geo_ref}
+                    "is_orthomosaic": is_georeferenced, "preview_kind": "raster",
+                    "geo_ref": geo_ref, "max_zoom": max_zoom, "tile_size": 256}
         except ImportError:
             pass
     try:
@@ -128,6 +131,66 @@ def preview_negative_source(path_value: str) -> dict[str, Any]:
         display.save(output, format="JPEG", quality=88, optimize=True)
     return {"preview": "data:image/jpeg;base64," + base64.b64encode(output.getvalue()).decode("ascii"),
             "width": width, "height": height, "is_orthomosaic": False, "preview_kind": "image"}
+
+
+def render_negative_raster_tile(path_value: str, z: int, x: int, y: int) -> bytes:
+    """Render one bounded 256px native-pixel PNG tile for Negative Samples zoom clarity."""
+    import math
+    import numpy as np
+    import rasterio
+    from rasterio.enums import Resampling
+    from rasterio.windows import Window
+    from PIL import Image
+    from .inference import raster_window_to_rgb, get_raster_display_profile, _apply_raster_display_scaling
+
+    source = Path(path_value).expanduser().resolve(strict=True)
+    if not source.is_file() or source.suffix.lower() not in {".tif", ".tiff", ".btf"}:
+        raise ValueError(f"Unsupported raster for tiled preview: {source}")
+    if not 0 <= z <= 24:
+        raise ValueError("Tile zoom is outside the supported range.")
+    tile_count = 1 << z
+    if x < 0 or y < 0 or x >= tile_count or y >= tile_count:
+        raise ValueError("Tile coordinates are outside the XYZ matrix.")
+
+    with rasterio.open(source) as dataset:
+        if not dataset.count or dataset.width < 1 or dataset.height < 1:
+            raise ValueError("The raster has no readable image bands.")
+        max_zoom = max(0, int(math.ceil(math.log2(max(dataset.width, dataset.height) / 256.0))))
+        if z > max_zoom:
+            raise ValueError("Tile zoom exceeds this raster's native pyramid.")
+        indexes, value_range, palette_values = get_raster_display_profile(source)
+        tile_span = 256 * (1 << (max_zoom - z))
+        col_off, row_off = x * tile_span, y * tile_span
+        if col_off >= dataset.width or row_off >= dataset.height:
+            raise ValueError("Tile does not intersect the source raster.")
+        window = Window(col_off, row_off, tile_span, tile_span)
+        resampling = Resampling.nearest if palette_values is not None else Resampling.bilinear
+        data = dataset.read(
+            indexes=list(indexes), window=window,
+            out_shape=(len(indexes), 256, 256),
+            boundless=True, masked=True, resampling=resampling,
+        )
+        dataset_valid = dataset.dataset_mask(
+            window=window, out_shape=(256, 256), boundless=True,
+            resampling=Resampling.nearest,
+        ) > 0
+        pixel_centers = (np.arange(256, dtype=np.float64) + 0.5) * (tile_span / 256)
+        dataset_valid &= (
+            (row_off + pixel_centers[:, None] < dataset.height)
+            & (col_off + pixel_centers[None, :] < dataset.width)
+        )
+        valid = ~np.ma.getmaskarray(data)
+        valid &= dataset_valid[None, :, :]
+        values = np.asarray(data.data)
+        if palette_values is None:
+            values = _apply_raster_display_scaling(values, indexes, dataset.scales, dataset.offsets)
+            valid &= np.isfinite(values)
+        rgb = raster_window_to_rgb(values, valid, value_range, palette_values, channel_first=True)
+        alpha = (dataset_valid & np.any(valid, axis=0)).astype(np.uint8) * 255
+        rgba = np.dstack((rgb, alpha))
+        buf = io.BytesIO()
+        Image.fromarray(rgba, mode="RGBA").save(buf, format="PNG")
+        return buf.getvalue()
 
 
 def _tile_offsets(length: int, tile_size: int, overlap: float) -> list[int]:

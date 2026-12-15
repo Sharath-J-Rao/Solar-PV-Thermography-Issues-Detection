@@ -115,6 +115,8 @@ class InferenceConfig:
     nodata_skip_fraction: float = 0.01
     raw_consensus_floor: float = 0.15
     multi_view_consensus_min_frames: int = 3
+    thermal_contrast_normalization: bool = False
+    tile_raw_images: bool = True
 
     def __post_init__(self) -> None:
         if self.tile_width < 64 or self.tile_height < 64:
@@ -866,6 +868,9 @@ class InferencePipeline:
                             if self.multiband_profile is None else
                             _to_multiband_float(raw_win, valid_mask, self.multiband_profile[1])
                         )
+                        if self.config.thermal_contrast_normalization and self.multiband_profile is None:
+                            from .thermal_contrast import apply_thermal_contrast_normalization
+                            tile_data = apply_thermal_contrast_normalization(tile_data, valid_mask)
                         tile_rgb = _pad_tile(tile_data, win)
                         prepared.append((win, tile_rgb, None, False))
                     except Exception as read_exc:
@@ -1165,7 +1170,12 @@ class InferencePipeline:
         return self.run_asset(ortho_path, coordinate_space="georeferenced", inspection=inspection)
 
     @staticmethod
-    def _prepare_full_image(path: str | Path, multiband_profile=None) -> tuple[Path, Any, np.ndarray | None, str | None]:
+    def _prepare_full_image(
+        path: str | Path,
+        multiband_profile=None,
+        *,
+        thermal_contrast_normalization: bool = False,
+    ) -> tuple[Path, Any, np.ndarray | None, str | None]:
         """Decode and normalize one complete raw image; this runs in a CPU worker."""
         asset = Path(path)
         try:
@@ -1182,6 +1192,9 @@ class InferencePipeline:
                     if multiband_profile is None else
                     _to_multiband_float(image_array, valid_mask, multiband_profile[1])
                 )
+                if thermal_contrast_normalization and multiband_profile is None:
+                    from .thermal_contrast import apply_thermal_contrast_normalization
+                    image_rgb = apply_thermal_contrast_normalization(image_rgb, valid_mask)
             return asset, info, image_rgb, None
         except Exception as exc:
             return asset, None, None, str(exc)
@@ -1371,7 +1384,12 @@ class InferencePipeline:
         def schedule(paths: list[str | Path]):
             stable_paths = list(paths)
             return prefetch_pool.submit(lambda: list(loader_pool.map(
-                lambda path: self._prepare_full_image(path, self.multiband_profile), stable_paths
+                lambda path: self._prepare_full_image(
+                    path,
+                    self.multiband_profile,
+                    thermal_contrast_normalization=self.config.thermal_contrast_normalization,
+                ),
+                stable_paths,
             )))
 
         def await_prepared(future):
@@ -1394,12 +1412,70 @@ class InferencePipeline:
                 prepared = await_prepared(current_future)
                 batch_index += 1
                 valid_items = [item for item in prepared if item[2] is not None and item[1] is not None]
-                prediction_by_path: dict[str, tuple[Any, list[OBBDetection] | None, str | None]] = {}
+                full_frame_items = [
+                    item for item in valid_items
+                    if not (
+                        self.config.tile_raw_images
+                        and (item[1].width > self.config.tile_width or item[1].height > self.config.tile_height)
+                    )
+                ]
+                sahi_items = [
+                    item for item in valid_items
+                    if (
+                        self.config.tile_raw_images
+                        and (item[1].width > self.config.tile_width or item[1].height > self.config.tile_height)
+                    )
+                ]
+                prediction_by_path: dict[str, tuple[Any, list[OBBDetection] | None, str | None, int, str]] = {}
                 prediction_started = perf_counter()
-                if valid_items:
-                    predicted = self._predict_raw_batch([item[2] for item in valid_items])
-                    for item, prediction in zip(valid_items, predicted):
-                        prediction_by_path[str(item[0])] = (item[1], prediction[0], prediction[1])
+                if full_frame_items:
+                    predicted = self._predict_raw_batch([item[2] for item in full_frame_items])
+                    for item, prediction in zip(full_frame_items, predicted):
+                        prediction_by_path[str(item[0])] = (item[1], prediction[0], prediction[1], 0, "full_image")
+                for item in sahi_items:
+                    self._check_cancelled()
+                    sahi_asset, sahi_info, sahi_rgb, _ = item
+                    raw_windows = make_tile_windows(
+                        sahi_info.width,
+                        sahi_info.height,
+                        overlap_fraction=self.config.overlap_fraction,
+                        tile_width=self.config.tile_width,
+                        tile_height=self.config.tile_height,
+                    )
+                    tile_images = [
+                        _pad_tile(
+                            sahi_rgb[w.y_off:w.y_off + w.height, w.x_off:w.x_off + w.width],
+                            w,
+                        )
+                        for w in raw_windows
+                    ]
+                    sahi_dets: list[OBBDetection] = []
+                    sahi_err: str | None = None
+                    t_bs = max(1, int(self.config.tile_batch_size))
+                    for start in range(0, len(tile_images), t_bs):
+                        self._check_cancelled()
+                        chunk_imgs = tile_images[start:start + t_bs]
+                        chunk_wins = raw_windows[start:start + t_bs]
+                        preds = self._predict_tile_batch(chunk_imgs)
+                        for win, (tile_dets, pred_err) in zip(chunk_wins, preds):
+                            if pred_err or tile_dets is None:
+                                sahi_err = pred_err or "SAHI tile prediction failed"
+                                break
+                            for det in tile_dets:
+                                mapped = _map_tile_detection_to_parent(det, win)
+                                if mapped is not None:
+                                    sahi_dets.append(mapped)
+                        if sahi_err:
+                            break
+                    if sahi_err:
+                        prediction_by_path[str(sahi_asset)] = (sahi_info, None, sahi_err, len(raw_windows), "sahi_tiled")
+                    else:
+                        merged_sahi = deduplicate_tile_detections(
+                            sahi_dets,
+                            iou_threshold=self.config.iou_thresh,
+                            class_agnostic=self.config.class_agnostic_nms,
+                        )
+                        prediction_by_path[str(sahi_asset)] = (sahi_info, merged_sahi, None, len(raw_windows), "sahi_tiled")
                 elapsed = perf_counter() - prediction_started
                 prediction_seconds += elapsed
                 predicted_images += len(valid_items)
@@ -1437,15 +1513,15 @@ class InferencePipeline:
                             sha256=None, processing_unit="full_image", source_type="raw_image",
                         )
                     else:
-                        _, detections, inference_error = prediction_by_path.get(
-                            str(asset), (info, None, "No detector result was returned for this image.")
+                        _, detections, inference_error, item_tile_count, item_proc_unit = prediction_by_path.get(
+                            str(asset), (info, None, "No detector result was returned for this image.", 0, "full_image")
                         )
                         if inference_error or detections is None:
                             result = AssetInferenceResult(
                                 asset_path=str(asset), coordinate_space="image_pixels", status="inference_error",
-                                detections=(), tile_count=0,
+                                detections=(), tile_count=item_tile_count,
                                 error=f"Full-image inference failed for {asset.name}: {inference_error}",
-                                sha256=None, width=info.width, height=info.height, processing_unit="full_image",
+                                sha256=None, width=info.width, height=info.height, processing_unit=item_proc_unit,
                                 source_type="raw_image",
                             )
                         else:
@@ -1471,8 +1547,8 @@ class InferencePipeline:
                             result = AssetInferenceResult(
                                 asset_path=str(asset), coordinate_space="image_pixels",
                                 status="needs_review" if kept else "clean", detections=kept,
-                                tile_count=0, error=None, sha256=None, width=info.width, height=info.height,
-                                crs=None, transform=None, processing_unit="full_image", source_type="raw_image",
+                                tile_count=item_tile_count, error=None, sha256=None, width=info.width, height=info.height,
+                                crs=None, transform=None, processing_unit=item_proc_unit, source_type="raw_image",
                             )
 
                     if result.detections and output is not None and root is not None:
@@ -1486,8 +1562,8 @@ class InferencePipeline:
                     results.append(result)
                     payload: dict[str, Any] = {
                         "asset_path": result.asset_path, "coordinate_space": result.coordinate_space,
-                        "status": result.status, "detection_count": len(result.detections), "tile_count": 0,
-                        "processing_unit": "full_image", "anomaly_copy_path": result.anomaly_copy_path,
+                        "status": result.status, "detection_count": len(result.detections), "tile_count": result.tile_count,
+                        "processing_unit": result.processing_unit, "anomaly_copy_path": result.anomaly_copy_path,
                         "anomaly_copy_error": result.anomaly_copy_error,
                     }
                     if result.status in {"decode_error", "inference_error"}:

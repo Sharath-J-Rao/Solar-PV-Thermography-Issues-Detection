@@ -34,6 +34,7 @@ def build_router(service: DatasetJobService | None = None) -> APIRouter:
                 geojson_crs=request.geojson_crs,
                 include_background_tiles=request.include_background_tiles,
                 map_selected_classes_to_hotspot=request.map_selected_classes_to_hotspot,
+                thermal_contrast_normalization=request.thermal_contrast_normalization,
                 module_type=request.module_type,
                 grayscale_mirror_parent=(Path(request.out_dir).expanduser() / "gray scale" / technology_folder
                                          if request.create_grayscale_mirror else None),
@@ -55,6 +56,7 @@ def build_router(service: DatasetJobService | None = None) -> APIRouter:
                 overlap=request.overlap, min_area_px=request.min_area_px,
                 geojson_crs=request.geojson_crs,
                 map_selected_classes_to_hotspot=request.map_selected_classes_to_hotspot,
+                thermal_contrast_normalization=request.thermal_contrast_normalization,
                 module_type=request.module_type,
                 create_grayscale_mirror=request.create_grayscale_mirror,
             )

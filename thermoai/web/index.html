@@ -594,6 +594,8 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
     </div>
     <label class="check"><input id="mdGrayscaleMirror" type="checkbox" /> Create an additional grayscale dataset</label>
     <div class="hint">Optional: duplicates images, labels and sidecars and requires additional disk space. Original dataset is always retained.</div>
+    <label class="check"><input id="mdThermalContrast" type="checkbox" /> Apply thermal contrast normalization (CLAHE)</label>
+    <div class="hint">Optional: applies valid-pixel 1st–99th percentile stretch + LAB-L CLAHE per tile so subtle 2–5 °C hotspots stand out against module rows across different drone palettes. Geometry and OBB labels are unchanged.</div>
     <p class="hint">Only tiles with fully in-bounds issue labels are exported. Add background images explicitly under Train → Negative Samples.</p>
     <div class="hint">Each feature must use a configured class_name/class_id. All 41 classes are written to data.yaml in stable class-ID order, even when some are absent. Adjacent issues remain separate classified instances. Background negatives are optional to control dataset size.</div>
     <button class="btn primary lg block" id="btnMakeDataset" onclick="makeDataset()" style="margin-top:16px"><svg class="ic"><use href="#i-play"/></svg>Build dataset</button>
@@ -615,6 +617,24 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
    <button class="subtab" id="metricsSubTab" aria-selected="false" onclick="showTrainSubtab('metrics')">Metrics</button>
   </div>
   <div id="trainingView">
+   <div class="kpi-grid" id="trainingReadinessStrip" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:10px;margin-bottom:14px">
+    <div class="kpi-card" style="padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--card)">
+     <div style="font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em">Dataset</div>
+     <div id="trKpiDataset" style="font-size:15px;font-weight:700;margin-top:2px">Not scanned</div>
+    </div>
+    <div class="kpi-card" style="padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--card)">
+     <div style="font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em">Split &amp; Tech</div>
+     <div id="trKpiSplit" style="font-size:15px;font-weight:700;margin-top:2px">Image · All 41</div>
+    </div>
+    <div class="kpi-card" style="padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--card)">
+     <div style="font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em">Tile &amp; Mode</div>
+     <div id="trKpiMode" style="font-size:15px;font-weight:700;margin-top:2px">1024×1024 · Joint</div>
+    </div>
+    <div class="kpi-card" style="padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--card)">
+     <div style="font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em">Run Status</div>
+     <div id="trKpiRun" style="font-size:15px;font-weight:700;margin-top:2px;color:var(--ok)">Idle</div>
+    </div>
+   </div>
    <div class="split-page">
     <div>
      <div class="cardx"><h2><span class="num pill s-ok">1</span>Dataset parent folder</h2>
@@ -629,14 +649,14 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
       </div>
       <label class="check" style="margin-top:10px"><input id="includeReviewedMissedIssues" type="checkbox" /> Include Reviewed Missed Issues in training (training-only; never validation)</label>
       <div class="hint">This opt-in adds reviewer-drawn missed issues from Detect &amp; Review using the existing annotation exporter and dataset builder. Changing it requires a new Scan &amp; prepare so the virtual split is rebuilt.</div>
-      <div class="hint">Choose separately for each run. <b>Image-level:</b> each source folder contributes images to both train and validation; useful when you have only one source folder, but overlapping tiles can leak spatial context. <b>Source-folder holdout:</b> entire dataset folders go to either train or validation; stronger separation, but requires at least two eligible folders. The app keeps any folder with an active class not represented in another folder in training. Folder-level class masks are still derived automatically and work with either split. Mosaic/MixUp/CutMix only mix sources with matching masks.</div>
+      <details class="hint" style="margin-top:8px"><summary style="cursor:pointer;font-weight:600">How split strategies &amp; class masks work</summary><div style="margin-top:6px">Choose separately for each run. <b>Image-level:</b> each source folder contributes images to both train and validation; useful when you have only one source folder, but overlapping tiles can leak spatial context. <b>Source-folder holdout:</b> entire dataset folders go to either train or validation; stronger separation, but requires at least two eligible folders. The app keeps any folder with an active class not represented in another folder in training. Folder-level class masks are still derived automatically and work with either split. Mosaic/MixUp/CutMix only mix sources with matching masks.</div></details>
       <div id="datasetScan" class="dataset-summary hint">Select a parent folder and scan it to inspect the datasets.</div>
       <button class="btn link" id="useLastExport" style="display:none;margin-top:6px" onclick="useLastExport()">Use the dataset I just exported</button>
      </div>
      <div class="cardx"><h2><span class="num pill s-ok">2</span>Tile size &amp; run</h2>
-      <label for="tileProfile" style="margin-top:0">Native tile profile</label><select id="tileProfile"><option value="512x640">640×512 (H20T profile)</option><option value="1024x1024" selected>1024×1024 (default square profile)</option><option value="1024x1280">1280×1024 (H30T native)</option></select>
-      <label for="technologyFilter">Module technology</label><select id="technologyFilter"><option value="all" selected>All technologies (combined 41-class)</option><option value="crystalline_silicon">Poly / Crystalline Silicon only</option><option value="thin_film">Thin-film only</option></select>
-      <label style="margin-top:10px" title="Automatically runs one virtual class-filtered stage per present class sequentially (chaining best.pt) with built-in 15% replay and a final all-class consolidation pass, publishing one final best.pt."><input type="checkbox" id="sequentialClassFinetuning" onchange="toggleFocusClassesPanel()" /> Sequential per-class virtual fine-tuning <span class="hint" style="display:inline">(15% replay + final consolidation)</span></label>
+      <label for="tileProfile" style="margin-top:0">Native tile profile</label><select id="tileProfile" onchange="updateTrainingReadinessStrip()"><option value="512x640">640×512 (H20T profile)</option><option value="1024x1024" selected>1024×1024 (default square profile)</option><option value="1024x1280">1280×1024 (H30T native)</option></select>
+      <label for="technologyFilter">Module technology</label><select id="technologyFilter" onchange="updateTrainingReadinessStrip()"><option value="all" selected>All technologies (combined 41-class)</option><option value="crystalline_silicon">Poly / Crystalline Silicon only</option><option value="thin_film">Thin-film only</option></select>
+      <label style="margin-top:10px" title="Automatically runs one virtual class-filtered stage per present class sequentially (chaining best.pt) with built-in 15% replay and a final all-class consolidation pass, publishing one final best.pt."><input type="checkbox" id="sequentialClassFinetuning" onchange="toggleFocusClassesPanel(); updateTrainingReadinessStrip()" /> Sequential per-class virtual fine-tuning <span class="hint" style="display:inline">(15% replay + final consolidation)</span></label>
       <div id="focusClassesPanel" hidden style="margin-top:8px;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--deep)">
        <div class="row" style="gap:6px;align-items:center;margin-bottom:6px">
         <span style="font-size:12px;font-weight:700;color:var(--accent)">Focus classes (optional)</span>
@@ -655,7 +675,7 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
      <button class="btn block" id="btnCancelTraining" onclick="cancelTraining()" disabled style="margin-top:7px">Cancel training safely</button>
     </div>
     <div>
-     <div class="cardx"><h2><span class="num pill s-ok">3</span>Run console <span class="sp"><span id="trainElapsed" class="mono"></span> <span class="pill s-ok" id="trainState">Idle</span> <button class="btn ghost sm" type="button" onclick="viewWorkerLog('train','trainWorkerLogBox')">Worker log</button></span></h2>
+     <div class="cardx"><h2><span class="num pill s-ok">3</span>Run console <span class="sp"><span id="trainElapsed" class="mono"></span> <span class="pill s-ok" id="trainState">Idle</span> <button class="btn ghost sm" type="button" onclick="if($('trainLog'))$('trainLog').innerHTML=''">Clear</button> <button class="btn ghost sm" type="button" onclick="showTrainSubtab('metrics')">Metrics →</button> <button class="btn ghost sm" type="button" onclick="viewWorkerLog('train','trainWorkerLogBox')">Worker log</button></span></h2>
       <div class="bar" id="trainBar"><i></i></div><div class="console" id="trainLog" role="log" aria-live="polite"></div>
       <pre id="trainWorkerLogBox" class="mono" hidden style="margin-top:8px;max-height:180px;overflow:auto;padding:8px;border:1px solid var(--line);border-radius:8px;background:var(--bg);font-size:11px;white-space:pre-wrap"></pre></div>
      <div class="banner">Epoch metrics refresh every four seconds from results.csv. The current batch loss and learning rate are also published after each training batch, including after a page reload or when a job was started from AI Co-Pilot/MCP. Pause/resume takes effect at a safe batch boundary; cancellation interrupts a pause. Runs, checkpoints, best models and logs are saved under the permanent Files folder. PyTorch and Ultralytics are installed separately with Install_Training_Components.bat.</div>
@@ -758,14 +778,18 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
       <button class="btn sm" id="negativeZoomOutBtn" onclick="zoomNegativeCrop(1/1.35)" title="Zoom out (-)">Zoom -</button>
       <button class="btn sm" id="negativeZoomFitBtn" onclick="fitNegativeCropView()" title="Fit full image in preview">Fit</button>
       <button class="btn sm" id="negativeZoomResetBtn" onclick="resetNegativeCropZoom()" title="1:1 preview pixels">1:1</button>
+      <button class="btn sm" id="negativeContrastBtn" onclick="toggleNegativeContrastBoost()" title="Boost display contrast to spot subtle thermal hotspots">Contrast</button>
       <span class="chip" id="negativeCropZoomBadge">Fit</span>
+      <span class="chip" id="negativeQualityBadge">Overview</span>
       <span class="sp"></span>
       <input type="file" id="negativeGeojsonInput" accept=".json,.geojson,application/geo+json,application/json" hidden onchange="handleNegativeGeojsonImport(this)">
       <button class="btn sm" id="importNegativeGeojsonBtn" onclick="$('negativeGeojsonInput').click()" title="Overlay marked defect polygons from an exported GeoJSON file">Import GeoJSON overlay</button>
+      <button class="btn sm" id="toggleNegativeIssuesBtn" onclick="toggleNegativeIssuesVisibility()" hidden title="Show or hide marked issue polygons">Issues: On</button>
       <button class="btn ghost sm" id="clearNegativeGeojsonBtn" onclick="clearNegativeGeojsonOverlay()" hidden>Clear overlay</button>
       <span class="chip" id="negativeGeojsonBadge" hidden>0 issues</span>
+      <span class="pill s-warn" id="negativeOverlapWarning" hidden>Overlaps issue!</span>
     </div>
-    <div id="negativeCropCanvasWrap" style="display:none;margin-top:8px;position:relative;width:100%;height:540px;overflow:hidden;background:#0c121d;border:1px solid var(--line);border-radius:10px">
+    <div id="negativeCropCanvasWrap" style="display:none;margin-top:8px;position:relative;width:100%;height:580px;overflow:hidden;background:#0c121d;border:1px solid var(--line);border-radius:10px">
       <canvas id="negativeCropCanvas" style="display:block;width:100%;height:100%;cursor:crosshair;touch-action:none"></canvas>
     </div>
     <div class="row" style="margin-top:10px;flex-wrap:wrap;align-items:center"><span id="negativeCropSelection" class="chip">No region selected</span><span class="sp"></span><button class="btn ghost" onclick="clearNegativeCropSelection()">Clear selection</button><button class="btn primary" id="saveNegativeCropBtn" onclick="saveNegativeCrop()" disabled>Save selected region to Negative Samples</button></div>
@@ -875,6 +899,26 @@ textarea.lbl{height:170px;font:12.5px/1.5 Consolas,monospace;resize:vertical;whi
         <label for="confThresh">Confidence threshold: <b id="confVal" class="mono">0.25</b></label>
         <input id="confThresh" type="range" min="0.05" max="0.95" step="0.05" value="0.25" oninput="$('confVal').textContent=Number(this.value).toFixed(2)" />
         <label title="Suppress overlapping detections across different classes during orthomosaic deduplication; may remove distinct overlapping defects."><input type="checkbox" id="classAgnosticNms"> Cross-class overlap suppression (optional)</label>
+        <div class="module-dim-card" style="margin-top:10px">
+          <label class="module-dim-toggle" for="detectThermalContrast"><input type="checkbox" id="detectThermalContrast" onchange="store('p.detectThermalContrast', this.checked ? '1' : '0')"><span>Thermal contrast normalization (CLAHE)</span></label>
+          <div class="hint" style="margin-top:4px">Enable when running on low-contrast ironbow/grayscale thermal imagery or a model trained with Make Data CLAHE.</div>
+          <label for="detectTileProfile" style="margin-top:8px">Inference tile profile (SAHI)</label>
+          <select id="detectTileProfile" onchange="store('p.detectTileProfile', this.value)">
+            <option value="">Use Settings default</option>
+            <option value="640x512">640 × 512 (H20T native)</option>
+            <option value="1024x1024">1024 × 1024 (Square)</option>
+            <option value="1280x1024">1280 × 1024 (H30T native)</option>
+          </select>
+          <label for="detectOverlapPct" style="margin-top:8px">SAHI tile overlap</label>
+          <select id="detectOverlapPct" onchange="store('p.detectOverlapPct', this.value)">
+            <option value="">Use Settings default</option>
+            <option value="20">20% (Standard)</option>
+            <option value="30">30% (SAHI)</option>
+            <option value="40">40% (Dense SAHI)</option>
+            <option value="50">50% (Max SAHI)</option>
+          </select>
+          <label class="module-dim-toggle" for="detectTileRawImages" style="margin-top:8px"><input type="checkbox" id="detectTileRawImages" checked onchange="store('p.detectTileRawImages', this.checked ? '1' : '0')"><span>SAHI-tile oversized raw drone images</span></label>
+        </div>
         <button class="btn primary block" style="margin-top:12px" onclick="runDetection()"><svg class="ic"><use href="#i-play"/></svg>Run detection</button>
         <div class="hint">The preview shows the full image extent. Orthomosaic inference runs on overlapping 640×512 (or configured profile) windows. Review coordinates are restored to source pixels.</div>
       </div></details>
@@ -2377,6 +2421,7 @@ async function makeDataset() {
   const geojson_crs = $('mdGeojsonCrs').value.trim() || null;
   const map_selected_classes_to_hotspot = $('mdMapHotspot').checked;
   const create_grayscale_mirror = $('mdGrayscaleMirror').checked;
+  const thermal_contrast_normalization = $('mdThermalContrast') ? $('mdThermalContrast').checked : false;
   const selectedModuleType = $('mdModuleType').value || null;
   if ((batchMode ? !source_root : (!tif_path || !geojson_path)) || !out_dir) {
     toast(batchMode ? 'Choose the source parent folder and output folder.' : 'Choose the orthomosaic, issue GeoJSON and output folder.', 'warn');
@@ -2393,8 +2438,8 @@ async function makeDataset() {
   try {
     const res = await withBusy($('btnMakeDataset'), 'Building…', async () => {
       const accepted = batchMode
-        ? await post('/api/v1/dataset/make-folder-job', {source_root, out_dir, tile_width, tile_height, overlap, geojson_crs, map_selected_classes_to_hotspot, create_grayscale_mirror, module_type: selectedModuleType})
-        : await post('/api/v1/dataset/make-job', {tif_path, geojson_path, out_dir, tile_width, tile_height, overlap, geojson_crs, map_selected_classes_to_hotspot, create_grayscale_mirror, module_type: selectedModuleType});
+        ? await post('/api/v1/dataset/make-folder-job', {source_root, out_dir, tile_width, tile_height, overlap, geojson_crs, map_selected_classes_to_hotspot, create_grayscale_mirror, thermal_contrast_normalization, module_type: selectedModuleType})
+        : await post('/api/v1/dataset/make-job', {tif_path, geojson_path, out_dir, tile_width, tile_height, overlap, geojson_crs, map_selected_classes_to_hotspot, create_grayscale_mirror, thermal_contrast_normalization, module_type: selectedModuleType});
       if (!accepted || !accepted.job_id) throw new Error('Make Data did not return a job ID.');
       activeMakeDataJobId = accepted.job_id;
       $('btnCancelMakeData').hidden = false;
@@ -2425,7 +2470,7 @@ async function makeDataset() {
     const missingFeatures = res.features_without_any_complete_tile || [];
     const skippedTiles = Number(res.tiles_omitted_due_to_partial_issues || 0);
     const seamClippedLabels = Number(res.clipped_partial_tile_labels || 0);
-    $('mdResult').innerHTML = '<div class="banner"><span class="pill s-ok">Dataset created</span> ' + res.tiles_written + ' / ' + (res.tiles_considered || res.tiles_written) + ' candidate tiles written · ' + res.label_instances_written + ' OBB labels · ' + (res.classes_used || []).length + ' class(es) present · labelled tiles only · no automatic negatives<br>Tiles omitted because an issue could not be safely clipped: ' + skippedTiles + '<br>Issue labels clipped at tile seams: ' + seamClippedLabels + ' (Tracker Malfunction, String Hot, String Short Circuit and Table Disorientation are retained and labelled per tile).<br>Features without any complete tile: ' + missingFeatures.length + (missingFeatures.length ? ' <span class="warn">— inspect export_manifest.json; a feature may still be blocked by source-raster-edge truncation or an unsupported partial class.</span>' : '') + '<br>Native CRS: ' + esc(res.orthomosaic_crs || 'not reported') + '<br>GSD: ' + (res.orthomosaic_gsd && res.orthomosaic_gsd.mean_m_per_px ? Number(res.orthomosaic_gsd.mean_m_per_px).toFixed(4) + ' m/px (native; not normalized)' : 'not calculated') + '<br>Hotspot remap: ' + (res.hotspot_remap_enabled ? 'enabled' : 'off') + '<br><b>Original dataset:</b><br><span class="mono" style="word-break:break-all">' + esc(res.dataset_dir) + '</span><br><b>Grayscale mirror:</b><br><span class="mono" style="word-break:break-all">' + esc(res.grayscale_dataset_dir || 'Not created') + '</span><div style="margin-top:8px"><button class="btn primary sm" id="useMadeDatasetBtn">Use original dataset in Train →</button>' + (res.grayscale_dataset_dir ? ' <button class="btn sm" id="useMadeGrayDatasetBtn">Use grayscale dataset in Train →</button>' : '') + '</div></div>';
+    $('mdResult').innerHTML = '<div class="banner"><span class="pill s-ok">Dataset created</span> ' + res.tiles_written + ' / ' + (res.tiles_considered || res.tiles_written) + ' candidate tiles written · ' + res.label_instances_written + ' OBB labels · ' + (res.classes_used || []).length + ' class(es) present · labelled tiles only · no automatic negatives<br>Tiles omitted because an issue could not be safely clipped: ' + skippedTiles + '<br>Issue labels clipped at tile seams: ' + seamClippedLabels + ' (Tracker Malfunction, String Hot, String Short Circuit and Table Disorientation are retained and labelled per tile).<br>Features without any complete tile: ' + missingFeatures.length + (missingFeatures.length ? ' <span class="warn">— inspect export_manifest.json; a feature may still be blocked by source-raster-edge truncation or an unsupported partial class.</span>' : '') + '<br>Native CRS: ' + esc(res.orthomosaic_crs || 'not reported') + '<br>GSD: ' + (res.orthomosaic_gsd && res.orthomosaic_gsd.mean_m_per_px ? Number(res.orthomosaic_gsd.mean_m_per_px).toFixed(4) + ' m/px (native; not normalized)' : 'not calculated') + '<br>Hotspot remap: ' + (res.hotspot_remap_enabled ? 'enabled' : 'off') + ' · Thermal contrast (CLAHE): ' + (res.thermal_contrast_normalization ? 'enabled' : 'off') + '<br><b>Original dataset:</b><br><span class="mono" style="word-break:break-all">' + esc(res.dataset_dir) + '</span><br><b>Grayscale mirror:</b><br><span class="mono" style="word-break:break-all">' + esc(res.grayscale_dataset_dir || 'Not created') + '</span><div style="margin-top:8px"><button class="btn primary sm" id="useMadeDatasetBtn">Use original dataset in Train →</button>' + (res.grayscale_dataset_dir ? ' <button class="btn sm" id="useMadeGrayDatasetBtn">Use grayscale dataset in Train →</button>' : '') + '</div></div>';
     $('useMadeDatasetBtn').addEventListener('click', () => useMadeDataset(res.dataset_dir), {once: true});
     if (res.grayscale_dataset_dir) $('useMadeGrayDatasetBtn').addEventListener('click', () => useMadeDataset(res.grayscale_dataset_dir), {once: true});
     $('mdOut').dispatchEvent(new Event('change'));
@@ -2434,7 +2479,31 @@ async function makeDataset() {
 }
 function useMadeDataset(path) { $('datasetParent').value = path; store('p.datasetParent', path); updatePipeline(); showTab('training'); prepareTrainingDataset(); }
 function tlog(msg, kind) { const el = $('trainLog'); el.insertAdjacentHTML('beforeend', '<div class="ln ' + (kind || '') + '"><time>' + new Date().toLocaleTimeString() + '</time><span>' + esc(msg) + '</span></div>'); el.scrollTop = el.scrollHeight; }
-function trainState(txt, cls) { const state = $('trainState'); state.textContent = txt; state.className = 'pill ' + cls; }
+function updateTrainingReadinessStrip() {
+  if ($('trKpiDataset')) {
+    if (preparedDataset && Number.isFinite(preparedDataset.total_images)) {
+      const clsCount = Object.keys(preparedDataset.class_counts || {}).length;
+      $('trKpiDataset').textContent = preparedDataset.total_images.toLocaleString() + ' imgs · ' + clsCount + ' cls';
+    } else {
+      $('trKpiDataset').textContent = 'Not scanned';
+    }
+  }
+  if ($('trKpiSplit') && $('splitStrategy') && $('technologyFilter')) {
+    const spMap = {image: 'Image', source_folder: 'Holdout', testing_dataset: 'Testing'};
+    const techMap = {all: 'All 41', crystalline_silicon: 'Poly/Si', thin_film: 'Thin-film'};
+    $('trKpiSplit').textContent = (spMap[$('splitStrategy').value] || 'Image') + ' · ' + (techMap[$('technologyFilter').value] || 'All');
+  }
+  if ($('trKpiMode') && $('tileProfile') && $('sequentialClassFinetuning')) {
+    const tp = $('tileProfile').options[$('tileProfile').selectedIndex]?.textContent?.split(' ')[0] || $('tileProfile').value;
+    const seq = $('sequentialClassFinetuning').checked;
+    const focCount = seq ? document.querySelectorAll('#focusClassesList input[type="checkbox"]:checked').length : 0;
+    $('trKpiMode').textContent = tp + ' · ' + (seq ? (focCount ? focCount + ' focus cls' : 'Seq all') : 'Joint');
+  }
+  if ($('trKpiRun') && $('trainState')) {
+    $('trKpiRun').textContent = $('trainState').textContent || 'Idle';
+  }
+}
+function trainState(txt, cls) { const state = $('trainState'); state.textContent = txt; state.className = 'pill ' + cls; updateTrainingReadinessStrip(); }
 let trainBusy = false;
 let activeTrainingJobId = null;
 async function cancelTraining() {
@@ -2472,6 +2541,7 @@ function onSplitStrategyChanged() {
     $('validationDatasetDir').value = SET.PATHS.TestingDataFolder;
   }
   preparedDataset = null;
+  updateTrainingReadinessStrip();
 }
 
 async function prepareTrainingDataset() {
@@ -2507,6 +2577,7 @@ async function prepareTrainingDataset() {
       + '<div class="hint">Split strategy: <b>' + esc(res.split_strategy_label || res.split_strategy) + '</b> · Folder-level supervision groups: ' + ((res.folder_level_supervision && res.folder_level_supervision.group_count) || 0) + '. Detected training image modes: ' + esc(imageModeText) + '. Grayscale and palette-indexed inputs are expanded to the model’s standard three channels. Active classes are derived from each folder’s labelled-class union; no per-image mask entry is required. Boundary cleanup: ' + (boundary.rows_removed || 0) + ' rows removed · ' + (boundary.label_files_modified || 0) + ' label files modified · ' + (boundary.images_removed || 0) + ' images removed and backed up. Explicit negative samples: ' + (res.negative_images || 0) + ' (' + (res.negative_train_images || 0) + ' train / ' + (res.negative_val_images || 0) + ' validation). Reviewed Missed Issues: ' + (res.reviewed_missed_issues_images || 0) + ' training-only image(s); never used for validation. Split seed: ' + res.seed + ' · validation target: ' + Math.round(res.validation_fraction * 100) + '%.</div>'
       + (res.validation_warning ? '<div class="banner warn">' + esc(res.validation_warning) + '</div>' : '')
       + (res.negative_split_warnings && res.negative_split_warnings.length ? '<div class="banner warn">' + esc(res.negative_split_warnings.join(' ')) + '</div>' : '');
+    updateTrainingReadinessStrip();
     toast('Dataset split prepared', 'ok');
   } catch (e) { $('datasetScan').innerHTML = '<div class="banner warn">' + esc(e.message) + '</div>'; toast('Dataset scan failed: ' + e.message, 'err'); }
 }
@@ -2826,6 +2897,7 @@ function renderFocusClassesList() {
     + '<input type="checkbox"' + (selectedFocusClasses.has(item.id) ? ' checked' : '') + ' onchange="toggleFocusClassItem(' + item.id + ', this.checked)">'
     + '<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(item.name) + (item.count !== null ? ' <span class="hint">(' + item.count + ')</span>' : '') + '</span></label>'
   ).join('') || '<span class="hint">No matching classes in the scanned dataset.</span>';
+  updateTrainingReadinessStrip();
 }
 let currentMetrics = null;
 function formatMetricCell(value, key) {
@@ -3257,7 +3329,9 @@ function clearNegativeGeojsonOverlay() {
   if (negativeCropState) negativeCropState.geojsonOverlay = null;
   if ($('negativeGeojsonInput')) $('negativeGeojsonInput').value = '';
   if ($('clearNegativeGeojsonBtn')) $('clearNegativeGeojsonBtn').hidden = true;
+  if ($('toggleNegativeIssuesBtn')) $('toggleNegativeIssuesBtn').hidden = true;
   if ($('negativeGeojsonBadge')) $('negativeGeojsonBadge').hidden = true;
+  updateNegativeOverlapState();
   drawNegativeCropCanvas();
 }
 function handleNegativeGeojsonImport(input) {
@@ -3316,11 +3390,17 @@ function handleNegativeGeojsonImport(input) {
         return;
       }
       negativeCropState.geojsonOverlay = items;
+      negativeCropState.showIssues = true;
       if ($('clearNegativeGeojsonBtn')) $('clearNegativeGeojsonBtn').hidden = false;
+      if ($('toggleNegativeIssuesBtn')) {
+        $('toggleNegativeIssuesBtn').hidden = false;
+        $('toggleNegativeIssuesBtn').textContent = 'Issues: On';
+      }
       if ($('negativeGeojsonBadge')) {
         $('negativeGeojsonBadge').hidden = false;
         $('negativeGeojsonBadge').textContent = items.length + ' GeoJSON issue' + (items.length === 1 ? '' : 's');
       }
+      updateNegativeOverlapState();
       drawNegativeCropCanvas();
       toast('Loaded ' + items.length + ' GeoJSON issue overlay(s) onto preview.', 'ok');
     } catch (err) {
@@ -3330,6 +3410,70 @@ function handleNegativeGeojsonImport(input) {
     }
   };
   reader.readAsText(file);
+}
+function toggleNegativeContrastBoost() {
+  if (!negativeCropState) return;
+  negativeCropState.contrastBoost = !negativeCropState.contrastBoost;
+  if ($('negativeContrastBtn')) $('negativeContrastBtn').classList.toggle('primary', negativeCropState.contrastBoost);
+  drawNegativeCropCanvas();
+}
+function toggleNegativeIssuesVisibility() {
+  if (!negativeCropState) return;
+  negativeCropState.showIssues = !negativeCropState.showIssues;
+  if ($('toggleNegativeIssuesBtn')) $('toggleNegativeIssuesBtn').textContent = negativeCropState.showIssues ? 'Issues: On' : 'Issues: Off';
+  drawNegativeCropCanvas();
+}
+function countNegativeSelectionIssueOverlaps(sel) {
+  if (!negativeCropState || !sel || !Array.isArray(negativeCropState.geojsonOverlay) || !negativeCropState.geojsonOverlay.length) return 0;
+  const rx1 = sel.x, ry1 = sel.y, rx2 = sel.x + sel.w, ry2 = sel.y + sel.h;
+  let count = 0;
+  for (const item of negativeCropState.geojsonOverlay) {
+    const pts = item.points || [];
+    if (!pts.length) continue;
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const p of pts) {
+      if (p.x < minX) minX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y > maxY) maxY = p.y;
+    }
+    if (maxX >= rx1 && minX <= rx2 && maxY >= ry1 && minY <= ry2) count += 1;
+  }
+  return count;
+}
+function updateNegativeOverlapState() {
+  const warnEl = $('negativeOverlapWarning');
+  if (!negativeCropState || !negativeCropState.selection) {
+    if (negativeCropState) negativeCropState.overlapCount = 0;
+    if (warnEl) warnEl.hidden = true;
+    return 0;
+  }
+  const count = countNegativeSelectionIssueOverlaps(negativeCropState.selection);
+  negativeCropState.overlapCount = count;
+  if (warnEl) {
+    warnEl.hidden = count === 0;
+    if (count > 0) warnEl.textContent = '⚠ Overlaps ' + count + ' issue' + (count === 1 ? '' : 's') + '!';
+  }
+  return count;
+}
+function getNegativeNativeTile(state, z, tx, ty) {
+  const key = z + ':' + tx + ':' + ty;
+  const existing = state.tileCache.get(key);
+  if (existing) return existing;
+  if (state.tileCache.size >= 160) {
+    const firstKey = state.tileCache.keys().next().value;
+    if (firstKey !== undefined) state.tileCache.delete(firstKey);
+  }
+  const entry = {status: 'loading', img: new Image()};
+  state.tileCache.set(key, entry);
+  const url = '/api/v1/train/negative-samples/tile?' + qs({path: state.path, z, x: tx, y: ty});
+  entry.img.onload = () => {
+    entry.status = 'ready';
+    if (negativeCropState === state) drawNegativeCropCanvas();
+  };
+  entry.img.onerror = () => { entry.status = 'error'; };
+  entry.img.src = url;
+  return entry;
 }
 function drawNegativeCropCanvas() {
   if (!negativeCropState) return;
@@ -3341,18 +3485,63 @@ function drawNegativeCropCanvas() {
   ctx.save();
   ctx.translate(state.panX || 0, state.panY || 0);
   ctx.scale(z, z);
+  ctx.filter = state.contrastBoost ? 'contrast(1.35) brightness(1.04) saturate(1.15)' : 'none';
   ctx.drawImage(state.previewImage, 0, 0, state.previewWidth, state.previewHeight);
 
-  if (Array.isArray(state.geojsonOverlay) && state.geojsonOverlay.length) {
-    const strokeW = Math.max(1.2, 2 / z);
+  // Stream native-resolution 256px XYZ tiles when zoomed in on a raster orthomosaic.
+  let usingNativeTiles = false;
+  if (state.previewKind === 'raster' && Number.isFinite(state.maxZoom) && state.tileCache) {
+    const effectiveScale = z * (state.previewWidth / Math.max(1, state.sourceWidth));
+    if (effectiveScale > 0.45) {
+      usingNativeTiles = true;
+      const tz = Math.max(0, Math.min(state.maxZoom, Math.ceil(state.maxZoom + Math.log2(effectiveScale))));
+      const tileSpanSrc = (state.tileSize || 256) * (1 << (state.maxZoom - tz));
+      const scaleSrcToPrevX = state.previewWidth / Math.max(1, state.sourceWidth);
+      const scaleSrcToPrevY = state.previewHeight / Math.max(1, state.sourceHeight);
+      const viewMinSrcX = Math.max(0, (-(state.panX || 0) / z) / scaleSrcToPrevX);
+      const viewMinSrcY = Math.max(0, (-(state.panY || 0) / z) / scaleSrcToPrevY);
+      const viewMaxSrcX = Math.min(state.sourceWidth, ((size.cssW - (state.panX || 0)) / z) / scaleSrcToPrevX);
+      const viewMaxSrcY = Math.min(state.sourceHeight, ((size.cssH - (state.panY || 0)) / z) / scaleSrcToPrevY);
+      const x0 = Math.max(0, Math.floor(viewMinSrcX / tileSpanSrc));
+      const y0 = Math.max(0, Math.floor(viewMinSrcY / tileSpanSrc));
+      const x1 = Math.min((1 << tz) - 1, Math.floor(viewMaxSrcX / tileSpanSrc));
+      const y1 = Math.min((1 << tz) - 1, Math.floor(viewMaxSrcY / tileSpanSrc));
+      if ((x1 - x0 + 1) * (y1 - y0 + 1) <= 48) {
+        for (let ty = y0; ty <= y1; ty++) {
+          for (let tx = x0; tx <= x1; tx++) {
+            const srcX = tx * tileSpanSrc, srcY = ty * tileSpanSrc;
+            if (srcX >= state.sourceWidth || srcY >= state.sourceHeight) continue;
+            const entry = getNegativeNativeTile(state, tz, tx, ty);
+            if (entry.status === 'ready') {
+              ctx.drawImage(
+                entry.img,
+                srcX * scaleSrcToPrevX,
+                srcY * scaleSrcToPrevY,
+                tileSpanSrc * scaleSrcToPrevX,
+                tileSpanSrc * scaleSrcToPrevY
+              );
+            }
+          }
+        }
+      }
+    }
+  }
+  ctx.filter = 'none';
+  if ($('negativeQualityBadge')) {
+    $('negativeQualityBadge').textContent = usingNativeTiles ? 'Native 1:1 tiles' : 'Overview';
+    $('negativeQualityBadge').className = usingNativeTiles ? 'pill s-ok' : 'chip';
+  }
+
+  if (state.showIssues !== false && Array.isArray(state.geojsonOverlay) && state.geojsonOverlay.length) {
+    const strokeW = Math.max(1.5, 2.4 / z);
     for (const item of state.geojsonOverlay) {
       if (item.kind === 'point' && item.points[0]) {
         const p = item.points[0];
         ctx.beginPath();
-        ctx.arc(p.x, p.y, 5 / z, 0, Math.PI * 2);
-        ctx.fillStyle = 'rgba(239, 68, 68, 0.35)';
+        ctx.arc(p.x, p.y, 6 / z, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(239, 68, 68, 0.40)';
         ctx.fill();
-        ctx.strokeStyle = '#ef4444';
+        ctx.strokeStyle = '#ff3b30';
         ctx.lineWidth = strokeW;
         ctx.stroke();
       } else if (item.points && item.points.length >= 2) {
@@ -3360,15 +3549,20 @@ function drawNegativeCropCanvas() {
         ctx.moveTo(item.points[0].x, item.points[0].y);
         for (let i = 1; i < item.points.length; i++) ctx.lineTo(item.points[i].x, item.points[i].y);
         ctx.closePath();
-        ctx.fillStyle = 'rgba(239, 68, 68, 0.24)';
+        ctx.fillStyle = 'rgba(239, 68, 68, 0.28)';
         ctx.fill();
-        ctx.strokeStyle = '#ef4444';
+        ctx.strokeStyle = '#ff3b30';
         ctx.lineWidth = strokeW;
         ctx.stroke();
-        if (item.label && z >= 0.9) {
-          ctx.font = Math.max(9, Math.round(11 / z)) + 'px system-ui, sans-serif';
-          ctx.fillStyle = '#fecaca';
-          ctx.fillText(item.label, item.points[0].x, Math.max(10 / z, item.points[0].y - 3 / z));
+        if (item.label && z >= 0.75) {
+          const fs = Math.max(9, Math.round(11 / z));
+          ctx.font = '600 ' + fs + 'px system-ui, sans-serif';
+          const tw = ctx.measureText(item.label).width;
+          const lx = item.points[0].x, ly = Math.max(fs + 4 / z, item.points[0].y - 3 / z);
+          ctx.fillStyle = 'rgba(127, 29, 29, 0.90)';
+          ctx.fillRect(lx - 2 / z, ly - fs, tw + 4 / z, fs + 3 / z);
+          ctx.fillStyle = '#fee2e2';
+          ctx.fillText(item.label, lx, ly);
         }
       }
     }
@@ -3376,10 +3570,11 @@ function drawNegativeCropCanvas() {
 
   if (state.selection) {
     const r = state.selection;
-    ctx.fillStyle = 'rgba(16,185,129,0.20)';
+    const overlaps = state.overlapCount || 0;
+    ctx.fillStyle = overlaps > 0 ? 'rgba(245, 158, 11, 0.28)' : 'rgba(16, 185, 129, 0.20)';
     ctx.fillRect(r.x, r.y, r.w, r.h);
-    ctx.strokeStyle = '#10b981';
-    ctx.lineWidth = Math.max(1.5, 2.2 / z);
+    ctx.strokeStyle = overlaps > 0 ? '#f59e0b' : '#10b981';
+    ctx.lineWidth = Math.max(1.8, 2.5 / z);
     ctx.setLineDash([8 / z, 5 / z]);
     ctx.strokeRect(r.x, r.y, r.w, r.h);
     ctx.setLineDash([]);
@@ -3401,6 +3596,8 @@ function negativeCropPoint(event) {
 function clearNegativeCropSelection() {
   if (!negativeCropState) return;
   negativeCropState.selection = null; negativeCropState.sourceSelection = null; negativeCropState.dragStart = null;
+  negativeCropState.overlapCount = 0;
+  if ($('negativeOverlapWarning')) $('negativeOverlapWarning').hidden = true;
   $('negativeCropSelection').textContent = 'No region selected'; $('saveNegativeCropBtn').disabled = true;
   drawNegativeCropCanvas();
 }
@@ -3414,11 +3611,17 @@ async function loadNegativeCropPreview() {
       negativeCropState = {path, sourceWidth: response.width, sourceHeight: response.height,
         previewWidth: image.naturalWidth, previewHeight: image.naturalHeight, previewImage: image,
         isOrthomosaic: !!response.is_orthomosaic, geoRef: response.geo_ref || null,
+        previewKind: response.preview_kind || 'image', maxZoom: response.max_zoom || 0,
+        tileSize: response.tile_size || 256, tileCache: new Map(),
+        contrastBoost: false, showIssues: true, overlapCount: 0,
         geojsonOverlay: null, interactionMode: 'select', zoom: 1, panX: 0, panY: 0,
         selection: null, sourceSelection: null, dragStart: null, panDrag: null};
       $('negativeCropToolbar').style.display = 'flex';
       $('negativeCropCanvasWrap').style.display = 'block';
       if ($('negativeCropModeBtn')) $('negativeCropModeBtn').textContent = 'Mode: Select region';
+      if ($('negativeContrastBtn')) $('negativeContrastBtn').classList.remove('primary');
+      if ($('toggleNegativeIssuesBtn')) $('toggleNegativeIssuesBtn').hidden = true;
+      if ($('negativeOverlapWarning')) $('negativeOverlapWarning').hidden = true;
       $('negativeCropCanvas').style.cursor = 'crosshair';
       if ($('clearNegativeGeojsonBtn')) $('clearNegativeGeojsonBtn').hidden = true;
       if ($('negativeGeojsonBadge')) $('negativeGeojsonBadge').hidden = true;
@@ -3470,6 +3673,7 @@ async function loadNegativeCropPreview() {
     const point = negativeCropPoint(event), start = negativeCropState.dragStart;
     negativeCropState.selection = {x: Math.min(start.x, point.x), y: Math.min(start.y, point.y),
       w: Math.abs(point.x - start.x), h: Math.abs(point.y - start.y)};
+    updateNegativeOverlapState();
     drawNegativeCropCanvas();
   });
   const finish = event => {
@@ -3496,13 +3700,19 @@ async function loadNegativeCropPreview() {
       return;
     }
     negativeCropState.sourceSelection = {x, y, width, height};
-    $('negativeCropSelection').textContent = 'Selected source pixels: x=' + x + ', y=' + y + ', ' + width + ' × ' + height;
+    const overlaps = updateNegativeOverlapState();
+    $('negativeCropSelection').textContent = 'Selected source pixels: x=' + x + ', y=' + y + ', ' + width + ' × ' + height + (overlaps > 0 ? ' · ⚠ overlaps ' + overlaps + ' issue(s)' : '');
     $('saveNegativeCropBtn').disabled = false;
+    drawNegativeCropCanvas();
   };
   canvas.addEventListener('pointerup', finish); canvas.addEventListener('pointercancel', finish);
 })();
 async function saveNegativeCrop() {
   if (!negativeCropState || !negativeCropState.sourceSelection) { toast('Draw a clean region on the preview first.', 'warn'); return; }
+  const overlaps = updateNegativeOverlapState();
+  if (overlaps > 0 && !confirm('The selected region overlaps ' + overlaps + ' marked issue polygon(s). Saving it as a negative sample may teach the model to ignore real defects. Save anyway?')) {
+    return;
+  }
   const rect = negativeCropState.sourceSelection;
   const payload = {source_path: negativeCropState.path, ...rect, category: $('negativeCategory').value,
     tile_orthomosaic: $('negativeCropTile').checked,
@@ -4059,7 +4269,12 @@ async function runDetection() {
       calibration_path: mode === 'orthomosaic_with_raw_fallback' && calibration_path ? calibration_path : null,
       calibration_crs: mode === 'orthomosaic_with_raw_fallback' && calibration_crs ? calibration_crs : null,
       module_footprints_path: module_footprints_path || null,
-      weights_path, ...moduleDimensionConfig, conf, class_agnostic_nms: $('classAgnosticNms').checked, iou: (SET.DETECTION && SET.DETECTION.NMS_IOU) || 0.45});
+      weights_path, ...moduleDimensionConfig, conf, class_agnostic_nms: $('classAgnosticNms').checked,
+      thermal_contrast_normalization: $('detectThermalContrast') ? $('detectThermalContrast').checked : false,
+      tile_profile: ($('detectTileProfile') && $('detectTileProfile').value) ? $('detectTileProfile').value : null,
+      overlap_pct: ($('detectOverlapPct') && $('detectOverlapPct').value !== '') ? Number($('detectOverlapPct').value) : null,
+      tile_raw_images: $('detectTileRawImages') ? $('detectTileRawImages').checked : true,
+      iou: (SET.DETECTION && SET.DETECTION.NMS_IOU) || 0.45});
     D.jobId = started.job_id; $('btnCancelDetection').disabled = false;
     if (started.gsd_comparison && started.gsd_comparison.status === 'warning') {
       toast(started.gsd_comparison.warning, 'warn', 12000);
@@ -6554,7 +6769,11 @@ function initializeApplicationUI() {
   if (store('enhA') === '1') toggleA('enh'); if (store('enhD') === '1') toggleD('enh');
   ['annot', 'det'].forEach(ws => ['l', 'r'].forEach(s => { if (store('dock.' + ws + s) === '1') $(ws === 'annot' ? 'lay-annot' : 'lay-det').classList.add('hide-' + s); }));
   inspTool('select'); { const v = store('p.inspRoot'); if (v) $('inspRoot').value = v; }
-  loadDetClasses($('weightsPath').value.trim()); loadAvailableModels(); loadSettings(); modeHint(); renderStats(); fillForm(); loadProjects(); loadClasses(); pollHealth(); setInterval(pollHealth, 10000);
+  if ($('detectThermalContrast')) $('detectThermalContrast').checked = store('p.detectThermalContrast') === '1';
+  if ($('detectTileProfile') && store('p.detectTileProfile') != null) $('detectTileProfile').value = store('p.detectTileProfile');
+  if ($('detectOverlapPct') && store('p.detectOverlapPct') != null) $('detectOverlapPct').value = store('p.detectOverlapPct');
+  if ($('detectTileRawImages')) $('detectTileRawImages').checked = store('p.detectTileRawImages') !== '0';
+  loadDetClasses($('weightsPath').value.trim()); loadAvailableModels(); loadSettings(); modeHint(); renderStats(); fillForm(); loadProjects(); loadClasses(); updateTrainingReadinessStrip(); pollHealth(); setInterval(pollHealth, 10000);
   showTab(location.hash.slice(1) || store('tab') || 'projects');
   // Poll only while the Metrics sub-tab is visible; the active job monitor handles its own poll.
   setInterval(pollActiveTrainingMetricsTab, 4000);

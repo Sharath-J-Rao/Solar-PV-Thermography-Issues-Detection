@@ -25,7 +25,7 @@ from .filesystem import is_link_or_reparse_point, reject_linked_path_components,
 from .georeference import write_png_georeference
 from .ingest import IngestError, inspect_asset
 from .inference import _open_asset_window_reader, _pad_tile, _to_rgb_uint8
-from .thermal_contrast import active_profile_name
+from .thermal_contrast import active_profile_name, apply_thermal_contrast_normalization
 from .tiling import make_tile_windows
 from .module_types import MODULE_TYPE_EXCLUDED_CLASS_NAMES, module_type_folder_name, normalize_module_type
 from .defect_stitching import build_parent_defect_groups
@@ -147,6 +147,7 @@ def _build_dataset_from_geojson_impl(
     geojson_crs: str | None = None,
     include_background_tiles: bool = False,
     map_selected_classes_to_hotspot: bool = False,
+    thermal_contrast_normalization: bool = False,
     module_type: str = "other",
     cancel_check: Callable[[], None] | None = None,
     progress_callback: Callable[[str, int, int], None] | None = None,
@@ -527,7 +528,10 @@ def _build_dataset_from_geojson_impl(
             clipped_partial_feature_ids.update(tile_clipped_feature_ids)
             clipped_partial_source_classes.update(tile_clipped_source_classes)
             raw, valid = read_window(window.x_off, window.y_off, window.width, window.height)
-            rgb = _pad_tile(_to_rgb_uint8(raw, valid, value_range=value_range, channel_first=(info.kind == "raster")), window)
+            tile_rgb = _to_rgb_uint8(raw, valid, value_range=value_range, channel_first=(info.kind == "raster"))
+            if thermal_contrast_normalization:
+                tile_rgb = apply_thermal_contrast_normalization(tile_rgb, valid)
+            rgb = _pad_tile(tile_rgb, window)
             image_name = f"{stem}_{window.tile_id}.png"
             image_path = images_dir / image_name
             # Moderate lossless compression avoids expensive PNG optimization for training tiles.
@@ -655,6 +659,7 @@ def _build_dataset_from_geojson_impl(
         "tile_rgb_conversion": "Shared inference asset-wide display range; embedded single-band palettes are expanded to RGB; source pixels are not resampled.",
         "tile_display_value_range": list(value_range) if value_range is not None else None,
         "thermal_contrast_profile": active_profile_name(),
+        "thermal_contrast_normalization": bool(thermal_contrast_normalization),
         "thermal_contrast_policy": "shared valid-sample profile used by inference raster preprocessing; source radiometry is never modified",
     }
     (dataset_dir / "export_manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -673,6 +678,7 @@ def _build_dataset_from_geojson_impl(
         "classes_used": [item["name"] for item in taxonomy_classes if item["name"] in classes_used],
         "source_classes_used": [item["name"] for item in taxonomy_classes if item["name"] in source_classes_used],
         "hotspot_remap_enabled": bool(map_selected_classes_to_hotspot),
+        "thermal_contrast_normalization": bool(thermal_contrast_normalization),
         "module_type": module_type,
         "known_absent_classes": sorted(excluded_class_names),
         "orthomosaic_gsd": gsd,
@@ -851,6 +857,7 @@ def build_dataset_from_geojson(
     geojson_crs: str | None = None,
     include_background_tiles: bool = False,
     map_selected_classes_to_hotspot: bool = False,
+    thermal_contrast_normalization: bool = False,
     dataset_name: str | None = None,
     module_type: str = "other",
     grayscale_mirror_parent: str | Path | None = None,
@@ -904,6 +911,7 @@ def build_dataset_from_geojson(
             min_area_px=min_area_px, geojson_crs=geojson_crs,
             include_background_tiles=include_background_tiles,
             map_selected_classes_to_hotspot=map_selected_classes_to_hotspot,
+            thermal_contrast_normalization=thermal_contrast_normalization,
             module_type=module_type,
             cancel_check=cancel_check,
             progress_callback=progress_callback,
@@ -1134,6 +1142,7 @@ def build_datasets_from_folder(source_root: str | Path, out_dir: str | Path, *,
                                overlap: float = 0.2, min_area_px: float = 4.0,
                                geojson_crs: str | None = None,
                                map_selected_classes_to_hotspot: bool = False,
+                               thermal_contrast_normalization: bool = False,
                                module_type: str | None = None,
                                create_grayscale_mirror: bool = False,
                                cancel_check: Callable[[], None] | None = None,
@@ -1232,6 +1241,7 @@ def build_datasets_from_folder(source_root: str | Path, out_dir: str | Path, *,
                 overlap=overlap, min_area_px=min_area_px,
                 geojson_crs=geojson_crs,
                 map_selected_classes_to_hotspot=map_selected_classes_to_hotspot,
+                thermal_contrast_normalization=thermal_contrast_normalization,
                 dataset_name=dataset_name,
                 module_type=module_type,
                 grayscale_mirror_parent=(output_root / "gray scale" / bucket.name if create_grayscale_mirror else None),

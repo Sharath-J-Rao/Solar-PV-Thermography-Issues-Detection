@@ -7,7 +7,7 @@ import uuid
 from ..filesystem import reject_linked_path_components
 from ..store import StoreError
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query, Response
 
 from ..schemas import (NegativeSampleAddRequest, NegativeSampleClipRequest,
                        NegativeSamplePreviewRequest, ExportExcludedHardNegativesRequest)
@@ -30,6 +30,21 @@ def build_router(*, negative_sample_store: Callable[[], Any], store: Any, app_ho
         try:
             from ..negative_samples import preview_negative_source
             return preview_negative_source(request.path)
+        except (ValueError, OSError, RuntimeError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.get("/api/v1/train/negative-samples/tile")
+    def get_negative_sample_tile(
+        path: str = Query(..., min_length=1, max_length=4096),
+        z: int = Query(..., ge=0, le=24),
+        x: int = Query(..., ge=0),
+        y: int = Query(..., ge=0),
+    ):
+        from fastapi import Response
+        try:
+            from ..negative_samples import render_negative_raster_tile
+            png_bytes = render_negative_raster_tile(path, z, x, y)
+            return Response(content=png_bytes, media_type="image/png", headers={"Cache-Control": "private, max-age=300"})
         except (ValueError, OSError, RuntimeError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 

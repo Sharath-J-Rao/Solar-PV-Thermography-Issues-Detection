@@ -254,14 +254,14 @@ class InferenceJobRunner:
                 _job_update(job_id, phase="loading_model", message="Loading selected model on configured device…")
                 general = settings.get().get("GENERAL", {})
                 detection_settings = settings.get().get("DETECTION", {})
-                profile = str(general.get("TileProfile", "1024x1024"))
+                profile = str(request.tile_profile or general.get("TileProfile", "1024x1024"))
                 try:
                     tile_width, tile_height = (int(value) for value in profile.split("x", 1))
                 except (TypeError, ValueError):
                     raise ValueError(f"Invalid saved tile profile: {profile!r}")
                 if tile_width < 64 or tile_height < 64:
                     raise ValueError(f"Invalid inference tile dimensions: {tile_width}×{tile_height}")
-                overlap = float(general.get("TileOverlapPct", 20)) / 100.0
+                overlap = (float(request.overlap_pct) if request.overlap_pct is not None else float(general.get("TileOverlapPct", 20))) / 100.0
                 device = resolve_device(str(detection_settings.get("Device", "auto")))
                 max_det = int(detection_settings.get("MaxDetections", 1000))
                 raw_batch_size = int(detection_settings.get("RawBatchSize", 8))
@@ -408,7 +408,9 @@ class InferenceJobRunner:
                                     overlap_fraction=overlap, conf_thresh=request.conf,
                                     iou_thresh=request.iou, class_agnostic_nms=request.class_agnostic_nms,
                                     raw_batch_size=raw_batch_size,
-                                    raw_workers=raw_workers, tile_batch_size=tile_batch_size),
+                                    raw_workers=raw_workers, tile_batch_size=tile_batch_size,
+                                    thermal_contrast_normalization=bool(request.thermal_contrast_normalization),
+                                    tile_raw_images=bool(request.tile_raw_images)),
                     progress_callback=report_progress,
                     batch_detector_fn=predict_batch_for_module,
                     cancel_check=cancellation_requested,
