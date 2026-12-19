@@ -35,6 +35,7 @@ LOGICAL_DEFECT_STITCH_RULES: dict[str, StitchRule] = {
     "string_reverse_polarity": StitchRule(gap_short_side_ratio=1.00, angle_tolerance_degrees=20.0),
     "tracker_malfunction": StitchRule(gap_short_side_ratio=0.65, angle_tolerance_degrees=18.0),
     "table_disorientation": StitchRule(gap_short_side_ratio=0.35, angle_tolerance_degrees=12.0),
+    "combiner_box_offline": StitchRule(gap_short_side_ratio=0.65, angle_tolerance_degrees=20.0),
 }
 
 
@@ -73,20 +74,28 @@ def _can_stitch(first: OBBDetection, second: OBBDetection,
         second_angle, second_short = _rect_axes(second_poly)
         if first_short <= 0 or second_short <= 0:
             return False
-        angle = math.degrees(_angle_delta(first_angle, second_angle))
-        if angle > rule.angle_tolerance_degrees:
-            return False
         max_gap = max(3.0, min(first_short, second_short) * rule.gap_short_side_ratio)
         distance = float(first_poly.distance(second_poly))
         if distance > max_gap:
             return False
-        # Require the object centres to remain close to the same dominant
-        # major axis. This rejects lateral contact between adjacent PV strings
-        # even when their OBB angles match and their corners happen to be close.
+        if class_name in {"combiner_box_offline", "table_disorientation"} and (
+            first_poly.intersects(second_poly) and float(first_poly.intersection(second_poly).area) > 4.0
+        ):
+            return True
+        angle = math.degrees(_angle_delta(first_angle, second_angle))
+        if angle > rule.angle_tolerance_degrees:
+            f_aspect = float(first_poly.area) / max(1e-6, first_short * first_short)
+            s_aspect = float(second_poly.area) / max(1e-6, second_short * second_short)
+            ortho_delta = abs(90.0 - angle)
+            if not (min(f_aspect, s_aspect) < 1.85 and ortho_delta <= rule.angle_tolerance_degrees and distance <= 3.5):
+                return False
+            ref_angle = first_angle if f_aspect >= s_aspect else second_angle
+        else:
+            ref_angle = first_angle
         delta_x = float(second_poly.centroid.x - first_poly.centroid.x)
         delta_y = float(second_poly.centroid.y - first_poly.centroid.y)
-        cross_track = abs(-math.sin(first_angle) * delta_x + math.cos(first_angle) * delta_y)
-        max_cross_track = 0.35 * min(first_short, second_short)
+        cross_track = abs(-math.sin(ref_angle) * delta_x + math.cos(ref_angle) * delta_y)
+        max_cross_track = (0.85 * max(first_short, second_short)) if class_name == "combiner_box_offline" else (0.35 * min(first_short, second_short))
         if cross_track > max_cross_track:
             return False
         return True
@@ -145,25 +154,36 @@ def stitch_tile_spanning_detections(
         if ra == rb or tile_sets[ra].intersection(tile_sets[rb]):
             return
         combined = component_members[ra] | component_members[rb]
-        reference_index = min(combined)
-        reference_poly = polygons[reference_index]
-        if reference_poly is None:
+        valid_members = [m_idx for m_idx in combined if polygons[m_idx] is not None]
+        if len(valid_members) != len(combined):
             return
+        # Anchor the component's dominant axis to the largest-area trunk fragment, never a tiny seam end-cap.
+        reference_index = max(valid_members, key=lambda m_idx: (float(polygons[m_idx].area), -m_idx))
+        reference_poly = polygons[reference_index]
+        assert reference_poly is not None
         reference_angle, reference_short = _rect_axes(reference_poly)
         if reference_short <= 0:
             return
-        max_cross_track = 0.35 * reference_short
         for member_index in combined:
             member_poly = polygons[member_index]
-            if member_poly is None:
-                return
+            assert member_poly is not None
             member_angle, member_short = _rect_axes(member_poly)
-            if member_short <= 0 or math.degrees(_angle_delta(reference_angle, member_angle)) > rule.angle_tolerance_degrees:
+            if member_short <= 0:
                 return
+            ang_deg = math.degrees(_angle_delta(reference_angle, member_angle))
+            if ang_deg > rule.angle_tolerance_degrees:
+                m_aspect = float(member_poly.area) / max(1e-6, member_short * member_short)
+                if not (m_aspect < 1.85 and abs(90.0 - ang_deg) <= rule.angle_tolerance_degrees):
+                    return
             delta_x = float(member_poly.centroid.x - reference_poly.centroid.x)
             delta_y = float(member_poly.centroid.y - reference_poly.centroid.y)
             cross_track = abs(-math.sin(reference_angle) * delta_x + math.cos(reference_angle) * delta_y)
-            if cross_track > 0.35 * min(reference_short, member_short):
+            allowed_cross = (
+                0.85 * max(reference_short, member_short)
+                if class_name == "combiner_box_offline"
+                else 0.35 * min(reference_short, member_short)
+            )
+            if cross_track > allowed_cross:
                 return
         # Stable representative: lower source index wins after component-wide geometry validation.
         if ra > rb:
@@ -229,12 +249,30 @@ def stitch_tile_spanning_detections(
             canonical = items[canonical_index]
             source_ids = sorted({str(items[index].source_id) for index in members if items[index].source_id})
             detection_ids = set()
+            frame_ids = set()
+            t_max_vals: list[float] = []
+            t_min_vals: list[float] = []
+            delta_t_vals: list[float] = []
             for index in members:
                 item = items[index]
                 if item.source_detection_id:
                     detection_ids.add(str(item.source_detection_id))
                 detection_ids.update(str(value) for value in item.source_detection_aliases if value)
+                if item.source_frame_id:
+                    frame_ids.add(str(item.source_frame_id))
+                frame_ids.update(str(value) for value in item.source_frame_aliases if value)
+                if item.t_max_c is not None and math.isfinite(float(item.t_max_c)):
+                    t_max_vals.append(float(item.t_max_c))
+                if item.t_min_c is not None and math.isfinite(float(item.t_min_c)):
+                    t_min_vals.append(float(item.t_min_c))
+                if item.delta_t_c is not None and math.isfinite(float(item.delta_t_c)):
+                    delta_t_vals.append(float(item.delta_t_c))
             aliases = tuple(sorted(detection_ids - ({canonical.source_detection_id} if canonical.source_detection_id else set())))
+            frame_aliases = tuple(sorted(frame_ids - ({canonical.source_frame_id} if canonical.source_frame_id else set())))
+            merged_consensus_count = max(
+                len(frame_ids),
+                max(int(items[index].consensus_frame_count or 0) for index in members),
+            )
             stable_material = {
                 "class_index": int(canonical.class_index),
                 "source_tiles": source_ids,
@@ -248,13 +286,24 @@ def stitch_tile_spanning_detections(
                 polygon=coords,
                 confidence=max(float(items[index].confidence) for index in members),
                 source_detection_aliases=aliases,
+                source_frame_aliases=frame_aliases,
+                consensus_frame_count=merged_consensus_count,
+                t_max_c=(max(t_max_vals) if t_max_vals else canonical.t_max_c),
+                t_min_c=(min(t_min_vals) if t_min_vals else canonical.t_min_c),
+                t_ref_c=(min(t_min_vals) if t_min_vals else canonical.t_ref_c),
+                delta_t_c=(
+                    round(max(t_max_vals) - min(t_min_vals), 2)
+                    if (t_max_vals and t_min_vals)
+                    else (max(delta_t_vals) if delta_t_vals else canonical.delta_t_c)
+                ),
                 logical_defect_id=logical_id,
                 stitched_fragment_count=len(members),
                 stitched_source_ids=tuple(source_ids),
                 stitch_method="class_aware_tile_seam",
             ))
         except Exception:
-            logging.warning("Could not consolidate %s tile fragments; preserving separate detections", class_name, exc_info=True)
+            cluster_cls_name = str(class_names_by_index.get(int(items[members[0]].class_index), items[members[0]].class_index))
+            logging.warning("Could not consolidate %s tile fragments; preserving separate detections", cluster_cls_name, exc_info=True)
             output.extend(items[index] for index in members)
 
     # Preserve detector output order as much as possible by first member position.

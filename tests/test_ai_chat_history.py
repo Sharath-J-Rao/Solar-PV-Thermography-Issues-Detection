@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from contextlib import closing
+
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 import uuid
@@ -41,7 +43,7 @@ def test_ai_chat_history_expires_inactive_messages_on_restore(tmp_path: Path) ->
         )
 
     assert store.get_ai_chat_messages(conversation_id) == []
-    with store.connect() as connection:
+    with closing(store.connect()) as connection:
         assert connection.execute(
             "SELECT 1 FROM ai_chat_messages WHERE conversation_id=?", (conversation_id,)
         ).fetchone() is None

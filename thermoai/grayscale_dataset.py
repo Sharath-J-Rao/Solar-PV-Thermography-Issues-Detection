@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
 import uuid
@@ -68,35 +69,45 @@ def _is_grayscale_image(image: Image.Image) -> bool:
     """Return true for grayscale modes and RGB/paletted images whose used pixels are gray."""
     if image.mode in {"1", "L", "I", "I;16", "I;16L", "I;16B", "F", "LA"}:
         return True
-    rgb = image.convert("RGB")
-    red, green, blue = rgb.split()
-    return (
-        ImageChops.difference(red, green).getbbox() is None
-        and ImageChops.difference(green, blue).getbbox() is None
-    )
+    import numpy as np
+
+    arr = np.asarray(image.convert("RGB"))
+    if arr.ndim != 3 or arr.shape[2] < 3:
+        return True
+    return bool(np.array_equal(arr[:, :, 0], arr[:, :, 1]) and np.array_equal(arr[:, :, 1], arr[:, :, 2]))
 
 
 def _save_grayscale(source: Path, destination: Path) -> str:
     destination.parent.mkdir(parents=True, exist_ok=True)
+    tmp = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.tmp")
     try:
         with Image.open(source) as image:
             image.load()
             if _is_grayscale_image(image):
-                shutil.copy2(source, destination)
+                shutil.copy2(source, tmp)
+                os.replace(tmp, destination)
                 return "copied_already_grayscale"
-            grayscale = image.convert("L")
+            if image.mode in {"RGBA", "LA"} or (image.mode == "P" and "transparency" in image.info):
+                rgba = image.convert("RGBA")
+                black_bg = Image.new("RGBA", rgba.size, (0, 0, 0, 255))
+                grayscale = Image.alpha_composite(black_bg, rgba).convert("L")
+            else:
+                grayscale = image.convert("L")
             suffix = destination.suffix.casefold()
             if suffix in {".jpg", ".jpeg"}:
-                grayscale.save(destination, quality=98, subsampling=0)
+                grayscale.save(tmp, format="JPEG", quality=98, subsampling=0)
             elif suffix == ".png":
-                grayscale.save(destination, compress_level=3)
+                grayscale.save(tmp, format="PNG", compress_level=1)
             elif suffix == ".webp":
-                grayscale.save(destination, quality=98, method=4)
+                grayscale.save(tmp, format="WEBP", quality=98, method=4)
             else:
-                grayscale.save(destination)
+                grayscale.save(tmp, format=image.format or None)
+            os.replace(tmp, destination)
             return "converted_to_grayscale"
     except Exception as exc:
         raise GrayscaleDatasetError(f"Could not convert image '{source}': {exc}") from exc
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def _source_signature(source_dir: Path, files: list[Path]) -> str:
@@ -168,23 +179,41 @@ def _rewrite_image_list(source: Path, destination: Path, source_dir: Path, targe
     destination.write_text("\n".join(output) + ("\n" if output else ""), encoding="utf-8")
 
 
-def _rewrite_manifest(source: Path, destination: Path, suffix: str) -> None:
-    """Keep export-manifest image/label relative paths aligned with renamed files."""
+def _rewrite_manifest(
+    source: Path,
+    destination: Path,
+    suffix: str,
+    *,
+    source_dir: Path | None = None,
+    target_dir: Path | None = None,
+) -> None:
+    """Keep export-manifest image/label relative and dataset-local absolute paths aligned with renamed files."""
     try:
         data = json.loads(source.read_text(encoding="utf-8-sig"))
     except (OSError, json.JSONDecodeError):
+        destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, destination)
         return
+
+    src_root = source_dir.resolve() if source_dir is not None else None
+    dst_root = target_dir.resolve() if target_dir is not None else None
+    remap_keys = {"image", "label", "image_path", "label_path", "image_paths", "label_paths"}
 
     def visit(value: Any, key: str = "") -> Any:
         if isinstance(value, dict):
             return {child_key: visit(child, str(child_key)) for child_key, child in value.items()}
         if isinstance(value, list):
             return [visit(child, key) for child in value]
-        if isinstance(value, str) and key.casefold() in {"image", "label"}:
+        if isinstance(value, str) and key.casefold() in remap_keys:
             raw = Path(value)
             if not raw.is_absolute():
                 return map_relative_path(raw, suffix).as_posix()
+            if src_root is not None and dst_root is not None:
+                try:
+                    rel = raw.resolve(strict=False).relative_to(src_root)
+                    return str((dst_root / map_relative_path(rel, suffix)).resolve(strict=False))
+                except (ValueError, OSError):
+                    return value
         return value
 
     rewritten = visit(data)
@@ -215,6 +244,7 @@ def create_grayscale_dataset_mirror(
     mirror_parent: str | Path,
     *,
     suffix: str = DEFAULT_SUFFIX,
+    consolidate_module_type: str | None = None,
 ) -> dict[str, Any]:
     """Create or repair one grayscale dataset mirror using an atomic directory swap.
 
@@ -245,7 +275,7 @@ def create_grayscale_dataset_mirror(
     files = _collect_files(source_dir)
     if not files:
         raise GrayscaleDatasetError(f"Source dataset contains no files: {source_dir}")
-    signature = _source_signature(source_dir, files)
+    signature = _source_signature(source_dir, files) + (f"|{consolidate_module_type}" if consolidate_module_type else "")
     if _mirror_complete(source_dir, target_dir, files, signature, suffix):
         marker_data = json.loads((target_dir / MARKER_FILENAME).read_text(encoding="utf-8"))
         return {
@@ -279,30 +309,55 @@ def create_grayscale_dataset_mirror(
     converted = copied_grayscale = 0
     target_existed = target_dir.exists()
     try:
+        import os as _os
+        from concurrent.futures import ThreadPoolExecutor
+
         staging.mkdir(mode=0o700, parents=False, exist_ok=False)
+        image_tasks: list[tuple[Path, Path]] = []
         for source_file in files:
-            # Other jobs may consume disk space after the initial estimate.
-            if shutil.disk_usage(mirror_root).free < reserve_bytes:
-                raise GrayscaleDatasetError("Free space fell below the 64 MiB grayscale mirror reserve.")
             relative = source_file.relative_to(source_dir)
             mapped = map_relative_path(relative, suffix)
             destination = staging / mapped
             lower_name = source_file.name.casefold()
             if source_file.suffix.casefold() in IMAGE_EXTENSIONS:
-                mode = _save_grayscale(source_file, destination)
-                if mode == "converted_to_grayscale":
-                    converted += 1
-                else:
-                    copied_grayscale += 1
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                image_tasks.append((source_file, destination))
             elif lower_name in {"data.yaml", "dataset.yaml"}:
                 _rewrite_yaml(source_file, destination, target_dir)
             elif lower_name in IMAGE_LIST_FILENAMES:
                 _rewrite_image_list(source_file, destination, source_dir, target_dir, suffix)
             elif lower_name == "export_manifest.json":
-                _rewrite_manifest(source_file, destination, suffix)
+                _rewrite_manifest(source_file, destination, suffix, source_dir=source_dir, target_dir=target_dir)
+            elif consolidate_module_type and source_file.suffix.casefold() == ".txt" and lower_name not in IMAGE_LIST_FILENAMES:
+                from .config import load_class_map
+                from .module_types import consolidate_class_index_for_technology
+                _cm_g = load_class_map()
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                out_lines: list[str] = []
+                for raw_ln in source_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                    parts = raw_ln.strip().split()
+                    if len(parts) == 9 and parts[0].isdigit():
+                        parts[0] = str(consolidate_class_index_for_technology(int(parts[0]), consolidate_module_type, consolidate=True, class_map=_cm_g))
+                        out_lines.append(" ".join(parts))
+                    elif raw_ln.strip():
+                        out_lines.append(raw_ln)
+                destination.write_text("\n".join(out_lines) + ("\n" if out_lines else ""), encoding="utf-8")
             else:
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(source_file, destination)
+        if shutil.disk_usage(mirror_root).free < reserve_bytes:
+            raise GrayscaleDatasetError("Free space fell below the 64 MiB grayscale mirror reserve.")
+        if image_tasks:
+            workers = min(len(image_tasks), min(8, max(1, _os.cpu_count() or 4)))
+            if workers <= 1:
+                modes = [_save_grayscale(src_img, dst_img) for src_img, dst_img in image_tasks]
+            else:
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    modes = list(pool.map(lambda pair: _save_grayscale(pair[0], pair[1]), image_tasks))
+            if shutil.disk_usage(mirror_root).free < reserve_bytes:
+                raise GrayscaleDatasetError("Free space fell below the 64 MiB grayscale mirror reserve.")
+            converted = sum(1 for m in modes if m == "converted_to_grayscale")
+            copied_grayscale = len(modes) - converted
         marker = {
             "schema_version": 1,
             "source_dataset": str(source_dir),

@@ -21,11 +21,15 @@ class TrainRequest(BaseModel):
     validation_dataset_dir: str | None = Field(default=None, max_length=4096)
     focus_classes: list[int] | None = None
     focus_replay_fraction: float = Field(default=0.15, ge=0.0, le=0.5)
+    replay_mix_fraction: float = Field(default=0.0, ge=0.0, le=0.30)
+    replay_source_dir: str | None = Field(default=None, max_length=4096)
+    freeze_bn_stats: bool = False
     sequential_class_finetuning: bool = False
     se_attention: bool = False
     nwd_loss: bool = False
     thermal_aug: bool = False
     incomplete_label_ignore: bool = False
+    incomplete_label_warmup_epochs: int | None = Field(default=None, ge=0, le=200)
     include_reviewed_missed_issues: bool = False
     variant: str | None = None
     epochs: int | None = Field(default=None, ge=1, le=2000)

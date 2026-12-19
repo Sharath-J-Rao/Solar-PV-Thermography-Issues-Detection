@@ -88,4 +88,26 @@ def build_router(service: DatasetJobService | None = None) -> APIRouter:
             except (ValueError, PathBoundaryError) as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+
+    @router.post("/api/v1/dataset/grayscale-mirror")
+    def build_standalone_grayscale_mirror(payload: dict[str, Any]) -> dict[str, Any]:
+        """Create a consolidated grayscale mirror dataset from an existing YOLO-OBB dataset folder."""
+        from fastapi import HTTPException
+        from ..grayscale_dataset import GrayscaleDatasetError, create_grayscale_dataset_mirror
+
+        src_dir = str((payload or {}).get("source_dataset_dir") or "").strip()
+        out_dir = str((payload or {}).get("mirror_parent") or "").strip()
+        mod_type = str((payload or {}).get("module_type") or "").strip() or None
+        consolidate = bool((payload or {}).get("consolidate_classes", True))
+        if not src_dir or not out_dir:
+            raise HTTPException(status_code=422, detail="Provide both source_dataset_dir and mirror_parent.")
+        try:
+            return create_grayscale_dataset_mirror(
+                src_dir,
+                out_dir,
+                consolidate_module_type=(mod_type if consolidate else None),
+            )
+        except (GrayscaleDatasetError, OSError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     return router

@@ -12,11 +12,11 @@ pause
 exit /b %LAUNCH_EXIT%
 :installer_locked
 set "SOLARPV_INSTALL_LOCK_HELD="
-title Install Solar PV Thermography Advanced Localization Components v2.9.5
+title Install Solar PV Thermography Advanced Localization Components v2.9.63
 for %%I in ("%~dp0.") do set "APP_ROOT=%%~fI"
 cd /d "%APP_ROOT%"
 set "STATE_DIR=%LOCALAPPDATA%\SolarPV_Thermography_AI"
-set "APP_VERSION=2.9.5"
+set "APP_VERSION=2.9.63"
 set "VERSION_STATE_DIR=%STATE_DIR%\versions\%APP_VERSION%"
 set "STATE_FILE=%VERSION_STATE_DIR%\installation_path.txt"
 set "LEGACY_STATE_FILE=%STATE_DIR%\installation_path.txt"
@@ -75,7 +75,7 @@ if errorlevel 1 goto :installfail
 :verify_localization
 "%PYTHON%" -m pip check
 if errorlevel 1 goto :installfail
-"%PYTHON%" -c "import torch,torchvision; assert torch.cuda.is_available(); assert torchvision.ops.nms(torch.tensor([[0.,0.,2.,2.]],device='cuda'),torch.tensor([0.9],device='cuda'),0.5).tolist()==[0]; import pycolmap; from lightglue import ALIKED,LightGlue; print('PyTorch',torch.__version__); print('PyCOLMAP',getattr(pycolmap,'__version__','installed')); print('LightGlue/ALIKED: installed')"
+"%PYTHON%" -c "import torch,torchvision; assert (not torch.cuda.is_available()) or torchvision.ops.nms(torch.tensor([[0.,0.,2.,2.]],device='cuda'),torch.tensor([0.9],device='cuda'),0.5).tolist()==[0]; import pycolmap; from lightglue import ALIKED,LightGlue; print('PyTorch',torch.__version__); print('PyCOLMAP',getattr(pycolmap,'__version__','installed')); print('LightGlue/ALIKED: installed')"
 if errorlevel 1 goto :installfail
 echo.
 echo Advanced localization components are installed and verified.

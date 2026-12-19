@@ -9,7 +9,7 @@ import time
 from typing import Any, Callable
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Body, HTTPException, Query
 from fastapi.responses import JSONResponse, Response
 
 from ..settings import SettingsError, SettingsStore
@@ -18,7 +18,8 @@ from ..filesystem import resolve_within_root, is_link_or_reparse_point
 
 def build_router(*, settings: SettingsStore,
                  get_training_snapshot: Callable[[], dict[str, Any]],
-                 resolve_configured_runs_dir: Callable[[str | None], Any]) -> APIRouter:
+                 resolve_configured_runs_dir: Callable[[str | None], Any],
+                 app_home: Path | None = None) -> APIRouter:
     """Build read-only training metrics routes over existing application state."""
     router = APIRouter()
     shares: dict[str, tuple[Path, float, tuple[int, int]]] = {}
@@ -84,7 +85,7 @@ def build_router(*, settings: SettingsStore,
         snapshot = get_training_snapshot()
         status = snapshot.get('status') if snapshot.get('run_dir') and Path(snapshot['run_dir']).resolve() == entry[0] else None
         # Explicit allowlist: never export metadata, filesystem paths or job controls.
-        payload = {key: metrics[key] for key in ('run_name', 'columns', 'rows', 'final', 'live_batch', 'metrics_available')}
+        payload = {key: metrics[key] for key in ('run_name', 'is_sequential', 'stage_count', 'stages', 'columns', 'rows', 'final', 'live_batch', 'classwise', 'metrics_available')}
         payload['status'] = status
         headers = {'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer', 'X-Robots-Tag': 'noindex, nofollow'}
         if format == 'csv':
@@ -120,8 +121,22 @@ def build_router(*, settings: SettingsStore,
                        "columns": [], "rows": [], "final": {}, "metadata": {}, "metrics_available": False, "classwise": None}
         return {**snapshot, "metrics": metrics}
 
+    def _active_training_identity() -> tuple[str | None, str | None, str | None]:
+        snapshot = get_training_snapshot() or {}
+        raw_status = str(snapshot.get("status") or "").strip().lower()
+        if raw_status in {"queued", "preparing", "running", "paused", "cancelling"}:
+            run_name = str(snapshot.get("run_name") or "").strip() or None
+            run_dir = str(snapshot.get("run_dir") or "").strip() or None
+            if not run_name and run_dir:
+                run_name = Path(run_dir).name
+            return run_name, run_dir, raw_status
+        return None, None, None
+
     @router.get("/api/v1/train/runs")
-    def training_runs() -> list[dict[str, Any]]:
+    def training_runs(
+        max_age_hours: float | None = Query(default=None, ge=0.0, le=87600.0),
+        limit: int = Query(default=60, ge=1, le=200),
+    ) -> list[dict[str, Any]]:
         from ..training import list_training_runs
 
         saved = settings.get()["TRAINING"]
@@ -129,7 +144,92 @@ def build_router(*, settings: SettingsStore,
             runs_dir = resolve_configured_runs_dir(saved.get("RunsDir"))
         except SettingsError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        return list_training_runs(runs_dir)
+        active_name, _active_dir, active_status = _active_training_identity()
+        return list_training_runs(
+            runs_dir,
+            limit=limit,
+            max_age_hours=max_age_hours,
+            active_run_name=active_name,
+            active_status=active_status,
+        )
+
+    @router.post("/api/v1/train/runs/prune")
+    def prune_training_run_history(payload: dict[str, Any] | None = Body(default=None)) -> dict[str, Any]:
+        from ..training import TrainingDataError, prune_training_runs
+
+        body = payload or {}
+        clear_all = bool(body.get("clear_all", False))
+        raw_older = body.get("older_than_hours", None if clear_all else 12.0)
+        older_than_hours: float | None = None
+        if raw_older is not None:
+            try:
+                older_than_hours = float(raw_older)
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(status_code=422, detail="older_than_hours must be numeric.") from exc
+            if older_than_hours < 0 or older_than_hours > 87600:
+                raise HTTPException(status_code=422, detail="older_than_hours must be between 0 and 87600.")
+        raw_names = body.get("run_names")
+        run_names: list[str] | None = None
+        if raw_names is not None:
+            if not isinstance(raw_names, list) or any(not isinstance(x, str) or Path(x).name != x for x in raw_names):
+                raise HTTPException(status_code=422, detail="run_names must be a list of valid run folder names.")
+            run_names = [x.strip() for x in raw_names if x.strip()]
+
+        saved = settings.get()["TRAINING"]
+        try:
+            runs_dir = resolve_configured_runs_dir(saved.get("RunsDir"))
+            active_name, active_dir, _active_status = _active_training_identity()
+            logs_dir = (app_home / "logs") if app_home is not None else None
+            result = prune_training_runs(
+                runs_dir,
+                older_than_hours=older_than_hours,
+                clear_all=clear_all,
+                run_names=run_names,
+                active_run_name=active_name,
+                active_run_dir=active_dir,
+                logs_dir=logs_dir,
+            )
+        except (SettingsError, TrainingDataError, OSError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        removed_set = set(result.get("removed_runs") or [])
+        if removed_set:
+            with share_lock:
+                for key, (shared_path, _, _) in list(shares.items()):
+                    if shared_path.name in removed_set:
+                        shares.pop(key, None)
+        return result
+
+    @router.delete("/api/v1/train/runs/{run_name}")
+    def delete_single_training_run(run_name: str) -> dict[str, Any]:
+        from ..training import TrainingDataError, prune_training_runs
+
+        candidate = resolve_run(run_name)
+        active_name, active_dir, _active_status = _active_training_identity()
+        if (active_name and candidate.name == active_name) or (
+            active_dir and Path(active_dir).expanduser().resolve(strict=False) == candidate
+        ):
+            raise HTTPException(status_code=409, detail="Cannot delete the currently active live training run.")
+        saved = settings.get()["TRAINING"]
+        try:
+            runs_dir = resolve_configured_runs_dir(saved.get("RunsDir"))
+            logs_dir = (app_home / "logs") if app_home is not None else None
+            result = prune_training_runs(
+                runs_dir,
+                older_than_hours=None,
+                clear_all=False,
+                run_names=[candidate.name],
+                active_run_name=active_name,
+                active_run_dir=active_dir,
+                logs_dir=logs_dir,
+            )
+        except (SettingsError, TrainingDataError, OSError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        with share_lock:
+            for key, (shared_path, _, _) in list(shares.items()):
+                if shared_path.name == candidate.name:
+                    shares.pop(key, None)
+        return result
 
     @router.get("/api/v1/train/metrics")
     def training_metrics(
@@ -143,5 +243,55 @@ def build_router(*, settings: SettingsStore,
             return read_run_metrics(candidate, classes=_parse_class_filter(classes))
         except TrainingDataError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.get("/api/v1/train/log")
+    def download_training_log(
+        run_name: str = Query(..., min_length=1, max_length=160),
+    ) -> Response:
+        import json as _json
+        from ..filesystem import is_regular_nonsymlink_file, open_regular_file_verified
+
+        candidate = resolve_run(run_name)
+        log_candidate: Path | None = None
+        direct_log = candidate / "training.log"
+        if is_regular_nonsymlink_file(direct_log):
+            log_candidate = direct_log
+        elif app_home is not None:
+            logs_root = app_home / "logs"
+            if logs_root.is_dir() and not is_link_or_reparse_point(logs_root):
+                meta_file = candidate / "run_metadata.json"
+                if is_regular_nonsymlink_file(meta_file):
+                    try:
+                        with open_regular_file_verified(meta_file) as mstream:
+                            meta = _json.loads(mstream.read(2 * 1024 * 1024 + 1).decode("utf-8"))
+                        raw_log_name = str((meta or {}).get("log_file") or "").strip()
+                        if raw_log_name and Path(raw_log_name).name == raw_log_name:
+                            named_log = resolve_within_root(logs_root.resolve(strict=True), raw_log_name, label="Training log", must_exist=False)
+                            if is_regular_nonsymlink_file(named_log):
+                                log_candidate = named_log
+                    except (OSError, ValueError):
+                        pass
+                if log_candidate is None:
+                    matches = [
+                        p for p in logs_root.iterdir()
+                        if is_regular_nonsymlink_file(p)
+                        and p.name.startswith(f"training_{candidate.name}_")
+                        and p.suffix.lower() == ".log"
+                    ]
+                    if matches:
+                        log_candidate = max(matches, key=lambda p: p.stat().st_mtime_ns)
+        if log_candidate is None:
+            raise HTTPException(status_code=404, detail="Training log is not available for this run yet.")
+        try:
+            with open_regular_file_verified(log_candidate) as stream:
+                content = stream.read(64 * 1024 * 1024)
+        except OSError as exc:
+            raise HTTPException(status_code=404, detail="Training log could not be read.") from exc
+        safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", candidate.name).strip("_") or "training"
+        headers = {
+            "Cache-Control": "no-store",
+            "Content-Disposition": f'attachment; filename="{safe_name}_training.log"',
+        }
+        return Response(content=content, media_type="text/plain; charset=utf-8", headers=headers)
 
     return router

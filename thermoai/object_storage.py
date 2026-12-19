@@ -10,7 +10,7 @@ from typing import Any, Protocol
 from urllib.parse import unquote, urlsplit
 from urllib.request import url2pathname
 
-from .filesystem import is_link_or_reparse_point, is_regular_nonsymlink_file, resolve_within_root
+from .filesystem import is_link_or_reparse_point, is_regular_nonsymlink_file, reject_linked_path_components, resolve_within_root
 
 
 class ObjectStorageError(RuntimeError):
@@ -67,7 +67,10 @@ class LocalObjectStorage:
         self.root = Path(root).expanduser().resolve()
 
     def _resolve(self, location: ObjectLocation, *, must_exist: bool = False) -> Path:
-        return resolve_within_root(self.root, location.key, label="Local object storage", must_exist=must_exist)
+        raw_cand = Path(location.key).expanduser()
+        target = raw_cand if raw_cand.is_absolute() else (self.root / raw_cand)
+        reject_linked_path_components(self.root, target, label="Local object storage")
+        return resolve_within_root(self.root, target, label="Local object storage", must_exist=must_exist)
 
     def exists(self, location: ObjectLocation) -> bool:
         try:
@@ -84,25 +87,44 @@ class LocalObjectStorage:
         return {"scheme": "local", "path": str(target), "size_bytes": int(stat.st_size), "mtime": float(stat.st_mtime)}
 
     def download_file(self, location: ObjectLocation, destination: Path) -> Path:
+        import uuid
         source = self._resolve(location, must_exist=True)
         if not is_regular_nonsymlink_file(source):
             raise ObjectStorageError("Source object must be a regular, non-linked file.")
         dest = Path(destination)
-        if is_link_or_reparse_point(dest):
+        if is_link_or_reparse_point(dest) or is_link_or_reparse_point(dest.parent):
             raise ObjectStorageError("Destination path cannot be a link or reparse point.")
         dest.parent.mkdir(parents=True, exist_ok=True)
         if source != dest.resolve(strict=False):
-            shutil.copy2(source, dest)
+            tmp = dest.with_name(f".{dest.name}.{uuid.uuid4().hex}.tmp")
+            try:
+                shutil.copy2(source, tmp)
+                if is_link_or_reparse_point(dest):
+                    raise ObjectStorageError("Destination path became a link before publication.")
+                os.replace(tmp, dest)
+            finally:
+                tmp.unlink(missing_ok=True)
         return dest
 
     def upload_file(self, source: Path, location: ObjectLocation) -> str:
+        import uuid
         src = Path(source)
         if is_link_or_reparse_point(src) or not is_regular_nonsymlink_file(src):
             raise ObjectStorageError("Upload source must be a regular, non-linked file.")
         target = self._resolve(location, must_exist=False)
+        if is_link_or_reparse_point(target) or is_link_or_reparse_point(target.parent):
+            raise ObjectStorageError("Target object path cannot be a link or reparse point.")
         target.parent.mkdir(parents=True, exist_ok=True)
+        reject_linked_path_components(self.root, target, label="Local object storage")
         if src.resolve(strict=True) != target:
-            shutil.copy2(src, target)
+            tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+            try:
+                shutil.copy2(src, tmp)
+                if is_link_or_reparse_point(target):
+                    raise ObjectStorageError("Target object path became a link before publication.")
+                os.replace(tmp, target)
+            finally:
+                tmp.unlink(missing_ok=True)
         return str(target)
 
     def presign_url(self, location: ObjectLocation, *, method: str = "GET", expires_seconds: int = 3600) -> str:

@@ -62,6 +62,64 @@ def _collect_copilot_input_dir(copilot_inputs_root: Path, raw_ref: Any) -> Path 
     return None
 
 
+def _collect_referenced_top_entries(
+    records: list[Any], target_root: Path, home: Path
+) -> tuple[set[str], bool]:
+    """Walk persisted JSON/SQLite records once to identify referenced upload entries under ``target_root``."""
+    referenced: set[str] = set()
+    preserve_all = False
+    try:
+        existing_children = {entry.name for entry in target_root.iterdir()}
+    except OSError:
+        return set(), True
+    if not existing_children:
+        return set(), False
+    root_name = target_root.name
+
+    def _walk(value: Any, depth: int = 0) -> None:
+        nonlocal preserve_all
+        if depth > 12:
+            preserve_all = True
+            return
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if key in {"detections", "polygon", "metrics", "epoch_history"}:
+                    continue
+                _walk(item, depth + 1)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                _walk(item, depth + 1)
+        elif isinstance(value, str) and 0 < len(value) <= 4096:
+            # Skip plain non-path tokens (statuses like "completed", class names, UUIDs) in O(1) without OS resolve() syscalls.
+            if (
+                "/" not in value
+                and "\\" not in value
+                and not value.startswith("~")
+                and value != root_name
+                and value not in existing_children
+            ):
+                return
+            try:
+                candidate = Path(value).expanduser()
+                if not candidate.is_absolute():
+                    candidate = home / candidate
+                resolved = candidate.resolve(strict=False)
+                if resolved == target_root:
+                    preserve_all = True
+                else:
+                    relative = resolved.relative_to(target_root)
+                    if relative.parts:
+                        referenced.add(relative.parts[0])
+            except (OSError, ValueError, RuntimeError):
+                pass
+
+    for record in records:
+        _walk(record)
+        if preserve_all:
+            break
+    return referenced, preserve_all
+
+
 def cleanup_managed_artifacts(
     app_home: str | Path,
     store: Any,
@@ -73,6 +131,7 @@ def cleanup_managed_artifacts(
     copilot_input_retention_days: int = DEFAULT_DETECTION_INPUT_RETENTION_DAYS,
     completed_upload_retention_days: int = 90,
     backup_retention_days: int = 90,
+    hosted_data_root: str | Path | None = None,
 ) -> dict[str, Any]:
     """Delete only old, unreferenced generated artifacts under application-owned roots.
 
@@ -96,10 +155,20 @@ def cleanup_managed_artifacts(
     # Read required database references before touching the filesystem (fail closed).
     jobs = _all_project_records(store, "jobs")
     exports = _all_project_records(store, "exports")
-    completed_root = home / "uploads" / "complete"
-    plugin_upload_root = home / "uploads" / "plugin"
+    raw_hosted_root = hosted_data_root or os.environ.get("SOLARPV_DATA_ROOT", "").strip() or None
+    upload_base_roots: list[tuple[Path, Path]] = [(home, home / "uploads")]
+    if raw_hosted_root:
+        h_cand = Path(raw_hosted_root).expanduser().absolute()
+        if not is_link_or_reparse_point(h_cand) and is_real_directory(h_cand):
+            h_res = h_cand.resolve(strict=True)
+            if h_res != home:
+                upload_base_roots.append((h_res, h_res / "uploads"))
+    completed_roots = [(base_anchor, up_dir / "complete") for base_anchor, up_dir in upload_base_roots]
+    plugin_upload_roots = [(base_anchor, in_up / "plugin") for base_anchor, in_up in upload_base_roots]
     upload_records = [row for _project, row in jobs + exports]
-    if completed_root.exists() or plugin_upload_root.exists():
+    has_completed_entries = any(cr.is_dir() and any(cr.iterdir()) for _anc, cr in completed_roots)
+    has_plugin_entries = any(pr.is_dir() and any(pr.iterdir()) for _anc, pr in plugin_upload_roots)
+    if has_completed_entries or has_plugin_entries:
         # Inspect every persisted path class before deleting anything; an unreadable
         # record must prevent deletion instead of making a referenced upload look orphaned.
         for record_type in ("assets", "datasets", "models", "runs", "run_datasets"):
@@ -203,9 +272,13 @@ def cleanup_managed_artifacts(
             try:
                 cache_root_resolved = cache_root.resolve(strict=True)
                 for candidate in cache_root_resolved.iterdir():
-                    if not candidate.name.casefold().startswith("virtual_merge_"):
+                    if not candidate.name.casefold().startswith(("virtual_merge_", "replay_", "mix_")):
                         continue
-                    managed = _managed_direct_child(cache_root_resolved, candidate, "virtual_merge_")
+                    managed = (
+                        _managed_direct_child(cache_root_resolved, candidate, "virtual_merge_")
+                        or _managed_direct_child(cache_root_resolved, candidate, "replay_")
+                        or _managed_direct_child(cache_root_resolved, candidate, "mix_")
+                    )
                     if managed is None or not managed.exists() or not is_real_directory(managed):
                         continue
                     try:
@@ -301,47 +374,28 @@ def cleanup_managed_artifacts(
     # Protect every referenced top-level file/folder, including paths embedded
     # in job results and browser state. If a job is active, defer the entire
     # completed-upload sweep so a newly selected input cannot be deleted.
-    if completed_root.exists():
-        if not safe_root(completed_root):
+    def safe_anchor_root(anchor: Path, candidate: Path) -> bool:
+        try:
+            reject_linked_path_components(anchor, candidate, label="Retention upload root")
+            return is_real_directory(candidate)
+        except (OSError, RuntimeError, ValueError, PathBoundaryError):
+            return False
+
+    for comp_anchor, completed_root in completed_roots:
+        if not completed_root.exists():
+            continue
+        if not safe_anchor_root(comp_anchor, completed_root):
             result["errors"].append("Completed upload root is unsafe; cleanup skipped.")
         else:
             completed_resolved = completed_root.resolve(strict=True)
-            referenced_names: set[str] = set()
-            preserve_all_uploads = any(
+            has_active_job = any(
                 str(job.get("status") or "").casefold() in _ACTIVE_STATUSES
                 for _project, job in jobs
             )
-
-            def inspect_upload_refs(value: Any, depth: int = 0) -> None:
-                nonlocal preserve_all_uploads
-                if depth > 12:
-                    preserve_all_uploads = True
-                    return
-                if isinstance(value, dict):
-                    for key, item in value.items():
-                        if key in {"detections", "polygon", "metrics", "epoch_history"}:
-                            continue
-                        inspect_upload_refs(item, depth + 1)
-                elif isinstance(value, (list, tuple)):
-                    for item in value:
-                        inspect_upload_refs(item, depth + 1)
-                elif isinstance(value, str) and 0 < len(value) <= 4096:
-                    try:
-                        candidate = Path(value).expanduser()
-                        if not candidate.is_absolute():
-                            candidate = home / candidate
-                        resolved = candidate.resolve(strict=False)
-                        if resolved == completed_resolved:
-                            preserve_all_uploads = True
-                        else:
-                            relative = resolved.relative_to(completed_resolved)
-                            if relative.parts:
-                                referenced_names.add(relative.parts[0])
-                    except (OSError, ValueError, RuntimeError):
-                        pass
-
-            for record in upload_records:
-                inspect_upload_refs(record)
+            referenced_names, found_root_ref = _collect_referenced_top_entries(
+                upload_records, completed_resolved, home
+            )
+            preserve_all_uploads = has_active_job or found_root_ref
 
             cutoff_upload = current_ts - completed_upload_retention_days * 86400
             for candidate in completed_resolved.iterdir():
@@ -409,47 +463,21 @@ def cleanup_managed_artifacts(
                 except OSError as exc:
                     result["errors"].append(f"Completed upload {managed.name}: {exc}")
 
-    if plugin_upload_root.exists():
-        if not safe_root(plugin_upload_root):
+    for plug_anchor, plugin_upload_root in plugin_upload_roots:
+        if not plugin_upload_root.exists():
+            continue
+        if not safe_anchor_root(plug_anchor, plugin_upload_root):
             result["errors"].append("Plugin upload root is unsafe; cleanup skipped.")
         else:
             plugin_resolved = plugin_upload_root.resolve(strict=True)
-            plugin_refs: set[str] = set()
-            preserve_plugin_uploads = any(
+            has_active_plugin_job = any(
                 str(job.get("status") or "").casefold() in _ACTIVE_STATUSES
                 for _project, job in jobs
             )
-
-            def inspect_plugin_refs(value: Any, depth: int = 0) -> None:
-                nonlocal preserve_plugin_uploads
-                if depth > 12:
-                    preserve_plugin_uploads = True
-                    return
-                if isinstance(value, dict):
-                    for key, item in value.items():
-                        if key in {"detections", "polygon", "metrics", "epoch_history"}:
-                            continue
-                        inspect_plugin_refs(item, depth + 1)
-                elif isinstance(value, (list, tuple)):
-                    for item in value:
-                        inspect_plugin_refs(item, depth + 1)
-                elif isinstance(value, str) and 0 < len(value) <= 4096:
-                    try:
-                        candidate = Path(value).expanduser()
-                        if not candidate.is_absolute():
-                            candidate = home / candidate
-                        resolved = candidate.resolve(strict=False)
-                        if resolved == plugin_resolved:
-                            preserve_plugin_uploads = True
-                        else:
-                            rel = resolved.relative_to(plugin_resolved)
-                            if rel.parts:
-                                plugin_refs.add(rel.parts[0])
-                    except (OSError, ValueError, RuntimeError):
-                        pass
-
-            for record in upload_records:
-                inspect_plugin_refs(record)
+            plugin_refs, found_plugin_root_ref = _collect_referenced_top_entries(
+                upload_records, plugin_resolved, home
+            )
+            preserve_plugin_uploads = has_active_plugin_job or found_plugin_root_ref
 
             cutoff_plugin = current_ts - completed_upload_retention_days * 86400
             for candidate in plugin_resolved.iterdir():

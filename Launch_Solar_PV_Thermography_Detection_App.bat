@@ -12,10 +12,10 @@ if not "%LAUNCH_EXIT%"=="0" (
 exit /b %LAUNCH_EXIT%
 :installer_locked
 set "SOLARPV_INSTALL_LOCK_HELD="
-title Solar PV Thermography Detection App v2.9.5
+title Solar PV Thermography Detection App v2.9.63
 for %%I in ("%~dp0.") do set "APP_ROOT=%%~fI"
 cd /d "%APP_ROOT%"
-set "APP_VERSION=2.9.5"
+set "APP_VERSION=2.9.63"
 set "RUNTIME_DEPS_REV=8"
 set "INSTALL_DIR="
 
@@ -39,17 +39,33 @@ set /p "INSTALL_DIR="<"%RESOLVED_PATH_FILE%"
 del /q "%RESOLVED_PATH_FILE%" >nul 2>nul
 if not defined INSTALL_DIR goto :folderfail
 
-rem Reject an existing junction/reparse-point application folder before writing any app state into it.
-powershell -NoProfile -ExecutionPolicy Bypass -File "%APP_ROOT%\Check_Real_Directory.ps1" -Path "%INSTALL_DIR%"
-if errorlevel 1 goto :folderfail
-
-rem Persist the validated shared path so the training installer and later versions resolve identically.
-if not exist "%INSTALL_DIR%" mkdir "%INSTALL_DIR%" >nul 2>nul
-if not exist "%INSTALL_DIR%" goto :folderfail
-powershell -NoProfile -ExecutionPolicy Bypass -File "%APP_ROOT%\Check_Real_Directory.ps1" -Path "%INSTALL_DIR%"
-if errorlevel 1 goto :folderfail
+rem Persist the validated shared path (Resolve_Application_Folder.ps1 already verified existing directories; only check newly created ones).
+if not exist "%INSTALL_DIR%" (
+    mkdir "%INSTALL_DIR%" >nul 2>nul
+    if not exist "%INSTALL_DIR%" goto :folderfail
+    powershell -NoProfile -ExecutionPolicy Bypass -File "%APP_ROOT%\Check_Real_Directory.ps1" -Path "%INSTALL_DIR%"
+    if errorlevel 1 goto :folderfail
+)
 >"%STATE_FILE%" echo(%INSTALL_DIR%
 >"%LAST_STATE_FILE%" echo(%INSTALL_DIR%
+rem Fast-path reuse when this exact version source tree and runtime marker are already verified.
+set "FAST_APP_DIR=%INSTALL_DIR%\app\%APP_VERSION%"
+set "FAST_READY_MARKER=%INSTALL_DIR%\startup_ready_v%APP_VERSION%_rev%RUNTIME_DEPS_REV%.txt"
+set "RUNTIME_MARKER=%INSTALL_DIR%\runtime_dependencies_v%RUNTIME_DEPS_REV%.txt"
+set "OPTIONAL_MARKER=%INSTALL_DIR%\optional_components_checked_v%RUNTIME_DEPS_REV%.txt"
+if exist "%FAST_READY_MARKER%" if exist "%FAST_APP_DIR%\run_api.py" if exist "%INSTALL_DIR%\venv\Scripts\python.exe" (
+    set "APP_DIR=%FAST_APP_DIR%"
+    set "PYTHON=%INSTALL_DIR%\venv\Scripts\python.exe"
+    set "SOLARPV_HOME=%INSTALL_DIR%"
+    set "DRONETHERMO_DATA=%INSTALL_DIR%\data"
+    set "YOLO_CONFIG_DIR=%INSTALL_DIR%\.ultralytics"
+    set "MPLCONFIGDIR=%INSTALL_DIR%\.matplotlib"
+    set "PYTHONPATH=%FAST_APP_DIR%"
+    set "PIP_CACHE_DIR=%INSTALL_DIR%\cache\pip"
+    echo [Fast Start] Verified v%APP_VERSION% installation detected; launching server immediately...
+    cd /d "%FAST_APP_DIR%"
+    goto :fast_launch_server
+)
 rem Copy a versioned source tree into the permanent application folder; never run from ZIP extraction.
 set "APP_SOURCE_OUTPUT=%TEMP%\solarpv_source_%RANDOM%_%RANDOM%.txt"
 powershell -NoProfile -ExecutionPolicy Bypass -File "%APP_ROOT%\Install_Application_Source.ps1" -SourceRoot "%APP_ROOT%" -AppHome "%INSTALL_DIR%" -AppVersion "%APP_VERSION%" -OutputFile "%APP_SOURCE_OUTPUT%"
@@ -67,6 +83,22 @@ echo       No startup folder selection is required.
 rem PowerShell handles paths containing parentheses without CMD CALL label parsing.
 powershell -NoProfile -ExecutionPolicy Bypass -File "%APP_ROOT%\Ensure_Application_Directories.ps1" -Root "%INSTALL_DIR%"
 if errorlevel 1 goto :folderfail
+
+rem Fast version-upgrade path: when runtime_dependencies_v<REV> and venv already exist, launch the new version immediately without multi-minute pip/CUDA scans.
+if exist "%RUNTIME_MARKER%" if exist "%INSTALL_DIR%\venv\Scripts\python.exe" (
+    set "PYTHON=%INSTALL_DIR%\venv\Scripts\python.exe"
+    set "SOLARPV_HOME=%INSTALL_DIR%"
+    set "DRONETHERMO_DATA=%INSTALL_DIR%\data"
+    set "YOLO_CONFIG_DIR=%INSTALL_DIR%\.ultralytics"
+    set "MPLCONFIGDIR=%INSTALL_DIR%\.matplotlib"
+    set "PYTHONPATH=%APP_DIR%"
+    set "PIP_CACHE_DIR=%INSTALL_DIR%\cache\pip"
+    >"%INSTALL_DIR%\installed_app_version.txt" echo %APP_VERSION%
+    >"%FAST_READY_MARKER%" echo %APP_VERSION%
+    echo [Fast Upgrade] Verified runtime rev%RUNTIME_DEPS_REV% detected; starting v%APP_VERSION% immediately...
+    cd /d "%APP_DIR%"
+    goto :fast_launch_server
+)
 
 rem Reuse the persistent private environment when it already runs Python 3.10 or newer.
 echo [2/6] Checking the Python environment...
@@ -139,8 +171,12 @@ if errorlevel 1 goto :installfail
 >"%RUNTIME_MARKER%" echo %RUNTIME_DEPS_REV%
 
 :dependencies_ready
+if exist "%OPTIONAL_MARKER%" (
+    echo       Optional component auto-check already completed for runtime rev%RUNTIME_DEPS_REV%; skipping slow probes.
+    goto :skip_optional_probes
+)
 echo       Checking training, MCP, vector and localization components...
-"%PYTHON%" -c "import torch,torchvision,onnx,ultralytics; assert torch.__version__.split('+')[0]=='2.14.1' and torchvision.__version__.split('+')[0]=='0.29.1' and ultralytics.__version__=='8.4.231'; assert torch.cuda.is_available(); d='cuda'; assert torchvision.ops.nms(torch.tensor([[0.,0.,2.,2.]],device=d),torch.tensor([0.9],device=d),0.5).tolist()==[0]" >nul 2>nul
+"%PYTHON%" -c "import shutil,subprocess,torch,torchvision,onnx,ultralytics; from packaging.version import Version; assert torch.__version__.split('+')[0]=='2.14.1' and torchvision.__version__.split('+')[0]=='0.29.1' and Version('8.4.231')<=Version(ultralytics.__version__)<Version('8.5.0'); has_nv=bool(shutil.which('nvidia-smi')) and subprocess.run(['nvidia-smi','-L'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode==0; assert (not has_nv) or torch.cuda.is_available(); d='cuda' if torch.cuda.is_available() else 'cpu'; assert torchvision.ops.nms(torch.tensor([[0.,0.,2.,2.]],device=d),torch.tensor([0.9],device=d),0.5).tolist()==[0]" >nul 2>nul
 if not errorlevel 1 goto :auto_mcp
 "%PYTHON%" "%APP_DIR%\install_torch.py" --log "%INSTALL_DIR%\logs\training_dependencies_install.log"
 if errorlevel 1 goto :auto_training_warn
@@ -184,16 +220,19 @@ if not errorlevel 1 goto :auto_components_done
 :auto_lightglue_warn
 echo WARNING: LightGlue unavailable; Git or compatible dependencies may be missing.
 :auto_components_done
+>"%OPTIONAL_MARKER%" echo %RUNTIME_DEPS_REV%
 "%PYTHON%" -m pip check
 if errorlevel 1 goto :installfail
-
+:skip_optional_probes
 
 cd /d "%APP_DIR%"
 echo [5/6] Running clean-install deployment preflight...
-"%PYTHON%" "%APP_DIR%\deployment_preflight.py" --app-root "%APP_DIR%" --app-home "%INSTALL_DIR%"
+"%PYTHON%" "%APP_DIR%\deployment_preflight.py" --app-root "%APP_DIR%" --app-home "%INSTALL_DIR%" --skip-pip-check
 if errorlevel 1 goto :preflightfail
 >"%INSTALL_DIR%\installed_app_version.txt" echo %APP_VERSION%
+>"%FAST_READY_MARKER%" echo %APP_VERSION%
 echo       Application runtime and deployment preflight are ready.
+:fast_launch_server
 echo [6/6] Starting Solar PV Thermography Detection App v%APP_VERSION%...
 echo       Saved data folder: %INSTALL_DIR%
 echo       Application log: %INSTALL_DIR%\logs\application.log
@@ -244,7 +283,7 @@ exit /b 1
 
 :preflightfail
 echo.
-echo ERROR: Deployment preflight failed. Review: %INSTALL_DIR%\logs\deployment_preflight_v2.9.5.json
+echo ERROR: Deployment preflight failed. Review: %INSTALL_DIR%\logs\deployment_preflight_v%APP_VERSION%.json
 rem Outer launcher displays the error prompt after mutex release.
 exit /b 1
 

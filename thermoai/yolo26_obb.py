@@ -71,7 +71,9 @@ def _load_ultralytics_runtime():
 
 
 
-DEFAULT_CLASSES_PATH = Path(__file__).resolve().parents[1] / "config" / "classes.json"
+from .bundle_paths import resolve_bundled_path
+
+DEFAULT_CLASSES_PATH = resolve_bundled_path("config", "classes.json")
 
 
 def _base_yaml_name(variant: str) -> str:
@@ -104,6 +106,8 @@ class YOLO26OBBConfig:
     se_attention: bool = False
     nwd_loss: bool = False
     incomplete_label_ignore: bool = False
+    incomplete_label_warmup_epochs: int | None = None
+    freeze_bn_stats: bool = False
 
 
 try:
@@ -159,7 +163,7 @@ def attach_se_attention_to_nn_model(inner: Any, *, reduction: int = 16) -> bool:
     head = layers[-1]
     if hasattr(head, "se_blocks"):
         hooks = getattr(head, "_forward_pre_hooks", None)
-        if not hooks:
+        if not hooks or _apply_head_se_pre_hook not in hooks.values():
             head.register_forward_pre_hook(_apply_head_se_pre_hook)
         if isinstance(getattr(inner, "yaml", None), dict):
             inner.yaml["se_attention"] = True
@@ -403,6 +407,9 @@ class YOLO26OBBAdapter:
         if getattr(self.model, "model", None) is not None:
             self.model.model._nwd_loss_weight = 0.25 if self.config.nwd_loss else 0.0
             self.model.model._incomplete_label_ignore = bool(self.config.incomplete_label_ignore)
+            if self.config.incomplete_label_warmup_epochs is not None:
+                self.model.model._incomplete_label_warmup_epochs = max(0, int(self.config.incomplete_label_warmup_epochs))
+            self.model.model._freeze_bn_stats = bool(self.config.freeze_bn_stats)
         return self.model
 
     def predict_batch(
@@ -496,6 +503,8 @@ class YOLO26OBBAdapter:
         cancel_file: str | Path | None = None,
         pause_file: str | Path | None = None,
         on_pause_state: Any | None = None,
+        mirror_metrics_dir: str | Path | None = None,
+        stage_info: dict[str, Any] | None = None,
         **overrides: Any,
     ) -> Any:
         """Run OBB training with the configured rectangular-batching policy.
@@ -542,6 +551,7 @@ class YOLO26OBBAdapter:
         active_training_model_options = getattr(_fs, "active_training_model_options", None)
         cancel_path = Path(cancel_file).expanduser().resolve() if cancel_file else None
         pause_path = Path(pause_file).expanduser().resolve() if pause_file else None
+        mirror_path = Path(mirror_metrics_dir).expanduser().resolve() if mirror_metrics_dir else None
         callbacks = []
         from .training_control import wait_if_training_paused
 
@@ -559,7 +569,7 @@ class YOLO26OBBAdapter:
                 on_state_change=on_pause_state,
             )
 
-        telemetry_state = {"last_publish_monotonic": 0.0}
+        telemetry_state: dict[str, Any] = {"last_publish_monotonic": 0.0, "last_classwise_sig": None}
 
         def publish_live_batch_metrics(trainer: Any, *, force: bool = False) -> None:
             # Reading a CUDA loss tensor onto CPU synchronizes the device. The
@@ -573,7 +583,11 @@ class YOLO26OBBAdapter:
             telemetry_state["last_publish_monotonic"] = now
             try:
                 from .training_live_metrics import write_live_batch_metrics
-                write_live_batch_metrics(trainer)
+                write_live_batch_metrics(trainer, stage_info=stage_info)
+                if mirror_path is not None:
+                    save_dir = getattr(trainer, "save_dir", None)
+                    if not save_dir or Path(save_dir).expanduser().resolve() != mirror_path:
+                        write_live_batch_metrics(trainer, run_dir=mirror_path, stage_info=stage_info)
             except Exception:
                 import logging
                 logging.getLogger(__name__).debug("Could not publish live batch metrics", exc_info=True)
@@ -581,16 +595,61 @@ class YOLO26OBBAdapter:
         def publish_epoch_metrics(trainer: Any) -> None:
             publish_live_batch_metrics(trainer, force=True)
 
-        def publish_classwise_validation_metrics(trainer: Any) -> None:
+        def publish_classwise_validation_metrics(cb_source: Any) -> None:
             try:
                 from .training_live_metrics import format_classwise_log, write_classwise_metrics
-                payload = write_classwise_metrics(trainer)
+                is_trainer_cb = hasattr(cb_source, "validator")
+                trainer_obj = cb_source if is_trainer_cb else getattr(self.model, "trainer", None)
+                resolved_epoch: int | None = None
+                tot_ep = 0
+                for ep_holder in (cb_source, trainer_obj):
+                    if ep_holder is not None and hasattr(ep_holder, "epoch"):
+                        resolved_epoch = max(1, int(getattr(ep_holder, "epoch", 0) or 0) + 1)
+                        tot_ep = int(getattr(ep_holder, "epochs", 0) or 0)
+                        if tot_ep > 0:
+                            resolved_epoch = min(resolved_epoch, tot_ep)
+                        break
+                # Prefer trainer.save_dir over validator.save_dir so final_eval() (where Ultralytics
+                # invokes validator with trainer=None and allocates a separate val/ folder) still
+                # publishes classwise_metrics.json directly into the active training run folder.
+                save_dir = getattr(trainer_obj, "save_dir", None) or mirror_path or getattr(cb_source, "save_dir", None)
+                val_enabled = bool(getattr(getattr(trainer_obj, "args", None), "val", True))
+                is_final_ep = bool(tot_ep > 0 and resolved_epoch is not None and resolved_epoch >= tot_ep)
+                payload = None
+                if not is_trainer_cb or val_enabled or is_final_ep:
+                    payload = write_classwise_metrics(
+                        cb_source, run_dir=save_dir, stage_info=stage_info, epoch=resolved_epoch
+                    )
+                if mirror_path is not None and save_dir:
+                    resolved_save = Path(save_dir).expanduser().resolve()
+                    if resolved_save != mirror_path:
+                        if payload is not None:
+                            write_classwise_metrics(
+                                cb_source, run_dir=mirror_path, stage_info=stage_info, epoch=resolved_epoch
+                            )
+                        src_csv = resolved_save / "results.csv"
+                        if src_csv.is_file():
+                            import shutil as _shutil
+                            _shutil.copy2(src_csv, mirror_path / "results.csv")
                 if payload is not None:
-                    import logging
-                    logging.getLogger("thermoai.training").info("%s", format_classwise_log(payload))
+                    cw_sig = (
+                        payload.get("epoch"),
+                        (stage_info or {}).get("index"),
+                        tuple(
+                            (r.get("class_index"), r.get("instances"), r.get("map50"), r.get("map50_95"))
+                            for r in (payload.get("classes") or [])
+                            if r.get("map50") is not None
+                        ),
+                    )
+                    if cw_sig != telemetry_state.get("last_classwise_sig"):
+                        telemetry_state["last_classwise_sig"] = cw_sig
+                        import logging
+                        table_text = format_classwise_log(payload)
+                        logging.getLogger("thermoai.training").info("%s", table_text)
+                        print(table_text, flush=True)
             except Exception:
                 import logging
-                logging.getLogger(__name__).debug("Could not publish classwise validation metrics", exc_info=True)
+                logging.getLogger(__name__).warning("Could not publish classwise validation metrics", exc_info=True)
 
         callbacks.append(("on_pretrain_routine_end", request_safe_stop))
         callbacks.append(("on_train_batch_start", wait_at_safe_boundary))
@@ -598,6 +657,7 @@ class YOLO26OBBAdapter:
         callbacks.append(("on_train_batch_end", request_safe_stop))
         callbacks.append(("on_train_epoch_end", publish_epoch_metrics))
         callbacks.append(("on_train_epoch_end", request_safe_stop))
+        callbacks.append(("on_val_end", publish_classwise_validation_metrics))
         callbacks.append(("on_fit_epoch_end", publish_classwise_validation_metrics))
         # Remove only callbacks installed by this invocation, even on failure.
         try:
@@ -612,6 +672,8 @@ class YOLO26OBBAdapter:
                     se_attention=self.config.se_attention,
                     nwd_loss=self.config.nwd_loss,
                     incomplete_label_ignore=self.config.incomplete_label_ignore,
+                    incomplete_label_warmup_epochs=self.config.incomplete_label_warmup_epochs,
+                    freeze_bn_stats=bool(getattr(self.config, "freeze_bn_stats", False)),
                 )
                 if callable(active_training_model_options)
                 else nullcontext()

@@ -58,29 +58,10 @@ def build_router(store: Any) -> APIRouter:
                 run_id, limit=limit, cursor=cursor,
                 include_retired=include_retired, include_excluded=include_excluded,
                 asset_path=asset_path, model_index=model_index, review_status=review_status,
+                min_confidence=min_confidence, search=search,
             )
-            items = list(page.get("items") or [])
-            if min_confidence is not None:
-                items = [
-                    item for item in items
-                    if item.get("confidence") is None or float(item.get("confidence") or 0.0) >= min_confidence
-                ]
-            if search and search.strip():
-                needle = search.strip().casefold()
-                items = [
-                    item for item in items
-                    if (
-                        needle in str(item.get("id") or "").casefold()
-                        or needle in str(item.get("class_id") or "").casefold()
-                        or needle in str(item.get("class_name") or "").casefold()
-                        or needle in str(item.get("display_name") or "").casefold()
-                        or needle in str(item.get("module_id") or "").casefold()
-                        or needle in str(item.get("notes") or "").casefold()
-                    )
-                ]
             if min_confidence is not None or (search and search.strip()):
-                page["items"] = items
-                page["filtered_count"] = len(items)
+                page["filtered_count"] = int(page.get("total_count", len(page.get("items") or [])))
             return page
         except HTTPException:
             raise

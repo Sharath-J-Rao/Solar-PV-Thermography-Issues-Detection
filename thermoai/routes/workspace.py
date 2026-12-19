@@ -7,7 +7,7 @@ from typing import Any, Callable
 
 from fastapi import APIRouter, HTTPException
 
-from ..filesystem import reject_linked_path_components, resolve_within_root
+from ..filesystem import PathBoundaryError, is_link_or_reparse_point, is_real_directory, is_regular_nonsymlink_file, reject_linked_path_components, resolve_within_root
 from ..schemas import BrowseRequest, ChangeFolderRequest, ModuleFootprintsInspectRequest
 
 
@@ -30,20 +30,22 @@ def build_router(
         if deploy_mode != "hosted" or hosted_data_root is None:
             raise HTTPException(status_code=404, detail="Hosted picker is unavailable.")
         try:
-            root = hosted_data_root
-            directory = Path(path) if path else root
-            directory = directory.resolve(strict=True)
-            directory.relative_to(root)
-            if not directory.is_dir():
+            root = hosted_data_root.resolve(strict=True)
+            raw_dir = Path(path).expanduser() if path else root
+            candidate_dir = raw_dir if raw_dir.is_absolute() else (root / raw_dir)
+            reject_linked_path_components(root, candidate_dir, label="Hosted picker directory")
+            directory = resolve_within_root(root, candidate_dir, label="Hosted picker directory", must_exist=True)
+            if not is_real_directory(directory):
                 raise ValueError("Not a directory")
             entries = []
             for child in directory.iterdir():
-                if child.is_symlink():
+                if is_link_or_reparse_point(child):
                     continue
                 try:
                     child.resolve(strict=True).relative_to(root)
-                    if child.is_dir() or child.is_file():
-                        entries.append({"name": child.name, "path": str(child), "directory": child.is_dir()})
+                    is_dir = is_real_directory(child)
+                    if is_dir or is_regular_nonsymlink_file(child):
+                        entries.append({"name": child.name, "path": str(child), "directory": is_dir})
                 except (OSError, ValueError):
                     continue
                 if len(entries) >= 2000:
@@ -53,7 +55,7 @@ def build_router(
                 "parent": str(directory.parent) if directory != root else None,
                 "entries": sorted(entries, key=lambda entry: (not entry["directory"], entry["name"].casefold())),
             }
-        except (OSError, ValueError):
+        except (OSError, ValueError, PathBoundaryError):
             raise HTTPException(status_code=400, detail="Directory is unavailable within the hosted data root.")
 
     @router.post("/api/v1/browse")

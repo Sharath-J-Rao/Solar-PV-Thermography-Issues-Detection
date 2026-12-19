@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from pathlib import Path
 from typing import Any
 
@@ -156,6 +157,26 @@ def dataset_fingerprint(
     return digest.hexdigest()
 
 
+def _extract_ai_json_object(raw_text: str) -> Any:
+    value = str(raw_text or "").strip()
+    if value.startswith("```"):
+        value = value.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
+    try:
+        return json.loads(value)
+    except json.JSONDecodeError:
+        fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", value, flags=re.DOTALL | re.IGNORECASE)
+        if fenced:
+            try:
+                return json.loads(fenced.group(1).strip())
+            except json.JSONDecodeError:
+                pass
+        brace_pos = value.find("{")
+        if brace_pos >= 0:
+            parsed, _ = json.JSONDecoder().raw_decode(value[brace_pos:])
+            return parsed
+        raise
+
+
 def validate_recommendation(value: Any) -> dict[str, Any]:
     """Reject extra fields, booleans, non-integers, and values outside YOLO bounds."""
     if not isinstance(value, dict):
@@ -201,10 +222,7 @@ def request_recommendation(dataset_summary: dict[str, Any], current_config: dict
     except AIProviderError as exc:
         raise AITrainingError(f"AI training recommendation provider failed: {exc}") from exc
     try:
-        raw = response["content"].strip()
-        if raw.startswith("```"):
-            raw = raw.split("\n", 1)[1].rsplit("```", 1)[0].strip()
-        return validate_recommendation(json.loads(raw))
+        return validate_recommendation(_extract_ai_json_object(str(response.get("content") or "")))
     except (KeyError, TypeError, json.JSONDecodeError, AITrainingError) as exc:
         raise AITrainingError("AI provider returned no valid structured recommendation.") from exc
 
@@ -340,10 +358,7 @@ def request_experiment_plan(
     ]
     try:
         response = caller(messages, max_tokens=2000, temperature=0.1)
-        raw = str(response.get("content") or "").strip()
-        if raw.startswith("```"):
-            raw = raw.split("\n", 1)[1].rsplit("```", 1)[0].strip()
-        parsed = json.loads(raw)
+        parsed = _extract_ai_json_object(str(response.get("content") or ""))
         return validate_experiment_plan(parsed, current_config)
     except AIProviderError as exc:
         raise AITrainingError(f"AI experiment planner provider failed: {exc}") from exc
@@ -592,11 +607,12 @@ def summarize_training_sources(
         negative_rows.append((str(image_path).casefold(), category, source_folder, image_path, stat.st_size, stat.st_mtime_ns))
     negative_rows.sort(key=lambda item: item[0])
     for _key, category, source_folder, image_path, size_bytes, mtime_ns in negative_rows:
-        digest.update(b"negative\\0")
+        digest.update(b"negative\0")
         digest.update(category.encode("utf-8", errors="replace"))
-        digest.update(b"\\0")
+        digest.update(b"\0")
         digest.update(source_folder.casefold().encode("utf-8", errors="replace"))
-        digest.update(f"\\0{size_bytes}\\0{mtime_ns}\\0".encode("ascii"))
+        digest.update(b"\0")
+        _add_file_identity(digest, image_path)
         negative_category_counts[category] = negative_category_counts.get(category, 0) + 1
         negative_count += 1
     identity = {

@@ -25,7 +25,7 @@ from .store import process_identity_for_pid
 
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _MAX_RESPONSE_BYTES = 2 * 1024 * 1024
-_MAX_REQUEST_BYTES = 1 * 1024 * 1024
+_MAX_REQUEST_BYTES = 16 * 1024 * 1024
 _MAX_LIST_ITEMS = 100
 _MAX_FIELD_CHARS = 500
 
@@ -112,8 +112,9 @@ def _sanitize_mcp_value(value: Any, *, depth: int = 0) -> Any:
             normalized = key.casefold()
             if (normalized in {"token", "action_token", "authorization", "api_key", "password", "secret",
                                "traceback", "asset_path", "raw_folder_path", "data_yaml", "dataset_yaml",
-                               "weights_path", "calibration_path", "module_footprints_path", "dataset_path"}
-                    or normalized.endswith("_path") or normalized.endswith("_token")):
+                               "weights_path", "calibration_path", "module_footprints_path", "dataset_path",
+                               "source_root", "dispatch_owner"}
+                    or normalized.endswith(("_path", "_dir", "_token", "_file", "_yaml", "_log"))):
                 continue
             clean[key] = _sanitize_mcp_value(item, depth=depth + 1)
         return clean
@@ -214,6 +215,20 @@ def _copilot_approval_message(action: dict[str, Any]) -> str:
         summary = (f"Create SolarPV training datasets using {source}, "
                    f"module type {str(args.get('module_type') or 'auto')[:40]}; "
                    "write training tiles to the approved Make Data output folder")
+    elif name == "review_detection":
+        excl_suffix = " and exclude from exports" if args.get("exclude") else ""
+        summary = (f"Set review status of detection {str(args.get('detection_id', ''))[:128]} in job "
+                   f"{str(args.get('job_id', ''))[:128]} to {_approval_text(args.get('status'), 32)}{excl_suffix}")
+    elif name == "batch_review_detections":
+        decisions = args.get("decisions") if isinstance(args.get("decisions"), list) else []
+        by_status: dict[str, int] = {}
+        for item in decisions:
+            if isinstance(item, dict):
+                st_key = _approval_text(item.get("status") or "needs_review", 24) + ("+exclude" if item.get("exclude") else "")
+                by_status[st_key] = by_status.get(st_key, 0) + 1
+        breakdown = ", ".join(f"{k}: {v}" for k, v in sorted(by_status.items()))
+        summary = (f"Batch review {len(decisions)} detections in job {str(args.get('job_id', ''))[:128]} "
+                   f"({breakdown or 'no decisions'})")
     elif name == "save_visual_pattern":
         ids = args.get("detection_ids") if isinstance(args.get("detection_ids"), list) else []
         summary = (f"Save visual pattern '{str(args.get('name', ''))[:100]}' with {len(ids)} reference crop(s) "
@@ -355,7 +370,8 @@ class SolarPVApiClient:
     def request(self, method: str, path: str, *, payload: dict[str, Any] | None = None,
                 tool: str, resource_id: str | None = None, sensitive: bool = False,
                 metrics_run_name: str | None = None,
-                review_query: dict[str, Any] | None = None) -> Any:
+                review_query: dict[str, Any] | None = None,
+                queue_limit: int | None = None) -> Any:
         method = str(method or "").upper()
         if method not in {"GET", "POST", "DELETE"}:
             raise ValueError("Unsupported SolarPV API method.")
@@ -364,7 +380,7 @@ class SolarPVApiClient:
             raise ValueError("Unsupported SolarPV API path.")
         data = None if payload is None else json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
         if data is not None and len(data) > _MAX_REQUEST_BYTES:
-            raise ValueError("SolarPV MCP request payload exceeds the 1 MiB request limit.")
+            raise ValueError("SolarPV MCP request payload exceeds the 16 MiB request limit.")
         headers = {"Accept": "application/json", "Cache-Control": "no-store"}
         if data is not None:
             headers["Content-Type"] = "application/json"
@@ -376,11 +392,17 @@ class SolarPVApiClient:
                 raise ValueError('Metrics query is restricted to the historical metrics endpoint.')
             url += '?' + urllib.parse.urlencode({'run_name': _safe_metrics_run_name(metrics_run_name)})
         if review_query is not None:
-            if (method != "GET" or metrics_run_name is not None
+            if (method != "GET" or metrics_run_name is not None or queue_limit is not None
                     or not re.fullmatch(r"/api/v1/runs/[A-Za-z0-9_-]{1,128}/detections/page", path)
-                    or set(review_query) - {"limit", "cursor", "model_index"}):
+                    or set(review_query) - {"limit", "cursor", "model_index", "review_status"}):
                 raise ValueError("Review query is restricted to detection pagination.")
             url += "?" + urllib.parse.urlencode(review_query)
+        if queue_limit is not None:
+            if (method != "GET" or path != "/api/v1/queue/accelerator"
+                    or metrics_run_name is not None or review_query is not None
+                    or isinstance(queue_limit, bool) or not 1 <= int(queue_limit) <= 250):
+                raise ValueError("Queue limit query is restricted to /api/v1/queue/accelerator.")
+            url += "?" + urllib.parse.urlencode({"limit": int(queue_limit)})
         request = urllib.request.Request(url, data=data, headers=headers, method=method.upper())
         if sensitive:
             self.audit.write(tool, "started", resource_id=resource_id)
@@ -447,7 +469,7 @@ def _metric_numbers(value: Any) -> dict[str, Any]:
 def _metrics_summary(value: Any, max_epochs: int = 100) -> dict[str, Any]:
     if not isinstance(value, dict):
         return {}
-    result = _select(value, ("run_name", "epochs_recorded", "metrics_available"))
+    result = _select(value, ("run_name", "epochs_recorded", "metrics_available", "status", "is_live", "age_hours", "updated_utc"))
     rows = value.get("rows")
     if isinstance(rows, list):
         result["rows"] = [_metric_numbers(row) for row in rows[-max_epochs:]]
@@ -458,6 +480,22 @@ def _metrics_summary(value: Any, max_epochs: int = 100) -> dict[str, Any]:
         result["live_batch"] = _metric_numbers(live)
         for key in ("losses", "learning_rates"):
             result["live_batch"][key] = _metric_numbers(live.get(key))
+    cw = value.get("classwise")
+    if isinstance(cw, dict):
+        cw_clean = _select(cw, ("epoch", "updated_utc"))
+        if isinstance(cw.get("summary_active"), dict):
+            cw_clean["summary_active"] = _metric_numbers(cw["summary_active"])
+        if isinstance(cw.get("summary_all"), dict):
+            cw_clean["summary_all"] = _metric_numbers(cw["summary_all"])
+        if isinstance(cw.get("stage"), dict):
+            cw_clean["stage"] = _select(cw["stage"], ("index", "total", "class_index", "label"))
+        if isinstance(cw.get("classes"), list):
+            cw_clean["classes"] = [
+                _select(row, ("class_index", "class_name", "images", "instances", "present", "precision", "recall", "map50", "map50_95"))
+                for row in cw["classes"][:64]
+                if isinstance(row, dict)
+            ]
+        result["classwise"] = cw_clean
     return result
 
 
@@ -506,12 +544,14 @@ class SolarPVMCPService:
 
     def get_accelerator_queue(self, limit: int = 100) -> dict[str, Any]:
         safe_limit = max(1, min(250, int(limit)))
-        payload = self.client.request("GET", f"/api/v1/queue/accelerator?limit={safe_limit}", tool="get_accelerator_queue")
+        payload = self.client.request(
+            "GET", "/api/v1/queue/accelerator", queue_limit=safe_limit, tool="get_accelerator_queue"
+        )
         return _sanitize_mcp_value(payload)
 
     def head_object(self, uri: str) -> dict[str, Any]:
         safe_uri = _bounded_text(uri, "uri", maximum=2048)
-        payload = self.client.request("POST", "/api/v1/storage/head", json_body={"uri": safe_uri}, tool="head_object")
+        payload = self.client.request("POST", "/api/v1/storage/head", payload={"uri": safe_uri}, tool="head_object")
         return _sanitize_mcp_value(payload)
 
     def list_datasets(self, project_id: str) -> list[dict[str, Any]]:
@@ -547,7 +587,8 @@ class SolarPVMCPService:
         return result
 
     def list_detections(self, job_id: str, *, limit: int = 100,
-                        cursor: str | None = None, model_index: int | None = None) -> dict[str, Any]:
+                        cursor: str | None = None, model_index: int | None = None,
+                        review_status: str | None = None) -> dict[str, Any]:
         """Read a bounded page through the existing review API, without loading imagery."""
         job_id = _safe_id(job_id, "job_id")
         summary = self.get_inference_summary(job_id)
@@ -563,6 +604,11 @@ class SolarPVMCPService:
             if not 0 <= model_index <= 40:
                 raise ValueError("model_index must be between 0 and 40.")
             query["model_index"] = model_index
+        if review_status is not None and str(review_status).strip() and str(review_status).strip().casefold() != "all":
+            rs = str(review_status).strip().casefold()
+            if rs not in {"needs_review", "confirmed", "rejected", "unclassified", "pending", "approved"}:
+                raise ValueError("Unsupported review_status filter.")
+            query["review_status"] = rs
         page = self.client.request(
             "GET", f"/api/v1/runs/{run_id}/detections/page",
             tool="list_detections", resource_id=job_id, review_query=query,
@@ -650,6 +696,17 @@ class SolarPVMCPService:
                                      tool="list_visual_patterns", resource_id=job_id)
         if not isinstance(result, dict):
             raise MCPServiceError("Invalid visual pattern response.")
+        return _sanitize_mcp_value(result)
+
+    def delete_visual_pattern(self, job_id: str, pattern_id: str, *, confirmed: bool) -> dict[str, Any]:
+        if confirmed is not True:
+            raise PermissionError("Deleting a saved visual pattern requires explicit approval.")
+        job_id = _safe_id(job_id, "job_id")
+        pattern_id = _safe_id(pattern_id, "pattern_id")
+        result = self.client.request("DELETE", f"/api/v1/detect/{job_id}/vlm-patterns/{pattern_id}",
+                                     tool="delete_visual_pattern", resource_id=pattern_id, sensitive=True)
+        if not isinstance(result, dict):
+            raise MCPServiceError("Invalid visual pattern delete response.")
         return _sanitize_mcp_value(result)
 
     def save_visual_pattern(self, job_id: str, detection_ids: list[str], name: str,
@@ -862,7 +919,8 @@ class SolarPVMCPService:
                        epochs: int | None = None, batch: int | None = None,
                        validation_fraction: float = 0.2, split_seed: int = 42,
                        split_strategy: str = "image", validation_dataset_dir: str | None = None,
-                       include_reviewed_missed_issues: bool = False) -> dict[str, Any]:
+                       include_reviewed_missed_issues: bool = False,
+                       technology_filter: str = "all") -> dict[str, Any]:
         if confirmed is not True:
             raise PermissionError("Training requires an explicit confirmed=true approval from the MCP host user.")
         if bool(data_yaml) == bool(dataset_parent):
@@ -878,6 +936,7 @@ class SolarPVMCPService:
             "split_strategy": split_strategy,
             "validation_dataset_dir": _bounded_text(validation_dataset_dir, "validation_dataset_dir") if validation_dataset_dir else None,
             "include_reviewed_missed_issues": bool(include_reviewed_missed_issues),
+            "technology_filter": _bounded_text(technology_filter, "technology_filter", 40) if technology_filter else "all",
         }
         # The API owns full Pydantic, path, dataset and worker-side validation.
         payload = self.client.request("POST", "/api/v1/train", payload=request,
@@ -886,7 +945,9 @@ class SolarPVMCPService:
 
     def start_inference(self, *, confirmed: bool, mode: str, module_type: str,
                         asset_path: str | None = None, raw_folder_path: str | None = None,
-                        weights_path: str | None = None) -> dict[str, Any]:
+                        weights_path: str | None = None,
+                        reflectance_map_path: str | None = None,
+                        hybrid_missed_defect_pipeline: bool = True) -> dict[str, Any]:
         if confirmed is not True:
             raise PermissionError("Inference requires an explicit confirmed=true approval from the MCP host user.")
         mode = _bounded_text(mode, "mode", 64)
@@ -895,8 +956,10 @@ class SolarPVMCPService:
             "mode": mode,
             "module_type": module_type,
             "asset_path": _bounded_text(asset_path, "asset_path") if asset_path else None,
+            "reflectance_map_path": _bounded_text(reflectance_map_path, "reflectance_map_path") if reflectance_map_path else None,
             "raw_folder_path": _bounded_text(raw_folder_path, "raw_folder_path") if raw_folder_path else None,
             "weights_path": _bounded_text(weights_path, "weights_path") if weights_path else None,
+            "hybrid_missed_defect_pipeline": bool(hybrid_missed_defect_pipeline),
         }
         if not request["asset_path"] and not request["raw_folder_path"]:
             raise ValueError("Inference needs asset_path or raw_folder_path.")
@@ -906,13 +969,15 @@ class SolarPVMCPService:
 
     def detect_from_training_job(self, job_id: str, *, confirmed: bool, mode: str,
                                  module_type: str, asset_path: str | None = None,
-                                 raw_folder_path: str | None = None) -> dict[str, Any]:
+                                 raw_folder_path: str | None = None,
+                                 reflectance_map_path: str | None = None) -> dict[str, Any]:
         if confirmed is not True:
             raise PermissionError("Inference requires explicit approval.")
         job_id = _safe_id(job_id, "job_id")
         payload = {"mode": _bounded_text(mode, "mode", 64),
                    "module_type": _bounded_text(module_type, "module_type", 40),
                    "asset_path": _bounded_text(asset_path, "asset_path") if asset_path else None,
+                   "reflectance_map_path": _bounded_text(reflectance_map_path, "reflectance_map_path") if reflectance_map_path else None,
                    "raw_folder_path": _bounded_text(raw_folder_path, "raw_folder_path") if raw_folder_path else None}
         if not payload["asset_path"] and not payload["raw_folder_path"]:
             raise ValueError("Select an inference source.")
@@ -1100,6 +1165,16 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
         return service.list_visual_patterns(job_id)
 
     @server.tool()
+    async def solarpv_delete_visual_pattern(ctx: Context, job_id: str, pattern_id: str) -> dict[str, Any]:
+        """Delete a saved visual reference pattern from the project's pattern memory after approval."""
+        safe_job = _safe_id(job_id, "job_id")
+        safe_pat = _safe_id(pattern_id, "pattern_id")
+        if not await _approved(ctx, f"Delete saved visual pattern {safe_pat} from the project for job {safe_job}?"):
+            _record_declined("delete_visual_pattern", safe_pat)
+            return {"status": "cancelled"}
+        return service.delete_visual_pattern(safe_job, safe_pat, confirmed=True)
+
+    @server.tool()
     async def solarpv_save_visual_pattern(ctx: Context, job_id: str, detection_ids: list[str],
                                           name: str, description: str,
                                           target_class_index: int | None = None) -> dict[str, Any]:
@@ -1206,9 +1281,10 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
 
     @server.tool()
     def solarpv_list_detections(job_id: str, limit: int = 100,
-                                cursor: str | None = None, model_index: int | None = None) -> dict[str, Any]:
-        """List active detections from a completed job; use next_cursor for subsequent pages."""
-        return service.list_detections(job_id, limit=limit, cursor=cursor, model_index=model_index)
+                                cursor: str | None = None, model_index: int | None = None,
+                                review_status: str | None = None) -> dict[str, Any]:
+        """List active detections from a completed job (filterable by review_status='needs_review'); use next_cursor for subsequent pages."""
+        return service.list_detections(job_id, limit=limit, cursor=cursor, model_index=model_index, review_status=review_status)
 
     @server.tool()
     async def solarpv_start_make_data(
@@ -1268,7 +1344,8 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
                                batch: int | None = None, validation_fraction: float = 0.2,
                                split_seed: int = 42, split_strategy: str = "image",
                                validation_dataset_dir: str | None = None,
-                               include_reviewed_missed_issues: bool = False) -> dict[str, Any]:
+                               include_reviewed_missed_issues: bool = False,
+                               technology_filter: str = "all") -> dict[str, Any]:
         """Request user confirmation, then start training with these settings."""
         if not await _approved(ctx, f"Start SolarPV training (variant={variant or 'default'}, epochs={epochs or 'default'})? Dataset paths are sent to the configured SolarPV API."):
             _record_declined("start_training")
@@ -1278,38 +1355,44 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
                                      validation_fraction=validation_fraction, split_seed=split_seed,
                                      split_strategy=split_strategy,
                                      validation_dataset_dir=validation_dataset_dir,
-                                     include_reviewed_missed_issues=include_reviewed_missed_issues)
+                                     include_reviewed_missed_issues=include_reviewed_missed_issues,
+                                     technology_filter=technology_filter)
 
     @server.tool()
     async def solarpv_detect_from_training_job(ctx: Context, job_id: str, mode: str, module_type: str,
                                               asset_path: str | None = None,
-                                              raw_folder_path: str | None = None) -> dict[str, Any]:
+                                              raw_folder_path: str | None = None,
+                                              reflectance_map_path: str | None = None) -> dict[str, Any]:
         """Start inference with the published model from a completed training job after approval."""
         job_id = _safe_id(job_id, "job_id")
         mode = _bounded_text(mode, "mode", 64)
         module_type = _bounded_text(module_type, "module_type", 40)
         if not asset_path and not raw_folder_path:
             raise ValueError("Select an inference source.")
-        for value in (asset_path, raw_folder_path):
+        for value in (asset_path, raw_folder_path, reflectance_map_path):
             if value:
                 _bounded_text(value, "source")
         if not await _approved(ctx, f"Run detection using training job {job_id}, mode {mode}, module {module_type}, asset {_display_basename(asset_path)}, raw folder {_display_basename(raw_folder_path)}?"):
             _record_declined("detect_from_training_job", job_id)
             return {"status": "cancelled"}
         return service.detect_from_training_job(job_id, confirmed=True, mode=mode, module_type=module_type,
-                                                asset_path=asset_path, raw_folder_path=raw_folder_path)
+                                                asset_path=asset_path, raw_folder_path=raw_folder_path,
+                                                reflectance_map_path=reflectance_map_path)
 
     @server.tool()
     async def solarpv_start_inference(ctx: Context, mode: str, module_type: str, asset_path: str | None = None,
-                                raw_folder_path: str | None = None, weights_path: str | None = None) -> dict[str, Any]:
-        """Request user confirmation, then start inference on the supplied source."""
+                                raw_folder_path: str | None = None, weights_path: str | None = None,
+                                reflectance_map_path: str | None = None,
+                                hybrid_missed_defect_pipeline: bool = True) -> dict[str, Any]:
+        """Request user confirmation, then start inference on the supplied source (with optional Thermal Reflectance Map)."""
         source_kind = "asset" if asset_path else "folder"
         if not await _approved(ctx, f"Start SolarPV inference (mode={mode}, module={module_type}, source={source_kind})? Paths are sent to the configured SolarPV API."):
             _record_declined("start_inference")
             return {"status": "cancelled", "message": "User did not approve inference."}
         return service.start_inference(confirmed=True, mode=mode, module_type=module_type,
                                        asset_path=asset_path, raw_folder_path=raw_folder_path,
-                                       weights_path=weights_path)
+                                       weights_path=weights_path, reflectance_map_path=reflectance_map_path,
+                                       hybrid_missed_defect_pipeline=hybrid_missed_defect_pipeline)
 
     @server.tool()
     async def solarpv_cancel_job(ctx: Context, job_id: str) -> dict[str, Any]:

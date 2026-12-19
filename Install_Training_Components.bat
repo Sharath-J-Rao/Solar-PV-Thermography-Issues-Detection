@@ -12,11 +12,11 @@ pause
 exit /b %LAUNCH_EXIT%
 :installer_locked
 set "SOLARPV_INSTALL_LOCK_HELD="
-title Install Solar PV Thermography Detection App Training Components v2.9.5
+title Install Solar PV Thermography Detection App Training Components v2.9.63
 for %%I in ("%~dp0.") do set "APP_ROOT=%%~fI"
 cd /d "%APP_ROOT%"
 set "STATE_DIR=%LOCALAPPDATA%\SolarPV_Thermography_AI"
-set "APP_VERSION=2.9.5"
+set "APP_VERSION=2.9.63"
 set "VERSION_STATE_DIR=%STATE_DIR%\versions\%APP_VERSION%"
 set "STATE_FILE=%VERSION_STATE_DIR%\installation_path.txt"
 set "LEGACY_STATE_FILE=%STATE_DIR%\installation_path.txt"
@@ -72,7 +72,7 @@ if errorlevel 1 goto :installfail
 if errorlevel 1 goto :installfail
 "%PYTHON%" -m pip check
 if errorlevel 1 goto :installfail
-"%PYTHON%" -c "import torch,torchvision; assert torch.cuda.is_available(); assert torchvision.ops.nms(torch.tensor([[0.,0.,2.,2.]],device='cuda'),torch.tensor([0.9],device='cuda'),0.5).tolist()==[0]; import onnx,ultralytics; print('PyTorch',torch.__version__,'CUDA runtime',torch.version.cuda,'CUDA available',torch.cuda.is_available()); print('ONNX',onnx.__version__); print('Ultralytics',ultralytics.__version__); raise SystemExit(0 if ultralytics.__version__ == '8.4.231' else 1)"
+"%PYTHON%" -c "import torch,torchvision; assert torch.cuda.is_available(); assert torchvision.ops.nms(torch.tensor([[0.,0.,2.,2.]],device='cuda'),torch.tensor([0.9],device='cuda'),0.5).tolist()==[0]; import onnx,ultralytics; print('PyTorch',torch.__version__,'CUDA runtime',torch.version.cuda,'CUDA available',torch.cuda.is_available()); print('ONNX',onnx.__version__); print('Ultralytics',ultralytics.__version__); from packaging.version import Version; raise SystemExit(0 if Version('8.4.231') <= Version(ultralytics.__version__) < Version('8.5.0') else 1)"
 if errorlevel 1 goto :installfail
 
 echo.

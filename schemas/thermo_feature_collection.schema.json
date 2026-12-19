@@ -161,7 +161,8 @@
                   "palette_calibrated",
                   "relative_only",
                   "raw_dn",
-                  "unavailable"
+                  "unavailable",
+                  "mechanical_zero"
                 ]
               },
               "measurement_quality": {
@@ -202,7 +203,9 @@
                   "needs_review",
                   "confirmed",
                   "rejected",
-                  "unclassified"
+                  "unclassified",
+                  "pending",
+                  "approved"
                 ]
               },
               "t_hot_statistic_c": {
@@ -213,10 +216,26 @@
               }
             },
             "additionalProperties": true
+          },
+          "id": {
+            "type": [
+              "string",
+              "integer"
+            ]
           }
         },
         "additionalProperties": false
       }
+    },
+    "crs": {
+      "type": [
+        "object",
+        "string",
+        "null"
+      ]
+    },
+    "name": {
+      "type": "string"
     }
   },
   "additionalProperties": false

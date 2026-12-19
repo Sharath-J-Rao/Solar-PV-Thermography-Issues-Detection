@@ -8,7 +8,9 @@ from pathlib import Path
 from typing import Any
 
 
-DEFAULT_CLASSES_PATH = Path(__file__).resolve().parents[1] / "config" / "classes.json"
+from .bundle_paths import resolve_bundled_path
+
+DEFAULT_CLASSES_PATH = resolve_bundled_path("config", "classes.json")
 
 
 class ConfigError(ValueError):

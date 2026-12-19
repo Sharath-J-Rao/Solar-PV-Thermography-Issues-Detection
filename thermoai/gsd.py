@@ -19,17 +19,26 @@ def estimate_gsd_from_transform(transform: Any, crs_value: Any, width: int, heig
         from pyproj import CRS, Geod
 
         crs = CRS.from_user_input(crs_value)
-        col_vector = (float(transform.a), float(transform.d))
-        row_vector = (float(transform.b), float(transform.e))
+        if hasattr(transform, "a") and hasattr(transform, "e"):
+            ta, tb, tc = float(transform.a), float(transform.b), float(transform.c)
+            td, te, tf = float(transform.d), float(transform.e), float(transform.f)
+        else:
+            seq = tuple(transform)
+            if len(seq) < 6:
+                raise ValueError("Transform must provide 6 affine coefficients")
+            ta, tb, tc, td, te, tf = (float(v) for v in seq[:6])
+        col_vector = (ta, td)
+        row_vector = (tb, te)
         if crs.is_projected:
             x_factor = float(crs.axis_info[0].unit_conversion_factor or 1.0)
             y_factor = float(crs.axis_info[1].unit_conversion_factor or x_factor)
-            gsd_x = math.hypot(*col_vector) * x_factor
-            gsd_y = math.hypot(*row_vector) * y_factor
+            gsd_x = math.hypot(col_vector[0] * x_factor, col_vector[1] * y_factor)
+            gsd_y = math.hypot(row_vector[0] * x_factor, row_vector[1] * y_factor)
             method = "projected_affine_vectors_converted_to_metres"
         elif crs.is_geographic:
             geod = crs.get_geod() or Geod(ellps="WGS84")
-            centre = transform * (float(width) / 2.0, float(height) / 2.0)
+            cx_px, cy_px = float(width) / 2.0, float(height) / 2.0
+            centre = (ta * cx_px + tb * cy_px + tc, td * cx_px + te * cy_px + tf)
             next_col = (centre[0] + col_vector[0], centre[1] + col_vector[1])
             next_row = (centre[0] + row_vector[0], centre[1] + row_vector[1])
             gsd_x = abs(geod.inv(centre[0], centre[1], next_col[0], next_col[1])[2])
@@ -61,6 +70,44 @@ def estimate_raster_gsd(path: str | Path) -> dict[str, Any]:
                         "mean_m_per_px": None, "method": "raster_has_no_crs"}
             return estimate_gsd_from_transform(source.transform, source.crs, source.width, source.height)
     except Exception as exc:
+        try:
+            from xml.etree import ElementTree as _ET
+            from PIL import Image as _Image
+            target_p = Path(path).expanduser().resolve(strict=True)
+            with _Image.open(target_p) as _im:
+                w_px, h_px = _im.size
+            crs_txt = None
+            aff_6 = None
+            aux_p = target_p.with_name(target_p.name + ".aux.xml")
+            if not aux_p.is_symlink() and aux_p.is_file():
+                root_el = _ET.fromstring(aux_p.read_text(encoding="utf-8", errors="ignore"))
+                crs_txt = (root_el.findtext("SRS") or "").strip() or None
+                gt_txt = (root_el.findtext("GeoTransform") or "").strip()
+                if gt_txt:
+                    gt_vals = [float(x.strip()) for x in gt_txt.split(",") if x.strip()]
+                    if len(gt_vals) >= 6:
+                        c_v, a_v, b_v, f_v, d_v, e_v = gt_vals[:6]
+                        aff_6 = (a_v, b_v, c_v, d_v, e_v, f_v)
+            if crs_txt is None:
+                prj_p = target_p.with_suffix(".prj")
+                if not prj_p.is_symlink() and prj_p.is_file():
+                    crs_txt = prj_p.read_text(encoding="utf-8", errors="ignore").strip() or None
+            if aff_6 is None:
+                for w_ext in (".pgw", ".tfw", ".jgw", ".wld"):
+                    wf_p = target_p.with_suffix(w_ext)
+                    if not wf_p.is_symlink() and wf_p.is_file():
+                        w_vals = [float(x.strip()) for x in wf_p.read_text(encoding="ascii").splitlines() if x.strip()]
+                        if len(w_vals) >= 6:
+                            a_v, d_v, b_v, e_v, c_ctr, f_ctr = w_vals[:6]
+                            aff_6 = (a_v, b_v, c_ctr - 0.5 * a_v - 0.5 * b_v, d_v, e_v, f_ctr - 0.5 * d_v - 0.5 * e_v)
+                            break
+            if crs_txt and aff_6:
+                return estimate_gsd_from_transform(aff_6, crs_txt, w_px, h_px)
+            if not crs_txt:
+                return {"x_m_per_px": None, "y_m_per_px": None,
+                        "mean_m_per_px": None, "method": "raster_has_no_crs"}
+        except Exception:
+            pass
         return {"x_m_per_px": None, "y_m_per_px": None,
                 "mean_m_per_px": None, "method": f"unavailable: {type(exc).__name__}: {exc}"}
 

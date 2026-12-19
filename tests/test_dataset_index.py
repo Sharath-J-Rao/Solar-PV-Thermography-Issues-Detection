@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from contextlib import closing
+
 from pathlib import Path
 from fastapi.testclient import TestClient
 
@@ -91,7 +93,7 @@ def test_directory_index_has_a_hard_scan_limit_and_preserves_existing_index(tmp_
         assert "safety limit" in str(exc)
     else:
         raise AssertionError("A scan over the configured entry cap must fail")
-    with store.connect() as connection:
+    with closing(store.connect()) as connection:
         row = connection.execute(
             "SELECT COUNT(*) FROM dataset_index_files WHERE root_path=? AND present=1",
             (str(root.resolve()).casefold(),),

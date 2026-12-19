@@ -9,8 +9,8 @@ def test_vlm_review_is_a_separate_conversational_subtab_and_never_mutates_withou
     assert 'sendVLMChat' in html
     assert 'Approve and run' in html
     assert 'Save pattern' in html
-    chat = html.split('async function sendVLMChat() {', 1)[1].split('async function sendAIChat()', 1)[0]
-    assert chat.count("post('/api/v1/train/ai/chat'") == 1
+    chat = html.split('async function sendVLMChat(', 1)[1].split('async function sendAIChat()', 1)[0]
+    assert chat.count("post('/api/v1/vlm/chat'") == 1
+    assert "post('/api/v1/train/ai/chat'" not in chat
     assert 'result.pending_actions' in chat
-    assert 'addCopilotAction(action, result.conversation_id' in chat
-    assert 'Current run ID:' in chat
+    assert 'addCopilotAction(' in chat

@@ -18,6 +18,8 @@ def active_training_model_options(
     se_attention: bool = False,
     nwd_loss: bool = False,
     incomplete_label_ignore: bool = False,
+    incomplete_label_warmup_epochs: int | None = None,
+    freeze_bn_stats: bool = False,
 ):
     """Bind optional training-time model flags for FolderMaskOBBTrainer.get_model()."""
     prev = getattr(_TRAIN_MODEL_OPTIONS_LOCAL, "options", None)
@@ -25,6 +27,8 @@ def active_training_model_options(
         "se_attention": bool(se_attention),
         "nwd_loss": bool(nwd_loss),
         "incomplete_label_ignore": bool(incomplete_label_ignore),
+        "incomplete_label_warmup_epochs": (None if incomplete_label_warmup_epochs is None else max(0, int(incomplete_label_warmup_epochs))),
+        "freeze_bn_stats": bool(freeze_bn_stats),
     }
     try:
         yield
@@ -88,13 +92,28 @@ class _MaskAwareBCE:
             model_ref = getattr(self.criterion, "_model_ref", None)
             live_model = model_ref() if callable(model_ref) else None
             cur_epoch = int(getattr(live_model, "_current_epoch", 0) or 0) if live_model is not None else 0
-            warmup_epochs = int(getattr(self.criterion, "_incomplete_label_warmup_epochs", 15) or 15)
+            _raw_wu = getattr(self.criterion, "_incomplete_label_warmup_epochs", None)
+            warmup_epochs = 15 if _raw_wu is None else max(0, int(_raw_wu))
             if cur_epoch >= warmup_epochs:
+                absent = getattr(self.criterion, "_active_absent_classes", None)
                 with torch.no_grad():
                     prob = prediction.detach().sigmoid()
                     has_pos = (target.amax(dim=(1, 2)) > 0.0)[:, None, None]
-                    ignore_unmarked = (target <= 0.0) & (prob >= 0.65) & has_pos
+                    anchor_unassigned = target.amax(dim=2, keepdim=True) <= 0.0
+                    if absent is not None and absent.shape == known.shape:
+                        strict_neg = absent[:, None, :].to(device=raw.device, dtype=torch.bool)
+                    else:
+                        strict_neg = torch.zeros_like(mask, dtype=torch.bool)
+                    ignore_unmarked = (
+                        anchor_unassigned & (target <= 0.0) & (prob >= 0.65) & has_pos & (~strict_neg)
+                    )
                 mask = mask * (~ignore_unmarked).to(dtype=raw.dtype)
+        neg_w = getattr(self.criterion, "_active_negative_weights", None)
+        if isinstance(neg_w, torch.Tensor) and neg_w.ndim == 1 and neg_w.shape[0] == prediction.shape[0]:
+            w_t = neg_w[:, None, None].to(device=raw.device, dtype=raw.dtype)
+            if bool(torch.any(w_t != 1.0)):
+                neg_scale = torch.where(target <= 0.0, w_t, torch.ones_like(raw))
+                mask = mask * neg_scale
         return raw * mask
 
 
@@ -119,9 +138,15 @@ class _NWDProbIoUBboxLoss(RotatedBboxLoss):
         stride: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         weight = target_scores[fg_mask].sum(-1, keepdim=True)
-        iou = probiou(pred_bboxes[fg_mask], target_bboxes[fg_mask], floor=self.floor)
-        if self.nwd_weight > 0.0 and torch.any(fg_mask):
-            fg_stride = stride[fg_mask]
+        iou = probiou(pred_bboxes[fg_mask], target_bboxes[fg_mask], floor=self.floor).view_as(weight)
+        if self.nwd_weight > 0.0 and bool(torch.any(fg_mask)):
+            if stride.ndim == 1:
+                stride_batched = stride.view(1, -1, 1).expand(fg_mask.shape[0], -1, 1)
+            elif stride.ndim == fg_mask.ndim:
+                stride_batched = stride.unsqueeze(0).expand(fg_mask.shape[0], -1, -1)
+            else:
+                stride_batched = stride.expand(fg_mask.shape[0], -1, -1)
+            fg_stride = stride_batched[fg_mask]
             p_rbox = pred_bboxes[fg_mask]
             t_rbox = target_bboxes[fg_mask]
             p_xywh = p_rbox[..., :4] * fg_stride
@@ -139,14 +164,16 @@ class _NWDProbIoUBboxLoss(RotatedBboxLoss):
             bt = tw2 * t_sin.pow(2) + th2 * t_cos.pow(2)
             ct = (tw2 - th2) * t_sin * t_cos
             tr_prod = ap * at + bp * bt + 2.0 * cp * ct
-            det_prod = (pw2 * ph2) * (tw2 * th2)
-            tr_sqrt = torch.sqrt((tr_prod + 2.0 * torch.sqrt(det_prod.clamp_min(0.0))).clamp_min(0.0))
+            sqrt_det_prod = 0.25 * (
+                p_xywh[..., 2].abs() * p_xywh[..., 3].abs() * t_xywh[..., 2].abs() * t_xywh[..., 3].abs()
+            )
+            tr_sqrt = torch.sqrt((tr_prod + 2.0 * sqrt_det_prod).clamp_min(1e-7))
             w2_sq = (
                 (p_xywh[..., 0] - t_xywh[..., 0]).pow(2)
                 + (p_xywh[..., 1] - t_xywh[..., 1]).pow(2)
                 + (ap + bp + at + bt - 2.0 * tr_sqrt).clamp_min(0.0)
             )
-            nwd = torch.exp(-torch.sqrt(w2_sq + 1e-7) / self.nwd_constant).unsqueeze(-1)
+            nwd = torch.exp(-torch.sqrt(w2_sq + 1e-7) / self.nwd_constant).view_as(weight)
             blended = (1.0 - self.nwd_weight) * iou + self.nwd_weight * nwd
             loss_iou = ((1.0 - blended) * weight).sum() / target_scores_sum
         else:
@@ -179,15 +206,20 @@ class FolderMaskedOBBLoss(v8OBBLoss):
 
     def __init__(self, model: torch.nn.Module, tal_topk: int = 10, tal_topk2: int | None = None):
         super().__init__(model, tal_topk=tal_topk, tal_topk2=tal_topk2)
+        base_model = unwrap_model(model)
         self._active_known_classes: torch.Tensor | None = None
-        self._model_ref = weakref.ref(model)
-        self._incomplete_label_ignore = bool(getattr(model, "_incomplete_label_ignore", False))
-        self._incomplete_label_warmup_epochs = int(getattr(model, "_incomplete_label_warmup_epochs", 15) or 15)
+        self._active_absent_classes: torch.Tensor | None = None
+        self._active_negative_weights: torch.Tensor | None = None
+        self._model_ref = weakref.ref(base_model)
+        self._incomplete_label_ignore = bool(getattr(base_model, "_incomplete_label_ignore", False))
+        _bm_wu = getattr(base_model, "_incomplete_label_warmup_epochs", None)
+        self._incomplete_label_warmup_epochs = 15 if _bm_wu is None else max(0, int(_bm_wu))
         self.bce = _MaskAwareBCE(self)
-        nwd_weight = float(getattr(model, "_nwd_loss_weight", 0.0) or 0.0)
+        nwd_weight = float(getattr(base_model, "_nwd_loss_weight", 0.0) or 0.0)
         if nwd_weight > 0.0:
-            reg_max = getattr(getattr(self, "bbox_loss", None), "reg_max", 1)
-            self.bbox_loss = _NWDProbIoUBboxLoss(reg_max, nwd_weight=nwd_weight).to(self.device)
+            head_layers = getattr(base_model, "model", None)
+            head_reg_max = int(getattr(head_layers[-1], "reg_max", 1) or 1) if head_layers else 1
+            self.bbox_loss = _NWDProbIoUBboxLoss(head_reg_max, nwd_weight=nwd_weight).to(self.device)
 
     def loss(self, preds: dict[str, torch.Tensor], batch: dict[str, torch.Tensor]):
         known = batch.get("known_classes")
@@ -196,11 +228,21 @@ class FolderMaskedOBBLoss(v8OBBLoss):
                 "Training batch has no known_classes tensor. Refusing to fall back to ordinary YOLO BCE, "
                 "which would train unknown classes as negatives."
             )
+        absent = batch.get("confirmed_absent_classes")
+        neg_weights = batch.get("negative_bce_weight")
         self._active_known_classes = known.to(device=self.device, dtype=torch.bool)
+        self._active_absent_classes = (
+            absent.to(device=self.device, dtype=torch.bool) if isinstance(absent, torch.Tensor) else None
+        )
+        self._active_negative_weights = (
+            neg_weights.to(device=self.device, dtype=torch.float32) if isinstance(neg_weights, torch.Tensor) else None
+        )
         try:
             return super().loss(preds, batch)
         finally:
             self._active_known_classes = None
+            self._active_absent_classes = None
+            self._active_negative_weights = None
 
 
 def _build_masked_obb_criterion(model: torch.nn.Module):
@@ -248,8 +290,18 @@ class _FolderMaskFormat(Format):
         known = labels.get("known_classes")
         if known is None:
             raise RuntimeError("A source image has no folder-level known_classes metadata")
+        absent = labels.get("confirmed_absent_classes")
+        neg_w_val = float(labels.get("negative_bce_weight", 1.0) or 1.0)
         labels = super().apply_instances(labels, params)
-        labels["known_classes"] = torch.as_tensor(np.asarray(known, dtype=np.bool_), dtype=torch.bool)
+        known_t = torch.as_tensor(np.asarray(known, dtype=np.bool_), dtype=torch.bool)
+        labels["known_classes"] = known_t
+        if absent is not None:
+            labels["confirmed_absent_classes"] = torch.as_tensor(
+                np.asarray(absent, dtype=np.bool_), dtype=torch.bool
+            )
+        else:
+            labels["confirmed_absent_classes"] = torch.zeros_like(known_t)
+        labels["negative_bce_weight"] = torch.tensor(neg_w_val, dtype=torch.float32)
         return labels
 
 
@@ -333,6 +385,8 @@ class FolderMaskYOLODataset(YOLODataset):
             raise RuntimeError(f"Cannot read valid supervision manifest {manifest_path}: {exc}") from exc
         self.image_groups = self.supervision_manifest["image_groups"]
         self.group_masks = self.supervision_manifest["group_masks"]
+        self.group_absent_masks = self.supervision_manifest.get("group_absent_masks") or {}
+        self.group_negative_weights = self.supervision_manifest.get("group_negative_weights") or {}
         self._current_group_id: str | None = None
         self._indices_by_group: dict[str, list[int]] = {}
         super().__init__(*args, **kwargs)
@@ -350,6 +404,7 @@ class FolderMaskYOLODataset(YOLODataset):
                 "Supervision manifest class count does not match the dataset YAML; re-scan and prepare the dataset."
             )
         masks_by_group: dict[str, np.ndarray] = {}
+        absent_by_group: dict[str, np.ndarray] = {}
         for label in labels:
             image_path = label.get("im_file")
             group_id = self.image_groups.get(_path_key(image_path))
@@ -371,7 +426,17 @@ class FolderMaskYOLODataset(YOLODataset):
                         raise RuntimeError(f"Invalid class index {index} in supervision group {group_id}")
                     mask[index] = True
                 masks_by_group[group_id] = mask
+            absent_mask = absent_by_group.get(group_id)
+            if absent_mask is None:
+                absent_mask = np.zeros(class_count, dtype=np.bool_)
+                for absent_idx in self.group_absent_masks.get(group_id) or []:
+                    idx_int = int(absent_idx)
+                    if 0 <= idx_int < class_count:
+                        absent_mask[idx_int] = True
+                absent_by_group[group_id] = absent_mask
             label["known_classes"] = mask.copy()
+            label["confirmed_absent_classes"] = absent_mask.copy()
+            label["negative_bce_weight"] = float(self.group_negative_weights.get(group_id, 1.0) or 1.0)
             label["supervision_group"] = group_id
         return labels
 
@@ -450,9 +515,10 @@ class FolderMaskYOLODataset(YOLODataset):
     @staticmethod
     def collate_fn(batch: list[dict]) -> dict:
         packed = YOLODataset.collate_fn(batch)
-        masks = packed.get("known_classes")
-        if not isinstance(masks, torch.Tensor):
-            packed["known_classes"] = torch.stack(list(masks), dim=0)
+        for mask_key in ("known_classes", "confirmed_absent_classes", "negative_bce_weight"):
+            masks = packed.get(mask_key)
+            if masks is not None and not isinstance(masks, torch.Tensor):
+                packed[mask_key] = torch.stack(list(masks), dim=0)
         return packed
 
 
@@ -488,6 +554,14 @@ class FolderMaskOBBTrainer(OBBTrainer):
 
     def get_dataloader(self, dataset_path: str, batch_size: int = 16, rank: int = 0, mode: str = "train"):
         """Use RAM-aware prefetching for training and validation without changing sample order or transforms."""
+        import os as _os
+        if _os.name == "nt":
+            try:
+                strategies = torch.multiprocessing.get_all_sharing_strategies()
+                if "file_system" in strategies:
+                    torch.multiprocessing.set_sharing_strategy("file_system")
+            except Exception:
+                pass
         loader = super().get_dataloader(dataset_path, batch_size=batch_size, rank=rank, mode=mode)
         prefetch_factor = configure_dataloader_prefetch(
             loader,
@@ -496,6 +570,9 @@ class FolderMaskOBBTrainer(OBBTrainer):
             # Both persistent loaders can retain queued batches during validation.
             shared_loader_count=2,
         )
+        if _os.name == "nt" and prefetch_factor is not None and prefetch_factor > 2:
+            prefetch_factor = 2
+            setattr(loader, "prefetch_factor", 2)
         if prefetch_factor is not None:
             LOGGER.info(
                 "%s DataLoader: workers=%d, RAM-aware prefetch_factor=%d per worker",
@@ -558,7 +635,13 @@ class FolderMaskOBBTrainer(OBBTrainer):
             )
         )
         opts = getattr(_TRAIN_MODEL_OPTIONS_LOCAL, "options", None) or {}
-        se_enabled = bool(opts.get("se_attention", False))
+        ckpt_obj = weights.get("model") if isinstance(weights, dict) else weights
+        ckpt_layers = getattr(ckpt_obj, "model", None) if ckpt_obj is not None else None
+        ckpt_has_se = bool(
+            (isinstance(getattr(ckpt_obj, "yaml", None), dict) and ckpt_obj.yaml.get("se_attention"))
+            or (ckpt_layers is not None and len(ckpt_layers) > 0 and hasattr(ckpt_layers[-1], "se_blocks"))
+        )
+        se_enabled = bool(opts.get("se_attention", False)) or ckpt_has_se
         if not se_enabled and isinstance(getattr(model, "yaml", None), dict):
             se_enabled = bool(model.yaml.get("se_attention", False))
         if se_enabled:
@@ -566,8 +649,16 @@ class FolderMaskOBBTrainer(OBBTrainer):
             attach_se_attention_to_nn_model(model)
         model._nwd_loss_weight = 0.25 if opts.get("nwd_loss", False) else 0.0
         model._incomplete_label_ignore = bool(opts.get("incomplete_label_ignore", False))
+        model._freeze_bn_stats = bool(opts.get("freeze_bn_stats", False))
         total_epochs = int(getattr(self.args, "epochs", 0) or 0)
-        model._incomplete_label_warmup_epochs = min(15, max(1, total_epochs // 4)) if total_epochs > 0 else 15
+        explicit_wu = opts.get("incomplete_label_warmup_epochs", None)
+        is_pretrained_finetune = bool(weights) or bool(getattr(self.args, "pretrained", False))
+        if explicit_wu is not None:
+            model._incomplete_label_warmup_epochs = max(0, int(explicit_wu))
+        elif is_pretrained_finetune:
+            model._incomplete_label_warmup_epochs = 0
+        else:
+            model._incomplete_label_warmup_epochs = min(15, max(1, total_epochs // 5)) if total_epochs > 0 else 15
         model._current_epoch = 0
         if weights:
             model.load(weights)
@@ -584,8 +675,14 @@ class FolderMaskOBBTrainer(OBBTrainer):
 
     def preprocess_batch(self, batch):
         if getattr(self, "model", None) is not None:
-            self.model._current_epoch = int(getattr(self, "epoch", 0) or 0)
+            cur_ep = int(getattr(self, "epoch", 0) or 0)
+            self.model._current_epoch = cur_ep
+            unwrap_model(self.model)._current_epoch = cur_ep
         batch = super().preprocess_batch(batch)
+        if getattr(unwrap_model(self.model), "_freeze_bn_stats", False):
+            for module in self.model.modules():
+                if isinstance(module, (nn.modules.batchnorm._BatchNorm, nn.SyncBatchNorm)) and module.training:
+                    module.eval()
         known = batch.get("known_classes")
         if known is None:
             raise RuntimeError("Training batch has no known_classes tensor")

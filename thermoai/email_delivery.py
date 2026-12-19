@@ -23,6 +23,8 @@ from .secret_store import SecretStore
 _EMAIL_SECRET_NAME = "email_credentials"
 _EMAIL_KEYS = (
     "SOLARPV_EMAIL_ENABLED",
+    "SOLARPV_EMAIL_AUTO",
+    "SOLARPV_EMAIL_FAILURE",
     "SOLARPV_EMAIL_PROVIDER",
     "SOLARPV_EMAIL_FROM",
     "SOLARPV_EMAIL_TO",
@@ -91,15 +93,38 @@ def enabled(home: Path | None = None) -> bool:
     return _cfg("SOLARPV_EMAIL_ENABLED", home, "0") == "1"
 
 
+def auto_enabled(home: Path | None = None) -> bool:
+    return _cfg("SOLARPV_EMAIL_AUTO", home, "0") == "1"
+
+
+def failure_notifications_enabled(home: Path | None = None) -> bool:
+    return _cfg("SOLARPV_EMAIL_FAILURE", home, "0") == "1"
+
+
+def _clean_header_token(value: str, label: str) -> str:
+    clean = str(value or "").strip()
+    if any(ch in clean for ch in ("\r", "\n", "\x00")):
+        raise ValueError(f"Invalid control character in email {label}")
+    return clean
+
+
 @contextmanager
 def connect(home: Path):
+    from .filesystem import is_link_or_reparse_point
     path = home / "email_outbox.sqlite3"
     reject_linked_path_components(home, path, label="Email outbox")
+    if is_link_or_reparse_point(path) or (path.exists() and not is_regular_nonsymlink_file(path)):
+        raise ValueError("Email outbox database must be a regular, non-linked file.")
     db = sqlite3.connect(path, timeout=10)
     db.execute("PRAGMA busy_timeout=10000")
     db.execute("PRAGMA journal_mode=WAL")
     db.execute("CREATE TABLE IF NOT EXISTS deliveries (id TEXT PRIMARY KEY, job_id TEXT NOT NULL, payload BLOB, state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_at REAL NOT NULL, error TEXT)")
     db.execute("CREATE INDEX IF NOT EXISTS idx_deliveries_due ON deliveries(state, next_at)")
+    if os.name != "nt":
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
     try:
         with db:
             yield db
@@ -136,6 +161,69 @@ def _resolve_result_image_zip(home: Path, result: dict[str, Any], project_id: st
     return None
 
 
+def _norm_asset_key(raw_path: Any) -> str:
+    text = str(raw_path or "").strip()
+    if not text:
+        return ""
+    try:
+        return os.path.normcase(str(Path(text).expanduser().resolve(strict=False)))
+    except (OSError, RuntimeError, ValueError):
+        return os.path.normcase(os.path.abspath(text))
+
+
+def _hydrate_compacted_email_assets(
+    assets: list[dict[str, Any]],
+    *,
+    result: dict[str, Any],
+    store: Any | None,
+    run_id: str | None,
+) -> list[dict[str, Any]]:
+    def _is_emailable_detection(det: Any) -> bool:
+        if not isinstance(det, dict):
+            return False
+        if det.get("excluded"):
+            return False
+        return str(det.get("review_status") or "").strip().casefold() != "rejected"
+
+    resolved_run_id = str(run_id or result.get("run_id") or "").strip()
+    if store is None or not resolved_run_id:
+        return [
+            {
+                **a,
+                "detections": [d for d in (a.get("detections") or []) if _is_emailable_detection(d)],
+            }
+            for a in assets
+        ]
+    db_rows = store.list_detections(resolved_run_id, include_retired=False, include_excluded=False)
+    by_asset: dict[str, list[dict[str, Any]]] = {}
+    for row in db_rows:
+        if str(row.get("review_status") or "").strip().casefold() == "rejected":
+            continue
+        p_geom = row.get("geometry") if isinstance(row.get("geometry"), dict) else {}
+        p_poly = p_geom.get("polygon") or row.get("polygon")
+        if not isinstance(p_poly, list) or len(p_poly) < 3:
+            continue
+        akey = _norm_asset_key(row.get("asset_path"))
+        by_asset.setdefault(akey, []).append({
+            **row,
+            "class_index": int(row.get("model_index", row.get("class_index", 0))),
+            "polygon": p_poly,
+            "excluded": False,
+        })
+    hydrated: list[dict[str, Any]] = []
+    for asset in assets:
+        acopy = dict(asset)
+        akey = _norm_asset_key(acopy.get("asset_path") or acopy.get("path"))
+        if akey in by_asset:
+            acopy["detections"] = by_asset[akey]
+        elif len(assets) == 1 and len(by_asset) == 1:
+            acopy["detections"] = next(iter(by_asset.values()))
+        else:
+            acopy["detections"] = []
+        hydrated.append(acopy)
+    return hydrated
+
+
 def enqueue(
     home: Path,
     job_id: str,
@@ -143,14 +231,23 @@ def enqueue(
     *,
     manual: bool = False,
     project_id: str | None = None,
+    store: Any | None = None,
+    run_id: str | None = None,
 ) -> str:
     from .export import build_inference_geojson
     primary = [a for a in result.get("assets", []) if not a.get("detail_only")]
     assets = [a for a in primary if a.get("coordinate_space") == "georeferenced"]
     limit = min(20, max(1, int(os.getenv("SOLARPV_EMAIL_MAX_MIB", "10")))) * 1024 * 1024
     if assets and len(assets) == len(primary) and not result.get("error") and not any(a.get("error") or a.get("failed_tile_count") for a in primary):
-        collection = build_inference_geojson(assets)
-        expected = sum(len(a.get("detections") or []) for a in assets)
+        hydrated_assets = _hydrate_compacted_email_assets(assets, result=result, store=store, run_id=run_id)
+        collection = build_inference_geojson(hydrated_assets)
+        expected = sum(
+            sum(
+                1 for d in (a.get("detections") or [])
+                if isinstance(d, dict) and not d.get("excluded") and str(d.get("review_status") or "").strip().casefold() != "rejected"
+            )
+            for a in hydrated_assets
+        )
         if collection.get("type") != "FeatureCollection" or len(collection.get("features", [])) != expected:
             raise ValueError("GeoJSON feature count does not match inference detections.")
         payload = json.dumps(collection, allow_nan=False, ensure_ascii=False).encode("utf-8")
@@ -185,7 +282,7 @@ def provider(home: Path | None = None) -> str:
 
 
 def recipients(name: str, home: Path | None = None) -> list[str]:
-    return list(dict.fromkeys(x.strip() for x in _cfg(name, home, "").split(",") if x.strip()))
+    return list(dict.fromkeys(x.strip() for x in _cfg(name, home, "").replace(";", ",").split(",") if x.strip()))
 
 
 def configured(home: Path | None = None) -> bool:
@@ -193,7 +290,7 @@ def configured(home: Path | None = None) -> bool:
     return bool(recipients("SOLARPV_EMAIL_TO", home) and (
         (_cfg("SOLARPV_EMAIL_FROM", home) and _cfg("SOLARPV_EMAIL_API_KEY", home))
         if mode == "sendgrid" else
-        (mode in {"gmail", "smtp", "outlook"} and _cfg("SOLARPV_SMTP_USER", home)
+        (mode in {"gmail", "smtp", "outlook", "m365"} and _cfg("SOLARPV_SMTP_USER", home)
          and (_cfg("SOLARPV_SMTP_PASSWORD", home) or (mode == "gmail" and gmail_oauth_configured(home)))
          and (mode != "smtp" or _cfg("SOLARPV_SMTP_HOST", home)))))
 
@@ -315,7 +412,7 @@ def send(payload: bytes | None, job_id: str, key: str, *, home: Path | None = No
         return val if val not in (None, "") else default
 
     mode = _local_cfg("SOLARPV_EMAIL_PROVIDER", "gmail").strip().lower()
-    if mode not in {"smtp", "gmail", "outlook", "sendgrid"}:
+    if mode not in {"smtp", "gmail", "outlook", "m365", "sendgrid"}:
         raise ValueError("Email provider is not configured")
     to_raw = _local_cfg("SOLARPV_EMAIL_TO")
     to = list(dict.fromkeys(item.strip() for item in to_raw.replace(";", ",").split(",") if item.strip()))
@@ -332,11 +429,14 @@ def send(payload: bytes | None, job_id: str, key: str, *, home: Path | None = No
     elif mode == "smtp" and not _local_cfg("SOLARPV_SMTP_HOST"):
         raise ValueError("Email provider is not configured")
 
-    sender = _local_cfg("SOLARPV_EMAIL_FROM") or _local_cfg("SOLARPV_SMTP_USER")
-    cc = [item.strip() for item in _local_cfg("SOLARPV_EMAIL_CC").replace(";", ",").split(",") if item.strip()]
-    bcc = [item.strip() for item in _local_cfg("SOLARPV_EMAIL_BCC").replace(";", ",").split(",") if item.strip()]
+    sender = _clean_header_token(_local_cfg("SOLARPV_EMAIL_FROM") or _local_cfg("SOLARPV_SMTP_USER"), "sender")
+    to = [_clean_header_token(addr, "recipient") for addr in to]
+    cc = [_clean_header_token(item.strip(), "cc") for item in _local_cfg("SOLARPV_EMAIL_CC").replace(";", ",").split(",") if item.strip()]
+    bcc = [_clean_header_token(item.strip(), "bcc") for item in _local_cfg("SOLARPV_EMAIL_BCC").replace(";", ",").split(",") if item.strip()]
+    safe_job_id = _clean_header_token(job_id, "job_id")
+    safe_key = _clean_header_token(key, "delivery_id")
     subject = "SolarPV inference failed" if payload == b"" else ("SolarPV detection result" if payload is not None else "SolarPV test email")
-    body = f"SolarPV job: {job_id}. " + ("Inference failed. Inspect job status in SolarPV." if payload == b"" else "Automated detections require review.")
+    body = f"SolarPV job: {safe_job_id}. " + ("Inference failed. Inspect job status in SolarPV." if payload == b"" else "Automated detections require review.")
     if mode == "sendgrid":
         personal = {"to": [{"email": x} for x in to]}
         for field, addresses in (("cc", cc), ("bcc", bcc)):
@@ -369,8 +469,11 @@ def send(payload: bytes | None, job_id: str, key: str, *, home: Path | None = No
         except OSError as exc:
             raise UncertainDeliveryError("Provider outcome unknown") from exc
         return
-    host = {"gmail": "smtp.gmail.com", "outlook": "smtp.office365.com"}.get(mode) or _local_cfg("SOLARPV_SMTP_HOST")
-    port = int(_local_cfg("SOLARPV_SMTP_PORT", "465" if mode == "gmail" else "587"))
+    host = _clean_header_token({"gmail": "smtp.gmail.com", "outlook": "smtp.office365.com", "m365": "smtp.office365.com"}.get(mode) or _local_cfg("SOLARPV_SMTP_HOST"), "smtp_host")
+    try:
+        port = int(_local_cfg("SOLARPV_SMTP_PORT", "465" if mode == "gmail" else "587"))
+    except ValueError as exc:
+        raise ValueError("SMTP requires TLS and a valid integer port") from exc
     security = _local_cfg("SOLARPV_SMTP_SECURITY", "ssl" if port == 465 else "starttls").lower()
     if security not in {"ssl", "starttls"} or not 1 <= port <= 65535:
         raise ValueError("SMTP requires TLS and a valid port")
@@ -378,7 +481,7 @@ def send(payload: bytes | None, job_id: str, key: str, *, home: Path | None = No
     msg["From"], msg["To"], msg["Subject"] = sender, ", ".join(to), subject
     if cc:
         msg["Cc"] = ", ".join(cc)
-    msg["Message-ID"] = f"<{key}@solarpv.local>"
+    msg["Message-ID"] = f"<{safe_key}@solarpv.local>"
     msg.set_content(body)
     if payload:
         is_zip = payload[:4] == b"PK\x03\x04"

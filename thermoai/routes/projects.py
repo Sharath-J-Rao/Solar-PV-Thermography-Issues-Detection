@@ -3,10 +3,31 @@ from __future__ import annotations
 
 import csv
 import io
+import re
 from typing import Any, Literal
 
-from fastapi import APIRouter, HTTPException, Query
-from fastapi.responses import Response
+try:
+    from fastapi import APIRouter, HTTPException, Query
+    from fastapi.responses import Response
+except ImportError:  # pragma: no cover - headless test fallback
+    APIRouter = Any  # type: ignore[misc,assignment]
+    Response = Any  # type: ignore[misc,assignment]
+    def Query(default: Any = None, **_kw: Any) -> Any:  # type: ignore[no-redef]
+        return default
+    class HTTPException(Exception):  # type: ignore[no-redef]
+        def __init__(self, status_code: int, detail: str = "") -> None:
+            super().__init__(detail)
+            self.status_code = status_code
+            self.detail = detail
+
+
+def _safe_csv_cell(value: Any) -> Any:
+    """Neutralize spreadsheet formula execution on untrusted string fields while keeping typed numbers intact."""
+    if not isinstance(value, str):
+        return value
+    if value.startswith(("\t", "\r", "\n")) or value.lstrip().startswith(("=", "+", "-", "@")):
+        return "'" + value
+    return value
 
 from ..schemas import CreateProjectRequest, CreateRunRequest
 from ..store import StoreError
@@ -17,7 +38,23 @@ def build_router(store: Any) -> APIRouter:
 
     @router.get("/api/v1/projects")
     def list_projects() -> list[dict[str, Any]]:
-        return store.list_projects()
+        projects = store.list_projects()
+        enriched: list[dict[str, Any]] = []
+        for proj in projects:
+            item = dict(proj)
+            try:
+                jobs = store.list_project_records(str(proj["id"]), "jobs")
+                done_inf = [
+                    j for j in jobs
+                    if isinstance(j, dict) and j.get("kind") == "inference" and j.get("status") == "completed"
+                ]
+                if done_inf:
+                    done_inf.sort(key=lambda j: str(j.get("updated_at") or j.get("created_at") or ""), reverse=True)
+                    item["latest_inference_job_id"] = str(done_inf[0].get("id") or done_inf[0].get("job_id") or "") or None
+            except Exception:
+                item["latest_inference_job_id"] = None
+            enriched.append(item)
+        return enriched
 
     @router.post("/api/v1/projects", status_code=201)
     def create_project(request: CreateProjectRequest) -> dict[str, Any]:
@@ -75,22 +112,23 @@ def build_router(store: Any) -> APIRouter:
         except StoreError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+        safe_pid = re.sub(r"[^A-Za-z0-9._-]+", "_", str(project_id)).strip("._")[:80] or "project"
         if format == "csv":
-            buf = io.StringIO()
+            buf = io.StringIO(newline="")
             writer = csv.writer(buf)
             writer.writerow(["run_id", "mode", "status", "created_at", "detection_count"])
             for run in runs:
                 writer.writerow([
-                    run.get("id", ""),
-                    run.get("mode", ""),
-                    run.get("status", ""),
-                    run.get("created_at", ""),
-                    run.get("detection_count", 0),
+                    _safe_csv_cell(run.get("id", "")),
+                    _safe_csv_cell(run.get("mode", "")),
+                    _safe_csv_cell(run.get("status", "")),
+                    _safe_csv_cell(run.get("created_at", "")),
+                    int(run.get("detection_count", 0) or 0),
                 ])
             return Response(
                 content=buf.getvalue(),
                 media_type="text/csv; charset=utf-8",
-                headers={"Content-Disposition": f'attachment; filename="project-{project_id}-report.csv"'},
+                headers={"Content-Disposition": f'attachment; filename="project-{safe_pid}-report.csv"'},
             )
 
         import json
@@ -98,7 +136,7 @@ def build_router(store: Any) -> APIRouter:
         return Response(
             content=json.dumps(payload, indent=2),
             media_type="application/json",
-            headers={"Content-Disposition": f'attachment; filename="project-{project_id}-report.json"'},
+            headers={"Content-Disposition": f'attachment; filename="project-{safe_pid}-report.json"'},
         )
 
     @router.post("/api/v1/projects/{project_id}/runs", status_code=202)

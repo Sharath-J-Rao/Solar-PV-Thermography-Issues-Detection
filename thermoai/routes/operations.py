@@ -1,6 +1,8 @@
 """Small operations router for liveness, readiness and request metrics."""
 from __future__ import annotations
 
+from contextlib import closing
+
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Response
@@ -43,7 +45,7 @@ def build_router(*, state: Any, store: Any, version: str, deploy_mode: str,
     @router.get("/readyz")
     def readyz() -> dict[str, Any]:
         try:
-            with store.connect() as connection:
+            with closing(store.connect()) as connection:
                 connection.execute("SELECT 1").fetchone()
             try:
                 import onnxruntime as ort

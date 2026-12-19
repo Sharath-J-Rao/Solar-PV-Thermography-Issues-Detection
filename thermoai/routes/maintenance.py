@@ -42,10 +42,12 @@ def build_router(*, store: SQLiteStore, app_home: Path, backup_lock: Any, versio
         # A restore while workers are active could replace their durable job database.
         with closing(store.connect()) as connection, connection:
             active_jobs = connection.execute(
-                "SELECT COUNT(*) FROM jobs WHERE status IN ('queued','running','cancelling') OR CASE WHEN json_valid(progress_json) THEN json_extract(progress_json, '$.phase') = 'cancelling' ELSE 0 END"
+                "SELECT COUNT(*) FROM jobs WHERE status IN ('queued','preparing','running','paused','cancelling') "
+                "OR lower(COALESCE(phase, '')) IN ('cancelling','pause_requested','paused','preparing') "
+                "OR CASE WHEN json_valid(progress_json) THEN json_extract(progress_json, '$.phase') = 'cancelling' ELSE 0 END"
             ).fetchone()[0]
             active_runs = connection.execute(
-                "SELECT COUNT(*) FROM runs WHERE status IN ('queued','running')"
+                "SELECT COUNT(*) FROM runs WHERE status IN ('queued','preparing','running','paused')"
             ).fetchone()[0]
 
         if active_jobs or active_runs:
@@ -75,10 +77,12 @@ def build_router(*, store: SQLiteStore, app_home: Path, backup_lock: Any, versio
                 # final active-job check until restore finishes; this closes the queue/restore race.
                 with closing(store.connect()) as connection, connection:
                     active_jobs = connection.execute(
-                        "SELECT COUNT(*) FROM jobs WHERE status IN ('queued','running','cancelling') OR CASE WHEN json_valid(progress_json) THEN json_extract(progress_json, '$.phase') = 'cancelling' ELSE 0 END"
+                        "SELECT COUNT(*) FROM jobs WHERE status IN ('queued','preparing','running','paused','cancelling') "
+                        "OR lower(COALESCE(phase, '')) IN ('cancelling','pause_requested','paused','preparing') "
+                        "OR CASE WHEN json_valid(progress_json) THEN json_extract(progress_json, '$.phase') = 'cancelling' ELSE 0 END"
                     ).fetchone()[0]
                     active_runs = connection.execute(
-                        "SELECT COUNT(*) FROM runs WHERE status IN ('queued','running')"
+                        "SELECT COUNT(*) FROM runs WHERE status IN ('queued','preparing','running','paused')"
                     ).fetchone()[0]
 
                 if active_jobs or active_runs:

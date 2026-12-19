@@ -6,6 +6,7 @@ Opening a dataset is read-only. Explicit label edits retain the existing backup 
 from __future__ import annotations
 
 import math
+import os
 import shutil
 import threading
 from datetime import datetime
@@ -13,12 +14,14 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query, Response
+from typing import TYPE_CHECKING
+if TYPE_CHECKING:
+    from fastapi import APIRouter
 from pydantic import BaseModel, Field
 
 from .filesystem import PathBoundaryError, resolve_within_root
 
-IMG_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
+IMG_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff", ".btf"}
 BACKUP_DIR = "_label_backups"
 _SESSION_TS = datetime.now().strftime("%Y%m%d_%H%M%S")
 _backed_up: set[tuple[str, str]] = set()
@@ -55,17 +58,73 @@ def parse_label_text(text: str, nc: int | None = None) -> tuple[list[dict[str, A
             continue
         pts = [[vals[i], vals[i + 1]] for i in range(0, 8, 2)]
         area = 0.5 * abs(sum(pts[k][0] * pts[(k + 1) % 4][1] - pts[(k + 1) % 4][0] * pts[k][1] for k in range(4)))
-        if area <= 0.0:
+        if area <= 0.0 or len({(p[0], p[1]) for p in pts}) != 4:
             errors.append(f"Line {n}: degenerate box (zero area)")
             continue
+        turns = [
+            (pts[(k + 1) % 4][0] - pts[k][0]) * (pts[(k + 2) % 4][1] - pts[(k + 1) % 4][1])
+            - (pts[(k + 1) % 4][1] - pts[k][1]) * (pts[(k + 2) % 4][0] - pts[(k + 1) % 4][0])
+            for k in range(4)
+        ]
+        if not (all(t > 1e-12 for t in turns) or all(t < -1e-12 for t in turns)):
+            from shapely.geometry import Polygon as _Poly
+            if not _Poly(pts).is_valid:
+                errors.append(f"Line {n}: self-intersecting or invalid polygon corners")
+                continue
         boxes.append({"line": n, "cls": cls, "points": pts})
     return boxes, errors
+
+
+def _parse_simple_data_yaml_fallback(raw_text: str) -> dict[str, Any]:
+    """Minimal pure-Python `nc` + `names` reader when PyYAML is not installed."""
+    import json
+    import re
+
+    out: dict[str, Any] = {}
+    names_map: dict[int, str] = {}
+    names_list: list[str] = []
+    in_names = False
+    for raw_line in raw_text.splitlines():
+        stripped = raw_line.split("#", 1)[0].rstrip()
+        if not stripped.strip():
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        s = stripped.strip()
+        if indent == 0:
+            in_names = False
+            if s.startswith("nc:"):
+                val_s = s.split(":", 1)[1].strip()
+                if val_s.isdigit():
+                    out["nc"] = int(val_s)
+            elif s.startswith("names:"):
+                rest = s.split(":", 1)[1].strip()
+                if rest.startswith("[") and rest.endswith("]"):
+                    try:
+                        out["names"] = [str(v) for v in json.loads(rest.replace("'", '"'))]
+                    except Exception:
+                        out["names"] = [p.strip().strip("'").strip('"') for p in rest[1:-1].split(",") if p.strip()]
+                else:
+                    in_names = True
+        elif in_names:
+            m_kv = re.match(r"^(\d+)\s*:\s*(.+)$", s)
+            if m_kv:
+                idx_k = int(m_kv.group(1))
+                v_raw = m_kv.group(2).strip().strip("'").strip('"')
+                names_map[idx_k] = v_raw
+            elif s.startswith("- "):
+                v_raw = s[2:].strip().strip("'").strip('"')
+                names_list.append(v_raw)
+    if "names" not in out:
+        if names_map:
+            out["names"] = names_map
+        elif names_list:
+            out["names"] = names_list
+    return out
 
 
 def _read_class_labels(root: Path) -> tuple[dict[int, str], dict[int, str], dict[int, str]]:
     """Resolve every YOLO index directly from config/classes.json; ignore all legacy sidecars."""
     from .config import DEFAULT_CLASSES_PATH, load_class_map
-    import yaml
 
     try:
         class_map = load_class_map(DEFAULT_CLASSES_PATH)
@@ -83,7 +142,12 @@ def _read_class_labels(root: Path) -> tuple[dict[int, str], dict[int, str], dict
         if not yaml_path.is_file():
             continue
         try:
-            data = yaml.safe_load(yaml_path.read_text(encoding="utf-8-sig")) or {}
+            raw_yaml_text = yaml_path.read_text(encoding="utf-8-sig")
+            try:
+                import yaml
+                data = yaml.safe_load(raw_yaml_text) or {}
+            except ImportError:
+                data = _parse_simple_data_yaml_fallback(raw_yaml_text)
             raw_names = data.get("names")
             if isinstance(raw_names, dict):
                 parsed_names = [str(value) for _, value in sorted(raw_names.items(), key=lambda pair: int(pair[0]))]
@@ -191,7 +255,171 @@ class SaveRequest(BaseModel):
     text: str = Field(max_length=2_000_000)
 
 
-def build_router(*, allowed_root: str | Path | None = None) -> APIRouter:
+
+
+def audit_dataset_labels_for_ground(
+    root_path: str | Path,
+    *,
+    max_images: int = 30,
+    use_vlm: bool = True,
+    allowed_root: Path | None = None,
+) -> dict[str, Any]:
+    """Check YOLO-OBB labels in a dataset folder for boxes erroneously covering bare ground, inter-row aisles, or out-of-panel soil."""
+    import base64
+    import numpy as np
+    from PIL import Image, ImageDraw
+    from .ai_provider import chat, configured_providers, configured_vlm_only_providers
+
+    raw_r = Path(root_path).expanduser()
+    if allowed_root is not None:
+        from .filesystem import reject_linked_path_components, resolve_within_root
+        reject_linked_path_components(allowed_root, raw_r, label="Label audit root")
+        r = resolve_within_root(allowed_root, raw_r, label="Label audit root", must_exist=True)
+    else:
+        r = raw_r.resolve(strict=True)
+    if not r.is_dir():
+        raise LabelError(f"Dataset root is not a directory: {root_path}")
+
+    pairs = scan_dataset(r)
+    try:
+        names, display_names, _ = _read_class_labels(r)
+    except Exception:
+        from .config import canonical_class_entries
+        _entries = canonical_class_entries()
+        names = {int(c["model_index"]): str(c["name"]) for c in _entries}
+        display_names = {int(c["model_index"]): str(c["display_name"]) for c in _entries}
+    vlm_ready = bool(use_vlm and (configured_vlm_only_providers() or configured_providers()))
+    vlm_target = "vlm_strict" if configured_vlm_only_providers() else "copilot"
+
+    flagged: list[dict[str, Any]] = []
+    checked_images = 0
+    checked_boxes = 0
+    vlm_checked = 0
+
+    for img_p, lbl_p in pairs:
+        if checked_images >= max(1, min(200, int(max_images))):
+            break
+        if not lbl_p.is_file():
+            continue
+        raw_txt = lbl_p.read_text(encoding="utf-8", errors="replace")
+        boxes, _ = parse_label_text(raw_txt, None)
+        if not boxes:
+            continue
+        checked_images += 1
+        rel_img = img_p.relative_to(r).as_posix()
+        try:
+            with Image.open(img_p) as im_src:
+                rgb = im_src.convert("RGB")
+                W, H = rgb.size
+                gray = np.asarray(rgb.convert("L"), dtype=np.float32)
+        except Exception:
+            continue
+
+        frame_p15 = float(np.percentile(gray, 15.0))
+        frame_p85 = float(np.percentile(gray, 85.0))
+        frame_span = max(1.0, frame_p85 - frame_p15)
+
+        for b_idx, b in enumerate(boxes):
+            checked_boxes += 1
+            cls_id = int(b["cls"])
+            cls_name = display_names.get(cls_id) or names.get(cls_id) or f"class_{cls_id}"
+            pts_px = [(float(pt[0]) * W, float(pt[1]) * H) for pt in b["points"]]
+            xs = [p[0] for p in pts_px]
+            ys = [p[1] for p in pts_px]
+            x0, x1 = max(0, int(math.floor(min(xs)))), min(W, int(math.ceil(max(xs))))
+            y0, y1 = max(0, int(math.floor(min(ys)))), min(H, int(math.ceil(max(ys))))
+            if x1 - x0 < 3 or y1 - y0 < 3:
+                flagged.append({
+                    "image": rel_img, "box_index": b_idx + 1, "class_name": cls_name,
+                    "verdict": "degenerate_box", "source": "geometry",
+                    "reason": "Box is < 3 px wide/tall or collapsed on image edge.",
+                })
+                continue
+
+            patch = gray[y0:y1, x0:x1]
+            # Check inter-row dark corridor / high bimodal ground-to-panel transition inside a single-module box
+            dark_frac = float(np.mean(patch <= (frame_p15 + 0.12 * frame_span)))
+            bright_soil_frac = float(np.mean(patch >= (frame_p85 + 0.10 * frame_span)))
+            patch_std = float(np.std(patch))
+            is_spanning_cls = cls_id in {0, 5, 6, 10, 12, 13, 20, 33, 34}
+            heuristic_suspect = (not is_spanning_cls) and (dark_frac >= 0.34 or (patch_std / frame_span) >= 0.42)
+
+            if vlm_ready and vlm_checked < 24 and (heuristic_suspect or checked_boxes <= 12):
+                vlm_checked += 1
+                pad_x = max(24, int((x1 - x0) * 0.45))
+                pad_y = max(24, int((y1 - y0) * 0.45))
+                cx0, cy0 = max(0, x0 - pad_x), max(0, y0 - pad_y)
+                cx1, cy1 = min(W, x1 + pad_x), min(H, y1 + pad_y)
+                crop_im = rgb.crop((cx0, cy0, cx1, cy1)).copy()
+                cdraw = ImageDraw.Draw(crop_im)
+                loc_pts = [(px - cx0, py - cy0) for px, py in pts_px]
+                cdraw.line(loc_pts + [loc_pts[0]], fill=(34, 211, 238), width=2)
+                buf = BytesIO()
+                crop_im.save(buf, format="JPEG", quality=88)
+                uri = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+                try:
+                    resp = chat(
+                        [
+                            {
+                                "role": "system",
+                                "content": (
+                                    "You audit YOLO-OBB solar PV thermography labels. Inspect the cyan polygon on the thermal crop. "
+                                    "Determine if the polygon erroneously covers bare ground, inter-row dirt/soil aisles, or roads outside the solar module boundary. "
+                                    'Reply with strict JSON only: {"covers_ground": true|false, "reason": "<concise 1-sentence explanation>"}'
+                                ),
+                            },
+                            {
+                                "role": "user",
+                                "content": [
+                                    {"type": "text", "text": f"File: {rel_img}, Box #{b_idx + 1}, Label: {cls_name}. Does this cyan label box cover bare ground/soil outside the PV panel?"},
+                                    {"type": "image_url", "image_url": {"url": uri}},
+                                ],
+                            },
+                        ],
+                        tools=None,
+                        max_tokens=180,
+                        temperature=0.0,
+                        target=vlm_target,
+                    )
+                    raw_content = str(resp.get("content") or "").strip()
+                    m_j = re.search(r"\{.*\}", raw_content, flags=re.S)
+                    parsed_j = json.loads(m_j.group(0)) if m_j else {}
+                    if bool(parsed_j.get("covers_ground")):
+                        flagged.append({
+                            "image": rel_img,
+                            "box_index": b_idx + 1,
+                            "class_name": cls_name,
+                            "verdict": "ground_overlap",
+                            "source": f"vlm ({resp.get('model') or vlm_target})",
+                            "reason": str(parsed_j.get("reason") or "VLM detected polygon extending onto bare ground / inter-row aisle."),
+                        })
+                        continue
+                except Exception:
+                    pass
+
+            if heuristic_suspect:
+                flagged.append({
+                    "image": rel_img,
+                    "box_index": b_idx + 1,
+                    "class_name": cls_name,
+                    "verdict": "suspected_ground_or_gap_overlap",
+                    "source": "thermal_boundary_check",
+                    "reason": f"Box spans {dark_frac:.0%} inter-row/background pixels (high boundary contrast std={patch_std:.1f}). Verify tight module fit.",
+                })
+
+    return {
+        "root": str(r),
+        "total_dataset_images": len(pairs),
+        "checked_images": checked_images,
+        "checked_boxes": checked_boxes,
+        "vlm_crops_inspected": vlm_checked,
+        "vlm_used": vlm_checked > 0,
+        "flagged_count": len(flagged),
+        "flagged": flagged,
+    }
+
+def build_router(*, allowed_root: str | Path | None = None) -> "APIRouter":
+    from fastapi import APIRouter, HTTPException, Query, Response
     """Build Label Inspector routes; hosted deployments may enforce a fixed data-root jail."""
     router = APIRouter(prefix="/api/v1/labels")
     boundary = Path(allowed_root).expanduser().resolve(strict=True) if allowed_root is not None else None
@@ -206,8 +434,7 @@ def build_router(*, allowed_root: str | Path | None = None) -> APIRouter:
     def open_dataset(req: OpenRequest) -> dict[str, Any]:
         try:
             root, _ = safe(req.root, ".")
-            names = _read_names(root)
-            display_names = _read_display_names(root, names)
+            names, display_names, colors = _read_class_labels(root)
             nc = len(names) or None
             # Inspect invalid labels without modifying any source files.
             pairs = scan_dataset(root)
@@ -221,7 +448,6 @@ def build_router(*, allowed_root: str | Path | None = None) -> APIRouter:
                     n_box, bad = len(boxes), bool(errs)
                 items.append({"i": i, "image": img.relative_to(root).as_posix(), "has_label": lab.is_file(),
                               "boxes": n_box, "invalid": bad})
-            colors = _read_colors(root)
             return {"root": str(root), "count": len(items), "names": {str(k): v for k, v in names.items()},
                     "display_names": {str(k): v for k, v in display_names.items()},
                     "colors": {str(k): v for k, v in colors.items()}, "items": items,
@@ -262,12 +488,12 @@ def build_router(*, allowed_root: str | Path | None = None) -> APIRouter:
         try:
             r, p = safe(root, rel)
             lab = _safe_label_path(r, p)
-            names = _read_names(r)
+            names, display_names, _ = _read_class_labels(r)
             text = lab.read_text(encoding="utf-8", errors="replace") if lab.is_file() else ""
             boxes, errors = parse_label_text(text, len(names) or None)
             return {"image": rel, "label_path": lab.relative_to(r).as_posix(), "exists": lab.is_file(),
                     "text": text, "boxes": boxes, "errors": errors,
-                    "display_names": {str(k): v for k, v in _read_display_names(r, names).items()}}
+                    "display_names": {str(k): v for k, v in display_names.items()}}
         except LabelError as exc:
             raise fail(exc) from exc
 
@@ -297,28 +523,85 @@ def build_router(*, allowed_root: str | Path | None = None) -> APIRouter:
 
             if not boxes:
                 # An intentionally cleared annotation is not a background training example.
-                # Remove the image, its label and associated georeferencing sidecars.
+                # Back up the image and sidecars first, then remove the image, label and sidecars.
+                backup_root = _ensure_within_root(r, r / BACKUP_DIR, label="Label backup path")
+                image_rel = p.relative_to(r).as_posix()
+                image_backup_dest = backup_root / _SESSION_TS / p.relative_to(r)
+                _ensure_within_root(r, image_backup_dest.parent, label="Image backup destination")
+                image_backup_dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(p, image_backup_dest)
+                image_backup = image_backup_dest.relative_to(r).as_posix()
+
+                candidate_sidecars: list[Path] = [
+                    p.with_name(p.name + ".aux.xml"),
+                    *(p.with_suffix(suffix) for suffix in (".pgw", ".wld", ".prj", ".tfw", ".jgw", ".aux.xml")),
+                ]
+                seen_sidecars: set[Path] = set()
+                removed_sidecars: list[str] = []
+                for sidecar in candidate_sidecars:
+                    if sidecar in seen_sidecars or sidecar == p or not sidecar.is_file() or sidecar.is_symlink():
+                        continue
+                    seen_sidecars.add(sidecar)
+                    _ensure_within_root(r, sidecar, label="Sidecar path")
+                    sc_backup = backup_root / _SESSION_TS / sidecar.relative_to(r)
+                    _ensure_within_root(r, sc_backup.parent, label="Sidecar backup destination")
+                    sc_backup.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(sidecar, sc_backup)
+                    sidecar.unlink()
+                    removed_sidecars.append(sidecar.relative_to(r).as_posix())
+
                 lab_removed = lab.is_file()
                 if lab_removed:
                     lab.unlink()
-                image_rel = p.relative_to(r).as_posix()
                 p.unlink()
-                removed_sidecars = []
-                for suffix in (".pgw", ".wld", ".prj", ".tfw", ".jgw", ".aux.xml"):
-                    sidecar = p.with_suffix(suffix)
-                    if sidecar.is_file():
-                        sidecar.unlink()
-                        removed_sidecars.append(sidecar.relative_to(r).as_posix())
                 return {"saved": True, "deleted": True, "deleted_image": image_rel,
+                        "image_backup": image_backup,
                         "label_path": lab.relative_to(r).as_posix(), "label_removed": lab_removed,
                         "boxes": 0, "backup": backup, "deleted_sidecars": removed_sidecars}
 
             lab.parent.mkdir(parents=True, exist_ok=True)
             body = "\n".join(f"{b['cls']} " + " ".join(f"{c:.6f}" for pt in b["points"] for c in pt) for b in boxes)
-            lab.write_text(body + "\n", encoding="utf-8")
+            tmp_lab = lab.with_name(f".{lab.name}.{os.getpid()}.tmp")
+            try:
+                tmp_lab.write_text(body + "\n", encoding="utf-8")
+                os.replace(tmp_lab, lab)
+            finally:
+                tmp_lab.unlink(missing_ok=True)
             return {"saved": True, "deleted": False, "label_path": lab.relative_to(r).as_posix(),
                     "boxes": len(boxes), "backup": backup}
         except LabelError as exc:
+            raise fail(exc) from exc
+
+
+    @router.post("/audit-ground")
+    def audit_ground_labels(payload: dict[str, Any]) -> dict[str, Any]:
+        raw_root = str((payload or {}).get("root") or "").strip()
+        if not raw_root:
+            raise HTTPException(status_code=422, detail="Provide a dataset root folder path first.")
+        max_imgs = int((payload or {}).get("max_images") or 30)
+        use_vlm = bool((payload or {}).get("use_vlm", True))
+        try:
+            return audit_dataset_labels_for_ground(raw_root, max_images=max_imgs, use_vlm=use_vlm, allowed_root=boundary)
+        except LabelError as exc:
+            raise fail(exc) from exc
+        except Exception as exc:
+            raise fail(exc) from exc
+
+    @router.post("/cleanup-bounds")
+    def cleanup_out_of_bounds(payload: dict[str, Any]) -> dict[str, Any]:
+        from .label_cleanup import clean_out_of_bounds_pairs
+        raw_root = str((payload or {}).get("root") or "").strip()
+        if not raw_root:
+            raise HTTPException(status_code=422, detail="Provide a dataset root folder path first.")
+        try:
+            r_dir = Path(raw_root).expanduser().resolve(strict=True)
+            if boundary is not None:
+                from .filesystem import resolve_within_root
+                r_dir = resolve_within_root(boundary, r_dir, label="Label cleanup root", must_exist=True)
+            pairs = scan_dataset(r_dir)
+            yaml_p = r_dir / "data.yaml"
+            return clean_out_of_bounds_pairs(r_dir, pairs, yaml_path=yaml_p if yaml_p.is_file() else None)
+        except Exception as exc:
             raise fail(exc) from exc
 
     return router

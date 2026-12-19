@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "drone-thermoai-engine"
-version = "2.9.5"
+version = "2.9.63"
 description = "Solar PV Thermography Detection App with full QC taxonomy"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -47,7 +47,7 @@ quality = ["ruff>=0.11,<1", "mypy>=1.15,<2"]
 include = ["thermoai*"]
 
 [tool.setuptools.package-data]
-thermoai = ["web/*.html"]
+thermoai = ["web/*.html", "dji_thermal_sdk/*", "dji_thermal_sdk/windows/release_x64/*", "dji_thermal_sdk/linux/release_x64/*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

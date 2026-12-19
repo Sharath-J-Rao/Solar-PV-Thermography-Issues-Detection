@@ -3,12 +3,68 @@ from pathlib import Path
 from typing import Any, Callable
 import logging
 
-from fastapi import APIRouter, HTTPException
+try:
+    from fastapi import APIRouter, HTTPException
+except ImportError:  # pragma: no cover - headless test fallback
+    APIRouter = Any  # type: ignore[misc,assignment]
+    class HTTPException(Exception):  # type: ignore[no-redef]
+        def __init__(self, status_code: int, detail: str = "") -> None:
+            super().__init__(detail)
+            self.status_code = status_code
+            self.detail = detail
+
+from ..filesystem import (
+    PathBoundaryError,
+    is_link_or_reparse_point,
+    is_real_directory,
+    is_regular_nonsymlink_file,
+    reject_linked_path_components,
+    resolve_within_root,
+)
 from ..schemas import ExportONNXRequest
 
 
+def _validate_onnx_export_paths(
+    weights_path: str,
+    output_dir_raw: str,
+    *,
+    app_home: Path,
+    hosted_data_root: Path | None = None,
+) -> tuple[Path, Path]:
+    source_raw = Path(weights_path).expanduser()
+    output_raw = Path(output_dir_raw).expanduser()
+    if hosted_data_root is not None:
+        data_root = hosted_data_root.resolve()
+        models_root = (app_home / "models").resolve()
+        if not source_raw.is_absolute():
+            source_raw = data_root / source_raw
+        if not output_raw.is_absolute():
+            output_raw = data_root / output_raw
+        weight_root = models_root if source_raw.is_relative_to(models_root) else data_root
+        try:
+            reject_linked_path_components(weight_root, source_raw, label="Source checkpoint")
+            source_checked = resolve_within_root(weight_root, source_raw, label="Source checkpoint", must_exist=True)
+        except (PathBoundaryError, OSError, ValueError) as exc:
+            raise HTTPException(status_code=403, detail=f"Source checkpoint is outside permitted hosted directories: {exc}") from exc
+        try:
+            reject_linked_path_components(data_root, output_raw, label="ONNX output folder")
+            output_checked = resolve_within_root(data_root, output_raw, label="ONNX output folder", must_exist=True)
+        except (PathBoundaryError, OSError, ValueError) as exc:
+            raise HTTPException(status_code=403, detail=f"ONNX output folder is outside SOLARPV_DATA_ROOT: {exc}") from exc
+        source_raw, output_raw = source_checked, output_checked
+
+    if is_link_or_reparse_point(source_raw):
+        raise HTTPException(status_code=422, detail="The source checkpoint cannot be a symbolic link.")
+    if not is_regular_nonsymlink_file(source_raw) or source_raw.suffix.lower() != ".pt":
+        raise HTTPException(status_code=422, detail="Select an existing trained .pt checkpoint.")
+    if is_link_or_reparse_point(output_raw) or not is_real_directory(output_raw):
+        raise HTTPException(status_code=422, detail="Select an existing output folder that is not a symbolic link.")
+    return source_raw.resolve(strict=True), output_raw.resolve(strict=True)
+
+
 def build_router(*, state: Any, store: Any, settings: Any, app_home: Path,
-                 get_training_snapshot: Callable[[], dict[str, Any]]) -> APIRouter:
+                 get_training_snapshot: Callable[[], dict[str, Any]],
+                 hosted_data_root: Path | None = None) -> APIRouter:
     """Reuse the application's existing locks and training state."""
     router = APIRouter()
 
@@ -21,25 +77,19 @@ def build_router(*, state: Any, store: Any, settings: Any, app_home: Path,
         from dataclasses import asdict
         from datetime import datetime, timezone
 
-        source_raw = Path(request.weights_path).expanduser()
-        output_raw = Path(request.output_dir).expanduser()
-        if source_raw.is_symlink():
-            raise HTTPException(status_code=422, detail="The source checkpoint cannot be a symbolic link.")
-        if not source_raw.is_file() or source_raw.suffix.lower() != ".pt":
-            raise HTTPException(status_code=422, detail="Select an existing trained .pt checkpoint.")
-        if output_raw.is_symlink() or not output_raw.is_dir():
-            raise HTTPException(status_code=422, detail="Select an existing output folder that is not a symbolic link.")
-        source = source_raw.resolve(strict=True)
-        output_dir = output_raw.resolve(strict=True)
+        source, output_dir = _validate_onnx_export_paths(
+            request.weights_path, request.output_dir,
+            app_home=app_home, hosted_data_root=hosted_data_root,
+        )
         target = output_dir / f"{source.stem}.onnx"
         metadata_path = output_dir / f"{source.stem}.onnx.metadata.json"
-        if target.exists() or target.is_symlink() or metadata_path.exists() or metadata_path.is_symlink():
+        if target.exists() or is_link_or_reparse_point(target) or metadata_path.exists() or is_link_or_reparse_point(metadata_path):
             raise HTTPException(
                 status_code=409,
                 detail=f"Export would overwrite an existing ONNX file or metadata sidecar: {target}. Choose another output folder or rename the existing files.",
             )
         training_state = get_training_snapshot()
-        if training_state.get("status") in {"preparing", "running"}:
+        if training_state.get("status") in {"queued", "preparing", "running", "paused", "cancelling"}:
             raise HTTPException(status_code=409, detail="Wait for training to finish before exporting a checkpoint.")
         active_training = store.get_latest_active_job("training")
         active_inference = store.get_latest_active_job("inference")
@@ -88,7 +138,7 @@ def build_router(*, state: Any, store: Any, settings: Any, app_home: Path,
                     class_map=load_class_map(),
                     model_yaml_dir=app_home / "cache" / "model_yamls",
                 )
-                adapter.build_model(weights=staged_weights)
+                adapter.build_model(weights=staged_weights, strict_variant=False)
                 release = adapter.export_onnx(output_path=target, opset=request.opset, dynamic=request.dynamic)
                 created_target = target.is_file()
             from ..config import DEFAULT_CLASSES_PATH
@@ -103,7 +153,7 @@ def build_router(*, state: Any, store: Any, settings: Any, app_home: Path,
                 onnx_model_id = store.register_model_version(
                     project["id"], target.stem, target, framework="onnx-export",
                     variant=variant, taxonomy_profile=cmap.profile, class_map_sha256=cmap.hash,
-                    metadata={"source_checkpoint": str(source_raw.resolve()), "opset": request.opset,
+                    metadata={"source_checkpoint": str(source), "opset": request.opset,
                               "dynamic": request.dynamic, "inference_enabled": True, "inference_backend": "onnxruntime-obb",
                               "note": "ONNX Runtime OBB backend is enabled; validate output parity on representative site imagery before production rollout."},
                 )

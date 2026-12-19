@@ -10,6 +10,7 @@ from __future__ import annotations
 from .config import inference_display_name
 
 import logging
+import math
 import os
 import re
 import threading
@@ -62,19 +63,27 @@ def _asset_result_payload(asset_number: int, result: Any, class_entries: list[di
             "consensus_frame_count": int(getattr(detection, "consensus_frame_count", 0)),
             "consensus_promoted": bool(getattr(detection, "consensus_promoted", False)),
             "t_max_c": getattr(detection, "t_max_c", None),
+            "t_min_c": getattr(detection, "t_min_c", None),
+            "t_mean_c": getattr(detection, "t_mean_c", None),
             "t_hot_statistic_c": getattr(detection, "t_hot_statistic_c", None),
             "t_ref_c": getattr(detection, "t_ref_c", None),
             "delta_t_c": getattr(detection, "delta_t_c", None),
             "measurement_state": getattr(detection, "measurement_state", None),
             "measurement_quality": getattr(detection, "measurement_quality", None),
+            "nearest_raw_images": list(getattr(detection, "nearest_raw_images", ()) or ()),
+            "raw_image_markers": list(getattr(detection, "raw_image_markers", ()) or ()),
             "class_index": index,
             "class_name": entry["name"],
             "class_display_name": inference_display_name(entry),
             "class_id": int(entry["class_id"]),
             "confidence": round(float(detection.confidence), 4),
             "polygon": [[float(x), float(y)] for x, y in detection.polygon],
-            "review_status": "needs_review",
-            "notes": "",
+            "review_status": ("confirmed" if int(getattr(detection, "consensus_frame_count", 0)) >= 3 else "needs_review"),
+            "notes": (
+                f"[Triangulated across {int(getattr(detection, 'consensus_frame_count', 0))} frames — auto-marked]"
+                if int(getattr(detection, "consensus_frame_count", 0)) >= 3
+                else ("[Flagged in 2 frames — verify]" if int(getattr(detection, "consensus_frame_count", 0)) == 2 else "")
+            ),
             "source_id": getattr(detection, "source_id", None),
             "detection_source": (
                 "raw_image" if str(getattr(detection, "source_id", "") or "").startswith("raw:")
@@ -158,8 +167,8 @@ class InferenceJobRunner:
                     if updates.get("status") in {"completed", "failed", "cancelled", "interrupted"}:
                         self._job_persist_clock.pop(job_id, None)
                         if updates.get("status") == "failed":
-                            from .email_delivery import enabled, enqueue_failure
-                            if enabled() and os.getenv("SOLARPV_EMAIL_FAILURE") == "1":
+                            from .email_delivery import enabled, enqueue_failure, failure_notifications_enabled
+                            if enabled(self.app_home) and failure_notifications_enabled(self.app_home):
                                 saved = self.store.get_job(job_id) or {}
                                 if saved.get("status") == "failed":
                                     enqueue_failure(self.app_home, job_id)
@@ -243,6 +252,8 @@ class InferenceJobRunner:
                     _job_update(job_id, phase="inspecting_orthomosaic", message="Inspecting orthomosaic metadata…")
                     from .ingest import inspect_asset
                     try:
+                        from .inference_paths import resolve_orthomosaic_or_zip_path
+                        request.asset_path = str(resolve_orthomosaic_or_zip_path(request.asset_path))
                         # Hashing multi-gigabyte rasters is not required for inference.
                         orthomosaic_info = inspect_asset(request.asset_path, calculate_hash=False)
                         if orthomosaic_info.kind != "raster":
@@ -267,6 +278,8 @@ class InferenceJobRunner:
                 if tile_width < 64 or tile_height < 64:
                     raise ValueError(f"Invalid inference tile dimensions: {tile_width}×{tile_height}")
                 overlap = (float(request.overlap_pct) if request.overlap_pct is not None else float(general.get("TileOverlapPct", 20))) / 100.0
+                if not math.isfinite(overlap) or not 0.0 <= overlap <= 0.85:
+                    raise ValueError("Tile overlap percentage must be between 0% and 85%.")
                 device = resolve_device(str(detection_settings.get("Device", "auto")))
                 max_det = int(detection_settings.get("MaxDetections", 1000))
                 raw_batch_size = int(detection_settings.get("RawBatchSize", 8))
@@ -367,7 +380,7 @@ class InferenceJobRunner:
                     phase="model_ready",
                     message=(
                         f"Model ready via {backend_label}; orthomosaic tiles {tile_width}×{tile_height}; "
-                        f"model input {adapter.predict_imgsz[1]}×{adapter.predict_imgsz[0]}; "
+                        f"model input {(adapter.predict_imgsz[1] if isinstance(getattr(adapter, 'predict_imgsz', None), (list, tuple)) and len(adapter.predict_imgsz) >= 2 else tile_width)}×{(adapter.predict_imgsz[0] if isinstance(getattr(adapter, 'predict_imgsz', None), (list, tuple)) and len(adapter.predict_imgsz) >= 2 else tile_height)}; "
                         f"orthomosaic tile batches {tile_batch_size}; raw-image batches {raw_batch_size} with {raw_workers} CPU loading workers; "
                         f"module technology {module_type}."
                         + (f" {module_warning}" if module_warning else "")
@@ -388,22 +401,28 @@ class InferenceJobRunner:
                     _job_update(job_id, phase=event.get("phase", "processing"),
                                 message=event.get("message", "Processing…"), progress=dict(worker_progress))
 
-                from .inference import filter_detections_for_module_type
+                from .inference import consolidate_detections_for_module_type
+                do_consolidate = bool(getattr(request, "consolidate_technology_classes", True))
 
                 def predict_for_module(tile):
-                    return filter_detections_for_module_type(
-                        adapter.predict(tile, conf=request.conf, iou=request.iou), cmap, module_type
+                    return consolidate_detections_for_module_type(
+                        adapter.predict(tile, conf=request.conf, iou=request.iou),
+                        cmap, module_type, consolidate=do_consolidate,
                     )
 
                 def predict_batch_for_module(images):
                     return [
-                        filter_detections_for_module_type(detections, cmap, module_type)
+                        consolidate_detections_for_module_type(
+                            detections, cmap, module_type, consolidate=do_consolidate,
+                        )
                         for detections in adapter.predict_batch(images, conf=request.conf, iou=request.iou)
                     ]
 
                 def predict_raw_batch_for_module(images, confidence):
                     return [
-                        filter_detections_for_module_type(detections, cmap, module_type)
+                        consolidate_detections_for_module_type(
+                            detections, cmap, module_type, consolidate=do_consolidate,
+                        )
                         for detections in adapter.predict_batch(images, conf=confidence, iou=request.iou)
                     ]
 
@@ -412,12 +431,28 @@ class InferenceJobRunner:
                     InferenceConfig(mode=mode, tile_width=tile_width, tile_height=tile_height,
                                     overlap_fraction=overlap, conf_thresh=request.conf,
                                     iou_thresh=request.iou, class_agnostic_nms=request.class_agnostic_nms,
+                                    use_module_dimensions=bool(request.use_module_dimensions),
+                                    module_dimensions=(
+                                        tuple(item.normalized_dimensions() for item in request.module_dimensions)
+                                        if request.use_module_dimensions else ()
+                                    ),
                                     raw_batch_size=raw_batch_size,
                                     raw_workers=raw_workers, tile_batch_size=tile_batch_size,
                                     thermal_contrast_normalization=bool(request.thermal_contrast_normalization),
                                     thermal_contrast_method=str(getattr(request, "thermal_contrast_method", "none") or "none"),
                                     thermal_contrast_tables_only=bool(getattr(request, "thermal_contrast_tables_only", False)),
-                                    tile_raw_images=bool(request.tile_raw_images)),
+                                    tile_raw_images=bool(request.tile_raw_images),
+                                    multi_view_verification=bool(getattr(request, "multi_view_verification", True)),
+                                    multi_view_consensus_min_frames=int(getattr(request, "multi_view_min_frames", 3) or 3),
+                                    force_grayscale=bool(getattr(request, "force_grayscale", False)),
+            hybrid_missed_defect_pipeline=bool(getattr(request, "hybrid_missed_defect_pipeline", True)),
+                                    pass2_conf_floor=float(getattr(request, "pass2_conf_floor", 0.12) or 0.12),
+                                    pass2_min_delta_t_c=float(getattr(request, "pass2_min_delta_t_c", 2.5) or 2.5),
+                                    reflectance_map_path=(
+                                        str(resolve_orthomosaic_or_zip_path(request.reflectance_map_path))
+                                        if getattr(request, "reflectance_map_path", None)
+                                        else None
+                                    )),
                     progress_callback=report_progress,
                     batch_detector_fn=predict_batch_for_module,
                     cancel_check=cancellation_requested,
@@ -641,6 +676,7 @@ class InferenceJobRunner:
                                     "orthomosaic_gap_fill_count": int(fallback.get("orthomosaic_gap_fill_count", 0)) if mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK and 'fallback' in locals() else 0,
                                     "orthomosaic_duplicates_suppressed": int(fallback.get("orthomosaic_duplicates_suppressed", 0)) if mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK and 'fallback' in locals() else 0,
                                     "unmapped_raw_detection_count": int(fallback.get("unmapped_raw_detection_count", 0)) if mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK and 'fallback' in locals() else 0,
+                                    "hybrid_triangulation": fallback.get("hybrid_triangulation") if mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK and 'fallback' in locals() else None,
                                     "stage_telemetry": stage_telemetry,
                                     "error": "; ".join(errors) if errors else None}
                 image_zip_descriptor = None
@@ -737,8 +773,8 @@ class InferenceJobRunner:
                 _job_update(job_id, status="completed", phase="completed", message="Inference completed.", result=completed_result)
                 cancel_path.unlink(missing_ok=True)
                 try:
-                    from .email_delivery import enabled, enqueue
-                    if enabled(app_home) and os.getenv("SOLARPV_EMAIL_AUTO", "0") == "1":
+                    from .email_delivery import auto_enabled, enabled, enqueue
+                    if enabled(app_home) and auto_enabled(app_home):
                         saved = store.get_job(job_id) or {}
                         if saved.get("status") == "completed":
                             enqueue(
@@ -746,6 +782,8 @@ class InferenceJobRunner:
                                 job_id,
                                 saved.get("result") or completed_result,
                                 project_id=str(project_id),
+                                store=store,
+                                run_id=str(saved.get("run_id") or run_id),
                             )
                 except Exception:
                     logging.exception("Could not queue email for completed inference job %s", job_id)

@@ -4,18 +4,66 @@ from pathlib import Path
 import re
 import uuid
 
-from ..filesystem import reject_linked_path_components
+from ..filesystem import PathBoundaryError, reject_linked_path_components, resolve_within_root
 from ..store import StoreError
 
-from fastapi import APIRouter, HTTPException, Query, Response
+try:
+    from fastapi import APIRouter, HTTPException, Query, Response
+except ImportError:  # pragma: no cover - headless test fallback
+    APIRouter = Any  # type: ignore[misc,assignment]
+    Response = Any  # type: ignore[misc,assignment]
+    def Query(default: Any = None, **_kw: Any) -> Any:  # type: ignore[no-redef]
+        return default
+    class HTTPException(Exception):  # type: ignore[no-redef]
+        def __init__(self, status_code: int, detail: str = "") -> None:
+            super().__init__(detail)
+            self.status_code = status_code
+            self.detail = detail
 
 from ..schemas import (NegativeSampleAddRequest, NegativeSampleClipRequest,
+    NegativeSampleGeoJSONImportRequest,
                        NegativeSamplePreviewRequest, ExportExcludedHardNegativesRequest)
 
 
-def build_router(*, negative_sample_store: Callable[[], Any], store: Any, app_home: Path) -> APIRouter:
+def _constrain_negative_sample_path(
+    raw_path: str,
+    *,
+    allowed_root: Path | None,
+    app_home: Path | None = None,
+    label: str = "Negative-sample path",
+) -> str:
+    """Confinements for negative-sample sources in hosted mode (SOLARPV_DATA_ROOT or app_home/negative_samples)."""
+    if allowed_root is None:
+        return str(raw_path)
+    data_root = Path(allowed_root).expanduser().resolve(strict=True)
+    candidate = Path(str(raw_path).strip()).expanduser()
+    roots = [data_root]
+    if app_home is not None:
+        app_home_res = Path(app_home).expanduser().resolve()
+        for extra_sub in (app_home_res / "negative_samples", app_home_res / "cache" / "ai_detection_inputs"):
+            if extra_sub.is_dir() and extra_sub not in roots:
+                roots.append(extra_sub)
+    if not candidate.is_absolute():
+        candidate = data_root / candidate
+    for root in roots:
+        try:
+            reject_linked_path_components(root, candidate, label=label)
+            return str(resolve_within_root(root, candidate, label=label, must_exist=True))
+        except (PathBoundaryError, OSError, ValueError):
+            continue
+    raise PathBoundaryError(f"{label} is outside SOLARPV_DATA_ROOT.")
+
+
+def build_router(
+    *,
+    negative_sample_store: Callable[[], Any],
+    store: Any,
+    app_home: Path,
+    allowed_root: Path | None = None,
+) -> APIRouter:
     """Reuse the application's configured negative-sample store factory."""
     router = APIRouter()
+    boundary = Path(allowed_root).expanduser().resolve(strict=True) if allowed_root is not None else None
 
     @router.get("/api/v1/train/negative-samples")
     def list_negative_sample_sources() -> dict[str, Any]:
@@ -28,8 +76,13 @@ def build_router(*, negative_sample_store: Callable[[], Any], store: Any, app_ho
     @router.post("/api/v1/train/negative-samples/preview")
     def preview_negative_sample(request: NegativeSamplePreviewRequest) -> dict[str, Any]:
         try:
+            safe_path = _constrain_negative_sample_path(
+                request.path, allowed_root=boundary, app_home=app_home, label="Negative-sample preview path"
+            )
             from ..negative_samples import preview_negative_source
-            return preview_negative_source(request.path)
+            return preview_negative_source(safe_path)
+        except PathBoundaryError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except (ValueError, OSError, RuntimeError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -40,19 +93,26 @@ def build_router(*, negative_sample_store: Callable[[], Any], store: Any, app_ho
         x: int = Query(..., ge=0),
         y: int = Query(..., ge=0),
     ):
-        from fastapi import Response
         try:
+            safe_path = _constrain_negative_sample_path(
+                path, allowed_root=boundary, app_home=app_home, label="Negative-sample tile path"
+            )
             from ..negative_samples import render_negative_raster_tile
-            png_bytes = render_negative_raster_tile(path, z, x, y)
+            png_bytes = render_negative_raster_tile(safe_path, z, x, y)
             return Response(content=png_bytes, media_type="image/png", headers={"Cache-Control": "private, max-age=300"})
+        except PathBoundaryError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except (ValueError, OSError, RuntimeError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @router.post("/api/v1/train/negative-samples/clip")
     def clip_negative_sample(request: NegativeSampleClipRequest) -> dict[str, Any]:
         try:
+            safe_source = _constrain_negative_sample_path(
+                request.source_path, allowed_root=boundary, app_home=app_home, label="Negative-sample clip source"
+            )
             result = negative_sample_store().clip_region(
-                request.source_path, request.x, request.y, request.width, request.height,
+                safe_source, request.x, request.y, request.width, request.height,
                 request.category, tile_orthomosaic=request.tile_orthomosaic,
                 tile_width=request.tile_width, tile_height=request.tile_height, overlap=request.overlap,
             )
@@ -60,14 +120,21 @@ def build_router(*, negative_sample_store: Callable[[], Any], store: Any, app_ho
             result["sources"] = sources
             result["image_count"] = sum(item["image_count"] for item in sources)
             return result
+        except PathBoundaryError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except (ValueError, OSError, RuntimeError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @router.post("/api/v1/train/negative-samples")
     def add_negative_sample_source(request: NegativeSampleAddRequest) -> dict[str, Any]:
         try:
-            result = negative_sample_store().add_folder(request.path, request.category)
+            safe_folder = _constrain_negative_sample_path(
+                request.path, allowed_root=boundary, app_home=app_home, label="Negative-sample folder"
+            )
+            result = negative_sample_store().add_folder(safe_folder, request.category)
             return {"source": result, "sources": negative_sample_store().list_sources()}
+        except PathBoundaryError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -120,6 +187,35 @@ def build_router(*, negative_sample_store: Callable[[], Any], store: Any, app_ho
         except HTTPException:
             raise
         except (StoreError, ValueError, OSError, RuntimeError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+    @router.post("/api/v1/train/negative-samples/import-geojson")
+    def import_negative_geojson_route(request: NegativeSampleGeoJSONImportRequest) -> dict[str, Any]:
+        """Import clean module polygons (1.0x 1024x1024 tiles) or false-issue polygons (2.0x hard negatives) from GeoJSON."""
+        try:
+            safe_src = _constrain_negative_sample_path(
+                request.source_path, allowed_root=boundary, app_home=app_home, label="Negative GeoJSON raster"
+            )
+            safe_gj = _constrain_negative_sample_path(
+                request.geojson_path, allowed_root=boundary, app_home=app_home, label="Negative GeoJSON vector"
+            )
+            from ..negative_samples import import_negative_samples_from_geojson
+            return import_negative_samples_from_geojson(
+                neg_store=negative_sample_store(),
+                app_home=app_home,
+                source_path=safe_src,
+                geojson_path=safe_gj,
+                geojson_crs=request.geojson_crs,
+                category=request.category,
+                as_hard_negative_2x=bool(request.as_hard_negative_2x),
+                module_type=request.module_type,
+                tile_clean_modules_1024=bool(request.tile_clean_modules_1024),
+                padding_fraction=float(request.padding_fraction),
+            )
+        except PathBoundaryError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except (ValueError, OSError, RuntimeError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     return router

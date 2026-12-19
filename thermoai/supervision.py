@@ -6,6 +6,7 @@ invalid training inputs before launching a heavyweight worker process.
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -67,6 +68,24 @@ def validate_manifest_payload(
     group_class_names = manifest.get("group_class_names")
     if group_class_names is not None and not isinstance(group_class_names, dict):
         raise SupervisionManifestError("Supervision manifest 'group_class_names' must be an object when present")
+    group_absent_masks = manifest.get("group_absent_masks")
+    if group_absent_masks is not None:
+        if not isinstance(group_absent_masks, dict):
+            raise SupervisionManifestError("Supervision manifest 'group_absent_masks' must be an object when present")
+        for group_id, absent_list in group_absent_masks.items():
+            if group_id not in group_masks or not isinstance(absent_list, list):
+                raise SupervisionManifestError(f"Invalid group_absent_masks entry for {group_id!r}")
+            if any(isinstance(i, bool) or not isinstance(i, int) or not 0 <= i < class_count for i in absent_list):
+                raise SupervisionManifestError(f"Supervision group {group_id!r} has an invalid absent class index")
+    group_negative_weights = manifest.get("group_negative_weights")
+    if group_negative_weights is not None:
+        if not isinstance(group_negative_weights, dict):
+            raise SupervisionManifestError("Supervision manifest 'group_negative_weights' must be an object when present")
+        for group_id, weight_val in group_negative_weights.items():
+            if group_id not in group_masks or isinstance(weight_val, bool) or not isinstance(weight_val, (int, float)):
+                raise SupervisionManifestError(f"Invalid group_negative_weights entry for {group_id!r}")
+            if not math.isfinite(float(weight_val)) or not 0.1 <= float(weight_val) <= 10.0:
+                raise SupervisionManifestError(f"Supervision group {group_id!r} has out-of-range negative BCE weight {weight_val!r}")
     group_module_types = manifest.get("group_module_types")
     if group_module_types is not None:
         if not isinstance(group_module_types, dict):

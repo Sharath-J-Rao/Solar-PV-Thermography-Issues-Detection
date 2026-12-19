@@ -1,3 +1,4 @@
+from contextlib import closing
 from pathlib import Path
 from fastapi.testclient import TestClient
 from thermoai.api import create_app
@@ -131,7 +132,7 @@ def test_paginated_run_detections_use_stable_keyset_cursor(tmp_path: Path) -> No
                  "2026-12-12T00:00:00+00:00"),
             )
 
-    with store.connect() as conn:
+    with closing(store.connect()) as conn:
         assert conn.execute("SELECT 1 FROM schema_migrations WHERE id=9").fetchone() is not None
         indexes = {row["name"] for row in conn.execute("PRAGMA index_list(detections)")}
         assert "idx_detections_run_created" in indexes

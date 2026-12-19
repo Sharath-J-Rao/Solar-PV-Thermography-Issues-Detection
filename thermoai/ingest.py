@@ -73,6 +73,7 @@ class AdapterRegistry:
 DEFAULT_MAX_IMAGE_PIXELS = 250_000_000
 _RASTER_EXTENSIONS = {".tif", ".tiff", ".btf"}
 _IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+_FLIR_RAW_EXTENSIONS = {".fff", ".seq"}
 
 
 def _resolve_asset_path(path: str | Path) -> Path:
@@ -197,6 +198,21 @@ def inspect_asset(
             raise
         except Exception as exc:
             raise IngestError(f"Unable to inspect image {asset_path.name}: {exc}") from exc
+    elif suffix in _FLIR_RAW_EXTENSIONS:
+        from .flir_radiometry import render_flir_raw_visual_uint8
+        gray_u8 = render_flir_raw_visual_uint8(asset_path)
+        if gray_u8 is None:
+            raise IngestError(f"Unable to decode FLIR raw thermal frame: {asset_path.name}")
+        height, width = int(gray_u8.shape[0]), int(gray_u8.shape[1])
+        if width <= 0 or height <= 0 or width * height > max_image_pixels:
+            raise IngestError(f"FLIR frame dimensions are outside allowed range: {width}x{height}")
+        inspection = AssetInspection(
+            path=str(asset_path), sha256="", kind="image", media_type="application/octet-stream",
+            width=width, height=height, band_count=1, dtypes=("uint8",),
+            crs=None, transform=None, nodata=(None,),
+            calibration_state="radiometric_calibrated", adapter_name="flir_fff_native",
+            warnings=(),
+        )
     else:
         raise IngestError(f"Unsupported asset extension: {suffix or '[none]'}")
 
@@ -291,6 +307,16 @@ def read_image_window(
     if isinstance(max_image_pixels, bool) or not isinstance(max_image_pixels, int) or max_image_pixels < 1:
         raise IngestError("max_image_pixels must be a positive integer")
     asset_path = _resolve_asset_path(path)
+    if asset_path.suffix.lower() in _FLIR_RAW_EXTENSIONS:
+        from .flir_radiometry import render_flir_raw_visual_uint8
+        gray_u8 = render_flir_raw_visual_uint8(asset_path)
+        if gray_u8 is None:
+            raise IngestError(f"Image window read failed for {asset_path.name}: corrupt FLIR FFF/SEQ")
+        sh_h, sh_w = int(gray_u8.shape[0]), int(gray_u8.shape[1])
+        if x_off + width > sh_w or y_off + height > sh_h:
+            raise IngestError("Requested image window exceeds image dimensions")
+        crop_u8 = gray_u8[y_off:y_off + height, x_off:x_off + width].copy()
+        return crop_u8, np.ones(crop_u8.shape, dtype=bool)
     try:
         from PIL import Image
         with Image.open(asset_path) as source:

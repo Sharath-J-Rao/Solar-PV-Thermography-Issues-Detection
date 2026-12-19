@@ -2,15 +2,18 @@
 import json
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import HTMLResponse
 
-from ..filesystem import PathBoundaryError, is_real_directory, open_regular_file_verified, reject_linked_path_components
+from ..filesystem import PathBoundaryError, is_link_or_reparse_point, is_real_directory, is_regular_nonsymlink_file, open_regular_file_verified, reject_linked_path_components
 from ..settings import SettingsStore
 from ..store import SQLiteStore, process_identity_for_pid
+from ..ui_state import UIStateStore
 
 
 def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path, deploy_mode: str) -> APIRouter:
@@ -53,13 +56,15 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         """Expose safe local setup information for the AI advisor and external MCP host."""
         import importlib.util
 
-        from ..ai_provider import configured_providers
+        from ..ai_provider import configured_providers, configured_vlm_only_providers
         ai_providers = configured_providers()
         ai_configured = bool(ai_providers)
+        vlm_providers = configured_vlm_only_providers()
+        vlm_configured = bool(vlm_providers)
         try:
-            ai_max_rpm = max(1, min(60, int(os.environ.get("SOLARPV_AI_MAX_RPM", "3") or 3)))
+            ai_max_rpm = max(0, min(600, int(os.environ.get("SOLARPV_AI_MAX_RPM", "0") or 0)))
         except (TypeError, ValueError):
-            ai_max_rpm = 3
+            ai_max_rpm = 0
         default_project = store.ensure_default_project()
         result: dict[str, Any] = {
             "ai_chat": {"configured": ai_configured,
@@ -67,6 +72,14 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
                         "providers": [item.name for item in ai_providers],
                         "max_rpm": ai_max_rpm,
                         "default_project_id": default_project["id"]},
+            "vlm_review": {"configured": vlm_configured,
+                           "separate_from_copilot": True,
+                           "provider": vlm_providers[0].name if vlm_configured else None,
+                           "model": vlm_providers[0].model if vlm_configured else None,
+                           "base_url": vlm_providers[0].base_url if vlm_configured else None,
+                           "sft_packages_dir": str((app_home / "vlm_sft_packages" / default_project["id"]).resolve(strict=False)),
+                           "pattern_memory_db": str((app_home / "vlm_review_proposals.sqlite3").resolve(strict=False)),
+                           "rag_rules_file": str((app_home / "vlm_rag" / f"{default_project['id']}_rules.json").resolve(strict=False))},
             "mcp": {"available": False, "external_client_required": True},
         }
         if deploy_mode == "desktop":
@@ -132,24 +145,26 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
 
     @router.get("/api/v1/system/email")
     def email_status() -> dict[str, Any]:
-        from ..email_delivery import configured, enabled, gmail_oauth_configured, history, provider
+        from ..email_delivery import auto_enabled, configured, enabled, failure_notifications_enabled, gmail_oauth_configured, history, provider
         is_enabled = enabled(app_home)
         return {
             "enabled": is_enabled,
             "provider": provider(app_home),
             "configured": configured(app_home),
             "gmail_oauth_configured": gmail_oauth_configured(app_home),
-            "failure_notifications": os.getenv("SOLARPV_EMAIL_FAILURE") == "1",
-            "automatic": os.getenv("SOLARPV_EMAIL_AUTO") == "1",
+            "failure_notifications": failure_notifications_enabled(app_home),
+            "automatic": auto_enabled(app_home),
             "deliveries": history(app_home) if is_enabled else [],
         }
 
     @router.get("/api/v1/system/email/config")
     def get_email_config() -> dict[str, Any]:
-        from ..email_delivery import configured, enabled, gmail_oauth_configured, load_email_config, provider
+        from ..email_delivery import auto_enabled, configured, enabled, failure_notifications_enabled, gmail_oauth_configured, load_email_config, provider
         stored = load_email_config(app_home)
         return {
             "enabled": enabled(app_home),
+            "automatic": auto_enabled(app_home),
+            "failure_notifications": failure_notifications_enabled(app_home),
             "provider": provider(app_home),
             "configured": configured(app_home),
             "gmail_oauth_configured": gmail_oauth_configured(app_home),
@@ -170,11 +185,13 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
 
     @router.post("/api/v1/system/email/config")
     def save_email_config_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
-        from ..email_delivery import configured, enabled, gmail_oauth_configured, provider, save_email_config
+        from ..email_delivery import auto_enabled, configured, enabled, failure_notifications_enabled, gmail_oauth_configured, provider, save_email_config
         from ..secret_store import SecretStoreError
 
         field_map = {
             "enabled": "SOLARPV_EMAIL_ENABLED",
+            "automatic": "SOLARPV_EMAIL_AUTO",
+            "failure_notifications": "SOLARPV_EMAIL_FAILURE",
             "provider": "SOLARPV_EMAIL_PROVIDER",
             "email_from": "SOLARPV_EMAIL_FROM",
             "email_to": "SOLARPV_EMAIL_TO",
@@ -195,8 +212,8 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
             if key not in payload:
                 continue
             val = payload[key]
-            if key == "enabled":
-                updates[env_key] = "1" if bool(val) and str(val) != "0" else "0"
+            if key in {"enabled", "automatic", "failure_notifications"}:
+                updates[env_key] = "1" if bool(val) and str(val) not in {"0", "false", "False"} else "0"
             elif val == "__MASKED__":
                 continue
             else:
@@ -208,28 +225,108 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         return {
             "saved": True,
             "enabled": enabled(app_home),
+            "automatic": auto_enabled(app_home),
+            "failure_notifications": failure_notifications_enabled(app_home),
             "provider": provider(app_home),
             "configured": configured(app_home),
             "gmail_oauth_configured": gmail_oauth_configured(app_home),
         }
 
+    gmail_oauth_states: dict[str, tuple[float, str]] = {}
+
+    def _default_gmail_redirect_uri(request: Request) -> str:
+        base = str(request.base_url).rstrip("/")
+        return f"{base}/api/v1/system/email/gmail/callback"
+
     @router.post("/api/v1/system/email/gmail/auth-url")
-    def gmail_oauth_auth_url(payload: dict[str, Any]) -> dict[str, str]:
+    def gmail_oauth_auth_url(request: Request, payload: dict[str, Any]) -> dict[str, str]:
+        import time
         import uuid
         from ..email_delivery import build_gmail_oauth_authorize_url, load_email_config
 
+        now = time.monotonic()
+        for stale_key, state_meta in list(gmail_oauth_states.items()):
+            if state_meta[0] <= now:
+                gmail_oauth_states.pop(stale_key, None)
         stored = load_email_config(app_home)
         client_id = str(payload.get("client_id") or stored.get("SOLARPV_GMAIL_CLIENT_ID") or os.getenv("SOLARPV_GMAIL_CLIENT_ID", "")).strip()
-        redirect_uri = str(payload.get("redirect_uri") or "http://127.0.0.1:8000/api/v1/system/email/gmail/callback").strip()
+        redirect_uri = str(payload.get("redirect_uri") or _default_gmail_redirect_uri(request)).strip()
         state = str(payload.get("state") or uuid.uuid4().hex).strip()
         try:
             url = build_gmail_oauth_authorize_url(client_id, redirect_uri, state)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        gmail_oauth_states[state] = (now + 900.0, redirect_uri)
         return {"authorize_url": url, "state": state, "redirect_uri": redirect_uri}
 
+    @router.get("/api/v1/system/email/gmail/callback", response_class=HTMLResponse)
+    def gmail_oauth_callback(request: Request, code: str = "", state: str = "", error: str = "") -> HTMLResponse:
+        import html
+        import time
+        from ..email_delivery import exchange_gmail_oauth_code, load_email_config
+
+        now = time.monotonic()
+        state_entry = gmail_oauth_states.pop(state, None) if state else None
+        state_valid = bool(state_entry and state_entry[0] > now)
+        if deploy_mode == "hosted" and not state_valid:
+            return HTMLResponse(
+                content=(
+                    "<!doctype html><html><head><meta charset='utf-8'><title>SolarPV Gmail OAuth2</title></head>"
+                    "<body style='font-family:system-ui,sans-serif;background:#0b1120;color:#e2e8f0;padding:32px'>"
+                    "<h2>Invalid or Expired OAuth2 State</h2>"
+                    "<p>Generate a fresh Gmail Consent URL from Settings &rarr; Email Delivery and try again.</p>"
+                    "</body></html>"
+                ),
+                status_code=400,
+            )
+        redirect_uri = state_entry[1] if state_entry else _default_gmail_redirect_uri(request)
+        exchanged = False
+        status_title = "Gmail OAuth2 Authorization Received"
+        status_detail = "Copy the authorization code below or return to the SolarPV Settings tab."
+        if error:
+            status_title = "Gmail Consent Declined or Failed"
+            status_detail = f"Google returned error: {error}"
+        elif not code:
+            status_title = "Missing Authorization Code"
+            status_detail = "No code query parameter was supplied in the callback URL."
+        elif state_valid:
+            stored = load_email_config(app_home)
+            cid = str(stored.get("SOLARPV_GMAIL_CLIENT_ID") or os.getenv("SOLARPV_GMAIL_CLIENT_ID", "")).strip()
+            csec = str(stored.get("SOLARPV_GMAIL_CLIENT_SECRET") or os.getenv("SOLARPV_GMAIL_CLIENT_SECRET", "")).strip()
+            if cid and csec:
+                try:
+                    exchange_gmail_oauth_code(
+                        app_home, client_id=cid, client_secret=csec, code=code, redirect_uri=redirect_uri
+                    )
+                    exchanged = True
+                    status_title = "Gmail OAuth2 Connected Successfully"
+                    status_detail = "Your encrypted refresh token has been stored. You may close this browser tab."
+                except Exception as exc:
+                    status_detail = f"Save your Client Secret in Settings and click Exchange Code ({type(exc).__name__})."
+        safe_title = html.escape(status_title)
+        safe_detail = html.escape(status_detail)
+        safe_code = html.escape(code)
+        code_json = json.dumps(code)
+        exchanged_json = "true" if exchanged else "false"
+        code_box = (
+            f'<div style="margin:14px 0"><input id="oauthCode" readonly value="{safe_code}" '
+            'style="width:100%;padding:8px;font-family:monospace;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px">'
+            '<button onclick="navigator.clipboard.writeText(document.getElementById(\'oauthCode\').value)" '
+            'style="margin-top:8px;padding:6px 12px;cursor:pointer">Copy Authorization Code</button></div>'
+            if code and not exchanged else ""
+        )
+        page = (
+            "<!doctype html><html><head><meta charset='utf-8'><title>SolarPV Gmail OAuth2</title></head>"
+            "<body style='font-family:system-ui,sans-serif;background:#0b1120;color:#e2e8f0;padding:32px;max-width:560px;margin:40px auto'>"
+            f"<h2 style='margin-top:0'>{safe_title}</h2><p>{safe_detail}</p>{code_box}"
+            "<script>(function(){try{if(window.opener){window.opener.postMessage("
+            f"{{type:'solarpv-gmail-oauth',code:{code_json},exchanged:{exchanged_json}}}"
+            ",window.location.origin);}}catch(e){}})();</script></body></html>"
+        )
+        return HTMLResponse(content=page, status_code=200)
+
     @router.post("/api/v1/system/email/gmail/exchange")
-    def gmail_oauth_exchange(payload: dict[str, Any]) -> dict[str, Any]:
+    def gmail_oauth_exchange(request: Request, payload: dict[str, Any]) -> dict[str, Any]:
         from ..email_delivery import exchange_gmail_oauth_code, load_email_config
         from ..secret_store import SecretStoreError
 
@@ -237,7 +334,7 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         client_id = str(payload.get("client_id") or stored.get("SOLARPV_GMAIL_CLIENT_ID") or os.getenv("SOLARPV_GMAIL_CLIENT_ID", "")).strip()
         client_secret = str(payload.get("client_secret") or stored.get("SOLARPV_GMAIL_CLIENT_SECRET") or os.getenv("SOLARPV_GMAIL_CLIENT_SECRET", "")).strip()
         code = str(payload.get("code") or "").strip()
-        redirect_uri = str(payload.get("redirect_uri") or "http://127.0.0.1:8000/api/v1/system/email/gmail/callback").strip()
+        redirect_uri = str(payload.get("redirect_uri") or _default_gmail_redirect_uri(request)).strip()
         if not client_id or not client_secret or not code:
             raise HTTPException(status_code=422, detail="client_id, client_secret, and authorization code are required.")
         try:
@@ -272,7 +369,15 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         if not job or job.get("kind") != "inference" or job.get("status") != "completed":
             raise HTTPException(404, "Completed inference job not found.")
         try:
-            key = enqueue(app_home, job_id, job.get("result") or {}, manual=True, project_id=str(job.get("project_id") or ""))
+            key = enqueue(
+                app_home,
+                job_id,
+                job.get("result") or {},
+                manual=True,
+                project_id=str(job.get("project_id") or ""),
+                store=store,
+                run_id=str(job.get("run_id") or ""),
+            )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         return {"delivery_id": key, "status": "queued"}
@@ -290,36 +395,120 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         if callable(runner):
             return runner()
         from ..retention import cleanup_managed_artifacts
-        return cleanup_managed_artifacts(app_home, store)
+        return cleanup_managed_artifacts(app_home, store, hosted_data_root=os.environ.get("SOLARPV_DATA_ROOT") or None)
 
     @router.get("/api/v1/system/endpoints")
     def list_api_endpoints(request: Request) -> dict[str, Any]:
-        """Return a structured catalog of all HTTP API endpoints for external app integration."""
+        """Return a complete per-method catalog of all HTTP API endpoints with RBAC roles, categories, and parameters."""
         from ..auth import required_role_for_request
 
-        spec = request.app.openapi()
-        paths = spec.get("paths") or {}
+        def _infer_category(path_str: str, tags_list: list[str]) -> str:
+            if path_str.startswith(("/api/v1/vlm/", "/api/v1/train/vlm/")):
+                return "VLM Auditor, SFT & RAG"
+            if path_str.startswith("/api/v1/train/feedback"):
+                return "Reviewed Feedback & Hard Negatives"
+            if tags_list:
+                t0 = str(tags_list[0]).strip().lower()
+                tag_labels = {
+                    "qgis-plugin": "QGIS / GIS Plugin",
+                    "detection-exports": "Detection Exports",
+                    "uploads": "Chunked Uploads",
+                    "settings": "Settings & UI State",
+                    "workspace": "Workspace & Browse",
+                }
+                if t0 in tag_labels:
+                    return tag_labels[t0]
+            if path_str.startswith("/api/v1/plugin/"):
+                return "QGIS / GIS Plugin"
+            if path_str.startswith(("/api/v1/detect", "/api/v1/detections", "/api/v1/runs/")):
+                return "Detect, Review & Reflectance"
+            if path_str.startswith("/api/v1/train/negative-samples"):
+                return "Negative Samples"
+            if path_str.startswith("/api/v1/train/ai/"):
+                return "AI Co-Pilot"
+            if path_str.startswith(("/api/v1/train", "/api/v1/dataset", "/api/v1/models", "/api/v1/model/export-onnx")):
+                return "Datasets, Models & Training"
+            if path_str.startswith(("/api/v1/annotation", "/api/v1/inspector")):
+                return "Annotation & Label Inspector"
+            if path_str.startswith("/api/v1/uploads/"):
+                return "Chunked Uploads"
+            if path_str.startswith(("/api/v1/projects", "/api/v1/jobs", "/api/v1/queue")):
+                return "Projects & Job Queue"
+            return "System, Auth & Storage"
+
         items: list[dict[str, Any]] = []
-        for path, ops in paths.items():
-            if not str(path).startswith("/api/") or not isinstance(ops, dict):
-                continue
-            methods = sorted(
-                m.upper() for m in ops.keys()
-                if m.lower() in {"get", "post", "put", "patch", "delete"}
-            )
-            first_op = ops.get(methods[0].lower(), {}) if methods else {}
-            summary = str(first_op.get("summary") or first_op.get("description") or "").splitlines()[0].strip()
-            tags = list(first_op.get("tags") or [])
-            role = required_role_for_request(methods[0] if methods else "GET", str(path))
-            items.append({
-                "methods": methods,
-                "path": str(path),
-                "name": str(first_op.get("operationId") or ""),
-                "summary": summary,
-                "tags": tags,
-                "required_role": role,
-            })
-        items.sort(key=lambda r: (r["path"], ",".join(r["methods"])))
+        try:
+            spec = request.app.openapi()
+            paths = spec.get("paths") or {}
+            schemas_map = ((spec.get("components") or {}).get("schemas") or {})
+            for path, ops in paths.items():
+                if not str(path).startswith("/api/") or not isinstance(ops, dict):
+                    continue
+                for m_key in ("get", "post", "put", "patch", "delete"):
+                    op = ops.get(m_key)
+                    if not isinstance(op, dict):
+                        continue
+                    meth = m_key.upper()
+                    summary = str(op.get("description") or op.get("summary") or "").splitlines()[0].strip()
+                    if not summary:
+                        summary = str(op.get("summary") or op.get("operationId") or "").strip()
+                    tags = [str(t) for t in (op.get("tags") or [])]
+                    category = _infer_category(str(path), tags)
+                    q_params = [
+                        str(p.get("name"))
+                        for p in (op.get("parameters") or [])
+                        if isinstance(p, dict) and p.get("in") in {"query", "path"} and p.get("name")
+                    ]
+                    body_fields: list[str] = []
+                    rb = ((op.get("requestBody") or {}).get("content") or {}).get("application/json") or {}
+                    rb_schema = rb.get("schema") if isinstance(rb, dict) else None
+                    if isinstance(rb_schema, dict):
+                        ref = str(rb_schema.get("$ref") or "")
+                        if ref.startswith("#/components/schemas/"):
+                            rb_schema = schemas_map.get(ref.rsplit("/", 1)[-1], {})
+                        if isinstance(rb_schema, dict) and isinstance(rb_schema.get("properties"), dict):
+                            body_fields = list(rb_schema["properties"].keys())[:14]
+                    role = required_role_for_request(meth, str(path))
+                    items.append({
+                        "method": meth,
+                        "methods": [meth],
+                        "path": str(path),
+                        "name": str(op.get("operationId") or ""),
+                        "summary": summary,
+                        "tags": tags,
+                        "category": category,
+                        "query_params": q_params,
+                        "body_fields": body_fields,
+                        "required_role": role,
+                    })
+        except Exception:
+            for route in getattr(request.app, "routes", ()):
+                rpath = str(getattr(route, "path", "") or "")
+                if not rpath.startswith("/api/"):
+                    continue
+                rmethods = sorted(
+                    m.upper() for m in (getattr(route, "methods", None) or ())
+                    if str(m).lower() in {"get", "post", "put", "patch", "delete"}
+                )
+                ep_fn = getattr(route, "endpoint", None)
+                doc = str(getattr(route, "summary", None) or getattr(route, "description", None) or getattr(ep_fn, "__doc__", "") or "").splitlines()
+                summary = doc[0].strip() if doc else ""
+                tags = [str(t) for t in (getattr(route, "tags", None) or [])]
+                cat = _infer_category(rpath, tags)
+                for meth in rmethods:
+                    items.append({
+                        "method": meth,
+                        "methods": [meth],
+                        "path": rpath,
+                        "name": str(getattr(route, "name", "") or ""),
+                        "summary": summary,
+                        "tags": tags,
+                        "category": cat,
+                        "query_params": [],
+                        "body_fields": [],
+                        "required_role": required_role_for_request(meth, rpath),
+                    })
+        items.sort(key=lambda r: (r["category"], r["path"], r["methods"][0]))
         return {
             "count": len(items),
             "base_url": str(request.base_url).rstrip("/"),
@@ -365,9 +554,11 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
 
         base_url = str(request.base_url).rstrip("/")
         mcp_api_url = base_url if any(h in base_url for h in ("127.0.0.1", "localhost", "[::1]", "https://")) else "http://127.0.0.1:8765"
+        from ..bundle_paths import is_frozen_exe
+
         server_entry = {
             "command": sys.executable,
-            "args": ["-m", "thermoai.mcp_server"],
+            "args": ["--internal-mcp-server"] if is_frozen_exe() else ["-m", "thermoai.mcp_server"],
             "env": {
                 "DRONETHERMO_DATA": str(app_home),
                 "SOLARPV_MCP_API_URL": mcp_api_url,
@@ -486,27 +677,34 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
     def _docker_compose_files(parsed_env: dict[str, str] | None = None) -> list[str]:
         import shutil
         import subprocess
+        from ..bundle_paths import windows_no_window_flags
         env_map = parsed_env or {}
         profile = env_map.get("SOLARPV_COMPOSE_PROFILE", "standard").strip() or "standard"
-        if profile == "gpu-worker" and (repo_root / "docker-compose.gpu-worker.yml").is_file():
-            return ["-f", "docker-compose.yml", "-f", "docker-compose.gpu-worker.yml"]
-        if profile == "inference-worker" and (repo_root / "docker-compose.inference-worker.yml").is_file():
-            return ["-f", "docker-compose.yml", "-f", "docker-compose.inference-worker.yml"]
-        files = ["-f", "docker-compose.yml"]
-        torch_channel = env_map.get("SOLARPV_TORCH_CHANNEL", "cpu").strip().lower() or "cpu"
         gpu_compose = repo_root / "docker-compose.gpu.yml"
-        if torch_channel != "cpu" and gpu_compose.is_file() and shutil.which("nvidia-smi"):
-            try:
-                info = subprocess.run(
-                    ["docker", "info", "--format", "{{.Runtimes}}"],
-                    cwd=str(repo_root), capture_output=True, text=True, timeout=6,
-                )
-                if info.returncode == 0 and "nvidia" in (info.stdout or "").lower():
-                    files.extend(["-f", "docker-compose.gpu.yml"])
-            except Exception:
-                pass
+        inf_worker_compose = repo_root / "docker-compose.inference-worker.yml"
+        gpu_worker_compose = repo_root / "docker-compose.gpu-worker.yml"
         https_compose = repo_root / "docker-compose.https.yml"
         domain = env_map.get("SOLARPV_DOMAIN", "").strip()
+        files = ["-f", "docker-compose.yml"]
+        if profile == "gpu-worker" and inf_worker_compose.is_file() and gpu_worker_compose.is_file():
+            if gpu_compose.is_file():
+                files.extend(["-f", "docker-compose.gpu.yml"])
+            files.extend(["-f", "docker-compose.inference-worker.yml", "-f", "docker-compose.gpu-worker.yml"])
+        elif profile == "inference-worker" and inf_worker_compose.is_file():
+            files.extend(["-f", "docker-compose.inference-worker.yml"])
+        else:
+            torch_channel = env_map.get("SOLARPV_TORCH_CHANNEL", "cpu").strip().lower() or "cpu"
+            if torch_channel != "cpu" and gpu_compose.is_file() and shutil.which("nvidia-smi"):
+                try:
+                    info = subprocess.run(
+                        ["docker", "info", "--format", "{{.Runtimes}}"],
+                        cwd=str(repo_root), capture_output=True, text=True, timeout=6,
+                        creationflags=windows_no_window_flags(),
+                    )
+                    if info.returncode == 0 and "nvidia" in (info.stdout or "").lower():
+                        files.extend(["-f", "docker-compose.gpu.yml"])
+                except Exception:
+                    pass
         if domain and https_compose.is_file():
             files.extend(["-f", "docker-compose.https.yml"])
         return files
@@ -594,28 +792,35 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         if not docker_bin:
             return {"available": False, "engine_running": False, "running": False, "healthy": False, "port": port, "bind_address": bind_address, "allowed_hosts": allowed_hosts, "domain": domain, "torch_channel": torch_channel, "compose_profile": compose_profile, "cloud_storage_configured": cloud_storage_configured, "aws_region": aws_region, "s3_endpoint_url": s3_endpoint_url, "windows_startup": windows_startup, "url": url, "lan_ip": lan_ip, "lan_url": lan_url, "disk_free_gb": disk_free_gb, "disk_total_gb": disk_total_gb, "token": token, "tunnel": tunnel_info, "detail": "Docker Desktop / CLI is not installed on PATH.", **docker_op_state}
 
+        from ..bundle_paths import windows_no_window_flags
+        no_win = windows_no_window_flags()
         now = time.monotonic()
         if refresh or docker_op_state["busy"] or (now - docker_probe_cache["ts"] > 15.0):
             try:
-                info = subprocess.run([docker_bin, "info"], cwd=str(repo_root), capture_output=True, text=True, timeout=2.5)
+                info = subprocess.run([docker_bin, "info"], cwd=str(repo_root), capture_output=True, text=True, timeout=2.5, creationflags=no_win)
                 engine_running = info.returncode == 0
             except Exception:
                 engine_running = False
             running = False
+            compose_args = _docker_compose_files(parsed)
             if engine_running:
                 try:
                     ps = subprocess.run(
-                        [docker_bin, "compose", "ps", "--status", "running", "--services"],
-                        cwd=str(repo_root), capture_output=True, text=True, timeout=3.0,
+                        [docker_bin, "compose", *compose_args, "ps", "--status", "running", "--services"],
+                        cwd=str(repo_root), capture_output=True, text=True, timeout=3.0, creationflags=no_win,
                     )
-                    running = ps.returncode == 0 and "solarpv" in (ps.stdout or "").splitlines()
+                    svc_lines = set((ps.stdout or "").splitlines())
+                    running = ps.returncode == 0 and bool({"solarpv", "api"} & svc_lines)
                 except Exception:
                     running = False
             healthy = False
             if running:
                 import urllib.request
                 try:
-                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=1.0) as resp:
+                    probe_host = next((h.strip() for h in allowed_hosts.split(",") if h.strip()), "127.0.0.1")
+                    probe_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                    probe_req = urllib.request.Request(f"http://127.0.0.1:{port}/api/v1/healthz", headers={"Host": probe_host})
+                    with probe_opener.open(probe_req, timeout=1.5) as resp:
                         healthy = 200 <= resp.status < 300
                 except Exception:
                     healthy = False
@@ -701,15 +906,20 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         if deploy_mode != "desktop":
             raise HTTPException(status_code=403, detail="Hosting preflight is only available in local desktop mode.")
         import subprocess
-        script = repo_root / "deployment_preflight.py"
-        if not script.is_file():
-            raise HTTPException(status_code=404, detail="deployment_preflight.py not found.")
+        from ..bundle_paths import bundle_root, is_frozen_exe, windows_no_window_flags
         _, parsed = _ensure_hosted_docker_env()
         env = os.environ.copy()
         env.update(parsed)
         env["SOLARPV_DEPLOY_MODE"] = "hosted"
         env.setdefault("SOLARPV_DATA_ROOT", str(app_home))
-        proc = subprocess.run([sys.executable, str(script)], cwd=str(repo_root), env=env, capture_output=True, text=True, timeout=30)
+        if is_frozen_exe():
+            cmd = [sys.executable, "--internal-preflight", "--app-root", str(bundle_root()), "--app-home", str(app_home)]
+        else:
+            script = repo_root / "deployment_preflight.py"
+            if not script.is_file():
+                raise HTTPException(status_code=404, detail="deployment_preflight.py not found.")
+            cmd = [sys.executable, str(script)]
+        proc = subprocess.run(cmd, cwd=str(repo_root), env=env, capture_output=True, text=True, timeout=30, creationflags=windows_no_window_flags())
         output = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
         return {"ok": proc.returncode == 0, "exit_code": proc.returncode, "output": output.strip() or "(no output)"}
 
@@ -720,13 +930,15 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
             raise HTTPException(status_code=403, detail="Docker logs are only available in local desktop mode.")
         import shutil
         import subprocess
+        from ..bundle_paths import windows_no_window_flags
         docker_bin = shutil.which("docker")
         if not docker_bin:
             raise HTTPException(status_code=503, detail="Docker CLI was not found on PATH.")
         safe_tail = max(10, min(500, int(tail)))
+        compose_args = _docker_compose_files(_parse_env_file(repo_root / ".env"))
         proc = subprocess.run(
-            [docker_bin, "compose", "logs", "--tail", str(safe_tail), "--no-color"],
-            cwd=str(repo_root), capture_output=True, text=True, timeout=15,
+            [docker_bin, "compose", *compose_args, "logs", "--tail", str(safe_tail), "--no-color"],
+            cwd=str(repo_root), capture_output=True, text=True, timeout=15, creationflags=windows_no_window_flags(),
         )
         output = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
         return {"ok": proc.returncode == 0, "logs": output.strip() or "(no container logs yet)"}
@@ -805,6 +1017,61 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
             **docker_op_state,
         }
 
+    
+    @router.post("/api/v1/system/docker-host/update")
+    def update_docker_host_image() -> dict[str, Any]:
+        """Pre-build updated Docker image while current container serves traffic, then swap cleanly preserving volumes."""
+        if deploy_mode != "desktop":
+            raise HTTPException(status_code=403, detail="Docker host updater is only available in local desktop mode.")
+        import shutil
+        import subprocess
+        import threading
+        from ..bundle_paths import windows_no_window_flags
+
+        docker_bin = shutil.which("docker")
+        if not docker_bin:
+            raise HTTPException(status_code=503, detail="Docker Desktop / CLI was not found on PATH.")
+        if docker_op_state["busy"]:
+            return {"ok": True, "started": False, "message": "Another Docker operation is already running.", **docker_op_state}
+        _, parsed = _ensure_hosted_docker_env()
+        info = subprocess.run([docker_bin, "info"], cwd=str(repo_root), capture_output=True, text=True, timeout=8, creationflags=windows_no_window_flags())
+        if info.returncode != 0:
+            raise HTTPException(status_code=503, detail="Docker engine is not running. Start Docker Desktop first.")
+
+        docker_op_state.update({
+            "busy": True,
+            "phase": "building_update",
+            "error": "",
+            "message": "Step 1/2: Pre-building updated SolarPV image while existing container stays online…",
+        })
+
+        def _update_worker() -> None:
+            try:
+                compose_args = _docker_compose_files(parsed)
+                b_proc = subprocess.run(
+                    [docker_bin, "compose", *compose_args, "build"],
+                    cwd=str(repo_root), capture_output=True, text=True, timeout=1800, creationflags=windows_no_window_flags(),
+                )
+                if b_proc.returncode != 0:
+                    err_tail = (b_proc.stderr or b_proc.stdout or "docker compose build failed").strip().splitlines()[-4:]
+                    docker_op_state.update({"busy": False, "phase": "failed", "error": " | ".join(err_tail), "message": "Image build failed; existing container was left untouched."})
+                    return
+                docker_op_state.update({"phase": "swapping_container", "message": "Step 2/2: Swapping running container to updated image (volumes & token preserved)…"})
+                u_proc = subprocess.run(
+                    [docker_bin, "compose", *compose_args, "up", "-d", "--force-recreate", "--remove-orphans"],
+                    cwd=str(repo_root), capture_output=True, text=True, timeout=300, creationflags=windows_no_window_flags(),
+                )
+                if u_proc.returncode != 0:
+                    err_tail = (u_proc.stderr or u_proc.stdout or "docker compose up failed").strip().splitlines()[-4:]
+                    docker_op_state.update({"busy": False, "phase": "failed", "error": " | ".join(err_tail), "message": "Container swap failed."})
+                    return
+                docker_op_state.update({"busy": False, "phase": "running", "error": "", "message": "Hosted Docker image rebuilt and container swapped cleanly with preserved data volumes."})
+            except Exception as exc:
+                docker_op_state.update({"busy": False, "phase": "failed", "error": str(exc), "message": f"Hosted Docker update failed: {exc}"})
+
+        threading.Thread(target=_update_worker, name="solarpv-docker-update", daemon=True).start()
+        return {"ok": True, "started": True, **docker_op_state}
+
     @router.post("/api/v1/system/docker-host/stop")
     def stop_docker_host() -> dict[str, Any]:
         """Stop the local Docker hosted container cleanly."""
@@ -815,7 +1082,9 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         docker_bin = shutil.which("docker")
         if not docker_bin:
             raise HTTPException(status_code=503, detail="Docker CLI was not found on PATH.")
-        proc = subprocess.run([docker_bin, "compose", "down"], cwd=str(repo_root), capture_output=True, text=True, timeout=60)
+        from ..bundle_paths import windows_no_window_flags
+        compose_args = _docker_compose_files(_parse_env_file(repo_root / ".env"))
+        proc = subprocess.run([docker_bin, "compose", *compose_args, "down", "--remove-orphans"], cwd=str(repo_root), capture_output=True, text=True, timeout=60, creationflags=windows_no_window_flags())
         if proc.returncode != 0:
             raise HTTPException(status_code=500, detail=(proc.stderr or proc.stdout or "docker compose down failed").strip())
         docker_op_state.update({"busy": False, "phase": "stopped", "error": "", "message": "Hosted Docker container stopped."})
@@ -829,6 +1098,7 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         {"id": "mcp", "name": "MCP Server SDK", "script": "Install_MCP_Components.bat", "desc": "Installs the Model Context Protocol SDK for AI host integration."},
         {"id": "localization", "name": "Advanced Localization", "script": "Install_Advanced_Localization_Components.bat", "desc": "Installs geospatial localization and projection dependencies."},
         {"id": "module_vector", "name": "Module Vector Footprints", "script": "Install_Module_Vector_Components.bat", "desc": "Installs vector geometry libraries for PV module footprint mapping."},
+        {"id": "vlm_lora", "name": "VLM LoRA Fine-Tuning Engine (LLaMA-Factory + Qwen-VL)", "script": "Install_VLM_LoRA_Components.bat", "desc": "Installs llamafactory, qwen-vl-utils, peft, and accelerate so LoRA CLI is Ready alongside Ollama."},
     )
 
     ort_provider_cache: dict[str, Any] = {"ts": 0.0, "providers": None, "error": ""}
@@ -853,6 +1123,12 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
 
     def _component_installed(comp_id: str) -> tuple[bool, str]:
         import importlib.util
+        if comp_id == "vlm_lora":
+            from ..vlm_trainer import resolve_lora_trainer_command
+            det = resolve_lora_trainer_command()
+            has_q = importlib.util.find_spec("qwen_vl_utils") is not None
+            ok = bool(det["available"]) and (has_q or det["engine"] == "peft-transformers-builtin")
+            return ok, (f"LoRA Ready ({det['engine']})" if ok else "LoRA CLI not installed yet")
         if comp_id == "training":
             has_torch = importlib.util.find_spec("torch") is not None
             has_yolo = importlib.util.find_spec("ultralytics") is not None
@@ -873,11 +1149,19 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
             ok = importlib.util.find_spec("mcp") is not None
             return ok, ("Installed" if ok else "Not installed")
         if comp_id == "localization":
-            ok = importlib.util.find_spec("rasterio") is not None and importlib.util.find_spec("pyproj") is not None
-            return ok, ("Installed" if ok else "Missing rasterio/pyproj")
+            has_torch = importlib.util.find_spec("torch") is not None
+            has_pycolmap = importlib.util.find_spec("pycolmap") is not None
+            has_lightglue = importlib.util.find_spec("lightglue") is not None
+            ok = has_torch and has_pycolmap
+            if ok:
+                detail = "Installed (PyCOLMAP + LightGlue)" if has_lightglue else "Installed (PyCOLMAP; LightGlue optional)"
+            else:
+                missing = [pkg for pkg, present in (("torch", has_torch), ("pycolmap", has_pycolmap)) if not present]
+                detail = "Missing " + "/".join(missing)
+            return ok, detail
         if comp_id == "module_vector":
-            ok = importlib.util.find_spec("shapely") is not None
-            return ok, ("Installed" if ok else "Missing shapely")
+            ok = importlib.util.find_spec("fiona") is not None
+            return ok, ("Installed (Fiona)" if ok else "Not installed (GeoJSON works without Fiona)")
         return False, "Unknown"
 
     @router.get("/api/v1/system/setup/components")
@@ -1057,43 +1341,161 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         tunnel_state.update({"active": False, "url": "", "error": "", "proc": None})
         return {"ok": True, "active": False}
 
+
+    @router.get("/api/v1/system/folder-map")
+    def get_system_folder_map() -> dict[str, Any]:
+        """Return a complete, untruncated map of all application data, training, export, cache, and log directories."""
+        from ..folder_map import build_application_folder_map
+
+        hosted_root_env = os.environ.get("SOLARPV_DATA_ROOT", "").strip()
+        hosted_root = Path(hosted_root_env).expanduser() if (deploy_mode == "hosted" and hosted_root_env) else None
+        return build_application_folder_map(
+            app_home=app_home,
+            settings=settings,
+            store=store,
+            deploy_mode=deploy_mode,
+            hosted_data_root=hosted_root,
+        )
+
+    @router.post("/api/v1/system/open-folder")
+    def open_folder_in_file_manager(payload: dict[str, Any]) -> dict[str, Any]:
+        """Open a real local directory (or parent directory of a file) in the desktop OS file manager."""
+        if deploy_mode != "desktop":
+            raise HTTPException(status_code=403, detail="Opening server folders is only available in local desktop mode.")
+        raw_path = str((payload or {}).get("path") or "").strip()
+        if not raw_path:
+            raise HTTPException(status_code=422, detail="Enter a folder path first.")
+        candidate = Path(raw_path).expanduser()
+        if is_link_or_reparse_point(candidate):
+            raise HTTPException(status_code=422, detail="Refusing to open a symbolic link or Windows reparse point.")
+        target = candidate if candidate.is_dir() else candidate.parent
+        if is_link_or_reparse_point(target) or not is_real_directory(target):
+            raise HTTPException(status_code=404, detail=f"Folder does not exist on disk yet: {target}")
+        resolved_dir = target.resolve(strict=True)
+        try:
+            if os.name == "nt":
+                os.startfile(str(resolved_dir))  # type: ignore[attr-defined]
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(resolved_dir)], close_fds=True)
+            else:
+                subprocess.Popen(["xdg-open", str(resolved_dir)], close_fds=True)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Could not open folder in file manager: {exc}") from exc
+        return {"opened": True, "path": str(resolved_dir)}
+
     @router.get("/api/v1/system/worker-logs")
     def get_worker_logs(kind: str = "train", tail: int = 120) -> dict[str, Any]:
-        """Return the tail of the newest training or inference worker log file."""
+        """Return a bounded, secret-redacted tail of the newest training or inference worker log file."""
+        from ..diagnostics import _read_log_tail
+
         safe_tail = max(10, min(500, int(tail)))
         log_root = app_home / "logs"
-        search_dir = (log_root / "inference_workers") if kind == "detect" and (log_root / "inference_workers").is_dir() else log_root
-        if not search_dir.is_dir():
+        try:
+            if log_root.exists():
+                reject_linked_path_components(app_home, log_root, label="Worker log directory")
+        except PathBoundaryError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        if kind == "missed":
+            missed_log = log_root / "missed_detections_diagnostics.log"
+            if is_regular_nonsymlink_file(missed_log):
+                redacted_m = _read_log_tail(missed_log, app_home).decode("utf-8", errors="replace")
+                m_lines = redacted_m.splitlines()
+                return {
+                    "ok": True,
+                    "log_file": str(missed_log),
+                    "content": "\n".join(m_lines[-safe_tail:]) or "(missed-issue diagnostics log is empty)",
+                }
+            return {
+                "ok": True,
+                "log_file": str(missed_log),
+                "content": "(no missed-issue diagnostic entries recorded yet — draw & save or import missed GeoJSON issues, or click 'Check in raw image & diagnose miss')",
+            }
+        inf_dir = log_root / "inference_workers"
+        search_dir = inf_dir if kind == "detect" and is_real_directory(inf_dir) else log_root
+        if not is_real_directory(search_dir):
             return {"ok": True, "log_file": "", "content": "(no log directory created yet)"}
         candidates = sorted(
-            [p for p in search_dir.glob("*.log") if p.is_file()],
-            key=lambda p: p.stat().st_mtime,
+            [p for p in search_dir.glob("*.log") if is_regular_nonsymlink_file(p)],
+            key=lambda p: p.lstat().st_mtime,
             reverse=True,
         )
-        if not candidates and search_dir != log_root and log_root.is_dir():
+        if not candidates and search_dir != log_root and is_real_directory(log_root):
             candidates = sorted(
-                [p for p in log_root.glob("*.log") if p.is_file()],
-                key=lambda p: p.stat().st_mtime,
+                [p for p in log_root.glob("*.log") if is_regular_nonsymlink_file(p)],
+                key=lambda p: p.lstat().st_mtime,
                 reverse=True,
             )
         if not candidates:
             return {"ok": True, "log_file": "", "content": "(no worker log files found yet)"}
         newest = candidates[0]
-        lines = newest.read_text(encoding="utf-8", errors="replace").splitlines()
+        redacted_tail = _read_log_tail(newest, app_home).decode("utf-8", errors="replace")
+        lines = redacted_tail.splitlines()
         return {"ok": True, "log_file": newest.name, "content": "\n".join(lines[-safe_tail:]) or "(log file is empty)"}
 
+    def _resolve_parity_onnx_model(requested: str = "") -> Path:
+        if requested:
+            candidate = Path(requested).expanduser()
+            if is_regular_nonsymlink_file(candidate) and candidate.suffix.lower() == ".onnx":
+                return candidate.resolve()
+            raise HTTPException(status_code=422, detail=f"Valid .onnx model file not found: {requested}")
+        try:
+            active_wp = str(UIStateStore(app_home / "ui_state.json").get().get("weightsPath") or "").strip()
+            if active_wp:
+                active_cand = Path(active_wp).expanduser()
+                if is_regular_nonsymlink_file(active_cand) and active_cand.suffix.lower() == ".onnx":
+                    return active_cand.resolve()
+        except Exception:
+            pass
+        try:
+            proj = store.ensure_default_project()
+            rows = store.list_project_records(proj["id"], "models")
+            for rec in sorted(rows, key=lambda x: str(x.get("created_at") or ""), reverse=True):
+                wp = str(rec.get("weights_path") or "").strip()
+                if wp:
+                    reg_cand = Path(wp).expanduser()
+                    if is_regular_nonsymlink_file(reg_cand) and reg_cand.suffix.lower() == ".onnx":
+                        return reg_cand.resolve()
+        except Exception:
+            pass
+        weights_cfg = str(settings.get().get("PATHS", {}).get("WeightsFolder", "") or "").strip()
+        search_dirs: list[Path] = ([Path(weights_cfg).expanduser()] if weights_cfg else []) + [
+            app_home / "models", app_home / "weights", app_home / "runs", repo_root / "models",
+        ]
+        found: list[Path] = []
+        for folder in search_dirs:
+            if folder.is_dir():
+                found.extend(item for item in folder.rglob("*.onnx") if is_regular_nonsymlink_file(item))
+        if not found:
+            raise HTTPException(
+                status_code=422,
+                detail="No .onnx model found. Select, upload, or export a validated .onnx model first.",
+            )
+        found.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        return found[0].resolve()
+
     @router.post("/api/v1/system/onnx-parity")
-    def run_onnx_parity_check() -> dict[str, Any]:
+    def run_onnx_parity_check(payload: dict[str, Any] | None = None) -> dict[str, Any]:
         """Run onnx_provider_parity.py to verify CPU vs GPU ONNX numerical parity."""
         if deploy_mode != "desktop":
             raise HTTPException(status_code=403, detail="ONNX parity check is only available in local desktop mode.")
         import subprocess
-        script = repo_root / "onnx_provider_parity.py"
-        if not script.is_file():
-            raise HTTPException(status_code=404, detail="onnx_provider_parity.py not found.")
-        proc = subprocess.run([sys.executable, str(script)], cwd=str(repo_root), capture_output=True, text=True, timeout=60)
+        from ..bundle_paths import is_frozen_exe, windows_no_window_flags
+        requested_model = str((payload or {}).get("model") or "").strip()
+        model_path = _resolve_parity_onnx_model(requested_model)
+        if is_frozen_exe():
+            cmd = [sys.executable, "--internal-onnx-parity", str(model_path)]
+        else:
+            script = repo_root / "onnx_provider_parity.py"
+            if not script.is_file():
+                raise HTTPException(status_code=404, detail="onnx_provider_parity.py not found.")
+            cmd = [sys.executable, str(script), str(model_path)]
+        proc = subprocess.run(
+            cmd,
+            cwd=str(repo_root), capture_output=True, text=True, timeout=90,
+            creationflags=windows_no_window_flags(),
+        )
         output = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
-        return {"ok": proc.returncode == 0, "exit_code": proc.returncode, "output": output.strip() or "(no output)"}
+        return {"ok": proc.returncode == 0, "exit_code": proc.returncode, "model": str(model_path), "output": output.strip() or "(no output)"}
 
     @router.get("/api/v1/system/app-update/check")
     def check_app_updates() -> dict[str, Any]:
@@ -1187,5 +1589,69 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         else:
             startup_cmd.unlink(missing_ok=True)
         return {"ok": True, "enabled": startup_cmd.is_file()}
+
+
+    @router.get("/api/v1/system/torch-status")
+    def get_torch_accelerator_status() -> dict[str, Any]:
+        """Inspect installed PyTorch / TorchVision / CUDA versions and detected NVIDIA driver channel."""
+        info: dict[str, Any] = {"torch_installed": False, "torch_version": None, "cuda_available": False, "cuda_version": None, "gpu_name": None, "recommended_channel": "cpu"}
+        try:
+            import torch
+            info["torch_installed"] = True
+            info["torch_version"] = getattr(torch, "__version__", None)
+            info["cuda_version"] = getattr(torch.version, "cuda", None)
+            info["cuda_available"] = bool(torch.cuda.is_available())
+            if info["cuda_available"]:
+                info["gpu_name"] = str(torch.cuda.get_device_name(0))
+        except Exception:
+            pass
+        try:
+            import install_torch as _it
+            drv = _it.detect_driver()
+            ch, _ = _it.choose_index(drv)
+            info["nvidia_smi_summary"] = (drv or "").splitlines()[0] if drv else None
+            info["recommended_channel"] = ch
+        except Exception:
+            pass
+        return info
+
+    @router.post("/api/v1/system/install-torch")
+    def run_install_torch_channel(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Expose install_torch.py (--channel auto|cpu|cu126|cu128|cu130 / --verify) directly in the UI."""
+        if deploy_mode != "desktop":
+            raise HTTPException(status_code=403, detail="PyTorch channel installer is only available in local desktop mode.")
+        import subprocess
+        from ..bundle_paths import windows_no_window_flags
+        body = payload or {}
+        channel = str(body.get("channel") or "auto").strip().lower()
+        if channel not in {"auto", "cpu", "cu126", "cu128", "cu130"}:
+            raise HTTPException(status_code=422, detail="Unsupported PyTorch channel.")
+        verify_only = bool(body.get("verify_only", False))
+        script = repo_root / "install_torch.py"
+        if not script.is_file():
+            raise HTTPException(status_code=404, detail="install_torch.py not found.")
+        log_file = app_home / "logs" / f"install_torch_{channel}.log"
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+        cmd = [sys.executable, str(script), "--channel", channel, "--log", str(log_file)]
+        if verify_only:
+            cmd.append("--verify")
+        proc = subprocess.run(cmd, cwd=str(repo_root), capture_output=True, text=True, timeout=600 if not verify_only else 45, creationflags=windows_no_window_flags())
+        return {
+            "ok": proc.returncode == 0,
+            "channel": channel,
+            "verify_only": verify_only,
+            "return_code": proc.returncode,
+            "output": ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip(),
+            "log_file": str(log_file),
+        }
+
+    @router.post("/api/v1/system/preflight")
+    def run_local_deployment_preflight(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Run thermoai.deployment.run_preflight() directly from the UI without CLI commands."""
+        from ..deployment import run_preflight
+        profile = str((payload or {}).get("profile") or "auto").strip()
+        if profile not in {"auto", "cpu", "cu126", "cu128", "cu130"}:
+            profile = "auto"
+        return run_preflight(app_root=repo_root, app_home=app_home)
 
     return router

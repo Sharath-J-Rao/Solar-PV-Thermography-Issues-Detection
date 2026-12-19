@@ -7,6 +7,8 @@ active source dataset and backed up, rather than converted to background samples
 """
 from __future__ import annotations
 
+from .filesystem import is_link_or_reparse_point
+
 import csv
 from functools import lru_cache
 import hashlib
@@ -119,9 +121,75 @@ def _image_label_path(image_path: Path) -> Path:
     return Path(*parts).with_suffix(".txt")
 
 
-def _validate_obb_labels(label_paths: Iterable[Path], class_count: int, yaml_path: Path) -> tuple[int, int]:
-    from shapely.geometry import Polygon
+@lru_cache(maxsize=16384)
+def _validate_and_count_single_obb_label(
+    label_path_str: str, mtime_ns: int, size_bytes: int, class_count: int
+) -> tuple[tuple[int, int], ...]:
+    """Validate one YOLO-OBB label file once per file stat and return ((class_idx, count), ...)."""
+    label_path = Path(label_path_str)
+    try:
+        lines = label_path.read_text(encoding="utf-8-sig").splitlines()
+    except OSError as exc:
+        raise TrainingDataError(f"Cannot read label file {label_path}: {exc}") from exc
+    counts: dict[int, int] = {}
+    Polygon = None
+    for line_no, line in enumerate(lines, 1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        fields = stripped.split()
+        if len(fields) != 9:
+            raise TrainingDataError(
+                f"Expected YOLO-OBB rows with 9 values (class + 4 XY corners), found {len(fields)} "
+                f"at {label_path}:{line_no}. This app expects oriented-box labels."
+            )
+        try:
+            cls = int(fields[0])
+            coords = [float(value) for value in fields[1:]]
+        except ValueError as exc:
+            raise TrainingDataError(f"Non-numeric YOLO-OBB label at {label_path}:{line_no}") from exc
+        if not 0 <= cls < class_count:
+            raise TrainingDataError(
+                f"Class index {cls} is outside 0..{class_count - 1} at {label_path}:{line_no}"
+            )
+        if not all(math.isfinite(value) and 0.0 <= value <= 1.0 for value in coords):
+            raise TrainingDataError(f"OBB coordinates must be finite and normalized to 0..1 at {label_path}:{line_no}")
+        p0 = (coords[0], coords[1])
+        p1 = (coords[2], coords[3])
+        p2 = (coords[4], coords[5])
+        p3 = (coords[6], coords[7])
+        points = (p0, p1, p2, p3)
+        if len(set(points)) != 4:
+            raise TrainingDataError(f"OBB must contain four distinct corners at {label_path}:{line_no}")
+        # Fast convex-quadrilateral shoelace & cross-product turn check; falls back to GEOS only on concave quads.
+        area2 = (
+            (p0[0] * p1[1] - p1[0] * p0[1])
+            + (p1[0] * p2[1] - p2[0] * p1[1])
+            + (p2[0] * p3[1] - p3[0] * p2[1])
+            + (p3[0] * p0[1] - p0[0] * p3[1])
+        )
+        c0 = (p1[0] - p0[0]) * (p2[1] - p1[1]) - (p1[1] - p0[1]) * (p2[0] - p1[0])
+        c1 = (p2[0] - p1[0]) * (p3[1] - p2[1]) - (p2[1] - p1[1]) * (p3[0] - p2[0])
+        c2 = (p3[0] - p2[0]) * (p0[1] - p3[1]) - (p3[1] - p2[1]) * (p0[0] - p3[0])
+        c3 = (p0[0] - p3[0]) * (p1[1] - p0[1]) - (p0[1] - p3[1]) * (p1[0] - p0[0])
+        strictly_convex = (c0 > 1e-12 and c1 > 1e-12 and c2 > 1e-12 and c3 > 1e-12) or (
+            c0 < -1e-12 and c1 < -1e-12 and c2 < -1e-12 and c3 < -1e-12
+        )
+        if strictly_convex:
+            if 0.5 * abs(area2) <= 1e-8:
+                raise TrainingDataError(f"OBB corners form an invalid or zero-area polygon at {label_path}:{line_no}")
+        else:
+            if Polygon is None:
+                from shapely.geometry import Polygon as _ShapelyPolygon
+                Polygon = _ShapelyPolygon
+            polygon = Polygon(points)
+            if not polygon.is_valid or polygon.area <= 1e-8:
+                raise TrainingDataError(f"OBB corners form an invalid or zero-area polygon at {label_path}:{line_no}")
+        counts[cls] = counts.get(cls, 0) + 1
+    return tuple(sorted(counts.items()))
 
+
+def _validate_obb_labels(label_paths: Iterable[Path], class_count: int, yaml_path: Path) -> tuple[int, int]:
     labelled = 0
     missing = 0
     for label_path in label_paths:
@@ -130,36 +198,10 @@ def _validate_obb_labels(label_paths: Iterable[Path], class_count: int, yaml_pat
             continue
         labelled += 1
         try:
-            lines = label_path.read_text(encoding="utf-8-sig").splitlines()
+            st = label_path.stat()
         except OSError as exc:
             raise TrainingDataError(f"Cannot read label file {label_path}: {exc}") from exc
-        for line_no, line in enumerate(lines, 1):
-            stripped = line.strip()
-            if not stripped or stripped.startswith("#"):
-                continue
-            fields = stripped.split()
-            if len(fields) != 9:
-                raise TrainingDataError(
-                    f"Expected YOLO-OBB rows with 9 values (class + 4 XY corners), found {len(fields)} "
-                    f"at {label_path}:{line_no}. This app expects oriented-box labels."
-                )
-            try:
-                cls = int(fields[0])
-                coords = [float(value) for value in fields[1:]]
-            except ValueError as exc:
-                raise TrainingDataError(f"Non-numeric YOLO-OBB label at {label_path}:{line_no}") from exc
-            if not 0 <= cls < class_count:
-                raise TrainingDataError(
-                    f"Class index {cls} is outside 0..{class_count - 1} at {label_path}:{line_no}"
-                )
-            if not all(math.isfinite(value) and 0.0 <= value <= 1.0 for value in coords):
-                raise TrainingDataError(f"OBB coordinates must be finite and normalized to 0..1 at {label_path}:{line_no}")
-            points = [(coords[i], coords[i + 1]) for i in range(0, 8, 2)]
-            if len(set(points)) != 4:
-                raise TrainingDataError(f"OBB must contain four distinct corners at {label_path}:{line_no}")
-            polygon = Polygon(points)
-            if not polygon.is_valid or polygon.area <= 1e-8:
-                raise TrainingDataError(f"OBB corners form an invalid or zero-area polygon at {label_path}:{line_no}")
+        _validate_and_count_single_obb_label(str(label_path), int(st.st_mtime_ns), int(st.st_size), int(class_count))
     return labelled, missing
 
 
@@ -305,10 +347,18 @@ def _remove_deleted_images_from_image_lists(
 
 def _known_absent_indices(config: dict[str, Any], names: list[str], yaml_path: Path) -> list[int]:
     """Resolve optional folder-level confirmed-absence classes from data.yaml."""
-    raw = config.get("known_absent_classes", [])
-    if raw in (None, ""):
+    raw_primary = config.get("known_absent_classes", [])
+    raw_remapped = config.get("remapped_absent_classes", [])
+    values: list[Any] = []
+    for part in (raw_primary, raw_remapped):
+        if part in (None, ""):
+            continue
+        if isinstance(part, list):
+            values.extend(part)
+        else:
+            values.append(part)
+    if not values:
         return []
-    values = raw if isinstance(raw, list) else [raw]
     name_lookup = {name.casefold(): index for index, name in enumerate(names)}
     try:
         from .config import canonical_class_taxonomy
@@ -393,31 +443,33 @@ def folder_supervision_group_id(module_type: str, active_classes: list[int] | tu
     return f"{normalized_type}_mask_{digest}"
 
 
-def _inspect_training_image_modes(images: list[Path]) -> dict[str, int]:
-    """Count source image modes without changing pixels or file formats.
+@lru_cache(maxsize=16384)
+def _cached_image_mode_category(image_path_str: str, mtime_ns: int, size_bytes: int) -> str:
+    from PIL import Image
 
-    Ultralytics' standard OpenCV loader expands L/1 grayscale and P palette images
-    to three-channel BGR for the model. Keep the original source files untouched;
-    this metadata makes those inputs visible in the preparation manifest.
-    """
+    with Image.open(image_path_str) as image:
+        mode = str(image.mode or "unknown")
+    if mode in {"1", "L", "LA", "I", "I;16", "I;16L", "I;16B", "F"}:
+        return "grayscale"
+    if mode == "P":
+        return "paletted"
+    if mode in {"RGB", "RGBA", "RGBX"}:
+        return "color"
+    return f"other:{mode}"
+
+
+def _inspect_training_image_modes(images: list[Path]) -> dict[str, int]:
+    """Count source image modes without changing pixels or file formats (stat-cached)."""
     try:
-        from PIL import Image
+        import PIL.Image  # noqa: F401
     except ImportError:
         return {"inspection_unavailable": len(images)}
     counts: dict[str, int] = {}
     for image_path in images:
         try:
-            with Image.open(image_path) as image:
-                mode = str(image.mode or "unknown")
-                if mode in {"1", "L", "LA", "I", "I;16", "I;16L", "I;16B", "F"}:
-                    category = "grayscale"
-                elif mode == "P":
-                    category = "paletted"
-                elif mode in {"RGB", "RGBA", "RGBX"}:
-                    category = "color"
-                else:
-                    category = f"other:{mode}"
-                counts[category] = counts.get(category, 0) + 1
+            st = image_path.stat()
+            category = _cached_image_mode_category(str(image_path), int(st.st_mtime_ns), int(st.st_size))
+            counts[category] = counts.get(category, 0) + 1
         except Exception as exc:
             raise TrainingDataError(f"Training image cannot be inspected ({image_path}): {exc}") from exc
     return counts
@@ -464,41 +516,39 @@ def _load_source(yaml_path: Path) -> dict[str, Any]:
     labelled_images: list[Path] = []
     missing_label_files = 0
     empty_label_files = 0
+    classes_present: set[int] = set()
+    per_image_class_counts: dict[Path, tuple[tuple[int, int], ...]] = {}
     for image in images:
         label_path = _image_label_path(image)
         if not label_path.is_file():
             missing_label_files += 1
             continue
         try:
-            has_rows = any(
-                line.strip() and not line.lstrip().startswith("#")
-                for line in label_path.read_text(encoding="utf-8-sig").splitlines()
-            )
+            st = label_path.stat()
         except OSError as exc:
             raise TrainingDataError(f"Cannot read label file {label_path}: {exc}") from exc
-        if not has_rows:
+        if st.st_size == 0:
+            empty_label_files += 1
+            continue
+        cls_pairs = _validate_and_count_single_obb_label(
+            str(label_path), int(st.st_mtime_ns), int(st.st_size), len(names)
+        )
+        if not cls_pairs:
             empty_label_files += 1
             continue
         labelled_images.append(image)
+        per_image_class_counts[image] = cls_pairs
+        for c_idx, _cnt in cls_pairs:
+            classes_present.add(c_idx)
     images = labelled_images
     if not images:
         raise TrainingDataError(
             f"No labelled positive images remain in {yaml_path}. Images with missing or empty labels are excluded. "
             "To use background images, add them explicitly under Train → Negative Samples."
         )
-    labels = [_image_label_path(image) for image in images]
-    labelled_count, missing_labels = _validate_obb_labels(labels, len(names), yaml_path)
-    if labelled_count == 0:
-        raise TrainingDataError(f"No valid labelled positive images were found in {yaml_path}")
+    labelled_count = len(images)
+    missing_labels = 0
     image_mode_counts = _inspect_training_image_modes(images)
-
-    # Folder-level supervision is the union of every class reviewed in this source dataset.
-    classes_present: set[int] = set()
-    for label_path in labels:
-        for line in label_path.read_text(encoding="utf-8-sig").splitlines():
-            fields = line.split()
-            if fields and not fields[0].startswith("#"):
-                classes_present.add(int(fields[0]))
     if legacy_taxonomy and 33 in classes_present:
         raise TrainingDataError(
             f"Legacy dataset {yaml_path} contains Clip Boundary labels at index 33. "
@@ -543,10 +593,12 @@ def _load_source(yaml_path: Path) -> dict[str, Any]:
         "gsd": source_gsd,
         "names": names,
         "images": images,
+        "per_image_class_counts": per_image_class_counts,
         "image_mode_counts": image_mode_counts,
         "module_type": module_type,
         "training_only": bool(config.get("training_only", False)),
         "reviewed_missed_issues": bool(config.get("reviewed_missed_issues", False)),
+        "confirmed_positive_feedback": bool(config.get("confirmed_positive_feedback", False)),
         "classes_present": sorted(classes_present),
         "known_absent_classes": sorted(known_absent),
         "folder_known_classes": folder_known_classes,
@@ -796,6 +848,7 @@ def prepare_virtual_dataset(
     validation_fraction: float = 0.2,
     seed: int = 42,
     split_strategy: str = "image",
+    technology_filter: str = "all",
     validation_dataset_dir: str | Path | None = None,
     negative_samples: list[dict[str, str]] | None = None,
     training_only_yamls: list[str | Path] | None = None,
@@ -856,7 +909,33 @@ def prepare_virtual_dataset(
     else:
         all_yaml_files = list(yaml_files)
 
-    sources = [_load_source(path) for path in all_yaml_files]
+    from concurrent.futures import ThreadPoolExecutor
+
+    extra_yaml_set = set(extra_yaml_files)
+    candidate_yaml_files: list[Path] = []
+    if technology_filter in {"crystalline_silicon", "thin_film"}:
+        for y_path in all_yaml_files:
+            y_cfg = _safe_yaml_load(y_path)
+            if y_path in extra_yaml_set and not bool(y_cfg.get("training_only", False)):
+                raise TrainingDataError(
+                    f"Additional source {y_path} is not marked training_only: true. "
+                    "Only reviewer-derived training-only datasets can use this input."
+                )
+            if _source_module_type(y_cfg, y_path) == technology_filter:
+                candidate_yaml_files.append(y_path)
+        if not candidate_yaml_files:
+            raise TrainingDataError(
+                f"No source dataset folders matched module technology filter {technology_filter!r}."
+            )
+    else:
+        candidate_yaml_files = list(all_yaml_files)
+
+    load_workers = min(len(candidate_yaml_files), min(8, max(1, os.cpu_count() or 4)))
+    if load_workers <= 1:
+        sources = [_load_source(path) for path in candidate_yaml_files]
+    else:
+        with ThreadPoolExecutor(max_workers=load_workers) as pool:
+            sources = list(pool.map(_load_source, candidate_yaml_files))
     explicit_validation_source_indices = {
         idx for idx, src in enumerate(sources)
         if split_strategy == "testing_dataset" and src["yaml_path"] in set(validation_yaml_files)
@@ -892,6 +971,7 @@ def prepare_virtual_dataset(
     globally_seen: set[Path] = set()
     image_groups: dict[str, str] = {}
     group_masks: dict[str, list[int]] = {}
+    group_absent_masks: dict[str, list[int]] = {}
     group_labels: dict[str, list[str]] = {}
     group_module_types: dict[str, str] = {}
     source_group_records: list[dict[str, Any]] = []
@@ -917,6 +997,7 @@ def prepare_virtual_dataset(
         module_type = str(source.get("module_type") or "other")
         group_id = folder_supervision_group_id(module_type, active_classes)
         group_masks[group_id] = active_classes
+        group_absent_masks[group_id] = list(source.get("known_absent_classes") or [])
         group_labels[group_id] = [source["names"][index] for index in active_classes]
         group_module_types[group_id] = module_type
         for image in source["images"]:
@@ -965,6 +1046,8 @@ def prepare_virtual_dataset(
             split_label = "validation" if validation else "train"
 
         train_images.extend(training)
+        if training and bool(source.get("reviewed_missed_issues", False)):
+            train_images.extend(training)
         val_images.extend(validation)
         source_summaries.append({
             "dataset": str(source["dataset_dir"]),
@@ -975,6 +1058,7 @@ def prepare_virtual_dataset(
             "image_modes": dict(source.get("image_mode_counts") or {}),
             "training_only": bool(source.get("training_only", False)),
             "reviewed_missed_issues": bool(source.get("reviewed_missed_issues", False)),
+            "confirmed_positive_feedback": bool(source.get("confirmed_positive_feedback", False)),
             "labelled_images": source["labelled_images"],
             "missing_label_files": source["missing_labels"],
             "empty_label_images_excluded": source.get("empty_labels_excluded", 0),
@@ -1019,35 +1103,69 @@ def prepare_virtual_dataset(
     positive_paths = {str(item).casefold() for item in globally_seen}
     positive_hashes: set[str] = set()
     duplicate_negative_images_skipped = 0
-    # Only hash the positive pool when shared negatives exist; this prevents the same
-    # physical image from appearing once with boxes and again as a background-only sample.
-    if negative_samples:
-        for positive_image in globally_seen:
-            try:
-                hasher = hashlib.sha256()
-                with positive_image.open("rb") as image_handle:
-                    for chunk in iter(lambda: image_handle.read(1024 * 1024), b""):
-                        hasher.update(chunk)
-                positive_hashes.add(hasher.hexdigest())
-            except OSError as exc:
-                raise TrainingDataError(f"Cannot read positive dataset image {positive_image}: {exc}") from exc
+    def _hash_image_file(img_p: Path) -> str:
+        hasher = hashlib.sha256()
+        with img_p.open("rb") as image_handle:
+            for chunk in iter(lambda: image_handle.read(1024 * 1024), b""):
+                hasher.update(chunk)
+        return hasher.hexdigest()
+
+    def _negative_conflicts_technology(sample_dict: dict[str, str], active_filter: str) -> bool:
+        if active_filter not in {"crystalline_silicon", "thin_film"}:
+            return False
+        for raw_p in (sample_dict.get("source"), sample_dict.get("path")):
+            if not raw_p:
+                continue
+            for part in Path(str(raw_p)).parts:
+                try:
+                    part_tech = normalize_module_type(part, allow_mixed=False)
+                except ValueError:
+                    continue
+                if part_tech in {"crystalline_silicon", "thin_film"} and part_tech != active_filter:
+                    return True
+        return False
+
+    resolved_negative_candidates: list[tuple[dict[str, str], Path, int]] = []
+    negative_candidate_sizes: set[int] = set()
     for sample in negative_samples or []:
+        if _negative_conflicts_technology(sample, technology_filter):
+            continue
         try:
             source_image = Path(str(sample.get("path", ""))).expanduser().resolve(strict=True)
+            st_size = int(source_image.stat().st_size)
         except (OSError, RuntimeError) as exc:
             raise TrainingDataError(f"A registered negative-sample image is unavailable: {sample.get('path')}: {exc}") from exc
         if not source_image.is_file() or source_image.suffix.lower() not in IMAGE_EXTENSIONS:
             raise TrainingDataError(f"Unsupported or missing negative-sample image: {source_image}")
+        resolved_negative_candidates.append((sample, source_image, st_size))
+        negative_candidate_sizes.add(st_size)
+
+    if resolved_negative_candidates:
+        size_matched_positives: list[Path] = []
+        for positive_image in globally_seen:
+            try:
+                if int(positive_image.stat().st_size) in negative_candidate_sizes:
+                    size_matched_positives.append(positive_image)
+            except OSError as exc:
+                raise TrainingDataError(f"Cannot read positive dataset image {positive_image}: {exc}") from exc
+        if size_matched_positives:
+            hash_workers = min(len(size_matched_positives), min(8, max(1, os.cpu_count() or 4)))
+            try:
+                if hash_workers <= 1:
+                    positive_hashes.update(_hash_image_file(p) for p in size_matched_positives)
+                else:
+                    with ThreadPoolExecutor(max_workers=hash_workers) as pool:
+                        positive_hashes.update(pool.map(_hash_image_file, size_matched_positives))
+            except OSError as exc:
+                raise TrainingDataError(f"Cannot read positive dataset image: {exc}") from exc
+
+    for sample, source_image, _st_size in resolved_negative_candidates:
         path_key = str(source_image).casefold()
         if path_key in positive_paths or path_key in negative_seen_paths:
             duplicate_negative_images_skipped += 1
             continue
         try:
-            hasher = hashlib.sha256()
-            with source_image.open("rb") as image_handle:
-                for chunk in iter(lambda: image_handle.read(1024 * 1024), b""):
-                    hasher.update(chunk)
-            digest = hasher.hexdigest()
+            digest = _hash_image_file(source_image)
         except OSError as exc:
             raise TrainingDataError(f"Cannot read negative-sample image {source_image}: {exc}") from exc
         if digest in negative_seen_hashes or digest in positive_hashes:
@@ -1056,6 +1174,7 @@ def prepare_virtual_dataset(
         negative_seen_paths.add(path_key)
         negative_seen_hashes.add(digest)
         negative_records.append({"source_path": source_image, "category": str(sample.get("category", "other")),
+                                 "hard_negative": bool(sample.get("hard_negative")),
                                  "source": str(sample.get("source", source_image.parent)), "sha256": digest})
 
     out_base = Path(output_root).expanduser().resolve()
@@ -1142,17 +1261,32 @@ def prepare_virtual_dataset(
                 # Empty YOLO-OBB label files mark the complete image as a background sample.
                 (negative_labels_dir / f"{target_image.stem}.txt").write_text("", encoding="utf-8")
                 split_paths.append(target_image.resolve())
-                image_groups[_path_key(target_image)] = "all_classes_negative"
+                is_hard_neg_rec = bool(record.get("hard_negative")) or ("hard_negatives" in {p.casefold() for p in Path(str(record.get("source", ""))).parts})
+                image_groups[_path_key(target_image)] = "hard_negative_2x" if is_hard_neg_rec else "all_classes_negative"
                 source_key = (record["source"], record["category"])
                 negative_source_counts[source_key] = negative_source_counts.get(source_key, 0) + 1
         train_images.extend(negative_train_images)
         val_images.extend(negative_val_images)
 
     # Explicitly registered negative samples are verified background for every configured class.
+    # Reviewer-excluded / GeoJSON-unmatched false positives receive a 2.0x negative BCE penalty weight.
+    group_negative_weights: dict[str, float] = {}
+    hard_negative_count = sum(
+        1 for r in negative_records
+        if bool(r.get("hard_negative")) or ("hard_negatives" in {p.casefold() for p in Path(str(r.get("source", ""))).parts})
+    )
     if negative_records:
         group_masks["all_classes_negative"] = list(range(len(canonical_names)))
+        group_absent_masks["all_classes_negative"] = list(range(len(canonical_names)))
         group_labels["all_classes_negative"] = list(canonical_names)
         group_module_types["all_classes_negative"] = "all"
+        group_negative_weights["all_classes_negative"] = 1.0
+        if hard_negative_count > 0:
+            group_masks["hard_negative_2x"] = list(range(len(canonical_names)))
+            group_absent_masks["hard_negative_2x"] = list(range(len(canonical_names)))
+            group_labels["hard_negative_2x"] = list(canonical_names)
+            group_module_types["hard_negative_2x"] = "all"
+            group_negative_weights["hard_negative_2x"] = 2.0
 
     train_file = merged_dir / "train.txt"
     val_file = merged_dir / "val.txt"
@@ -1170,6 +1304,8 @@ def prepare_virtual_dataset(
         "class_count": len(canonical_names),
         "classes": canonical_names,
         "group_masks": group_masks,
+        "group_absent_masks": group_absent_masks,
+        "group_negative_weights": group_negative_weights,
         "group_class_names": group_labels,
         "group_module_types": group_module_types,
         "image_groups": image_groups,
@@ -1202,6 +1338,7 @@ def prepare_virtual_dataset(
         "positive_source_images_copied": False,
         "training_gsd": training_gsd,
         "negative_samples_staged_to_cache": len(negative_records),
+        "hard_negative_2x_samples_staged": hard_negative_count,
         "disk_space_preflight": {
             "path": disk_report.path, "free_bytes": disk_report.free_bytes,
             "estimated_required_bytes": disk_report.required_bytes,
@@ -1218,6 +1355,7 @@ def prepare_virtual_dataset(
         ),
         "training_only_images": sum(len(unique_source_images[index]) for index, source in enumerate(sources) if source.get("training_only", False)),
         "reviewed_missed_issues_images": sum(len(unique_source_images[index]) for index, source in enumerate(sources) if source.get("reviewed_missed_issues", False)),
+        "confirmed_positive_feedback_images": sum(len(unique_source_images[index]) for index, source in enumerate(sources) if source.get("confirmed_positive_feedback", False)),
         "split_policy": (
             "deterministic, independently shuffled image-level split within each source dataset folder"
             if split_strategy == "image" else
@@ -1278,6 +1416,40 @@ def prepare_virtual_dataset(
             "BGR for the model; the model channel count remains three."
         ),
     }
+    cached_counts_by_img: dict[Path, tuple[tuple[int, int], ...]] = {}
+    for _src in sources:
+        cached_counts_by_img.update(_src.get("per_image_class_counts") or {})
+
+    def _accumulate_split_counts(split_imgs: list[Path]) -> dict[str, int]:
+        acc: dict[str, int] = {}
+        for _img_path in split_imgs:
+            pairs = cached_counts_by_img.get(_img_path)
+            if pairs is None:
+                _lbl_path = _image_label_path(_img_path)
+                if not _lbl_path.is_file():
+                    continue
+                try:
+                    _st = _lbl_path.stat()
+                    if _st.st_size == 0:
+                        continue
+                    pairs = _validate_and_count_single_obb_label(
+                        str(_lbl_path), int(_st.st_mtime_ns), int(_st.st_size), len(canonical_names)
+                    )
+                except (OSError, ValueError, TrainingDataError):
+                    continue
+            for _cidx, _cnt in pairs:
+                if 0 <= _cidx < len(canonical_names):
+                    _cname = canonical_names[_cidx]
+                    acc[_cname] = acc.get(_cname, 0) + int(_cnt)
+        return acc
+
+    class_counts = _accumulate_split_counts(train_images)
+    val_class_counts = _accumulate_split_counts(val_images)
+    total_images_count = len(train_images) + len(val_images)
+    manifest["total_images"] = total_images_count
+    manifest["technology_filter"] = technology_filter
+    manifest["class_counts"] = class_counts
+    manifest["val_class_counts"] = val_class_counts
     (merged_dir / "dataset_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return {
         "source_parent": str(parent),
@@ -1286,6 +1458,10 @@ def prepare_virtual_dataset(
         "train_list": str(train_file),
         "val_list": str(val_file),
         "classes": canonical_names,
+        "total_images": total_images_count,
+        "technology_filter": technology_filter,
+        "class_counts": class_counts,
+        "val_class_counts": val_class_counts,
         "supervision_manifest": str(supervision_manifest_path.resolve()),
         "folder_level_supervision": {
             "group_count": len(group_masks),
@@ -1323,6 +1499,7 @@ def prepare_virtual_dataset(
         "split_strategy_label": manifest["split_strategy_label"],
         "training_only_images": sum(len(unique_source_images[index]) for index, source in enumerate(sources) if source.get("training_only", False)),
         "reviewed_missed_issues_images": sum(len(unique_source_images[index]) for index, source in enumerate(sources) if source.get("reviewed_missed_issues", False)),
+        "confirmed_positive_feedback_images": sum(len(unique_source_images[index]) for index, source in enumerate(sources) if source.get("confirmed_positive_feedback", False)),
         "source_folder_split": source_split_details if split_strategy == "source_folder" else None,
         "validation_warning": manifest["validation_warning"],
     }
@@ -1356,13 +1533,21 @@ def _read_split_image_paths(data_yaml: Path, key: str) -> list[Path]:
     raw_entry = cfg.get(key)
     if not raw_entry:
         return []
-    base = Path(cfg.get("path") or data_yaml.parent)
-    entry_path = Path(str(raw_entry))
-    if not entry_path.is_absolute():
-        entry_path = (base / entry_path).resolve()
-    if entry_path.is_file() and entry_path.suffix.lower() == ".txt":
-        return [Path(line.strip()) for line in entry_path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    return []
+    base = _dataset_root(cfg, data_yaml)
+    if isinstance(raw_entry, str):
+        entry_path = Path(raw_entry)
+        if not entry_path.is_absolute():
+            entry_path = (base / entry_path).resolve()
+        if entry_path.is_file() and entry_path.suffix.lower() == ".txt":
+            resolved_items: list[Path] = []
+            for line in entry_path.read_text(encoding="utf-8").splitlines():
+                item = line.strip()
+                if not item:
+                    continue
+                p = Path(item)
+                resolved_items.append(p if p.is_absolute() else (entry_path.parent / p).resolve())
+            return resolved_items
+    return _expand_image_entry(raw_entry, base)
 
 
 def discover_present_classes_in_dataset(data_yaml: str | Path) -> list[int]:
@@ -1465,10 +1650,23 @@ def update_replay_bank(
     """Maintain a diverse reservoir of up to max_per_class hash-deduplicated exemplars per canonical class."""
     bank = Path(replay_bank_dir).expanduser().resolve()
     bank.mkdir(parents=True, exist_ok=True)
-    train_paths = _read_split_image_paths(Path(data_yaml).expanduser().resolve(), "train")
+    resolved_yaml = Path(data_yaml).expanduser().resolve()
+    train_paths = _read_split_image_paths(resolved_yaml, "train")
+    sup_manifest: dict[str, Any] = {}
+    sup_path = resolved_yaml.parent / "supervision_manifest.json"
+    if sup_path.is_file():
+        try:
+            sup_manifest = json.loads(sup_path.read_text(encoding="utf-8"))
+        except Exception:
+            sup_manifest = {}
+    sup_img_groups = sup_manifest.get("image_groups") or {}
+    sup_group_masks = sup_manifest.get("group_masks") or {}
+    sup_group_types = sup_manifest.get("group_module_types") or {}
     rng = random.Random(int(seed))
     shuffled_paths = list(train_paths)
     rng.shuffle(shuffled_paths)
+    if len(shuffled_paths) > 400:
+        shuffled_paths = shuffled_paths[:400]
     added = 0
     for img in shuffled_paths:
         if not img.is_file() or img.suffix.lower() not in IMAGE_EXTENSIONS:
@@ -1491,12 +1689,23 @@ def update_replay_bank(
             if len(existing) >= max_per_class:
                 victim = rng.choice(existing)
                 victim_lbl = cls_lbl_dir / f"{victim.stem}.txt"
+                victim_meta = cls_lbl_dir / f"{victim.stem}.meta.json"
                 victim.unlink(missing_ok=True)
                 victim_lbl.unlink(missing_ok=True)
+                victim_meta.unlink(missing_ok=True)
             safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", img.stem)[:48] or "sample"
             dest_name = f"{digest}_{safe_stem}"
             shutil.copy2(img, cls_img_dir / f"{dest_name}{img.suffix.lower()}")
             shutil.copy2(lbl, cls_lbl_dir / f"{dest_name}.txt")
+            grp_id = sup_img_groups.get(_path_key(img))
+            mod_type = str(sup_group_types.get(grp_id) or "other")
+            if mod_type not in {"crystalline_silicon", "thin_film", "other"}:
+                mod_type = "other"
+            active_mask = sup_group_masks.get(grp_id) or sorted(classes)
+            (cls_lbl_dir / f"{dest_name}.meta.json").write_text(
+                json.dumps({"module_type": mod_type, "known_active_classes": list(active_mask)}),
+                encoding="utf-8",
+            )
             added += 1
     return {"replay_bank_dir": str(bank), "added_exemplars": added}
 
@@ -1573,6 +1782,75 @@ def collect_replay_bank_yaml(
     return yaml_path
 
 
+def collect_replay_bank_yamls(
+    replay_bank_dir: str | Path,
+    output_dir: str | Path,
+    canonical_names: list[str],
+    *,
+    exclude_sha256: set[str] | None = None,
+    current_train_count: int = 0,
+    technology_filter: str = "all",
+    max_total_ratio: float = 0.12,
+    max_per_class_per_run: int = 3,
+    seed: int = 42,
+) -> list[Path]:
+    """Emit per-(module_type, mask) replay YAMLs so partial folder masks never collapse."""
+    import yaml
+
+    first = collect_replay_bank_yaml(
+        replay_bank_dir, Path(output_dir) / "_raw", canonical_names,
+        exclude_sha256=exclude_sha256, current_train_count=current_train_count,
+        max_total_ratio=max_total_ratio, max_per_class_per_run=max_per_class_per_run, seed=seed,
+    )
+    if first is None:
+        return []
+    selected = _read_split_image_paths(first, "train")
+    grouped: dict[tuple[str, tuple[int, ...]], list[Path]] = {}
+    for img in selected:
+        lbl = _image_label_path(img)
+        meta_path = lbl.with_suffix(".meta.json")
+        mod_type = "other"
+        active_cls = sorted(_classes_in_label_file(img))
+        if meta_path.is_file():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                cand_mod = str(meta.get("module_type") or "other")
+                if cand_mod in {"crystalline_silicon", "thin_film", "other"}:
+                    mod_type = cand_mod
+                cand_cls = [
+                    int(x) for x in (meta.get("known_active_classes") or [])
+                    if 0 <= int(x) < len(canonical_names)
+                ]
+                if cand_cls:
+                    active_cls = sorted(set(cand_cls) | _classes_in_label_file(img))
+            except Exception:
+                pass
+        if technology_filter in {"crystalline_silicon", "thin_film"} and mod_type != technology_filter:
+            continue
+        grouped.setdefault((mod_type, tuple(active_cls)), []).append(img)
+    out_root = Path(output_dir).expanduser().resolve()
+    yamls: list[Path] = []
+    for idx, ((mod_type, mask_tuple), imgs) in enumerate(sorted(grouped.items()), start=1):
+        grp_dir = out_root / f"replay_grp_{idx:02d}"
+        grp_dir.mkdir(parents=True, exist_ok=True)
+        (grp_dir / "train.txt").write_text("\n".join(p.as_posix() for p in imgs) + "\n", encoding="utf-8")
+        (grp_dir / "val.txt").write_text("", encoding="utf-8")
+        grp_yaml = grp_dir / "data.yaml"
+        grp_cfg: dict[str, Any] = {
+            "path": str(grp_dir),
+            "train": "train.txt",
+            "val": "val.txt",
+            "nc": len(canonical_names),
+            "names": {i: name for i, name in enumerate(canonical_names)},
+            "module_type": mod_type,
+            "known_active_classes": list(mask_tuple),
+            "training_only": True,
+        }
+        grp_yaml.write_text(yaml.safe_dump(grp_cfg, sort_keys=False), encoding="utf-8")
+        yamls.append(grp_yaml)
+    return yamls
+
+
 def _numeric_row(row: dict[str, str]) -> dict[str, float | int | None]:
     output: dict[str, float | int | None] = {}
     for key, value in row.items():
@@ -1623,6 +1901,8 @@ def compute_class_subset_metrics(
 
     if selected_classes is None:
         filtered = [row for row in classwise_classes if int(row.get("instances") or 0) > 0]
+        if not filtered:
+            filtered = [row for row in classwise_classes if row.get("present") and row.get("map50") is not None]
         return summarize_classwise_rows(filtered)
     wanted = {str(item).strip().casefold() for item in selected_classes if str(item).strip()}
     filtered = [
@@ -1633,6 +1913,85 @@ def compute_class_subset_metrics(
     return summarize_classwise_rows(filtered)
 
 
+def _ordered_sequential_stage_dirs(folder: Path) -> list[Path]:
+    if not folder.is_dir():
+        return []
+    stage_dirs = [
+        child for child in folder.iterdir()
+        if child.is_dir() and not child.is_symlink() and child.name.startswith("stage_")
+    ]
+    stage_dirs.sort(key=lambda p: (1 if p.name == "stage_final_consolidation" else 0, p.name))
+    return stage_dirs
+
+
+def _read_classwise_json_file(classwise_path: Path, classes: list[str] | None = None) -> dict[str, Any] | None:
+    if not is_regular_nonsymlink_file(classwise_path):
+        return None
+    try:
+        with open_regular_file_verified(classwise_path) as stream:
+            raw_classwise = json.loads(stream.read(2 * 1024 * 1024 + 1).decode("utf-8"))
+        if isinstance(raw_classwise, dict) and isinstance(raw_classwise.get("classes"), list):
+            cw_rows = [item for item in raw_classwise["classes"] if isinstance(item, dict)]
+            summary_active = compute_class_subset_metrics(cw_rows, None)
+            summary_selected = compute_class_subset_metrics(cw_rows, classes) if classes is not None else summary_active
+            return {
+                "epoch": raw_classwise.get("epoch"),
+                "updated_utc": str(raw_classwise.get("updated_utc", ""))[:40],
+                "classes": cw_rows,
+                "summary_all": raw_classwise.get("summary_all") or compute_class_subset_metrics(cw_rows, [str(r.get("class_name") or "") for r in cw_rows]),
+                "summary_active": summary_active,
+                "summary_selected": summary_selected,
+                "stage": raw_classwise.get("stage"),
+            }
+    except (OSError, ValueError, TypeError, OverflowError):
+        return None
+    return None
+
+
+def _resolve_stage_dir_identity(sd: Path, stage_pos: int, stage_meta: dict[str, Any] | None = None) -> tuple[int, str]:
+    if isinstance(stage_meta, dict):
+        raw_lbl = str(stage_meta.get("label") or "").strip()
+        raw_cidx = stage_meta.get("class_index")
+        if raw_lbl:
+            try:
+                return int(raw_cidx if raw_cidx is not None else -1), raw_lbl
+            except (TypeError, ValueError):
+                return -1, raw_lbl
+    if sd.name == "stage_final_consolidation":
+        return -1, "All-class consolidation"
+    m = re.match(r"^stage_\d+_cls_(\d+)$", sd.name)
+    if m:
+        cls_idx = int(m.group(1))
+        try:
+            from .config import canonical_class_entries
+            names_lookup = {int(item["model_index"]): str(item["name"]) for item in canonical_class_entries()}
+            return cls_idx, names_lookup.get(cls_idx, f"class_{cls_idx}")
+        except Exception:
+            return cls_idx, f"class_{cls_idx}"
+    return -1, f"Stage {stage_pos}"
+
+
+def _read_single_csv_rows(csv_path: Path) -> tuple[list[str], list[dict[str, float | int | None]]]:
+    last_exc: Exception | None = None
+    for attempt in range(3):
+        try:
+            info = csv_path.lstat()
+            cached_columns, cached_rows = _read_epoch_csv(
+                str(csv_path.absolute()), info.st_dev, info.st_ino,
+                info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+            )
+            return list(cached_columns), [dict(row) for row in cached_rows]
+        except OSError as exc:
+            last_exc = exc
+            if attempt == 2:
+                raise TrainingDataError(f"Cannot read training metrics {csv_path}: {exc}") from exc
+        except (UnicodeError, csv.Error) as exc:
+            raise TrainingDataError(f"Cannot read training metrics {csv_path}: {exc}") from exc
+    if last_exc is not None:
+        raise TrainingDataError(f"Cannot read training metrics {csv_path}: {last_exc}") from last_exc
+    return [], []
+
+
 def read_run_metrics(
     run_dir: str | Path,
     *,
@@ -1641,34 +2000,36 @@ def read_run_metrics(
 ) -> dict[str, Any]:
     """Read Ultralytics results.csv and run metadata for the Metrics sub-tab."""
     folder = Path(run_dir)
+    stage_dirs = _ordered_sequential_stage_dirs(folder)
+    stage_csv_dirs = [sd for sd in stage_dirs if is_regular_nonsymlink_file(sd / "results.csv")]
     csv_path = folder / "results.csv"
     rows: list[dict[str, float | int | None]] = []
     columns: list[str] = []
     epoch_count = 0
-    if is_regular_nonsymlink_file(csv_path):
-        last_exc: Exception | None = None
-        for attempt in range(3):
-            try:
-                info = csv_path.lstat()
-                cached_columns, cached_rows = _read_epoch_csv(
-                    str(csv_path.absolute()), info.st_dev, info.st_ino,
-                    info.st_size, info.st_mtime_ns, info.st_ctime_ns,
-                )
-                columns = list(cached_columns)
-                epoch_count = len(cached_rows)
-                rows = [dict(cached_rows[-1])] if summary_only and cached_rows else [dict(row) for row in cached_rows]
-                last_exc = None
-                break
-            except OSError as exc:
-                last_exc = exc
-                if attempt == 2:
-                    raise TrainingDataError(f"Cannot read training metrics {csv_path}: {exc}") from exc
-            except (UnicodeError, csv.Error) as exc:
-                raise TrainingDataError(f"Cannot read training metrics {csv_path}: {exc}") from exc
-        if last_exc is not None:
-            raise TrainingDataError(f"Cannot read training metrics {csv_path}: {last_exc}") from last_exc
+    if stage_csv_dirs:
+        cum_epoch = 0
+        all_rows: list[dict[str, float | int | None]] = []
+        for sd in stage_csv_dirs:
+            s_cols, s_rows = _read_single_csv_rows(sd / "results.csv")
+            if s_cols and not columns:
+                columns = list(s_cols)
+            for s_row in s_rows:
+                cum_epoch += 1
+                merged_row = dict(s_row)
+                merged_row["epoch"] = cum_epoch
+                all_rows.append(merged_row)
+        epoch_count = len(all_rows)
+        rows = [dict(all_rows[-1])] if summary_only and all_rows else all_rows
+    elif is_regular_nonsymlink_file(csv_path):
+        columns, full_rows = _read_single_csv_rows(csv_path)
+        epoch_count = len(full_rows)
+        rows = [dict(full_rows[-1])] if summary_only and full_rows else full_rows
     live_batch: dict[str, Any] = {}
     live_path = folder / "live_metrics.json"
+    if not is_regular_nonsymlink_file(live_path) and stage_dirs:
+        stage_live = [sd / "live_metrics.json" for sd in stage_dirs if is_regular_nonsymlink_file(sd / "live_metrics.json")]
+        if stage_live:
+            live_path = max(stage_live, key=lambda p: p.stat().st_mtime_ns)
     if not summary_only and is_regular_nonsymlink_file(live_path):
         try:
             with open_regular_file_verified(live_path) as stream:
@@ -1688,28 +2049,23 @@ def read_run_metrics(
                                         if isinstance(value, (int, float)) and math.isfinite(float(value))},
                     "updated_utc": str(raw_live.get("updated_utc", ""))[:40],
                 }
+                if isinstance(raw_live.get("stage"), dict):
+                    live_batch["stage"] = raw_live["stage"]
         except (OSError, ValueError, TypeError, OverflowError):
             live_batch = {}
     classwise: dict[str, Any] | None = None
     classwise_path = folder / "classwise_metrics.json"
+    if not is_regular_nonsymlink_file(classwise_path) and stage_dirs:
+        stage_cw = [sd / "classwise_metrics.json" for sd in stage_dirs if is_regular_nonsymlink_file(sd / "classwise_metrics.json")]
+        if stage_cw:
+            classwise_path = max(stage_cw, key=lambda p: p.stat().st_mtime_ns)
+    run_tech_filter = str((metadata or {}).get("technology_filter") or "")
     if not summary_only and is_regular_nonsymlink_file(classwise_path):
-        try:
-            with open_regular_file_verified(classwise_path) as stream:
-                raw_classwise = json.loads(stream.read(2 * 1024 * 1024 + 1).decode("utf-8"))
-            if isinstance(raw_classwise, dict) and isinstance(raw_classwise.get("classes"), list):
-                cw_rows = [item for item in raw_classwise["classes"] if isinstance(item, dict)]
-                summary_active = compute_class_subset_metrics(cw_rows, None)
-                summary_selected = compute_class_subset_metrics(cw_rows, classes) if classes is not None else summary_active
-                classwise = {
-                    "epoch": raw_classwise.get("epoch"),
-                    "updated_utc": str(raw_classwise.get("updated_utc", ""))[:40],
-                    "classes": cw_rows,
-                    "summary_all": raw_classwise.get("summary_all") or compute_class_subset_metrics(cw_rows, [str(r.get("class_name") or "") for r in cw_rows]),
-                    "summary_active": summary_active,
-                    "summary_selected": summary_selected,
-                }
-        except (OSError, ValueError, TypeError, OverflowError):
-            classwise = None
+        classwise = _read_classwise_json_file(classwise_path, classes=classes)
+        if classwise and run_tech_filter in {"crystalline_silicon", "thin_film"} and isinstance(classwise.get("classes"), list):
+            from .module_types import consolidate_classwise_rows_for_technology
+            classwise["classes"] = consolidate_classwise_rows_for_technology(classwise["classes"], run_tech_filter)
+            classwise["summary_active"] = compute_class_subset_metrics(classwise["classes"], None)
     metadata_path = folder / "run_metadata.json"
     metadata: dict[str, Any] = {}
     if is_regular_nonsymlink_file(metadata_path):
@@ -1719,34 +2075,385 @@ def read_run_metrics(
             metadata = parsed_metadata if isinstance(parsed_metadata, dict) else {}
         except (OSError, ValueError):
             metadata = {}
+    is_sequential = bool(stage_dirs or metadata.get("sequential_class_finetuning"))
+    stages_payload: list[dict[str, Any]] = []
+    if not summary_only and stage_dirs:
+        declared_total = int(
+            ((live_batch.get("stage") or {}).get("total") if isinstance(live_batch.get("stage"), dict) else 0)
+            or (((classwise or {}).get("stage") or {}).get("total") if isinstance((classwise or {}).get("stage"), dict) else 0)
+            or len(stage_dirs)
+        )
+        for pos_idx, sd in enumerate(stage_dirs, start=1):
+            sd_cols: list[str] = []
+            sd_rows: list[dict[str, float | int | None]] = []
+            if is_regular_nonsymlink_file(sd / "results.csv"):
+                sd_cols, raw_sd_rows = _read_single_csv_rows(sd / "results.csv")
+                for ep_pos, r_item in enumerate(raw_sd_rows, start=1):
+                    row_copy = dict(r_item)
+                    if not isinstance(row_copy.get("epoch"), (int, float)):
+                        row_copy["epoch"] = ep_pos
+                    sd_rows.append(row_copy)
+            sd_cw = _read_classwise_json_file(sd / "classwise_metrics.json", classes=classes)
+            sd_stage_meta = (sd_cw.get("stage") if isinstance(sd_cw, dict) and isinstance(sd_cw.get("stage"), dict) else None)
+            if sd_stage_meta is None and is_regular_nonsymlink_file(sd / "live_metrics.json"):
+                try:
+                    with open_regular_file_verified(sd / "live_metrics.json") as l_stream:
+                        sd_live_raw = json.loads(l_stream.read(1024 * 1024 + 1).decode("utf-8"))
+                    if isinstance(sd_live_raw, dict) and isinstance(sd_live_raw.get("stage"), dict):
+                        sd_stage_meta = sd_live_raw["stage"]
+                except Exception:
+                    sd_stage_meta = None
+            cls_idx, stage_lbl = _resolve_stage_dir_identity(sd, pos_idx, sd_stage_meta)
+            stage_num = int(sd_stage_meta.get("index") or pos_idx) if isinstance(sd_stage_meta, dict) else pos_idx
+            stages_payload.append({
+                "stage_id": sd.name,
+                "index": stage_num,
+                "total": max(declared_total, len(stage_dirs)),
+                "class_index": cls_idx,
+                "label": stage_lbl,
+                "columns": sd_cols or columns,
+                "rows": sd_rows,
+                "epochs_recorded": len(sd_rows),
+                "final": dict(sd_rows[-1]) if sd_rows else {},
+                "classwise": sd_cw,
+            })
+    log_available = is_regular_nonsymlink_file(folder / "training.log")
     return {
         "run_name": folder.name,
         "run_dir": str(folder.resolve()),
+        "is_sequential": is_sequential,
+        "stage_count": len(stage_dirs),
+        "stages": stages_payload,
         "columns": columns,
         "rows": [] if summary_only else rows,
         "epochs_recorded": epoch_count,
         "final": rows[-1] if rows else {},
         "metadata": metadata,
-        "metrics_available": bool(rows or live_batch or classwise),
+        "metrics_available": bool(rows or live_batch or classwise or stages_payload),
+        "log_available": log_available,
         "live_batch": live_batch,
         "classwise": classwise,
     }
 
 
-def list_training_runs(runs_root: str | Path, limit: int = 30) -> list[dict[str, Any]]:
+def _parse_iso_utc_timestamp(raw_value: Any) -> float | None:
+    text = str(raw_value or "").strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+def _run_folder_last_activity(folder: Path, metadata: dict[str, Any] | None = None) -> tuple[float, str]:
+    """Resolve the best last-activity epoch seconds and ISO-8601 UTC string for a run folder."""
+    candidates: list[float] = []
+    meta = metadata if isinstance(metadata, dict) else {}
+    for key in ("ended_utc", "updated_utc", "started_utc"):
+        ts = _parse_iso_utc_timestamp(meta.get(key))
+        if ts is not None:
+            candidates.append(ts)
+    for probe in (
+        folder / "live_metrics.json",
+        folder / "results.csv",
+        folder / "classwise_metrics.json",
+        folder / "run_metadata.json",
+    ):
+        try:
+            if is_regular_nonsymlink_file(probe):
+                candidates.append(float(probe.stat().st_mtime))
+        except OSError:
+            pass
+    for sd in _ordered_sequential_stage_dirs(folder):
+        for s_probe in (sd / "live_metrics.json", sd / "results.csv", sd / "classwise_metrics.json"):
+            try:
+                if is_regular_nonsymlink_file(s_probe):
+                    candidates.append(float(s_probe.stat().st_mtime))
+            except OSError:
+                pass
+    if not candidates:
+        try:
+            candidates.append(float(folder.stat().st_mtime))
+        except OSError:
+            candidates.append(datetime.now(timezone.utc).timestamp())
+    best_ts = max(candidates)
+    iso_utc = datetime.fromtimestamp(best_ts, tz=timezone.utc).isoformat(timespec="seconds")
+    return best_ts, iso_utc
+
+
+def _is_recognized_training_run_dir(folder: Path) -> bool:
+    if not folder.is_dir() or is_link_or_reparse_point(folder):
+        return False
+    markers = ("results.csv", "run_metadata.json", "live_metrics.json", "args.yaml", "classwise_metrics.json")
+    if any((folder / m).is_file() for m in markers):
+        return True
+    if (folder / "weights").is_dir():
+        return True
+    return any((sd / "results.csv").is_file() or (sd / "live_metrics.json").is_file() for sd in _ordered_sequential_stage_dirs(folder))
+
+
+def list_training_runs(
+    runs_root: str | Path,
+    limit: int = 50,
+    *,
+    max_age_hours: float | None = None,
+    active_run_name: str | None = None,
+    active_status: str | None = None,
+) -> list[dict[str, Any]]:
     root = Path(runs_root)
     if not root.is_dir():
         return []
-    folders = [p for p in root.iterdir() if p.is_dir() and (p / "results.csv").is_file()]
-    folders.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-    result = []
-    for folder in folders[: max(1, min(int(limit), 100))]:
+    active_name = str(active_run_name or "").strip() or None
+    folders = [
+        p for p in root.iterdir()
+        if p.is_dir() and not is_link_or_reparse_point(p) and (
+            (p / "results.csv").is_file()
+            or any((sd / "results.csv").is_file() for sd in _ordered_sequential_stage_dirs(p))
+            or (active_name is not None and p.name == active_name and _is_recognized_training_run_dir(p))
+        )
+    ]
+    now_ts = datetime.now(timezone.utc).timestamp()
+    age_limit = float(max_age_hours) if (max_age_hours is not None and float(max_age_hours) > 0) else None
+    enriched: list[tuple[bool, float, dict[str, Any]]] = []
+    for folder in folders:
+        is_live = bool(active_name and folder.name == active_name)
         metrics = read_run_metrics(folder, summary_only=True)
-        result.append({
-            "run_name": metrics["run_name"],
-            "run_dir": metrics["run_dir"],
-            "epochs_recorded": metrics["epochs_recorded"],
-            "final": metrics["final"],
-            "metadata": metrics["metadata"],
-        })
-    return result
+        meta = metrics.get("metadata") if isinstance(metrics.get("metadata"), dict) else {}
+        updated_ts, updated_utc = _run_folder_last_activity(folder, meta)
+        age_hours = round(max(0.0, (now_ts - updated_ts) / 3600.0), 3)
+        if age_limit is not None and not is_live and age_hours > age_limit:
+            continue
+        meta_status = str(meta.get("status") or "").strip().lower()
+        resolved_status = (
+            str(active_status or "running").strip().lower()
+            if is_live
+            else (meta_status if meta_status in {"completed", "failed", "cancelled", "interrupted"} else "completed")
+        )
+        enriched.append((
+            is_live,
+            updated_ts,
+            {
+                "run_name": metrics["run_name"],
+                "run_dir": metrics["run_dir"],
+                "is_sequential": bool(metrics.get("is_sequential")),
+                "stage_count": int(metrics.get("stage_count") or 0),
+                "epochs_recorded": metrics["epochs_recorded"],
+                "final": metrics["final"],
+                "metadata": meta,
+                "is_live": is_live,
+                "status": resolved_status,
+                "updated_utc": updated_utc,
+                "age_hours": age_hours,
+            },
+        ))
+    enriched.sort(key=lambda item: (1 if item[0] else 0, item[1]), reverse=True)
+    bounded = max(1, min(int(limit), 200))
+    return [item[2] for item in enriched[:bounded]]
+
+
+def prune_training_runs(
+    runs_root: str | Path,
+    *,
+    older_than_hours: float | None = 12.0,
+    clear_all: bool = False,
+    run_names: list[str] | None = None,
+    active_run_name: str | None = None,
+    active_run_dir: str | Path | None = None,
+    logs_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Safely delete historical training run folders without touching active runs or promoted models."""
+    root = Path(runs_root).expanduser()
+    if not root.is_dir():
+        return {
+            "removed_runs": [],
+            "removed_count": 0,
+            "removed_logs": 0,
+            "retained_count": 0,
+            "skipped_active": [],
+        }
+    if is_link_or_reparse_point(root):
+        raise TrainingDataError("Configured training runs directory cannot be a symbolic link or reparse point.")
+    resolved_root = root.resolve(strict=True)
+    protected_names: set[str] = set()
+    if active_run_name and str(active_run_name).strip():
+        protected_names.add(str(active_run_name).strip())
+    protected_dirs: set[Path] = set()
+    if active_run_dir:
+        try:
+            protected_dirs.add(Path(active_run_dir).expanduser().resolve(strict=False))
+        except OSError:
+            pass
+
+    target_name_set: set[str] | None = None
+    if run_names is not None:
+        target_name_set = {str(name).strip() for name in run_names if str(name).strip()}
+        if not target_name_set:
+            return {
+                "removed_runs": [],
+                "removed_count": 0,
+                "removed_logs": 0,
+                "retained_count": 0,
+                "skipped_active": [],
+            }
+    elif not clear_all and (older_than_hours is None or float(older_than_hours) < 0):
+        raise TrainingDataError("Specify older_than_hours >= 0, clear_all=True, or explicit run_names.")
+
+    threshold_hours = float(older_than_hours) if (older_than_hours is not None and not clear_all and target_name_set is None) else None
+    now_ts = datetime.now(timezone.utc).timestamp()
+
+    removed_runs: list[str] = []
+    skipped_active: list[str] = []
+    retained_count = 0
+    removed_logs = 0
+
+    resolved_logs_dir: Path | None = None
+    if logs_dir is not None:
+        candidate_logs = Path(logs_dir).expanduser()
+        if candidate_logs.is_dir() and not is_link_or_reparse_point(candidate_logs):
+            try:
+                resolved_logs_dir = candidate_logs.resolve(strict=True)
+            except OSError:
+                resolved_logs_dir = None
+
+    for child in sorted(resolved_root.iterdir(), key=lambda p: p.name):
+        if not _is_recognized_training_run_dir(child):
+            continue
+        try:
+            resolved_child = child.resolve(strict=True)
+        except OSError:
+            continue
+        if resolved_child.parent != resolved_root:
+            continue
+        if child.name in protected_names or resolved_child in protected_dirs:
+            skipped_active.append(child.name)
+            retained_count += 1
+            continue
+        if target_name_set is not None:
+            if child.name not in target_name_set:
+                retained_count += 1
+                continue
+        elif not clear_all and threshold_hours is not None:
+            meta: dict[str, Any] = {}
+            meta_path = child / "run_metadata.json"
+            if is_regular_nonsymlink_file(meta_path):
+                try:
+                    with open_regular_file_verified(meta_path) as mstream:
+                        parsed = json.loads(mstream.read(2 * 1024 * 1024 + 1).decode("utf-8"))
+                    if isinstance(parsed, dict):
+                        meta = parsed
+                except (OSError, ValueError):
+                    meta = {}
+            updated_ts, _ = _run_folder_last_activity(child, meta)
+            age_hours = max(0.0, (now_ts - updated_ts) / 3600.0)
+            if age_hours < threshold_hours:
+                retained_count += 1
+                continue
+
+        shutil.rmtree(resolved_child)
+        removed_runs.append(child.name)
+        if resolved_logs_dir is not None:
+            prefix = f"training_{child.name}_"
+            for log_file in list(resolved_logs_dir.iterdir()):
+                if (
+                    is_regular_nonsymlink_file(log_file)
+                    and log_file.name.startswith(prefix)
+                    and log_file.suffix.lower() == ".log"
+                ):
+                    try:
+                        log_file.unlink(missing_ok=True)
+                        removed_logs += 1
+                    except OSError:
+                        pass
+
+    return {
+        "removed_runs": removed_runs,
+        "removed_count": len(removed_runs),
+        "removed_logs": removed_logs,
+        "retained_count": retained_count,
+        "skipped_active": skipped_active,
+    }
+
+
+def split_datasets_three_parts(
+    source_dir: str | Path,
+    output_dir: str | Path,
+    *,
+    ratios: tuple[float, float, float] = (0.4, 0.4, 0.2),
+    seed: int = 42,
+    mode: str = "link",
+) -> dict[str, Any]:
+    """Deterministically split dataset folders into part1_train, part2_train, and part3_finetune."""
+    src = Path(source_dir).expanduser().resolve()
+    out = Path(output_dir).expanduser().resolve()
+    if not src.is_dir():
+        raise TrainingDataError(f"Source dataset folder does not exist: {src}")
+    if src == out or src in out.parents:
+        raise TrainingDataError("Choose an output folder outside the source dataset folder.")
+    r1, r2, r3 = (float(ratios[0]), float(ratios[1]), float(ratios[2]))
+    total = r1 + r2 + r3
+    if total <= 0 or min(r1, r2, r3) < 0:
+        raise TrainingDataError("Split ratios must be non-negative and sum to > 0.")
+    c1, c2 = r1 / total, (r1 + r2) / total
+    yamls = discover_dataset_yamls(src)
+    if not yamls:
+        raise TrainingDataError(f"No dataset folders containing data.yaml were found in: {src}")
+    buckets: dict[str, list[Path]] = {"part1_train": [], "part2_train": [], "part3_finetune": []}
+    for y_path in yamls:
+        folder = y_path.parent
+        rel = folder.relative_to(src) if folder != src else Path(folder.name)
+        digest = hashlib.sha256(f"{seed}:{rel.as_posix()}".encode("utf-8")).hexdigest()
+        u = int(digest[:16], 16) / float(1 << 64)
+        part_key = "part1_train" if u < c1 else ("part2_train" if u < c2 else "part3_finetune")
+        buckets[part_key].append(folder)
+    summary_parts: dict[str, Any] = {}
+    for part_name, folders in buckets.items():
+        part_root = out / part_name
+        part_root.mkdir(parents=True, exist_ok=True)
+        part_imgs = 0
+        part_lbls = 0
+        for folder in folders:
+            rel = folder.relative_to(src) if folder != src else Path(folder.name)
+            dst = part_root / rel
+            if mode == "move":
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(folder), str(dst))
+            elif mode == "copy":
+                shutil.copytree(folder, dst, dirs_exist_ok=True)
+            else:
+                dst.mkdir(parents=True, exist_ok=True)
+                for item in folder.rglob("*"):
+                    if item.is_file():
+                        target = dst / item.relative_to(folder)
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        if not target.exists():
+                            try:
+                                os.link(item, target)
+                            except OSError:
+                                shutil.copy2(item, target)
+            inspected = dst if dst.exists() else folder
+            for f in inspected.rglob("*"):
+                if f.is_file():
+                    if f.suffix.lower() in IMAGE_EXTENSIONS:
+                        part_imgs += 1
+                    elif f.suffix.lower() == ".txt" and f.parent.name.lower() == "labels":
+                        part_lbls += 1
+        summary_parts[part_name] = {
+            "path": str(part_root),
+            "folders": len(folders),
+            "images": part_imgs,
+            "labels": part_lbls,
+        }
+    return {
+        "source_dir": str(src),
+        "output_dir": str(out),
+        "ratios": [r1, r2, r3],
+        "seed": int(seed),
+        "mode": mode,
+        "parts": summary_parts,
+    }

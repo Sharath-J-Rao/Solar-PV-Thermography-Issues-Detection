@@ -177,12 +177,14 @@ SCHEMA: list[dict[str, Any]] = [
         "groups": [
             {"title": "VLM provider", "fields": [
                 F("Provider", "VLM provider", "select", "openai",
-                  "Dedicated vision-capable provider for the VLM Review sidebar (falls back to AI Co-Pilot if VLM model/key are left empty). Overrides via SOLARPV_VLM_* env vars.",
-                  options=["openai", "gemini", "anthropic"]),
+                  "Dedicated vision-capable provider for the VLM Review sidebar — strictly separate from AI Co-Pilot and supports local Ollama / LM Studio / vLLM ('local', e.g. qwen2.5vl:7b) or cloud vision models.",
+                  options=["openai", "gemini", "anthropic", "local"]),
                 F("Model", "VLM model", "str", "",
-                  'Vision-capable model name (e.g. "gpt-4o", "gemini-2.5-flash", "claude-sonnet-5").'),
+                  'Vision-capable model name (e.g. "gpt-4o", "gemini-2.5-flash", "claude-sonnet-5", or local "qwen2.5-vl:7b" / "llama3.2-vision").'),
+                F("BaseUrl", "VLM base URL (optional / local)", "str", "",
+                  "Optional custom or local OpenAI-compatible endpoint (e.g. http://127.0.0.1:11434/v1 for Ollama, http://127.0.0.1:1234/v1 for LM Studio, or https://... gateway). Leave blank for official cloud defaults."),
                 F("ApiKey", "VLM API key", "secret", "",
-                  "Stored encrypted on disk in its own SecretStore file, separate from user_settings.json and AI Co-Pilot. Leave the mask unchanged to keep the current key; clear and save to remove."),
+                  "Stored encrypted on disk in its own SecretStore file, separate from user_settings.json and AI Co-Pilot. Optional when Provider is 'local' on localhost/127.0.0.1."),
             ]},
         ],
     },
@@ -299,6 +301,9 @@ class SettingsStore:
         self._lock = threading.Lock()
 
     def _read(self) -> dict[str, dict[str, Any]]:
+        from .filesystem import is_link_or_reparse_point
+        if is_link_or_reparse_point(self.path):
+            raise SettingsError("Saved settings file cannot be a symbolic link or Windows reparse point.")
         data = defaults()
         try:
             raw = self.path.read_text(encoding="utf-8")
@@ -367,12 +372,19 @@ class SettingsStore:
 
     def _write(self, data: dict[str, dict[str, Any]]) -> None:
         import tempfile
+        from .filesystem import is_link_or_reparse_point
+        if is_link_or_reparse_point(self.path) or is_link_or_reparse_point(self.path.parent):
+            raise SettingsError("Settings destination cannot be a symbolic link or Windows reparse point.")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp_name = tempfile.mkstemp(prefix=f".{self.path.name}.", suffix=".tmp", dir=str(self.path.parent))
         tmp = Path(tmp_name)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(json.dumps(data, indent=2, ensure_ascii=False))
+                handle.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            if is_link_or_reparse_point(self.path):
+                raise SettingsError("Settings destination changed to a symbolic link before save.")
             os.replace(tmp, self.path)
         except OSError as exc:
             raise SettingsError(f"Could not save settings to {self.path}: {exc}") from exc

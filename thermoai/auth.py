@@ -175,8 +175,16 @@ def required_role_for_request(method: str, path: str) -> str:
     """Return the minimum RBAC role required for a hosted API route."""
     norm_method = str(method or "GET").upper()
     norm_path = str(path or "").rstrip("/")
+    if norm_path in {"/api/v1/system/folder-map", "/api/v1/system/open-folder"}:
+        return "admin"
     if norm_method in {"GET", "HEAD", "OPTIONS"}:
-        if norm_path in {"/api/v1/backup", "/api/v1/support/bundle"}:
+        if norm_path in {
+            "/api/v1/backup",
+            "/api/v1/support/bundle",
+            "/api/v1/system/worker-logs",
+            "/api/v1/system/email/config",
+            "/api/v1/system/docker-host",
+        }:
             return "admin"
         return "viewer"
     if norm_path == "/api/v1/storage/head":
@@ -185,6 +193,8 @@ def required_role_for_request(method: str, path: str) -> str:
         "/api/v1/backup/restore",
         "/api/v1/settings/reset",
         "/api/v1/system/folder-path",
+        "/api/v1/system/folder-map",
+        "/api/v1/system/open-folder",
         "/api/v1/system/maintenance/cleanup",
     } or norm_path.startswith("/api/v1/system/email/") or norm_path.startswith("/api/v1/system/mcp/") or norm_path.startswith("/api/v1/system/docker-host") or norm_path.startswith("/api/v1/system/setup/"):
         return "admin"
@@ -194,9 +204,20 @@ def required_role_for_request(method: str, path: str) -> str:
         or norm_path.endswith("/exclude")
         or norm_path.endswith("/undo")
         or norm_path.endswith("/edit")
+        or norm_path.endswith("/save-all")
         or norm_path.endswith("/reviewed-missed-issues")
+        or norm_path.endswith("/import-missed-geojson")
+        or norm_path.endswith("/clear-all")
+        or norm_path.endswith("/reflectance-map")
+        or norm_path == "/api/v1/detect/open-manual-workspace"
+        or norm_path.endswith("/project-single-issue")
+        or norm_path.endswith("/check-issue-in-raw-images")
         or norm_path.endswith("/export-geojson")
+        or norm_path.endswith("/export-kml")
         or norm_path.endswith("/refresh-image-zip")
+        or "/vlm-patterns/" in norm_path
+        or norm_path.startswith("/api/v1/train/ai/review/")
+        or norm_path.startswith("/api/v1/vlm/")
     ):
         return "reviewer"
     return "operator"

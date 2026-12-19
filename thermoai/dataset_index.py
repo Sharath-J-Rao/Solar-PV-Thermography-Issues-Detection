@@ -28,7 +28,7 @@ from .filesystem import (
 
 MAX_INDEX_ENTRIES = 50_000
 MAX_SCAN_ERRORS = 100
-_RASTER_SUFFIXES = {".tif", ".tiff", ".cog"}
+_RASTER_SUFFIXES = {".tif", ".tiff", ".btf", ".cog"}
 _IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 _VECTOR_SUFFIXES = {".geojson", ".gpkg", ".shp"}
 

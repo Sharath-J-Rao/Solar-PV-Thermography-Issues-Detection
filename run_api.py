@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import json
+import multiprocessing
 import os
 import socket
 import ipaddress
+import sys
 import threading
 import time
 import urllib.error
@@ -58,6 +60,10 @@ def _urls(port: int) -> tuple[str, str]:
     """Build local UI and health URLs for the selected port."""
     base = f"http://{HOST}:{int(port)}"
     return f"{base}/", f"{base}/api/v1/health"
+
+
+def _healthz_url(port: int) -> str:
+    return f"http://{HOST}:{int(port)}/api/v1/healthz"
 
 
 def _probe_existing_instance(port: int = DEFAULT_PORT, timeout: float = 1.5) -> str | None:
@@ -124,24 +130,19 @@ def _bind_hosted_socket(port: int) -> socket.socket:
         raise RuntimeError(f"Hosted port {port} is unavailable; refusing to start on a different port: {exc}") from exc
 
 def _open_browser_after_health(port: int, timeout_seconds: int = 120) -> None:
-    """Wait for the selected server to become healthy, then request the browser."""
-    url, health_url = _urls(port)
+    """Wait for Uvicorn liveness (/api/v1/healthz), then open the browser immediately."""
+    url, _ = _urls(port)
+    fast_health_url = _healthz_url(port)
     deadline = time.monotonic() + timeout_seconds
     last_error = "The server did not become ready before the startup timeout."
     local_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     while time.monotonic() < deadline:
         try:
-            health_request = urllib.request.Request(health_url, headers={"Cache-Control": "no-cache"})
-            with local_opener.open(health_request, timeout=2) as health_response:
+            health_request = urllib.request.Request(fast_health_url, headers={"Cache-Control": "no-cache"})
+            with local_opener.open(health_request, timeout=1.5) as health_response:
                 if health_response.status != 200:
                     raise OSError(f"Health endpoint returned HTTP {health_response.status}")
-            page_request = urllib.request.Request(url, headers={"Cache-Control": "no-cache"})
-            with local_opener.open(page_request, timeout=5) as page_response:
-                if page_response.status != 200:
-                    raise OSError(f"Web-app page returned HTTP {page_response.status}")
-                if "text/html" not in page_response.headers.get("Content-Type", "").lower():
-                    raise OSError("Web-app root did not return an HTML page")
-            print("[startup] API health and web-app page both returned HTTP 200; opening the browser.", flush=True)
+            print("[startup] API server reported healthy (/api/v1/healthz HTTP 200); opening the browser.", flush=True)
             opened = webbrowser.open(url, new=2, autoraise=True)
             if not opened and os.name == "nt":
                 try:
@@ -162,13 +163,113 @@ def _open_browser_after_health(port: int, timeout_seconds: int = 120) -> None:
                 return
         except (OSError, urllib.error.URLError, TimeoutError) as exc:
             last_error = f"{type(exc).__name__}: {exc}"
-        time.sleep(1)
+        time.sleep(0.04)
     print(f"[startup] ERROR: Web app did not become ready within {timeout_seconds} seconds. Last check: {last_error}", flush=True)
     print(f"[startup] Check the Uvicorn error immediately above this message. URL: {url}", flush=True)
 
 
+def _ensure_standard_streams() -> None:
+    """Attach valid file-backed streams when launched as a Windows --noconsole .exe."""
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    fallback_home = Path(
+        os.environ.get("SOLARPV_HOME")
+        or os.environ.get("DRONETHERMO_DATA")
+        or (Path(os.environ.get("LOCALAPPDATA", "")) / "SolarPV_Thermography_AI" if os.environ.get("LOCALAPPDATA") else Path.home() / "DroneThermoAI")
+    ).expanduser()
+    stream = None
+    try:
+        log_dir = fallback_home / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        stream = (log_dir / "exe_console.log").open("a", encoding="utf-8", buffering=1)
+    except OSError:
+        stream = open(os.devnull, "w", encoding="utf-8")
+    if sys.stdout is None:
+        sys.stdout = stream
+    if sys.stderr is None:
+        sys.stderr = stream
+
+
+def _run_tk_dialog_inline(kind: str, title: str, initial: str = "") -> int:
+    import tkinter as tk
+    from tkinter import filedialog
+
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        root.attributes("-topmost", True)
+    except Exception:
+        pass
+    root.update()
+    opts: dict[str, str] = {"title": title}
+    if initial:
+        opts["initialdir"] = initial
+    if kind == "zip":
+        opts["filetypes"] = [("ZIP archives", "*.zip"), ("All files", "*.*")]
+    sel = filedialog.askdirectory(**opts) if kind == "dir" else filedialog.askopenfilename(**opts)
+    root.destroy()
+    if sys.stdout is not None:
+        sys.stdout.write("\n" + json.dumps({"path": sel or ""}) + "\n")
+        sys.stdout.flush()
+    return 0
+
+
+def _dispatch_internal_subcommand(argv: list[str] | None = None) -> int | None:
+    """Dispatch child-process roles when SolarPV is packaged as a single frozen .exe."""
+    args = list(sys.argv[1:] if argv is None else argv)
+    if not args:
+        return None
+    flag = args[0]
+    rest = args[1:]
+    if flag == "--internal-dialog":
+        kind = rest[0] if len(rest) > 0 else "file"
+        title = rest[1] if len(rest) > 1 else "Select"
+        initial = rest[2] if len(rest) > 2 else ""
+        return _run_tk_dialog_inline(kind, title, initial)
+    if flag == "--internal-training-worker":
+        import run_training_worker
+
+        sys.argv = ["run_training_worker.py", *rest]
+        return int(run_training_worker.main())
+    if flag == "--internal-inference-worker":
+        from thermoai import inference_worker
+
+        sys.argv = ["thermoai.inference_worker", *rest]
+        return int(inference_worker.main())
+    if flag == "--internal-mcp-server":
+        from thermoai import mcp_server
+
+        sys.argv = ["thermoai.mcp_server", *rest]
+        return int(mcp_server.main())
+    if flag == "--internal-preflight":
+        from thermoai import deployment
+
+        return int(deployment.main(rest))
+    if flag == "--internal-onnx-parity":
+        import onnx_provider_parity
+
+        sys.argv = ["onnx_provider_parity.py", *rest]
+        return int(onnx_provider_parity.main())
+    return None
+
+
 def main() -> None:
     """Start the selected runtime; desktop defaults remain the original loopback flow."""
+    multiprocessing.freeze_support()
+    sub_rc = _dispatch_internal_subcommand()
+    if sub_rc is not None:
+        raise SystemExit(sub_rc)
+    _ensure_standard_streams()
+    if getattr(sys, "frozen", False) and not os.environ.get("SOLARPV_HOME") and not os.environ.get("DRONETHERMO_DATA"):
+        default_exe_home = (
+            Path(os.environ["LOCALAPPDATA"]) / "SolarPV_Thermography_AI"
+            if os.name == "nt" and os.environ.get("LOCALAPPDATA")
+            else Path.home() / "SolarPV_Thermography_AI"
+        )
+        default_exe_home.mkdir(parents=True, exist_ok=True)
+        (default_exe_home / "data").mkdir(parents=True, exist_ok=True)
+        os.environ["SOLARPV_HOME"] = str(default_exe_home)
+        os.environ["DRONETHERMO_DATA"] = str(default_exe_home / "data")
     # The application emits structured, redacted request logs; avoid duplicate raw URL logs.
     deploy_mode = os.environ.get("SOLARPV_DEPLOY_MODE", "desktop").strip().casefold()
     if deploy_mode not in {"desktop", "hosted"}:
@@ -187,8 +288,9 @@ def main() -> None:
         print(f"[startup] Application data directory: {data_root}", flush=True)
         # Full hosted profiles must pass dependency, storage and accelerator checks.
         if os.environ.get("SOLARPV_TORCH_CHANNEL", "").strip():
+            from thermoai.bundle_paths import bundle_root
             from thermoai.deployment import run_preflight
-            report = run_preflight(Path(__file__).resolve().parent, data_root)
+            report = run_preflight(bundle_root(), data_root)
             failures = [check for check in report["checks"] if check["required"] and check["status"] == "failed"]
             if failures:
                 raise RuntimeError("Hosted preflight failed: " + "; ".join(
@@ -217,18 +319,34 @@ def main() -> None:
     print(f"[startup] Preparing Solar PV Thermography Detection App v{__version__}...", flush=True)
     print(f"[startup] Application data directory: {data_root}", flush=True)
 
-    existing_url = _probe_existing_instance(DEFAULT_PORT)
-    if existing_url:
-        print(f"[startup] A healthy SolarPV instance is already running at {existing_url}; reusing it.", flush=True)
-        webbrowser.open(existing_url, new=2, autoraise=True)
-        return
+    # Bind DEFAULT_PORT directly first (~0.05ms) to avoid a 2s Windows TCP SYN timeout when closed.
+    # Only probe HTTP on DEFAULT_PORT if that port is actually occupied.
+    server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        server_socket.bind((HOST, int(DEFAULT_PORT)))
+        port = int(server_socket.getsockname()[1])
+        server_socket.listen(2048)
+        server_socket.setblocking(False)
+    except OSError:
+        server_socket.close()
+        existing_url = _probe_existing_instance(DEFAULT_PORT, timeout=1.0)
+        if existing_url:
+            print(f"[startup] A healthy SolarPV instance is already running at {existing_url}; reusing it.", flush=True)
+            webbrowser.open(existing_url, new=2, autoraise=True)
+            return
+        server_socket, port = _bind_loopback_socket(0)
 
-    server_socket, port = _bind_loopback_socket(DEFAULT_PORT)
     url, _ = _urls(port)
     print(f"[startup] Starting the local API at {url}", flush=True)
     from thermoai.api import create_app
+    from thermoai.ui import render_ui_html
 
     app = create_app(data_root / "app.sqlite3")
+    threading.Thread(
+        target=lambda: render_ui_html(ai_copilot_enabled=bool(getattr(app.state, "ai_copilot_enabled", True))),
+        name="ui-html-prewarm",
+        daemon=True,
+    ).start()
     print("[startup] API application created. Waiting for Uvicorn readiness...", flush=True)
     threading.Thread(target=_open_browser_after_health, args=(port,),
                      name="web-ui-opener", daemon=True).start()
@@ -242,4 +360,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    multiprocessing.freeze_support()
     main()

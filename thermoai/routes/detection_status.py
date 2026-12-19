@@ -4,7 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Body, HTTPException
 from fastapi.responses import Response
 
 
@@ -32,6 +32,21 @@ def build_router(*, store: Any, app_home: Path, vlm_review_ledger: Any) -> APIRo
             raise HTTPException(status_code=503, detail=f"Project visual pattern memory is unavailable: {exc}") from exc
         return {"job_id": job_id, "project_id": persisted.get("project_id"),
                 "pattern_count": len(patterns), "patterns": patterns}
+
+    @router.delete("/api/v1/detect/{job_id}/vlm-patterns/{pattern_id}")
+    def delete_project_vlm_pattern(job_id: str, pattern_id: str) -> dict[str, Any]:
+        """Remove a saved visual reference pattern from this run's project library."""
+        from ..vlm_review import VLMReviewError
+        persisted = store.get_job_summary(job_id)
+        if persisted is None or persisted.get("kind") != "inference":
+            raise HTTPException(status_code=404, detail="Inference job not found.")
+        try:
+            removed = vlm_review_ledger.delete_pattern(str(persisted.get("project_id") or ""), pattern_id)
+        except VLMReviewError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if not removed:
+            raise HTTPException(status_code=404, detail="Visual pattern not found in this project.")
+        return {"deleted": True, "job_id": job_id, "pattern_id": pattern_id}
 
 
     @router.get("/api/v1/detect/{job_id}")
@@ -80,5 +95,31 @@ def build_router(*, store: Any, app_home: Path, vlm_review_ledger: Any) -> APIRo
         if persisted is None or persisted.get("kind") != "inference":
             raise HTTPException(status_code=404, detail="Inference job not found.")
         return persisted
+
+    @router.post("/api/v1/detect/history/prune")
+    def prune_detection_history(payload: dict[str, Any] | None = Body(default=None)) -> dict[str, Any]:
+        """Clear stale finished inference job history while preserving active and annotated runs."""
+        body = payload or {}
+        clear_all = bool(body.get("clear_all", False))
+        raw_older = body.get("older_than_hours", None if clear_all else 12.0)
+        older_than_hours: float | None = None
+        if raw_older is not None:
+            try:
+                older_than_hours = float(raw_older)
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(status_code=422, detail="older_than_hours must be numeric.") from exc
+            if older_than_hours < 0 or older_than_hours > 87600:
+                raise HTTPException(status_code=422, detail="older_than_hours must be between 0 and 87600.")
+        keep_ids = {str(x).strip() for x in (body.get("keep_job_ids") or []) if str(x).strip()}
+        project = store.ensure_default_project()
+        try:
+            return store.prune_inference_jobs(
+                project["id"],
+                older_than_hours=older_than_hours,
+                clear_all=clear_all,
+                keep_job_ids=keep_ids,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     return router

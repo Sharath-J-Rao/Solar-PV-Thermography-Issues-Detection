@@ -1,72 +1,217 @@
 """Safe input discovery helpers shared by API preflight and inference workers."""
 from __future__ import annotations
 
+import json
 import os
+import shutil
 import zipfile
 from pathlib import Path
 
 from .filesystem import is_link_or_reparse_point, is_regular_nonsymlink_file, reject_linked_path_components
 
 
-SUPPORTED_RAW_IMAGE_SUFFIXES = {".tif", ".tiff", ".btf", ".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+SUPPORTED_RAW_IMAGE_SUFFIXES = {".tif", ".tiff", ".btf", ".jpg", ".jpeg", ".png", ".bmp", ".webp", ".fff", ".seq"}
+SUPPORTED_CALIBRATION_SIDECAR_SUFFIXES = {".csv", ".txt", ".xml", ".xmp", ".pos"}
+SUPPORTED_ORTHOMOSAIC_SUFFIXES = {".tif", ".tiff", ".btf"}
 MAX_RAW_ARCHIVE_MEMBERS = 10000
 MAX_RAW_MEMBER_BYTES = 512 * 1024 * 1024
-MAX_RAW_ARCHIVE_TOTAL_BYTES = 16 * 1024 * 1024 * 1024
+MAX_ORTHO_MEMBER_BYTES = 32 * 1024 * 1024 * 1024
+MAX_RAW_ARCHIVE_TOTAL_BYTES = 32 * 1024 * 1024 * 1024
+
+
+def _clean_archive_member_relpath(raw_name: str) -> Path | None:
+    """Validate a ZIP member path and reject Zip-Slip, macOS resource forks, and reserved names."""
+    norm = str(raw_name or "").replace("\\", "/").strip("/")
+    if not norm or "\x00" in norm or ":" in norm:
+        return None
+    parts = norm.split("/")
+    if any(p in {"", ".", "..", "__MACOSX"} or p.startswith("._") for p in parts):
+        return None
+    reserved = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+    if any(p.upper().split(".", 1)[0] in reserved for p in parts):
+        return None
+    rel = Path(*parts)
+    if rel.is_absolute() or ".." in rel.parts:
+        return None
+    return rel
+
+
+def extract_zip_raw_images_folder(zip_path_input: str | Path) -> Path:
+    """Safely unpack a .zip archive of raw thermal images (plus optional XMP/POS sidecars) and return its folder."""
+    archive = Path(zip_path_input).expanduser()
+    if is_link_or_reparse_point(archive) or not is_regular_nonsymlink_file(archive):
+        raise ValueError(f"Raw-image ZIP archive does not exist or is a symbolic link: {archive}")
+    st = archive.stat()
+    stamp_payload = {"zip_name": archive.name, "size": int(st.st_size), "mtime_ns": int(st.st_mtime_ns)}
+    extract_dir = archive.parent / f"{archive.stem}_extracted"
+    if is_link_or_reparse_point(extract_dir):
+        raise ValueError(f"Extraction directory cannot be a symbolic link: {extract_dir}")
+
+    stamp_file = extract_dir / ".solarpv_zip_stamp.json"
+    if extract_dir.is_dir() and stamp_file.is_file():
+        try:
+            old_stamp = json.loads(stamp_file.read_text(encoding="utf-8"))
+            if old_stamp.get("size") == stamp_payload["size"] and old_stamp.get("mtime_ns") == stamp_payload["mtime_ns"]:
+                return extract_dir.resolve(strict=True)
+        except Exception:
+            pass
+        shutil.rmtree(extract_dir, ignore_errors=True)
+
+    extract_dir.mkdir(parents=True, exist_ok=True)
+    extract_root = extract_dir.resolve(strict=True)
+    allowed_member_exts = SUPPORTED_RAW_IMAGE_SUFFIXES | SUPPORTED_CALIBRATION_SIDECAR_SUFFIXES
+    extracted_images = 0
+    extracted_members = 0
+    extracted_total = 0
+    try:
+        with zipfile.ZipFile(archive, "r") as zin:
+            for member in zin.infolist():
+                if member.is_dir():
+                    continue
+                if member.flag_bits & 0x1:
+                    raise ValueError("Encrypted raw-image ZIP archives are not supported.")
+                unix_mode = (member.external_attr >> 16) & 0o170000
+                if unix_mode == 0o120000:
+                    continue
+                rel = _clean_archive_member_relpath(member.filename)
+                if rel is None or rel.suffix.lower() not in allowed_member_exts:
+                    continue
+                extracted_members += 1
+                if extracted_members > MAX_RAW_ARCHIVE_MEMBERS:
+                    raise ValueError(f"Raw-image ZIP exceeds maximum file count ({MAX_RAW_ARCHIVE_MEMBERS}).")
+                if member.file_size > MAX_RAW_MEMBER_BYTES:
+                    raise ValueError(f"Raw-image ZIP member '{rel.name}' exceeds 512 MiB limit.")
+                dest = (extract_root / rel).resolve(strict=False)
+                dest.relative_to(extract_root)
+                reject_linked_path_components(extract_root, dest, label="Extracted raw thermal image")
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                if not dest.exists():
+                    written = 0
+                    with zin.open(member, "r") as src_f, dest.open("xb") as dst_f:
+                        while chunk := src_f.read(1024 * 1024):
+                            written += len(chunk)
+                            extracted_total += len(chunk)
+                            if written > MAX_RAW_MEMBER_BYTES:
+                                raise ValueError(f"Raw-image ZIP member '{rel.name}' exceeded 512 MiB runtime bound.")
+                            if extracted_total > MAX_RAW_ARCHIVE_TOTAL_BYTES:
+                                raise ValueError("Raw-image ZIP expands beyond the 32 GiB safety limit.")
+                            dst_f.write(chunk)
+                if rel.suffix.lower() in SUPPORTED_RAW_IMAGE_SUFFIXES:
+                    extracted_images += 1
+    except zipfile.BadZipFile as exc:
+        raise ValueError(f"Invalid raw-image ZIP archive: {archive.name}") from exc
+    if extracted_images == 0:
+        raise ValueError(f"The ZIP archive '{archive.name}' contains no supported thermal images (TIFF, JPG, PNG, BMP, WEBP, FFF).")
+    try:
+        stamp_file.write_text(json.dumps(stamp_payload), encoding="utf-8")
+        if archive.parent.name == "complete" and archive.parent.parent.name == "uploads":
+            marker = extract_root / ".solarpv-completed-upload"
+            if not marker.exists() and not is_link_or_reparse_point(marker):
+                marker.write_bytes(b"SolarPV completed browser-folder upload v1\n")
+    except OSError:
+        pass
+    return extract_root
+
+
+def resolve_orthomosaic_or_zip_path(asset_value: str | Path | None) -> Path:
+    """Resolve a direct GeoTIFF path OR extract the primary GeoTIFF (.tif/.tiff/.btf + .tfw/.prj sidecars) from a .zip archive."""
+    if not asset_value:
+        raise ValueError("Select one orthomosaic GeoTIFF or .zip file.")
+    candidate = Path(asset_value).expanduser()
+    if is_link_or_reparse_point(candidate):
+        raise ValueError(f"Orthomosaic path cannot be a symbolic link: {candidate}")
+    if not candidate.is_file():
+        raise ValueError(f"Orthomosaic file not found: {candidate}")
+    if candidate.suffix.lower() != ".zip":
+        return candidate
+
+    st = candidate.stat()
+    stamp_payload = {"zip_name": candidate.name, "size": int(st.st_size), "mtime_ns": int(st.st_mtime_ns)}
+    extract_dir = candidate.parent / f"{candidate.stem}_ortho_extracted"
+    if is_link_or_reparse_point(extract_dir):
+        raise ValueError(f"Orthomosaic extraction directory cannot be a symbolic link: {extract_dir}")
+
+    stamp_file = extract_dir / ".solarpv_ortho_zip_stamp.json"
+    if extract_dir.is_dir() and stamp_file.is_file():
+        try:
+            old_stamp = json.loads(stamp_file.read_text(encoding="utf-8"))
+            cached_tif = Path(str(old_stamp.get("primary_tiff") or ""))
+            if (
+                old_stamp.get("size") == stamp_payload["size"]
+                and old_stamp.get("mtime_ns") == stamp_payload["mtime_ns"]
+                and cached_tif.is_file()
+            ):
+                return cached_tif.resolve(strict=True)
+        except Exception:
+            pass
+        shutil.rmtree(extract_dir, ignore_errors=True)
+
+    extract_dir.mkdir(parents=True, exist_ok=True)
+    extract_root = extract_dir.resolve(strict=True)
+    ortho_sidecars = SUPPORTED_ORTHOMOSAIC_SUFFIXES | {".tfw", ".wld", ".prj", ".aux", ".xml", ".ovr"}
+    extracted_tiffs: list[Path] = []
+    total_written = 0
+    try:
+        with zipfile.ZipFile(candidate, "r") as zin:
+            for member in zin.infolist():
+                if member.is_dir():
+                    continue
+                if member.flag_bits & 0x1:
+                    raise ValueError("Encrypted orthomosaic ZIP archives are not supported.")
+                unix_mode = (member.external_attr >> 16) & 0o170000
+                if unix_mode == 0o120000:
+                    continue
+                rel = _clean_archive_member_relpath(member.filename)
+                if rel is None:
+                    continue
+                low_name = rel.name.lower()
+                if rel.suffix.lower() not in ortho_sidecars and not low_name.endswith(".aux.xml"):
+                    continue
+                if member.file_size > MAX_ORTHO_MEMBER_BYTES:
+                    raise ValueError(f"Orthomosaic ZIP member '{rel.name}' exceeds 32 GiB limit.")
+                dest = (extract_root / rel).resolve(strict=False)
+                dest.relative_to(extract_root)
+                reject_linked_path_components(extract_root, dest, label="Extracted orthomosaic")
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                if not dest.exists():
+                    written = 0
+                    with zin.open(member, "r") as src_f, dest.open("xb") as dst_f:
+                        while chunk := src_f.read(2 * 1024 * 1024):
+                            written += len(chunk)
+                            total_written += len(chunk)
+                            if written > MAX_ORTHO_MEMBER_BYTES or total_written > MAX_ORTHO_MEMBER_BYTES:
+                                raise ValueError("Orthomosaic ZIP exceeded the 32 GiB extraction safety limit.")
+                            dst_f.write(chunk)
+                if rel.suffix.lower() in SUPPORTED_ORTHOMOSAIC_SUFFIXES:
+                    extracted_tiffs.append(dest)
+    except zipfile.BadZipFile as exc:
+        raise ValueError(f"Invalid orthomosaic ZIP archive: {candidate.name}") from exc
+    if not extracted_tiffs:
+        raise ValueError(f"The ZIP archive '{candidate.name}' does not contain a GeoTIFF (.tif / .tiff / .btf) file.")
+    extracted_tiffs.sort(key=lambda p: (-p.stat().st_size, p.name.casefold()))
+    primary = extracted_tiffs[0].resolve(strict=True)
+    try:
+        stamp_file.write_text(json.dumps({**stamp_payload, "primary_tiff": str(primary)}), encoding="utf-8")
+        if candidate.parent.name == "complete" and candidate.parent.parent.name == "uploads":
+            marker = extract_root / ".solarpv-completed-upload"
+            if not marker.exists() and not is_link_or_reparse_point(marker):
+                marker.write_bytes(b"SolarPV completed browser-folder upload v1\n")
+    except OSError:
+        pass
+    return primary
 
 
 def discover_raw_image_paths(folder_value: str | Path | None) -> list[Path]:
     """Return sorted images below a user-selected folder or uploaded .zip archive without following links."""
     if not folder_value:
-        raise ValueError("Select a folder containing raw thermal images.")
+        raise ValueError("Select a folder or .zip archive containing raw thermal images.")
     folder = Path(folder_value).expanduser()
     if is_link_or_reparse_point(folder):
-        raise ValueError(f"Raw-image folder does not exist or is a symbolic link: {folder}")
+        raise ValueError(f"Raw-image folder or ZIP does not exist or is a symbolic link: {folder}")
     if is_regular_nonsymlink_file(folder) and folder.suffix.lower() == ".zip":
-        extract_dir = folder.parent / f"{folder.stem}_extracted"
-        if is_link_or_reparse_point(extract_dir):
-            raise ValueError(f"Extraction directory cannot be a symbolic link: {extract_dir}")
-        extract_dir.mkdir(parents=True, exist_ok=True)
-        extract_root = extract_dir.resolve(strict=True)
-        extracted_members = 0
-        extracted_total = 0
-        try:
-            with zipfile.ZipFile(folder, "r") as zin:
-                for member in zin.infolist():
-                    if member.is_dir():
-                        continue
-                    if member.flag_bits & 0x1:
-                        raise ValueError("Encrypted raw-image ZIP archives are not supported.")
-                    unix_mode = (member.external_attr >> 16) & 0o170000
-                    if unix_mode == 0o120000:
-                        continue
-                    rel = Path(member.filename.replace("\\", "/"))
-                    if rel.is_absolute() or ".." in rel.parts or rel.suffix.lower() not in SUPPORTED_RAW_IMAGE_SUFFIXES:
-                        continue
-                    extracted_members += 1
-                    if extracted_members > MAX_RAW_ARCHIVE_MEMBERS:
-                        raise ValueError(f"Raw-image ZIP exceeds maximum image count ({MAX_RAW_ARCHIVE_MEMBERS}).")
-                    if member.file_size > MAX_RAW_MEMBER_BYTES:
-                        raise ValueError(f"Raw-image ZIP member '{rel.name}' exceeds 512 MiB limit.")
-                    extracted_total += int(member.file_size)
-                    if extracted_total > MAX_RAW_ARCHIVE_TOTAL_BYTES:
-                        raise ValueError("Raw-image ZIP expands beyond the 16 GiB safety limit.")
-                    dest = (extract_root / rel).resolve(strict=False)
-                    dest.relative_to(extract_root)
-                    reject_linked_path_components(extract_root, dest, label="Extracted raw thermal image")
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    if not dest.exists():
-                        written = 0
-                        with zin.open(member, "r") as src_f, dest.open("xb") as dst_f:
-                            while chunk := src_f.read(1024 * 1024):
-                                written += len(chunk)
-                                if written > MAX_RAW_MEMBER_BYTES:
-                                    raise ValueError(f"Raw-image ZIP member '{rel.name}' exceeded declared size bound.")
-                                dst_f.write(chunk)
-        except zipfile.BadZipFile as exc:
-            raise ValueError(f"Invalid raw-image ZIP archive: {folder.name}") from exc
-        folder = extract_root
+        folder = extract_zip_raw_images_folder(folder)
     elif not folder.is_dir():
-        raise ValueError(f"Raw-image folder does not exist or is a symbolic link: {folder}")
+        raise ValueError(f"Raw-image folder or .zip archive does not exist or is a symbolic link: {folder}")
     if folder.name.casefold() == "images detected with anomaly":
         raise ValueError("Select the original raw-image folder, not the generated anomaly-output folder.")
     folder = folder.resolve(strict=True)
@@ -88,7 +233,14 @@ def discover_raw_image_paths(folder_value: str | Path | None) -> list[Path]:
             except (OSError, RuntimeError, ValueError):
                 continue
             if is_regular_nonsymlink_file(resolved):
-                files.append(resolved)
+                if resolved.suffix.lower() == ".seq":
+                    from .flir_radiometry import split_flir_seq_frames
+                    seq_out = resolved.parent / f"{resolved.stem}_seq_frames"
+                    split_frames = split_flir_seq_frames(resolved, seq_out)
+                    files.extend(f.resolve(strict=True) for f in split_frames if is_regular_nonsymlink_file(f))
+                else:
+                    files.append(resolved)
+    files = list(dict.fromkeys(files))
     files.sort(key=lambda item: (str(item).casefold(), str(item)))
     if not files:
         raise ValueError(f"No supported thermal images were found in: {folder}")

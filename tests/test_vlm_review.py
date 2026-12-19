@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from contextlib import closing
+
 import base64
 import json
 import uuid
@@ -312,7 +314,7 @@ def test_store_batch_reclassification_is_atomic_audited_and_rejects_stale_source
     assert result["changed_count"] == 1
     records = store.list_detections(run_id, limit=10)
     assert records[0]["class_index"] == 1
-    with store.connect() as conn:
+    with closing(store.connect()) as conn:
         events = conn.execute(
             "SELECT action,old_value_json,new_value_json FROM review_events WHERE detection_id=?",
             ("det-1",),
@@ -330,7 +332,7 @@ def test_store_batch_reclassification_is_atomic_audited_and_rejects_stale_source
         }])
     records_after = store.list_detections(run_id, limit=10)
     assert records_after[0]["class_index"] == 1
-    with store.connect() as conn:
+    with closing(store.connect()) as conn:
         assert conn.execute(
             "SELECT COUNT(*) FROM review_events WHERE detection_id=?", ("det-1",)
         ).fetchone()[0] == 1

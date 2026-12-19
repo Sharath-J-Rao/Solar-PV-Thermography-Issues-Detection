@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from contextlib import closing
+
 import json
 from pathlib import Path
 
@@ -215,7 +217,7 @@ def test_ai_training_start_marks_claim_failed_when_launcher_rejects_start(tmp_pa
         assert failed.status_code == 409
         record = app.state.store.get_ai_training_recommendation(recommendation_id)
         assert record["status"] == "rejected"
-        with app.state.store.connect() as conn:
+        with closing(app.state.store.connect()) as conn:
             claim = conn.execute(
                 "SELECT status FROM ai_training_recommendation_claims WHERE recommendation_id=?",
                 (recommendation_id,),

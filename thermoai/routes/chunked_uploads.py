@@ -37,7 +37,7 @@ _CHUNK_NAME = re.compile(r"^chunk-(\d{8})\.part$")
 _ASSEMBLY_PARTIAL_NAME = re.compile(r"^\.([0-9a-f]{32})\.[0-9a-f]{32}\.partial$")
 _RASTER_SUFFIXES = {".tif", ".tiff", ".btf"}
 _CALIBRATION_SUFFIXES = {".csv", ".txt", ".xml", ".xmp", ".pos"}
-_ALLOWED_SUFFIXES = _RASTER_SUFFIXES | {".jpg", ".jpeg", ".png", ".geojson", ".onnx", ".pt"} | _CALIBRATION_SUFFIXES
+_ALLOWED_SUFFIXES = _RASTER_SUFFIXES | {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".fff", ".seq", ".zip", ".geojson", ".json", ".gpkg", ".onnx", ".pt", ".yaml", ".yml", ".pgw", ".prj", ".tfw", ".jgw", ".wld"} | _CALIBRATION_SUFFIXES
 _MAX_CALIBRATION_SIDECAR_BYTES = 64 * 1024 * 1024
 _DEFAULT_CHUNK_SIZE = 8 * 1024 * 1024
 _MAX_CHUNK_SIZE = 16 * 1024 * 1024
@@ -314,12 +314,13 @@ def _safe_filename(value: str) -> str:
     name = Path(str(value)).name
     reserved = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
     if (
-        name != value or name in {"", ".", ".."} or any(ch in name for ch in ("/", "\\", "\x00", ":"))
+        name != value or name in {"", ".", ".."} or name.startswith(".")
+        or any(ch in name for ch in ("/", "\\", "\x00", ":"))
         or name.endswith((" ", ".")) or name.upper().split(".", 1)[0] in reserved
     ):
-        raise HTTPException(status_code=422, detail="Upload filename must be a safe plain filename without a path or reserved filesystem name.")
+        raise HTTPException(status_code=422, detail="Upload filename must be a safe plain filename without a leading dot, path, or reserved filesystem name.")
     if Path(name).suffix.casefold() not in _ALLOWED_SUFFIXES:
-        raise HTTPException(status_code=415, detail="Unsupported upload type. Select TIFF, JPEG, PNG, GeoJSON, ONNX or a supported calibration sidecar (CSV, TXT, XML, XMP or POS).")
+        raise HTTPException(status_code=415, detail="Unsupported upload type. Select ZIP (.zip), TIFF, JPEG, PNG, BMP, WebP, FLIR FFF/SEQ, GeoJSON/JSON, GeoPackage (.gpkg), ONNX/PT or a calibration sidecar (CSV, TXT, XML, XMP or POS).")
     return name
 
 
@@ -336,7 +337,7 @@ def _safe_relative_path(value: str, filename: str) -> str:
         raise HTTPException(status_code=422, detail="Folder upload path must be a normalized relative path.")
     reserved = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
     if any(
-        len(part) > 255 or part.endswith((" ", ".")) or part.upper().split(".", 1)[0] in reserved
+        len(part) > 255 or part.startswith(".") or part.endswith((" ", ".")) or part.upper().split(".", 1)[0] in reserved
         for part in parts
     ):
         raise HTTPException(status_code=422, detail="Folder upload path contains an invalid or reserved filesystem name.")
@@ -584,8 +585,19 @@ def build_router(upload_root: str | Path) -> APIRouter:
     chunk_stream_slots = asyncio.Semaphore(_concurrent_chunk_stream_limit())
     router = APIRouter(prefix="/api/v1/uploads", tags=["uploads"])
 
-    _cleanup_upload_storage(staging, complete)
-    _cleanup_orphan_spools(spool_root)
+    def _background_startup_upload_cleanup() -> None:
+        try:
+            _cleanup_upload_storage(staging, complete)
+            _cleanup_orphan_spools(spool_root)
+        except Exception:
+            pass
+
+    if any(staging.iterdir()) or any(spool_root.iterdir()):
+        threading.Thread(
+            target=_background_startup_upload_cleanup,
+            name="upload-startup-cleanup",
+            daemon=True,
+        ).start()
 
     @router.post("/chunked")
     def start_upload(req: StartUploadRequest) -> dict[str, Any]:
@@ -892,8 +904,6 @@ def build_router(upload_root: str | Path) -> APIRouter:
                     raise HTTPException(status_code=409, detail="Folder upload destination contains a linked directory.")
                 if destination_parent.exists() and not is_real_directory(destination_parent):
                     raise HTTPException(status_code=409, detail="Folder upload destination collides with a non-directory entry.")
-                destination_parent.mkdir(exist_ok=True)
-                reject_linked_path_components(complete, destination_parent, label="Folder upload destination")
             # Preserve original relative names for folder uploads so image/POS/calibration
             # basename matching still works. Single-file uploads retain collision-proof IDs.
             final_name = relative_parts[-1] if relative_parts else f"{upload_id}_{filename}"
@@ -965,18 +975,61 @@ def build_router(upload_root: str | Path) -> APIRouter:
                         raise HTTPException(status_code=415, detail=f"Uploaded file is not a readable GeoTIFF: {exc}") from exc
                 else:
                     try:
-                        if suffix in {".jpg", ".jpeg", ".png"}:
+                        if suffix in {".jpg", ".jpeg", ".png", ".bmp", ".webp"}:
                             from PIL import Image
                             with Image.open(temporary) as image:
-                                if image.format not in {"JPEG", "PNG"}:
+                                if image.format not in {"JPEG", "PNG", "BMP", "WEBP"}:
                                     raise ValueError("Unexpected image format")
                                 image.verify()
-                        elif suffix == ".geojson":
+                        elif suffix in {".geojson", ".json"}:
                             import json
-                            with temporary.open("r", encoding="utf-8") as source:
+                            with temporary.open("r", encoding="utf-8-sig") as source:
                                 vector = json.load(source)
-                            if not isinstance(vector, dict) or vector.get("type") not in {"FeatureCollection", "Feature"}:
+                            if not isinstance(vector, dict):
+                                raise ValueError("Expected a JSON object or GeoJSON FeatureCollection")
+                            if suffix == ".geojson" and vector.get("type") not in {"FeatureCollection", "Feature"}:
                                 raise ValueError("Expected GeoJSON features")
+                        elif suffix == ".gpkg":
+                            with temporary.open("rb") as source:
+                                header = source.read(16)
+                            if header != b"SQLite format 3\x00":
+                                raise ValueError("Uploaded .gpkg file is not a valid SQLite GeoPackage.")
+                        elif suffix == ".zip":
+                            import zipfile
+                            from ..inference_paths import (
+                                MAX_ORTHO_MEMBER_BYTES,
+                                MAX_RAW_ARCHIVE_MEMBERS,
+                                SUPPORTED_CALIBRATION_SIDECAR_SUFFIXES,
+                                SUPPORTED_RAW_IMAGE_SUFFIXES,
+                                _clean_archive_member_relpath,
+                            )
+                            valid_zip_member_exts = (
+                                SUPPORTED_RAW_IMAGE_SUFFIXES
+                                | SUPPORTED_CALIBRATION_SIDECAR_SUFFIXES
+                                | {".geojson", ".json", ".tfw", ".wld", ".prj", ".aux", ".ovr"}
+                            )
+                            usable_entries = 0
+                            declared_uncompressed = 0
+                            with zipfile.ZipFile(temporary, "r") as zchk:
+                                infos = zchk.infolist()
+                                if len(infos) > MAX_RAW_ARCHIVE_MEMBERS + 500:
+                                    raise ValueError(f"ZIP archive contains too many entries ({len(infos)}).")
+                                for zinfo in infos:
+                                    if zinfo.is_dir():
+                                        continue
+                                    if zinfo.flag_bits & 0x1:
+                                        raise ValueError("Encrypted ZIP archives are not supported.")
+                                    norm_m = str(zinfo.filename or "").replace("\\", "/")
+                                    if "\x00" in norm_m or norm_m.startswith("/") or ".." in norm_m.split("/"):
+                                        raise ValueError(f"ZIP archive contains an unsafe member path: {zinfo.filename!r}")
+                                    declared_uncompressed += int(zinfo.file_size)
+                                    if declared_uncompressed > MAX_ORTHO_MEMBER_BYTES:
+                                        raise ValueError("ZIP archive uncompressed payload exceeds the 32 GiB safety limit.")
+                                    cleaned_rel = _clean_archive_member_relpath(zinfo.filename)
+                                    if cleaned_rel is not None and cleaned_rel.suffix.lower() in valid_zip_member_exts:
+                                        usable_entries += 1
+                            if usable_entries == 0:
+                                raise ValueError("ZIP archive contains no supported thermal images, GeoTIFFs, or calibration files.")
                         elif suffix == ".onnx":
                             import onnx
                             onnx.checker.check_model(str(temporary), full_check=False)
@@ -1008,6 +1061,16 @@ def build_router(upload_root: str | Path) -> APIRouter:
                 # folder file. On Windows, if hard-link creation is denied by policy/FS,
                 # os.rename() is atomic and also refuses to overwrite an existing target.
                 # A same-content retry is idempotent; conflicting bytes fail.
+                if parent_parts:
+                    check_parent = complete
+                    for part in parent_parts:
+                        check_parent = check_parent / part
+                        if is_link_or_reparse_point(check_parent):
+                            raise HTTPException(status_code=409, detail="Folder upload destination contains a linked directory.")
+                        if check_parent.exists() and not is_real_directory(check_parent):
+                            raise HTTPException(status_code=409, detail="Folder upload destination collides with a non-directory entry.")
+                        check_parent.mkdir(exist_ok=True)
+                        reject_linked_path_components(complete, check_parent, label="Folder upload destination")
                 try:
                     try:
                         os.link(temporary, destination)

@@ -6,7 +6,7 @@ fabricates footprints or scales detection polygons from dimensions.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import math
 import os
@@ -15,6 +15,7 @@ from typing import Any
 
 import numpy as np
 from pyproj import CRS, Transformer
+from shapely import make_valid
 from shapely.geometry import Polygon, shape
 from shapely.ops import transform as transform_geometry
 from shapely.strtree import STRtree
@@ -39,6 +40,7 @@ class ModuleCatalog:
     target_crs: str
     modules: list[ModuleFootprint]
     tree: STRtree
+    geom_id_to_index: dict[int, int] = field(default_factory=dict)
 
 
 _MAX_VECTOR_BYTES = 512 * 1024 * 1024
@@ -226,6 +228,8 @@ def load_module_catalog(path: str | Path, target_crs: str) -> ModuleCatalog:
             if geometry.is_empty or not geometry.is_valid or geometry.area <= 0:
                 raise ValueError("geometry is empty, invalid or has zero area")
             geometry = transform_geometry(transformer.transform, geometry)
+            if not geometry.is_valid:
+                geometry = make_valid(geometry)
             if geometry.is_empty or not geometry.is_valid or geometry.area <= 0:
                 raise ValueError("geometry became invalid after CRS transformation")
             if (not math.isfinite(float(geometry.area))
@@ -242,11 +246,12 @@ def load_module_catalog(path: str | Path, target_crs: str) -> ModuleCatalog:
         modules.append(ModuleFootprint(module_id, geometry, properties, id_source))
 
     geometries = [module.geometry for module in modules]
+    geom_id_map = {id(geom): idx for idx, geom in enumerate(geometries)}
     try:
         tree = STRtree(geometries)
     except Exception as exc:
         raise ModuleAssociationError(f"Could not index module footprints: {exc}") from exc
-    return ModuleCatalog(str(source_path), source.to_string(), target.to_string(), modules, tree)
+    return ModuleCatalog(str(source_path), source.to_string(), target.to_string(), modules, tree, geom_id_map)
 
 
 def _pixel_polygon_to_map(points: Any, transform_values: Any) -> Polygon:
@@ -260,6 +265,8 @@ def _pixel_polygon_to_map(points: Any, transform_values: Any) -> Polygon:
     map_points = np.column_stack((a * vertices[:, 0] + b * vertices[:, 1] + c,
                                   d * vertices[:, 0] + e * vertices[:, 1] + f))
     polygon = Polygon(map_points)
+    if not polygon.is_valid:
+        polygon = make_valid(polygon)
     if polygon.is_empty or not polygon.is_valid or polygon.area <= 0:
         raise ModuleAssociationError("Detection polygon is invalid after affine transformation.")
     return polygon
@@ -283,7 +290,12 @@ def associate_detection(
         if isinstance(candidate, (int, np.integer)):
             index = int(candidate)
         else:
-            index = next((i for i, module in enumerate(catalog.modules) if module.geometry.equals(candidate)), -1)
+            mapped_idx = catalog.geom_id_to_index.get(id(candidate))
+            index = (
+                int(mapped_idx)
+                if mapped_idx is not None
+                else next((i for i, module in enumerate(catalog.modules) if module.geometry.equals(candidate)), -1)
+            )
         if index < 0 or index >= len(catalog.modules):
             continue
         module = catalog.modules[index]
@@ -321,11 +333,92 @@ def associate_detection(
     }
 
 
+
+def split_multi_module_footprint_detections(
+    asset: dict[str, Any],
+    catalog: ModuleCatalog,
+    *,
+    min_per_module_share: float = 0.22,
+) -> int:
+    """Split single-module defect OBBs that span 2+ real module footprints into individual per-module OBBs."""
+    if asset.get("coordinate_space") != "georeferenced":
+        return 0
+    transform_values = asset.get("transform")
+    detections = asset.get("detections")
+    if not isinstance(detections, list) or not detections or transform_values is None:
+        return 0
+    coeffs = np.asarray(transform_values, dtype=np.float64)
+    if coeffs.size < 6 or not np.isfinite(coeffs[:6]).all():
+        return 0
+    from .geo import coerce_affine
+    try:
+        inv_aff = ~coerce_affine(coeffs[:6])
+    except Exception:
+        return 0
+
+    skip_classes = {0, 5, 6, 10, 12, 13, 14, 15, 20, 29, 33, 34}
+    new_list: list[dict[str, Any]] = []
+    split_count = 0
+    for det in detections:
+        c_idx = det.get("class_index", det.get("model_index", -1))
+        try:
+            if int(c_idx) in skip_classes:
+                new_list.append(det)
+                continue
+        except (TypeError, ValueError):
+            new_list.append(det)
+            continue
+        try:
+            map_poly = _pixel_polygon_to_map(det.get("polygon") or [], coeffs[:6])
+        except ModuleAssociationError:
+            new_list.append(det)
+            continue
+        hits: list[tuple[int, Any, float]] = []
+        for cand in catalog.tree.query(map_poly):
+            idx = int(cand) if isinstance(cand, (int, np.integer)) else catalog.geom_id_to_index.get(id(cand), -1)
+            if 0 <= idx < len(catalog.modules):
+                mod = catalog.modules[idx]
+                if mod.geometry.intersects(map_poly):
+                    inter = mod.geometry.intersection(map_poly)
+                    share = float(inter.area / map_poly.area) if map_poly.area > 0 else 0.0
+                    mod_cov = float(inter.area / mod.geometry.area) if mod.geometry.area > 0 else 0.0
+                    if share >= min_per_module_share or mod_cov >= 0.35:
+                        hits.append((idx, inter, float(inter.area)))
+        if len(hits) < 2:
+            new_list.append(det)
+            continue
+        hits.sort(key=lambda item: -item[2])
+        emitted_parts = 0
+        base_id = str(det.get("id") or "det")
+        for part_i, (_m_idx, inter_geom, _a) in enumerate(hits, 1):
+            rect = inter_geom.minimum_rotated_rectangle
+            if rect.geom_type != "Polygon" or rect.area <= 0:
+                continue
+            coords_m = list(rect.exterior.coords)[:4]
+            if len(coords_m) < 4:
+                continue
+            px_pts = [list(inv_aff * (float(mx), float(my))) for mx, my in coords_m]
+            sub_det = dict(det)
+            sub_det["polygon"] = [[round(float(x), 3), round(float(y), 3)] for x, y in px_pts]
+            if part_i > 1:
+                sub_det["id"] = f"{base_id}-m{part_i}"
+            new_list.append(sub_det)
+            emitted_parts += 1
+        if emitted_parts >= 2:
+            split_count += 1
+        elif emitted_parts == 0:
+            new_list.append(det)
+    if split_count > 0:
+        asset["detections"] = new_list
+    return split_count
+
+
 def associate_asset_detections(asset: dict[str, Any], catalog: ModuleCatalog) -> dict[str, Any]:
-    """Attach module association records to detections without changing OBBs."""
+    """Split multi-module single-issue OBBs along real module footprints and attach module associations."""
     if asset.get("coordinate_space") != "georeferenced":
         return {"status": "skipped", "reason": "asset_is_not_georeferenced", "matched": 0,
                 "unmatched": 0, "ambiguous": 0, "module_count": len(catalog.modules)}
+    split_multi_module_footprint_detections(asset, catalog)
     transform_values = asset.get("transform")
     counts = {"matched": 0, "unmatched": 0, "ambiguous": 0, "error": 0}
     for detection in asset.get("detections") or []:

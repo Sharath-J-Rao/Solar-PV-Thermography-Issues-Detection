@@ -26,13 +26,25 @@ services:
       SOLARPV_ALLOWED_HOSTS: "${SOLARPV_ALLOWED_HOSTS:-localhost,127.0.0.1}"
       SOLARPV_TRUSTED_PROXY_IPS: "${SOLARPV_TRUSTED_PROXY_IPS:-127.0.0.1,::1}"
       SOLARPV_ENABLE_AI_COPILOT: "${SOLARPV_ENABLE_AI_COPILOT:-0}"
+      SOLARPV_ENABLE_EXTERNAL_CLIENT_API: "${SOLARPV_ENABLE_EXTERNAL_CLIENT_API:-1}"
+      SOLARPV_AI_PROVIDER: "${SOLARPV_AI_PROVIDER:-}"
+      SOLARPV_AI_FALLBACK_PROVIDERS: "${SOLARPV_AI_FALLBACK_PROVIDERS:-}"
       SOLARPV_AI_API_KEY: "${SOLARPV_AI_API_KEY:-}"
       SOLARPV_AI_MODEL: "${SOLARPV_AI_MODEL:-}"
       SOLARPV_AI_BASE_URL: "${SOLARPV_AI_BASE_URL:-}"
+      SOLARPV_VLM_PROVIDER: "${SOLARPV_VLM_PROVIDER:-}"
+      SOLARPV_VLM_API_KEY: "${SOLARPV_VLM_API_KEY:-}"
+      SOLARPV_VLM_MODEL: "${SOLARPV_VLM_MODEL:-}"
+      SOLARPV_VLM_BASE_URL: "${SOLARPV_VLM_BASE_URL:-}"
+      AWS_ACCESS_KEY_ID: "${AWS_ACCESS_KEY_ID:-}"
+      AWS_SECRET_ACCESS_KEY: "${AWS_SECRET_ACCESS_KEY:-}"
+      AWS_DEFAULT_REGION: "${AWS_DEFAULT_REGION:-}"
+      S3_ENDPOINT_URL: "${S3_ENDPOINT_URL:-}"
+      GOOGLE_APPLICATION_CREDENTIALS: "${GOOGLE_APPLICATION_CREDENTIALS:-}"
     volumes:
       - solarpv_data:/data
     healthcheck:
-      test: ["CMD", "python", "-c", "import os, urllib.request; urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:8000/api/v1/healthz', headers={'Host': next((h.strip() for h in os.environ.get('SOLARPV_ALLOWED_HOSTS','').split(',') if h.strip()), '127.0.0.1')}), timeout=3)"]
+      test: ["CMD", "python", "-c", "import os, urllib.request; urllib.request.build_opener(urllib.request.ProxyHandler({})).open(urllib.request.Request('http://127.0.0.1:'+os.environ.get('PORT','8000')+'/api/v1/healthz', headers={'Host': next((h.strip() for h in os.environ.get('SOLARPV_ALLOWED_HOSTS','').split(',') if h.strip()), '127.0.0.1')}), timeout=3).read()"]
       interval: 15s
       timeout: 5s
       start_period: 10s
@@ -56,6 +68,12 @@ services:
     stop_grace_period: 2h
     environment:
       SOLARPV_HOME: /data
+      SOLARPV_DATA_ROOT: /data
+      AWS_ACCESS_KEY_ID: "${AWS_ACCESS_KEY_ID:-}"
+      AWS_SECRET_ACCESS_KEY: "${AWS_SECRET_ACCESS_KEY:-}"
+      AWS_DEFAULT_REGION: "${AWS_DEFAULT_REGION:-}"
+      S3_ENDPOINT_URL: "${S3_ENDPOINT_URL:-}"
+      GOOGLE_APPLICATION_CREDENTIALS: "${GOOGLE_APPLICATION_CREDENTIALS:-}"
     volumes:
       - solarpv_data:/data
     healthcheck:
@@ -89,6 +107,12 @@ services:
     stop_grace_period: 2h
     environment:
       SOLARPV_HOME: /data
+      SOLARPV_DATA_ROOT: /data
+      AWS_ACCESS_KEY_ID: "${AWS_ACCESS_KEY_ID:-}"
+      AWS_SECRET_ACCESS_KEY: "${AWS_SECRET_ACCESS_KEY:-}"
+      AWS_DEFAULT_REGION: "${AWS_DEFAULT_REGION:-}"
+      S3_ENDPOINT_URL: "${S3_ENDPOINT_URL:-}"
+      GOOGLE_APPLICATION_CREDENTIALS: "${GOOGLE_APPLICATION_CREDENTIALS:-}"
     volumes:
       - solarpv_data:/data
     healthcheck:

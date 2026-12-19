@@ -1,0 +1,414 @@
+"""Batch folder orthomosaic detection + GeoJSON comparison and automatic missed-issue import."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+import uuid
+
+from .config import canonical_class_entries, load_class_map
+from .dataset_builder import (
+    DatasetBuildError,
+    _explicit_folder_technology,
+    discover_orthomosaic_geojson_pairs,
+)
+from .filesystem import is_link_or_reparse_point, is_regular_nonsymlink_file
+from .inference import (
+    InferenceConfig,
+    InferenceMode,
+    InferencePipeline,
+    consolidate_detections_for_module_type,
+)
+from .inference_job_runner import _asset_result_payload
+from .missed_geojson_import import import_missed_issues_from_geojson
+from .module_types import module_type_warning, normalize_module_type
+from .store import SQLiteStore
+
+
+class BatchDetectCompareError(ValueError):
+    """Raised when a batch orthomosaic + GeoJSON folder cannot be processed safely."""
+
+
+_REFLECTANCE_NAME_TOKENS = (
+    "reflectance",
+    "index_thermal",
+    "thermal_index",
+    "temp_map",
+    "temperature_map",
+    "celsius",
+)
+
+
+def _is_probable_reflectance_companion(path: Path) -> bool:
+    stem_low = path.stem.casefold()
+    return any(tok in stem_low for tok in _REFLECTANCE_NAME_TOKENS)
+
+
+def _infer_pair_module_type(root: Path, pair: dict[str, str], default_module_type: str | None) -> str | None:
+    """Infer module technology from folder ancestry first, then fallback to operator's selection."""
+    rel = Path(pair.get("relative_folder") or ".")
+    parts = [root.name, *(rel.parts if str(rel) != "." else ())]
+    found: list[str] = []
+    for part in parts:
+        tech = _explicit_folder_technology(part)
+        if tech in {"crystalline_silicon", "thin_film", "mixed"} and tech not in found:
+            found.append(tech)
+    if len(found) == 1:
+        return found[0]
+    if len(found) > 1:
+        return "mixed"
+    if default_module_type and str(default_module_type).strip():
+        return normalize_module_type(default_module_type, allow_mixed=True)
+    return None
+
+
+def _find_optional_sibling_reflectance(tif_path: Path) -> str | None:
+    """If the folder has an unambiguous sibling `*_reflectance*.tif` / `*_index_thermal*.tif`, return it."""
+    if _is_probable_reflectance_companion(tif_path):
+        return None
+    folder = tif_path.parent
+    try:
+        candidates = [
+            p for p in folder.iterdir()
+            if p != tif_path
+            and p.is_file()
+            and not is_link_or_reparse_point(p)
+            and p.suffix.casefold() in {".tif", ".tiff", ".btf"}
+            and _is_probable_reflectance_companion(p)
+        ]
+    except OSError:
+        return None
+    if len(candidates) == 1:
+        return str(candidates[0].resolve())
+    stem_prefix = tif_path.stem.casefold().split("_ortho")[0].split("-ortho")[0]
+    prefixed = [p for p in candidates if stem_prefix and p.stem.casefold().startswith(stem_prefix)]
+    if len(prefixed) == 1:
+        return str(prefixed[0].resolve())
+    return None
+
+
+def _discover_tifs_with_single_master_geojson(root: Path, master_geo: Path) -> list[dict[str, str]]:
+    """Pair every non-reflectance orthomosaic (.tif/.tiff/.btf) under root with one shared Master GeoJSON."""
+    import os as _os
+    pairs_out: list[dict[str, str]] = []
+    for cur, dirs, files in _os.walk(root, topdown=True, followlinks=False):
+        folder = Path(cur)
+        dirs[:] = [
+            d for d in sorted(dirs)
+            if not d.startswith(".")
+            and d.casefold() not in {".git", "__pycache__", "node_modules"}
+            and not is_link_or_reparse_point(folder / d)
+        ]
+        tifs = sorted(
+            (folder / fn for fn in files if Path(fn).suffix.casefold() in {".tif", ".tiff", ".btf"} and not is_link_or_reparse_point(folder / fn)),
+            key=lambda p: p.name.casefold(),
+        )
+        for tif_p in tifs:
+            if _is_probable_reflectance_companion(tif_p):
+                continue
+            rel_f = "." if folder == root else folder.relative_to(root).as_posix()
+            pairs_out.append({
+                "source_folder": str(folder),
+                "relative_folder": rel_f,
+                "tif_path": str(tif_p.resolve()),
+                "geojson_path": str(master_geo.resolve()),
+            })
+    return pairs_out
+
+
+def discover_batch_detect_pairs(
+    source_root: str | Path,
+    *,
+    default_module_type: str | None = None,
+    master_geojson_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Recursively discover orthomosaic + reference-GeoJSON pairs, supporting a single Master GeoJSON for all sites."""
+    norm_default: str | None = None
+    if default_module_type is not None and str(default_module_type).strip():
+        try:
+            norm_default = normalize_module_type(str(default_module_type), allow_mixed=True)
+        except ValueError as exc:
+            raise BatchDetectCompareError(str(exc)) from exc
+
+    raw_root = Path(source_root).expanduser()
+    if is_link_or_reparse_point(raw_root) or not raw_root.is_dir():
+        raise BatchDetectCompareError(f"Selected source root is not a regular directory: {source_root}")
+    root = raw_root.resolve(strict=True)
+
+    resolved_master: Path | None = None
+    if master_geojson_path and str(master_geojson_path).strip():
+        mg = Path(str(master_geojson_path).strip()).expanduser()
+        if is_link_or_reparse_point(mg) or not is_regular_nonsymlink_file(mg):
+            raise BatchDetectCompareError(f"Master GeoJSON file not found or invalid: {master_geojson_path}")
+        resolved_master = mg.resolve(strict=True)
+
+    if resolved_master is not None:
+        raw_pairs = _discover_tifs_with_single_master_geojson(root, resolved_master)
+        skipped: list[dict[str, Any]] = []
+    else:
+        try:
+            raw_discovery = discover_orthomosaic_geojson_pairs(source_root, target_module_type=None)
+        except DatasetBuildError as exc:
+            raise BatchDetectCompareError(str(exc)) from exc
+        raw_pairs = list(raw_discovery.get("pairs") or [])
+        skipped = list(raw_discovery.get("skipped_folders") or [])
+        # Auto-fallback: if folder has 1 master GeoJSON at root + multiple orthomosaics across root/subfolders!
+        root_geos = [
+            p for p in root.iterdir()
+            if p.is_file() and not is_link_or_reparse_point(p) and p.suffix.casefold() in {".geojson", ".json"}
+        ]
+        if len(root_geos) == 1:
+            all_master_cand = _discover_tifs_with_single_master_geojson(root, root_geos[0])
+            if len(all_master_cand) > len(raw_pairs):
+                resolved_master = root_geos[0].resolve(strict=True)
+                raw_pairs = all_master_cand
+                skipped = []
+
+    enriched_pairs: list[dict[str, Any]] = []
+    for pair in raw_pairs:
+        tif_p = Path(pair["tif_path"])
+        geo_p = Path(pair["geojson_path"])
+        if _is_probable_reflectance_companion(tif_p):
+            if geo_p.stem.casefold() != tif_p.stem.casefold():
+                continue
+        eff_mod = _infer_pair_module_type(root, pair, norm_default)
+        if not eff_mod:
+            skipped.append({
+                "folder": pair["source_folder"],
+                "relative_folder": pair["relative_folder"],
+                "reason": (
+                    f"Module technology is not identified for {tif_p.name}. "
+                    "Select a PV module technology or place sites under poly/ or thin_film/ subfolders."
+                ),
+            })
+            continue
+        refl_sibling = _find_optional_sibling_reflectance(tif_p)
+        rel_folder = pair.get("relative_folder") or "."
+        site_label = f"{rel_folder}/{tif_p.name}" if rel_folder != "." else tif_p.name
+        enriched_pairs.append({
+            "site_label": site_label,
+            "source_folder": pair["source_folder"],
+            "relative_folder": rel_folder,
+            "tif_path": str(tif_p),
+            "tif_name": tif_p.name,
+            "geojson_path": str(geo_p),
+            "geojson_name": geo_p.name,
+            "master_geojson": resolved_master is not None,
+            "reflectance_map_path": refl_sibling,
+            "module_type": eff_mod,
+        })
+
+    return {
+        "source_root": str(root),
+        "default_module_type": norm_default,
+        "master_geojson_path": str(resolved_master) if resolved_master else None,
+        "pair_count": len(enriched_pairs),
+        "pairs": enriched_pairs,
+        "skipped_count": len(skipped),
+        "skipped_folders": skipped,
+    }
+
+def run_batch_folder_detect_and_compare(
+    *,
+    store: SQLiteStore,
+    app_home: Path,
+    source_root: str | Path,
+    module_type: str | None = None,
+    master_geojson_path: str | Path | None = None,
+    detector_fn: Callable[[Any], list[Any]] | None = None,
+    weights_path: str | Path | None = None,
+    conf: float = 0.25,
+    iou: float = 0.45,
+    tile_width: int = 1024,
+    tile_height: int = 1024,
+    overlap: float = 0.20,
+    class_agnostic_nms: bool = True,
+    consolidate_technology_classes: bool = True,
+    hybrid_missed_defect_pipeline: bool = False,
+    pass2_conf_floor: float = 0.12,
+    pass2_min_delta_t_c: float = 2.5,
+    auto_add_missed: bool = True,
+    reward_matched_positives: bool = True,
+    penalize_unmatched_false_positives: bool = False,
+    exclude_hotspots_from_2x_weight: bool = True,
+    geojson_crs: str | None = None,
+    match_same_class_only: bool = False,
+    include_layout_features: bool = False,
+    refresh_detection_module_association: Callable[[str, str], Any] | None = None,
+) -> dict[str, Any]:
+    """Run orthomosaic detection + GeoJSON missed-issue comparison across all discovered pairs in a folder."""
+    discovery = discover_batch_detect_pairs(source_root, default_module_type=module_type, master_geojson_path=master_geojson_path)
+    pairs = discovery["pairs"]
+    if not pairs:
+        raise BatchDetectCompareError(
+            "No valid orthomosaic + GeoJSON pairs were found in the selected folder. "
+            f"Skipped folders: {discovery['skipped_count']}."
+        )
+
+    cmap = load_class_map()
+    class_entries = sorted(canonical_class_entries(), key=lambda item: int(item["model_index"]))
+    project = store.ensure_default_project()
+    project_id = str(project["id"])
+
+    adapter = None
+    resolved_weights_str: str | None = None
+    if detector_fn is None:
+        if not weights_path:
+            raise BatchDetectCompareError("Select a trained YOLO26-OBB .pt or .onnx model before running batch detection.")
+        wp = Path(weights_path).expanduser()
+        if is_link_or_reparse_point(wp) or not is_regular_nonsymlink_file(wp) or wp.suffix.lower() not in {".pt", ".onnx"}:
+            raise BatchDetectCompareError(f"Valid .pt or .onnx model weights not found: {weights_path}")
+        resolved_weights_str = str(wp.resolve())
+        from .yolo26_obb import YOLO26OBBAdapter, YOLO26OBBConfig
+        adapter = YOLO26OBBAdapter(YOLO26OBBConfig(imgsz=(tile_height, tile_width)))
+        adapter.load(wp)
+
+    site_results: list[dict[str, Any]] = []
+    total_detected = 0
+    total_matched_in_geojson = 0
+    total_missed_added = 0
+
+    for site_idx, pair in enumerate(pairs, start=1):
+        tif_path = Path(pair["tif_path"])
+        geojson_path = Path(pair["geojson_path"])
+        pair_mod = str(pair["module_type"])
+        refl_path = pair.get("reflectance_map_path")
+
+        if detector_fn is not None:
+            raw_pred_fn = detector_fn
+        else:
+            assert adapter is not None
+            raw_pred_fn = lambda tile_img: adapter.predict(tile_img, conf=conf, iou=iou)
+
+        def _predict_tile(tile_img: Any, _mod: str = pair_mod) -> list[Any]:
+            return consolidate_detections_for_module_type(
+                list(raw_pred_fn(tile_img)),
+                cmap,
+                _mod,
+                consolidate=consolidate_technology_classes,
+            )
+
+        pipeline = InferencePipeline(
+            _predict_tile,
+            InferenceConfig(
+                mode=InferenceMode.ORTHOMOSAIC_ONLY,
+                tile_width=tile_width,
+                tile_height=tile_height,
+                overlap_fraction=overlap,
+                conf_thresh=conf,
+                iou_thresh=iou,
+                class_agnostic_nms=class_agnostic_nms,
+                hybrid_missed_defect_pipeline=hybrid_missed_defect_pipeline,
+                pass2_conf_floor=pass2_conf_floor,
+                pass2_min_delta_t_c=pass2_min_delta_t_c,
+                reflectance_map_path=refl_path,
+            ),
+        )
+        job_id = uuid.uuid4().hex
+        asset_res = pipeline.run_orthomosaic(tif_path)
+        asset_payload = _asset_result_payload(site_idx, asset_res, class_entries, job_id)
+        asset_payload["source_type"] = "orthomosaic"
+        asset_id = store.register_asset(project_id, {
+            "path": str(tif_path),
+            "sha256": asset_res.sha256 or "",
+            "kind": "raster" if asset_res.coordinate_space == "georeferenced" else "image",
+            "width": asset_res.width,
+            "height": asset_res.height,
+            "crs": asset_res.crs,
+            "transform": list(asset_res.transform) if asset_res.transform else None,
+        })
+        asset_payload["asset_id"] = asset_id
+
+        req_record = {
+            "mode": "orthomosaic_only",
+            "module_type": pair_mod,
+            "asset_path": str(tif_path),
+            "reflectance_map_path": refl_path,
+            "weights_path": resolved_weights_str or str(weights_path or ""),
+            "conf": conf,
+            "iou": iou,
+            "tile_profile": f"{tile_width}x{tile_height}",
+            "overlap": overlap,
+            "class_agnostic_nms": class_agnostic_nms,
+            "consolidate_technology_classes": consolidate_technology_classes,
+            "hybrid_missed_defect_pipeline": hybrid_missed_defect_pipeline,
+            "pass2_conf_floor": pass2_conf_floor,
+            "pass2_min_delta_t_c": pass2_min_delta_t_c,
+            "batch_reference_geojson": str(geojson_path),
+            "exclude_hotspots_from_2x_weight": bool(exclude_hotspots_from_2x_weight),
+        }
+        run_id = store.create_run(project_id, "ortho_only", req_record)
+        store.link_run_asset(run_id, asset_id, role="inference_input")
+        store.create_job(job_id, project_id, run_id, "inference", req_record)
+
+        det_count = len(asset_payload.get("detections") or [])
+        result_doc: dict[str, Any] = {
+            "mode": "orthomosaic_only",
+            "module_type": pair_mod,
+            "module_type_warning": module_type_warning(pair_mod),
+            "asset_count": 1,
+            "detection_count": det_count,
+            "reflectance_map_path": refl_path,
+            "assets": [asset_payload],
+            "completed_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+        store.persist_inference_result(job_id, result_doc)
+        compacted_asset = {k: v for k, v in asset_payload.items() if k != "detections"}
+        compacted_asset["detection_count"] = det_count
+        store.update_job(job_id, status="completed", phase="completed", result={
+            **result_doc,
+            "detections_compacted": True,
+            "assets": [compacted_asset],
+        })
+
+        compare_report: dict[str, Any] = {}
+        missed_added = 0
+        already_matched = 0
+        if auto_add_missed:
+            compare_report = import_missed_issues_from_geojson(
+                store=store,
+                app_home=app_home,
+                job_id=job_id,
+                asset_path=str(tif_path),
+                reflectance_map_path=refl_path,
+                geojson_path=str(geojson_path),
+                geojson_crs=geojson_crs,
+                match_same_class_only=match_same_class_only,
+                include_layout_features=include_layout_features,
+                replace_existing=False,
+                reward_matched_positives=reward_matched_positives,
+                penalize_unmatched_false_positives=penalize_unmatched_false_positives,
+                exclude_hotspots_from_2x_weight=exclude_hotspots_from_2x_weight,
+                refresh_detection_module_association=refresh_detection_module_association,
+            )
+            missed_added = int(compare_report.get("imported_missed_count") or 0)
+            already_matched = int(compare_report.get("already_detected_skipped") or 0)
+
+        total_detected += det_count
+        total_matched_in_geojson += already_matched
+        total_missed_added += missed_added
+        site_results.append({
+            "site_label": pair["site_label"],
+            "job_id": job_id,
+            "run_id": run_id,
+            "module_type": pair_mod,
+            "tif_path": str(tif_path),
+            "geojson_path": str(geojson_path),
+            "reflectance_map_path": refl_path,
+            "model_detected_count": det_count,
+            "already_detected_in_geojson": already_matched,
+            "missed_issues_added": missed_added,
+            "final_total_issues": det_count + missed_added,
+            "compare_report": compare_report,
+        })
+
+    return {
+        "status": "completed",
+        "source_root": discovery["source_root"],
+        "sites_processed": len(site_results),
+        "skipped_folders": discovery["skipped_folders"],
+        "total_model_detected": total_detected,
+        "total_matched_in_geojson": total_matched_in_geojson,
+        "total_missed_issues_added": total_missed_added,
+        "sites": site_results,
+    }

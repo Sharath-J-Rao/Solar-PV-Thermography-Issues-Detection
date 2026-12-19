@@ -23,7 +23,7 @@ from .filesystem import (open_regular_file_verified, reject_linked_path_componen
                          is_real_directory)
 from .training_models import TrainRequest
 
-_MAX_WORKER_CONTEXT_BYTES = 1024 * 1024
+_MAX_WORKER_CONTEXT_BYTES = 32 * 1024 * 1024
 
 
 class TrainingWorkerContext(BaseModel):
@@ -38,6 +38,7 @@ class TrainingWorkerContext(BaseModel):
     job_id: str = Field(min_length=1, max_length=128, pattern="^[A-Za-z0-9_-]+$")
     cancel_file: str = Field(min_length=1, max_length=4096)
     pause_file: str | None = Field(default=None, max_length=4096)
+    dispatch_owner: str | None = Field(default=None, max_length=128)
     request: dict[str, Any]
 
     @classmethod
@@ -50,7 +51,7 @@ class TrainingWorkerContext(BaseModel):
             with open_regular_file_verified(context_path) as stream:
                 raw = stream.read(_MAX_WORKER_CONTEXT_BYTES + 1)
             if len(raw) > _MAX_WORKER_CONTEXT_BYTES:
-                raise ValueError("Training worker context exceeds the 1 MiB size limit.")
+                raise ValueError("Training worker context exceeds the 32 MiB size limit.")
             value = json.loads(raw.decode("utf-8"))
             context = cls.model_validate(value)
         except ValueError:
@@ -131,8 +132,9 @@ class TrainingWorkerService:
                             label, type(exc).__name__)
 
     def run(self) -> int:
-        """Run once, persist uncaught errors, clean worker files, and verify status."""
+        """Run once, persist uncaught errors, enforce terminal DB status, and clean worker files."""
         timeout_timer: threading.Timer | None = None
+        timeout_triggered = threading.Event()
         raw_timeout = os.environ.get("SOLARPV_TRAINING_JOB_TIMEOUT_SECONDS", "").strip()
         try:
             timeout_seconds = float(raw_timeout) if raw_timeout else 0.0
@@ -140,17 +142,24 @@ class TrainingWorkerService:
             timeout_seconds = 0.0
         if timeout_seconds > 0:
             def _on_timeout() -> None:
+                timeout_triggered.set()
                 try:
                     app_home = Path(self.context.app_home).expanduser().absolute()
                     cancel_target = reject_linked_path_components(
                         app_home, Path(self.context.cancel_file).expanduser(),
                         label="training cancellation marker",
                     )
-                    if not cancel_target.exists():
-                        cancel_target.write_text(
-                            datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                            encoding="utf-8",
-                        )
+                    if not is_link_or_reparse_point(cancel_target) and not cancel_target.exists():
+                        flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+                                 | getattr(os, "O_NOFOLLOW", 0))
+                        fd = os.open(str(cancel_target), flags, 0o600)
+                        try:
+                            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                                fd = -1
+                                stream.write(datetime.now(timezone.utc).isoformat(timespec="seconds"))
+                        finally:
+                            if fd >= 0:
+                                os.close(fd)
                 except Exception:
                     logging.warning("Could not write training timeout cancel marker for %s", self.context.job_id, exc_info=True)
             timeout_timer = threading.Timer(timeout_seconds, _on_timeout)
@@ -161,14 +170,34 @@ class TrainingWorkerService:
                 raise RuntimeError("Training worker execution handler is unavailable")
             request = TrainRequest.model_validate(self.context.request)
             self.executor(request)
-        except BaseException as exc:
-            try:
+            latest = self.store.get_job_status(self.context.job_id) if hasattr(self.store, "get_job_status") else self.store.get_job(self.context.job_id)
+            if latest and latest.get("status") in {"queued", "running"}:
+                cancelling = str(latest.get("phase") or "").casefold() == "cancelling" or timeout_triggered.is_set()
                 self.store.update_job(
                     self.context.job_id,
-                    status="failed",
-                    phase="worker_exception",
-                    message="The isolated training process failed.",
-                    error={
+                    status="cancelled" if cancelling else "failed",
+                    phase="timeout" if timeout_triggered.is_set() else ("cancelled" if cancelling else "worker_incomplete"),
+                    message=(
+                        f"Training job exceeded the {timeout_seconds:g}s timeout and was cancelled safely."
+                        if timeout_triggered.is_set()
+                        else ("Training worker stopped after a cancellation request." if cancelling else "Training handler returned without recording a terminal job state.")
+                    ),
+                    error=(
+                        {"type": "JobTimeout", "timeout_seconds": timeout_seconds}
+                        if timeout_triggered.is_set()
+                        else (None if cancelling else {"type": "WorkerIncomplete"})
+                    ),
+                )
+        except BaseException as exc:
+            try:
+                cancel_p = Path(self.context.cancel_file).expanduser()
+                cancelled_by_marker = isinstance(exc, KeyboardInterrupt) and is_regular_nonsymlink_file(cancel_p)
+                self.store.update_job(
+                    self.context.job_id,
+                    status="cancelled" if cancelled_by_marker else "failed",
+                    phase="cancelled" if cancelled_by_marker else "worker_exception",
+                    message="Training worker stopped after a cancellation request." if cancelled_by_marker else "The isolated training process failed.",
+                    error=None if cancelled_by_marker else {
                         "type": type(exc).__name__,
                         "message": str(exc),
                         "traceback": traceback.format_exc()[-12000:],

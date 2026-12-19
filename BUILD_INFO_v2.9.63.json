@@ -1,0 +1,4 @@
+{
+  "version": "2.9.63",
+  "package_scope": "Automatic Global Settings Inheritance Across Workspaces: PATHS (TrainingInputFolder, TestingDataFolder, DetectInputFolder, ExportDatasetFolder, WeightsFolder), GENERAL (TileProfile, TileOverlapPct), DETECTION (Conf, NMS_IOU), and UI (Theme, AccentColor) Reactive Sync into Blank Inputs, Browse Dialog Initial Folders, and Saved Models Discovery (Zero VLM Changes)"
+}

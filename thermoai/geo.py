@@ -9,6 +9,71 @@ from pyproj import CRS, Transformer
 from shapely.geometry import Polygon
 
 
+
+class _SimpleAffine:
+    """Pure-Python 2D affine transform fallback when optional `affine` is not installed."""
+
+    __slots__ = ("a", "b", "c", "d", "e", "f")
+
+    def __init__(self, a: float, b: float, c: float, d: float, e: float, f: float) -> None:
+        self.a, self.b, self.c = float(a), float(b), float(c)
+        self.d, self.e, self.f = float(d), float(e), float(f)
+
+    @classmethod
+    def translation(cls, xoff: float, yoff: float) -> "_SimpleAffine":
+        return cls(1.0, 0.0, float(xoff), 0.0, 1.0, float(yoff))
+
+    @property
+    def determinant(self) -> float:
+        return self.a * self.e - self.b * self.d
+
+    @property
+    def is_degenerate(self) -> bool:
+        return self.determinant == 0.0
+
+    def __iter__(self):
+        return iter((self.a, self.b, self.c, self.d, self.e, self.f, 0.0, 0.0, 1.0))
+
+    def __mul__(self, other):
+        if isinstance(other, _SimpleAffine):
+            return _SimpleAffine(
+                self.a * other.a + self.b * other.d,
+                self.a * other.b + self.b * other.e,
+                self.a * other.c + self.b * other.f + self.c,
+                self.d * other.a + self.e * other.d,
+                self.d * other.b + self.e * other.e,
+                self.d * other.c + self.e * other.f + self.f,
+            )
+        x, y = float(other[0]), float(other[1])
+        return (self.a * x + self.b * y + self.c, self.d * x + self.e * y + self.f)
+
+    def __invert__(self) -> "_SimpleAffine":
+        det = self.determinant
+        if det == 0.0:
+            raise ValueError("Affine transform is singular and cannot be inverted")
+        inv_det = 1.0 / det
+        ra = self.e * inv_det
+        rb = -self.b * inv_det
+        rd = -self.d * inv_det
+        re_ = self.a * inv_det
+        rc = -ra * self.c - rb * self.f
+        rf = -rd * self.c - re_ * self.f
+        return _SimpleAffine(ra, rb, rc, rd, re_, rf)
+
+
+def coerce_affine(value):
+    """Coerce an Affine object or 6-element sequence into an Affine-compatible transform."""
+    try:
+        from affine import Affine as _RealAffine
+        if isinstance(value, _RealAffine):
+            return value
+        return _RealAffine(*tuple(value)[:6])
+    except ImportError:
+        if isinstance(value, _SimpleAffine):
+            return value
+        return _SimpleAffine(*tuple(value)[:6])
+
+
 class GeoError(ValueError):
     pass
 

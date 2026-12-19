@@ -68,9 +68,15 @@ def build_router(*, store: Any, raster_cache: RasterCacheLifecycle | None = None
                 preview = Image.fromarray(rgb)
             else:
                 with Image.open(asset) as source:
-                    # Thumbnail before copying; JPEG can use decoder-level downsampling.
-                    source.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
-                    preview = source.convert("RGB")
+                    if source.mode in {"I", "F"} or source.mode.startswith("I;16"):
+                        from ..vlm_review import _scale_channel
+                        scaled = _scale_channel(np.asarray(source, dtype=np.float32))
+                        preview = Image.fromarray(scaled, mode="L").convert("RGB")
+                        preview.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+                    else:
+                        # Thumbnail before copying; JPEG can use decoder-level downsampling.
+                        source.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+                        preview = source.convert("RGB")
             buf = BytesIO()
             preview.save(buf, format="JPEG", quality=88, optimize=True)
             headers = {

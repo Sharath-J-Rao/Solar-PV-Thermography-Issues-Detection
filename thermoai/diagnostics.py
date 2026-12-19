@@ -80,7 +80,20 @@ def configure_app_logging(app_home: str | Path) -> Path:
         raise RuntimeError("The application log file must not be a link or Windows reparse point.")
     root_logger = logging.getLogger()
     target = str(log_path)
-    if any(getattr(handler, "_solarpv_log_path", None) == target for handler in root_logger.handlers):
+    already_attached = False
+    for existing in list(root_logger.handlers):
+        existing_target = getattr(existing, "_solarpv_log_path", None)
+        if existing_target is None:
+            continue
+        if existing_target == target and Path(existing_target).parent.is_dir():
+            already_attached = True
+        else:
+            root_logger.removeHandler(existing)
+            try:
+                existing.close()
+            except Exception:
+                pass
+    if already_attached:
         return log_path
     handler = logging.handlers.RotatingFileHandler(
         log_path, maxBytes=LOG_MAX_BYTES, backupCount=LOG_BACKUP_COUNT,
@@ -225,6 +238,17 @@ def build_support_bundle(app_home: str | Path, database_path: str | Path, app_ve
             key=lambda path: path.lstat().st_mtime,
             reverse=True,
         )[:SUPPORT_MAX_LOGS]
+        for extra_rel in (
+            Path("missed_detections_diagnostics.log"),
+            Path("inference_workers") / "persistent_worker.log",
+        ):
+            extra_log = log_dir / extra_rel
+            if (
+                not is_link_or_reparse_point(extra_log.parent)
+                and not is_link_or_reparse_point(extra_log)
+                and is_regular_nonsymlink_file(extra_log)
+            ):
+                logs.append(extra_log)
     diagnostics = {
         "created_utc": datetime.now(timezone.utc).isoformat(),
         "app_version": str(app_version),

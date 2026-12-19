@@ -58,7 +58,8 @@
               "palette_calibrated",
               "relative_only",
               "raw_dn",
-              "unavailable"
+              "unavailable",
+              "mechanical_zero"
             ]
           },
           "detections": {

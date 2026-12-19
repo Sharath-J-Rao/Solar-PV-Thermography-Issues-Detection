@@ -35,6 +35,7 @@ from .training_models import TrainRequest
 
 
 from .schemas import (
+    StandaloneVLMChatRequest,
     AICopilotActionRequest, AICopilotDeclineRequest, AITrainingChatRequest, AITrainingExperimentCompareRequest, AITrainingExperimentPlanRequest, AITrainingRecommendationRequest, AITrainingStartRequest,
     DetectRequest,
     MakeDatasetRequest, MakeDatasetFolderRequest,
@@ -57,6 +58,8 @@ root.update()
 opts = {"title": title}
 if initial:
     opts["initialdir"] = initial
+if kind == "zip":
+    opts["filetypes"] = [("ZIP archives", "*.zip"), ("All files", "*.*")]
 sel = filedialog.askdirectory(**opts) if kind == "dir" else filedialog.askopenfilename(**opts)
 root.destroy()
 sys.stdout.write("\n" + json.dumps({"path": sel or ""}) + "\n")
@@ -69,9 +72,16 @@ class DialogUnavailable(RuntimeError):
 
 def run_native_dialog(kind: str, title: str, initial_dir: str = "", timeout: float = 600.0) -> str:
     """Show a native file/folder chooser in a child process and return the chosen path ('' if cancelled)."""
+    from .bundle_paths import is_frozen_exe, windows_no_window_flags
+
+    cmd = (
+        [sys.executable, "--internal-dialog", kind, title, initial_dir]
+        if is_frozen_exe()
+        else [sys.executable, "-c", _DIALOG_SCRIPT, kind, title, initial_dir]
+    )
     try:
-        proc = subprocess.run([sys.executable, "-c", _DIALOG_SCRIPT, kind, title, initial_dir],
-                              capture_output=True, text=True, timeout=timeout)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                              creationflags=windows_no_window_flags())
     except subprocess.TimeoutExpired as exc:
         raise DialogUnavailable("dialog timed out") from exc
     except OSError as exc:
@@ -148,6 +158,10 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
     if ai_flag not in {"0", "1", "true", "false", "yes", "no", "on", "off"}:
         raise RuntimeError("SOLARPV_ENABLE_AI_COPILOT must be a boolean (0/1/true/false).")
     ai_copilot_enabled = ai_flag in {"1", "true", "yes", "on"}
+    ext_client_flag = os.environ.get("SOLARPV_ENABLE_EXTERNAL_CLIENT_API", "1").strip().lower()
+    if ext_client_flag not in {"0", "1", "true", "false", "yes", "no", "on", "off"}:
+        raise RuntimeError("SOLARPV_ENABLE_EXTERNAL_CLIENT_API must be a boolean (0/1/true/false).")
+    external_client_api_enabled = ext_client_flag in {"1", "true", "yes", "on"}
     hosted_data_root = None
     hosted_token = ""
     hosted_allowed_hosts: set[str] = set()
@@ -258,8 +272,17 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         retention_stop = threading.Event()
         retention_thread: threading.Thread | None = None
         retention_interval = max(0, int(os.environ.get("SOLARPV_RETENTION_INTERVAL_SECONDS", "21600")))
-        if recover_jobs and retention_interval > 0:
+        if recover_jobs:
             def retention_loop():
+                # Defer initial housekeeping 5s past Uvicorn startup so GUI boot gets 100% I/O priority.
+                if retention_stop.wait(5.0):
+                    return
+                try:
+                    run_retention_sweep()
+                except Exception:
+                    logging.exception("Initial background managed artifact retention failed")
+                if retention_interval <= 0:
+                    return
                 while not retention_stop.wait(retention_interval):
                     try:
                         run_retention_sweep()
@@ -348,7 +371,10 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                             status_code=400, media_type="application/json")
 
         path = request.url.path
-        public_health = path in {"/api/v1/health", "/api/v1/healthz", "/api/v1/readyz"}
+        public_health = (
+            path in {"/api/v1/health", "/api/v1/healthz", "/api/v1/readyz"}
+            or (request.method.upper() == "GET" and path == "/api/v1/system/email/gmail/callback")
+        )
         if deploy_mode == "hosted" and path.startswith("/api/v1/") and not public_health:
             client_ip = request.client.host if request.client else None
             authorization = request.headers.get("authorization", "")
@@ -389,6 +415,9 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         if not ai_copilot_enabled and path.startswith("/api/v1/train/ai/"):
             return Response(content='{"detail":"AI Co-Pilot is disabled for this deployment."}',
                             status_code=404, media_type="application/json")
+        if not external_client_api_enabled and path.startswith("/api/v1/plugin/"):
+            return Response(content='{"detail":"External client integration API is disabled for this deployment."}',
+                            status_code=404, media_type="application/json")
 
         if deploy_mode == "hosted" and path.startswith("/api/v1/") and not public_health:
             # Inspect only path-like request fields; replay the body so FastAPI can
@@ -396,10 +425,10 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             # roots, while every absolute client-supplied path must stay in DATA_ROOT.
             from pathlib import PureWindowsPath
             from urllib.parse import urlsplit as _urlsplit
-            path_keys = {"path", "root", "asset", "asset_path", "source", "source_path",
+            path_keys = {"path", "root", "asset", "asset_path", "source", "source_path", "source_root",
                          "dataset", "dataset_path", "folder", "folder_path", "directory",
                          "directory_path", "orthomosaic", "orthomosaic_path", "module_footprints_path",
-                         "image_path", "weights_path", "data_yaml", "data_yaml_path"}
+                         "image_path", "weights_path", "data_yaml", "data_yaml_path", "out_dir"}
 
             def _validate_user_path(key: str, value: Any) -> None:
                 if not isinstance(value, str) or not value.strip():
@@ -445,7 +474,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 # headerless streaming only for the explicitly raw-body endpoints.
                 route_path = request.url.path.rstrip("/")
                 raw_body_route = (
-                    route_path in {"/api/v1/backup/restore", "/api/v1/train/ai/attachments", "/api/v1/plugin/upload"}
+                    route_path in {"/api/v1/backup/restore", "/api/v1/train/ai/attachments", "/api/v1/vlm/attachments", "/api/v1/plugin/upload"}
                     or (request.method.upper() == "PUT"
                         and route_path.startswith("/api/v1/uploads/chunked/")
                         and len(route_path.split("/")) == 7)
@@ -628,7 +657,6 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         except Exception:  # noqa: BLE001 - housekeeping must never block startup or uploads
             logging.getLogger(__name__).warning("Co-Pilot attachment cleanup failed", exc_info=True)
 
-    sweep_copilot_attachments(force=True)
     ui_state = UIStateStore(app_home / "ui_state.json")
     app.state.ui_state = ui_state
     app.state.training_snapshot = {"status": "idle", "run_name": None, "run_dir": None, "metrics": None,
@@ -671,19 +699,37 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         with app.state.training_snapshot_lock:
             snapshot = dict(app.state.training_snapshot)
         job_id = getattr(app.state, "active_training_job_id", None)
-        if not job_id:
+        job = store.get_job_status(job_id) if job_id else None
+        if job is None or job.get("kind") != "training" or job.get("status") not in {"queued", "running", "cancelling"}:
             latest = store.get_latest_active_job_status("training")
             if latest:
                 job_id = latest["job_id"]
                 app.state.active_training_job_id = job_id
-        if job_id:
-            job = store.get_job_status(job_id)
-            if job and job.get("kind") == "training":
-                progress = job.get("progress") or {}
-                visible_status = ("cancelling" if job.get("phase") == "cancelling" else
-                                  "paused" if progress.get("pause_state") == "paused" else job.get("status"))
-                snapshot = {**snapshot, **progress, "status": visible_status,
-                            "job_id": job_id, "run_id": job.get("run_id"), "error": job.get("error")}
+                job = store.get_job_status(job_id)
+            elif job_id and job is not None and job.get("status") in {"completed", "failed", "cancelled", "interrupted"}:
+                app.state.active_training_job_id = None
+        if job and job.get("kind") == "training":
+            progress = job.get("progress") or {}
+            raw_phase = str(job.get("phase") or "")
+            if raw_phase == "cancelling":
+                visible_status = "cancelling"
+            elif progress.get("pause_state") == "paused":
+                visible_status = "paused"
+            elif job.get("status") == "running" and raw_phase in {"worker_starting", "preparing", "dataset_prepared"} and not progress.get("run_dir"):
+                visible_status = "preparing"
+            else:
+                visible_status = job.get("status")
+            snapshot = {
+                **snapshot,
+                **progress,
+                "status": visible_status,
+                "phase": job.get("phase"),
+                "message": job.get("message"),
+                "updated_utc": job.get("updated_at"),
+                "job_id": job_id,
+                "run_id": job.get("run_id"),
+                "error": job.get("error"),
+            }
         return snapshot
 
     def installation_path_state_files() -> tuple[Path, Path]:
@@ -711,36 +757,54 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             except OSError:
                 logging.warning("Could not remove temporary installation-path file %s", temp_path, exc_info=True)
     def refresh_detection_module_association(job_id: str, detection_id: str) -> dict[str, Any] | None:
-        """Recalculate a detection's module link after a reviewer changes its OBB."""
-        job = store.get_job(job_id)
-        if not job or job.get("kind") != "inference" or job.get("status") != "completed":
+        """Recalculate a detection's module link in O(1) via SQLite without hydrating all detections."""
+        job = store.get_job_summary(job_id)
+        if not job or job.get("kind") != "inference" or job.get("status") != "completed" or not job.get("run_id"):
             return None
         request_record = job.get("request") or {}
         footprint_path = request_record.get("module_footprints_path")
         if not footprint_path:
             return None
+        rows = store.list_detections_by_ids(str(job["run_id"]), [str(detection_id)])
+        if not rows:
+            return None
+        det_row = rows[0]
+        geom = det_row.get("geometry") if isinstance(det_row.get("geometry"), dict) else {}
+        poly = geom.get("polygon") or det_row.get("polygon") or []
+        if len(poly) < 3:
+            return None
+        det_asset_path = str(det_row.get("asset_path") or "").strip()
+        try:
+            norm_det_path = os.path.normcase(str(Path(det_asset_path).expanduser().resolve(strict=False))) if det_asset_path else ""
+        except (OSError, RuntimeError, ValueError):
+            norm_det_path = os.path.normcase(det_asset_path)
         result = job.get("result") or {}
         target_asset = None
-        target_detection = None
-        for asset in result.get("assets") or []:
+        geo_assets = [a for a in (result.get("assets") or []) if isinstance(a, dict) and not a.get("detail_only")]
+        for asset in (result.get("assets") or []):
             if not isinstance(asset, dict):
                 continue
-            detection = next((item for item in asset.get("detections") or []
-                              if isinstance(item, dict) and str(item.get("id") or "") == detection_id), None)
-            if detection is not None:
-                target_asset, target_detection = asset, detection
+            ap = str(asset.get("asset_path") or asset.get("path") or "").strip()
+            try:
+                norm_ap = os.path.normcase(str(Path(ap).expanduser().resolve(strict=False))) if ap else ""
+            except (OSError, RuntimeError, ValueError):
+                norm_ap = os.path.normcase(ap)
+            if norm_det_path and norm_ap == norm_det_path:
+                target_asset = asset
                 break
-        if target_asset is None or target_detection is None:
+        if target_asset is None and len(geo_assets) == 1:
+            target_asset = geo_assets[0]
+        if target_asset is None:
             return None
         if target_asset.get("coordinate_space") != "georeferenced":
-            # Raw-frame detections inherit the authoritative association from the
-            # corresponding registered map detection. Their pixel OBB is not a map OBB.
-            return target_detection.get("module_association")
+            return det_row.get("module_association")
 
+        crs_val = str(target_asset.get("crs_wkt") or target_asset.get("crs") or geom.get("crs_wkt") or geom.get("crs") or "")
+        transform_val = target_asset.get("transform") or geom.get("transform")
         try:
             from .module_association import associate_detection
-            catalog = get_module_catalog(footprint_path, str(target_asset.get("crs") or ""))
-            association = associate_detection(target_detection, catalog, target_asset.get("transform"))
+            catalog = get_module_catalog(footprint_path, crs_val)
+            association = associate_detection({"id": str(detection_id), "polygon": poly}, catalog, transform_val)
         except Exception as exc:
             association = {
                 "state": "error", "reason": f"module_association_recalculation_failed: {type(exc).__name__}: {exc}",
@@ -762,13 +826,26 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
     from .job_lifecycle import JobLifecycleService
     app.include_router(build_settings_router(settings=settings, ui_state=ui_state, backup_lock=app.state.backup_lock,
                                               secret_store=ai_secret, vlm_secret_store=vlm_secret))
+    from .routes.vlm_training import build_vlm_training_router
+    from .vlm_trainer import VLMTrainingManager
+    vlm_training_manager = VLMTrainingManager(
+        store=store,
+        app_home=app_home,
+        settings_store=settings,
+        hosted_mode=(deploy_mode == "hosted"),
+        hosted_data_root=hosted_data_root,
+    )
+    app.state.vlm_training_manager = vlm_training_manager
+    from .routes.feedback import build_feedback_router
+    app.include_router(build_vlm_training_router(vlm_training_manager))
+    app.include_router(build_feedback_router(store=store, app_home=app_home))
     app.include_router(build_projects_router(store))
     app.include_router(build_job_lifecycle_router(JobLifecycleService(store=store, app_home=app_home)))
     app.include_router(build_operations_router(
         state=app.state, store=store, version=app.version, deploy_mode=deploy_mode,
         schema_version=SCHEMA_VERSION, recovered_jobs=recovered_jobs,
     ))
-    app.include_router(build_annotation_router())
+    app.include_router(build_annotation_router(allowed_root=hosted_data_root if deploy_mode == "hosted" else None))
     app.include_router(build_label_router(allowed_root=hosted_data_root if deploy_mode == "hosted" else None))
     app.include_router(build_detection_review_router(store))
     from .routes.detection_status import build_router as build_detection_status_router
@@ -800,6 +877,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
     app.include_router(build_actions_router(
         store=store, app_home=app_home,
         refresh_detection_module_association=refresh_detection_module_association,
+        hosted_data_root=hosted_data_root if deploy_mode == "hosted" else None,
+        upload_root=upload_root,
     ))
 
     def negative_sample_store():
@@ -807,7 +886,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         return NegativeSampleStore(app_home / "negative_samples" / "negative_samples.json")
 
     from .routes.negative_samples import build_router as build_negative_samples_router
-    app.include_router(build_negative_samples_router(negative_sample_store=negative_sample_store, store=store, app_home=app_home))
+    app.include_router(build_negative_samples_router(negative_sample_store=negative_sample_store, store=store, app_home=app_home, allowed_root=hosted_data_root if deploy_mode == "hosted" else None))
 
     if ai_copilot_enabled:
         from .routes.copilot_support import build_router as build_copilot_support_router
@@ -830,6 +909,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             "module_type": saved.get("p.moduleType", ""),
             "mode": saved.get("p.inferMode", ""),
             "asset_path": saved.get("p.assetPath", ""),
+            "reflectance_map_path": saved.get("p.reflectanceMapPath", ""),
             "raw_folder_path": saved.get("p.rawFolderPath", ""),
             "calibration_path": saved.get("p.calibrationPath", ""),
             "calibration_crs": saved.get("p.calibrationCrs", ""),
@@ -869,12 +949,21 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
 
     @app.post("/api/v1/train/ai/test")
     def test_vlm_connection(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Test AI Co-Pilot (default) or VLM provider connection with strict target separation."""
         from .ai_provider import AIProviderError, test_connection
-        target = str((payload or {}).get("target") or "vlm").strip().casefold()
-        if target not in {"vlm", "copilot"}:
-            target = "vlm"
+        raw_t = str((payload or {}).get("target") or "copilot").strip().casefold()
+        target = "vlm_strict" if raw_t in {"vlm", "vlm_strict"} else "copilot"
         try:
             return test_connection(target=target)
+        except AIProviderError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/v1/vlm/test")
+    def test_dedicated_vlm_connection() -> dict[str, Any]:
+        """Test ONLY the dedicated VLM provider configured under Settings -> Vision-Language Model (VLM)."""
+        from .ai_provider import AIProviderError, test_connection
+        try:
+            return test_connection(target="vlm_strict")
         except AIProviderError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -887,6 +976,117 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             raise HTTPException(status_code=422, detail="Invalid AI conversation identifier.") from exc
         return {"conversation_id": normalized_id, "messages": store.get_ai_chat_messages(normalized_id, limit=48),
                 "retention": {"max_messages": 100, "max_age_days": 90}}
+
+
+    @app.get("/api/v1/vlm/status")
+    def get_standalone_vlm_status() -> dict[str, Any]:
+        """Report dedicated VLM Review provider configuration and persistent VLM storage locations."""
+        from .ai_provider import configured_vlm_only_providers
+
+        vlm_list = configured_vlm_only_providers()
+        proj = store.ensure_default_project()
+        pid = str(proj.get("id") or "default")
+        return {
+            "configured": bool(vlm_list),
+            "separate_from_copilot": True,
+            "provider": vlm_list[0].name if vlm_list else None,
+            "model": vlm_list[0].model if vlm_list else None,
+            "base_url": vlm_list[0].base_url if vlm_list else None,
+            "sft_packages_dir": str((app_home / "vlm_sft_packages" / pid).resolve(strict=False)),
+            "pattern_memory_db": str(vlm_review_ledger.path),
+            "rag_rules_file": str((app_home / "vlm_rag" / f"{pid}_rules.json").resolve(strict=False)),
+        }
+
+    @app.get("/api/v1/vlm/conversation/{conversation_id}")
+    def get_standalone_vlm_conversation(conversation_id: str) -> dict[str, Any]:
+        """Return VLM-only conversation turns stored separately from AI Co-Pilot."""
+        from .vlm_review import VLMReviewError
+        from .vlm_service import get_vlm_conversation_messages
+
+        try:
+            msgs = get_vlm_conversation_messages(vlm_review_ledger.path, conversation_id, limit=48)
+            return {"conversation_id": str(uuid.UUID(conversation_id)), "messages": msgs}
+        except (ValueError, VLMReviewError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/v1/vlm/conversation/{conversation_id}/clear")
+    def clear_standalone_vlm_conversation(conversation_id: str) -> dict[str, Any]:
+        """Clear VLM-only conversation turns and pending VLM actions."""
+        from .vlm_review import VLMReviewError
+        from .vlm_service import clear_vlm_conversation
+
+        try:
+            return clear_vlm_conversation(vlm_review_ledger.path, conversation_id)
+        except (ValueError, VLMReviewError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/v1/vlm/chat")
+    def standalone_vlm_review_chat(request: StandaloneVLMChatRequest) -> dict[str, Any]:
+        """Dedicated vision-first VLM Detection Auditor endpoint (separate from AI Co-Pilot)."""
+        from .ai_provider import AIProviderError
+        from .vlm_review import VLMReviewError
+        from .vlm_service import handle_standalone_vlm_chat
+
+        try:
+            return handle_standalone_vlm_chat(
+                store=store,
+                app_home=app_home,
+                vlm_review_ledger=vlm_review_ledger,
+                conversation_id=request.conversation_id,
+                message=request.message,
+                job_id=request.job_id,
+                focused_detection_id=request.focused_detection_id,
+                mode=request.mode,
+                image_data_urls=request.image_data_urls,
+                attachment_ids=request.attachment_ids,
+            )
+        except VLMReviewError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except AIProviderError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.post("/api/v1/vlm/actions/execute")
+    def execute_standalone_vlm_action_route(request: AICopilotActionRequest) -> dict[str, Any]:
+        """Execute an operator-approved VLM Review action from the dedicated VLM ledger."""
+        from .vlm_review import VLMReviewError
+        from .vlm_service import append_vlm_conversation_message, consume_vlm_pending_action, execute_vlm_approved_action
+
+        if request.confirmed is not True:
+            raise HTTPException(status_code=400, detail="Explicit approval is required.")
+        pending = consume_vlm_pending_action(
+            vlm_review_ledger.path, token=request.action_token, conversation_id=request.conversation_id
+        )
+        if pending is None:
+            raise HTTPException(status_code=404, detail="VLM action expired or was already applied.")
+        tool_name_vlm, arguments_vlm = pending
+        try:
+            result = execute_vlm_approved_action(
+                name=tool_name_vlm,
+                arguments=arguments_vlm,
+                conversation_id=request.conversation_id,
+                store=store,
+                app_home=app_home,
+                vlm_review_ledger=vlm_review_ledger,
+                refresh_detection_module_association=refresh_detection_module_association,
+            )
+            append_vlm_conversation_message(
+                vlm_review_ledger.path,
+                request.conversation_id,
+                "assistant",
+                f"Applied VLM action: {tool_name_vlm}",
+            )
+            return {"tool": tool_name_vlm, "result": result}
+        except (ValueError, VLMReviewError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/v1/vlm/actions/decline")
+    def decline_standalone_vlm_action_route(request: AICopilotDeclineRequest) -> dict[str, Any]:
+        from .vlm_service import decline_vlm_pending_action
+
+        declined = decline_vlm_pending_action(
+            vlm_review_ledger.path, token=request.action_token, conversation_id=request.conversation_id
+        )
+        return {"declined": declined}
 
     @app.post("/api/v1/train/ai/chat")
     def ai_training_chat(request: AITrainingChatRequest) -> dict[str, Any]:
@@ -962,7 +1162,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             if chat_target == "vlm":
                 system = {"role": "system", "content": (
                     "You are the SolarPV VLM Detection Auditor & Reviewer working directly with the operator to audit YOLO26-OBB detections. "
-                    "Your role is to inspect YOLO detections visually via 20%-padded thermal crops, verify whether each detection is an accurate defect, misclassified defect, or false positive, and implement the operator's audit instructions. "
+                    "Your role is to inspect detections needing review visually via 20%-padded thermal crops + calibrated Delta-T and IEC TS 62446-3 / Site RAG rules, verify whether each detection is an accurate defect, misclassified defect, or false positive, and stage the operator's audit decisions. "
+                    "By default, ONLY audit detections with review_status='needs_review' (pass review_status='needs_review' to list_detections, and do not re-audit already confirmed or rejected detections unless the operator explicitly names a single detection ID or asks to re-check all statuses). "
                     "Always inspect real run state first: use list_detections (paginated via next_cursor) and analyze_detection_patterns (1–100 exact detection IDs, processed in batches of at most 16 padded crops; never request full orthomosaics or whole tiles). "
                     "Check saved project/site patterns with list_visual_patterns when auditing recurring issues. "
                     "When the operator instructs you to confirm, reject, mark needs_review, exclude, reclassify, or add detections: "
@@ -986,87 +1187,103 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                     "Training jobs can be paused or resumed cooperatively at safe batch boundaries after explicit operator approval; you cannot edit application code. "
                     + describe_ui_context(ui_context)
                 )}
-            response = chat([system, *messages], tools=TOOLS, max_tokens=1600, temperature=0.1, target=chat_target)
+            working_messages = [system, *messages]
+            results: list[dict[str, Any]] = []
+            actions: list[dict[str, Any]] = []
+            response: dict[str, Any] = {}
+            max_tool_rounds = 3
+            for _round_idx in range(max_tool_rounds):
+                response = chat(working_messages, tools=TOOLS, max_tokens=1600, temperature=0.1, target=chat_target)
+                round_calls = list((response.get("tool_calls") or [])[:5])
+                if not round_calls:
+                    break
+                round_read_outputs: list[dict[str, Any]] = []
+                round_had_error = False
+                for call in round_calls:
+                    try:
+                        name = tool_name(call)
+                        arguments = tool_arguments(call)
+                        if name == "start_detection":
+                            requested_ids = arguments.get("attachment_ids") or attachment_ids
+                            if not isinstance(requested_ids, list) or any(value not in attachment_ids for value in requested_ids):
+                                raise ValueError("Detection can only use attachments selected in the current chat turn.")
+                            arguments["attachment_ids"] = requested_ids
+                            arguments = apply_detection_context(arguments, ui_context, user_text,
+                                                                has_attachments=bool(requested_ids))
+                        elif name == "start_training":
+                            arguments = apply_training_context(arguments, ui_context, user_text)
+                        elif name == "change_setting":
+                            sec = resolve_setting_section(arguments.get("section", ""))
+                            key = resolve_setting_key(sec, arguments.get("key", ""), allow_secret=False)
+                            arguments = {"section": sec, "key": key, "value": arguments.get("value")}
+                        if name in READ_ONLY_TOOLS:
+                            value = execute_copilot_read(name, arguments, default_vlm_needs_review=(chat_target == "vlm"))
+                            if name == "analyze_detection_patterns" and conversation_id:
+                                proposal_id = vlm_review_ledger.create(
+                                    conversation_id=conversation_id, job_id=str(arguments.get("job_id") or ""),
+                                    changes=value.get("suggested_changes") or [],
+                                )
+                                value["proposal_id"] = proposal_id
+                                compact_findings = [
+                                    {
+                                        "detection_id": item.get("detection_id"),
+                                        "current_class_index": item.get("current_class_index"),
+                                        "current_class_name": item.get("current_class_name"),
+                                        "suggested_class": item.get("suggested_class"),
+                                        "confidence": item.get("confidence"),
+                                        "uncertain": item.get("uncertain"),
+                                        "pattern": str(item.get("pattern") or "")[:120],
+                                        "explanation": str(item.get("explanation") or "")[:160],
+                                    }
+                                    for item in (value.get("findings") or [])
+                                    if isinstance(item, dict)
+                                ]
+                                compact_context = {
+                                    "job_id": value.get("job_id"), "proposal_id": proposal_id,
+                                    "analysed_count": value.get("analysed_count"),
+                                    "skipped_already_reviewed_count": value.get("skipped_already_reviewed_count", 0),
+                                    "matches_count": value.get("matches_count"),
+                                    "uncertain_count": value.get("uncertain_count"),
+                                    "suggested_changes": value.get("suggested_changes") or [],
+                                    "findings": compact_findings[:80],
+                                }
+                                store.append_ai_chat_message(
+                                    conversation_id, "assistant",
+                                    "VLM_PATTERN_ANALYSIS_RESULT: " + json.dumps(compact_context, ensure_ascii=False),
+                                )
+                            results.append({"tool": name, "result": value})
+                            round_read_outputs.append({"tool": name, "result": value})
+                        else:
+                            if conversation_id is None:
+                                raise ValueError("State-changing actions require a saved Co-Pilot conversation. Start a conversation and retry.")
+                            if name == "batch_reclassify_detections":
+                                from .vlm_review import VLMReviewError
+                                try:
+                                    vlm_review_ledger.validate(
+                                        str(arguments.get("proposal_id") or ""),
+                                        conversation_id=conversation_id,
+                                        job_id=str(arguments.get("job_id") or ""),
+                                        changes=arguments.get("changes") or [],
+                                    )
+                                except VLMReviewError as exc:
+                                    raise ValueError(str(exc)) from exc
+                            inherited_fields = list(arguments.pop("_inherited", []) or [])
+                            token = create_pending_action(name, arguments, ledger=ai_action_ledger,
+                                                          conversation_id=conversation_id)
+                            actions.append({"token": token, "tool": name, "arguments": arguments,
+                                            "inherited_fields": inherited_fields,
+                                            "summary": copilot_action_summary(name, arguments, inherited_fields)})
+                    except (ValueError, StoreError, SettingsError, HTTPException) as exc:
+                        round_had_error = True
+                        results.append({"tool": tool_name(call), "error": str(getattr(exc, "detail", exc))})
+                # Continue into next follow-up round ONLY when read tools succeeded and no mutation is staged yet
+                if actions or round_had_error or not round_read_outputs or (_round_idx + 1) >= max_tool_rounds:
+                    break
+                obs_blob = json.dumps(round_read_outputs, ensure_ascii=False)[:24000]
+                working_messages.append({"role": "assistant", "content": str(response.get("content") or f"Executed read tool(s): {', '.join(r['tool'] for r in round_read_outputs)}.")})
+                working_messages.append({"role": "user", "content": "TOOL_OBSERVATIONS (use these exact IDs/results to continue fulfilling the operator\'s request; stage approval actions if requested, or summarize clearly without re-running identical read calls):\n" + obs_blob})
         except AIProviderError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
-        results: list[dict[str, Any]] = []
-        actions: list[dict[str, Any]] = []
-        for call in (response.get("tool_calls") or [])[:5]:
-            try:
-                name = tool_name(call)
-                arguments = tool_arguments(call)
-                if name == "start_detection":
-                    requested_ids = arguments.get("attachment_ids") or attachment_ids
-                    if not isinstance(requested_ids, list) or any(value not in attachment_ids for value in requested_ids):
-                        raise ValueError("Detection can only use attachments selected in the current chat turn.")
-                    arguments["attachment_ids"] = requested_ids
-                    arguments = apply_detection_context(arguments, ui_context, user_text,
-                                                        has_attachments=bool(requested_ids))
-                elif name == "start_training":
-                    arguments = apply_training_context(arguments, ui_context, user_text)
-                elif name == "change_setting":
-                    sec = resolve_setting_section(arguments.get("section", ""))
-                    key = resolve_setting_key(sec, arguments.get("key", ""), allow_secret=False)
-                    arguments = {"section": sec, "key": key, "value": arguments.get("value")}
-                if name in READ_ONLY_TOOLS:
-                    value = execute_copilot_read(name, arguments)
-                    if name == "analyze_detection_patterns" and conversation_id:
-                        proposal_id = vlm_review_ledger.create(
-                            conversation_id=conversation_id, job_id=str(arguments.get("job_id") or ""),
-                            changes=value.get("suggested_changes") or [],
-                        )
-                        value["proposal_id"] = proposal_id
-                        # Persist the actual VLM result so a later conversational approval can
-                        # reference the exact detection IDs and proposal, without relying on UI state.
-                        compact_findings = [
-                            {
-                                "detection_id": item.get("detection_id"),
-                                "current_class_index": item.get("current_class_index"),
-                                "current_class_name": item.get("current_class_name"),
-                                "suggested_class": item.get("suggested_class"),
-                                "confidence": item.get("confidence"),
-                                "uncertain": item.get("uncertain"),
-                                "pattern": str(item.get("pattern") or "")[:120],
-                                "explanation": str(item.get("explanation") or "")[:160],
-                            }
-                            for item in (value.get("findings") or [])
-                            if isinstance(item, dict)
-                        ]
-                        compact_context = {
-                            "job_id": value.get("job_id"), "proposal_id": proposal_id,
-                            "analysed_count": value.get("analysed_count"),
-                            "matches_count": value.get("matches_count"),
-                            "uncertain_count": value.get("uncertain_count"),
-                            "suggested_changes": value.get("suggested_changes") or [],
-                            "findings": compact_findings[:80],
-                        }
-                        store.append_ai_chat_message(
-                            conversation_id, "assistant",
-                            "VLM_PATTERN_ANALYSIS_RESULT: " + json.dumps(compact_context, ensure_ascii=False),
-                        )
-                    results.append({"tool": name, "result": value})
-                else:
-                    if conversation_id is None:
-                        raise ValueError("State-changing actions require a saved Co-Pilot conversation. Start a conversation and retry.")
-                    if name == "batch_reclassify_detections":
-                        from .vlm_review import VLMReviewError
-                        try:
-                            vlm_review_ledger.validate(
-                                str(arguments.get("proposal_id") or ""),
-                                conversation_id=conversation_id,
-                                job_id=str(arguments.get("job_id") or ""),
-                                changes=arguments.get("changes") or [],
-                            )
-                        except VLMReviewError as exc:
-                            raise ValueError(str(exc)) from exc
-                    inherited_fields = list(arguments.pop("_inherited", []) or [])
-                    token = create_pending_action(name, arguments, ledger=ai_action_ledger,
-                                                  conversation_id=conversation_id)
-                    actions.append({"token": token, "tool": name, "arguments": arguments,
-                                    "inherited_fields": inherited_fields,
-                                    "summary": copilot_action_summary(name, arguments, inherited_fields)})
-            except (ValueError, StoreError, SettingsError, HTTPException) as exc:
-                results.append({"tool": tool_name(call), "error": str(getattr(exc, "detail", exc))})
         reply_text = str(response.get("content") or "").strip()
         if not reply_text and results and not actions:
             reply_text = format_copilot_read_summary(results)
@@ -1144,7 +1361,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             except (OSError, RuntimeError, ValueError) as exc:
                 raise ValueError("Selected VLM evidence is unavailable within the permitted source directories.") from exc
 
-    def execute_copilot_read(name: str, arguments: dict[str, Any]) -> Any:
+    def execute_copilot_read(name: str, arguments: dict[str, Any], *, default_vlm_needs_review: bool = False) -> Any:
         from .ai_copilot import resolve_setting_key, resolve_setting_section, sanitize_settings_section_values
         from .settings import FIELDS
         has_secret = bool(ai_secret is not None and ai_secret.has_value())
@@ -1192,9 +1409,23 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                          if key in {"type", "message", "exit_code"}}
                 for key, value in list(error.items()):
                     error[key] = value.replace(str(app_home), "<APP_HOME>").replace(str(Path.home()), "<USER_HOME>")
-            progress = item.get("progress") or {}
+            raw_progress = item.get("progress") if isinstance(item.get("progress"), dict) else {}
+            safe_progress: dict[str, Any] = {}
+            for p_key, p_val in raw_progress.items():
+                norm_pk = str(p_key).casefold()
+                if (
+                    norm_pk in {"dispatch_owner", "worker_identity", "worker_pid"}
+                    or norm_pk.endswith(("_path", "_dir", "_file", "_yaml", "_log", "_token"))
+                ):
+                    continue
+                if isinstance(p_val, str):
+                    safe_progress[p_key] = (
+                        p_val.replace(str(app_home), "<APP_HOME>").replace(str(Path.home()), "<USER_HOME>")[:500]
+                    )
+                elif isinstance(p_val, (bool, int, float)) or p_val is None:
+                    safe_progress[p_key] = p_val
             return {"job_id": item.get("job_id"), "kind": item.get("kind"), "status": item.get("status"),
-                    "phase": item.get("phase"), "message": item.get("message"), "progress": progress,
+                    "phase": item.get("phase"), "message": item.get("message"), "progress": safe_progress,
                     "error": error, "updated_at": item.get("updated_at")}
         if name == "list_detections":
             job = store.get_job_status(str(arguments.get("job_id", "")))
@@ -1209,26 +1440,44 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 isinstance(model_index, bool) or not isinstance(model_index, int) or not 0 <= model_index <= 40
             ):
                 raise ValueError("Detection model index must be between 0 and 40.")
+            raw_rs = arguments.get("review_status")
+            if raw_rs is None and default_vlm_needs_review:
+                eff_review_status: str | None = "needs_review"
+            elif raw_rs is None or str(raw_rs).strip().casefold() in {"", "all", "*"}:
+                eff_review_status = None
+            else:
+                eff_review_status = str(raw_rs).strip().casefold()
             page = store.list_detections_page(
                 job["run_id"], limit=limit, cursor=cursor, include_excluded=False,
-                model_index=model_index,
+                model_index=model_index, review_status=eff_review_status,
             )
             return {
                 "job_id": str(arguments.get("job_id") or ""),
+                "review_status_filter": eff_review_status or "all",
                 "total_count": int(page.get("total_count") or 0),
                 "items": [
                     {"id": item.get("id"), "class_index": item.get("class_index"),
                      "class_name": item.get("class_name"), "confidence": item.get("confidence"),
+                     "delta_t_c": item.get("delta_t_c"), "t_max_c": item.get("t_max_c"),
+                     "consensus_frame_count": item.get("consensus_frame_count"),
                      "polygon": (item.get("geometry") or {}).get("polygon"),
                      "review_status": item.get("review_status")}
                     for item in page.get("items") or []
                 ],
                 "next_cursor": page.get("next_cursor"), "has_more": bool(page.get("has_more")),
             }
+        if name == "audit_folder_labels_for_ground":
+            from .labelinspector import audit_dataset_labels_for_ground
+            return audit_dataset_labels_for_ground(
+                str(arguments.get("root") or ""),
+                max_images=int(arguments.get("max_images") or 30),
+                use_vlm=True,
+                allowed_root=hosted_data_root if deploy_mode == "hosted" else None,
+            )
         if name == "list_visual_patterns":
             from .vlm_review import VLMReviewError
             job_id = str(arguments.get("job_id") or "").strip()
-            job = store.get_job(job_id)
+            job = store.get_job_status(job_id)
             if not job or job.get("kind") != "inference" or job.get("status") != "completed":
                 raise ValueError("Project pattern memory requires a completed inference job.")
             try:
@@ -1257,7 +1506,37 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 raise ValueError("One or more selected detections are not active in this inference run.")
             if any(item.get("excluded") for item in selected):
                 raise ValueError("Excluded detections cannot be sent for VLM pattern analysis.")
+            include_already_reviewed = bool(arguments.get("include_already_reviewed", False))
+            skipped_already_reviewed = 0
+            if not include_already_reviewed and len(selected) > 1:
+                unreviewed = [
+                    item for item in selected
+                    if str(item.get("review_status") or "needs_review") not in {"confirmed", "rejected"}
+                ]
+                skipped_already_reviewed = len(selected) - len(unreviewed)
+                selected = unreviewed
+                if not selected:
+                    return {
+                        "job_id": job_id,
+                        "instruction": instruction,
+                        "analysed_count": 0,
+                        "skipped_already_reviewed_count": skipped_already_reviewed,
+                        "matches_count": 0,
+                        "uncertain_count": 0,
+                        "suggested_change_count": 0,
+                        "provider_batch_count": 0,
+                        "findings": [],
+                        "suggested_changes": [],
+                        "read_only": True,
+                        "message": "All selected detections are already confirmed or rejected; only needs_review detections are sent to VLM by default.",
+                    }
             validate_vlm_evidence_sources(selected)
+            full_job_rec = store.get_job(job_id) or {}
+            job_mod_type = str(
+                (full_job_rec.get("request") or {}).get("module_type")
+                or (full_job_rec.get("result") or {}).get("module_type")
+                or ""
+            ).strip() or None
             taxonomy = [
                 {"model_index": int(item["model_index"]), "class_id": int(item["class_id"]),
                  "name": str(item["name"]), "display_name": str(item["display_name"])}
@@ -1269,10 +1548,14 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 if pattern_memory is None:
                     raise ValueError("Saved visual pattern was not found in this project. Patterns cannot be borrowed across projects.")
             try:
-                return analyze_detection_patterns(
+                vlm_out = analyze_detection_patterns(
                     job_id=job_id, detections=selected, instruction=instruction,
                     class_taxonomy=taxonomy, pattern_memory=pattern_memory,
+                    app_home=app_home, project_id=str(job.get("project_id") or "default"),
+                    module_type=job_mod_type,
                 )
+                vlm_out["skipped_already_reviewed_count"] = skipped_already_reviewed
+                return vlm_out
             except VLMReviewError as exc:
                 raise ValueError(str(exc)) from exc
         raise ValueError("This read tool is not available.")
@@ -1346,8 +1629,16 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         if name == "start_batch_make_data":
             return app.state.dataset_job_service.start(MakeDatasetFolderRequest.model_validate(arguments), folder=True)
         if name == "start_training":
-            request_value = TrainRequest(dataset_parent=str(arguments.get("dataset_parent", "")),
-                                                epochs=arguments.get("epochs"), batch=arguments.get("batch"))
+            train_kw: dict[str, Any] = {
+                "dataset_parent": str(arguments.get("dataset_parent", "")),
+                "epochs": arguments.get("epochs"),
+                "batch": arguments.get("batch"),
+            }
+            if "include_reviewed_missed_issues" in arguments and arguments["include_reviewed_missed_issues"] is not None:
+                train_kw["include_reviewed_missed_issues"] = bool(arguments["include_reviewed_missed_issues"])
+            if arguments.get("technology_filter") in {"all", "crystalline_silicon", "thin_film"}:
+                train_kw["technology_filter"] = str(arguments["technology_filter"])
+            request_value = TrainRequest(**train_kw)
             return start_training(request_value)
         if name == "start_detection":
             from .inference import InferenceMode
@@ -1400,8 +1691,15 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 if mode == "orthomosaic_with_raw_fallback":
                     extra["calibration_path"] = arguments.get("calibration_path") or None
                     extra["calibration_crs"] = arguments.get("calibration_crs") or None
+                if "hybrid_missed_defect_pipeline" in arguments and arguments["hybrid_missed_defect_pipeline"] is not None:
+                    extra["hybrid_missed_defect_pipeline"] = bool(arguments["hybrid_missed_defect_pipeline"])
+                if arguments.get("pass2_conf_floor") is not None:
+                    extra["pass2_conf_floor"] = float(arguments["pass2_conf_floor"])
+                if arguments.get("pass2_min_delta_t_c") is not None:
+                    extra["pass2_min_delta_t_c"] = float(arguments["pass2_min_delta_t_c"])
                 if mode != "standalone_thermal_batch":
                     extra["module_footprints_path"] = arguments.get("module_footprints_path") or None
+                    extra["reflectance_map_path"] = arguments.get("reflectance_map_path") or None
                 request_value = DetectRequest(mode=mode, module_type=str(arguments.get("module_type", "other")),
                                               asset_path=asset_path, raw_folder_path=raw_folder_path,
                                               weights_path=str(arguments.get("weights_path", "")), **extra)
@@ -1482,7 +1780,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             except VLMReviewError as exc:
                 raise ValueError(str(exc)) from exc
         if name == "batch_reclassify_detections":
-            from .config import load_class_map
+            from .config import inference_display_name, load_class_map
             from .vlm_review import VLMReviewError
 
             job_id = str(arguments.get("job_id") or "").strip()
@@ -1512,27 +1810,54 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                     "detection_id": detection_id, "class_index": class_index,
                     "expected_class_index": expected_class_index,
                     "class_id": int(class_entry["class_id"]), "class_name": str(class_entry["name"]),
-                    "class_display_name": str(class_entry["display_name"]),
+                    "class_display_name": inference_display_name(class_entry),
                 })
+            proposal_id_str = str(arguments.get("proposal_id") or "")
             try:
                 vlm_review_ledger.validate(
-                    str(arguments.get("proposal_id") or ""), conversation_id=conversation_id,
+                    proposal_id_str, conversation_id=conversation_id,
                     job_id=job_id, changes=changes, consume=True,
                 )
             except VLMReviewError as exc:
                 raise ValueError(str(exc)) from exc
-            return store.batch_reclassify_detections(
-                job_id, normalized, batch_id=str(arguments.get("proposal_id") or ""),
-                rationale=str(arguments.get("rationale") or
-                    "Operator-approved VLM pattern reclassification"),
-            )
+            try:
+                return store.batch_reclassify_detections(
+                    job_id, normalized, batch_id=proposal_id_str,
+                    rationale=str(arguments.get("rationale") or
+                        "Operator-approved VLM pattern reclassification"),
+                )
+            except Exception:
+                try:
+                    vlm_review_ledger.release_consumed(
+                        proposal_id_str, conversation_id=conversation_id, job_id=job_id
+                    )
+                except Exception:
+                    logging.warning("Could not roll back VLM proposal claim %s after store error", proposal_id_str, exc_info=True)
+                raise
+        def _purge_tp_for_job_det(j_rec: dict[str, Any], det_id_val: str) -> None:
+            proj_val = str(j_rec.get("project_id") or "")
+            jid_val = str(j_rec.get("id") or j_rec.get("job_id") or "")
+            if proj_val and jid_val and det_id_val:
+                try:
+                    from .annotation import remove_confirmed_positive_feedback_for_detection
+                    remove_confirmed_positive_feedback_for_detection(
+                        app_home / "reviewed_confirmed_positives" / proj_val,
+                        job_id=jid_val,
+                        detection_id=det_id_val,
+                    )
+                except Exception:
+                    pass
+
         if name == "remove_detection":
-            job = store.get_job_status(str(arguments.get("job_id", "")))
+            job_id_rm = str(arguments.get("job_id", ""))
+            job = store.get_job_status(job_id_rm)
             detection_id = str(arguments.get("detection_id", ""))
             context = store.get_detection_inference_context(detection_id)
-            if not job or job.get("kind") != "inference" or job.get("status") != "completed" or not context or context["job_id"] != str(arguments.get("job_id", "")):
+            if not job or job.get("kind") != "inference" or job.get("status") != "completed" or not context or context["job_id"] != job_id_rm:
                 raise ValueError("Detection does not belong to this inference job.")
-            return store.set_detection_excluded(detection_id, True)
+            res_rm = store.set_detection_excluded(detection_id, True)
+            _purge_tp_for_job_det({**job, "job_id": job_id_rm}, detection_id)
+            return res_rm
         if name == "review_detection":
             job_id = str(arguments.get("job_id") or "").strip()
             detection_id = str(arguments.get("detection_id") or "").strip()
@@ -1548,6 +1873,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             if arguments.get("exclude"):
                 excl = store.set_detection_excluded(detection_id, True)
                 reviewed["excluded"] = bool(excl.get("excluded", True))
+            if status_val == "rejected" or arguments.get("exclude"):
+                _purge_tp_for_job_det({**job, "job_id": job_id}, detection_id)
             return reviewed
         if name == "batch_review_detections":
             job_id = str(arguments.get("job_id") or "").strip()
@@ -1588,6 +1915,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                     excl = store.set_detection_excluded(item["detection_id"], True)
                     if excl.get("excluded"):
                         counts["excluded"] += 1
+                if item["status"] == "rejected" or item["exclude"]:
+                    _purge_tp_for_job_det({**job, "job_id": job_id}, item["detection_id"])
             return {"job_id": job_id, "run_id": job["run_id"], "updated_count": len(normalized_decisions), **counts}
         if name == "add_detection":
             job_id = str(arguments.get("job_id", ""))
@@ -1624,8 +1953,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             if not isinstance(request.get(key), str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", request[key]):
                 raise HTTPException(status_code=422, detail=f"Invalid {key}.")
         changes = request.get("changes")
-        if not isinstance(changes, list) or not 1 <= len(changes) <= 100:
-            raise HTTPException(status_code=422, detail="Select 1–100 proposed changes.")
+        if not isinstance(changes, list) or not 1 <= len(changes) <= 250:
+            raise HTTPException(status_code=422, detail="Select 1–250 proposed changes.")
         seen = set()
         for item in changes:
             if not isinstance(item, dict) or set(item) != {"detection_id", "class_index", "expected_class_index"}:
@@ -1721,7 +2050,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         """Reuse the existing VLM review service for explicitly approved MCP requests."""
         if request.get("confirmed") is not True:
             raise HTTPException(status_code=400, detail="Explicit crop-sharing approval is required.")
-        if set(request) - {"confirmed", "job_id", "detection_ids", "instruction", "pattern_id", "conversation_id"}:
+        if set(request) - {"confirmed", "job_id", "detection_ids", "instruction", "pattern_id", "conversation_id", "include_already_reviewed"}:
             raise HTTPException(status_code=422, detail="Unsupported VLM review argument.")
         instruction = request.get("instruction")
         if not isinstance(instruction, str) or not 1 <= len(instruction.strip()) <= 2000:
@@ -1804,6 +2133,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                     "validation_fraction": request.validation_fraction,
                     "split_seed": request.split_seed,
                     "split_strategy": request.split_strategy,
+                    "technology_filter": request.technology_filter,
                     "validation_dataset_dir": request.validation_dataset_dir,
                     "include_reviewed_missed_issues": False,
                 }
@@ -2110,6 +2440,40 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         return {**result, "recommendation_id": request.recommendation_id,
                 "ai_recommendation_status": "started"}
 
+    @app.post("/api/v1/train/split-three-parts")
+    def split_training_dataset_three_parts(payload: dict[str, Any]) -> dict[str, Any]:
+        from .training import TrainingDataError, split_datasets_three_parts
+
+        body = payload or {}
+        raw_src = str(body.get("source_dir") or "").strip()
+        raw_out = str(body.get("output_dir") or "").strip()
+        if not raw_src:
+            raise HTTPException(status_code=422, detail="Select the Parent folder containing dataset folders first.")
+        src_path = Path(raw_src).expanduser()
+        out_path = Path(raw_out).expanduser() if raw_out else (src_path.resolve().parent / f"{src_path.resolve().name}_Split_3Parts")
+        if hosted_data_root is not None:
+            try:
+                reject_linked_path_components(hosted_data_root, src_path, label="source_dir")
+                src_path = resolve_within_root(hosted_data_root, src_path, label="source_dir", must_exist=True)
+                reject_linked_path_components(hosted_data_root, out_path, label="output_dir")
+                out_path = resolve_within_root(hosted_data_root, out_path, label="output_dir", must_exist=False)
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+        raw_ratios = body.get("ratios") if isinstance(body.get("ratios"), list) and len(body.get("ratios")) == 3 else [0.4, 0.4, 0.2]
+        mode = str(body.get("mode") or "link").strip().lower()
+        if mode not in {"link", "copy", "move"}:
+            raise HTTPException(status_code=422, detail="Split mode must be link, copy, or move.")
+        try:
+            return split_datasets_three_parts(
+                src_path,
+                out_path,
+                ratios=(float(raw_ratios[0]), float(raw_ratios[1]), float(raw_ratios[2])),
+                seed=int(body.get("seed", 42)),
+                mode=mode,
+            )
+        except (TrainingDataError, OSError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @app.post("/api/v1/train/prepare")
     def prepare_training_dataset(request: PrepareDatasetRequest) -> dict[str, Any]:
         from .training import TrainingDataError, prepare_virtual_dataset
@@ -2121,7 +2485,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 from .annotation import list_review_dataset_yamls
                 project = store.ensure_default_project()
                 review_root = app_home / "reviewed_missed_issues" / project["id"]
-                review_yamls = list_review_dataset_yamls(review_root)
+                tp_root = app_home / "reviewed_confirmed_positives" / project["id"]
+                review_yamls = list_review_dataset_yamls(review_root) + list_review_dataset_yamls(tp_root)
                 if not review_yamls:
                     raise TrainingDataError(
                         "Include Reviewed Missed Issues is enabled, but no reviewer-drawn missed issues have been saved yet. "
@@ -2133,6 +2498,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 validation_fraction=request.validation_fraction,
                 seed=request.seed,
                 split_strategy=request.split_strategy,
+                technology_filter=request.technology_filter,
                 validation_dataset_dir=request.validation_dataset_dir,
                 negative_samples=negative_images,
                 training_only_yamls=review_yamls,
@@ -2147,6 +2513,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
     app.include_router(build_training_metrics_router(
         settings=settings, get_training_snapshot=get_training_snapshot,
         resolve_configured_runs_dir=resolve_configured_runs_dir,
+        app_home=app_home,
     ))
 
     def normalize_legacy_virtual_dataset_request(request: TrainRequest) -> TrainRequest:
@@ -2187,6 +2554,12 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         # the worker context. A queued/restarted worker must never depend on a
         # disposable virtual_merge directory.
         request = normalize_legacy_virtual_dataset_request(request)
+        if request.dataset_parent and isinstance(request.prepared_dataset_summary, dict):
+            slim_summary = {
+                k: v for k, v in request.prepared_dataset_summary.items()
+                if k in {"source_parent", "reviewed_missed_issues_included", "ai_experiment_context", "split_strategy"}
+            }
+            request = request.model_copy(update={"prepared_dataset_summary": slim_summary})
         if not app.state.training_run_lock.acquire(blocking=False):
             raise HTTPException(status_code=409, detail="A training run is already active. Wait for it to finish before starting another.")
         job_id = uuid.uuid4().hex
@@ -2240,22 +2613,29 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             worker_log = logs_dir / f"training_worker_{job_id}.log"
             if is_link_or_reparse_point(worker_log):
                 raise OSError("Training worker log file cannot be a link or Windows reparse point.")
-            package_root = Path(__file__).resolve().parents[1]
-            worker_script = package_root / "run_training_worker.py"
-            if not worker_script.is_file():
-                raise RuntimeError(f"Training worker launcher is missing: {worker_script}")
+            from .bundle_paths import executable_dir, is_frozen_exe
+
             environment = os.environ.copy()
             environment["SOLARPV_HOME"] = str(app_home)
-            existing_pythonpath = environment.get("PYTHONPATH", "")
-            environment["PYTHONPATH"] = str(package_root) + (os.pathsep + existing_pythonpath if existing_pythonpath else "")
+            if is_frozen_exe():
+                worker_cwd = executable_dir()
+                worker_cmd = [sys.executable, "--internal-training-worker", "--context", str(context_path)]
+            else:
+                worker_cwd = Path(__file__).resolve().parents[1]
+                worker_script = worker_cwd / "run_training_worker.py"
+                if not worker_script.is_file():
+                    raise RuntimeError(f"Training worker launcher is missing: {worker_script}")
+                existing_pythonpath = environment.get("PYTHONPATH", "")
+                environment["PYTHONPATH"] = str(worker_cwd) + (os.pathsep + existing_pythonpath if existing_pythonpath else "")
+                worker_cmd = [sys.executable, str(worker_script), "--context", str(context_path)]
             creationflags = (
                 getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
                 if os.name == "nt" else 0
             )
             with worker_log.open("a", encoding="utf-8") as log_handle:
                 process = subprocess.Popen(
-                    [sys.executable, str(worker_script), "--context", str(context_path)],
-                    cwd=str(package_root), env=environment, stdin=subprocess.DEVNULL,
+                    worker_cmd,
+                    cwd=str(worker_cwd), env=environment, stdin=subprocess.DEVNULL,
                     stdout=log_handle, stderr=subprocess.STDOUT, creationflags=creationflags,
                     start_new_session=(os.name != "nt"), close_fds=True,
                 )
@@ -2393,7 +2773,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             request = normalize_legacy_virtual_dataset_request(request)
             if hosted_data_root is not None:
                 try:
-                    for field in ("dataset_parent", "data_yaml", "validation_dataset_dir"):
+                    for field in ("dataset_parent", "data_yaml", "validation_dataset_dir", "replay_source_dir"):
                         value = getattr(request, field)
                         if value:
                             raw = Path(value).expanduser()
@@ -2536,6 +2916,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
     app.include_router(build_onnx_export_router(
         state=app.state, store=store, settings=settings, app_home=app_home,
         get_training_snapshot=get_training_snapshot,
+        hosted_data_root=hosted_data_root if deploy_mode == "hosted" else None,
     ))
 
     @app.post("/api/v1/train/jobs/{job_id}/detect", status_code=202)
@@ -2584,7 +2965,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         proj = store.ensure_default_project()
         rows = store.list_project_records(proj["id"], "models")
         try:
-            active_path = str(ui_state.get().get("weightsPath") or "").strip()
+            _ui_vals = ui_state.get()
+            active_path = str(_ui_vals.get("weightsPath") or _ui_vals.get("p.weightsPath") or "").strip()
         except Exception:
             active_path = ""
         seen_paths: set[str] = set()
@@ -2605,6 +2987,35 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 "created_at": m.get("created_at"),
                 "exists": exists,
             })
+        try:
+            cfg_paths = (settings.get() or {}).get("PATHS") or {}
+            wf_raw = str(cfg_paths.get("WeightsFolder") or "").strip()
+            if wf_raw:
+                wf_dir = Path(wf_raw).expanduser()
+                if hosted_data_root is not None:
+                    wf_dir = resolve_within_root(hosted_data_root, wf_dir, label="WeightsFolder", must_exist=False)
+                if not is_link_or_reparse_point(wf_dir) and wf_dir.is_dir():
+                    wf_files = sorted(
+                        (p for p in wf_dir.iterdir() if not is_link_or_reparse_point(p) and p.is_file() and p.suffix.lower() in {".pt", ".onnx"}),
+                        key=lambda p: p.stat().st_mtime if p.exists() else 0.0,
+                        reverse=True,
+                    )[:50]
+                    for wf_p in wf_files:
+                        wp_str = str(wf_p.resolve())
+                        if wp_str in seen_paths or str(wf_p) in seen_paths:
+                            continue
+                        seen_paths.add(wp_str)
+                        items.append({
+                            "id": f"wf-{wf_p.name}",
+                            "name": f"{wf_p.stem} (WeightsFolder)",
+                            "weights_path": wp_str,
+                            "format": wf_p.suffix.lower().lstrip("."),
+                            "framework": "onnxruntime-yolo26-obb" if wf_p.suffix.lower() == ".onnx" else "ultralytics-yolo26-obb",
+                            "created_at": None,
+                            "exists": True,
+                        })
+        except Exception:
+            pass
         return {"models": items, "active_weights_path": active_path}
 
     @app.post("/api/v1/models/register-uploaded", status_code=201)
@@ -2647,7 +3058,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         )
         set_default = bool((payload or {}).get("set_default", True))
         if set_default:
-            ui_state.update({"weightsPath": str(dest)})
+            ui_state.update({"weightsPath": str(dest), "p.weightsPath": str(dest)})
         return {
             "model_id": model_id,
             "name": display_name,
@@ -2665,7 +3076,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         candidate = Path(raw_path).expanduser()
         if is_link_or_reparse_point(candidate) or not candidate.is_file() or candidate.suffix.lower() not in {".pt", ".onnx"}:
             raise HTTPException(status_code=422, detail=f"Model file does not exist or is not .pt/.onnx: {candidate}")
-        ui_state.update({"weightsPath": str(candidate)})
+        ui_state.update({"weightsPath": str(candidate), "p.weightsPath": str(candidate)})
         return {"active_weights_path": str(candidate)}
 
     @app.post("/api/v1/detect", status_code=202)
@@ -2674,7 +3085,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         from .object_storage import ObjectStorageError, get_storage_backend, parse_object_uri
         # Stage remote s3:// or gs:// inputs locally before hosted path validation and inference.
         object_cache_root = (hosted_data_root if hosted_data_root is not None else app_home) / ".object_cache"
-        for field in ("asset_path", "calibration_path", "module_footprints_path", "weights_path"):
+        for field in ("asset_path", "reflectance_map_path", "raw_folder_path", "calibration_path", "module_footprints_path", "weights_path"):
             raw_val = getattr(request, field)
             if not raw_val:
                 continue
@@ -2695,7 +3106,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         # Internal Co-Pilot calls bypass HTTP middleware; enforce the same source boundary here.
         if hosted_data_root is not None:
             try:
-                for field in ("asset_path", "raw_folder_path", "calibration_path", "module_footprints_path"):
+                for field in ("asset_path", "reflectance_map_path", "raw_folder_path", "calibration_path", "module_footprints_path"):
                     value = getattr(request, field)
                     if value:
                         raw = Path(value).expanduser()
@@ -2757,18 +3168,29 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 raise HTTPException(status_code=422, detail=f"Module-footprint layer is invalid: {exc}") from exc
 
         raw_paths: list[Path] = []
+        from .inference_paths import resolve_orthomosaic_or_zip_path
+        if request.reflectance_map_path:
+            try:
+                refl_resolved = resolve_orthomosaic_or_zip_path(request.reflectance_map_path)
+                request.reflectance_map_path = str(refl_resolved)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=f"Reflectance map is invalid: {exc}") from exc
         if mode == InferenceMode.ORTHOMOSAIC_ONLY:
             if not request.asset_path:
-                raise HTTPException(status_code=422, detail="Select one orthomosaic GeoTIFF file.")
-            ortho = Path(request.asset_path).expanduser()
-            if not ortho.is_file():
-                raise HTTPException(status_code=422, detail=f"Orthomosaic file not found: {ortho}")
+                raise HTTPException(status_code=422, detail="Select or upload one orthomosaic GeoTIFF or .zip file.")
+            try:
+                ortho = resolve_orthomosaic_or_zip_path(request.asset_path)
+                request.asset_path = str(ortho)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
         elif mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK:
             if not request.asset_path:
-                raise HTTPException(status_code=422, detail="Select one orthomosaic GeoTIFF file.")
-            ortho = Path(request.asset_path).expanduser()
-            if not ortho.is_file():
-                raise HTTPException(status_code=422, detail=f"Orthomosaic file not found: {ortho}")
+                raise HTTPException(status_code=422, detail="Select or upload one orthomosaic GeoTIFF or .zip file.")
+            try:
+                ortho = resolve_orthomosaic_or_zip_path(request.asset_path)
+                request.asset_path = str(ortho)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
             raw_paths = _raw_image_paths(request.raw_folder_path)
             if request.calibration_path:
                 calibration_input = Path(request.calibration_path).expanduser()
@@ -2786,7 +3208,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             raw_paths = _raw_image_paths(request.raw_folder_path)
         def _resolve_active_model_path() -> str | None:
             try:
-                saved = str(ui_state.get().get("weightsPath") or "").strip()
+                _ui_vals = ui_state.get()
+                saved = str(_ui_vals.get("weightsPath") or _ui_vals.get("p.weightsPath") or "").strip()
             except Exception:
                 saved = ""
             if saved:
@@ -2805,6 +3228,22 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                         return str(candidate)
             except Exception:
                 pass
+            try:
+                wf_raw = str(((settings.get() or {}).get("PATHS") or {}).get("WeightsFolder") or "").strip()
+                if wf_raw:
+                    wf_dir = Path(wf_raw).expanduser()
+                    if hosted_data_root is not None:
+                        wf_dir = resolve_within_root(hosted_data_root, wf_dir, label="WeightsFolder", must_exist=False)
+                    if not is_link_or_reparse_point(wf_dir) and wf_dir.is_dir():
+                        cands = sorted(
+                            (p for p in wf_dir.iterdir() if not is_link_or_reparse_point(p) and p.is_file() and p.suffix.lower() in {".pt", ".onnx"}),
+                            key=lambda p: p.stat().st_mtime if p.exists() else 0.0,
+                            reverse=True,
+                        )
+                        if cands:
+                            return str(cands[0].resolve())
+            except Exception:
+                pass
             return None
 
         resolved_weights_input = str(request.weights_path or "").strip() or _resolve_active_model_path()
@@ -2814,6 +3253,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         model_format = weights.suffix.lower()
         if not weights.is_file() or model_format not in {".pt", ".onnx"}:
             raise HTTPException(status_code=422, detail=f"Select an existing YOLO26-OBB .pt or .onnx model file: {weights}")
+        request.weights_path = str(weights.resolve())
         job_id = uuid.uuid4().hex
         try:
             project = store.ensure_default_project()
@@ -2907,10 +3347,23 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             store.update_job(job_id, status="failed", phase="worker_log_path_failed",
                              message="Inference worker log path is unsafe.", error={"type": "unsafe_log_path"})
             raise HTTPException(status_code=500, detail="Inference worker log path is a link or Windows reparse point.")
+        from .bundle_paths import executable_dir, is_frozen_exe
+
         worker_env = os.environ.copy()
-        package_root = str(Path(__file__).resolve().parent.parent)
-        existing_pythonpath = worker_env.get("PYTHONPATH", "")
-        worker_env["PYTHONPATH"] = package_root + (os.pathsep + existing_pythonpath if existing_pythonpath else "")
+        if is_frozen_exe():
+            package_root = str(executable_dir())
+            infer_worker_cmd = [
+                sys.executable, "--internal-inference-worker",
+                "--database", str(database_path), "--serve",
+            ]
+        else:
+            package_root = str(Path(__file__).resolve().parent.parent)
+            existing_pythonpath = worker_env.get("PYTHONPATH", "")
+            worker_env["PYTHONPATH"] = package_root + (os.pathsep + existing_pythonpath if existing_pythonpath else "")
+            infer_worker_cmd = [
+                sys.executable, "-m", "thermoai.inference_worker",
+                "--database", str(database_path), "--serve",
+            ]
         creationflags = (
             getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
             if os.name == "nt" else 0
@@ -2920,8 +3373,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             """Start a headless serial worker whose stdin accepts persisted job ids."""
             with worker_log_path.open("ab") as worker_log:
                 child = subprocess.Popen(
-                    [sys.executable, "-m", "thermoai.inference_worker",
-                     "--database", str(database_path), "--serve"],
+                    infer_worker_cmd,
                     cwd=package_root, env=worker_env, stdin=subprocess.PIPE,
                     stdout=worker_log, stderr=subprocess.STDOUT, close_fds=True,
                     creationflags=creationflags, start_new_session=(os.name != "nt"),
@@ -3038,15 +3490,17 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
     app.include_router(build_detection_exports_router(store=store, app_home=app_home, state=app.state))
     from .routes.storage import build_storage_router
     app.include_router(build_storage_router(app_home=app_home, hosted_data_root=hosted_data_root))
-    from .routes.qgis_plugin import build_qgis_plugin_router
-    app.include_router(build_qgis_plugin_router(
-        store=store,
-        app_home=app_home,
-        upload_root=upload_root,
-        hosted_data_root=hosted_data_root,
-        run_detection_fn=run_detection,
-        refresh_detection_module_association=refresh_detection_module_association,
-    ))
+    app.state.external_client_api_enabled = external_client_api_enabled
+    if external_client_api_enabled:
+        from .routes.qgis_plugin import build_qgis_plugin_router
+        app.include_router(build_qgis_plugin_router(
+            store=store,
+            app_home=app_home,
+            upload_root=upload_root,
+            hosted_data_root=hosted_data_root,
+            run_detection_fn=run_detection,
+            refresh_detection_module_association=refresh_detection_module_association,
+        ))
 
     app.state.training_executor = start_training
 
@@ -3057,6 +3511,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
     if recover_jobs:
         def reap_retained_workers() -> None:
             while not app.state.worker_reaper_stop.wait(3.0):
+                if not database_path.parent.exists():
+                    break
                 try:
                     active_workers = store.list_active_worker_jobs()
                     for worker in active_workers:
@@ -3215,10 +3671,6 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             return report
 
     app.state.run_retention_sweep = run_retention_sweep
-
-    # Initial startup sweep plus periodic lifespan sweep keeps abandoned generated
-    # artifacts from accumulating in both desktop and long-running hosted modes.
-    if recover_jobs:
-        run_retention_sweep()
+    app.state.managed_retention_report = {"status": "scheduled", "removed_count": 0}
 
     return app

@@ -4,6 +4,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
+import shutil
 import base64
 import io
 import uuid
@@ -92,6 +94,7 @@ def _raster_preview(path: Path, max_side: int = 2400) -> tuple[str, int, int, bo
                 wgs84_bounds = list(transform_bounds(dataset.crs, "EPSG:4326", *dataset.bounds))
                 geo_ref = {
                     "crs": str(dataset.crs),
+                    "native_transform": [float(v) for v in tuple(dataset.transform)[:6]],
                     "wgs84_bounds": [float(v) for v in wgs84_bounds],
                     "wgs84_basis": {
                         "origin": [float(lons[0]), float(lats[0])],
@@ -125,8 +128,15 @@ def preview_negative_source(path_value: str) -> dict[str, Any]:
         raise ValueError("Pillow is required for the Negative Samples crop editor. Install the app image dependencies.") from exc
     with Image.open(source) as image:
         width, height = image.size
-        image.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
-        display = image.convert("RGB")
+        if image.mode in {"I", "F"} or image.mode.startswith("I;16"):
+            import numpy as np
+            from .vlm_review import _scale_channel
+            scaled = _scale_channel(np.asarray(image, dtype=np.float32))
+            display = Image.fromarray(scaled, mode="L").convert("RGB")
+            display.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
+        else:
+            image.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
+            display = image.convert("RGB")
         output = io.BytesIO()
         display.save(output, format="JPEG", quality=88, optimize=True)
     return {"preview": "data:image/jpeg;base64," + base64.b64encode(output.getvalue()).decode("ascii"),
@@ -439,12 +449,16 @@ class NegativeSampleStore:
             if not folder.is_dir():
                 raise ValueError(f"Registered negative-sample folder is missing: {folder}")
             category = str(item.get("category", "other"))
+            is_hard = bool(item.get("hard_negative")) or ("hard_negatives" in {p.casefold() for p in folder.parts})
             for image_path in _iter_images(folder):
                 key = str(image_path).casefold()
                 if key in seen:
                     continue
                 seen.add(key)
-                output.append({"path": str(image_path), "category": category, "source": str(folder)})
+                rec_out: dict[str, str] = {"path": str(image_path), "category": category, "source": str(folder)}
+                if is_hard:
+                    rec_out["hard_negative"] = "1"
+                output.append(rec_out)
         return output
 
 
@@ -500,32 +514,60 @@ def export_excluded_detection_crops(
             crop_window_px = None
             if asset.suffix.lower() in {".tif", ".tiff", ".btf"}:
                 from PIL import Image
-                from .ingest import inspect_asset
-                from .inference import _open_asset_window_reader, _to_rgb_uint8
-                info = inspect_asset(asset, calculate_hash=False)
-                source_crs, source_transform = info.crs, list(info.transform)
-                # Persisted OBB polygons use source pixels even for georeferenced assets.
                 if coordinate_space not in {"georeferenced", "image_pixels"}:
                     raise ValueError("Unsupported coordinate space; refusing to guess crop coordinates")
                 px, py = xs, ys
                 pad_x = max(8, int((max(px) - min(px)) * padding_fraction))
                 pad_y = max(8, int((max(py) - min(py)) * padding_fraction))
-                left = max(0, int(math.floor(min(px) - pad_x)))
-                top = max(0, int(math.floor(min(py) - pad_y)))
-                right = min(info.width, int(math.ceil(max(px) + pad_x)))
-                bottom = min(info.height, int(math.ceil(max(py) + pad_y)))
-                if right - left < 16 or bottom - top < 16:
-                    raise ValueError("Detection crop is smaller than 16 pixels")
-                crop_window_px = [left, top, right - left, bottom - top]
-                with _open_asset_window_reader(asset, info) as (read_window, value_range):
-                    data, valid = read_window(left, top, right - left, bottom - top)
-                rgb = _to_rgb_uint8(data, valid, value_range=value_range, channel_first=True)
+                try:
+                    from .ingest import inspect_asset
+                    from .inference import _open_asset_window_reader, _to_rgb_uint8
+                    info = inspect_asset(asset, calculate_hash=False)
+                    source_crs = info.crs
+                    source_transform = list(info.transform) if info.transform else None
+                    left = max(0, int(math.floor(min(px) - pad_x)))
+                    top = max(0, int(math.floor(min(py) - pad_y)))
+                    right = min(info.width, int(math.ceil(max(px) + pad_x)))
+                    bottom = min(info.height, int(math.ceil(max(py) + pad_y)))
+                    if right - left < 16 or bottom - top < 16:
+                        raise ValueError("Detection crop is smaller than 16 pixels")
+                    crop_window_px = [left, top, right - left, bottom - top]
+                    with _open_asset_window_reader(asset, info) as (read_window, value_range):
+                        data, valid = read_window(left, top, right - left, bottom - top)
+                    rgb = _to_rgb_uint8(data, valid, value_range=value_range, channel_first=True)
+                except Exception as raster_exc:
+                    if "smaller than 16 pixels" in str(raster_exc):
+                        raise
+                    import numpy as np
+                    import tifffile
+                    from .vlm_review import _scale_channel
+                    arr_t = tifffile.imread(str(asset))
+                    if arr_t.ndim == 3 and arr_t.shape[0] in (1, 3, 4) and arr_t.shape[2] not in (1, 3, 4):
+                        arr_t = np.moveaxis(arr_t, 0, 2)
+                    th, tw = int(arr_t.shape[0]), int(arr_t.shape[1])
+                    left = max(0, int(math.floor(min(px) - pad_x)))
+                    top = max(0, int(math.floor(min(py) - pad_y)))
+                    right = min(tw, int(math.ceil(max(px) + pad_x)))
+                    bottom = min(th, int(math.ceil(max(py) + pad_y)))
+                    if right - left < 16 or bottom - top < 16:
+                        raise ValueError("Detection crop is smaller than 16 pixels") from raster_exc
+                    crop_window_px = [left, top, right - left, bottom - top]
+                    sub_t = arr_t[top:bottom, left:right]
+                    if sub_t.ndim == 2:
+                        g8 = sub_t if sub_t.dtype == np.uint8 else _scale_channel(sub_t)
+                        rgb = np.repeat(g8[:, :, None], 3, axis=2)
+                    elif sub_t.dtype == np.uint8 and sub_t.shape[2] >= 3:
+                        rgb = sub_t[:, :, :3].copy()
+                    else:
+                        chs = [_scale_channel(sub_t[:, :, idx]) for idx in range(min(3, sub_t.shape[2]))]
+                        rgb = np.stack(chs[:3], axis=2) if len(chs) >= 3 else np.repeat(chs[0][:, :, None], 3, axis=2)
                 crop_path = images_dir / f"{stem}.png"
                 Image.fromarray(rgb).save(crop_path, format="PNG", optimize=True)
             else:
                 from PIL import Image
-                if coordinate_space != "image_pixels":
-                    raise ValueError("Non-raster crop requires image-pixel coordinates")
+                # Persisted OBB polygons use source pixels for both raw frames and georeferenced PNG/JPEG assets.
+                if coordinate_space not in {"georeferenced", "image_pixels"}:
+                    raise ValueError("Unsupported coordinate space; refusing to guess crop coordinates")
                 with Image.open(asset) as image:
                     pad_x = max(8, int((max(xs) - min(xs)) * padding_fraction))
                     pad_y = max(8, int((max(ys) - min(ys)) * padding_fraction))
@@ -535,6 +577,7 @@ def export_excluded_detection_crops(
                     bottom = min(image.height, int(math.ceil(max(ys) + pad_y)))
                     if right - left < 16 or bottom - top < 16:
                         raise ValueError("Detection crop is smaller than 16 pixels")
+                    crop_window_px = [left, top, right - left, bottom - top]
                     crop = image.crop((left, top, right, bottom))
                     if crop.mode == "RGBA":
                         crop = crop.convert("RGB")
@@ -562,3 +605,286 @@ def export_excluded_detection_crops(
     return {"output_dir": str(output), "module_type": technology, "exported_count": len(exported),
             "skipped_count": len(skipped), "exported": exported, "skipped": skipped,
             "manifest_path": str(output / "hard_negative_manifest.json")}
+
+
+def sync_reviewer_hard_negative_crop(
+    *,
+    store: Any,
+    app_home: Path,
+    job_id: str,
+    detection_id: str,
+) -> bool:
+    """Export a single human-reviewed false-positive detection crop into `hard_negatives` (2.0x BCE weight).
+
+    Manual/GeoJSON boxes (`man-*`) are never mined as hard negatives.
+    """
+    det_str = str(detection_id or "").strip()
+    if not det_str or (det_str.startswith("man-") and not det_str.startswith("man-det-")):
+        return False
+    job = (store.get_job_summary(job_id) or store.get_job(job_id) or {}) if job_id else {}
+    run_id = str(job.get("run_id") or "")
+    if not run_id:
+        ctx = store.get_detection_inference_context(det_str) or {}
+        run_id = str(ctx.get("run_id") or "")
+        job_id = str(ctx.get("job_id") or job_id or "")
+        if job_id and not job:
+            job = store.get_job_summary(job_id) or store.get_job(job_id) or {}
+    if not run_id:
+        return False
+    rows = store.list_detections_by_ids(run_id, [det_str])
+    if not rows:
+        return False
+    rec = dict(rows[0])
+    if bool(rec.get("manual")) and not det_str.startswith("man-det-"):
+        return False
+    # Ensure export_excluded_detection_crops sees excluded=True + excluded_at timestamp for human-rejected items
+    if not rec.get("excluded"):
+        rec["excluded"] = True
+    if not rec.get("excluded_at"):
+        rec["excluded_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+    from .module_types import module_type_folder_name, normalize_module_type
+    raw_mod = str((job.get("request") or {}).get("module_type") or (job.get("result") or {}).get("module_type") or "other")
+    try:
+        eff_tech = normalize_module_type(raw_mod, allow_mixed=False)
+    except ValueError:
+        eff_tech = "other"
+    folder_slug = module_type_folder_name(eff_tech)
+
+    pool_dir = Path(app_home) / "negative_samples" / "hard_negatives" / folder_slug / "reviewer_verified_fp"
+    images_dir = pool_dir / "images"
+    images_dir.mkdir(parents=True, exist_ok=True)
+
+    safe_stem = re.sub(r"[^A-Za-z0-9_-]+", "_", f"{run_id[:10]}_{det_str}")[:88]
+    target_png = images_dir / f"{safe_stem}.png"
+    if not target_png.is_file():
+        tmp_stage = Path(app_home) / "cache" / f"hn_stage_{uuid.uuid4().hex[:10]}"
+        try:
+            rec_copy = {**rec, "id": safe_stem}
+            res = export_excluded_detection_crops([rec_copy], tmp_stage, run_id=run_id, module_type=eff_tech)
+            if int(res.get("exported_count") or 0) < 1:
+                return False
+            built_png = tmp_stage / res["exported"][0]["crop"]
+            if not built_png.is_file():
+                return False
+            shutil.copy2(built_png, target_png)
+        finally:
+            shutil.rmtree(tmp_stage, ignore_errors=True)
+
+    neg_store = NegativeSampleStore(Path(app_home) / "negative_samples" / "negative_samples.json")
+    neg_store.add_folder(str(images_dir), "normal_pv")
+    return True
+
+
+def remove_reviewer_hard_negative_crop(
+    *,
+    store: Any,
+    app_home: Path,
+    job_id: str,
+    detection_id: str,
+) -> bool:
+    """Remove a previously harvested human-reviewed hard-negative PNG if the reviewer undoes or confirms the box."""
+    det_str = str(detection_id or "").strip()
+    if not det_str:
+        return False
+    run_id = ""
+    if job_id:
+        j = store.get_job_summary(job_id) or {}
+        run_id = str(j.get("run_id") or "")
+    if not run_id:
+        ctx = store.get_detection_inference_context(det_str) or {}
+        run_id = str(ctx.get("run_id") or "")
+    hn_root = Path(app_home) / "negative_samples" / "hard_negatives"
+    if not hn_root.is_dir():
+        return False
+    safe_tail = re.sub(r"[^A-Za-z0-9_-]+", "_", det_str)[:70]
+    safe_full = re.sub(r"[^A-Za-z0-9_-]+", "_", f"{run_id[:10]}_{det_str}")[:88] if run_id else ""
+    removed = False
+    neg_json = Path(app_home) / "negative_samples" / "negative_samples.json"
+    neg_store = NegativeSampleStore(neg_json)
+    for png in list(hn_root.rglob("*.png")):
+        if png.stem == safe_full or png.stem == safe_tail or png.stem.endswith(f"_{safe_tail}"):
+            parent_imgs = png.parent
+            png.unlink(missing_ok=True)
+            removed = True
+            # If the registered images folder is now empty, unregister it cleanly so NegativeSampleStore never sees an empty dir
+            if parent_imgs.is_dir() and not any(parent_imgs.glob("*.png")):
+                for src_item in list(neg_store._read()):
+                    if Path(str(src_item.get("path", ""))).expanduser().resolve(strict=False) == parent_imgs.resolve(strict=False):
+                        neg_store.remove(str(src_item.get("id", "")))
+    return removed
+
+
+def import_negative_samples_from_geojson(
+    *,
+    neg_store: NegativeSampleStore,
+    app_home: str | Path,
+    source_path: str | Path,
+    geojson_path: str | Path,
+    geojson_crs: str | None = None,
+    category: str = "normal_pv",
+    as_hard_negative_2x: bool = False,
+    module_type: str = "crystalline_silicon",
+    tile_clean_modules_1024: bool = True,
+    padding_fraction: float = 0.25,
+) -> dict[str, Any]:
+    """Import clean module polygons (1.0x 1024x1024 background tiles) or false-issue polygons (2.0x hard-negative crops) from a GeoJSON."""
+    import math
+    import numpy as np
+    from PIL import Image
+    from pyproj import CRS, Transformer
+    from shapely.geometry import Polygon, box, shape
+    from shapely.ops import unary_union
+    from .filesystem import is_link_or_reparse_point, is_regular_nonsymlink_file
+    from .geo import coerce_affine
+    from .inference import _open_asset_window_reader, _pad_tile, _to_rgb_uint8
+    from .ingest import inspect_asset
+    from .missed_geojson_import import _first_sample_coord, _geojson_crs, _polygon_parts
+    from .module_types import module_type_folder_name, normalize_module_type
+    from .tiling import make_tile_windows
+
+    if category not in NEGATIVE_CATEGORIES:
+        raise ValueError(f"Unsupported negative-sample category: {category}")
+    src = Path(source_path).expanduser()
+    if is_link_or_reparse_point(src) or not is_regular_nonsymlink_file(src):
+        raise ValueError(f"Orthomosaic / raster file not found: {source_path}")
+    src = src.resolve(strict=True)
+    gj = Path(geojson_path).expanduser()
+    if is_link_or_reparse_point(gj) or not is_regular_nonsymlink_file(gj):
+        raise ValueError(f"GeoJSON file not found: {geojson_path}")
+    gj = gj.resolve(strict=True)
+
+    info = inspect_asset(src, calculate_hash=False)
+    W, H = int(info.width), int(info.height)
+    crs_text = getattr(info, "crs_wkt", None) or info.crs
+    transform_vals = info.transform
+    if not crs_text or not transform_vals:
+        prj_p = src.with_suffix(".prj")
+        if prj_p.is_file():
+            crs_text = prj_p.read_text(encoding="utf-8", errors="ignore").strip() or None
+        for wf_ext in (".tfw", ".pgw", ".jgw", ".wld"):
+            wf_p = src.with_suffix(wf_ext)
+            if wf_p.is_file():
+                nums = [float(x.strip()) for x in wf_p.read_text(encoding="utf-8").splitlines() if x.strip()]
+                if len(nums) >= 6:
+                    a_w, d_w, b_w, e_w, c_c, f_c = nums[:6]
+                    transform_vals = (a_w, b_w, c_c - 0.5 * a_w - 0.5 * b_w, d_w, e_w, f_c - 0.5 * d_w - 0.5 * e_w)
+                    break
+    if not crs_text or not transform_vals:
+        raise ValueError("GeoJSON negative import requires a georeferenced orthomosaic with a valid CRS and affine transform.")
+
+    doc = json.loads(gj.read_text(encoding="utf-8-sig"))
+    features = doc.get("features") if isinstance(doc, dict) else None
+    if not isinstance(features, list) or not features:
+        raise ValueError("GeoJSON must be a FeatureCollection with at least 1 polygon feature.")
+
+    raster_crs = CRS.from_user_input(crs_text)
+    explicit_crs = geojson_crs.strip() if isinstance(geojson_crs, str) and geojson_crs.strip() else None
+    sample_xy = _first_sample_coord(features)
+    if explicit_crs:
+        input_crs = CRS.from_user_input(explicit_crs)
+    elif sample_xy is not None and (abs(sample_xy[0]) > 180.0 or abs(sample_xy[1]) > 90.0) and raster_crs.is_projected:
+        try:
+            dec = _geojson_crs(doc, None)
+            input_crs = raster_crs if dec.is_geographic else dec
+        except Exception:
+            input_crs = raster_crs
+    else:
+        try:
+            input_crs = _geojson_crs(doc, None)
+        except Exception:
+            input_crs = CRS.from_epsg(4326)
+
+    inv_aff = ~coerce_affine(transform_vals[:6])
+    transformer = Transformer.from_crs(input_crs, raster_crs, always_xy=True)
+    raster_box = box(0.0, 0.0, float(W), float(H))
+
+    px_polys: list[Polygon] = []
+    for feat in features:
+        if not isinstance(feat, dict):
+            continue
+        geom_j = feat.get("geometry")
+        if not isinstance(geom_j, dict) or geom_j.get("type") not in ("Polygon", "MultiPolygon"):
+            continue
+        try:
+            g_obj = shape(geom_j)
+            for part in _polygon_parts(g_obj):
+                xy = [(float(pt[0]), float(pt[1])) for pt in part.exterior.coords]
+                if input_crs != raster_crs:
+                    xs, ys = transformer.transform([p[0] for p in xy], [p[1] for p in xy], errcheck=True)
+                else:
+                    xs, ys = [p[0] for p in xy], [p[1] for p in xy]
+                ring_px = [inv_aff * (float(x), float(y)) for x, y in zip(xs, ys)]
+                if not all(math.isfinite(x) and math.isfinite(y) for x, y in ring_px):
+                    continue
+                p_px = Polygon(ring_px).intersection(raster_box)
+                for sp in _polygon_parts(p_px):
+                    if sp.area >= 4.0:
+                        px_polys.append(sp)
+        except Exception:
+            continue
+
+    if not px_polys:
+        raise ValueError("0 GeoJSON polygons overlapped this orthomosaic's bounds. Check the CRS or selected orthomosaic.")
+
+    home = Path(app_home).expanduser().resolve()
+    batch_id = hashlib.sha256(f"{src}|{gj}|{len(px_polys)}|{as_hard_negative_2x}".encode("utf-8")).hexdigest()[:10]
+    if as_hard_negative_2x:
+        norm_tech = normalize_module_type(module_type, allow_mixed=False)
+        folder_slug = module_type_folder_name(norm_tech)
+        out_dir = home / "negative_samples" / "hard_negatives" / folder_slug / f"geojson_fp_{src.stem[:24]}_{batch_id}" / "images"
+    else:
+        out_dir = neg_store.path.parent / "geojson_clean" / category / f"{src.stem[:28]}_{batch_id}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    saved_files: list[str] = []
+    with _open_asset_window_reader(src, info) as (read_window, value_range):
+        if (not as_hard_negative_2x) and tile_clean_modules_1024:
+            union_geom = unary_union(px_polys)
+            windows = make_tile_windows(W, H, overlap_fraction=0.10, tile_width=1024, tile_height=1024)
+            for win in windows:
+                w_box = box(float(win.x_off), float(win.y_off), float(win.x_off + win.width), float(win.y_off + win.height))
+                if not union_geom.intersects(w_box):
+                    continue
+                arr, valid = read_window(win.x_off, win.y_off, win.width, win.height)
+                if not np.any(valid):
+                    continue
+                rgb = _pad_tile(_to_rgb_uint8(arr, valid, value_range=value_range, channel_first=(info.kind == "raster")), win)
+                out_p = out_dir / f"clean_{win.tile_id}_{batch_id}.png"
+                Image.fromarray(rgb).save(out_p, format="PNG", optimize=True)
+                saved_files.append(str(out_p))
+        else:
+            for idx, poly in enumerate(px_polys[:1500]):
+                bx0, by0, bx1, by1 = poly.bounds
+                span_w = max(16.0, bx1 - bx0)
+                span_h = max(16.0, by1 - by0)
+                pad_x = max(48.0, span_w * float(padding_fraction))
+                pad_y = max(48.0, span_h * float(padding_fraction))
+                cx0 = max(0, int(math.floor(bx0 - pad_x)))
+                cy0 = max(0, int(math.floor(by0 - pad_y)))
+                cx1 = min(W, int(math.ceil(bx1 + pad_x)))
+                cy1 = min(H, int(math.ceil(by1 + pad_y)))
+                cw, ch = cx1 - cx0, cy1 - cy0
+                if cw < 16 or ch < 16:
+                    continue
+                arr, valid = read_window(cx0, cy0, cw, ch)
+                if not np.any(valid):
+                    continue
+                rgb = _to_rgb_uint8(arr, valid, value_range=value_range, channel_first=(info.kind == "raster"))
+                out_p = out_dir / f"{'fp2x' if as_hard_negative_2x else 'neg1x'}_{idx:04d}_{batch_id}.png"
+                Image.fromarray(rgb).save(out_p, format="PNG", optimize=True)
+                saved_files.append(str(out_p))
+
+    if not saved_files:
+        raise ValueError("No valid raster pixels were found inside the imported GeoJSON polygons.")
+
+    reg = neg_store.add_folder(str(out_dir), category)
+    return {
+        "status": "imported",
+        "matched_polygons": len(px_polys),
+        "saved_count": len(saved_files),
+        "weight": "2.0x_hard_negative" if as_hard_negative_2x else "1.0x_negative",
+        "output_folder": str(out_dir),
+        "registered_source": reg,
+        "sources": neg_store.list_sources(refresh_counts=True),
+    }

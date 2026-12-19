@@ -82,8 +82,10 @@ def padded_crop_bounds(
 def _scale_channel(channel: Any) -> Any:
     import numpy as np
 
-    values = np.asarray(channel, dtype=np.float32)
-    finite = values[np.isfinite(values)]
+    mask = np.ma.getmaskarray(channel) if np.ma.isMaskedArray(channel) else None
+    values = np.asarray(np.ma.getdata(channel), dtype=np.float32)
+    valid = np.isfinite(values) if mask is None else (np.isfinite(values) & ~mask)
+    finite = values[valid]
     if finite.size == 0:
         return np.zeros(values.shape, dtype=np.uint8)
     low, high = np.percentile(finite, [2, 98])
@@ -91,7 +93,9 @@ def _scale_channel(channel: Any) -> Any:
         low, high = float(finite.min()), float(finite.max())
     if high <= low:
         return np.zeros(values.shape, dtype=np.uint8)
-    return np.clip((values - low) * (255.0 / (high - low)), 0, 255).astype(np.uint8)
+    out = np.zeros(values.shape, dtype=np.uint8)
+    out[valid] = np.clip((values[valid] - low) * (255.0 / (high - low)), 0, 255).astype(np.uint8)
+    return out
 
 
 def _read_tiff_crop(path: Path, polygon: list[list[float]]) -> tuple[Any, CropBounds]:
@@ -101,8 +105,34 @@ def _read_tiff_crop(path: Path, polygon: list[list[float]]) -> tuple[Any, CropBo
         from rasterio.enums import ColorInterp, Resampling
         from rasterio.windows import Window
         from PIL import Image
-    except ImportError as exc:
-        raise VLMReviewError("GeoTIFF VLM crops require the raster and image components (rasterio and Pillow).") from exc
+    except ImportError:
+        try:
+            import numpy as np
+            import tifffile
+            from PIL import Image
+            arr = tifffile.imread(str(path))
+            if arr.ndim == 2:
+                h_img, w_img = int(arr.shape[0]), int(arr.shape[1])
+                bounds = padded_crop_bounds(polygon, w_img, h_img)
+                sub = arr[bounds.top:bounds.bottom, bounds.left:bounds.right]
+                gray = _scale_channel(sub) if sub.dtype != np.uint8 else sub
+                im = Image.fromarray(np.repeat(gray[:, :, None], 3, axis=2), mode="RGB")
+            else:
+                if arr.ndim == 3 and arr.shape[0] in (1, 3, 4) and arr.shape[2] not in (1, 3, 4):
+                    arr = np.moveaxis(arr, 0, 2)
+                h_img, w_img = int(arr.shape[0]), int(arr.shape[1])
+                bounds = padded_crop_bounds(polygon, w_img, h_img)
+                sub = arr[bounds.top:bounds.bottom, bounds.left:bounds.right]
+                if sub.dtype == np.uint8 and sub.shape[2] >= 3:
+                    im = Image.fromarray(sub[:, :, :3].copy(), mode="RGB")
+                else:
+                    chs = [_scale_channel(sub[:, :, idx]) for idx in range(min(3, sub.shape[2]))]
+                    rgb = np.stack(chs[:3], axis=2) if len(chs) >= 3 else np.repeat(chs[0][:, :, None], 3, axis=2)
+                    im = Image.fromarray(rgb, mode="RGB")
+            im.thumbnail((MAX_CROP_DIMENSION, MAX_CROP_DIMENSION), Image.Resampling.LANCZOS)
+            return im, bounds
+        except Exception as exc:
+            raise VLMReviewError("GeoTIFF VLM crops require rasterio or tifffile + Pillow.") from exc
 
     with rasterio.open(path) as dataset:
         width, height = int(dataset.width), int(dataset.height)
@@ -111,18 +141,22 @@ def _read_tiff_crop(path: Path, polygon: list[list[float]]) -> tuple[Any, CropBo
         out_w, out_h = max(1, round(bounds.width * scale)), max(1, round(bounds.height * scale))
         window = Window(bounds.left, bounds.top, bounds.width, bounds.height)
         if dataset.count == 1:
-            band = dataset.read(1, window=window, out_shape=(out_h, out_w), resampling=Resampling.bilinear)
             try:
                 cmap = dataset.colormap(1)
             except (ValueError, KeyError):
                 cmap = None
+            resamp = Resampling.nearest if cmap else Resampling.bilinear
+            band = dataset.read(1, window=window, out_shape=(out_h, out_w), resampling=resamp, masked=True)
             if cmap:
                 lut = np.zeros((max(cmap) + 1, 4), dtype=np.uint8)
                 for key, rgba in cmap.items():
                     if 0 <= int(key) < len(lut):
                         lut[int(key)] = [int(v) for v in rgba]
-                indexes = np.clip(band.astype(np.int64), 0, len(lut) - 1)
-                rgb = lut[indexes][:, :, :3]
+                raw_band = np.asarray(np.ma.getdata(band))
+                indexes = np.clip(raw_band.astype(np.int64), 0, len(lut) - 1)
+                rgb = lut[indexes][:, :, :3].copy()
+                if np.ma.isMaskedArray(band):
+                    rgb[np.ma.getmaskarray(band)] = 0
             else:
                 gray = _scale_channel(band)
                 rgb = np.repeat(gray[:, :, None], 3, axis=2)
@@ -134,17 +168,19 @@ def _read_tiff_crop(path: Path, polygon: list[list[float]]) -> tuple[Any, CropBo
                 selected = list(range(1, min(dataset.count, 3) + 1))
             if len(selected) == 1:
                 band = dataset.read(selected[0], window=window, out_shape=(out_h, out_w),
-                                    resampling=Resampling.bilinear)
+                                    resampling=Resampling.bilinear, masked=True)
                 gray = _scale_channel(band)
                 rgb = np.repeat(gray[:, :, None], 3, axis=2)
             else:
                 bands = dataset.read(selected[:3], window=window,
                                      out_shape=(len(selected[:3]), out_h, out_w),
-                                     resampling=Resampling.bilinear)
+                                     resampling=Resampling.bilinear, masked=True)
                 if len(selected) >= 3 and all(dataset.dtypes[index - 1] == "uint8" for index in selected[:3]):
-                    rgb = np.moveaxis(bands, 0, 2).astype(np.uint8)
+                    rgb = np.moveaxis(np.asarray(np.ma.getdata(bands)), 0, 2).astype(np.uint8).copy()
+                    if np.ma.isMaskedArray(bands):
+                        rgb[np.all(np.ma.getmaskarray(bands), axis=0)] = 0
                 else:
-                    channels = [_scale_channel(channel) for channel in bands]
+                    channels = [_scale_channel(bands[idx]) for idx in range(bands.shape[0])]
                     rgb = np.stack([channels[0], channels[1], channels[2]], axis=2) if len(channels) >= 3 else np.repeat(channels[0][:, :, None], 3, axis=2)
         return Image.fromarray(rgb, mode="RGB"), bounds
 
@@ -163,13 +199,28 @@ def encode_crop_jpeg_bytes(path: str | Path, geometry: dict[str, Any]) -> tuple[
         raise VLMReviewError("Detection source geometry does not contain a polygon.")
     if source.suffix.casefold() in {".tif", ".tiff", ".btf"}:
         image, bounds = _read_tiff_crop(source, polygon)
+    elif source.suffix.casefold() in {".fff", ".seq"}:
+        from .flir_radiometry import render_flir_raw_visual_uint8
+        gray_u8 = render_flir_raw_visual_uint8(source)
+        if gray_u8 is None:
+            raise VLMReviewError(f"Could not decode FLIR raw frame crop: {source.name}")
+        bounds = padded_crop_bounds(polygon, int(gray_u8.shape[1]), int(gray_u8.shape[0]))
+        cropped_u8 = gray_u8[bounds.top:bounds.bottom, bounds.left:bounds.right]
+        image = Image.fromarray(cropped_u8, mode="L").convert("RGB")
+        image.thumbnail((MAX_CROP_DIMENSION, MAX_CROP_DIMENSION), Image.Resampling.LANCZOS)
     else:
         try:
             with Image.open(source) as original:
                 bounds = padded_crop_bounds(polygon, original.width, original.height)
                 image = original.crop((bounds.left, bounds.top, bounds.right, bounds.bottom))
-                image.thumbnail((MAX_CROP_DIMENSION, MAX_CROP_DIMENSION), Image.Resampling.LANCZOS)
-                image = image.convert("RGB")
+                if image.mode in {"I", "F"} or image.mode.startswith("I;16"):
+                    import numpy as np
+                    scaled = _scale_channel(np.asarray(image, dtype=np.float32))
+                    image = Image.fromarray(scaled, mode="L").convert("RGB")
+                    image.thumbnail((MAX_CROP_DIMENSION, MAX_CROP_DIMENSION), Image.Resampling.LANCZOS)
+                else:
+                    image.thumbnail((MAX_CROP_DIMENSION, MAX_CROP_DIMENSION), Image.Resampling.LANCZOS)
+                    image = image.convert("RGB")
         except (OSError, ValueError, Image.DecompressionBombError) as exc:
             raise VLMReviewError(f"Could not read a selected detection crop: {exc}") from exc
     output = BytesIO()
@@ -194,10 +245,26 @@ def _parse_json_response(raw: str) -> dict[str, Any]:
     value = str(raw or "").strip()
     if value.startswith("```"):
         value = value.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
+    parsed: Any = None
     try:
         parsed = json.loads(value)
     except json.JSONDecodeError as exc:
-        raise VLMReviewError("VLM returned an invalid structured review response.") from exc
+        fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", value, flags=re.DOTALL | re.IGNORECASE)
+        candidate = fenced.group(1).strip() if fenced else ""
+        if candidate:
+            try:
+                parsed = json.loads(candidate)
+            except json.JSONDecodeError:
+                parsed = None
+        if parsed is None:
+            brace_pos = value.find("{")
+            if brace_pos >= 0:
+                try:
+                    parsed, _ = json.JSONDecoder().raw_decode(value[brace_pos:])
+                except json.JSONDecodeError:
+                    parsed = None
+        if parsed is None:
+            raise VLMReviewError("VLM returned an invalid structured review response.") from exc
     if not isinstance(parsed, dict) or not isinstance(parsed.get("items"), list):
         raise VLMReviewError("VLM response must contain an items array.")
     return parsed
@@ -211,6 +278,9 @@ def analyze_detection_patterns(
     class_taxonomy: list[dict[str, Any]],
     provider: Callable[..., dict[str, Any]] | None = None,
     pattern_memory: dict[str, Any] | None = None,
+    app_home: str | Path | None = None,
+    project_id: str | None = None,
+    module_type: str | None = None,
 ) -> dict[str, Any]:
     """Compare up to 100 selected detections against an optional saved site pattern."""
     from .ai_provider import chat as default_chat
@@ -242,7 +312,20 @@ def analyze_detection_patterns(
         if not detection_id or detection_id in crop_metadata:
             raise VLMReviewError("Selected detections must have unique IDs.")
         geometry = item.get("geometry") if isinstance(item.get("geometry"), dict) else {}
-        data_uri, bounds = _encode_crop(item.get("asset_path") or "", geometry)
+        raw_markers = item.get("raw_image_markers") if isinstance(item.get("raw_image_markers"), list) else None
+        if raw_markers:
+            import base64 as _b64
+            jpg_bytes, bounds = encode_crop_jpeg_bytes(item.get("asset_path") or "", geometry)
+            try:
+                from .vlm_service import build_multiview_vlm_composite_jpeg
+                merged_jpg = build_multiview_vlm_composite_jpeg(jpg_bytes, raw_markers)
+                if merged_jpg:
+                    jpg_bytes = merged_jpg
+            except Exception:
+                pass
+            data_uri = "data:image/jpeg;base64," + _b64.b64encode(jpg_bytes).decode("ascii")
+        else:
+            data_uri, bounds = _encode_crop(item.get("asset_path") or "", geometry)
         try:
             current_index = int(item.get("class_index", item.get("model_index", -1)))
             current_confidence = float(item.get("confidence") or 0.0)
@@ -250,10 +333,26 @@ def analyze_detection_patterns(
             raise VLMReviewError("Selected detection metadata contains an invalid class or confidence.") from exc
         if not math.isfinite(current_confidence):
             current_confidence = 0.0
+        def _opt_float(val: Any) -> float | None:
+            if val is None or isinstance(val, bool):
+                return None
+            try:
+                fv = float(val)
+                return fv if math.isfinite(fv) else None
+            except (TypeError, ValueError):
+                return None
+
         crop_metadata[detection_id] = {
             "current_class_index": current_index,
             "current_class_name": str(item.get("class_name") or ""),
             "current_confidence": min(1.0, max(0.0, current_confidence)),
+            "review_status": str(item.get("review_status") or "needs_review"),
+            "t_max_c": _opt_float(item.get("t_max_c")),
+            "t_min_c": _opt_float(item.get("t_min_c")),
+            "t_ref_c": _opt_float(item.get("t_ref_c")),
+            "delta_t_c": _opt_float(item.get("delta_t_c")),
+            "consensus_frame_count": max(1, int(item.get("consensus_frame_count") or 1)),
+            "notes": str(item.get("notes") or "").strip()[:240],
             "crop_bounds": [bounds.left, bounds.top, bounds.right, bounds.bottom],
         }
         prepared.append((detection_id, data_uri))
@@ -286,8 +385,31 @@ def analyze_detection_patterns(
                    + str(reference_memory.get("description")) + ". If a target class is recorded, use that "
                    "canonical target class only when the crop visibly matches the reference pattern. "
                    if reference_memory else "")
+                + (lambda _cls_list, _dt_list: (
+                    "\nRetrieved IEC TS 62446-3 & Site RAG Triage Rules:\n" + "\n".join(
+                        f"- [{r.get('standard')}] {r.get('title')}: {r.get('guidance')}"
+                        for r in __import__("thermoai.hybrid_pipeline", fromlist=["HybridRAGStore"])
+                        .HybridRAGStore(
+                            Path(app_home)
+                            if app_home
+                            else Path(os.environ.get("SOLARPV_HOME") or os.environ.get("SOLARPV_APP_HOME") or (Path.home() / ".solarpv"))
+                        )
+                        .retrieve_context(
+                            project_id=str(project_id or "default"),
+                            query=prompt,
+                            class_names=_cls_list,
+                            delta_t_values=_dt_list,
+                            module_type=module_type,
+                            top_k=5,
+                        )
+                    )
+                ))(
+                    [crop_metadata[did]["current_class_name"] for did, _ in batch],
+                    [crop_metadata[did]["delta_t_c"] for did, _ in batch if crop_metadata[did]["delta_t_c"] is not None],
+                )
                 + f"\nOperator instruction: {prompt}\nInference job: {job_id}"
-                f"\nCanonical issue taxonomy: {json.dumps(class_taxonomy, ensure_ascii=False)}"
+                + (f"\nSite PV module technology: {module_type}" if module_type else "")
+                + f"\nCanonical issue taxonomy: {json.dumps(class_taxonomy, ensure_ascii=False)}"
             ),
         }]
         for ref_index, example in enumerate(reference_examples, start=1):
@@ -298,9 +420,18 @@ def analyze_detection_patterns(
             content.append({"type": "image_url", "image_url": {"url": str(example["image_url"])}})
         for detection_id, data_uri in batch:
             current = crop_metadata[detection_id]
+            therm_parts = [f"status: {current['review_status']}", f"triangulated_frames: {current['consensus_frame_count']}"]
+            if current["t_max_c"] is not None:
+                therm_parts.append(f"T_max: {current['t_max_c']:.1f}C")
+            if current["t_min_c"] is not None:
+                therm_parts.append(f"T_peer_min: {current['t_min_c']:.1f}C")
+            if current["delta_t_c"] is not None:
+                therm_parts.append(f"Delta_T: {current['delta_t_c']:.1f}C")
+            if current["notes"]:
+                therm_parts.append(f"notes: {current['notes']}")
             content.append({"type": "text", "text": (
                 f"Detection ID: {detection_id}; current class: {current['current_class_name']}; "
-                f"YOLO confidence: {current['current_confidence']:.4f}. Crop follows."
+                f"YOLO confidence: {current['current_confidence']:.4f}; " + "; ".join(therm_parts) + ". Crop follows."
             )})
             content.append({"type": "image_url", "image_url": {"url": data_uri}})
         response = caller(
@@ -419,6 +550,13 @@ class VLMReviewLedger:
             except OSError:
                 pass
 
+    @staticmethod
+    def _canonical_conversation_id(conversation_id: str) -> str:
+        try:
+            return str(uuid.UUID(str(conversation_id).strip()))
+        except (TypeError, ValueError, AttributeError) as exc:
+            raise VLMReviewError("A saved Co-Pilot conversation UUID is required for VLM proposals.") from exc
+
     @contextmanager
     def _connect(self):
         if is_link_or_reparse_point(self.path) or (self.path.exists() and not is_regular_nonsymlink_file(self.path)):
@@ -426,6 +564,7 @@ class VLMReviewLedger:
         conn = sqlite3.connect(self.path, timeout=10.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout=10000")
+        conn.execute("PRAGMA foreign_keys=ON")
         try:
             yield conn
             if conn.in_transaction:
@@ -438,8 +577,7 @@ class VLMReviewLedger:
             conn.close()
 
     def create(self, *, conversation_id: str, job_id: str, changes: list[dict[str, Any]]) -> str | None:
-        if not re.fullmatch(r"[0-9a-f-]{36}", str(conversation_id), flags=re.IGNORECASE):
-            raise VLMReviewError("A saved Co-Pilot conversation is required for VLM proposals.")
+        canonical_conv = self._canonical_conversation_id(conversation_id)
         if not job_id or not isinstance(changes, list) or not changes:
             return None
         clean: dict[str, int] = {}
@@ -466,7 +604,7 @@ class VLMReviewLedger:
             conn.execute("DELETE FROM proposals WHERE expires_at<=?", (now.isoformat(timespec="seconds"),))
             conn.execute(
                 "INSERT INTO proposals(proposal_id,conversation_id,job_id,changes_json,created_at,expires_at) VALUES(?,?,?,?,?,?)",
-                (proposal_id, str(conversation_id), str(job_id),
+                (proposal_id, canonical_conv, str(job_id),
                  json.dumps(clean, sort_keys=True, separators=(",", ":")),
                  now.isoformat(timespec="seconds"),
                  (now + timedelta(seconds=self.ttl_seconds)).isoformat(timespec="seconds")),
@@ -620,16 +758,32 @@ class VLMReviewLedger:
             } for item in examples],
         }
 
+    def delete_pattern(self, project_id: str, pattern_id: str) -> bool:
+        """Delete one project-scoped visual pattern and cascade-remove its reference crops."""
+        clean_project = str(project_id or "").strip()
+        clean_pattern = str(pattern_id or "").strip()
+        if not clean_project or not re.fullmatch(r"[0-9a-f]{32}", clean_pattern):
+            raise VLMReviewError("Invalid project or visual pattern identifier.")
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("DELETE FROM visual_pattern_examples WHERE pattern_id IN (SELECT pattern_id FROM visual_patterns WHERE project_id=? AND pattern_id=?)", (clean_project, clean_pattern))
+            cur = conn.execute(
+                "DELETE FROM visual_patterns WHERE project_id=? AND pattern_id=?",
+                (clean_project, clean_pattern),
+            )
+            return cur.rowcount > 0
+
     def validate(self, proposal_id: str, *, conversation_id: str, job_id: str,
                  changes: list[dict[str, Any]], consume: bool = False) -> None:
+        canonical_conv = self._canonical_conversation_id(conversation_id)
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         with self._connect() as conn:
             if consume:
                 conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                "SELECT * FROM proposals WHERE proposal_id=? AND conversation_id=? AND job_id=? "
+                "SELECT * FROM proposals WHERE proposal_id=? AND lower(conversation_id)=? AND job_id=? "
                 "AND expires_at>? AND consumed_at IS NULL",
-                (str(proposal_id), str(conversation_id), str(job_id), now),
+                (str(proposal_id), canonical_conv, str(job_id), now),
             ).fetchone()
             if row is None:
                 raise VLMReviewError("The VLM proposal is missing, expired, already used, or belongs to another conversation/job.")
@@ -652,3 +806,13 @@ class VLMReviewLedger:
             if consume:
                 conn.execute("UPDATE proposals SET consumed_at=? WHERE proposal_id=? AND consumed_at IS NULL",
                              (now, str(proposal_id)))
+
+    def release_consumed(self, proposal_id: str, *, conversation_id: str, job_id: str) -> None:
+        """Restore a claimed proposal if the downstream detection database commit fails."""
+        canonical_conv = self._canonical_conversation_id(conversation_id)
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "UPDATE proposals SET consumed_at=NULL WHERE proposal_id=? AND lower(conversation_id)=? AND job_id=?",
+                (str(proposal_id), canonical_conv, str(job_id)),
+            )

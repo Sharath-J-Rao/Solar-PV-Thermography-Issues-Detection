@@ -1,0 +1,72 @@
+"""HTTP endpoints for inspecting, previewing, deleting, and clearing harvested training feedback from the UI."""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from fastapi import APIRouter, HTTPException, Query
+from fastapi.responses import FileResponse
+
+from ..feedback_manager import (
+    clear_harvested_feedback,
+    delete_single_feedback_item,
+    list_harvested_feedback,
+    resolve_feedback_item_image,
+)
+
+
+def build_feedback_router(*, store: Any, app_home: Path) -> APIRouter:
+    router = APIRouter(tags=["reviewed_feedback"])
+
+    def _pid(project_id: str | None) -> str:
+        if project_id and str(project_id).strip():
+            return str(project_id).strip()
+        return str((store.ensure_default_project() or {}).get("id") or "default")
+
+    @router.get("/api/v1/train/feedback")
+    def get_harvested_feedback(
+        project_id: str | None = Query(default=None, max_length=128),
+        bucket: str | None = Query(default=None, max_length=40),
+        limit: int = Query(default=300, ge=1, le=1000),
+    ) -> dict[str, Any]:
+        try:
+            return list_harvested_feedback(app_home=app_home, project_id=_pid(project_id), bucket=bucket, limit=limit)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.get("/api/v1/train/feedback/crop", response_model=None)
+    def get_harvested_feedback_crop(
+        bucket: str = Query(..., max_length=40),
+        item_id: str = Query(..., max_length=260),
+        project_id: str | None = Query(default=None, max_length=128),
+    ) -> Any:
+        try:
+            img_path = resolve_feedback_item_image(app_home=app_home, project_id=_pid(project_id), bucket=bucket, item_id=item_id)
+            return FileResponse(img_path, media_type="image/png")
+        except Exception as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.delete("/api/v1/train/feedback/item")
+    def delete_harvested_feedback_item(
+        bucket: str = Query(..., max_length=40),
+        item_id: str = Query(..., max_length=260),
+        project_id: str | None = Query(default=None, max_length=128),
+    ) -> dict[str, Any]:
+        pid = _pid(project_id)
+        try:
+            deleted = delete_single_feedback_item(app_home=app_home, project_id=pid, bucket=bucket, item_id=item_id)
+            summary = list_harvested_feedback(app_home=app_home, project_id=pid, limit=300)
+            return {"deleted": deleted, "counts": summary["counts"]}
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.post("/api/v1/train/feedback/clear")
+    def clear_harvested_feedback_endpoint(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        body = payload or {}
+        pid = _pid(body.get("project_id"))
+        try:
+            return clear_harvested_feedback(app_home=app_home, project_id=pid, target=str(body.get("target") or "all"))
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    return router

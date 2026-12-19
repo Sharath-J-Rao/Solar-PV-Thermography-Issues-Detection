@@ -204,11 +204,16 @@ class OBBDetection:
     stitch_method: str | None = None
     # Optional radiometric measurements extracted from calibrated raw frames.
     t_max_c: float | None = None
+    t_min_c: float | None = None
+    t_mean_c: float | None = None
     t_hot_statistic_c: float | None = None
     t_ref_c: float | None = None
     delta_t_c: float | None = None
     measurement_state: str | None = None
     measurement_quality: str | None = None
+    # Spatially nearest 2 raw images and inverse-homography pixel markers.
+    nearest_raw_images: tuple[str, ...] = ()
+    raw_image_markers: tuple[dict[str, Any], ...] = ()
 
     def __post_init__(self) -> None:
         """Reject class IDs outside the canonical model taxonomy at the boundary.
@@ -257,13 +262,70 @@ def pose_view_weight(
         return None
 
 
+SPANNING_STRING_CLASS_INDICES: frozenset[int] = frozenset({5, 6, 33})
+SUB_STRING_THERMAL_CLASS_INDICES: frozenset[int] = frozenset({
+    2, 3, 4, 18,
+})
+
+
+def suppress_subdefects_inside_spanning_strings(
+    detections: Iterable[OBBDetection],
+    *,
+    containment_threshold: float = 0.65,
+    min_area_ratio: float = 1.35,
+) -> list[OBBDetection]:
+    """Suppress redundant single-module/hotspot boxes contained inside an active String Hot / CB Offline.
+
+    Preserves the spanning string/combiner detection even when a nested Module Hot or Hotspot
+    had a higher raw confidence score.
+    """
+    items = list(detections)
+    if len(items) < 2:
+        return items
+    has_spanning = any(int(d.class_index) in SPANNING_STRING_CLASS_INDICES for d in items)
+    if not has_spanning:
+        return items
+    polygons = [_valid_polygon(d.polygon) for d in items]
+    spanning_indices = [
+        i for i, d in enumerate(items)
+        if int(d.class_index) in SPANNING_STRING_CLASS_INDICES and polygons[i] is not None
+    ]
+    if not spanning_indices:
+        return items
+    span_polys = [polygons[i] for i in spanning_indices]
+    tree, id_map, wkb_map, tree_indices = _spatial_index(span_polys)
+    suppressed: set[int] = set()
+    for idx, det in enumerate(items):
+        if int(det.class_index) not in SUB_STRING_THERMAL_CLASS_INDICES:
+            continue
+        sub_poly = polygons[idx]
+        if sub_poly is None:
+            continue
+        sub_area = float(sub_poly.area)
+        if sub_area <= 0.0:
+            continue
+        hits = _spatial_candidates(tree, id_map, wkb_map, tree_indices, sub_poly, len(span_polys))
+        for h_pos in hits:
+            sp_poly = span_polys[h_pos]
+            if sp_poly is None or float(sp_poly.area) < min_area_ratio * sub_area:
+                continue
+            inter = float(sub_poly.intersection(sp_poly).area)
+            if (inter / sub_area) >= containment_threshold:
+                suppressed.add(idx)
+                break
+    if not suppressed:
+        return items
+    return [d for i, d in enumerate(items) if i not in suppressed]
+
+
 def deduplicate_detections(
     detections: Iterable[OBBDetection], *, iou_threshold: float = 0.5, class_aware: bool = True
 ) -> list[OBBDetection]:
     """Greedy polygon NMS with cached polygons and spatial candidate lookup."""
     if not 0 <= iou_threshold <= 1:
         raise OBBError("iou_threshold must be between 0 and 1")
-    items = list(detections)
+    raw_items = list(detections)
+    items = suppress_subdefects_inside_spanning_strings(raw_items) if not class_aware else raw_items
     for det in items:
         if not math.isfinite(det.confidence) or not 0 <= det.confidence <= 1:
             raise OBBError("Detection confidence must be in [0,1]")
@@ -271,7 +333,46 @@ def deduplicate_detections(
     if any(poly is None for poly in polygons):
         raise OBBError("Detection polygon must be valid and have positive area")
     tree, identity_map, wkb_map, tree_indices = _spatial_index(polygons)
-    order = sorted(range(len(items)), key=lambda index: (-items[index].confidence, index))
+    multi_module_or_container_classes = {0, 5, 6, 10, 12, 13, 14, 15, 20, 29, 33, 34}
+    umbrella_suppressed: set[int] = set()
+    if len(items) >= 3:
+        for idx_u, det_u in enumerate(items):
+            if int(det_u.class_index) in multi_module_or_container_classes:
+                continue
+            poly_u = polygons[idx_u]
+            if poly_u is None:
+                continue
+            area_u = float(poly_u.area)
+            nearby_u = _spatial_candidates(tree, identity_map, wkb_map, tree_indices, poly_u, len(items))
+            contained_children: list[Polygon] = []
+            for idx_c in sorted(nearby_u):
+                if idx_c == idx_u:
+                    continue
+                det_c = items[idx_c]
+                if int(det_c.class_index) in multi_module_or_container_classes:
+                    continue
+                if class_aware and det_c.class_index != det_u.class_index:
+                    continue
+                poly_c = polygons[idx_c]
+                if poly_c is None:
+                    continue
+                area_c = float(poly_c.area)
+                if area_c <= 0.0 or area_u < 1.45 * area_c:
+                    continue
+                if (float(poly_u.intersection(poly_c).area) / area_c) >= 0.55:
+                    if all(
+                        _polygon_iou_cached(poly_c, prev_p) < 0.18
+                        and (float(poly_c.intersection(prev_p).area) / max(1e-9, min(area_c, float(prev_p.area)))) < 0.20
+                        for prev_p in contained_children
+                    ):
+                        contained_children.append(poly_c)
+                        if len(contained_children) >= 2:
+                            umbrella_suppressed.add(idx_u)
+                            break
+    order = [
+        idx for idx in sorted(range(len(items)), key=lambda index: (-items[index].confidence, index))
+        if idx not in umbrella_suppressed
+    ]
     kept_indices: list[int] = []
     kept_index_set: set[int] = set()
     for candidate_index in order:
@@ -311,6 +412,8 @@ def deduplicate_tile_detections(
     intersecting bounds. Invalid model polygons are logged and skipped instead
     of aborting the complete orthomosaic run.
     """
+    if class_agnostic:
+        detections = suppress_subdefects_inside_spanning_strings(detections)
     if not 0.0 <= iou_threshold <= 1.0:
         raise OBBError("iou_threshold must be in [0,1]")
     if not math.isfinite(center_distance_ratio) or center_distance_ratio < 0:
@@ -357,7 +460,45 @@ def deduplicate_tile_detections(
             weight = 1.0
         return (-float(detection.confidence) * float(weight), index)
 
-    order = sorted(range(len(valid_items)), key=priority)
+    multi_module_or_container_classes = {0, 5, 6, 10, 12, 13, 14, 15, 20, 29, 33, 34}
+    umbrella_suppressed: set[int] = set()
+    if len(valid_items) >= 3:
+        for idx_u, det_u in enumerate(valid_items):
+            if int(det_u.class_index) in multi_module_or_container_classes:
+                continue
+            poly_u = polygons[idx_u]
+            if poly_u is None:
+                continue
+            area_u = float(poly_u.area)
+            nearby_u = _spatial_candidates(tree, identity_map, wkb_map, tree_indices, poly_u, len(valid_items))
+            contained_children: list[Polygon] = []
+            for idx_c in sorted(nearby_u):
+                if idx_c == idx_u:
+                    continue
+                det_c = valid_items[idx_c]
+                if int(det_c.class_index) in multi_module_or_container_classes:
+                    continue
+                if not class_agnostic and det_c.class_index != det_u.class_index:
+                    continue
+                poly_c = polygons[idx_c]
+                if poly_c is None:
+                    continue
+                area_c = float(poly_c.area)
+                if area_c <= 0.0 or area_u < 1.45 * area_c:
+                    continue
+                inter_uc = float(poly_u.intersection(poly_c).area)
+                if (inter_uc / area_c) >= 0.55:
+                    if all(
+                        _polygon_iou_cached(poly_c, prev_p) < 0.18
+                        and (float(poly_c.intersection(prev_p).area) / max(1e-9, min(area_c, float(prev_p.area)))) < 0.20
+                        for prev_p in contained_children
+                    ):
+                        contained_children.append(poly_c)
+                        if len(contained_children) >= 2:
+                            umbrella_suppressed.add(idx_u)
+                            break
+
+    order = [idx for idx in sorted(range(len(valid_items)), key=priority) if idx not in umbrella_suppressed]
     kept: list[OBBDetection] = []
     kept_polygons: list[Polygon] = []
     kept_metadata: list[tuple[float, float, float]] = []
@@ -378,38 +519,49 @@ def deduplicate_tile_detections(
             for index in nearby
             if index in kept_position_by_source_index
         )
+        # Exempt layout containers {0,12,13,34} AND multi-module spanning defects {5,6,10,20,33}
+        # so a single Hotspot or Module Hot inside a String Hot / Combiner Box Offline does not suppress the string!
+        layout_container_classes = {0, 5, 6, 10, 12, 13, 20, 33, 34}
         for kept_position in candidate_kept_positions:
             other = kept[kept_position]
+            other_poly = kept_polygons[kept_position]
+            overlap_iou = _polygon_iou_cached(candidate_poly, other_poly)
+            intersection = float(candidate_poly.intersection(other_poly).area)
+            cand_area = float(candidate_poly.area)
+            other_area = float(other_poly.area)
+            smaller_area = min(cand_area, other_area)
+            larger_area = max(cand_area, other_area)
+            containment_ratio = intersection / smaller_area if smaller_area > 0 else 0.0
+            area_ratio = larger_area / smaller_area if smaller_area > 0 else float("inf")
             if candidate.class_index != other.class_index:
                 if not class_agnostic:
                     continue
-                # Cross-class suppression uses IoU only, never containment or
-                # evidence merging: distinct defect classes must not vote together.
-                if _polygon_iou_cached(candidate_poly, kept_polygons[kept_position]) > iou_threshold:
+                # Suppress cross-class overlaps and sub-module boxes contained inside a full-module
+                # detection, without letting large table/string layout containers swallow single panels
+                # and without merging cross-class frame aliases below.
+                is_layout_pair = (
+                    int(candidate.class_index) in layout_container_classes
+                    or int(other.class_index) in layout_container_classes
+                )
+                if overlap_iou > iou_threshold or (
+                    not is_layout_pair and containment_ratio >= 0.65 and area_ratio <= 4.5
+                ):
                     duplicate_position = kept_position
                     break
                 continue
-            other_poly = kept_polygons[kept_position]
-            overlap_iou = _polygon_iou_cached(candidate_poly, other_poly)
-            same_source = bool(candidate.source_id and candidate.source_id == other.source_id)
+            same_source = (candidate.source_id == other.source_id)
 
-            # End-to-end / one-to-one detector heads can still emit duplicate
-            # query slots inside one tile. Apply a stricter, local safety pass
-            # rather than assuming the source tile already performed NMS.
+            # End-to-end / one-to-one detector heads can emit multiple overlapping or
+            # nested query slots on the same module within a single tile or full frame.
             if same_source:
-                # YOLO one-to-one heads may still emit duplicate query slots
-                # inside the same tile; retain a high-IoU local safety pass.
-                is_duplicate = overlap_iou >= 0.80
+                is_duplicate = overlap_iou >= max(0.45, iou_threshold) or containment_ratio >= 0.65
             else:
                 # Use intersection-over-smaller-area before applying any IoU
-                # gate. This catches long string/table repeats even when a
-                # smaller prediction is mostly contained by a much larger one.
-                intersection = float(candidate_poly.intersection(other_poly).area)
-                smaller_area = min(float(candidate_poly.area), float(other_poly.area))
-                containment_ratio = intersection / smaller_area if smaller_area > 0 else 0.0
+                # gate. This catches long string/table repeats and clipped seam slivers
+                # even when a smaller prediction is contained inside a full module box.
                 ox, oy, other_scale = kept_metadata[kept_position]
                 close_centres = math.hypot(cx - ox, cy - oy) <= center_distance_ratio * min(scale, other_scale)
-                is_duplicate = containment_ratio >= 0.70 or (
+                is_duplicate = containment_ratio >= 0.65 or (
                     overlap_iou > iou_threshold and close_centres
                 )
 

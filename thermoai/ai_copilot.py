@@ -27,26 +27,26 @@ def _tool(name: str, description: str, properties: dict[str, Any], required: lis
     }}
 
 
-_SETTING_SECTIONS = list(FIELDS.keys())  # ["TRAINING", "DETECTION", "AI_COPILOT", "GENERAL", "PATHS", "UI"]
+_SETTING_SECTIONS = list(FIELDS.keys())  # ["TRAINING", "DETECTION", "AI_COPILOT", "VLM", "GENERAL", "PATHS", "UI"]
 
 TOOLS = [
     _tool("list_jobs", "List recent SolarPV training and inference jobs.", {}, []),
     _tool("get_job", "Get a job's status, progress and sanitized error details.",
           {"job_id": {"type": "string"}}, ["job_id"]),
     _tool("list_settings",
-          "Read all non-secret SolarPV settings, optionally filtered to one section (TRAINING, DETECTION, AI_COPILOT, GENERAL, PATHS, UI).",
-          {"section": {"type": "string", "description": "Optional section ID: TRAINING, DETECTION, AI_COPILOT, GENERAL, PATHS, or UI."}},
+          "Read all non-secret SolarPV settings, optionally filtered to one section (TRAINING, DETECTION, AI_COPILOT, VLM, GENERAL, PATHS, UI).",
+          {"section": {"type": "string", "description": "Optional section ID: TRAINING, DETECTION, AI_COPILOT, VLM, GENERAL, PATHS, or UI."}},
           []),
     _tool("get_setting",
-          "Read SolarPV settings by section (TRAINING, DETECTION, AI_COPILOT, GENERAL, PATHS, UI) and optional key. Omit key (or pass '*') to read every setting in that section.",
-          {"section": {"type": "string", "description": "Section ID: TRAINING, DETECTION, AI_COPILOT, GENERAL, PATHS, or UI."},
+          "Read SolarPV settings by section (TRAINING, DETECTION, AI_COPILOT, VLM, GENERAL, PATHS, UI) and optional key. Omit key (or pass '*') to read every setting in that section.",
+          {"section": {"type": "string", "description": "Section ID: TRAINING, DETECTION, AI_COPILOT, VLM, GENERAL, PATHS, or UI."},
            "key": {"type": "string", "description": "Optional setting key (e.g. Epochs, Batch, LR0, Variant, Conf, NMS_IOU). Omit to read the entire section."}},
           ["section"]),
     _tool("change_setting",
           "Change one validated SolarPV setting (cannot modify encrypted secrets); requires user approval.",
-          {"section": {"type": "string", "description": "Section ID: TRAINING, DETECTION, AI_COPILOT, GENERAL, PATHS, or UI."},
+          {"section": {"type": "string", "description": "Section ID: TRAINING, DETECTION, AI_COPILOT, VLM, GENERAL, PATHS, or UI."},
            "key": {"type": "string", "description": "Setting key within the section (e.g. Epochs, Batch, LR0, Conf, NMS_IOU)."},
-           "value": {"anyOf": [{"type": "string"}, {"type": "number"}, {"type": "integer"}, {"type": "boolean"}]}},
+           "value": {"type": ["string", "number", "integer", "boolean"], "description": "New value for the setting."}},
           ["section", "key", "value"]),
     _tool("start_make_data", "Create one training dataset from an orthomosaic and issue GeoJSON. Persists a background job; requires approval.",
           {"tif_path": {"type": "string", "maxLength": 4096},
@@ -76,7 +76,8 @@ TOOLS = [
           {"job_id": {"type": "string", "maxLength": 128},
            "mode": {"type": "string", "enum": ["orthomosaic_only", "orthomosaic_with_raw_fallback", "standalone_thermal_batch"]},
            "module_type": {"type": "string", "enum": ["crystalline_silicon", "thin_film", "mixed", "other"]},
-           "asset_path": {"type": "string"}, "raw_folder_path": {"type": "string"},
+           "asset_path": {"type": "string"}, "reflectance_map_path": {"type": "string"},
+           "raw_folder_path": {"type": "string"},
            "calibration_path": {"type": "string"}, "calibration_crs": {"type": "string"},
            "module_footprints_path": {"type": "string"},
            "conf": {"type": "number", "minimum": 0.01, "maximum": 1.0},
@@ -84,14 +85,20 @@ TOOLS = [
           ["job_id", "mode", "module_type"]),
     _tool("start_training", "Start training on a selected dataset; requires user approval. Omit dataset_parent to use the operator's current Train/Dataset page selection.",
           {"dataset_parent": {"type": "string"}, "epochs": {"type": "integer", "minimum": 1, "maximum": 2000},
-           "batch": {"type": "integer", "minimum": 1, "maximum": 512}}, []),
+           "batch": {"type": "integer", "minimum": 1, "maximum": 512},
+           "include_reviewed_missed_issues": {"type": "boolean"},
+           "technology_filter": {"type": "string", "enum": ["all", "crystalline_silicon", "thin_film"]}}, []),
     _tool("start_detection", "Run SolarPV detection on the current chat attachments or an explicit local path; requires approval. Omit weights_path, module_type, mode, thresholds and paths to use the operator's current Detect-page selections.",
           {"module_type": {"type": "string", "enum": ["crystalline_silicon", "thin_film", "mixed", "other"]},
            "mode": {"type": "string", "enum": ["orthomosaic_only", "orthomosaic_with_raw_fallback", "standalone_thermal_batch"]},
-           "asset_path": {"type": "string"}, "raw_folder_path": {"type": "string"},
+           "asset_path": {"type": "string"}, "reflectance_map_path": {"type": "string"},
+           "raw_folder_path": {"type": "string"},
            "weights_path": {"type": "string"},
            "conf": {"type": "number", "minimum": 0.01, "maximum": 1.0},
            "iou": {"type": "number", "minimum": 0.05, "maximum": 1.0},
+           "hybrid_missed_defect_pipeline": {"type": "boolean"},
+           "pass2_conf_floor": {"type": "number", "minimum": 0.05, "maximum": 0.45},
+           "pass2_min_delta_t_c": {"type": "number", "minimum": 0.5, "maximum": 25.0},
            "attachment_ids": {"type": "array", "items": {"type": "string"}}}, []),
     _tool("cancel_job", "Stop a running or queued SolarPV job safely; requires approval.",
           {"job_id": {"type": "string"}}, ["job_id"]),
@@ -99,17 +106,19 @@ TOOLS = [
           {"job_id": {"type": "string"}}, ["job_id"]),
     _tool("resume_job", "Resume a cooperatively paused training job at the next safe batch boundary; requires approval.",
           {"job_id": {"type": "string"}}, ["job_id"]),
-    _tool("list_detections", "List a stable, paginated page of detections in a completed inference job. Use next_cursor to inspect later pages; optionally filter by canonical model_index. Returns detection IDs and source-image pixel geometry metadata for selective VLM crop analysis.",
+    _tool("list_detections", "List a stable, paginated page of detections in a completed inference job. In VLM Review mode, defaults to review_status='needs_review' so only unreviewed flagged detections are queued (pass review_status='all' only when explicitly asked to re-audit confirmed/rejected items). Returns detection IDs, Delta-T/T_max metrics, triangulated frame counts, and review_status.",
           {"job_id": {"type": "string", "minLength": 1, "maxLength": 128},
            "limit": {"type": "integer", "minimum": 1, "maximum": 100},
            "cursor": {"type": "string", "maxLength": 4096},
-           "model_index": {"type": "integer", "minimum": 0, "maximum": 40}}, ["job_id"]),
+           "model_index": {"type": "integer", "minimum": 0, "maximum": 40},
+           "review_status": {"type": "string", "enum": ["needs_review", "confirmed", "rejected", "unclassified", "all"]}}, ["job_id"]),
     _tool("analyze_detection_patterns",
-          "Compare a user-described visual issue pattern across selected detections using VLM-only, 20%-padded thermal crops. Read-only; returns findings and safe class suggestions. Requires 1–100 detection IDs from one completed inference job; crops are processed in sequential batches of at most 16.",
+          "Compare a user-described visual issue pattern across selected detections using VLM-only, 20%-padded thermal crops + calibrated Delta-T & IEC TS 62446-3 RAG rules. Read-only; returns findings and safe class suggestions. Multi-detection batches automatically skip already confirmed/rejected items unless include_already_reviewed=true.",
           {"job_id": {"type": "string", "minLength": 1, "maxLength": 128},
            "detection_ids": {"type": "array", "minItems": 1, "maxItems": 100, "items": {"type": "string", "minLength": 1, "maxLength": 128}},
            "instruction": {"type": "string", "minLength": 1, "maxLength": 2000},
-           "pattern_id": {"type": "string", "minLength": 32, "maxLength": 32}},
+           "pattern_id": {"type": "string", "minLength": 32, "maxLength": 32},
+           "include_already_reviewed": {"type": "boolean"}},
           ["job_id", "detection_ids", "instruction"]),
     _tool("list_visual_patterns",
           "List saved, operator-approved visual reference patterns for the same SolarPV project/site. Use the current completed inference job ID to scope the project. These memories persist across orthomosaics belonging to the same project.",
@@ -166,7 +175,8 @@ TOOLS = [
            "notes": {"type": "string", "maxLength": 1000}}, ["job_id", "asset_path", "class_index", "polygon"]),
 ]
 
-READ_ONLY_TOOLS = {"list_jobs", "get_job", "list_settings", "get_setting", "list_detections", "analyze_detection_patterns", "list_visual_patterns"}
+TOOLS.append(_tool("audit_folder_labels_for_ground", "Inspect YOLO-OBB labels in a dataset folder (using VLM vision crops + thermal boundary checks) to flag any boxes covering bare ground or inter-row soil.", {"root": {"type": "string", "minLength": 1, "maxLength": 4096}, "max_images": {"type": "integer", "minimum": 1, "maximum": 120}}, ["root"]))
+READ_ONLY_TOOLS = {"audit_folder_labels_for_ground", "list_jobs", "get_job", "list_settings", "get_setting", "list_detections", "analyze_detection_patterns", "list_visual_patterns"}
 _PENDING: dict[str, tuple[float, str, dict[str, Any]]] = {}
 _PENDING_LOCK = threading.Lock()
 
@@ -180,6 +190,9 @@ _SECTION_ALIASES: dict[str, str] = {
     "ai": "AI_COPILOT",
     "copilot": "AI_COPILOT",
     "aicopilot": "AI_COPILOT",
+    "vlm": "VLM",
+    "vision": "VLM",
+    "vlmreview": "VLM",
     "general": "GENERAL",
     "tiling": "GENERAL",
     "tilingdefaults": "GENERAL",
@@ -491,9 +504,9 @@ def consume_pending_action(token: str, *, ledger: PendingActionLedger | None = N
 
 # --------------------------------------------------------------------------- UI context
 UI_CONTEXT_KEYS = (
-    "active_tab", "subtab", "vlm_sidebar", "weights_path", "module_type", "mode", "asset_path", "raw_folder_path",
+    "active_tab", "subtab", "vlm_sidebar", "weights_path", "module_type", "mode", "asset_path", "reflectance_map_path", "raw_folder_path",
     "calibration_path", "calibration_crs", "module_footprints_path", "conf", "iou",
-    "dataset_parent", "use_module_dimensions", "multiple_module_dimensions", "module_dimensions_json",
+    "dataset_parent", "include_reviewed_missed_issues", "technology_filter", "hybrid_missed_defect_pipeline", "use_module_dimensions", "multiple_module_dimensions", "module_dimensions_json",
     "selected_detection_id", "selected_class_name", "selected_confidence", "selected_review_status",
 )
 _MODULE_TYPES = {"crystalline_silicon", "thin_film", "mixed", "other"}
@@ -526,7 +539,7 @@ def describe_ui_context(context: dict[str, str]) -> str:
         return value.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1][:120]
 
     parts = []
-    for key in ("weights_path", "asset_path", "raw_folder_path", "calibration_path",
+    for key in ("weights_path", "asset_path", "reflectance_map_path", "raw_folder_path", "calibration_path",
                 "module_footprints_path", "dataset_parent"):
         if context.get(key):
             parts.append(f"{key.replace('_path', '')}: {name(context[key])}")
@@ -618,6 +631,12 @@ def apply_training_context(arguments: dict[str, Any], context: dict[str, str], u
         inherited.append("dataset_parent")
     if not str(args.get("dataset_parent") or "").strip():
         raise ValueError("No dataset folder selected. Choose one on the Train page or tell the Co-Pilot its path.")
+    if "include_reviewed_missed_issues" not in args and context.get("include_reviewed_missed_issues") in {"true", "false"}:
+        args["include_reviewed_missed_issues"] = context["include_reviewed_missed_issues"] == "true"
+        inherited.append("include_reviewed_missed_issues")
+    if not args.get("technology_filter") and context.get("technology_filter") in {"all", "crystalline_silicon", "thin_film"}:
+        args["technology_filter"] = context["technology_filter"]
+        inherited.append("technology_filter")
     if inherited:
         args["_inherited"] = inherited
     return args
@@ -646,7 +665,10 @@ def apply_detection_context(arguments: dict[str, Any], context: dict[str, str], 
     if not has_attachments:
         resolve("asset_path")
         resolve("raw_folder_path")
-    for key in ("calibration_path", "calibration_crs", "module_footprints_path"):
+    if "hybrid_missed_defect_pipeline" not in args and context.get("hybrid_missed_defect_pipeline") in {"true", "false"}:
+        args["hybrid_missed_defect_pipeline"] = context["hybrid_missed_defect_pipeline"] == "true"
+        inherited.append("hybrid_missed_defect_pipeline")
+    for key in ("reflectance_map_path", "calibration_path", "calibration_crs", "module_footprints_path"):
         if not has_attachments and context.get(key) and not args.get(key):
             args[key] = context[key]
             inherited.append(key)

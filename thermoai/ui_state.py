@@ -38,6 +38,9 @@ class UIStateStore:
         return len(key.encode("utf-8")) <= UIStateStore.MAX_KEY_BYTES
 
     def _read(self) -> dict[str, str]:
+        from .filesystem import is_link_or_reparse_point
+        if is_link_or_reparse_point(self.path):
+            raise UIStateError("Saved UI state cannot be a symbolic link or Windows reparse point")
         try:
             raw = self.path.read_text(encoding="utf-8")
         except FileNotFoundError:
@@ -95,10 +98,18 @@ class UIStateStore:
             encoded = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
             if len(encoded) > self.MAX_TOTAL_BYTES:
                 raise UIStateError("Saved UI state would exceed the 32 MiB storage limit")
+            from .filesystem import is_link_or_reparse_point
+            if is_link_or_reparse_point(self.path) or is_link_or_reparse_point(self.path.parent):
+                raise UIStateError("UI state destination cannot be a symbolic link or Windows reparse point")
             self.path.parent.mkdir(parents=True, exist_ok=True)
             temporary = self.path.with_name(f".{self.path.name}.{uuid.uuid4().hex}.tmp")
             try:
-                temporary.write_bytes(encoded)
+                with temporary.open("xb") as handle:
+                    handle.write(encoded)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                if is_link_or_reparse_point(self.path):
+                    raise UIStateError("UI state destination changed to a symbolic link before save")
                 os.replace(temporary, self.path)
             except OSError as exc:
                 raise UIStateError(f"Could not save UI state: {exc}") from exc

@@ -35,23 +35,82 @@ class InferenceError(RuntimeError):
 
 
 def registration_worker_count(image_count: int, requested: int | None = None) -> int:
-    """Return a safe bounded worker count for independent raw-frame registration.
-
-    The default is at most four threads. Operators can lower/raise it with
-    SOLARPV_REGISTRATION_WORKERS, but the value is always clamped to [1, 4].
-    """
+    """Return a safe bounded worker count (default 2, max 4) for raw-frame registration."""
     count = max(0, int(image_count))
     if count <= 1:
         return count
+    default_workers = 2
     if requested is None:
-        configured = os.environ.get("SOLARPV_REGISTRATION_WORKERS", "2")
+        configured = os.environ.get("SOLARPV_REGISTRATION_WORKERS", str(default_workers))
         try:
             requested = int(configured)
         except (TypeError, ValueError):
-            requested = 2
+            requested = default_workers
     if isinstance(requested, bool):
         requested = 1
     return min(count, 4, max(1, int(requested)))
+
+
+def project_ortho_box_to_nearest_raw_frames(
+    ortho_polygon: Any,
+    registered_frames: list[dict[str, Any]],
+    *,
+    preferred_image_names: set[str] | None = None,
+    top_k: int = 2,
+) -> tuple[tuple[str, ...], tuple[dict[str, Any], ...]]:
+    """Project an orthomosaic OBB back into the top_k nearest raw thermal images via H^-1."""
+    try:
+        import cv2
+    except Exception:
+        return (), ()
+    pts_ortho = np.asarray(ortho_polygon, dtype=np.float64).reshape(-1, 2)
+    if len(pts_ortho) < 3 or not np.isfinite(pts_ortho).all():
+        return (), ()
+    preferred = {str(n).casefold() for n in (preferred_image_names or set()) if n}
+    scored: list[tuple[int, int, float, dict[str, Any]]] = []
+    for frame in registered_frames:
+        H_raw_to_ortho = frame.get("homography")
+        w = int(frame.get("width") or 0)
+        h = int(frame.get("height") or 0)
+        img_path = str(frame.get("image") or frame.get("image_path") or frame.get("path") or "")
+        if not H_raw_to_ortho or w <= 0 or h <= 0 or not img_path:
+            continue
+        H = np.asarray(H_raw_to_ortho, dtype=np.float64)
+        if H.shape != (3, 3) or abs(float(np.linalg.det(H))) <= 1e-12:
+            continue
+        try:
+            H_inv = np.linalg.inv(H)
+            raw_pts = cv2.perspectiveTransform(
+                pts_ortho.reshape(1, -1, 2).astype(np.float32), H_inv
+            ).reshape(-1, 2)
+        except Exception:
+            continue
+        if not np.isfinite(raw_pts).all():
+            continue
+        rcx, rcy = float(raw_pts[:, 0].mean()), float(raw_pts[:, 1].mean())
+        inside = (0.0 <= rcx <= w) and (0.0 <= rcy <= h)
+        img_name = Path(img_path).name
+        is_pref = 0 if (inside and img_name.casefold() in preferred) else 1
+        in_rank = 0 if inside else 1
+        dist = float(np.hypot(rcx - (w * 0.5), rcy - (h * 0.5)))
+        scored.append((
+            is_pref,
+            in_rank,
+            dist,
+            {
+                "image_name": img_name,
+                "image_path": img_path,
+                "inside_frame": inside,
+                "marker_px": [round(rcx, 2), round(rcy, 2)],
+                "marker_norm": [round(rcx / w, 5), round(rcy / h, 5)],
+                "polygon_px": [[round(float(x), 2), round(float(y), 2)] for x, y in raw_pts],
+                "image_size": [w, h],
+            },
+        ))
+    scored.sort(key=lambda item: (item[0], item[1], item[2]))
+    chosen = tuple(item[3] for item in scored[:top_k])
+    paths = tuple(str(m["image_path"]) for m in chosen)
+    return paths, chosen
 
 
 MODULE_TYPE_EXCLUDED_CLASSES = MODULE_TYPE_EXCLUDED_CLASS_NAMES
@@ -79,6 +138,238 @@ def module_type_excluded_class_indices(module_type: str, class_map: Any) -> froz
     return frozenset(found.values())
 
 
+# Non-module layout containers, BOS equipment, and multi-module string/tracker/table anomalies
+# exempt from single-module minimum-size deletion (note: module_reverse_polarity [4] remains module-sized).
+_NON_MODULE_SIZED_CLASS_INDICES: frozenset[int] = frozenset({
+    0,   # table
+    5,   # string_failure (String Hot)
+    6,   # string_reverse_polarity (String Short Circuit)
+    10,  # tracker_malfunction (Tracker Malfunction)
+    12,  # modules
+    13,  # strings
+    14,  # combiner_boxes
+    15,  # inverter
+    20,  # table_disorientation (Table Disorientation)
+    29,  # homerun
+    33,  # combiner_box_offline (Combiner Box Offline)
+    34,  # train_boundary
+})
+
+# Multi-module classes that may span adjacent tiles before stitch_tile_spanning_detections().
+_MULTI_MODULE_SPANNING_CLASS_INDICES: frozenset[int] = frozenset({
+    5,   # string_failure
+    6,   # string_reverse_polarity
+    10,  # tracker_malfunction
+    20,  # table_disorientation
+    33,  # combiner_box_offline
+})
+
+
+def _pixel_to_local_metres_matrix(
+    transform: Any,
+    crs_value: Any,
+    width: int | None = None,
+    height: int | None = None,
+) -> np.ndarray | None:
+    """Build a 2x2 linear matrix mapping pixel coordinates to local ground metres."""
+    if transform is None or not crs_value:
+        return None
+    try:
+        import math
+        from pyproj import CRS, Geod
+
+        coeffs = tuple(transform)[:6]
+        a, b, c, d, e, f = (float(v) for v in coeffs)
+        crs = CRS.from_user_input(crs_value)
+        if crs.is_projected:
+            x_factor = float(crs.axis_info[0].unit_conversion_factor or 1.0)
+            y_factor = float(crs.axis_info[1].unit_conversion_factor or x_factor)
+            mat = np.array([[a * x_factor, b * x_factor], [d * y_factor, e * y_factor]], dtype=np.float64)
+        elif crs.is_geographic:
+            geod = crs.get_geod() or Geod(ellps="WGS84")
+            cx_px = float(width or 1000) * 0.5
+            cy_px = float(height or 1000) * 0.5
+            lon0 = a * cx_px + b * cy_px + c
+            lat0 = d * cx_px + e * cy_px + f
+            az_col, _, dist_col = geod.inv(lon0, lat0, lon0 + a, lat0 + d)
+            az_row, _, dist_row = geod.inv(lon0, lat0, lon0 + b, lat0 + e)
+            col_e = float(dist_col) * math.sin(math.radians(float(az_col)))
+            col_n = float(dist_col) * math.cos(math.radians(float(az_col)))
+            row_e = float(dist_row) * math.sin(math.radians(float(az_row)))
+            row_n = float(dist_row) * math.cos(math.radians(float(az_row)))
+            mat = np.array([[col_e, row_e], [col_n, row_n]], dtype=np.float64)
+        else:
+            return None
+        if not np.isfinite(mat).all() or abs(float(np.linalg.det(mat))) <= 1e-16:
+            return None
+        return mat
+    except Exception:
+        return None
+
+
+def _estimate_raw_image_gsd_m_per_px(
+    image_path: str | Path,
+    width: int | None = None,
+    height: int | None = None,
+) -> float | None:
+    """Estimate raw-frame ground sampling distance (m/px) when drone altitude + 35mm focal metadata exist."""
+    try:
+        import re
+        from PIL import Image
+
+        path = Path(image_path)
+        if not path.is_file():
+            return None
+        with Image.open(path) as img:
+            img_w = int(width or img.width or 0)
+            if img_w <= 0:
+                return None
+            exif = img.getexif()
+            focal_35mm: float | None = None
+            cam_model = ""
+            focal_mm: float | None = None
+            if exif:
+                cam_model = str(exif.get(272) or "").strip().upper()
+                raw_35 = exif.get(41989)
+                raw_fl = exif.get(37386)
+                try:
+                    exif_ifd = exif.get_ifd(0x8769)
+                    if exif_ifd:
+                        if raw_35 is None:
+                            raw_35 = exif_ifd.get(41989)
+                        if raw_fl is None:
+                            raw_fl = exif_ifd.get(37386)
+                except Exception:
+                    pass
+                if raw_35 is not None:
+                    focal_35mm = float(raw_35)
+                if raw_fl is not None:
+                    try:
+                        focal_mm = float(raw_fl[0]) / float(raw_fl[1]) if isinstance(raw_fl, tuple) and len(raw_fl) == 2 else float(raw_fl)
+                    except Exception:
+                        focal_mm = None
+            if (focal_35mm is None or focal_35mm <= 1.0):
+                # Thermal microbolometer fallback (12 um VOx 640px -> 7.68 mm sensor width; 17 um 640px -> 10.88 mm)
+                sensor_w_mm: float | None = 7.68 if img_w in (640, 1280) else None
+                if focal_mm is None or focal_mm <= 0.5:
+                    if any(tag in cam_model for tag in ("MAVIC2-ENTERPRISE-ADVANCED", "M3T", "M3TD", "M4T")):
+                        focal_mm, sensor_w_mm = 9.0, 7.68
+                    elif "M30T" in cam_model:
+                        focal_mm, sensor_w_mm = 9.1, 7.68
+                    elif "H20T" in cam_model or "H20N" in cam_model:
+                        focal_mm, sensor_w_mm = 13.5, 7.68
+                if focal_mm and focal_mm > 0.5 and sensor_w_mm and sensor_w_mm > 1.0:
+                    focal_35mm = (focal_mm * 36.0) / sensor_w_mm
+            xmp_blob = img.info.get("XML:com.adobe.xmp") or img.info.get("xmp")
+        if isinstance(xmp_blob, bytes):
+            xmp_text = xmp_blob.decode("utf-8", errors="ignore")
+        elif isinstance(xmp_blob, str):
+            xmp_text = xmp_blob
+        else:
+            with path.open("rb") as fh:
+                head_bytes = fh.read(96 * 1024)
+            xmp_text = head_bytes.decode("latin-1", errors="ignore")
+        alt_match = re.search(r'RelativeAltitude[=">\s]+([+-]?\d+(?:\.\d+)?)', xmp_text)
+        if not alt_match or focal_35mm is None or focal_35mm <= 1.0:
+            return None
+        rel_alt_m = float(alt_match.group(1))
+        if not (2.0 <= rel_alt_m <= 1500.0):
+            return None
+        gsd = (rel_alt_m * 36.0) / (focal_35mm * float(img_w))
+        return float(gsd) if (np.isfinite(gsd) and 0.002 <= gsd <= 1.0) else None
+    except Exception:
+        return None
+
+
+def filter_detections_by_module_dimensions(
+    detections: list[OBBDetection] | tuple[OBBDetection, ...],
+    module_dimensions: Sequence[dict[str, Any]],
+    *,
+    pixel_to_metres_matrix: np.ndarray | None = None,
+    gsd_m_per_px: float | None = None,
+    include_multi_module_classes: bool = True,
+    min_ratio: float = 0.60,
+) -> list[OBBDetection]:
+    """Delete detections physically smaller than the configured PV module dimensions."""
+    items = list(detections)
+    if not items or not module_dimensions:
+        return items
+    mat = pixel_to_metres_matrix
+    if mat is None:
+        if gsd_m_per_px is None or not np.isfinite(gsd_m_per_px) or float(gsd_m_per_px) <= 0:
+            return items
+        s = float(gsd_m_per_px)
+        mat = np.array([[s, 0.0], [0.0, s]], dtype=np.float64)
+
+    specs: list[tuple[float, float, float]] = []
+    for dim in module_dimensions:
+        try:
+            w_m = float(dim["width_m"])
+            h_m = float(dim["height_m"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if np.isfinite(w_m) and np.isfinite(h_m) and w_m > 0 and h_m > 0:
+            specs.append((max(w_m, h_m), min(w_m, h_m), w_m * h_m))
+    if not specs:
+        return items
+
+    import math
+    from shapely.geometry import Polygon
+
+    ratio = float(np.clip(float(min_ratio), 0.10, 1.0))
+    kept: list[OBBDetection] = []
+    for det in items:
+        cls_idx = int(det.class_index)
+        if cls_idx in _NON_MODULE_SIZED_CLASS_INDICES:
+            kept.append(det)
+            continue
+        if not include_multi_module_classes and cls_idx in _MULTI_MODULE_SPANNING_CLASS_INDICES:
+            kept.append(det)
+            continue
+        try:
+            pts_px = np.asarray(det.polygon, dtype=np.float64)
+            if pts_px.ndim != 2 or pts_px.shape[1] != 2 or len(pts_px) < 3:
+                continue
+            pts_m = pts_px @ mat.T
+            if not np.isfinite(pts_m).all():
+                continue
+            poly_m = Polygon(pts_m)
+            if not poly_m.is_valid:
+                poly_m = poly_m.buffer(0)
+            if poly_m.is_empty or poly_m.area <= 0:
+                continue
+            area_m2 = float(poly_m.area)
+            rect = poly_m.minimum_rotated_rectangle
+            if rect.geom_type != "Polygon" or rect.area <= 0:
+                continue
+            rcoords = list(rect.exterior.coords)[:-1]
+            edge_lengths = [
+                math.hypot(
+                    float(rcoords[(k + 1) % len(rcoords)][0] - rcoords[k][0]),
+                    float(rcoords[(k + 1) % len(rcoords)][1] - rcoords[k][1]),
+                )
+                for k in range(len(rcoords))
+            ]
+            edge_lengths = [el for el in edge_lengths if el > 1e-9]
+            if not edge_lengths:
+                continue
+            det_long_m = max(edge_lengths)
+            det_short_m = min(edge_lengths)
+        except Exception:
+            kept.append(det)
+            continue
+
+        meets_any_spec = any(
+            area_m2 >= (ratio * mod_area)
+            and det_short_m >= (ratio * mod_short)
+            and det_long_m >= (ratio * mod_long)
+            for mod_long, mod_short, mod_area in specs
+        )
+        if meets_any_spec:
+            kept.append(det)
+    return kept
+
+
 def filter_detections_for_module_type(detections: list[Any], class_map: Any,
                                       module_type: str) -> list[Any]:
     """Remove predictions that are not applicable to the selected PV module technology."""
@@ -86,6 +377,191 @@ def filter_detections_for_module_type(detections: list[Any], class_map: Any,
     if not excluded_indices:
         return list(detections)
     return [item for item in detections if int(getattr(item, "class_index", -1)) not in excluded_indices]
+
+def consolidate_detections_for_module_type(
+    detections: list[Any],
+    class_map: Any,
+    module_type: str,
+    *,
+    consolidate: bool = True,
+) -> list[Any]:
+    """Filter inapplicable classes and remap consolidated classes to hotspot (Poly) or cell_failure (Thin-Film)."""
+    filtered = filter_detections_for_module_type(detections, class_map, module_type)
+    if not consolidate or not filtered:
+        return filtered
+    from .module_types import resolve_technology_class_consolidation
+    norm_mod = normalize_module_type(module_type, allow_mixed=True)
+    if norm_mod not in {"crystalline_silicon", "thin_film"}:
+        return filtered
+    target_name, source_names = resolve_technology_class_consolidation(norm_mod)
+    if not target_name or not source_names:
+        return filtered
+    name_to_idx = {str(entry.get("name", "")): int(idx) for idx, entry in class_map.model_by_index.items()}
+    target_idx = name_to_idx.get(target_name)
+    if target_idx is None:
+        return filtered
+    source_indices = {name_to_idx[nm] for nm in source_names if nm in name_to_idx}
+    if not source_indices:
+        return filtered
+    remapped: list[Any] = []
+    for item in filtered:
+        c_idx = int(getattr(item, "class_index", -1))
+        if c_idx in source_indices and c_idx != target_idx:
+            remapped.append(replace(item, class_index=target_idx))
+        else:
+            remapped.append(item)
+    return remapped
+
+
+def split_or_trim_multi_module_boxes(
+    detections: list[OBBDetection] | tuple[OBBDetection, ...],
+    image_rgb: np.ndarray | None,
+) -> list[OBBDetection]:
+    """Split or trim single-module defect OBBs that bridge across a dark inter-module gap onto two PV modules.
+
+    Multi-module & layout classes (`string_failure`, `string_reverse_polarity`, `tracker_malfunction`,
+    `table_disorientation`, `combiner_box_offline`, `table`, `modules`, `strings`, `coldspot`, etc.)
+    are untouched.
+    """
+    items = list(detections)
+    if not items or image_rgb is None or image_rgb.ndim < 2 or image_rgb.size < 64:
+        return items
+    try:
+        import cv2
+    except Exception:
+        return items
+
+    skip_classes = {0, 5, 6, 10, 12, 13, 14, 15, 20, 27, 29, 33, 34}
+    ih, iw = int(image_rgb.shape[0]), int(image_rgb.shape[1])
+    if ih < 16 or iw < 16:
+        return items
+    luma = (
+        (0.299 * image_rgb[:, :, 0].astype(np.float32)
+         + 0.587 * image_rgb[:, :, 1].astype(np.float32)
+         + 0.114 * image_rgb[:, :, 2].astype(np.float32))
+        if image_rgb.ndim == 3 and image_rgb.shape[2] >= 3
+        else image_rgb.astype(np.float32)
+    )
+
+    refined: list[OBBDetection] = []
+    for det in items:
+        if int(det.class_index) in skip_classes or len(det.polygon) != 4:
+            refined.append(det)
+            continue
+        pts = np.asarray(det.polygon, dtype=np.float64)
+        if not np.isfinite(pts).all():
+            refined.append(det)
+            continue
+        e0 = pts[1] - pts[0]
+        e1 = pts[2] - pts[1]
+        len0 = float(np.linalg.norm(e0))
+        len1 = float(np.linalg.norm(e1))
+        if min(len0, len1) < 14.0 or max(len0, len1) < 26.0:
+            refined.append(det)
+            continue
+
+        split_emitted = False
+        axis_orders = [(0, len0, len1), (1, len1, len0)] if len0 >= len1 else [(1, len1, len0), (0, len0, len1)]
+        for ax_idx, span_u, span_v in axis_orders:
+            if span_u < 26.0 or span_v < 12.0:
+                continue
+            out_w = max(28, min(256, int(round(span_u))))
+            out_h = max(14, min(128, int(round(span_v))))
+            if ax_idx == 0:
+                src_tri = np.float32([pts[0], pts[1], pts[3]])
+                p_o, u_vec, v_vec = pts[0], pts[1] - pts[0], pts[3] - pts[0]
+            else:
+                src_tri = np.float32([pts[1], pts[2], pts[0]])
+                p_o, u_vec, v_vec = pts[1], pts[2] - pts[1], pts[0] - pts[1]
+            dst_tri = np.float32([[0.0, 0.0], [float(out_w - 1), 0.0], [0.0, float(out_h - 1)]])
+            M = cv2.getAffineTransform(src_tri, dst_tri)
+            patch = cv2.warpAffine(luma, M, (out_w, out_h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+            y_lo = max(0, int(round(0.12 * out_h)))
+            y_hi = min(out_h, max(y_lo + 2, int(round(0.88 * out_h))))
+            core_strip = patch[y_lo:y_hi, :]
+            if core_strip.size < 32:
+                continue
+
+            prof = np.percentile(core_strip, 75.0, axis=0).astype(np.float32)
+            prof_s = np.convolve(np.pad(prof, (1, 1), mode="edge"), np.array([0.25, 0.5, 0.25], dtype=np.float32), mode="valid")
+            s_lo = max(3, int(round(0.20 * out_w)))
+            s_hi = min(out_w - 3, int(round(0.80 * out_w)))
+            if s_hi <= s_lo + 2:
+                continue
+            v_idx = int(s_lo + np.argmin(prof_s[s_lo:s_hi]))
+            v_val = float(prof_s[v_idx])
+
+            left_slice = prof_s[max(1, int(round(0.04 * out_w))):max(2, v_idx - max(2, int(round(0.05 * out_w))))]
+            right_slice = prof_s[min(out_w - 2, v_idx + max(2, int(round(0.05 * out_w)))):min(out_w - 1, int(round(0.96 * out_w)))]
+            if left_slice.size < 3 or right_slice.size < 3:
+                continue
+            l_mod = float(np.percentile(left_slice, 85.0))
+            r_mod = float(np.percentile(right_slice, 85.0))
+            dyn = max(1.0, float(np.max(prof_s) - np.min(prof_s)))
+            min_drop = max(22.0, 0.28 * dyn)
+            if (min(l_mod, r_mod) - v_val) < min_drop:
+                continue
+
+            gap_ceil = v_val + 0.35 * (min(l_mod, r_mod) - v_val)
+            g_left = v_idx
+            while g_left > 1 and float(prof_s[g_left - 1]) <= gap_ceil:
+                g_left -= 1
+            g_right = v_idx
+            while g_right < (out_w - 2) and float(prof_s[g_right + 1]) <= gap_ceil:
+                g_right += 1
+            gap_w = g_right - g_left + 1
+            min_gap_px = max(3, int(round(0.045 * out_w)))
+            if gap_w < min_gap_px or g_left < max(4, int(round(0.14 * out_w))) or (out_w - 1 - g_right) < max(4, int(round(0.14 * out_w))):
+                continue
+
+            left_patch = core_strip[:, :g_left]
+            right_patch = core_strip[:, g_right + 1:]
+            if left_patch.size < 16 or right_patch.size < 16:
+                continue
+            panel_med = float(np.median(np.concatenate([left_patch.ravel(), right_patch.ravel()])))
+            l_hot = float(np.percentile(left_patch, 96.0)) - panel_med
+            r_hot = float(np.percentile(right_patch, 96.0)) - panel_med
+            peak_hot = max(l_hot, r_hot, 1e-3)
+
+            t_l_end = max(0.12, min(0.88, float(g_left) / float(max(1, out_w - 1))))
+            t_r_start = max(t_l_end + 0.02, min(0.90, float(g_right + 1) / float(max(1, out_w - 1))))
+
+            def _sub_obb(t0: float, t1: float) -> tuple[tuple[float, float], ...]:
+                c0 = p_o + t0 * u_vec
+                c1 = p_o + t1 * u_vec
+                c2 = c1 + v_vec
+                c3 = c0 + v_vec
+                return (
+                    (float(c0[0]), float(c0[1])),
+                    (float(c1[0]), float(c1[1])),
+                    (float(c2[0]), float(c2[1])),
+                    (float(c3[0]), float(c3[1])),
+                )
+
+            both_modules_hot = (min(l_hot, r_hot) >= max(4.0, 0.38 * peak_hot))
+            if both_modules_hot:
+                base_sid = det.source_detection_id
+                refined.append(replace(
+                    det,
+                    polygon=_sub_obb(0.0, t_l_end),
+                    source_detection_id=(f"{base_sid}a" if base_sid else None),
+                ))
+                refined.append(replace(
+                    det,
+                    polygon=_sub_obb(t_r_start, 1.0),
+                    source_detection_id=(f"{base_sid}b" if base_sid else None),
+                ))
+            elif l_hot >= r_hot:
+                refined.append(replace(det, polygon=_sub_obb(0.0, t_l_end)))
+            else:
+                refined.append(replace(det, polygon=_sub_obb(t_r_start, 1.0)))
+            split_emitted = True
+            break
+
+        if not split_emitted:
+            refined.append(det)
+    return refined
+
 
 
 class InferenceCancelled(BaseException):
@@ -106,7 +582,10 @@ class InferenceConfig:
     overlap_fraction: float = 0.2
     conf_thresh: float = 0.25
     iou_thresh: float = 0.45
-    class_agnostic_nms: bool = False
+    class_agnostic_nms: bool = True
+    use_module_dimensions: bool = False
+    module_dimensions: tuple[dict[str, Any], ...] = ()
+    module_min_size_ratio: float = 0.60
     raw_batch_size: int = 8
     raw_workers: int = 4
     tile_batch_size: int = 8
@@ -118,7 +597,13 @@ class InferenceConfig:
     thermal_contrast_normalization: bool = False
     thermal_contrast_method: str = "none"
     thermal_contrast_tables_only: bool = False
+    force_grayscale: bool = False
     tile_raw_images: bool = True
+    multi_view_verification: bool = False
+    hybrid_missed_defect_pipeline: bool = False
+    pass2_conf_floor: float = 0.12
+    pass2_min_delta_t_c: float = 2.5
+    reflectance_map_path: str | None = None
 
     def __post_init__(self) -> None:
         if self.tile_width < 64 or self.tile_height < 64:
@@ -146,6 +631,26 @@ class InferenceConfig:
             raise ValueError("Raw consensus floor must be finite and in [0, 1]")
         if isinstance(self.multi_view_consensus_min_frames, bool) or not 2 <= int(self.multi_view_consensus_min_frames) <= 20:
             raise ValueError("Multi-view consensus requires between 2 and 20 distinct frames")
+        if not np.isfinite(self.module_min_size_ratio) or not 0.10 <= float(self.module_min_size_ratio) <= 1.0:
+            raise ValueError("Module minimum size ratio must be in [0.10, 1.0]")
+        norm_dims: list[dict[str, Any]] = []
+        for item in (self.module_dimensions or ()):
+            if hasattr(item, "normalized_dimensions") and callable(item.normalized_dimensions):
+                norm_dims.append(dict(item.normalized_dimensions()))
+            elif isinstance(item, dict):
+                w_m = item.get("width_m") if item.get("width_m") is not None else (
+                    float(item["length_mm"]) / 1000.0 if item.get("length_mm") is not None else None
+                )
+                h_m = item.get("height_m") if item.get("height_m") is not None else (
+                    float(item["height_mm"]) / 1000.0 if item.get("height_mm") is not None else None
+                )
+                if w_m is not None and h_m is not None and float(w_m) > 0 and float(h_m) > 0:
+                    norm_dims.append({
+                        "name": str(item.get("name") or "Module"),
+                        "width_m": float(w_m),
+                        "height_m": float(h_m),
+                    })
+        object.__setattr__(self, "module_dimensions", tuple(norm_dims))
 
 
 @dataclass(frozen=True)
@@ -407,6 +912,16 @@ def _open_asset_window_reader(asset: Path, info, *, model_profile=None):
 
     if model_profile is not None:
         raise InferenceError("Multiband ONNX models require raster input with the declared bands.")
+    if asset.suffix.lower() in {".fff", ".seq"}:
+        from .flir_radiometry import render_flir_raw_visual_uint8
+        gray_u8 = render_flir_raw_visual_uint8(asset)
+        if gray_u8 is None:
+            raise InferenceError(f"Could not decode FLIR raw frame {asset.name}")
+        def read_flir_window(x_off: int, y_off: int, width: int, height: int):
+            crop = gray_u8[y_off:y_off + height, x_off:x_off + width].copy()
+            return crop, np.ones(crop.shape[:2], dtype=bool)
+        yield read_flir_window, None
+        return
     try:
         from PIL import Image
     except ImportError as exc:
@@ -468,7 +983,7 @@ def _to_rgb_uint8(
             bool(channel_first) if channel_first is not None
             else mask.ndim == 3 and mask.shape[0] in (1, 3, 4) and mask.shape[2] not in (1, 3, 4)
         )
-        if mask_channel_first:
+        if mask_channel_first and mask.ndim == 3:
             mask = np.transpose(mask, (1, 2, 0))
         if mask.ndim == 2:
             if mask.shape != a.shape[:2]:
@@ -665,24 +1180,325 @@ def _map_tile_detection_to_parent(det: OBBDetection, win: TileWindow) -> OBBDete
     return replace(det, polygon=shifted, source_id=det.source_id or win.tile_id)
 
 
-def apply_multiview_consensus(
-    detections: list[OBBDetection], *, confidence_threshold: float, minimum_frames: int = 3,
-) -> tuple[list[OBBDetection], int]:
-    """Keep ordinary detections and promote only low-confidence, distinct-frame consensus.
+def boost_multiview_confidence(base_confidence: float, frame_count: int) -> float:
+    """Increase confidence smoothly when the same physical issue is verified across >= 2 images."""
+    c = float(np.clip(float(base_confidence), 0.01, 0.999))
+    n = max(1, int(frame_count))
+    if n <= 1:
+        return round(c, 4)
+    gain = min(0.45, 0.12 * float(n - 1))
+    return round(min(0.99, c + (1.0 - c) * gain), 4)
 
-    Confidence is never inflated. The output carries a promotion flag and the number
-    of unique source frames so downstream reviewers can distinguish evidence from score.
+
+def apply_multiview_consensus(
+    detections: list[OBBDetection],
+    *,
+    confidence_threshold: float,
+    minimum_frames: int = 3,
+    strict_verification: bool = False,
+    boost_confidence: bool = False,
+    covering_frames_fn: Callable[[OBBDetection], int] | None = None,
+) -> tuple[list[OBBDetection], int]:
+    """Verify multi-frame detections across overlapping survey images.
+
+    - Legacy default (`strict_verification=False, boost_confidence=False`): keeps >= threshold
+      detections unchanged and promotes sub-threshold detections seen in >= minimum_frames.
+    - Active verification (`strict_verification=True, boost_confidence=True`): boosts confidence
+      whenever an issue appears across >= 2 distinct frames, and requires at least
+      `min(minimum_frames, covering_frames)` confirming frames so 1-frame glare/noise is suppressed.
     """
     kept: list[OBBDetection] = []
     promoted = 0
+    min_req = max(1, int(minimum_frames))
     for detection in detections:
         frame_count = distinct_source_frame_count(detection)
-        if float(detection.confidence) >= float(confidence_threshold):
-            kept.append(replace(detection, consensus_frame_count=frame_count))
-        elif frame_count >= int(minimum_frames):
-            kept.append(replace(detection, consensus_frame_count=frame_count, consensus_promoted=True))
-            promoted += 1
+        conf_val = float(detection.confidence)
+        effective_req = min_req
+        if covering_frames_fn is not None:
+            try:
+                cov = max(1, int(covering_frames_fn(detection)))
+                effective_req = min(min_req, cov)
+            except Exception:
+                effective_req = min_req
+
+        if strict_verification:
+            if frame_count < effective_req:
+                continue
+            was_below = conf_val < float(confidence_threshold)
+            new_conf = boost_multiview_confidence(conf_val, frame_count) if boost_confidence else conf_val
+            if was_below:
+                new_conf = max(new_conf, round(float(confidence_threshold), 4)) if boost_confidence else new_conf
+                promoted += 1
+            kept.append(
+                replace(
+                    detection,
+                    confidence=new_conf,
+                    consensus_frame_count=frame_count,
+                    consensus_promoted=bool(was_below or detection.consensus_promoted),
+                )
+            )
+        else:
+            if conf_val >= float(confidence_threshold):
+                new_conf = boost_multiview_confidence(conf_val, frame_count) if boost_confidence else conf_val
+                kept.append(replace(detection, confidence=new_conf, consensus_frame_count=frame_count))
+            elif frame_count >= min_req:
+                new_conf = boost_multiview_confidence(conf_val, frame_count) if boost_confidence else conf_val
+                kept.append(replace(detection, confidence=new_conf, consensus_frame_count=frame_count, consensus_promoted=True))
+                promoted += 1
     return kept, promoted
+
+
+def _verify_standalone_raw_multiview(
+    results: list[AssetInferenceResult],
+    *,
+    conf_thresh: float,
+    minimum_frames: int = 3,
+) -> tuple[list[AssetInferenceResult], dict[str, int]]:
+    """Cross-check overlapping raw images in standalone image inference (Option 3).
+
+    - Matches consecutive drone frames (i vs i+1..i+3) via fast downscaled SIFT homography.
+    - When an issue is detected in 1 or 2 images, checks surrounding overlapping images at the
+      projected pixel coordinates (promoting sub-threshold detections or thermal anomalies and
+      marking them on the surrounding image).
+    - Boosts confidence when seen across >= 2 images and filters isolated < minimum_frames noise
+      whenever >= minimum_frames overlapping images cover that module location.
+    """
+    def _enforce_threshold_fallback(items: list[AssetInferenceResult]) -> list[AssetInferenceResult]:
+        out: list[AssetInferenceResult] = []
+        for r in items:
+            if not r.detections:
+                out.append(r)
+                continue
+            kept_d = tuple(
+                d for d in r.detections
+                if np.isfinite(float(d.confidence)) and float(d.confidence) >= conf_thresh
+            )
+            st = ("needs_review" if kept_d else "clean") if r.status in {"needs_review", "clean"} else r.status
+            out.append(replace(r, detections=kept_d, status=st))
+        return out
+
+    n_imgs = len(results)
+    stats = {"promoted_in_neighbors": 0, "boosted_count": 0, "suppressed_single_view": 0}
+    if n_imgs < 2:
+        return _enforce_threshold_fallback(results), stats
+    try:
+        import cv2
+        from PIL import Image
+    except Exception:
+        return _enforce_threshold_fallback(results), stats
+
+    active_indices = set()
+    for idx, res in enumerate(results):
+        if res.detections:
+            for k in range(max(0, idx - 3), min(n_imgs, idx + 4)):
+                active_indices.add(k)
+    if len(active_indices) < 2:
+        return _enforce_threshold_fallback(results), stats
+
+    sift = cv2.SIFT_create(nfeatures=900)
+    feats: dict[int, tuple[Any, Any, float, float, int, int]] = {}
+    for idx in sorted(active_indices):
+        p = Path(results[idx].asset_path)
+        if not p.is_file():
+            continue
+        try:
+            with Image.open(p) as im:
+                orig_w, orig_h = im.size
+                raw_arr = np.asarray(im)
+            if raw_arr.ndim == 3:
+                raw_gray = raw_arr[:, :, :3].mean(axis=2)
+            else:
+                raw_gray = raw_arr
+            if raw_gray.dtype == np.uint8:
+                gray_full = raw_gray
+            else:
+                f_gray = raw_gray.astype(np.float32, copy=False)
+                fin = f_gray[np.isfinite(f_gray) & (f_gray > 0)] if raw_gray.dtype == np.uint16 else f_gray[np.isfinite(f_gray)]
+                if fin.size >= 16:
+                    lo_g, hi_g = (float(v) for v in np.percentile(fin, (1.0, 99.0)))
+                    if hi_g <= lo_g:
+                        lo_g, hi_g = float(fin.min()), float(fin.max())
+                    gray_full = np.clip((f_gray - lo_g) / max(hi_g - lo_g, 1e-6) * 255.0, 0.0, 255.0).astype(np.uint8)
+                else:
+                    gray_full = np.zeros((orig_h, orig_w), dtype=np.uint8)
+            scale = min(1.0, 640.0 / max(1, orig_w, orig_h))
+            if scale < 1.0:
+                gray = cv2.resize(
+                    gray_full,
+                    (max(1, int(round(orig_w * scale))), max(1, int(round(orig_h * scale)))),
+                    interpolation=cv2.INTER_AREA,
+                )
+            else:
+                gray = gray_full
+            kps, desc = sift.detectAndDescriptor(gray, None) if hasattr(sift, "detectAndDescriptor") else sift.detectAndCompute(gray, None)
+            if desc is not None and len(kps) >= 12:
+                sx = float(orig_w) / float(gray.shape[1])
+                sy = float(orig_h) / float(gray.shape[0])
+                pts = np.float32([kp.pt for kp in kps])
+                feats[idx] = (pts, desc, sx, sy, orig_w, orig_h)
+        except Exception:
+            continue
+
+    # Pairwise homographies H[(i, j)] mapping full-res pixels of frame i -> full-res pixels of frame j
+    homographies: dict[tuple[int, int], np.ndarray] = {}
+    bf = cv2.BFMatcher(cv2.NORM_L2)
+    for i in sorted(feats):
+        pts_i, desc_i, sxi, syi, _, _ = feats[i]
+        for j in range(i + 1, min(n_imgs, i + 4)):
+            if j not in feats:
+                continue
+            pts_j, desc_j, sxj, syj, _, _ = feats[j]
+            try:
+                knn = bf.knnMatch(desc_i, desc_j, k=2)
+                good = [m for m_pair in knn if len(m_pair) == 2 for m, n in [m_pair] if m.distance < 0.76 * n.distance]
+                if len(good) < 12:
+                    continue
+                src = np.float32([[pts_i[m.queryIdx][0] * sxi, pts_i[m.queryIdx][1] * syi] for m in good])
+                dst = np.float32([[pts_j[m.trainIdx][0] * sxj, pts_j[m.trainIdx][1] * syj] for m in good])
+                H_ij, mask = cv2.findHomography(src, dst, cv2.RANSAC, 12.0)
+                if H_ij is not None and mask is not None and int(mask.sum()) >= 10 and abs(float(np.linalg.det(H_ij))) > 1e-10:
+                    homographies[(i, j)] = H_ij
+                    homographies[(j, i)] = np.linalg.inv(H_ij)
+            except Exception:
+                continue
+
+    if not homographies:
+        # No overlap homographies found (e.g., non-overlapping handheld photos): keep standard >= conf_thresh
+        # while preserving decode_error / inference_error statuses on failed frames.
+        return _enforce_threshold_fallback(results), stats
+
+    # Mutable per-frame detection lists
+    dets_by_frame: list[list[OBBDetection]] = [list(res.detections) for res in results]
+    injected_by_frame: list[list[OBBDetection]] = [[] for _ in results]
+
+    def _boxes_match(poly_a, poly_b) -> bool:
+        pa = np.asarray(poly_a, dtype=float).reshape(-1, 2)
+        pb = np.asarray(poly_b, dtype=float).reshape(-1, 2)
+        ca, cb = pa.mean(axis=0), pb.mean(axis=0)
+        diag = max(12.0, float(np.linalg.norm(pa.max(axis=0) - pa.min(axis=0))))
+        if float(np.linalg.norm(ca - cb)) <= 0.65 * diag:
+            return True
+        ga, gb = _valid_polygon(pa), _valid_polygon(pb)
+        if ga is not None and gb is not None:
+            inter = float(ga.intersection(gb).area)
+            union = float(ga.area + gb.area - inter)
+            return (inter / max(union, 1e-6)) >= 0.12
+        return False
+
+    updated_dets_by_frame: list[list[OBBDetection]] = [[] for _ in results]
+    for i in range(n_imgs):
+        neighbors = [j for j in range(max(0, i - 3), min(n_imgs, i + 4)) if j != i and (i, j) in homographies]
+        for det in dets_by_frame[i]:
+            pts = np.asarray(det.polygon, dtype=np.float32).reshape(1, -1, 2)
+            confirming_frames = {det.source_frame_id or f"frame-{i}"}
+            covering_count = 1
+            missing_covering_neighbors: list[tuple[int, tuple[tuple[float, float], ...]]] = []
+
+            for j in neighbors:
+                H_ij = homographies[(i, j)]
+                _, _, _, _, wj, hj = feats[j]
+                try:
+                    warped = cv2.perspectiveTransform(pts, H_ij).reshape(-1, 2)
+                except Exception:
+                    continue
+                if not np.isfinite(warped).all():
+                    continue
+                cx_w, cy_w = float(warped[:, 0].mean()), float(warped[:, 1].mean())
+                if not (4.0 <= cx_w <= (wj - 4.0) and 4.0 <= cy_w <= (hj - 4.0)):
+                    continue
+                if np.any(warped[:, 0] < 0) or np.any(warped[:, 0] > wj) or np.any(warped[:, 1] < 0) or np.any(warped[:, 1] > hj):
+                    continue
+                covering_count += 1
+                matched_in_j = None
+                for cand in dets_by_frame[j]:
+                    if cand.class_index == det.class_index and _boxes_match(warped, cand.polygon):
+                        matched_in_j = cand
+                        break
+                if matched_in_j is not None:
+                    confirming_frames.add(matched_in_j.source_frame_id or f"frame-{j}")
+                else:
+                    missing_covering_neighbors.append((j, tuple((round(float(x), 2), round(float(y), 2)) for x, y in warped)))
+
+            # If strongly detected here and seen in >= 2 frames (or thermally hot), mark on missing surrounding frame too
+            frame_cnt = len(confirming_frames)
+            req = min(int(minimum_frames), max(1, covering_count))
+            if float(det.confidence) >= conf_thresh and frame_cnt >= max(2, req - 1) and missing_covering_neighbors:
+                if (det.delta_t_c is not None and float(det.delta_t_c) >= 4.0) or float(det.confidence) >= (conf_thresh + 0.18):
+                    for j_idx, w_poly in missing_covering_neighbors:
+                        if not any(c.class_index == det.class_index and _boxes_match(w_poly, c.polygon) for c in (dets_by_frame[j_idx] + injected_by_frame[j_idx])):
+                            j_asset = Path(results[j_idx].asset_path)
+                            j_key = hashlib.sha256(str(j_asset.resolve()).casefold().encode("utf-8")).hexdigest()[:16]
+                            injected_by_frame[j_idx].append(
+                                replace(
+                                    det,
+                                    polygon=w_poly,
+                                    confidence=round(max(conf_thresh, float(det.confidence) * 0.92), 4),
+                                    source_id=f"raw:{j_asset.name}",
+                                    source_frame_id=j_key,
+                                    source_detection_id=f"{j_key}-mv{len(injected_by_frame[j_idx]) + 1:04d}",
+                                    consensus_promoted=True,
+                                    consensus_frame_count=frame_cnt + 1,
+                                )
+                            )
+                            confirming_frames.add(j_key)
+                            stats["promoted_in_neighbors"] += 1
+                    frame_cnt = len(confirming_frames)
+
+            if frame_cnt < req:
+                if float(det.confidence) >= conf_thresh:
+                    stats["suppressed_single_view"] += 1
+                continue
+            new_conf = boost_multiview_confidence(float(det.confidence), frame_cnt)
+            if frame_cnt >= 2 and new_conf > float(det.confidence):
+                stats["boosted_count"] += 1
+            if new_conf < conf_thresh and frame_cnt >= req:
+                new_conf = round(conf_thresh, 4)
+            updated_dets_by_frame[i].append(
+                replace(
+                    det,
+                    confidence=new_conf,
+                    consensus_frame_count=frame_cnt,
+                    consensus_promoted=bool(float(det.confidence) < conf_thresh or det.consensus_promoted),
+                )
+            )
+
+    final_results: list[AssetInferenceResult] = []
+    for i, res in enumerate(results):
+        combined = tuple(updated_dets_by_frame[i] + injected_by_frame[i])
+        if injected_by_frame[i]:
+            try:
+                from .radiometry import measure_raw_frame_temperatures
+                tm_list = measure_raw_frame_temperatures(res.asset_path, combined)
+                if len(tm_list) == len(combined):
+                    combined = tuple(replace(d, **tm) if tm else d for d, tm in zip(combined, tm_list))
+            except Exception:
+                pass
+        final_results.append(
+            replace(
+                res,
+                detections=combined,
+                status="needs_review" if combined else "clean",
+            )
+        )
+    return final_results, stats
+
+
+def _convert_rgb_to_grayscale_3ch(rgb: np.ndarray) -> np.ndarray:
+    """Convert an HxWx3 uint8 RGB/palette image to 3-channel luminance grayscale [Y, Y, Y] for grayscale-trained OBB models."""
+    if not isinstance(rgb, np.ndarray) or rgb.dtype != np.uint8 or rgb.ndim != 3 or rgb.shape[2] < 3:
+        return rgb
+    if np.array_equal(rgb[:, :, 0], rgb[:, :, 1]) and np.array_equal(rgb[:, :, 1], rgb[:, :, 2]):
+        return rgb
+    luma = np.clip(
+        np.round(
+            0.299 * rgb[:, :, 0].astype(np.float32)
+            + 0.587 * rgb[:, :, 1].astype(np.float32)
+            + 0.114 * rgb[:, :, 2].astype(np.float32)
+        ),
+        0.0,
+        255.0,
+    ).astype(np.uint8)
+    return np.repeat(luma[:, :, None], 3, axis=2)
 
 
 class InferencePipeline:
@@ -732,7 +1548,7 @@ class InferencePipeline:
             for image in images:
                 self._check_cancelled()
                 try:
-                    results.append((self.detector_fn(image), None))
+                    results.append((split_or_trim_multi_module_boxes(self.detector_fn(image), image), None))
                 except InferenceCancelled:
                     raise
                 except Exception as exc:
@@ -741,7 +1557,7 @@ class InferencePipeline:
                     results.append((None, str(exc)))
             return results
         try:
-            batch_results = self.batch_detector_fn(images)
+            batch_results = [split_or_trim_multi_module_boxes(preds, img) for preds, img in zip(self.batch_detector_fn(images), images)]
             if not isinstance(batch_results, list) or len(batch_results) != len(images):
                 raise InferenceError("Batched detector returned an unexpected number of tile results.")
             return [(list(detections), None) for detections in batch_results]
@@ -763,7 +1579,7 @@ class InferencePipeline:
             for image in images:
                 self._check_cancelled()
                 try:
-                    results.append((self.detector_fn(image), None))
+                    results.append((split_or_trim_multi_module_boxes(self.detector_fn(image), image), None))
                     consecutive_failures = 0
                 except InferenceCancelled:
                     raise
@@ -906,6 +1722,15 @@ class InferencePipeline:
                                 if self.multiband_profile is None else
                                 _to_multiband_float(raw_win, valid_mask, self.multiband_profile[1])
                             )
+                            if (
+                                self.multiband_profile is None
+                                and isinstance(tile_data, np.ndarray)
+                                and tile_data.dtype == np.uint8
+                                and tile_data.size > 0
+                                and int(tile_data.max()) - int(tile_data.min()) <= 2
+                            ):
+                                prepared.append((win, None, None, True))
+                                continue
                             if effective_contrast_method != "none" and self.multiband_profile is None:
                                 tile_data = apply_thermal_contrast_normalization(
                                     tile_data,
@@ -1010,19 +1835,60 @@ class InferencePipeline:
                                      f"{batch_start + len(batch_windows)} of {len(windows)}."),
                         )
                         predictions = self._predict_tile_batch(batch_images)
-                        for win, (tile_dets, prediction_error) in zip(valid_windows, predictions):
+                        for win, tile_img, (tile_dets, prediction_error) in zip(valid_windows, batch_images, predictions):
                             self._check_cancelled()
                             pending_batch_tiles = max(0, pending_batch_tiles - 1)
                             if prediction_error or tile_dets is None:
                                 tile_errors.append(f"{win.tile_id}: inference failed: {prediction_error or 'no result'}")
                                 continue
                             processed_tile_count += 1
+                            eff_ortho_floor = (
+                                min(self.config.conf_thresh, self.config.pass2_conf_floor)
+                                if self.config.hybrid_missed_defect_pipeline
+                                else self.config.conf_thresh
+                            )
+                            tile_mapped_dets: list[OBBDetection] = []
                             for det in tile_dets:
                                 confidence = float(det.confidence)
-                                if np.isfinite(confidence) and confidence >= self.config.conf_thresh:
+                                if np.isfinite(confidence) and (
+                                    confidence >= self.config.conf_thresh
+                                    or (
+                                        self.config.hybrid_missed_defect_pipeline
+                                        and confidence >= eff_ortho_floor
+                                        and int(det.class_index) in _MULTI_MODULE_SPANNING_CLASS_INDICES
+                                    )
+                                ):
                                     mapped = _map_tile_detection_to_parent(det, win)
                                     if mapped is not None:
+                                        tile_mapped_dets.append(mapped)
                                         all_dets.append(mapped)
+                            if self.config.hybrid_missed_defect_pipeline and isinstance(tile_img, np.ndarray) and tile_img.dtype == np.uint8:
+                                from .hybrid_pipeline import detect_thermal_hotspot_proposals, detect_thermal_linear_string_anomalies
+                                synth_strings = detect_thermal_linear_string_anomalies(
+                                    tile_img,
+                                    tile_mapped_dets,
+                                    x_off=win.x_off,
+                                    y_off=win.y_off,
+                                    valid_w=win.width,
+                                    valid_h=win.height,
+                                    source_id=win.tile_id,
+                                    synthetic_confidence=max(self.config.conf_thresh, 0.34),
+                                )
+                                if synth_strings:
+                                    tile_mapped_dets.extend(synth_strings)
+                                    all_dets.extend(synth_strings)
+                                synth_spots = detect_thermal_hotspot_proposals(
+                                    tile_img,
+                                    tile_mapped_dets,
+                                    x_off=win.x_off,
+                                    y_off=win.y_off,
+                                    valid_w=win.width,
+                                    valid_h=win.height,
+                                    source_id=win.tile_id,
+                                    synthetic_confidence=max(self.config.conf_thresh, 0.28),
+                                )
+                                if synth_spots:
+                                    all_dets.extend(synth_spots)
                     pending_batch_tiles = 0
                     self._progress(
                         phase="detecting_tiles", asset_path=str(asset), tile_current=tile_offset,
@@ -1050,15 +1916,49 @@ class InferencePipeline:
             phase="merging", asset_path=str(asset), tile_current=len(windows), tile_total=len(windows),
             message="Merging duplicate OBB detections across overlapping tiles.",
         )
+        px_to_m = (
+            _pixel_to_local_metres_matrix(info.transform, info.crs_wkt or info.crs, info.width, info.height)
+            if (
+                self.config.use_module_dimensions
+                and self.config.module_dimensions
+                and coordinate_space == "georeferenced"
+                and (info.crs_wkt or info.crs)
+                and info.transform
+            )
+            else None
+        )
+        if px_to_m is not None:
+            # Remove undersized sub-module slivers BEFORE NMS so a clipped edge box
+            # cannot suppress a valid full-module detection on the same panel.
+            all_dets = filter_detections_by_module_dimensions(
+                all_dets,
+                self.config.module_dimensions,
+                pixel_to_metres_matrix=px_to_m,
+                include_multi_module_classes=False,
+                min_ratio=self.config.module_min_size_ratio,
+            )
+        if self.config.hybrid_missed_defect_pipeline and all_dets:
+            from .hybrid_pipeline import coalesce_collinear_linear_anomalies
+            all_dets = coalesce_collinear_linear_anomalies(
+                all_dets,
+                conf_floor=self.config.pass2_conf_floor,
+                conf_thresh=self.config.conf_thresh,
+            )
+            all_dets = [d for d in all_dets if float(d.confidence) >= self.config.conf_thresh]
         merged = deduplicate_tile_detections(
             all_dets, iou_threshold=self.config.iou_thresh,
             class_agnostic=self.config.class_agnostic_nms,
             ground_transform=info.transform if coordinate_space == "georeferenced" and info.crs else None,
         )
-        # Standard tile NMS removes duplicate observations; this second, stricter
-        # class-aware pass reconstructs one logical defect from adjacent tile fragments
-        # for the explicitly configured string/tracker/table classes only.
         merged = stitch_tile_spanning_detections(merged)
+        if px_to_m is not None:
+            merged = filter_detections_by_module_dimensions(
+                merged,
+                self.config.module_dimensions,
+                pixel_to_metres_matrix=px_to_m,
+                include_multi_module_classes=True,
+                min_ratio=self.config.module_min_size_ratio,
+            )
         if coordinate_space == "georeferenced" and info.crs and info.transform and len(merged) > 1:
             from .geo_nms import GeoNMSConfig, geospatial_nms
 
@@ -1080,6 +1980,33 @@ class InferencePipeline:
                 ),
             )
             merged = [merged[item["_idx"]] for item in kept_geo]
+        # Strictly measure orthomosaic temperatures ONLY when an explicit Thermal Reflectance Map is provided (never from visual asset_path)
+        if merged and self.config.reflectance_map_path:
+            try:
+                from .radiometry import measure_reflectance_map_temperatures
+                refl_tm = measure_reflectance_map_temperatures(
+                    self.config.reflectance_map_path,
+                    merged,
+                    ortho_transform=info.transform,
+                    ortho_crs=info.crs_wkt or info.crs,
+                    ortho_width=info.width,
+                    ortho_height=info.height,
+                )
+                if len(refl_tm) == len(merged) and any(bool(m) for m in refl_tm):
+                    merged = [
+                        replace(det, **{k: v for k, v in tm.items() if hasattr(det, k)}) if tm else det
+                        for det, tm in zip(merged, refl_tm)
+                    ]
+            except Exception:
+                pass
+        elif merged:
+            from .radiometry import is_mechanical_zero_class, mechanical_zero_measurement
+            merged = [
+                replace(det, **{k: v for k, v in mechanical_zero_measurement().items() if hasattr(det, k)})
+                if is_mechanical_zero_class(det.class_index)
+                else det
+                for det in merged
+            ]
         error = None
         if tile_errors:
             error = f"{len(tile_errors)} tile(s) could not be processed. First issue: {tile_errors[0]}"
@@ -1137,12 +2064,72 @@ class InferencePipeline:
                     asset_total=1, image_width=info.width, image_height=info.height,
                     message=f"Running YOLO26-OBB once on full image {asset.name}.",
                 )
-                raw_detections = self.detector_fn(image_rgb)
-                detections = tuple(
-                    detection for detection in raw_detections
+                raw_detections = [
+                    detection for detection in split_or_trim_multi_module_boxes(self.detector_fn(image_rgb), image_rgb)
                     if np.isfinite(float(detection.confidence))
                     and float(detection.confidence) >= self.config.conf_thresh
+                ]
+                if self.config.hybrid_missed_defect_pipeline and isinstance(image_rgb, np.ndarray) and image_rgb.dtype == np.uint8:
+                    from .hybrid_pipeline import detect_thermal_hotspot_proposals, detect_thermal_linear_string_anomalies
+                    raw_detections.extend(
+                        detect_thermal_linear_string_anomalies(
+                            image_rgb,
+                            raw_detections,
+                            valid_w=info.width,
+                            valid_h=info.height,
+                            source_id=asset.stem,
+                            synthetic_confidence=max(self.config.conf_thresh, 0.34),
+                        )
+                    )
+                    _raw_cmap = None
+                    try:
+                        from .radiometry import extract_celsius_map
+                        _ext_pair = extract_celsius_map(asset)
+                        _raw_cmap = _ext_pair[0] if _ext_pair is not None else None
+                    except Exception:
+                        _raw_cmap = None
+                    raw_detections.extend(
+                        detect_thermal_hotspot_proposals(
+                            image_rgb,
+                            raw_detections,
+                            celsius_map=_raw_cmap,
+                            min_delta_t_c=max(3.5, float(self.config.pass2_min_delta_t_c)),
+                            valid_w=info.width,
+                            valid_h=info.height,
+                            source_id=asset.stem,
+                            synthetic_confidence=max(self.config.conf_thresh, 0.28),
+                        )
+                    )
+                if self.config.use_module_dimensions and self.config.module_dimensions:
+                    raw_gsd = _estimate_raw_image_gsd_m_per_px(asset, info.width, info.height)
+                    if raw_gsd is not None:
+                        raw_detections = filter_detections_by_module_dimensions(
+                            raw_detections,
+                            self.config.module_dimensions,
+                            gsd_m_per_px=raw_gsd,
+                            include_multi_module_classes=True,
+                            min_ratio=self.config.module_min_size_ratio,
+                        )
+                deduped = list(
+                    deduplicate_tile_detections(
+                        raw_detections,
+                        iou_threshold=self.config.iou_thresh,
+                        class_agnostic=self.config.class_agnostic_nms,
+                    )
                 )
+                if deduped:
+                    try:
+                        from .radiometry import is_mechanical_zero_class, measure_raw_frame_temperatures, mechanical_zero_measurement
+                        tm_full = measure_raw_frame_temperatures(asset, deduped)
+                        if len(tm_full) == len(deduped):
+                            deduped = [
+                                replace(d_item, **{k: v for k, v in tm.items() if hasattr(d_item, k)}) if tm
+                                else (replace(d_item, **{k: v for k, v in mechanical_zero_measurement().items() if hasattr(d_item, k)}) if is_mechanical_zero_class(d_item.class_index) else d_item)
+                                for d_item, tm in zip(deduped, tm_full)
+                            ]
+                    except Exception:
+                        pass
+                detections = tuple(deduped)
         except Exception as exc:
             return AssetInferenceResult(
                 asset_path=str(asset), coordinate_space="image_pixels", status="inference_error",
@@ -1219,6 +2206,7 @@ class InferencePipeline:
         thermal_contrast_normalization: bool = False,
         thermal_contrast_method: str = "none",
         thermal_contrast_tables_only: bool = False,
+        force_grayscale: bool = False,
     ) -> tuple[Path, Any, np.ndarray | None, str | None]:
         """Decode and normalize one complete raw image; this runs in a CPU worker."""
         asset = Path(path)
@@ -1248,6 +2236,8 @@ class InferencePipeline:
                         method=effective_contrast_method,
                         tables_only=thermal_contrast_tables_only,
                     )
+                if force_grayscale and multiband_profile is None and isinstance(image_rgb, np.ndarray):
+                    image_rgb = _convert_rgb_to_grayscale_3ch(image_rgb)
             return asset, info, image_rgb, None
         except Exception as exc:
             return asset, None, None, str(exc)
@@ -1280,16 +2270,56 @@ class InferencePipeline:
             logging.debug("Could not release the optional CUDA allocator cache.", exc_info=True)
 
     def _predict_raw_batch(self, images: list[np.ndarray]) -> list[tuple[list[OBBDetection] | None, str | None]]:
+        raw_out = self._predict_raw_batch_core(images)
+        if not self.config.hybrid_missed_defect_pipeline:
+            return raw_out
+        from .hybrid_pipeline import detect_thermal_hotspot_proposals, detect_thermal_linear_string_anomalies
+        opt2_floor = min(self.config.raw_consensus_floor, self.config.pass2_conf_floor)
+        p2_conf = (
+            max(opt2_floor + 0.02, min(self.config.conf_thresh - 0.01, 0.22))
+            if (self.config.mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK and opt2_floor + 0.02 < self.config.conf_thresh)
+            else max(self.config.conf_thresh, 0.28)
+        )
+        augmented: list[tuple[list[OBBDetection] | None, str | None]] = []
+        for img, (dets, err) in zip(images, raw_out):
+            if dets is None or err is not None or not isinstance(img, np.ndarray) or img.dtype != np.uint8:
+                augmented.append((dets, err))
+                continue
+            merged_d = list(dets)
+            merged_d.extend(
+                detect_thermal_linear_string_anomalies(
+                    img, merged_d, valid_w=int(img.shape[1]), valid_h=int(img.shape[0]), synthetic_confidence=p2_conf
+                )
+            )
+            merged_d.extend(
+                detect_thermal_hotspot_proposals(
+                    img, merged_d, valid_w=int(img.shape[1]), valid_h=int(img.shape[0]), synthetic_confidence=p2_conf
+                )
+            )
+            augmented.append((merged_d, None))
+        return augmented
+
+    def _predict_raw_batch_core(self, images: list[np.ndarray]) -> list[tuple[list[OBBDetection] | None, str | None]]:
         """Predict a small batch, splitting on GPU OOM and isolating per-image errors."""
         self._check_cancelled()
         if not images:
             return []
-        raw_floor = (min(self.config.raw_consensus_floor, self.config.conf_thresh)
-                     if self.config.mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK
+        use_low_floor = (
+            self.config.mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK
+            or bool(self.config.multi_view_verification)
+            or bool(self.config.hybrid_missed_defect_pipeline)
+        )
+        target_floor = (
+            min(self.config.raw_consensus_floor, self.config.pass2_conf_floor)
+            if self.config.hybrid_missed_defect_pipeline
+            else self.config.raw_consensus_floor
+        )
+        raw_floor = (min(target_floor, self.config.conf_thresh)
+                     if use_low_floor
                      else self.config.conf_thresh)
         if self.raw_batch_detector_fn is not None and raw_floor < self.config.conf_thresh:
             try:
-                batch_results = self.raw_batch_detector_fn(images, raw_floor)
+                batch_results = [split_or_trim_multi_module_boxes(preds, img) for preds, img in zip(self.raw_batch_detector_fn(images, raw_floor), images)]
                 if not isinstance(batch_results, list) or len(batch_results) != len(images):
                     raise InferenceError("Raw-frame detector returned an unexpected number of results.")
                 return [(list(detections), None) for detections in batch_results]
@@ -1310,7 +2340,7 @@ class InferencePipeline:
             for image in images:
                 self._check_cancelled()
                 try:
-                    output.append((self.detector_fn(image), None))
+                    output.append((split_or_trim_multi_module_boxes(self.detector_fn(image), image), None))
                     consecutive_failures = 0
                 except InferenceCancelled:
                     raise
@@ -1326,7 +2356,7 @@ class InferencePipeline:
             return output
 
         try:
-            batch_results = self.batch_detector_fn(images)
+            batch_results = [split_or_trim_multi_module_boxes(preds, img) for preds, img in zip(self.batch_detector_fn(images), images)]
             if not isinstance(batch_results, list) or len(batch_results) != len(images):
                 raise InferenceError(
                     f"Batched detector returned {len(batch_results) if isinstance(batch_results, list) else 'an invalid number of'} "
@@ -1340,8 +2370,8 @@ class InferencePipeline:
                 self._release_cuda_cache()
                 midpoint = max(1, len(images) // 2)
                 self._adaptive_raw_batch_size = min(self._adaptive_raw_batch_size, midpoint)
-                left = self._predict_raw_batch(images[:midpoint])
-                right = self._predict_raw_batch(images[midpoint:])
+                left = self._predict_raw_batch_core(images[:midpoint])
+                right = self._predict_raw_batch_core(images[midpoint:])
                 return left + right
 
             # Preserve the root batch exception in logs; retry only recoverable
@@ -1352,7 +2382,7 @@ class InferencePipeline:
             for index, image in enumerate(images):
                 self._check_cancelled()
                 try:
-                    output.append((self.detector_fn(image), None))
+                    output.append((split_or_trim_multi_module_boxes(self.detector_fn(image), image), None))
                     consecutive_failures = 0
                 except InferenceCancelled:
                     raise
@@ -1443,6 +2473,7 @@ class InferencePipeline:
                     thermal_contrast_normalization=self.config.thermal_contrast_normalization,
                     thermal_contrast_method=self.config.thermal_contrast_method,
                     thermal_contrast_tables_only=self.config.thermal_contrast_tables_only,
+                        force_grayscale=bool(self.config.force_grayscale),
                 ),
                 stable_paths,
             )))
@@ -1486,51 +2517,116 @@ class InferencePipeline:
                 if full_frame_items:
                     predicted = self._predict_raw_batch([item[2] for item in full_frame_items])
                     for item, prediction in zip(full_frame_items, predicted):
-                        prediction_by_path[str(item[0])] = (item[1], prediction[0], prediction[1], 0, "full_image")
-                for item in sahi_items:
-                    self._check_cancelled()
-                    sahi_asset, sahi_info, sahi_rgb, _ = item
-                    raw_windows = make_tile_windows(
-                        sahi_info.width,
-                        sahi_info.height,
-                        overlap_fraction=self.config.overlap_fraction,
-                        tile_width=self.config.tile_width,
-                        tile_height=self.config.tile_height,
-                    )
-                    tile_images = [
-                        _pad_tile(
-                            sahi_rgb[w.y_off:w.y_off + w.height, w.x_off:w.x_off + w.width],
-                            w,
-                        )
-                        for w in raw_windows
-                    ]
-                    sahi_dets: list[OBBDetection] = []
-                    sahi_err: str | None = None
-                    t_bs = max(1, int(self.config.tile_batch_size))
-                    for start in range(0, len(tile_images), t_bs):
+                        frame_dets = prediction[0]
+                        if frame_dets is not None and prediction[1] is None:
+                            if (
+                                self.config.mode == InferenceMode.STANDALONE_THERMAL_BATCH
+                                and self.config.use_module_dimensions
+                                and self.config.module_dimensions
+                            ):
+                                raw_gsd = _estimate_raw_image_gsd_m_per_px(item[0], item[1].width, item[1].height)
+                                if raw_gsd is not None:
+                                    frame_dets = filter_detections_by_module_dimensions(
+                                        frame_dets,
+                                        self.config.module_dimensions,
+                                        gsd_m_per_px=raw_gsd,
+                                        include_multi_module_classes=True,
+                                        min_ratio=self.config.module_min_size_ratio,
+                                    )
+                            frame_dets = deduplicate_tile_detections(
+                                frame_dets,
+                                iou_threshold=self.config.iou_thresh,
+                                class_agnostic=self.config.class_agnostic_nms,
+                            )
+                        prediction_by_path[str(item[0])] = (item[1], frame_dets, prediction[1], 0, "full_image")
+                if sahi_items:
+                    pooled_tiles: list[np.ndarray] = []
+                    pooled_meta: list[tuple[str, Any]] = []
+                    sahi_meta_by_key: dict[str, tuple[Any, int]] = {}
+                    for sahi_asset, sahi_info, sahi_rgb, _ in sahi_items:
                         self._check_cancelled()
-                        chunk_imgs = tile_images[start:start + t_bs]
-                        chunk_wins = raw_windows[start:start + t_bs]
-                        preds = self._predict_tile_batch(chunk_imgs)
-                        for win, (tile_dets, pred_err) in zip(chunk_wins, preds):
+                        akey = str(sahi_asset)
+                        raw_windows = make_tile_windows(
+                            sahi_info.width,
+                            sahi_info.height,
+                            overlap_fraction=self.config.overlap_fraction,
+                            tile_width=self.config.tile_width,
+                            tile_height=self.config.tile_height,
+                        )
+                        sahi_meta_by_key[akey] = (sahi_info, len(raw_windows))
+                        for w in raw_windows:
+                            pooled_tiles.append(
+                                _pad_tile(
+                                    sahi_rgb[w.y_off:w.y_off + w.height, w.x_off:w.x_off + w.width],
+                                    w,
+                                )
+                            )
+                            pooled_meta.append((akey, w))
+                    sahi_dets_by_key: dict[str, list[OBBDetection]] = {k: [] for k in sahi_meta_by_key}
+                    sahi_err_by_key: dict[str, str | None] = {k: None for k in sahi_meta_by_key}
+                    t_bs = max(1, int(self.config.tile_batch_size), int(self.config.raw_batch_size))
+                    for start in range(0, len(pooled_tiles), t_bs):
+                        self._check_cancelled()
+                        chunk_imgs = pooled_tiles[start:start + t_bs]
+                        chunk_meta = pooled_meta[start:start + t_bs]
+                        use_low_sahi = (
+                            self.config.mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK
+                            or bool(self.config.multi_view_verification)
+                            or bool(self.config.hybrid_missed_defect_pipeline)
+                        )
+                        preds = (
+                            self._predict_raw_batch(chunk_imgs)
+                            if (use_low_sahi and self.raw_batch_detector_fn is not None)
+                            else self._predict_tile_batch(chunk_imgs)
+                        )
+                        for (akey, win), (tile_dets, pred_err) in zip(chunk_meta, preds):
+                            if sahi_err_by_key[akey] is not None:
+                                continue
                             if pred_err or tile_dets is None:
-                                sahi_err = pred_err or "SAHI tile prediction failed"
-                                break
+                                sahi_err_by_key[akey] = pred_err or "SAHI tile prediction failed"
+                                continue
                             for det in tile_dets:
                                 mapped = _map_tile_detection_to_parent(det, win)
                                 if mapped is not None:
-                                    sahi_dets.append(mapped)
-                        if sahi_err:
-                            break
-                    if sahi_err:
-                        prediction_by_path[str(sahi_asset)] = (sahi_info, None, sahi_err, len(raw_windows), "sahi_tiled")
-                    else:
-                        merged_sahi = deduplicate_tile_detections(
-                            sahi_dets,
-                            iou_threshold=self.config.iou_thresh,
-                            class_agnostic=self.config.class_agnostic_nms,
-                        )
-                        prediction_by_path[str(sahi_asset)] = (sahi_info, merged_sahi, None, len(raw_windows), "sahi_tiled")
+                                    sahi_dets_by_key[akey].append(mapped)
+                    for akey, (sahi_info, win_cnt) in sahi_meta_by_key.items():
+                        err = sahi_err_by_key[akey]
+                        if err:
+                            prediction_by_path[akey] = (sahi_info, None, err, win_cnt, "sahi_tiled")
+                        else:
+                            cand_sahi = sahi_dets_by_key[akey]
+                            raw_sahi_gsd = (
+                                _estimate_raw_image_gsd_m_per_px(akey, sahi_info.width, sahi_info.height)
+                                if (
+                                    self.config.mode == InferenceMode.STANDALONE_THERMAL_BATCH
+                                    and self.config.use_module_dimensions
+                                    and self.config.module_dimensions
+                                )
+                                else None
+                            )
+                            if raw_sahi_gsd is not None:
+                                cand_sahi = filter_detections_by_module_dimensions(
+                                    cand_sahi,
+                                    self.config.module_dimensions,
+                                    gsd_m_per_px=raw_sahi_gsd,
+                                    include_multi_module_classes=False,
+                                    min_ratio=self.config.module_min_size_ratio,
+                                )
+                            merged_sahi = deduplicate_tile_detections(
+                                cand_sahi,
+                                iou_threshold=self.config.iou_thresh,
+                                class_agnostic=self.config.class_agnostic_nms,
+                            )
+                            merged_sahi = stitch_tile_spanning_detections(merged_sahi)
+                            if raw_sahi_gsd is not None:
+                                merged_sahi = filter_detections_by_module_dimensions(
+                                    merged_sahi,
+                                    self.config.module_dimensions,
+                                    gsd_m_per_px=raw_sahi_gsd,
+                                    include_multi_module_classes=True,
+                                    min_ratio=self.config.module_min_size_ratio,
+                                )
+                            prediction_by_path[akey] = (sahi_info, merged_sahi, None, win_cnt, "sahi_tiled")
                 elapsed = perf_counter() - prediction_started
                 prediction_seconds += elapsed
                 predicted_images += len(valid_items)
@@ -1580,8 +2676,13 @@ class InferencePipeline:
                                 source_type="raw_image",
                             )
                         else:
-                            raw_floor = (min(self.config.raw_consensus_floor, self.config.conf_thresh)
-                                         if self.config.mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK
+                            opt2_target_floor = (
+                                min(self.config.raw_consensus_floor, self.config.pass2_conf_floor)
+                                if (self.config.mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK and self.config.hybrid_missed_defect_pipeline)
+                                else self.config.raw_consensus_floor
+                            )
+                            raw_floor = (min(opt2_target_floor, self.config.conf_thresh)
+                                         if (self.config.mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK or bool(self.config.multi_view_verification))
                                          else self.config.conf_thresh)
                             accepted = [
                                 det for det in detections
@@ -1599,18 +2700,7 @@ class InferencePipeline:
                                 )
                                 for det_index, det in enumerate(accepted, start=1)
                             )
-                            if kept:
-                                try:
-                                    from .radiometry import measure_raw_frame_temperatures
-
-                                    temp_metrics = measure_raw_frame_temperatures(asset, kept)
-                                    if len(temp_metrics) == len(kept):
-                                        kept = tuple(
-                                            replace(det, **tm) if tm else det
-                                            for det, tm in zip(kept, temp_metrics)
-                                        )
-                                except Exception:
-                                    logging.debug("Raw-frame temperature extraction skipped for %s", asset, exc_info=True)
+                            # Radiometry runs concurrently across the decoded batch right below
                             result = AssetInferenceResult(
                                 asset_path=str(asset), coordinate_space="image_pixels",
                                 status="needs_review" if kept else "clean", detections=kept,
@@ -1618,24 +2708,7 @@ class InferencePipeline:
                                 crs=None, transform=None, processing_unit=item_proc_unit, source_type="raw_image",
                             )
 
-                    if result.detections and output is not None and root is not None:
-                        try:
-                            copied = self._copy_anomaly_image(Path(result.asset_path), root, output, anomaly_root=raw_output)
-                            copied_relative.append(copied.relative_to(output).as_posix())
-                            result = replace(result, anomaly_copy_path=str(copied))
-                        except Exception as exc:
-                            logging.warning("Could not copy anomalous source image %s", result.asset_path, exc_info=True)
-                            result = replace(result, anomaly_copy_error=str(exc))
                     results.append(result)
-                    payload: dict[str, Any] = {
-                        "asset_path": result.asset_path, "coordinate_space": result.coordinate_space,
-                        "status": result.status, "detection_count": len(result.detections), "tile_count": result.tile_count,
-                        "processing_unit": result.processing_unit, "anomaly_copy_path": result.anomaly_copy_path,
-                        "anomaly_copy_error": result.anomaly_copy_error,
-                    }
-                    if result.status in {"decode_error", "inference_error"}:
-                        payload[result.status] = result.error
-                    manifest_items.append(payload)
                     self._progress(
                         phase="raw_image_complete", asset_path=result.asset_path,
                         asset_current=len(results), asset_total=total_images,
@@ -1643,6 +2716,37 @@ class InferencePipeline:
                         batch_current=batch_index, batch_total=current_batch_total,
                         message=f"Finished {len(results)}/{total_images}: {Path(result.asset_path).name} — {len(result.detections)} detection(s).",
                     )
+                # Parallel radiometric extraction across newly added batch results with detections
+                batch_start_idx = len(results) - len(prepared)
+                rad_targets = [
+                    (r_idx, results[r_idx])
+                    for r_idx in range(max(0, batch_start_idx), len(results))
+                    if results[r_idx].detections
+                ]
+                if rad_targets:
+                    try:
+                        from .radiometry import measure_raw_frame_temperatures
+
+                        def _run_rad(pair):
+                            idx_r, res_obj = pair
+                            try:
+                                return idx_r, measure_raw_frame_temperatures(res_obj.asset_path, res_obj.detections)
+                            except Exception:
+                                return idx_r, []
+
+                        for idx_r, t_metrics in loader_pool.map(_run_rad, rad_targets):
+                            cur_dets = results[idx_r].detections
+                            if len(t_metrics) == len(cur_dets):
+                                results[idx_r] = replace(
+                                    results[idx_r],
+                                    detections=tuple(
+                                        replace(d, **tm) if tm else d
+                                        for d, tm in zip(cur_dets, t_metrics)
+                                    ),
+                                )
+                    except Exception:
+                        logging.debug("Parallel batch radiometry skipped safely", exc_info=True)
+
                 offset = next_offset
                 current_paths = next_paths
                 current_future = next_future
@@ -1655,6 +2759,40 @@ class InferencePipeline:
                 # Do not make cancellation wait for outstanding decode futures.
                 prefetch_pool.shutdown(wait=False, cancel_futures=True)
                 loader_pool.shutdown(wait=False, cancel_futures=True)
+
+        multiview_standalone_stats: dict[str, int] | None = None
+        if self.config.mode == InferenceMode.STANDALONE_THERMAL_BATCH and bool(self.config.multi_view_verification):
+            results, multiview_standalone_stats = _verify_standalone_raw_multiview(
+                results,
+                conf_thresh=self.config.conf_thresh,
+                minimum_frames=self.config.multi_view_consensus_min_frames,
+            )
+
+        for idx_res, result in enumerate(results):
+            has_copyable_anomaly = (
+                any(float(d.confidence) >= self.config.conf_thresh for d in result.detections)
+                if self.config.mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK
+                else bool(result.detections)
+            )
+            if has_copyable_anomaly and output is not None and root is not None:
+                try:
+                    copied = self._copy_anomaly_image(Path(result.asset_path), root, output, anomaly_root=raw_output)
+                    copied_relative.append(copied.relative_to(output).as_posix())
+                    result = replace(result, anomaly_copy_path=str(copied))
+                    results[idx_res] = result
+                except Exception as exc:
+                    logging.warning("Could not copy anomalous source image %s", result.asset_path, exc_info=True)
+                    result = replace(result, anomaly_copy_error=str(exc))
+                    results[idx_res] = result
+            payload: dict[str, Any] = {
+                "asset_path": result.asset_path, "coordinate_space": result.coordinate_space,
+                "status": result.status, "detection_count": len(result.detections), "tile_count": result.tile_count,
+                "processing_unit": result.processing_unit, "anomaly_copy_path": result.anomaly_copy_path,
+                "anomaly_copy_error": result.anomaly_copy_error,
+            }
+            if result.status in {"decode_error", "inference_error"}:
+                payload[result.status] = result.error
+            manifest_items.append(payload)
 
         if output is not None:
             manifest_path = output / ".solar_pv_anomaly_manifest.json"
@@ -1755,6 +2893,8 @@ class InferencePipeline:
                 consensus_frame_count=det.consensus_frame_count,
                 consensus_promoted=det.consensus_promoted,
                 t_max_c=det.t_max_c,
+                t_min_c=det.t_min_c,
+                t_mean_c=det.t_mean_c,
                 t_hot_statistic_c=det.t_hot_statistic_c,
                 t_ref_c=det.t_ref_c,
                 delta_t_c=det.delta_t_c,
@@ -1767,9 +2907,14 @@ class InferencePipeline:
 
     @staticmethod
     def _same_issue_on_map(first: OBBDetection, second: OBBDetection,
-                           first_polygon: Any = None, second_polygon: Any = None) -> bool:
+                           first_polygon: Any = None, second_polygon: Any = None,
+                           *, class_agnostic: bool = False) -> bool:
         """Conservative cross-source duplicate test; close neighbouring issues remain."""
-        if int(first.class_index) != int(second.class_index):
+        same_cls = int(first.class_index) == int(second.class_index)
+        if not same_cls and not class_agnostic:
+            return False
+        layout_containers = {0, 12, 13, 34}
+        if not same_cls and (int(first.class_index) in layout_containers or int(second.class_index) in layout_containers):
             return False
         try:
             from shapely.geometry import Polygon
@@ -1780,11 +2925,17 @@ class InferencePipeline:
             intersection = float(a.intersection(b).area)
             if intersection <= 0:
                 return False
-            union = float(a.area) + float(b.area) - intersection
+            area_a, area_b = float(a.area), float(b.area)
+            smaller = min(area_a, area_b)
+            larger = max(area_a, area_b)
+            union = area_a + area_b - intersection
             iou = intersection / union if union > 0 else 0.0
-            overlap_of_smaller = intersection / min(float(a.area), float(b.area))
+            overlap_of_smaller = intersection / smaller
+            area_ratio = larger / smaller if smaller > 0 else float("inf")
             distance = float(a.centroid.distance(b.centroid))
-            scale = float(np.sqrt(min(float(a.area), float(b.area))))
+            scale = float(np.sqrt(smaller))
+            if not same_cls:
+                return iou >= 0.25 or (overlap_of_smaller >= 0.62 and area_ratio <= 4.5 and distance <= 0.45 * scale)
             return iou >= 0.20 or (overlap_of_smaller >= 0.62 and distance <= 0.35 * scale)
         except Exception:
             logging.debug("Could not compare two candidate map polygons during cross-source fusion.", exc_info=True)
@@ -1852,6 +3003,7 @@ class InferencePipeline:
         original_raw_results = list(raw_results)
 
         registration_rows: list[dict[str, Any]] = []
+        mode = self.config.mode
         unmapped_raw_assets: list[AssetInferenceResult] = []
         mapped_image_detections: list[OBBDetection] = []
         registrar_error: str | None = None
@@ -1868,7 +3020,10 @@ class InferencePipeline:
                     support_image_paths=raw_image_paths,
                 ) as registrar:
                     registrations_available = True
+                    # Pre-warm overview features once if any frame lacks an explicit POS record
                     registration_indices = [index for index, result in enumerate(raw_results) if result.detections]
+                    if len(registration_indices) < 2:
+                        registration_indices = list(range(len(raw_results)))
                     registration_total = len(registration_indices)
                     registration_workers = registration_worker_count(registration_total)
                     registration_workers_used = registration_workers
@@ -1909,7 +3064,8 @@ class InferencePipeline:
                     for result_index, result in enumerate(raw_results):
                         if not result.detections:
                             raw_results[result_index] = replace(
-                                result, registration_status="not_needed_no_detections", detail_only=False)
+                                result, registration_status="not_needed_no_detections",
+                                detail_only=(mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK))
                             continue
                         registration = registrations_by_index[result_index]
                         mapped_here: list[OBBDetection] = []
@@ -1970,7 +3126,8 @@ class InferencePipeline:
                             unmapped_raw_assets.append(replace(
                                 result, detections=tuple(unmapped_here),
                                 display_name=f"Raw-only detections (outside map extent) — {Path(result.asset_path).name}",
-                                source_type="raw_image_unmapped", detail_only=False,
+                                source_type="raw_image_unmapped",
+                                detail_only=(mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK and not unmapped_here),
                                 registration_status="partially_registered",
                                 registration_method=registration.method,
                                 registration_inliers=registration.inliers,
@@ -1982,6 +3139,13 @@ class InferencePipeline:
                             ))
                         registration_rows.append({
                             "image": result.asset_path,
+                            "width": result.width,
+                            "height": result.height,
+                            "homography": (
+                                [list(r) for r in registration.homography]
+                                if (registration.status == "registered" and registration.homography is not None and registration.absolute_anchor_verified)
+                                else None
+                            ),
                             "status": display_registration_status,
                             "method": registration.method,
                             "feature_engine": registration.feature_engine,
@@ -2024,17 +3188,43 @@ class InferencePipeline:
                     raw_results[result_index] = replace(
                         result, detections=accepted_detections,
                         status="needs_review" if accepted_detections else "clean",
-                        registration_status="unavailable", registration_message=message, detail_only=False)
+                        registration_status="unavailable", registration_message=message,
+                        detail_only=(mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK and not accepted_detections))
                     registration_rows.append({"image": result.asset_path, "status": "unavailable",
                                               "message": message, "detection_count": len(result.detections),
                                               "mapped_detection_count": 0})
                 elif result.registration_status is None:
                     raw_results[result_index] = replace(result, registration_status="not_needed_no_detections")
 
+        # Filter undersized mapped raw detections against configured module dimensions (if enabled)
+        # before cross-frame deduplication so a partial sliver never suppresses a full-module observation.
+        pre_size_mapped_ids = {
+            str(d.source_detection_id) for d in mapped_image_detections if d.source_detection_id
+        }
+        if (
+            self.config.use_module_dimensions
+            and self.config.module_dimensions
+            and ortho_res.coordinate_space == "georeferenced"
+            and (ortho_res.crs_wkt or ortho_res.crs)
+            and ortho_res.transform
+        ):
+            opt2_px_to_m = _pixel_to_local_metres_matrix(
+                ortho_res.transform, ortho_res.crs_wkt or ortho_res.crs, ortho_res.width, ortho_res.height
+            )
+            if opt2_px_to_m is not None:
+                mapped_image_detections = filter_detections_by_module_dimensions(
+                    mapped_image_detections,
+                    self.config.module_dimensions,
+                    pixel_to_metres_matrix=opt2_px_to_m,
+                    include_multi_module_classes=True,
+                    min_ratio=self.config.module_min_size_ratio,
+                )
+
         # Deduplicate overlapping raw-frame observations before consulting ortho vectors.
         try:
             primary_image = deduplicate_tile_detections(
                 mapped_image_detections, iou_threshold=0.20, center_distance_ratio=0.45,
+                class_agnostic=self.config.class_agnostic_nms,
                 ground_transform=ortho_res.transform if ortho_res.coordinate_space == "georeferenced" and ortho_res.crs else None)
         except Exception as exc:
             logging.exception("Cross-frame raw-image deduplication failed; refusing to emit duplicate map detections")
@@ -2042,10 +3232,161 @@ class InferencePipeline:
                 f"Cross-frame raw-image deduplication failed: {type(exc).__name__}: {exc}"
             ) from exc
 
-        primary_image, consensus_promoted_count = apply_multiview_consensus(
-            primary_image, confidence_threshold=self.config.conf_thresh,
-            minimum_frames=self.config.multi_view_consensus_min_frames,
-        )
+        registered_frame_records_early = [
+            row for row in registration_rows if row.get("homography") and row.get("width") and row.get("height")
+        ]
+        # Surrounding-image active cross-check: if an issue was detected in only 1 or 2 frames,
+        # check the other overlapping registered frames covering that module!
+        surrounding_injected_by_path: dict[str, list[OBBDetection]] = {}
+        if bool(self.config.multi_view_verification) and registered_frame_records_early:
+            from .radiometry import is_mechanical_zero_class, measure_raw_frame_temperatures
+            raw_by_path = {str(Path(r.asset_path)): r for r in original_raw_results}
+            upgraded_primary: list[OBBDetection] = []
+            for det in primary_image:
+                cur_frames = {str(v).strip() for v in det.source_frame_aliases if str(v).strip()}
+                if det.source_frame_id:
+                    cur_frames.add(str(det.source_frame_id).strip())
+                _, cand_markers = project_ortho_box_to_nearest_raw_frames(
+                    det.polygon, registered_frame_records_early, top_k=8
+                )
+                inside_markers = [m for m in cand_markers if m.get("inside_frame") and m.get("image_path")]
+                if len(cur_frames) < int(self.config.multi_view_consensus_min_frames) and len(inside_markers) > len(cur_frames):
+                    extra_aliases = list(det.source_frame_aliases)
+                    extra_det_aliases = list(det.source_detection_aliases)
+                    for m in inside_markers:
+                        if len(cur_frames) >= int(self.config.multi_view_consensus_min_frames):
+                            break
+                        r_path = str(Path(str(m["image_path"])))
+                        f_key = hashlib.sha256(str(Path(r_path).resolve()).casefold().encode("utf-8")).hexdigest()[:16]
+                        if f_key in cur_frames:
+                            continue
+                        poly_px = m.get("polygon_px") or []
+                        if len(poly_px) != 4:
+                            continue
+                        # Check 1: sub-threshold raw candidate in that surrounding frame
+                        r_res = raw_by_path.get(r_path)
+                        confirmed_in_neighbor = False
+                        if r_res and r_res.detections:
+                            p_arr = np.asarray(poly_px, dtype=float)
+                            c_arr = p_arr.mean(axis=0)
+                            diag = max(12.0, float(np.linalg.norm(p_arr.max(axis=0) - p_arr.min(axis=0))))
+                            for r_det in r_res.detections:
+                                if r_det.class_index == det.class_index:
+                                    rc = np.asarray(r_det.polygon, dtype=float).mean(axis=0)
+                                    if float(np.linalg.norm(c_arr - rc)) <= 0.70 * diag:
+                                        confirmed_in_neighbor = True
+                                        break
+                        # Check 2: calibrated radiometric confirmation at the exact projected module spot
+                        if not confirmed_in_neighbor and not is_mechanical_zero_class(det.class_index) and float(det.confidence) >= self.config.conf_thresh:
+                            try:
+                                tm_chk = measure_raw_frame_temperatures(
+                                    r_path, [{"class_index": det.class_index, "polygon_px": poly_px}]
+                                )
+                                if tm_chk and tm_chk[0] and (tm_chk[0].get("delta_t_c") or 0.0) >= 3.5:
+                                    confirmed_in_neighbor = True
+                            except Exception:
+                                pass
+                        if confirmed_in_neighbor:
+                            cur_frames.add(f_key)
+                            extra_aliases.append(f_key)
+                            inj_id = f"{f_key}-mv{len(extra_det_aliases) + 1:04d}"
+                            extra_det_aliases.append(inj_id)
+                            surrounding_injected_by_path.setdefault(r_path, []).append(
+                                replace(
+                                    det,
+                                    polygon=tuple((float(pt[0]), float(pt[1])) for pt in poly_px),
+                                    source_id=f"raw:{Path(r_path).name}",
+                                    source_frame_id=f_key,
+                                    source_detection_id=inj_id,
+                                    consensus_promoted=True,
+                                )
+                            )
+                    det = replace(
+                        det,
+                        source_frame_aliases=tuple(sorted(set(extra_aliases))),
+                        source_detection_aliases=tuple(sorted(set(extra_det_aliases))),
+                    )
+                upgraded_primary.append(det)
+            primary_image = upgraded_primary
+
+        def _covering_registered_count(d_obj: OBBDetection) -> int:
+            if not registered_frame_records_early:
+                return 1
+            _, all_m = project_ortho_box_to_nearest_raw_frames(
+                d_obj.polygon, registered_frame_records_early, top_k=max(4, int(self.config.multi_view_consensus_min_frames) + 1)
+            )
+            cnt = sum(1 for m in all_m if m.get("inside_frame"))
+            return max(1, cnt)
+
+        hybrid_triangulation_summary: dict[str, Any] | None = None
+        if self.config.hybrid_missed_defect_pipeline:
+            from .hybrid_pipeline import run_pass2_and_triangulation
+
+            pass1_high = [d for d in primary_image if float(d.confidence) >= self.config.conf_thresh]
+            pass2_low = [d for d in primary_image if float(d.confidence) < self.config.conf_thresh]
+
+            def _redetect_single_frame_neighbor(img_path_str: str, poly_px_list: list[list[float]], floor_val: float) -> list[OBBDetection]:
+                try:
+                    _asset_p, _inf_p, rgb_arr, _err_p = self._prepare_full_image(
+                        img_path_str,
+                        self.multiband_profile,
+                        thermal_contrast_normalization=self.config.thermal_contrast_normalization,
+                        thermal_contrast_method="clahe" if self.config.thermal_contrast_method == "none" else self.config.thermal_contrast_method,
+                        thermal_contrast_tables_only=False,
+                    )
+                    if rgb_arr is None:
+                        return []
+                    xs_p = [float(pt[0]) for pt in poly_px_list]
+                    ys_p = [float(pt[1]) for pt in poly_px_list]
+                    ih_p, iw_p = rgb_arr.shape[:2]
+                    cx_p, cy_p = 0.5 * (min(xs_p) + max(xs_p)), 0.5 * (min(ys_p) + max(ys_p))
+                    win_side = min(iw_p, ih_p, min(1024, max(320, int(max(max(xs_p) - min(xs_p), max(ys_p) - min(ys_p)) * 6))))
+                    x0_c = max(0, min(max(0, iw_p - win_side), int(round(cx_p - 0.5 * win_side))))
+                    y0_c = max(0, min(max(0, ih_p - win_side), int(round(cy_p - 0.5 * win_side))))
+                    x1_c = min(iw_p, x0_c + win_side)
+                    y1_c = min(ih_p, y0_c + win_side)
+                    crop_rgb = rgb_arr[y0_c:y1_c, x0_c:x1_c]
+                    if crop_rgb.size == 0:
+                        return []
+                    if self.raw_batch_detector_fn is not None:
+                        res_b = self.raw_batch_detector_fn([crop_rgb], floor_val)
+                        c_dets = list(res_b[0]) if res_b else []
+                    else:
+                        c_dets = [d for d in self.detector_fn(crop_rgb) if float(d.confidence) >= floor_val]
+                    target_c = np.array([cx_p - x0_c, cy_p - y0_c], dtype=float)
+                    tol = max(24.0, 0.85 * max(max(xs_p) - min(xs_p), max(ys_p) - min(ys_p)))
+                    layout_ids = {0, 12, 13, 34}
+                    return [
+                        d for d in c_dets
+                        if int(d.class_index) not in layout_ids
+                        and np.isfinite(float(d.confidence))
+                        and float(d.confidence) >= floor_val
+                        and float(np.linalg.norm(np.asarray(d.polygon, dtype=float).mean(axis=0) - target_c)) <= tol
+                    ]
+                except Exception:
+                    return []
+
+            raw_lookup = {str(Path(r.asset_path)): r for r in original_raw_results}
+            primary_image, _triage_map, hybrid_triangulation_summary = run_pass2_and_triangulation(
+                primary_detections=pass1_high,
+                pass2_candidates=pass2_low,
+                registered_frames=registered_frame_records_early,
+                raw_results_by_path=raw_lookup,
+                conf_thresh=self.config.conf_thresh,
+                pass2_conf_floor=self.config.pass2_conf_floor,
+                pass2_min_delta_t_c=self.config.pass2_min_delta_t_c,
+                redetect_crop_fn=_redetect_single_frame_neighbor,
+            )
+            consensus_promoted_count = int(hybrid_triangulation_summary.get("pass2_recovered_count", 0))
+        else:
+            primary_image, consensus_promoted_count = apply_multiview_consensus(
+                primary_image,
+                confidence_threshold=self.config.conf_thresh,
+                minimum_frames=self.config.multi_view_consensus_min_frames,
+                strict_verification=bool(self.config.multi_view_verification),
+                boost_confidence=bool(self.config.multi_view_verification),
+                covering_frames_fn=_covering_registered_count if bool(self.config.multi_view_verification) else None,
+            )
 
         retained_ortho: list[OBBDetection] = []
         suppressed_ortho = 0
@@ -2071,7 +3412,8 @@ class InferencePipeline:
                 )
                 duplicate = any(
                     self._same_issue_on_map(
-                        detection, primary_image[index], ortho_polygon, image_polygons[index]
+                        detection, primary_image[index], ortho_polygon, image_polygons[index],
+                        class_agnostic=self.config.class_agnostic_nms,
                     )
                     for index in sorted(candidate_indexes)
                     if image_polygons[index] is not None
@@ -2081,7 +3423,100 @@ class InferencePipeline:
                 else:
                     retained_ortho.append(replace(detection, source_id="orthomosaic_gap_fill"))
 
-        fused_detections = tuple([*primary_image, *retained_ortho])
+        from .radiometry import (
+            is_mechanical_zero_class,
+            mechanical_zero_measurement,
+            measure_raw_frame_temperatures,
+            reconcile_multiframe_glare_temperatures,
+        )
+        registered_frame_records = [row for row in registration_rows if row.get("homography") and row.get("width") and row.get("height")]
+        enriched_fused: list[OBBDetection] = []
+        # Measure across BOTH nearest raw frames per detection so view-dependent sun glare is filtered out!
+        per_raw_image_queries: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+        post_fused = list(primary_image) + list(retained_ortho)
+        if len(post_fused) >= 2:
+            post_fused = deduplicate_tile_detections(
+                post_fused,
+                iou_threshold=self.config.iou_thresh,
+                class_agnostic=self.config.class_agnostic_nms,
+                ground_transform=ortho_res.transform if ortho_res.coordinate_space == "georeferenced" and ortho_res.crs else None,
+            )
+        for det in post_fused:
+            pref_names: set[str] = set()
+            if det.source_id and str(det.source_id).startswith("raw:"):
+                pref_names.add(str(det.source_id).split("raw:", 1)[1])
+            near_paths, near_markers = project_ortho_box_to_nearest_raw_frames(
+                det.polygon,
+                registered_frame_records,
+                preferred_image_names=pref_names,
+                top_k=4,
+            )
+            det_updated = replace(det, nearest_raw_images=near_paths, raw_image_markers=near_markers)
+            if is_mechanical_zero_class(det_updated.class_index):
+                det_updated = replace(det_updated, **mechanical_zero_measurement())
+                enriched_fused.append(det_updated)
+                continue
+            idx_in_fused = len(enriched_fused)
+            enriched_fused.append(det_updated)
+            for m in near_markers:
+                if m.get("inside_frame") and m.get("image_path") and m.get("polygon_px"):
+                    per_raw_image_queries.setdefault(str(m["image_path"]), []).append(
+                        (idx_in_fused, {"class_index": det_updated.class_index, "polygon_px": m["polygon_px"]})
+                    )
+        if per_raw_image_queries:
+            collected_by_fused: dict[int, list[dict[str, object]]] = {}
+            try:
+                query_entries = list(per_raw_image_queries.items())
+                rad_workers = min(len(query_entries), max(1, min(8, int(self.config.raw_workers))))
+
+                def _measure_projected_entry(entry: tuple[str, list[tuple[int, dict[str, Any]]]]):
+                    r_img_path, items_for_img = entry
+                    pseudo_dets = [q_dict for _, q_dict in items_for_img]
+                    return items_for_img, measure_raw_frame_temperatures(r_img_path, pseudo_dets)
+
+                if rad_workers <= 1:
+                    measured_batches = [_measure_projected_entry(entry) for entry in query_entries]
+                else:
+                    with ThreadPoolExecutor(max_workers=rad_workers, thread_name_prefix="opt2-glare-rad") as rad_pool:
+                        measured_batches = list(rad_pool.map(_measure_projected_entry, query_entries))
+
+                for items_for_img, t_list in measured_batches:
+                    if len(t_list) == len(items_for_img):
+                        for (f_idx, _), tm in zip(items_for_img, t_list):
+                            if tm and tm.get("t_max_c") is not None:
+                                collected_by_fused.setdefault(f_idx, []).append(tm)
+                for f_idx, tm_views in collected_by_fused.items():
+                    reconciled = reconcile_multiframe_glare_temperatures(tm_views)
+                    if reconciled:
+                        enriched_fused[f_idx] = replace(enriched_fused[f_idx], **reconciled)
+            except Exception:
+                logging.debug("Multi-view glare-filtered raw temperature projection skipped safely", exc_info=True)
+
+        if self.config.reflectance_map_path and enriched_fused:
+            unmeasured_indices = [
+                idx_u for idx_u, d_u in enumerate(enriched_fused)
+                if d_u.t_max_c is None and not is_mechanical_zero_class(d_u.class_index)
+            ]
+            if unmeasured_indices:
+                try:
+                    from .radiometry import measure_reflectance_map_temperatures
+                    refl_fallback = measure_reflectance_map_temperatures(
+                        self.config.reflectance_map_path,
+                        [enriched_fused[idx_u] for idx_u in unmeasured_indices],
+                        ortho_transform=ortho_res.transform,
+                        ortho_crs=ortho_res.crs_wkt or ortho_res.crs,
+                        ortho_width=ortho_res.width,
+                        ortho_height=ortho_res.height,
+                    )
+                    for idx_u, tm_u in zip(unmeasured_indices, refl_fallback):
+                        if tm_u and tm_u.get("t_max_c") is not None:
+                            enriched_fused[idx_u] = replace(
+                                enriched_fused[idx_u],
+                                **{k: v for k, v in tm_u.items() if hasattr(enriched_fused[idx_u], k)},
+                            )
+                except Exception:
+                    pass
+        fused_detections = tuple(enriched_fused)
         primary_map = None
         if ortho_res.coordinate_space == "georeferenced":
             primary_map = replace(
@@ -2099,19 +3534,37 @@ class InferencePipeline:
         # previews from the ordinary review layer. The image-coordinate archive
         # needs the original pixel polygons; map-layer polygons cannot be
         # transformed back reliably after registration and deduplication.
+        mapped_source_ids: set[str] = pre_size_mapped_ids | {
+            str(d.source_detection_id) for d in mapped_image_detections if d.source_detection_id
+        }
         accepted_source_ids: set[str] = set()
         for detection in primary_image:
             if detection.source_detection_id:
                 accepted_source_ids.add(detection.source_detection_id)
             accepted_source_ids.update(detection.source_detection_aliases)
+        strict_mv = bool(
+            self.config.multi_view_verification
+            or self.config.class_agnostic_nms
+            or (self.config.use_module_dimensions and self.config.module_dimensions)
+        )
         raw_image_results = [
-            replace(result, detections=tuple(
-                detection for detection in result.detections
-                if np.isfinite(float(detection.confidence)) and (
-                    float(detection.confidence) >= self.config.conf_thresh
-                    or (detection.source_detection_id and detection.source_detection_id in accepted_source_ids)
-                )
-            ))
+            replace(result, detections=tuple([
+                *(
+                    detection for detection in result.detections
+                    if np.isfinite(float(detection.confidence)) and (
+                        (detection.source_detection_id in accepted_source_ids)
+                        if (strict_mv and detection.source_detection_id and detection.source_detection_id in mapped_source_ids)
+                        else (
+                            float(detection.confidence) >= self.config.conf_thresh
+                            or (detection.source_detection_id and detection.source_detection_id in accepted_source_ids)
+                        )
+                    )
+                ),
+                *(
+                    inj for inj in surrounding_injected_by_path.get(str(Path(result.asset_path)), ())
+                    if inj.source_detection_id in accepted_source_ids
+                ),
+            ]))
             for result in raw_results
         ]
 
@@ -2154,5 +3607,6 @@ class InferencePipeline:
             "orthomosaic_gap_fill_count": len(retained_ortho),
             "orthomosaic_duplicates_suppressed": suppressed_ortho,
             "unmapped_raw_detection_count": unmapped_raw_count,
+            "hybrid_triangulation": hybrid_triangulation_summary,
         }
 

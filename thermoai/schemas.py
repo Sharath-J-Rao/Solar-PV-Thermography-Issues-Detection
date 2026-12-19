@@ -115,6 +115,90 @@ class ReviewedMissedIssueRequest(BaseModel):
     class_index: int = Field(ge=0, le=40)
     polygon: list[list[float]] = Field(min_length=4, max_length=4)
     notes: str = Field(default="", max_length=1000)
+    review_status: str = Field(default="confirmed", pattern="^(confirmed|rejected|needs_review|unclassified)$")
+
+
+class DetectionSaveAllItem(BaseModel):
+    id: str = Field(min_length=1, max_length=128)
+    asset_path: str = Field(min_length=1, max_length=4096)
+    manual: bool = False
+    deleted: bool = False
+    excluded: bool | None = None
+    class_index: int | None = Field(default=None, ge=0, le=40)
+    polygon: list[list[float]] | None = None
+    review_status: str | None = Field(default=None, pattern="^(confirmed|rejected|needs_review|unclassified)$")
+    notes: str | None = Field(default=None, max_length=2000)
+    edit_geometry_or_class: bool = False
+    edit_review: bool = False
+
+
+class DetectionSaveAllRequest(BaseModel):
+    items: list[DetectionSaveAllItem] = Field(default_factory=list, max_length=5000)
+
+
+class ImportMissedGeoJSONRequest(BaseModel):
+    asset_path: str | None = Field(default=None, max_length=4096)
+    reflectance_map_path: str | None = Field(default=None, max_length=4096)
+    geojson_path: str | None = Field(default=None, max_length=4096)
+    geojson_data: dict[str, Any] | None = None
+    geojson_crs: str | None = Field(default=None, max_length=128)
+    default_class_index: int | None = Field(default=None, ge=0, le=40)
+    use_default_class_for_unclassified: bool = False
+    match_same_class_only: bool = False
+    include_layout_features: bool = True
+    replace_existing: bool = False
+    review_geojson_only: bool = False
+    reward_matched_positives: bool = True
+    penalize_unmatched_false_positives: bool = False
+    exclude_hotspots_from_2x_weight: bool = True
+    overlap_iou_threshold: float = Field(default=0.20, ge=0.05, le=0.95)
+    containment_threshold: float = Field(default=0.45, ge=0.10, le=0.95)
+    min_area_px: float = Field(default=4.0, gt=0.0, le=100000.0)
+
+
+class CheckIssueInRawImagesRequest(BaseModel):
+    detection_id: str | None = Field(default=None, max_length=120)
+    asset_path: str | None = Field(default=None, max_length=1024)
+    class_index: int = Field(default=1, ge=0, le=40)
+    polygon: list[list[float]] = Field(min_length=3, max_length=16)
+    raw_folder_path: str | None = Field(default=None, max_length=1024)
+    calibration_path: str | None = Field(default=None, max_length=1024)
+    calibration_crs: str | None = Field(default=None, max_length=128)
+    probe_model: bool = True
+
+
+class BatchDetectDiscoverRequest(BaseModel):
+    source_root: str = Field(min_length=1, max_length=1024)
+    module_type: str | None = Field(default=None, max_length=64)
+
+
+class OpenFolderRequest(BaseModel):
+    path: str = Field(min_length=1, max_length=1024)
+
+
+class StandaloneVLMChatRequest(BaseModel):
+    conversation_id: str | None = Field(default=None, max_length=64)
+    message: str = Field(default="", max_length=4000)
+    job_id: str | None = Field(default=None, max_length=128)
+    focused_detection_id: str | None = Field(default=None, max_length=128)
+    mode: str = Field(default="chat", max_length=32)
+    image_data_urls: list[str] = Field(default_factory=list, max_length=6)
+    attachment_ids: list[str] = Field(default_factory=list, max_length=6)
+
+
+class ClearAllDetectionsRequest(BaseModel):
+    asset_path: str | None = Field(default=None, max_length=4096)
+
+
+class OpenManualWorkspaceRequest(BaseModel):
+    asset_path: str = Field(min_length=1, max_length=4096)
+    reflectance_map_path: str | None = Field(default=None, max_length=4096)
+    module_type: str = Field(default="other", max_length=40)
+
+
+class AttachReflectanceMapRequest(BaseModel):
+    reflectance_map_path: str = Field(min_length=1, max_length=4096)
+    overwrite_raw_image_temperatures: bool = False
 
 
 class ExportExcludedHardNegativesRequest(BaseModel):
@@ -130,6 +214,19 @@ class NegativeSampleAddRequest(BaseModel):
 
 class NegativeSamplePreviewRequest(BaseModel):
     path: str = Field(min_length=1, max_length=2048)
+
+
+
+
+class NegativeSampleGeoJSONImportRequest(BaseModel):
+    source_path: str = Field(min_length=1, max_length=4096)
+    geojson_path: str = Field(min_length=1, max_length=4096)
+    geojson_crs: str | None = Field(default=None, max_length=128)
+    category: str = Field(default="normal_pv", min_length=1, max_length=64)
+    as_hard_negative_2x: bool = False
+    module_type: str = Field(default="crystalline_silicon", max_length=64)
+    tile_clean_modules_1024: bool = True
+    padding_fraction: float = Field(default=0.25, ge=0.0, le=1.0)
 
 
 class NegativeSampleClipRequest(BaseModel):
@@ -156,7 +253,7 @@ class MakeDatasetRequest(BaseModel):
     min_area_px: float = Field(default=4.0, gt=0.0)
     geojson_crs: str | None = Field(default=None, max_length=128)
     include_background_tiles: bool = False
-    map_selected_classes_to_hotspot: bool = False
+    map_selected_classes_to_hotspot: bool = True
     thermal_contrast_normalization: bool = False
     thermal_contrast_method: str = Field(default="none", pattern="^(none|auto|clahe|wallis|both)$")
     thermal_contrast_tables_only: bool = False
@@ -172,7 +269,7 @@ class MakeDatasetFolderRequest(BaseModel):
     overlap: float = Field(default=0.2, ge=0.0, le=0.8)
     min_area_px: float = Field(default=4.0, gt=0.0)
     geojson_crs: str | None = Field(default=None, max_length=128)
-    map_selected_classes_to_hotspot: bool = False
+    map_selected_classes_to_hotspot: bool = True
     thermal_contrast_normalization: bool = False
     thermal_contrast_method: str = Field(default="none", pattern="^(none|auto|clahe|wallis|both)$")
     thermal_contrast_tables_only: bool = False
@@ -227,6 +324,7 @@ class ModuleDimensionSet(BaseModel):
 class DetectRequest(BaseModel):
     mode: str = Field(default="orthomosaic_only")
     asset_path: str | None = Field(default=None, max_length=2048)
+    reflectance_map_path: str | None = Field(default=None, max_length=2048)
     raw_folder_path: str | None = Field(default=None, max_length=2048)
     calibration_path: str | None = Field(default=None, max_length=2048)
     calibration_crs: str | None = Field(default=None, max_length=128)
@@ -238,13 +336,20 @@ class DetectRequest(BaseModel):
     module_type: str | None = Field(default=None, max_length=40)
     conf: float = Field(default=0.25, ge=0.01, le=1.0)
     iou: float = Field(default=0.45, ge=0.05, le=1.0)
-    class_agnostic_nms: bool = False
+    class_agnostic_nms: bool = True
+    consolidate_technology_classes: bool = True
     thermal_contrast_normalization: bool = False
     thermal_contrast_method: str = Field(default="none", pattern="^(none|auto|clahe|wallis|both)$")
     thermal_contrast_tables_only: bool = False
     tile_profile: str | None = Field(default=None, pattern=r"^\d+x\d+$")
     overlap_pct: float | None = Field(default=None, ge=0.0, le=60.0)
     tile_raw_images: bool = True
+    multi_view_verification: bool = True
+    multi_view_min_frames: int = Field(default=3, ge=2, le=6)
+    force_grayscale: bool = False
+    hybrid_missed_defect_pipeline: bool = True
+    pass2_conf_floor: float = Field(default=0.12, ge=0.03, le=0.50)
+    pass2_min_delta_t_c: float = Field(default=2.5, ge=0.5, le=30.0)
 
 
 class GeoJSONDetectionInput(BaseModel):
@@ -274,7 +379,7 @@ class ExportONNXRequest(BaseModel):
 
 
 class BrowseRequest(BaseModel):
-    kind: str = Field(default="file", pattern="^(file|dir)$")
+    kind: str = Field(default="file", pattern="^(file|dir|zip)$")
     title: str = Field(default="Select path")
     initial_dir: str = Field(default="", max_length=1024)
 
@@ -282,3 +387,45 @@ class ChangeFolderRequest(BaseModel):
     path: str = Field(min_length=1, max_length=2048)
 
 
+
+
+class VLMTrainConfigRequest(BaseModel):
+    """Full UI hyperparameter & dataset configuration for VLM LoRA fine-tuning."""
+
+    project_id: str | None = Field(default=None, max_length=128)
+    scope_job_id: str | None = Field(default=None, max_length=128)
+    include_needs_review: bool = False
+    base_model: str = Field(default="Qwen/Qwen2.5-VL-7B-Instruct", min_length=2, max_length=512)
+    template: str = Field(default="qwen2_vl", min_length=2, max_length=64)
+    finetuning_type: Literal["lora", "full"] = "lora"
+    quantization_bit: Literal["none", "4", "8"] = "4"
+    precision: Literal["bf16", "fp16", "fp32"] = "bf16"
+    lora_rank: int = Field(default=16, ge=2, le=256)
+    lora_alpha: int = Field(default=32, ge=2, le=512)
+    lora_dropout: float = Field(default=0.05, ge=0.0, le=0.5)
+    lora_target: str = Field(default="all", min_length=1, max_length=256)
+    freeze_vision_tower: bool = True
+    freeze_multi_modal_projector: bool = False
+    learning_rate: float = Field(default=1.0e-4, gt=0.0, le=1.0e-2)
+    num_train_epochs: float = Field(default=3.0, ge=0.5, le=50.0)
+    per_device_train_batch_size: int = Field(default=1, ge=1, le=32)
+    gradient_accumulation_steps: int = Field(default=8, ge=1, le=128)
+    cutoff_len: int = Field(default=2048, ge=512, le=16384)
+    image_max_pixels: int = Field(default=589824, ge=65536, le=4194304)
+    lr_scheduler_type: Literal["cosine", "linear", "constant"] = "cosine"
+    warmup_ratio: float = Field(default=0.10, ge=0.0, le=0.50)
+    val_size: float = Field(default=0.10, ge=0.0, le=0.40)
+    auto_merge_lora: bool = True
+    output_dir: str | None = Field(default=None, max_length=1024)
+
+
+class VLMOllamaBuildRequest(BaseModel):
+    """Configuration for 1-click local Ollama SolarPV domain-auditor model creation."""
+
+    project_id: str | None = Field(default=None, max_length=128)
+    scope_job_id: str | None = Field(default=None, max_length=128)
+    ollama_base_model: str = Field(default="qwen2.5vl:7b", min_length=2, max_length=160)
+    ollama_model_name: str = Field(default="solarpv-vlm", min_length=2, max_length=80)
+    ollama_temperature: float = Field(default=0.10, ge=0.0, le=1.0)
+    ollama_num_ctx: int = Field(default=8192, ge=2048, le=32768)
+    auto_activate_in_settings: bool = True

@@ -139,14 +139,18 @@ def extract_padded_tile_with_mask(
 
 def tile_affine(source_transform, window: TileWindow):
     """Return the affine transform for a tile window without changing pixel size."""
+    from .geo import _SimpleAffine, coerce_affine
     try:
-        from affine import Affine
-    except ImportError as exc:  # pragma: no cover - dependency is present with rasterio
-        raise TilingError("affine is required to derive tile transforms") from exc
-    transform = source_transform if isinstance(source_transform, Affine) else Affine(*tuple(source_transform)[:6])
+        transform = coerce_affine(source_transform)
+    except Exception as exc:
+        raise TilingError(f"Source affine must contain 6 finite coefficients: {exc}") from exc
     if not all(math.isfinite(v) for v in tuple(transform)[:6]) or transform.is_degenerate:
         raise TilingError("Source affine must be finite and invertible")
-    return transform * Affine.translation(window.x_off, window.y_off)
+    try:
+        from affine import Affine
+        return transform * Affine.translation(window.x_off, window.y_off)
+    except ImportError:
+        return _SimpleAffine(*tuple(transform)[:6]) * _SimpleAffine.translation(window.x_off, window.y_off)
 
 
 def map_model_polygon_to_source(

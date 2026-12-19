@@ -1,6 +1,8 @@
 """Child-process entry point for an isolated YOLO26-OBB training run."""
 from __future__ import annotations
 
+from contextlib import closing
+
 import argparse
 import json
 import os
@@ -18,14 +20,19 @@ def _check_training_worker_health(database_path: str) -> dict[str, str]:
 
     db = Path(database_path).expanduser().resolve()
     store = SQLiteStore(db)
-    with store.connect() as conn:
+    with closing(store.connect()) as conn:
         conn.execute("SELECT 1").fetchone()
     return {"status": "ok", "database": str(db)}
 
 
 def _poll_training_queue(database_path: str, app_home_path: str, poll_seconds: float, stop_event: threading.Event) -> int:
+    from datetime import datetime, timezone
     from thermoai.diagnostics import configure_app_logging
-    from thermoai.filesystem import is_link_or_reparse_point, reject_linked_path_components
+    from thermoai.filesystem import (
+        is_link_or_reparse_point,
+        is_regular_nonsymlink_file,
+        reject_linked_path_components,
+    )
     from thermoai.settings import SettingsStore
     from thermoai.store import SQLiteStore
     from thermoai.training_job_runner import execute_training_job
@@ -35,64 +42,137 @@ def _poll_training_queue(database_path: str, app_home_path: str, poll_seconds: f
     app_home = Path(app_home_path).expanduser().absolute()
     if is_link_or_reparse_point(app_home):
         raise ValueError("Application home cannot be a symbolic link or reparse point.")
+    previous_solarpv_home = os.environ.get("SOLARPV_HOME")
     os.environ["SOLARPV_HOME"] = str(app_home)
-    configure_app_logging(app_home)
-    db_path = Path(database_path).expanduser().absolute()
-    reject_linked_path_components(app_home, db_path, label="Training worker database")
-    store = SQLiteStore(db_path)
-    settings = SettingsStore(app_home / "user_settings.json")
-    owner = f"training-worker:{uuid.uuid4().hex}"
-    interval = max(0.2, min(60.0, float(poll_seconds)))
+    try:
+        configure_app_logging(app_home)
+        db_path = Path(database_path).expanduser().absolute()
+        reject_linked_path_components(app_home, db_path, label="Training worker database")
+        store = SQLiteStore(db_path)
+        settings = SettingsStore(app_home / "user_settings.json")
+        owner = f"training-worker:{uuid.uuid4().hex}"
+        interval = max(0.2, min(60.0, float(poll_seconds)))
 
-    while not stop_event.is_set():
-        job_id = store.claim_queued_worker_job("training", owner)
-        if not job_id:
-            stop_event.wait(interval)
-            continue
-        raw_job = store.get_job_request(job_id) or {}
-        req_payload = raw_job.get("request") or {}
-        hb_stop = threading.Event()
+        while not stop_event.is_set():
+            job_id = store.claim_queued_worker_job("training", owner)
+            if not job_id:
+                stop_event.wait(interval)
+                continue
+            raw_job = store.get_job_request(job_id) or {}
+            req_payload = raw_job.get("request") or {}
+            hb_stop = threading.Event()
+            timeout_timer: threading.Timer | None = None
+            timeout_triggered = threading.Event()
+            cancel_path: Path | None = None
+            pause_path: Path | None = None
 
-        def _heartbeat() -> None:
-            while not hb_stop.wait(10.0):
+            def _heartbeat() -> None:
+                while not hb_stop.wait(10.0):
+                    try:
+                        store.heartbeat_worker_claim(job_id, owner)
+                    except Exception:
+                        break
+
+            hb_thread = threading.Thread(target=_heartbeat, name=f"train-hb-{job_id[:8]}", daemon=True)
+            hb_thread.start()
+            try:
+                train_req = TrainRequest.model_validate(req_payload)
+                worker_dir = app_home / "cache" / "training_workers"
+                if is_link_or_reparse_point(app_home / "cache") or is_link_or_reparse_point(worker_dir):
+                    raise RuntimeError("Training worker cache directory cannot be a link or reparse point.")
+                worker_dir.mkdir(parents=True, exist_ok=True)
+                reject_linked_path_components(app_home, worker_dir, label="Training worker directory")
+                cancel_path = reject_linked_path_components(app_home, worker_dir / f"{job_id}.cancel", label="Training cancel marker")
+                pause_path = reject_linked_path_components(app_home, worker_dir / f"{job_id}.pause", label="Training pause marker")
+
+                raw_timeout = os.environ.get("SOLARPV_TRAINING_JOB_TIMEOUT_SECONDS", "").strip()
                 try:
-                    store.heartbeat_worker_claim(job_id, owner)
-                except Exception:
-                    break
+                    timeout_seconds = float(raw_timeout) if raw_timeout else 0.0
+                except ValueError:
+                    timeout_seconds = 0.0
+                if timeout_seconds > 0:
+                    def _on_timeout() -> None:
+                        timeout_triggered.set()
+                        try:
+                            if cancel_path is not None and not is_link_or_reparse_point(cancel_path) and not cancel_path.exists():
+                                flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+                                         | getattr(os, "O_NOFOLLOW", 0))
+                                fd = os.open(str(cancel_path), flags, 0o600)
+                                try:
+                                    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                                        fd = -1
+                                        stream.write(datetime.now(timezone.utc).isoformat(timespec="seconds"))
+                                finally:
+                                    if fd >= 0:
+                                        os.close(fd)
+                        except OSError:
+                            pass
+                    timeout_timer = threading.Timer(timeout_seconds, _on_timeout)
+                    timeout_timer.daemon = True
+                    timeout_timer.start()
 
-        hb_thread = threading.Thread(target=_heartbeat, name=f"train-hb-{job_id[:8]}", daemon=True)
-        hb_thread.start()
-        try:
-            train_req = TrainRequest.model_validate(req_payload)
-            worker_dir = app_home / "cache" / "training_workers"
-            worker_dir.mkdir(parents=True, exist_ok=True)
-            ctx = TrainingWorkerContext(
-                job_id=job_id,
-                run_id=str(raw_job.get("run_id") or ""),
-                project_id=str(raw_job.get("project_id") or ""),
-                app_home=str(app_home),
-                database_path=str(db_path),
-                cancel_file=str(worker_dir / f"{job_id}.cancel"),
-                pause_file=str(worker_dir / f"{job_id}.pause"),
-                dispatch_owner=owner,
-                request=req_payload,
-            )
-            services = TrainingWorkerServices(context=ctx, app_home=app_home, store=store, settings=settings)
-            execute_training_job(train_req, services=services, http_exception_cls=RuntimeError)
-        except Exception as exc:
-            store.update_job(
-                job_id,
-                dispatch_owner=owner,
-                status="failed",
-                phase="failed",
-                message=f"Queued training job failed: {exc}",
-                error={"type": type(exc).__name__, "message": str(exc)},
-            )
-        finally:
-            hb_stop.set()
-            hb_thread.join(timeout=2.0)
-    return 0
-
+                ctx = TrainingWorkerContext(
+                    job_id=job_id,
+                    run_id=str(raw_job.get("run_id") or ""),
+                    project_id=str(raw_job.get("project_id") or ""),
+                    app_home=str(app_home),
+                    database_path=str(db_path),
+                    cancel_file=str(cancel_path),
+                    pause_file=str(pause_path),
+                    dispatch_owner=owner,
+                    request=req_payload,
+                )
+                services = TrainingWorkerServices(context=ctx, app_home=app_home, store=store, settings=settings)
+                execute_training_job(train_req, services=services, http_exception_cls=RuntimeError)
+                latest = store.get_job_status(job_id)
+                if latest and latest.get("status") in {"queued", "running"}:
+                    cancelling = str(latest.get("phase") or "").casefold() == "cancelling" or timeout_triggered.is_set()
+                    store.update_job(
+                        job_id,
+                        dispatch_owner=owner,
+                        status="cancelled" if cancelling else "failed",
+                        phase="timeout" if timeout_triggered.is_set() else ("cancelled" if cancelling else "worker_incomplete"),
+                        message=(
+                            f"Training job exceeded the {timeout_seconds:g}s timeout and was cancelled safely."
+                            if timeout_triggered.is_set()
+                            else ("Training worker stopped after a cancellation request." if cancelling else "Training handler returned without recording a terminal job state.")
+                        ),
+                        error=(
+                            {"type": "JobTimeout", "timeout_seconds": timeout_seconds}
+                            if timeout_triggered.is_set()
+                            else (None if cancelling else {"type": "WorkerIncomplete"})
+                        ),
+                    )
+            except (KeyboardInterrupt, SystemExit):
+                stop_event.set()
+                raise
+            except BaseException as exc:
+                store.update_job(
+                    job_id,
+                    dispatch_owner=owner,
+                    status="failed",
+                    phase="failed",
+                    message=f"Queued training job failed: {exc}",
+                    error={"type": type(exc).__name__, "message": str(exc)},
+                )
+            finally:
+                if timeout_timer is not None:
+                    timeout_timer.cancel()
+                for marker in (cancel_path, pause_path):
+                    if marker is not None:
+                        try:
+                            if is_regular_nonsymlink_file(marker):
+                                marker.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                hb_stop.set()
+                hb_thread.join(timeout=2.0)
+        return 0
+    finally:
+        if previous_solarpv_home is None:
+            os.environ.pop("SOLARPV_HOME", None)
+        else:
+            os.environ["SOLARPV_HOME"] = previous_solarpv_home
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run one persisted Solar PV training job or poll the queue")

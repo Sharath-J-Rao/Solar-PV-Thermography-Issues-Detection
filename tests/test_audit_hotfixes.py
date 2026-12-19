@@ -281,10 +281,13 @@ def test_backup_restore_rolls_back_existing_vlm_db_on_post_apply_failure(tmp_pat
     dst_home = tmp_path / "dst_home"
     dst_home.mkdir()
     dst_store = SQLiteStore(dst_home / "app.sqlite3")
+    import uuid
     vlm_path = dst_home / backup.VLM_DB_NAME
     ledger = VLMReviewLedger(vlm_path)
-    prop_id = ledger.create(conversation_id="conv-1", job_id="job-1", changes=[])
-    assert vlm_path.is_file()
+    conv_uuid = str(uuid.uuid4())
+    sample_changes = [{"detection_id": "d-1", "class_index": 2, "expected_class_index": 1}]
+    prop_id = ledger.create(conversation_id=conv_uuid, job_id="job-1", changes=sample_changes)
+    assert prop_id is not None and vlm_path.is_file()
 
     real_check = backup._check_database
     calls = {"n": 0}
@@ -301,4 +304,4 @@ def test_backup_restore_rolls_back_existing_vlm_db_on_post_apply_failure(tmp_pat
 
     assert vlm_path.is_file()
     restored_ledger = VLMReviewLedger(vlm_path)
-    restored_ledger.validate(prop_id, conversation_id="conv-1", job_id="job-1", changes=[])
+    restored_ledger.validate(prop_id, conversation_id=conv_uuid, job_id="job-1", changes=sample_changes)

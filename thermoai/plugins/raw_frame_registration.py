@@ -5,6 +5,8 @@ verify the mapping. A position-only match is never accepted as a georeference.
 """
 from __future__ import annotations
 
+from contextlib import closing
+
 import csv
 import logging
 import math
@@ -186,8 +188,13 @@ def _table_rows(path: Path, default_crs: str, override_crs: str | None) -> list[
         # into two cells even though each corresponding filename is a single token.
         header_fields = list(header)
         data_rows = parsed[header_index + 1:]
-        if len(header_fields) >= 8 and _norm(header_fields[0]) == "image" and _norm(header_fields[1]) == "name":
-            header_fields = ["Image Name", *header_fields[2:]]
+        if (
+            delimiter is None
+            and len(header_fields) >= 4
+            and _norm(header_fields[0]) in {"image", "photo", "file"}
+            and _norm(header_fields[1]) == "name"
+        ):
+            header_fields = [f"{header_fields[0]} {header_fields[1]}", *header_fields[2:]]
         for values in data_rows:
             if len(values) < len(header_fields):
                 continue
@@ -251,6 +258,33 @@ def _table_rows(path: Path, default_crs: str, override_crs: str | None) -> list[
     return rows
 
 
+def _parse_xmp_gps_coord(raw_value: Any, ref_value: Any = None) -> float | None:
+    """Parse decimal, DMS ('12,58.32N' / '12 58 19.2 S'), or Ref-qualified XMP GPS coordinates."""
+    if raw_value is None:
+        return None
+    text = str(raw_value).strip()
+    if not text:
+        return None
+    hemi = str(ref_value or "").strip().upper()[:1]
+    if text[-1:].upper() in {"N", "S", "E", "W"}:
+        hemi = text[-1:].upper()
+        text = text[:-1].strip()
+    sign = -1.0 if hemi in {"S", "W"} else 1.0
+    direct = _number(text)
+    if direct is not None:
+        return -abs(direct) if sign < 0 and direct > 0 else direct
+    parts = [p for p in re.split(r"[,:\s]+", text) if p]
+    if len(parts) in (2, 3):
+        nums = [_number(p) for p in parts]
+        if all(n is not None for n in nums):
+            deg = abs(float(nums[0]))
+            minutes = float(nums[1])
+            seconds = float(nums[2]) if len(nums) == 3 else 0.0
+            val = deg + (minutes / 60.0) + (seconds / 3600.0)
+            return (-val if (sign < 0 or str(parts[0]).strip().startswith("-")) else val)
+    return None
+
+
 def _xml_poses(path: Path, default_crs: str, override_crs: str | None) -> list[CameraPose]:
     """Read position references from Metashape-style camera XML or XMP sidecars."""
     try:
@@ -273,8 +307,8 @@ def _xml_poses(path: Path, default_crs: str, override_crs: str | None) -> list[C
                 flat[_norm(key.split("}")[-1].split(":")[-1])] = value
             if element.text and element.text.strip():
                 flat[_norm(element.tag.split("}")[-1].split(":")[-1])] = element.text.strip()
-        lat = _number(flat.get("gpslatitude") or flat.get("latitude"))
-        lon = _number(flat.get("gpslongitude") or flat.get("longitude"))
+        lat = _parse_xmp_gps_coord(flat.get("gpslatitude") or flat.get("latitude"), flat.get("gpslatituderef"))
+        lon = _parse_xmp_gps_coord(flat.get("gpslongitude") or flat.get("longitude"), flat.get("gpslongituderef"))
         alt = _number(flat.get("relativealtitude") or flat.get("gpsaltitude") or flat.get("absolutealtitude"))
         if lat is not None and lon is not None:
             image_name = path.name[:-4] if path.name.casefold().endswith(".xmp") else path.stem
@@ -293,21 +327,31 @@ def _xml_poses(path: Path, default_crs: str, override_crs: str | None) -> list[C
         if not label:
             continue
         x = y = z = None
+        used_geographic_attrs = False
         # Metashape XML may store a georeferenced camera reference or transform.
         for element in camera.iter():
             tag = element.tag.split("}")[-1].casefold()
             attrs = {_norm(k): v for k, v in element.attrib.items()}
             if tag in {"location", "position", "reference"}:
-                x = _number(attrs.get("x") or attrs.get("lon") or attrs.get("longitude"))
-                y = _number(attrs.get("y") or attrs.get("lat") or attrs.get("latitude"))
+                lon_val = _number(attrs.get("lon") or attrs.get("longitude"))
+                lat_val = _number(attrs.get("lat") or attrs.get("latitude"))
+                if lon_val is not None and lat_val is not None:
+                    x, y = lon_val, lat_val
+                    used_geographic_attrs = True
+                else:
+                    x = _number(attrs.get("x"))
+                    y = _number(attrs.get("y"))
                 z = _number(attrs.get("z") or attrs.get("alt") or attrs.get("altitude"))
                 if x is not None and y is not None:
                     break
         if x is None or y is None:
             continue
-        # Explicit longitude/latitude labels are WGS84; otherwise defer to the
-        # coordinate system declared by the file or supplied by the user.
-        coordinate_crs = "EPSG:4326" if ("lon" in str(camera.attrib).casefold() or "latitude" in str(camera.attrib).casefold()) else crs
+        # Explicit longitude/latitude attributes on the camera or matched location tag are WGS84.
+        coordinate_crs = (
+            "EPSG:4326"
+            if (used_geographic_attrs or "lon" in str(camera.attrib).casefold() or "latitude" in str(camera.attrib).casefold())
+            else crs
+        )
         poses.append(CameraPose(label, x, y, z, coordinate_crs, source_file=str(path)))
     return poses
 
@@ -673,6 +717,7 @@ def _pycolmap_filter_correspondences(raw_rgb: np.ndarray, ortho_rgb: np.ndarray,
             "matches": int(len(raw_points)) if raw_points is not None else 0,
         }
 
+    from contextlib import closing
     import sqlite3
     import tempfile
     from pathlib import Path
@@ -715,7 +760,7 @@ def _pycolmap_filter_correspondences(raw_rgb: np.ndarray, ortho_rgb: np.ndarray,
                     pycolmap.extract_features(str(database_path), str(image_dir))
             pycolmap.match_exhaustive(str(database_path))
 
-            with sqlite3.connect(str(database_path)) as connection:
+            with closing(sqlite3.connect(str(database_path))) as connection:
                 images = dict(connection.execute("SELECT name, image_id FROM images").fetchall())
                 if "raw_frame.png" not in images or "orthomosaic_window.png" not in images:
                     raise RuntimeError("PyCOLMAP database is missing one of the two input images")
@@ -883,26 +928,28 @@ class OrthomosaicRegistrar:
             raise RuntimeError("Rasterio is required for image-to-orthomosaic registration.") from exc
         self.path = Path(ortho_path)
         self.ds = rasterio.open(self.path)
-        self.target_crs = target_crs
-        # Registration can only produce map coordinates against a genuinely
-        # georeferenced orthomosaic whose CRS agrees with the inference result.
-        if self.ds.crs is None:
+        try:
+            self.target_crs = target_crs
+            # Registration can only produce map coordinates against a genuinely
+            # georeferenced orthomosaic whose CRS agrees with the inference result.
+            if self.ds.crs is None:
+                raise ValueError("The orthomosaic has no CRS; image registration cannot produce geographic coordinates.")
+            from pyproj import CRS
+            if target_crs and not CRS.from_user_input(self.ds.crs).equals(CRS.from_user_input(target_crs)):
+                raise ValueError("The requested registration CRS does not match the orthomosaic CRS.")
+            self.raster_crs = CRS.from_user_input(self.ds.crs).to_string()
+            self.transform = self.ds.transform
+            self.width = int(self.ds.width)
+            self.height = int(self.ds.height)
+            self.max_overview_dimension = max(1024, int(max_overview_dimension))
+            self.local_search_radius = max(512, int(local_search_radius))
+            self.support_image_paths = tuple(Path(item) for item in (support_image_paths or ()))
+            self.pose_index, self.pose_summary = load_camera_pose_index(
+                calibration_path, target_crs=target_crs, override_crs=calibration_crs)
+            self.pose_summary["matched_pose_records"] = 0
+        except Exception:
             self.ds.close()
-            raise ValueError("The orthomosaic has no CRS; image registration cannot produce geographic coordinates.")
-        from pyproj import CRS
-        if target_crs and not CRS.from_user_input(self.ds.crs).equals(CRS.from_user_input(target_crs)):
-            self.ds.close()
-            raise ValueError("The requested registration CRS does not match the orthomosaic CRS.")
-        self.raster_crs = CRS.from_user_input(self.ds.crs).to_string()
-        self.transform = self.ds.transform
-        self.width = int(self.ds.width)
-        self.height = int(self.ds.height)
-        self.max_overview_dimension = max(1024, int(max_overview_dimension))
-        self.local_search_radius = max(512, int(local_search_radius))
-        self.support_image_paths = tuple(Path(item) for item in (support_image_paths or ()))
-        self.pose_index, self.pose_summary = load_camera_pose_index(
-            calibration_path, target_crs=target_crs, override_crs=calibration_crs)
-        self.pose_summary["matched_pose_records"] = 0
+            raise
         self._overview: tuple[np.ndarray, float, float] | None = None
         self._overview_features = None
         # Rasterio dataset handles are not assumed thread-safe. Serialize only the
@@ -999,6 +1046,17 @@ class OrthomosaicRegistrar:
                 else:
                     rgb = np.transpose(scaled[:3], (1, 2, 0))
                 return rgb, width, height, width / out_w, height / out_h
+        if path.suffix.casefold() in {".fff", ".seq"}:
+            from ..flir_radiometry import render_flir_raw_visual_uint8
+            gray_u8 = render_flir_raw_visual_uint8(path)
+            if gray_u8 is None:
+                raise ValueError(f"Could not decode FLIR raw frame: {path.name}")
+            height, width = int(gray_u8.shape[0]), int(gray_u8.shape[1])
+            image = Image.fromarray(gray_u8, mode="L").convert("RGB")
+            if max(width, height) > max_dim:
+                image.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+            rgb = np.asarray(image).copy()
+            return rgb, width, height, width / rgb.shape[1], height / rgb.shape[0]
         with Image.open(path) as source:
             width, height = source.size
             image = source.convert("RGB")

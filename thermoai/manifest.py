@@ -42,7 +42,23 @@ def new_manifest(batch_id: str, items: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def write_manifest(path: str | Path, manifest: dict[str, Any]) -> None:
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    temp = Path(path).with_suffix(Path(path).suffix + ".tmp")
-    temp.write_text(json.dumps(manifest, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
-    temp.replace(path)
+    import os
+    import uuid
+    from .filesystem import is_link_or_reparse_point
+
+    target = Path(path)
+    if is_link_or_reparse_point(target) or is_link_or_reparse_point(target.parent):
+        raise ValueError(f"Refusing to write manifest through symbolic link or reparse point: {target}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = (json.dumps(manifest, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+    temp = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with temp.open("xb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if is_link_or_reparse_point(target):
+            raise ValueError(f"Manifest target became a symbolic link before publication: {target}")
+        os.replace(temp, target)
+    finally:
+        temp.unlink(missing_ok=True)

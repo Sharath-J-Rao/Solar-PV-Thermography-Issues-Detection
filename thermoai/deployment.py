@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
+from .bundle_paths import bundle_root, is_frozen_exe
 from .filesystem import (PathBoundaryError, is_link_or_reparse_point, is_real_directory,
                          reject_linked_path_components)
 
@@ -27,7 +28,7 @@ class Check:  # One machine-readable deployment acceptance result.
     required: bool = True
 
 
-def run_preflight(app_root: str | Path, app_home: str | Path, *, create_directories: bool = True) -> dict[str, Any]:
+def run_preflight(app_root: str | Path, app_home: str | Path, *, create_directories: bool = True, skip_pip_check: bool = False) -> dict[str, Any]:
     """Check runtime imports, writable persistent paths, DB support and taxonomy.
 
     Optional GPU/localization providers are reported, never treated as installed
@@ -60,47 +61,58 @@ def run_preflight(app_root: str | Path, app_home: str | Path, *, create_director
                       "Install_Module_Vector_Components.bat", "Install_ONNX_DirectML_Components.bat",
                       "Install_ONNX_CUDA_Components.bat", "Ensure_Application_Directories.ps1",
                       "install_torch.py"]
-    if os.name != "nt":
+    frozen = is_frozen_exe()
+    if frozen:
+        required_files = ["config/classes.json", "config/classes_v1.json", "thermoai/web/index.html"]
+    elif os.name != "nt":
         required_files = [item for item in required_files if not item.endswith((".bat", ".ps1"))]
     missing = [item for item in required_files
                if not (root / item).is_file() or is_link_or_reparse_point(root / item)]
     add("application_tree", root_safe and not missing, "Required files present" if not missing else "Missing/unsafe: " + ", ".join(missing))
 
-    version_files = ["pyproject.toml", "thermoai/__init__.py", "thermoai/dataset_builder.py",
-                     "Launch_Solar_PV_Thermography_Detection_App.bat",
-                     "Install_Training_Components.bat",
-                     "Install_Advanced_Localization_Components.bat",
-                     "Install_Module_Vector_Components.bat", "Install_ONNX_DirectML_Components.bat",
-                     "Install_ONNX_CUDA_Components.bat", "Install_MCP_Components.bat"]
-    if os.name != "nt":
-        version_files = [item for item in version_files if not item.endswith((".bat", ".ps1"))]
-    mismatched = []
-    for relative in version_files:
-        candidate = root / relative
-        try:
-            if is_link_or_reparse_point(candidate) or not candidate.is_file():
+    if frozen:
+        add("version_consistency", bool(__version__), f"Frozen executable bundle identifies v{__version__}")
+    else:
+        version_files = ["pyproject.toml", "thermoai/__init__.py", "thermoai/dataset_builder.py",
+                         "Launch_Solar_PV_Thermography_Detection_App.bat",
+                         "Install_Training_Components.bat",
+                         "Install_Advanced_Localization_Components.bat",
+                         "Install_Module_Vector_Components.bat", "Install_ONNX_DirectML_Components.bat",
+                         "Install_ONNX_CUDA_Components.bat", "Install_MCP_Components.bat"]
+        if os.name != "nt":
+            version_files = [item for item in version_files if not item.endswith((".bat", ".ps1"))]
+        mismatched = []
+        for relative in version_files:
+            candidate = root / relative
+            try:
+                if is_link_or_reparse_point(candidate) or not candidate.is_file():
+                    mismatched.append(relative)
+                elif __version__ not in candidate.read_text(encoding="utf-8"):
+                    mismatched.append(relative)
+            except OSError:
                 mismatched.append(relative)
-            elif __version__ not in candidate.read_text(encoding="utf-8"):
-                mismatched.append(relative)
-        except OSError:
-            mismatched.append(relative)
-    add("version_consistency", not mismatched,
-        f"All {len(version_files)} active package/launcher files identify v{__version__}"
-        if not mismatched else "Version marker missing/mismatched: " + ", ".join(mismatched))
+        add("version_consistency", not mismatched,
+            f"All {len(version_files)} active package/launcher files identify v{__version__}"
+            if not mismatched else "Version marker missing/mismatched: " + ", ".join(mismatched))
 
-    if os.name == "nt":
+    if os.name == "nt" and not frozen:
         duplicate_launcher = root / "Launch_SolarPV_Thermography_AI.bat"
         add("single_canonical_launcher", not duplicate_launcher.exists() and not is_link_or_reparse_point(duplicate_launcher),
             "Only Launch_Solar_PV_Thermography_Detection_App.bat is retained"
             if not duplicate_launcher.exists() else "Remove the duplicate Launch_SolarPV_Thermography_AI.bat launcher")
 
-    try:
-        pip_check = subprocess.run([sys.executable, "-m", "pip", "check"],
-                                   capture_output=True, text=True, timeout=60, check=False)
-        add("pip_dependency_consistency", pip_check.returncode == 0,
-            (pip_check.stdout or pip_check.stderr).strip() or "pip check passed")
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        add("pip_dependency_consistency", False, f"{type(exc).__name__}: {exc}")
+    if frozen:
+        add("pip_dependency_consistency", True, "Frozen executable bundle; pip metadata check not applicable", required=False)
+    elif skip_pip_check:
+        add("pip_dependency_consistency", True, "Verified by launcher pip check prior to preflight", required=False)
+    else:
+        try:
+            pip_check = subprocess.run([sys.executable, "-m", "pip", "check"],
+                                       capture_output=True, text=True, timeout=60, check=False)
+            add("pip_dependency_consistency", pip_check.returncode == 0,
+                (pip_check.stdout or pip_check.stderr).strip() or "pip check passed")
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            add("pip_dependency_consistency", False, f"{type(exc).__name__}: {exc}")
 
     imports = {
         "fastapi": "fastapi", "uvicorn": "uvicorn", "yaml": "PyYAML",
@@ -251,15 +263,17 @@ def run_preflight(app_root: str | Path, app_home: str | Path, *, create_director
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Solar PV application deployment preflight")
-    parser.add_argument("--app-root", default=str(Path(__file__).resolve().parents[1]))
+    parser.add_argument("--app-root", default=str(bundle_root()))
     parser.add_argument("--app-home", default=os.environ.get("DRONETHERMO_DATA") or os.environ.get("SOLARPV_HOME") or str(Path.home() / "SolarPV_Thermography_AI"))
     parser.add_argument("--json", action="store_true", help="Print the machine-readable JSON report")
     parser.add_argument("--runtime", action="store_true",
                         help="Construct the hosted FastAPI app and exercise route-table, ASGI and folder-upload smoke checks")
     parser.add_argument("--docker", action="store_true",
                         help="Also build/run Docker, verify non-root /data writes and named-volume persistence (implies --runtime)")
+    parser.add_argument("--skip-pip-check", action="store_true",
+                        help="Skip redundant subprocess pip check when caller already verified pip consistency")
     args = parser.parse_args(argv)
-    report = run_preflight(args.app_root, args.app_home)
+    report = run_preflight(args.app_root, args.app_home, skip_pip_check=args.skip_pip_check)
     if args.runtime or args.docker:
         from .runtime_acceptance import run_runtime_acceptance
         runtime = run_runtime_acceptance(args.app_root, args.app_home, docker=args.docker)

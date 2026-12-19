@@ -38,8 +38,8 @@ def create_cloud_optimized_geotiff(
         reject_linked_path_components(dst_input.anchor, dst_input.parent, label="COG destination directory")
     except (PathBoundaryError, OSError, RuntimeError) as exc:
         raise COGError(f"COG source/destination path is not safe: {exc}") from exc
-    if not is_regular_nonsymlink_file(src_input) or src_input.suffix.casefold() not in {".tif", ".tiff"}:
-        raise COGError("COG source must be a regular, non-symlink GeoTIFF file.")
+    if not is_regular_nonsymlink_file(src_input) or src_input.suffix.casefold() not in {".tif", ".tiff", ".btf"}:
+        raise COGError("COG source must be a regular, non-symlink GeoTIFF/BigTIFF file.")
     src = src_input.resolve(strict=True)
     if isinstance(blocksize, bool) or not isinstance(blocksize, int) or blocksize < 128 or blocksize > 1024 or blocksize % 16:
         raise COGError("COG blocksize must be an integer multiple of 16 between 128 and 1024 pixels.")

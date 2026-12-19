@@ -71,6 +71,7 @@ _THIN_FILM = {
     "string_failure": ("An entire string is elevated in temperature; the guide lists open circuit, disconnected wiring or a blown fuse as possible causes.", "Inspect string wiring, fuses and combiner/inverter disconnects.", "8", "The guide states 100% loss for the affected string; verify with electrical/SCADA data before quantifying."),
     "module_failure": ("More than half of a module may be elevated relative to nearby modules.", "Check open-circuit conditions, wiring, fuse and module damage.", "9", "The guide states 100% loss for the affected module; verify before quantifying."),
     "tracker_malfunction": ("Tracker angle differs from the expected survey angle.", "Inspect tracker motor and controller communication; compare against commanded angle.", "9", "The guide gives a 33-66% tracker impact range; actual impact depends on tracker angle and operating conditions."),
+    "cell_failure": ("Localized thin-film cell heating / cell failure, including consolidated full/partial interior & edge cell-hot signatures as well as vegetation, dirt, shadow, suspected hotspot, or cracked module damage.", "Inspect the heated cell area visually for interior/edge cell defects, soiling, vegetation, shading, or glass/film damage and record a field-investigation subcategory.", "10-11", "The guide notes cell-level production impact can range from 0-90% depending on the underlying cause."),
     "full_edge_cell_hot": ("An entire cell is heated at an edge of the module.", "Record a field-investigation subcategory and confirm against the exact thin-film module family.", "10", "The guide notes cell-hot production impact can range from 0-90% depending on the underlying cause."),
     "partial_edge_cell_hot": ("Part of an edge cell is heated.", "Record a field-investigation subcategory and confirm against the exact thin-film module family.", "10", "The guide notes cell-hot production impact can range from 0-90% depending on the underlying cause."),
     "full_interior_cell_hot": ("An entire interior cell is heated.", "Record a field-investigation subcategory and confirm against the exact thin-film module family.", "11", "The guide notes cell-hot production impact can range from 0-90% depending on the underlying cause."),
@@ -128,7 +129,7 @@ def get_defect_guidance(module_type: str, class_name: str) -> dict | None:
             "centre_brace_hot", "end_brace_hot",
         }
         subcategory_info = _subcategory_payload() if name in {
-            "full_edge_cell_hot", "partial_edge_cell_hot", "full_interior_cell_hot",
+            "cell_failure", "full_edge_cell_hot", "partial_edge_cell_hot", "full_interior_cell_hot",
             "partial_interior_cell_hot", "to_be_investigated",
         } else []
         subcategories = [item["name"] for item in subcategory_info]

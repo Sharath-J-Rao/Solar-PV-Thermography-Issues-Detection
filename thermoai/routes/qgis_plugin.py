@@ -1,6 +1,13 @@
-"""Unified QGIS / GIS plugin integration router for sending & receiving orthomosaics, images, and detections."""
+"""Optional, isolated external GIS client adapter router.
+
+SolarPV operates as an independent standalone/hosted application. External GIS clients
+(such as QGIS or third-party REST clients) consume this optional adapter boundary and
+can be disabled cleanly via ``SOLARPV_ENABLE_EXTERNAL_CLIENT_API=0`` without affecting
+any core SolarPV detection, review, training, or export workflow.
+"""
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -25,7 +32,7 @@ from ..filesystem import (
 from ..schemas import DetectRequest
 from ..store import SQLiteStore, StoreError
 
-_PLUGIN_API_VERSION = "1.0"
+_PLUGIN_API_VERSION = "1.1"
 _PLUGIN_OWNERSHIP_MARKER = b"SolarPV plugin upload v1\n"
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _ORTHO_EXTENSIONS = {".tif", ".tiff", ".btf", ".geotiff"}
@@ -55,7 +62,7 @@ def _sanitize_filename(name: str | None) -> str:
 
 def _classify_upload(ext: str, requested_kind: str) -> str:
     kind = str(requested_kind or "auto").strip().lower()
-    if kind in {"orthomosaic", "image", "zip"}:
+    if kind in {"orthomosaic", "reflectance_map", "image", "zip"}:
         return kind
     if ext in _ARCHIVE_EXTENSIONS:
         return "zip"
@@ -160,6 +167,8 @@ def build_qgis_plugin_router(
         return {
             "plugin_api_version": _PLUGIN_API_VERSION,
             "app_version": APP_VERSION,
+            "client_adapter_isolated": True,
+            "toggle_env": "SOLARPV_ENABLE_EXTERNAL_CLIENT_API",
             "taxonomy_profile": class_map.profile,
             "class_count": len(class_map.model_by_index),
             "classes": canonical_class_entries(),
@@ -174,6 +183,13 @@ def build_qgis_plugin_router(
                 "asset_image": "/api/v1/plugin/jobs/{job_id}/assets/{asset_index}/image",
                 "detection_crop": "/api/v1/detect/{job_id}/detections/{detection_id}/crop",
                 "detection_review": "/api/v1/plugin/detections/{detection_id}/review",
+                "save_all": "/api/v1/detect/{job_id}/save-all",
+                "clear_all": "/api/v1/detect/{job_id}/clear-all",
+                "open_manual_workspace": "/api/v1/detect/open-manual-workspace",
+                "reflectance_map": "/api/v1/detect/{job_id}/reflectance-map",
+                "import_missed_geojson": "/api/v1/detect/{job_id}/import-missed-geojson",
+                "export_yolo_dataset": "/api/v1/detect/{job_id}/export-yolo-dataset",
+                "export_vlm_sft_rag": "/api/v1/vlm/export-sft-rag",
             },
         }
 
@@ -367,12 +383,17 @@ def build_qgis_plugin_router(
         assets_summary: list[dict[str, Any]] = []
         if job.get("status") == "completed":
             for idx, asset in enumerate(result.get("assets") or []):
+                if not isinstance(asset, dict) or asset.get("detail_only"):
+                    continue
+                det_cnt = asset.get("detection_count")
+                if det_cnt is None:
+                    det_cnt = len(asset.get("detections") or [])
                 assets_summary.append({
                     "asset_index": idx,
                     "asset_id": asset.get("asset_id"),
                     "asset_name": asset.get("asset_name"),
                     "coordinate_space": asset.get("coordinate_space"),
-                    "detection_count": len(asset.get("detections") or []),
+                    "detection_count": int(det_cnt or 0),
                     "image_url": f"/api/v1/plugin/jobs/{job_id}/assets/{idx}/image",
                 })
         return {
@@ -383,8 +404,13 @@ def build_qgis_plugin_router(
             "message": job.get("message"),
             "progress": job.get("progress") or {},
             "error": job.get("error"),
+            "reflectance_map_path": result.get("reflectance_map_path") or (job.get("request") or {}).get("reflectance_map_path"),
             "geojson_url": f"/api/v1/plugin/jobs/{job_id}/geojson" if job.get("status") == "completed" else None,
+            "kml_url": f"/api/v1/plugin/jobs/{job_id}/kml" if job.get("status") == "completed" else None,
             "image_zip_url": f"/api/v1/plugin/jobs/{job_id}/image-zip" if job.get("status") == "completed" else None,
+            "yolo_dataset_zip_url": f"/api/v1/detect/{job_id}/export-yolo-dataset" if job.get("status") == "completed" else None,
+            "reflectance_map_url": f"/api/v1/detect/{job_id}/reflectance-map" if job.get("status") == "completed" else None,
+            "clear_all_url": f"/api/v1/detect/{job_id}/clear-all" if job.get("status") == "completed" else None,
             "assets": assets_summary,
         }
 
@@ -405,12 +431,62 @@ def build_qgis_plugin_router(
 
         status_filter = str(review_status or "all").strip().lower()
         accepted_statuses = {"confirmed", "approved"} if status_filter in {"confirmed", "approved"} else {status_filter}
+        run_id_str = str(job.get("run_id") or "")
+        db_rows = (
+            store.list_detections(run_id_str, include_retired=False, include_excluded=True)
+            if run_id_str else []
+        )
+        db_by_id = {str(item.get("id")): item for item in db_rows if item.get("id")}
+        def _norm_plugin_asset_path(raw_val: Any) -> str:
+            txt = str(raw_val or "").strip()
+            if not txt:
+                return ""
+            try:
+                return os.path.normcase(str(Path(txt).expanduser().resolve(strict=False)))
+            except (OSError, RuntimeError, ValueError):
+                return os.path.normcase(os.path.abspath(txt))
+
+        geo_assets = [
+            a for a in (job["result"].get("assets") or [])
+            if isinstance(a, dict) and not a.get("detail_only") and a.get("coordinate_space") == "georeferenced"
+        ]
         export_assets: list[dict[str, Any]] = []
-        for asset in job["result"].get("assets") or []:
-            if asset.get("detail_only") or asset.get("coordinate_space") != "georeferenced":
-                continue
-            filtered_dets = []
+        for asset in geo_assets:
+            asset_path_norm = _norm_plugin_asset_path(asset.get("asset_path"))
+            seen_det_ids: set[str] = set()
+            merged_dets: list[dict[str, Any]] = []
             for det in asset.get("detections") or []:
+                det_copy = dict(det)
+                det_id = str(det_copy.get("id") or "")
+                if det_id:
+                    seen_det_ids.add(det_id)
+                persisted = db_by_id.get(det_id)
+                if persisted:
+                    det_copy["excluded"] = bool(persisted.get("excluded", False))
+                    det_copy["review_status"] = persisted.get("review_status") or det_copy.get("review_status") or "needs_review"
+                    det_copy["notes"] = persisted.get("notes") or det_copy.get("notes") or ""
+                    if persisted.get("model_index") is not None:
+                        det_copy["class_index"] = int(persisted["model_index"])
+                    p_geom = persisted.get("geometry") if isinstance(persisted.get("geometry"), dict) else {}
+                    p_poly = p_geom.get("polygon") or persisted.get("polygon")
+                    if isinstance(p_poly, list) and len(p_poly) >= 3:
+                        det_copy["polygon"] = p_poly
+                merged_dets.append(det_copy)
+            for db_id, persisted in db_by_id.items():
+                if db_id in seen_det_ids:
+                    continue
+                p_norm = _norm_plugin_asset_path(persisted.get("asset_path"))
+                if (asset_path_norm and p_norm == asset_path_norm) or (len(geo_assets) == 1 and not p_norm):
+                    p_geom = persisted.get("geometry") if isinstance(persisted.get("geometry"), dict) else {}
+                    p_poly = p_geom.get("polygon") or persisted.get("polygon")
+                    if isinstance(p_poly, list) and len(p_poly) >= 3:
+                        merged_dets.append({
+                            **persisted,
+                            "class_index": int(persisted.get("model_index", persisted.get("class_index", 0))),
+                            "polygon": p_poly,
+                        })
+            filtered_dets = []
+            for det in merged_dets:
                 if det.get("excluded"):
                     continue
                 det_status = str(det.get("review_status") or "needs_review").lower()
@@ -428,6 +504,73 @@ def build_qgis_plugin_router(
         except ExportError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return JSONResponse(content=geojson)
+
+    @router.get("/jobs/{job_id}/kml")
+    def plugin_export_kml(
+        job_id: str,
+        review_status: str = Query(default="all", description="Filter: all, approved, confirmed, needs_review, rejected"),
+    ) -> Any:
+        """Send georeferenced OBB detections as an OGC KML 2.2 document in WGS84 (`EPSG:4326`)."""
+        from fastapi.responses import Response
+        from ..config import load_class_map
+        from ..export import ExportError, build_inference_kml
+
+        geo_resp = plugin_export_geojson(job_id, review_status=review_status)
+        fc_data = json.loads(geo_resp.body.decode("utf-8")) if hasattr(geo_resp, "body") else geo_resp
+        job = store.get_job(job_id) or {}
+        result = job.get("result") if isinstance(job.get("result"), dict) else {}
+        geo_assets = [
+            a for a in (result.get("assets") or [])
+            if isinstance(a, dict) and not a.get("detail_only") and a.get("coordinate_space") == "georeferenced"
+        ]
+        if not geo_assets or not (fc_data.get("features") if isinstance(fc_data, dict) else None):
+            empty_kml = '<?xml version="1.0" encoding="UTF-8"?>\n<kml xmlns="http://www.opengis.net/kml/2.2"><Document><name>Empty</name></Document></kml>\n'
+            return Response(content=empty_kml, media_type="application/vnd.google-earth.kml+xml")
+        run_id_str = str(job.get("run_id") or "")
+        db_by_id = {
+            str(item.get("id")): item
+            for item in (store.list_detections(run_id_str, include_retired=False, include_excluded=True) if run_id_str else [])
+            if item.get("id")
+        }
+        status_filter = str(review_status or "all").strip().lower()
+        accepted = {"confirmed", "approved"} if status_filter in {"confirmed", "approved"} else {status_filter}
+        export_assets = []
+        for asset in geo_assets:
+            dets = []
+            seen: set[str] = set()
+            for det in (asset.get("detections") or []):
+                dc = dict(det)
+                did = str(dc.get("id") or "")
+                if did:
+                    seen.add(did)
+                p = db_by_id.get(did)
+                if p:
+                    dc["excluded"] = bool(p.get("excluded", False))
+                    dc["review_status"] = p.get("review_status") or dc.get("review_status") or "needs_review"
+                    if p.get("model_index") is not None:
+                        dc["class_index"] = int(p["model_index"])
+                    pg = p.get("geometry") if isinstance(p.get("geometry"), dict) else {}
+                    pp = pg.get("polygon") or p.get("polygon")
+                    if isinstance(pp, list) and len(pp) >= 3:
+                        dc["polygon"] = pp
+                if not dc.get("excluded") and (status_filter == "all" or str(dc.get("review_status") or "needs_review").lower() in accepted):
+                    dets.append(dc)
+            for did, p in db_by_id.items():
+                if did in seen or p.get("excluded"):
+                    continue
+                st = str(p.get("review_status") or "needs_review").lower()
+                if status_filter != "all" and st not in accepted:
+                    continue
+                pg = p.get("geometry") if isinstance(p.get("geometry"), dict) else {}
+                pp = pg.get("polygon") or p.get("polygon")
+                if isinstance(pp, list) and len(pp) >= 3:
+                    dets.append({**p, "class_index": int(p.get("model_index", p.get("class_index", 0))), "polygon": pp})
+            export_assets.append({**asset, "detections": dets})
+        try:
+            kml_xml = build_inference_kml(export_assets, class_map=load_class_map(), document_name=f"SolarPV {job_id[:12]}")
+        except ExportError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return Response(content=kml_xml, media_type="application/vnd.google-earth.kml+xml")
 
     @router.get("/jobs/{job_id}/image-zip")
     def plugin_send_image_zip(job_id: str) -> FileResponse:
@@ -500,22 +643,42 @@ def build_qgis_plugin_router(
             if action in {"approve", "approved", "confirm", "confirmed"}:
                 return store.review_detection(detection_id, {"status": "confirmed", "notes": notes})
             if action in {"reject", "rejected"}:
-                return store.review_detection(detection_id, {"status": "rejected", "notes": notes})
+                ctx = store.get_detection_inference_context(detection_id)
+                res = store.review_detection(detection_id, {"status": "rejected", "notes": notes})
+                if ctx and ctx.get("project_id") and ctx.get("job_id"):
+                    from ..annotation import remove_confirmed_positive_feedback_for_detection
+                    remove_confirmed_positive_feedback_for_detection(
+                        app_home / "reviewed_confirmed_positives" / str(ctx["project_id"]),
+                        job_id=str(ctx["job_id"]),
+                        detection_id=detection_id,
+                        asset_path=ctx.get("asset_path"),
+                    )
+                return res
             if action in {"needs_review", "unclassified"}:
                 return store.review_detection(detection_id, {"status": action, "notes": notes})
             if action == "exclude":
-                return store.set_detection_excluded(detection_id, True)
+                ctx = store.get_detection_inference_context(detection_id)
+                res = store.set_detection_excluded(detection_id, True)
+                if ctx and ctx.get("project_id") and ctx.get("job_id"):
+                    from ..annotation import remove_confirmed_positive_feedback_for_detection
+                    remove_confirmed_positive_feedback_for_detection(
+                        app_home / "reviewed_confirmed_positives" / str(ctx["project_id"]),
+                        job_id=str(ctx["job_id"]),
+                        detection_id=detection_id,
+                        asset_path=ctx.get("asset_path"),
+                    )
+                return res
             if action == "undo":
                 context = store.get_detection_inference_context(detection_id)
                 result = store.undo_last_detection_action(detection_id)
                 restored = result.get("restored") or {}
                 if restored.get("class_index") is not None:
-                    from ..config import load_class_map
+                    from ..config import inference_display_name, load_class_map
 
                     entry = load_class_map().model_by_index.get(int(restored["class_index"]))
                     if entry:
                         restored["class_name"] = entry["name"]
-                        restored["class_display_name"] = entry["display_name"]
+                        restored["class_display_name"] = inference_display_name(entry)
                         result["restored"] = restored
                 if context and callable(refresh_detection_module_association):
                     association = refresh_detection_module_association(context["job_id"], detection_id)

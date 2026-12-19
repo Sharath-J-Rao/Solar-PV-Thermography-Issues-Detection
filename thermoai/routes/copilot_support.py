@@ -19,8 +19,7 @@ def build_router(*, app_home: Path,
     """Use the app's attachment retention policy for upload and deletion."""
     router = APIRouter()
 
-    @router.post("/api/v1/train/ai/attachments")
-    async def upload_copilot_attachment(request: Request) -> dict[str, Any]:
+    async def _save_streamed_chat_attachment(request: Request, *, label: str = "Co-Pilot") -> dict[str, Any]:
         """Stream one image/raster into a private temporary folder for AI review and detection."""
         filename = unquote(request.headers.get("x-filename", "")).strip()
         safe_name = Path(filename).name
@@ -72,15 +71,33 @@ def build_router(*, app_home: Path,
                     except OSError:
                         pass
 
-    @router.delete("/api/v1/train/ai/attachments/{attachment_id}")
-    def delete_copilot_attachment(attachment_id: str) -> dict[str, Any]:
-        """Remove one chat attachment (used when the operator removes it from the chat)."""
+    def _remove_chat_attachment(attachment_id: str, *, label: str = "Co-Pilot") -> dict[str, Any]:
         from ..ai_attachments import delete_attachment
         if not re.fullmatch(r"[0-9a-f]{32}", attachment_id):
-            raise HTTPException(status_code=422, detail="Invalid Co-Pilot attachment ID.")
+            raise HTTPException(status_code=422, detail=f"Invalid {label} attachment ID.")
         root = app_home / "cache" / "ai_attachments"
         if is_link_or_reparse_point(app_home / "cache") or is_link_or_reparse_point(root):
-            raise HTTPException(status_code=409, detail="Co-Pilot attachment folder is unsafe.")
+            raise HTTPException(status_code=409, detail=f"{label} attachment folder is unsafe.")
         return {"deleted_files": delete_attachment(root, attachment_id)}
+
+    @router.post("/api/v1/train/ai/attachments")
+    async def upload_copilot_attachment(request: Request) -> dict[str, Any]:
+        """Stream one image/raster into a private temporary folder for AI Co-Pilot."""
+        return await _save_streamed_chat_attachment(request, label="Co-Pilot")
+
+    @router.delete("/api/v1/train/ai/attachments/{attachment_id}")
+    def delete_copilot_attachment(attachment_id: str) -> dict[str, Any]:
+        """Remove one Co-Pilot chat attachment."""
+        return _remove_chat_attachment(attachment_id, label="Co-Pilot")
+
+    @router.post("/api/v1/vlm/attachments")
+    async def upload_vlm_attachment(request: Request) -> dict[str, Any]:
+        """Stream one thermal image/GeoTIFF into private staging for standalone VLM Review (independent of Co-Pilot)."""
+        return await _save_streamed_chat_attachment(request, label="VLM")
+
+    @router.delete("/api/v1/vlm/attachments/{attachment_id}")
+    def delete_vlm_attachment(attachment_id: str) -> dict[str, Any]:
+        """Remove one standalone VLM Review image attachment."""
+        return _remove_chat_attachment(attachment_id, label="VLM")
 
     return router

@@ -73,7 +73,12 @@ def _atomic_write_json(target: Path, payload: dict[str, Any], *, prefix: str) ->
             pass
 
 
-def write_live_batch_metrics(trainer: Any, run_dir: str | Path | None = None) -> dict[str, Any] | None:
+def write_live_batch_metrics(
+    trainer: Any,
+    run_dir: str | Path | None = None,
+    *,
+    stage_info: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
     """Atomically publish the latest batch's moving loss and optimizer learning rates."""
     raw_dir = run_dir or getattr(trainer, "save_dir", None)
     if not raw_dir:
@@ -96,7 +101,9 @@ def write_live_batch_metrics(trainer: Any, run_dir: str | Path | None = None) ->
         list((getattr(trainer, "lr", None) or {}).values()),
         "lr",
     )
-    payload = {
+    if epochs > 0:
+        epoch = min(epoch, epochs)
+    payload: dict[str, Any] = {
         "epoch": epoch,
         "epochs": epochs,
         "batch": batch,
@@ -104,8 +111,10 @@ def write_live_batch_metrics(trainer: Any, run_dir: str | Path | None = None) ->
         "progress_percent": round((batch / batches) * 100.0, 2) if batches and batch else None,
         "losses": losses,
         "learning_rates": learning_rates,
-        "updated_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "updated_utc": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
     }
+    if isinstance(stage_info, dict) and stage_info:
+        payload["stage"] = dict(stage_info)
     _atomic_write_json(target, payload, prefix=".live_metrics-")
     return payload
 
@@ -156,50 +165,126 @@ def extract_classwise_metrics(source: Any, *, epoch: int | None = None) -> dict[
     """Extract per-class P, R, mAP50, mAP50-95, and instance counts from Ultralytics metrics."""
     validator = getattr(source, "validator", None) or source
     metrics = getattr(validator, "metrics", None) or validator
-    ap_indices_raw = getattr(metrics, "ap_class_index", None)
-    if ap_indices_raw is None:
-        return None
-    ap_indices = [int(x) for x in _plain_numbers(ap_indices_raw) if math.isfinite(x)]
-
-    raw_names = getattr(metrics, "names", None) or getattr(validator, "names", None) or {}
+    box_metric = getattr(metrics, "box", None)
+    source_data = getattr(source, "data", None)
+    raw_names = (
+        getattr(metrics, "names", None)
+        or getattr(validator, "names", None)
+        or getattr(getattr(source, "model", None), "names", None)
+        or (source_data.get("names") if isinstance(source_data, dict) else None)
+        or {}
+    )
     if isinstance(raw_names, (list, tuple)):
         names_map = {idx: str(name) for idx, name in enumerate(raw_names)}
     elif isinstance(raw_names, dict):
         names_map = {int(k): str(v) for k, v in raw_names.items()}
     else:
         names_map = {}
+    if not names_map:
+        try:
+            from .config import canonical_class_entries
+            names_map = {int(item["model_index"]): str(item["name"]) for item in canonical_class_entries()}
+        except Exception:
+            names_map = {}
 
-    nt_per_class = [int(x) if math.isfinite(x) else 0 for x in _plain_numbers(getattr(metrics, "nt_per_class", None))]
-    nt_per_image = [int(x) if math.isfinite(x) else 0 for x in _plain_numbers(getattr(metrics, "nt_per_image", None))]
+    raw_nt_cls = getattr(metrics, "nt_per_class", None)
+    if raw_nt_cls is None:
+        raw_nt_cls = getattr(validator, "nt_per_class", None)
+    if raw_nt_cls is None and box_metric is not None:
+        raw_nt_cls = getattr(box_metric, "nt_per_class", None)
+    raw_nt_img = getattr(metrics, "nt_per_image", None)
+    if raw_nt_img is None:
+        raw_nt_img = getattr(validator, "nt_per_image", None)
+    if raw_nt_img is None and box_metric is not None:
+        raw_nt_img = getattr(box_metric, "nt_per_image", None)
+    nt_per_class = [int(x) if math.isfinite(x) else 0 for x in _plain_numbers(raw_nt_cls)]
+    nt_per_image = [int(x) if math.isfinite(x) else 0 for x in _plain_numbers(raw_nt_img)]
+
+    ap_indices_raw = getattr(metrics, "ap_class_index", None)
+    if ap_indices_raw is None and box_metric is not None:
+        ap_indices_raw = getattr(box_metric, "ap_class_index", None)
+    if ap_indices_raw is None:
+        ap_indices_raw = getattr(validator, "ap_class_index", None)
+    ap_indices = [int(x) for x in _plain_numbers(ap_indices_raw) if math.isfinite(x)]
 
     class_result_fn = getattr(metrics, "class_result", None)
-    box_metric = getattr(metrics, "box", None)
     if not callable(class_result_fn) and box_metric is not None:
         class_result_fn = getattr(box_metric, "class_result", None)
-    if not callable(class_result_fn):
-        return None
 
     evaluated_by_index: dict[int, dict[str, Any]] = {}
-    for pos, cls_idx in enumerate(ap_indices):
-        try:
-            vals = class_result_fn(pos)
-        except Exception:
-            continue
-        if not isinstance(vals, (tuple, list)) or len(vals) < 4:
-            continue
-        instances = nt_per_class[cls_idx] if cls_idx < len(nt_per_class) else 0
-        images = nt_per_image[cls_idx] if cls_idx < len(nt_per_image) else 0
-        evaluated_by_index[cls_idx] = {
-            "class_index": cls_idx,
-            "class_name": names_map.get(cls_idx, f"class_{cls_idx}"),
-            "images": images,
-            "instances": instances,
-            "present": instances > 0,
-            "precision": _safe_finite_float(vals[0]),
-            "recall": _safe_finite_float(vals[1]),
-            "map50": _safe_finite_float(vals[2]),
-            "map50_95": _safe_finite_float(vals[3]),
-        }
+    if callable(class_result_fn) and ap_indices:
+        for pos, cls_idx in enumerate(ap_indices):
+            try:
+                vals = class_result_fn(pos)
+            except Exception:
+                continue
+            if not isinstance(vals, (tuple, list)) or len(vals) < 4:
+                continue
+            instances = nt_per_class[cls_idx] if cls_idx < len(nt_per_class) else 0
+            images = nt_per_image[cls_idx] if cls_idx < len(nt_per_image) else 0
+            evaluated_by_index[cls_idx] = {
+                "class_index": cls_idx,
+                "class_name": names_map.get(cls_idx, f"class_{cls_idx}"),
+                "images": images,
+                "instances": instances,
+                "present": (instances > 0) if nt_per_class else True,
+                "precision": _safe_finite_float(vals[0]),
+                "recall": _safe_finite_float(vals[1]),
+                "map50": _safe_finite_float(vals[2]),
+                "map50_95": _safe_finite_float(vals[3]),
+            }
+
+    if not evaluated_by_index and box_metric is not None:
+        p_arr = _plain_numbers(getattr(box_metric, "p", None))
+        r_arr = _plain_numbers(getattr(box_metric, "r", None))
+        ap50_arr = _plain_numbers(getattr(box_metric, "ap50", None))
+        ap_arr = _plain_numbers(getattr(box_metric, "ap", None))
+        metric_len = max(len(p_arr), len(r_arr), len(ap50_arr), len(ap_arr), 0)
+        if ap_indices and metric_len == len(ap_indices):
+            index_pairs = list(enumerate(ap_indices))
+        else:
+            max_len = max(metric_len, len(nt_per_class), 0)
+            index_pairs = [(idx, idx) for idx in range(max_len)]
+        for pos, cls_idx in index_pairs:
+            inst = nt_per_class[cls_idx] if cls_idx < len(nt_per_class) else 0
+            imgs = nt_per_image[cls_idx] if cls_idx < len(nt_per_image) else 0
+            p_val = p_arr[pos] if pos < len(p_arr) else float("nan")
+            r_val = r_arr[pos] if pos < len(r_arr) else float("nan")
+            m50_val = ap50_arr[pos] if pos < len(ap50_arr) else float("nan")
+            m95_val = ap_arr[pos] if pos < len(ap_arr) else float("nan")
+            has_finite = any(math.isfinite(v) for v in (p_val, r_val, m50_val, m95_val))
+            if inst > 0 or has_finite:
+                # Ultralytics skips metrics.process() on validation epochs with 0 true positives
+                # (leaving p/r/ap50/ap empty even though nt_per_class > 0 was evaluated).
+                zero_tp_eval = inst > 0 and not has_finite
+                evaluated_by_index[cls_idx] = {
+                    "class_index": cls_idx,
+                    "class_name": names_map.get(cls_idx, f"class_{cls_idx}"),
+                    "images": imgs,
+                    "instances": inst,
+                    "present": (inst > 0) if nt_per_class else any(math.isfinite(v) for v in (m50_val, m95_val)),
+                    "precision": 0.0 if zero_tp_eval else _safe_finite_float(p_val),
+                    "recall": 0.0 if zero_tp_eval else _safe_finite_float(r_val),
+                    "map50": 0.0 if zero_tp_eval else _safe_finite_float(m50_val),
+                    "map50_95": 0.0 if zero_tp_eval else _safe_finite_float(m95_val),
+                }
+
+    # Backfill any ground-truth validation class (nt_per_class > 0) omitted from ap_class_index
+    # (for example when box_metric is None or ap_per_class skipped 0-TP epochs).
+    for cls_idx, inst in enumerate(nt_per_class):
+        if inst > 0 and cls_idx not in evaluated_by_index:
+            imgs = nt_per_image[cls_idx] if cls_idx < len(nt_per_image) else 0
+            evaluated_by_index[cls_idx] = {
+                "class_index": cls_idx,
+                "class_name": names_map.get(cls_idx, f"class_{cls_idx}"),
+                "images": imgs,
+                "instances": inst,
+                "present": True,
+                "precision": 0.0,
+                "recall": 0.0,
+                "map50": 0.0,
+                "map50_95": 0.0,
+            }
 
     if not evaluated_by_index:
         return None
@@ -226,13 +311,18 @@ def extract_classwise_metrics(source: Any, *, epoch: int | None = None) -> dict[
 
     evaluated_rows = [row for row in rows if row["map50"] is not None]
     active_rows = [row for row in evaluated_rows if int(row.get("instances") or 0) > 0]
+    if not active_rows and not nt_per_class:
+        active_rows = [row for row in evaluated_rows if row.get("present")]
     resolved_epoch = epoch
     if resolved_epoch is None and hasattr(source, "epoch"):
         resolved_epoch = max(1, int(getattr(source, "epoch", 0) or 0) + 1)
+        total_epochs = int(getattr(source, "epochs", 0) or 0)
+        if total_epochs > 0:
+            resolved_epoch = min(resolved_epoch, total_epochs)
 
     return {
         "epoch": resolved_epoch,
-        "updated_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "updated_utc": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
         "classes": rows,
         "summary_all": summarize_classwise_rows(evaluated_rows),
         "summary_active": summarize_classwise_rows(active_rows),
@@ -269,14 +359,22 @@ def format_classwise_log(payload: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def write_classwise_metrics(trainer: Any, run_dir: str | Path | None = None) -> dict[str, Any] | None:
+def write_classwise_metrics(
+    trainer: Any,
+    run_dir: str | Path | None = None,
+    *,
+    stage_info: dict[str, Any] | None = None,
+    epoch: int | None = None,
+) -> dict[str, Any] | None:
     """Atomically write classwise_metrics.json beside the run artifacts."""
     raw_dir = run_dir or getattr(trainer, "save_dir", None)
     if not raw_dir:
         return None
-    payload = extract_classwise_metrics(trainer)
+    payload = extract_classwise_metrics(trainer, epoch=epoch)
     if payload is None:
         return None
+    if isinstance(stage_info, dict) and stage_info:
+        payload["stage"] = dict(stage_info)
     folder = Path(raw_dir).expanduser().absolute()
     _atomic_write_json(folder / "classwise_metrics.json", payload, prefix=".classwise_metrics-")
     return payload

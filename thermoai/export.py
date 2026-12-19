@@ -14,6 +14,7 @@ import logging
 import os
 import re
 import tempfile
+import uuid
 import zipfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -29,7 +30,9 @@ from .geo import polygon_area_m2, polygon_to_wgs84
 from .inference import AssetInferenceResult
 from .storage_guard import InsufficientDiskSpace, require_disk_space
 
-DEFAULT_CLASSES_PATH = Path(__file__).resolve().parents[1] / "config" / "classes.json"
+from .bundle_paths import resolve_bundled_path
+
+DEFAULT_CLASSES_PATH = resolve_bundled_path("config", "classes.json")
 
 
 class ExportError(ValueError):
@@ -45,13 +48,144 @@ class ExportResult:
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    from .filesystem import is_link_or_reparse_point
+
+    if is_link_or_reparse_point(path) or is_link_or_reparse_point(path.parent):
+        raise ExportError(f"Refusing to write JSON export through a symbolic link or reparse point: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(
-        json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
-        encoding="utf-8",
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    encoded = (json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+    try:
+        with tmp.open("xb") as stream:
+            stream.write(encoded)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if is_link_or_reparse_point(path):
+            raise ExportError(f"Refusing to overwrite linked export target: {path}")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    from .filesystem import is_link_or_reparse_point
+
+    if is_link_or_reparse_point(path) or is_link_or_reparse_point(path.parent):
+        raise ExportError(f"Refusing to write export through a symbolic link or reparse point: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with tmp.open("xb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if is_link_or_reparse_point(path):
+            raise ExportError(f"Refusing to overwrite linked export target: {path}")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _hex_to_kml_abgr(hex_color: str | None, alpha_hex: str = "ff") -> str:
+    """Convert `#RRGGBB` into KML 8-hex `aabbggrr` color notation."""
+    raw = str(hex_color or "#00adb5").strip().lstrip("#")
+    if len(raw) == 3 and all(ch in "0123456789abcdefABCDEF" for ch in raw):
+        raw = "".join(ch * 2 for ch in raw)
+    if len(raw) != 6 or not all(ch in "0123456789abcdefABCDEF" for ch in raw):
+        raw = "00adb5"
+    rr, gg, bb = raw[0:2].lower(), raw[2:4].lower(), raw[4:6].lower()
+    aa = (alpha_hex if len(alpha_hex) == 2 else "ff").lower()
+    return f"{aa}{bb}{gg}{rr}"
+
+
+def build_inference_kml(
+    assets: list[dict[str, Any]],
+    *,
+    class_map: ClassMap | None = None,
+    metadata: dict[str, Any] | None = None,
+    document_name: str = "SolarPV Reviewed Detections",
+) -> str:
+    """Build an OGC KML 2.2 document in WGS84 (`EPSG:4326`) from georeferenced orthomosaic detections."""
+    import xml.etree.ElementTree as _ET
+
+    cmap = class_map or load_class_map(DEFAULT_CLASSES_PATH)
+    geojson_fc = build_inference_geojson(assets, class_map=cmap, metadata=metadata)
+    features = list(geojson_fc.get("features") or [])
+    meta = dict(geojson_fc.get("metadata") or {})
+
+    kml_ns = "http://www.opengis.net/kml/2.2"
+    _ET.register_namespace("", kml_ns)
+    root = _ET.Element(f"{{{kml_ns}}}kml")
+    doc = _ET.SubElement(root, f"{{{kml_ns}}}Document")
+    _ET.SubElement(doc, f"{{{kml_ns}}}name").text = str(document_name or "SolarPV Reviewed Detections")
+    _ET.SubElement(doc, f"{{{kml_ns}}}description").text = (
+        f"SolarPV WGS84 KML export (profile={meta.get('profile')}, "
+        f"orthomosaic_crs={meta.get('orthomosaic_crs')}, features={len(features)})."
     )
-    tmp.replace(path)
+
+    used_indices = sorted({int((f.get("properties") or {}).get("model_index", 0)) for f in features})
+    for c_idx in used_indices:
+        c_info = cmap.model_by_index.get(c_idx, {})
+        hex_col = str(c_info.get("color") or "#00adb5")
+        st = _ET.SubElement(doc, f"{{{kml_ns}}}Style", {"id": f"solarpv-cls-{c_idx}"})
+        ls = _ET.SubElement(st, f"{{{kml_ns}}}LineStyle")
+        _ET.SubElement(ls, f"{{{kml_ns}}}color").text = _hex_to_kml_abgr(hex_col, "ff")
+        _ET.SubElement(ls, f"{{{kml_ns}}}width").text = "2.2"
+        ps = _ET.SubElement(st, f"{{{kml_ns}}}PolyStyle")
+        _ET.SubElement(ps, f"{{{kml_ns}}}color").text = _hex_to_kml_abgr(hex_col, "59")
+        _ET.SubElement(ps, f"{{{kml_ns}}}fill").text = "1"
+        _ET.SubElement(ps, f"{{{kml_ns}}}outline").text = "1"
+
+    ext_keys = (
+        "detection_id", "class_id", "class_name", "class_display_name", "model_index",
+        "confidence", "review_status", "t_max_c", "t_min_c", "t_mean_c", "t_ref_c",
+        "delta_t_c", "measurement_state", "area_m2", "area_crs", "module_id",
+        "source_image", "detection_source", "missed_reason_code", "missed_reason",
+    )
+    for feat in features:
+        props = feat.get("properties") or {}
+        det_id = str(feat.get("id") or props.get("detection_id") or "det")
+        c_idx = int(props.get("model_index", 0))
+        disp = str(props.get("class_display_name") or props.get("class_name") or f"Class {c_idx}")
+        pm = _ET.SubElement(doc, f"{{{kml_ns}}}Placemark", {"id": det_id})
+        _ET.SubElement(pm, f"{{{kml_ns}}}name").text = f"{disp} ({det_id})"
+        desc_parts = [
+            f"Class: {disp} [{props.get('class_name')}]",
+            f"Confidence: {float(props.get('confidence', 0.0)):.3f}",
+            f"Status: {props.get('review_status')}",
+        ]
+        if props.get("t_max_c") is not None:
+            desc_parts.append(f"T_max: {props.get('t_max_c')} C")
+        if props.get("delta_t_c") is not None:
+            desc_parts.append(f"Delta_T: {props.get('delta_t_c')} C")
+        if props.get("module_id"):
+            desc_parts.append(f"Module: {props.get('module_id')}")
+        if props.get("missed_reason"):
+            desc_parts.append(f"Missed Diagnosis: {props.get('missed_reason')}")
+        _ET.SubElement(pm, f"{{{kml_ns}}}description").text = " | ".join(desc_parts)
+        _ET.SubElement(pm, f"{{{kml_ns}}}styleUrl").text = f"#solarpv-cls-{c_idx}"
+
+        ext_el = _ET.SubElement(pm, f"{{{kml_ns}}}ExtendedData")
+        for ek in ext_keys:
+            val = props.get(ek)
+            if val is None or val == "":
+                continue
+            d_el = _ET.SubElement(ext_el, f"{{{kml_ns}}}Data", {"name": ek})
+            _ET.SubElement(d_el, f"{{{kml_ns}}}value").text = str(val)
+
+        geom = feat.get("geometry") or {}
+        rings = geom.get("coordinates") or []
+        outer_ring = rings[0] if rings else []
+        poly_el = _ET.SubElement(pm, f"{{{kml_ns}}}Polygon")
+        _ET.SubElement(poly_el, f"{{{kml_ns}}}tessellate").text = "1"
+        ob = _ET.SubElement(poly_el, f"{{{kml_ns}}}outerBoundaryIs")
+        lr = _ET.SubElement(ob, f"{{{kml_ns}}}LinearRing")
+        coord_tokens = [f"{float(pt[0]):.8f},{float(pt[1]):.8f},0" for pt in outer_ring if len(pt) >= 2]
+        _ET.SubElement(lr, f"{{{kml_ns}}}coordinates").text = " ".join(coord_tokens)
+
+    xml_bytes = _ET.tostring(root, encoding="utf-8", xml_declaration=True)
+    return xml_bytes.decode("utf-8") + "\n"
 
 
 def build_inference_geojson(
@@ -99,11 +233,15 @@ def build_inference_geojson(
                 pixel_points = [(float(point[0]), float(point[1])) for point in points]
                 if not all(math.isfinite(v) for point in pixel_points for v in point):
                     raise ExportError("Detection polygon contains non-finite pixel coordinates.")
-                # Never export a partial/out-of-image annotation as a smaller polygon.
-                if width > 0 and height > 0 and any(
-                    x < 0 or y < 0 or x > width or y > height for x, y in pixel_points
-                ):
-                    raise ExportError("A detection extends outside the orthomosaic bounds; its whole polygon was not exported.")
+                # Never export a partial/out-of-image annotation as a smaller polygon;
+                # absorb only sub-millipixel floating-point round-trip jitter at exact edges.
+                if width > 0 and height > 0:
+                    if any(x < -1e-3 or y < -1e-3 or x > width + 1e-3 or y > height + 1e-3 for x, y in pixel_points):
+                        raise ExportError("A detection extends outside the orthomosaic bounds; its whole polygon was not exported.")
+                    pixel_points = [
+                        (min(float(width), max(0.0, x)), min(float(height), max(0.0, y)))
+                        for x, y in pixel_points
+                    ]
                 map_points = [(a * x + b * y + c, d * x + e * y + f) for x, y in pixel_points]
                 lon_lat = [transformer.transform(x, y) for x, y in map_points]
                 if not all(math.isfinite(v) for point in lon_lat for v in point):
@@ -118,9 +256,16 @@ def build_inference_geojson(
                 ring = [[float(x), float(y)] for x, y in polygon.exterior.coords]
                 detection_id = str(detection.get("id") or f"det-{len(features) + 1:06d}")
                 review_status = str(detection.get("review_status", "needs_review"))
+                valid_m_states = {"radiometric_calibrated", "palette_calibrated", "relative_only", "raw_dn", "mechanical_zero", "unavailable"}
                 measurement_state = str(asset.get("measurement_state") or "unavailable")
-                if measurement_state not in {"radiometric_calibrated", "palette_calibrated", "relative_only", "raw_dn", "unavailable"}:
+                if measurement_state not in valid_m_states:
                     measurement_state = "unavailable"
+                det_measurement_state = str(
+                    detection.get("measurement_state")
+                    or ("mechanical_zero" if class_index in {0, 10, 12, 13, 19, 20, 31, 34} else measurement_state)
+                )
+                if det_measurement_state not in valid_m_states:
+                    det_measurement_state = "mechanical_zero" if class_index in {0, 10, 12, 13, 19, 20, 31, 34} else measurement_state
                 area_m2 = None
                 area_crs = None
                 try:
@@ -148,12 +293,64 @@ def build_inference_geojson(
                     "class_display_name": inference_display_name(class_info),
                     "confidence": confidence,
                     "review_status": review_status,
-                    "t_max_c": detection.get("t_max_c"),
-                    "t_hot_statistic_c": detection.get("t_hot_statistic_c"),
-                    "t_ref_c": detection.get("t_ref_c"),
-                    "delta_t_c": detection.get("delta_t_c"),
+                    "max": (0.0 if class_index in {0, 10, 12, 13, 19, 20, 31, 34} else detection.get("t_max_c")),
+                    "min": (0.0 if class_index in {0, 10, 12, 13, 19, 20, 31, 34} else detection.get("t_min_c")),
+                    "delta": (0.0 if class_index in {0, 10, 12, 13, 19, 20, 31, 34} else detection.get("delta_t_c")),
+                    "max_temp": (0.0 if class_index in {0, 10, 12, 13, 19, 20, 31, 34} else detection.get("t_max_c")),
+                    "min_temp": (0.0 if class_index in {0, 10, 12, 13, 19, 20, 31, 34} else detection.get("t_min_c")),
+                    "delta_temp": (0.0 if class_index in {0, 10, 12, 13, 19, 20, 31, 34} else detection.get("delta_t_c")),
+                    "t_max_c": (0.0 if class_index in {0, 10, 12, 13, 19, 20, 31, 34} else detection.get("t_max_c")),
+                    "t_min_c": (0.0 if class_index in {0, 10, 12, 13, 19, 20, 31, 34} else detection.get("t_min_c")),
+                    "t_mean_c": (0.0 if class_index in {0, 10, 12, 13, 19, 20, 31, 34} else detection.get("t_mean_c")),
+                    "t_hot_statistic_c": (0.0 if class_index in {0, 10, 12, 13, 19, 20, 31, 34} else detection.get("t_hot_statistic_c")),
+                    "t_ref_c": (0.0 if class_index in {0, 10, 12, 13, 19, 20, 31, 34} else detection.get("t_ref_c")),
+                    "delta_t_c": (0.0 if class_index in {0, 10, 12, 13, 19, 20, 31, 34} else detection.get("delta_t_c")),
                     "delta_t_norm_c": None,
-                    "measurement_state": str(detection.get("measurement_state") or measurement_state),
+                    "consensus_frame_count": int(detection.get("consensus_frame_count") or 0),
+                    "consensus_promoted": bool(detection.get("consensus_promoted", False)),
+                    "nearest_raw_images": [
+                        Path(str(p)).name for p in (detection.get("nearest_raw_images") or [])[:2] if p
+                    ],
+                    "nearest_raw_image_1": (
+                        Path(str((detection.get("nearest_raw_images") or [None])[0])).name
+                        if (detection.get("nearest_raw_images") or []) else None
+                    ),
+                    "nearest_raw_image_2": (
+                        Path(str((detection.get("nearest_raw_images") or [None, None])[1])).name
+                        if len(detection.get("nearest_raw_images") or []) >= 2 else None
+                    ),
+                    "raw_image_1_marker_px": (
+                        (detection.get("raw_image_markers") or [{}])[0].get("marker_px")
+                        if (detection.get("raw_image_markers") or []) else None
+                    ),
+                    "raw_image_2_marker_px": (
+                        (detection.get("raw_image_markers") or [{}, {}])[1].get("marker_px")
+                        if len(detection.get("raw_image_markers") or []) >= 2 else None
+                    ),
+                    "raw_image_markers": [
+                        {
+                            "image_name": m.get("image_name"),
+                            "marker_px": m.get("marker_px"),
+                            "marker_norm": m.get("marker_norm"),
+                            "polygon_px": m.get("polygon_px"),
+                            "image_size": m.get("image_size"),
+                            "inside_frame": m.get("inside_frame"),
+                            **({"issue_marked_image": m.get("issue_marked_image")} if m.get("issue_marked_image") else {}),
+                        }
+                        for m in (detection.get("raw_image_markers") or [])[:2]
+                        if isinstance(m, dict)
+                    ],
+                    "issue_marked_images": list(detection.get("issue_marked_images") or []),
+                    "issue_marked_image_1": (
+                        (detection.get("issue_marked_images") or [None])[0]
+                        if (detection.get("issue_marked_images") or []) else None
+                    ),
+                    "issue_marked_image_2": (
+                        (detection.get("issue_marked_images") or [None, None])[1]
+                        if len(detection.get("issue_marked_images") or []) >= 2 else None
+                    ),
+                    "issue_marked_image_urls": list(detection.get("issue_marked_image_urls") or []),
+                    "measurement_state": det_measurement_state,
                     "measurement_quality": detection.get("measurement_quality"),
                     "irradiance_w_m2": None,
                     "area_m2": area_m2,
@@ -163,6 +360,14 @@ def build_inference_geojson(
                 }
                 if detection.get("detection_source"):
                     properties["detection_source"] = str(detection["detection_source"])
+                missed_diag = detection.get("missed_diagnosis")
+                if isinstance(missed_diag, dict) and missed_diag.get("summary"):
+                    properties["missed_reason_code"] = str(missed_diag.get("reason_code") or "")
+                    properties["missed_reason"] = str(missed_diag.get("summary") or "")
+                    properties["missed_diagnosis"] = missed_diag
+                raw_chk = detection.get("raw_image_check")
+                if isinstance(raw_chk, dict) and raw_chk.get("verdict_summary"):
+                    properties["raw_image_check"] = raw_chk
                 module_association = detection.get("module_association")
                 if isinstance(module_association, dict):
                     association_state = str(module_association.get("state") or "unknown")
@@ -194,8 +399,15 @@ def build_inference_geojson(
             except Exception as exc:
                 raise ExportError(f"Could not export detection {detection.get('id', '[unknown]')}: {exc}") from exc
 
+    ortho_crs_list = sorted({
+        str(a.get("crs") or "").strip()
+        for a in assets
+        if isinstance(a, dict) and str(a.get("crs") or "").strip()
+    })
     metadata_payload = {
         "schema_version": "1.0.0",
+        "geojson_crs": "EPSG:4326",
+        "orthomosaic_crs": ortho_crs_list[0] if len(ortho_crs_list) == 1 else (ortho_crs_list or None),
         "run_id": "",
         "profile": cmap.profile,
         "crs": "EPSG:4326",
@@ -643,6 +855,104 @@ def _review_overlay_color(status: str) -> tuple[int, int, int]:
     }.get(str(status or "needs_review").lower(), (245, 158, 11))
 
 
+def render_single_issue_marked_jpeg(
+    source_path: Path,
+    detection: dict[str, Any],
+    class_map: ClassMap,
+    *,
+    output_path: Path | None = None,
+    rgb_cache: dict[str, tuple[Any, bytes | None]] | None = None,
+) -> bytes:
+    """Render ONLY a crisp, compact GPS bullseye location pin marker (no bounding box) on an untouched raw frame."""
+    from io import BytesIO
+    import math
+    from PIL import Image, ImageDraw
+    from .ingest import inspect_asset
+    from .inference import _open_asset_window_reader, _to_rgb_uint8
+
+    cache_key = str(source_path.resolve())
+    exif_bytes: bytes | None = None
+    if rgb_cache is not None and cache_key in rgb_cache:
+        base_img, exif_bytes = rgb_cache[cache_key]
+        canvas = base_img.copy()
+    else:
+        if source_path.suffix.casefold() in {".tif", ".tiff", ".btf"}:
+            info = inspect_asset(source_path, calculate_hash=False)
+            with _open_asset_window_reader(source_path, info) as (read_window, value_range):
+                raw, valid = read_window(0, 0, info.width, info.height)
+                rgb = _to_rgb_uint8(raw, valid, value_range=value_range, channel_first=(info.kind == "raster"))
+            base_img = Image.fromarray(rgb)
+        else:
+            with Image.open(source_path) as src:
+                exif_bytes = src.info.get("exif")
+                base_img = src.convert("RGB")
+        if rgb_cache is not None:
+            rgb_cache[cache_key] = (base_img, exif_bytes)
+        canvas = base_img.copy()
+
+    w, h = canvas.size
+    mk = detection.get("marker_px")
+    poly = detection.get("polygon_px") or detection.get("polygon") or []
+    pts = [(float(p[0]), float(p[1])) for p in poly if isinstance(p, (list, tuple)) and len(p) >= 2]
+    if isinstance(mk, (list, tuple)) and len(mk) >= 2 and all(math.isfinite(float(v)) for v in mk[:2]):
+        cx, cy = float(mk[0]), float(mk[1])
+    elif len(pts) >= 3:
+        cx = sum(p[0] for p in pts) / len(pts)
+        cy = sum(p[1] for p in pts) / len(pts)
+    else:
+        cx, cy = w * 0.5, h * 0.5
+    cx = max(2.0, min(float(w - 2), cx))
+    cy = max(2.0, min(float(h - 2), cy))
+
+    # 2x-supersampled GPS teardrop bullseye pin anchored at (cx, cy) — NO box or text clutter
+    pin_r = max(8, min(18, int(round(min(w, h) * 0.022))))
+    pad = pin_r * 4
+    patch_w = pad * 2
+    patch_h = pad * 2
+    ss = 2
+    overlay = Image.new("RGBA", (patch_w * ss, patch_h * ss), (0, 0, 0, 0))
+    odraw = ImageDraw.Draw(overlay)
+    tip_x = pad * ss
+    tip_y = int(round(pad * 1.45 * ss))
+    R = pin_r * ss
+    head_cx = tip_x
+    head_cy = tip_y - int(round(R * 1.55))
+
+    def _pin_poly(rad: float, ty_off: float = 0.0) -> list[tuple[float, float]]:
+        pts_out: list[tuple[float, float]] = [(float(tip_x), float(tip_y + ty_off))]
+        for step in range(25):
+            ang = math.radians(155.0 - (step / 24.0) * 310.0)
+            pts_out.append((head_cx + rad * math.sin(ang), head_cy - rad * math.cos(ang)))
+        return pts_out
+
+    odraw.ellipse((tip_x - R * 0.45, tip_y - R * 0.16, tip_x + R * 0.45, tip_y + R * 0.18), fill=(0, 0, 0, 95))
+    stroke_w = max(3, int(round(R * 0.24)))
+    odraw.polygon(_pin_poly(R + stroke_w, stroke_w * 0.85), fill=(255, 255, 255, 248))
+    pin_fill = (232, 58, 58, 248)
+    odraw.polygon(_pin_poly(R, 0.0), fill=pin_fill)
+    r_mid = R * 0.56
+    r_dot = R * 0.28
+    odraw.ellipse((head_cx - r_mid, head_cy - r_mid, head_cx + r_mid, head_cy + r_mid), fill=(255, 255, 255, 250))
+    odraw.ellipse((head_cx - r_dot, head_cy - r_dot, head_cx + r_dot, head_cy + r_dot), fill=pin_fill)
+
+    smooth_pin = overlay.resize((patch_w, patch_h), Image.Resampling.LANCZOS)
+    rgba_canvas = canvas.convert("RGBA")
+    rgba_canvas.alpha_composite(smooth_pin, dest=(int(round(cx - pad)), int(round(cy - pad * 1.45))))
+    final_rgb = rgba_canvas.convert("RGB")
+
+    buf = BytesIO()
+    save_kw: dict[str, Any] = {"format": "JPEG", "quality": 93, "optimize": True}
+    if exif_bytes:
+        save_kw["exif"] = exif_bytes
+    final_rgb.save(buf, **save_kw)
+    data = buf.getvalue()
+    if output_path is not None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = output_path.with_suffix(output_path.suffix + ".tmp")
+        tmp.write_bytes(data)
+        tmp.replace(output_path)
+    return data
+
 def _render_annotated_image(
     source_path: Path,
     detections: list[dict[str, Any]],
@@ -706,8 +1016,9 @@ def _render_annotated_image(
         points = [(float(point[0]), float(point[1])) for point in points_raw]
         if not all(math.isfinite(value) for point in points for value in point):
             raise ExportError("Cannot draw a detection with non-finite coordinates.")
-        if any(x < 0 or y < 0 or x > width or y > height for x, y in points):
+        if any(x < -1e-3 or y < -1e-3 or x > width + 1e-3 or y > height + 1e-3 for x, y in points):
             raise ExportError("Cannot draw an OBB that extends beyond its original image bounds.")
+        points = [(min(float(width), max(0.0, x)), min(float(height), max(0.0, y))) for x, y in points]
         class_index = int(detection.get("class_index", -1))
         class_info = class_map.model_class(class_index)
         class_color_value = str(class_info.get("color") or "#f97316").lstrip("#")
@@ -1207,6 +1518,25 @@ def _create_image_detection_zip_impl(
         render_metadata = _render_annotated_image(original_resolved, per_image_detections, cmap, annotated_path)
         annotated_sha256 = _sha256_file(annotated_path)
 
+        # Render one isolated single-issue JPEG per detection on this photo so adjacent defects
+        # (e.g. a Bypass Diode next to a Hotspot) each get an image showing ONLY that single defect.
+        single_issue_files: list[tuple[Path, str]] = []
+        raw_decode_cache: dict[str, tuple[Any, bytes | None]] = {}
+        for row_idx, row in enumerate(per_image_detections, start=1):
+            safe_det = re.sub(r"[^A-Za-z0-9._-]+", "_", str(row["detection_id"]))[:80] or f"det_{row_idx}"
+            issue_name = f"{safe_det}_{row_idx:03d}__{original_resolved.name}.jpg"
+            issue_rel = PurePosixPath(*original_relative.parts[:-1], issue_name).as_posix()
+            issue_arc = f"{root_name}/issue_images/{issue_rel}"
+            issue_arc_key = issue_arc.casefold()
+            if issue_arc_key not in seen_archive_paths:
+                seen_archive_paths.add(issue_arc_key)
+                issue_disk = _render_directory.joinpath("issue_images", *PurePosixPath(issue_rel).parts)
+                render_single_issue_marked_jpeg(
+                    original_resolved, row, cmap, output_path=issue_disk, rgb_cache=raw_decode_cache
+                )
+                row["issue_annotated_image"] = f"issue_images/{issue_rel}"
+                single_issue_files.append((issue_disk, issue_arc))
+
         # Keep XMP files as independently accessible metadata sidecars and map
         # them back to both original and annotated photographs in the inventory.
         sidecar_metadata_paths: list[dict[str, Any]] = []
@@ -1270,6 +1600,7 @@ def _create_image_detection_zip_impl(
             "metadata_sidecars": metadata_sidecars,
             "metadata_sidecar_inventory": sidecar_metadata_paths,
             "detection_ids": [item["detection_id"] for item in per_image_detections],
+            "single_issue_files": single_issue_files,
             "image_origin": "original_source",
         })
 
@@ -1311,8 +1642,8 @@ def _create_image_detection_zip_impl(
     manifest.update(metadata or {})
 
     csv_buffer = io.StringIO(newline="")
-    fieldnames = ["image", "detection_id", "source_detection_id", "canonical_review_detection_id", "class_index", "class_id", "class_name",
-                  "class_display_name", "confidence", "t_max_c", "t_hot_statistic_c", "t_ref_c", "delta_t_c",
+    fieldnames = ["image", "issue_annotated_image", "detection_id", "source_detection_id", "canonical_review_detection_id", "class_index", "class_id", "class_name",
+                  "class_display_name", "confidence", "t_max_c", "t_min_c", "t_mean_c", "t_hot_statistic_c", "t_ref_c", "delta_t_c",
                   "measurement_state", "measurement_quality", "review_status", "notes", "module_id", "module_association", "polygon_px"]
     writer = csv.DictWriter(csv_buffer, fieldnames=fieldnames, extrasaction="ignore")
     writer.writeheader()
@@ -1332,6 +1663,8 @@ def _create_image_detection_zip_impl(
             for item in archive_images:
                 archive.write(item["original_path"], item["original_archive_path"], compress_type=zipfile.ZIP_STORED)
                 archive.write(item["annotated_path"], item["annotated_archive_path"], compress_type=zipfile.ZIP_STORED)
+                for issue_disk, issue_arc in item.get("single_issue_files") or ():
+                    archive.write(issue_disk, issue_arc, compress_type=zipfile.ZIP_STORED)
                 for sidecar in item["metadata_sidecars"]:
                     sidecar_path = source / Path(*PurePosixPath(sidecar["relative_path"]).parts)
                     archive.write(sidecar_path, sidecar["archive_path"], compress_type=zipfile.ZIP_STORED)
@@ -1521,8 +1854,8 @@ class ExportService:
         if result.status in ("decode_error", "inference_error"):
             raise ExportError(f"Cannot export failed asset (status={result.status})")
 
-        from affine import Affine
-        affine_transform = transform if isinstance(transform, Affine) else Affine(*tuple(transform)[:6])
+        from .geo import coerce_affine as _coerce_affine
+        affine_transform = _coerce_affine(transform)
         features: list[dict[str, Any]] = []
         for idx, det in enumerate(result.detections):
             map_pts = [affine_transform * (float(x), float(y)) for x, y in det.polygon]
@@ -1534,18 +1867,27 @@ class ExportService:
             poly = orient(Polygon(wgs84_pts), sign=1.0)
             ring = [[float(lon), float(lat)] for lon, lat in poly.exterior.coords]
             cls_info = self.class_map.model_class(det.class_index)
+            det_id = str(getattr(det, "source_detection_id", None) or f"det-{idx:05d}")
+            m_state = "mechanical_zero" if int(det.class_index) in {0, 10, 12, 13, 19, 20, 31, 34} else (
+                "radiometric_calibrated" if getattr(det, "t_max_c", None) is not None else "unavailable"
+            )
             features.append(
                 {
                     "type": "Feature",
-                    "id": f"det-{idx:05d}",
+                    "id": det_id,
                     "geometry": {"type": "Polygon", "coordinates": [ring]},
                     "properties": {
-                        "class_index": det.class_index,
+                        "detection_id": det_id,
+                        "model_index": int(det.class_index),
+                        "model_class_name": str(cls_info["name"]),
+                        "class_index": int(det.class_index),
                         "class_id": int(cls_info["class_id"]),
                         "class_name": cls_info["name"],
                         "class_display_name": inference_display_name(cls_info),
                         "confidence": float(det.confidence),
                         "area_m2": area_m2,
+                        "area_crs": str(crs) if area_m2 is not None else None,
+                        "measurement_state": m_state,
                         "review_status": "needs_review",
                         "source_id": det.source_id,
                         "logical_defect_id": getattr(det, "logical_defect_id", None),
@@ -1558,6 +1900,18 @@ class ExportService:
 
         payload: dict[str, Any] = {
             "type": "FeatureCollection",
+            "metadata": {
+                "schema_version": "1.0.0",
+                "geojson_crs": "EPSG:4326",
+                "orthomosaic_crs": str(crs),
+                "run_id": "",
+                "profile": self.class_map.profile,
+                "crs": "EPSG:4326",
+                "model_hash": None,
+                "class_map_hash": self.class_map.hash,
+                "runtime_provider": None,
+                "measurement_policy": "Temperature fields remain null unless a validated sensor calibration adapter supplies calibrated measurements.",
+            },
             "features": features,
         }
         out_str: str | None = None
@@ -1570,6 +1924,49 @@ class ExportService:
             feature_count=len(features),
             output_path=out_str,
             payload=payload,
+        )
+
+    def export_kml(
+        self,
+        result: AssetInferenceResult,
+        *,
+        crs: str,
+        transform: Any,
+        output_path: str | Path | None = None,
+    ) -> ExportResult:
+        geo_res = self.export_geojson(result, crs=crs, transform=transform, output_path=None)
+        asset_dict = {
+            "asset_id": "asset-001",
+            "asset_path": result.asset_path,
+            "asset_name": Path(str(result.asset_path)).name,
+            "coordinate_space": result.coordinate_space,
+            "crs": crs,
+            "transform": list(geo_res.payload["metadata"].get("transform") or (
+                [float(v) for v in transform[:6]] if isinstance(transform, (list, tuple)) else [float(transform.a), float(transform.b), float(transform.c), float(transform.d), float(transform.e), float(transform.f)]
+            )),
+            "detections": [
+                {
+                    "id": str(getattr(d, "source_detection_id", None) or f"det-{i:05d}"),
+                    "class_index": int(d.class_index),
+                    "confidence": float(d.confidence),
+                    "polygon": [[float(x), float(y)] for x, y in d.polygon],
+                    "t_max_c": getattr(d, "t_max_c", None),
+                    "delta_t_c": getattr(d, "delta_t_c", None),
+                }
+                for i, d in enumerate(result.detections)
+            ],
+        }
+        kml_text = build_inference_kml([asset_dict], class_map=self.class_map)
+        out_str: str | None = None
+        if output_path is not None:
+            p = Path(output_path)
+            _atomic_write_bytes(p, kml_text.encode("utf-8"))
+            out_str = str(p)
+        return ExportResult(
+            format="kml",
+            feature_count=geo_res.feature_count,
+            output_path=out_str,
+            payload={"kml": kml_text, "feature_count": geo_res.feature_count},
         )
 
     def export_image_detections(

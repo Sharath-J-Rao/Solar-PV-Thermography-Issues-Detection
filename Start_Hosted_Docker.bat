@@ -1,5 +1,5 @@
 @echo off
-setlocal enabledelayedexpansion
+setlocal EnableExtensions DisableDelayedExpansion
 cd /d "%~dp0"
 title SolarPV Hosted Docker Launcher
 

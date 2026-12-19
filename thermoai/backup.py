@@ -40,6 +40,7 @@ _EVIDENCE_MEMBER = re.compile(
     r"^(?:projects/[A-Za-z0-9_-]{1,128}/evidence/inference|"
     r"cache/inference_evidence/[A-Za-z0-9_-]{1,128})/[A-Za-z0-9_-]{1,128}\.json\.gz$"
 )
+_VLM_RAG_MEMBER = re.compile(r"^vlm_rag/[A-Za-z0-9._-]{1,128}_rules\.json$")
 
 
 class BackupError(ValueError):
@@ -79,6 +80,23 @@ def _validate_config_file(path: Path, filename: str) -> None:
         raise BackupError(f"Backup configuration file is invalid: {filename}") from exc
     if not isinstance(value, dict):
         raise BackupError(f"Backup configuration must contain a JSON object: {filename}")
+
+
+def _validate_vlm_rag_file(path: Path, filename: str) -> None:
+    try:
+        with open_regular_file_verified(path) as stream:
+            if os.fstat(stream.fileno()).st_size > MAX_CONFIG_BYTES:
+                raise BackupError(f"VLM RAG rules file is too large: {filename}")
+            raw = stream.read(MAX_CONFIG_BYTES + 1)
+        if len(raw) > MAX_CONFIG_BYTES:
+            raise BackupError(f"VLM RAG rules file is too large: {filename}")
+        value = json.loads(raw.decode("utf-8"))
+    except BackupError:
+        raise
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise BackupError(f"VLM RAG rules file is invalid: {filename}") from exc
+    if not isinstance(value, list) or any(not isinstance(item, dict) for item in value):
+        raise BackupError(f"VLM RAG rules file must contain a JSON list of rule objects: {filename}")
 
 
 def _check_database(path: Path, *, allow_older_schema: bool = False) -> int:
@@ -293,6 +311,23 @@ def create_backup_file(
             files[VLM_DB_NAME] = {
                 "sha256": _sha256_file(vlm_memory_copy), "size": vlm_memory_copy.stat().st_size
             }
+        vlm_rag_dir = home / "vlm_rag"
+        if vlm_rag_dir.exists():
+            if is_link_or_reparse_point(vlm_rag_dir) or not is_real_directory(vlm_rag_dir):
+                raise BackupError("VLM RAG rules directory cannot be a symbolic link or Windows reparse point.")
+            for rag_source in sorted(vlm_rag_dir.glob("*_rules.json")):
+                rel_rag = f"vlm_rag/{rag_source.name}"
+                if not _VLM_RAG_MEMBER.fullmatch(rel_rag):
+                    continue
+                if is_link_or_reparse_point(rag_source) or not is_regular_nonsymlink_file(rag_source):
+                    raise BackupError(f"VLM RAG rules file cannot be a symbolic link: {rag_source.name}")
+                _validate_vlm_rag_file(rag_source, rel_rag)
+                staged_rag = work / rel_rag
+                staged_rag.parent.mkdir(parents=True, exist_ok=True)
+                copy_regular_file_verified(rag_source, staged_rag)
+                staged_files[rel_rag] = staged_rag
+                files[rel_rag] = {"sha256": _sha256_file(staged_rag), "size": staged_rag.stat().st_size}
+
         for name in CONFIG_NAMES:
             source = home / name
             if is_link_or_reparse_point(source):
@@ -383,12 +418,12 @@ def _validate_archive(archive_path: Path) -> dict[str, Any]:
                     if info.flag_bits & 0x1:
                         raise BackupError("Encrypted backup entries are not supported.")
                     member_limit = 1024 * 1024 if name == "manifest.json" else (
-                        MAX_CONFIG_BYTES if name in CONFIG_NAMES else MAX_MEMBER_BYTES
+                        MAX_CONFIG_BYTES if (name in CONFIG_NAMES or _VLM_RAG_MEMBER.fullmatch(name)) else MAX_MEMBER_BYTES
                     )
                     if info.file_size > member_limit:
                         raise BackupError(f"Backup member is too large: {name}")
                     total_uncompressed += info.file_size
-                unsupported = [name for name in names if name not in ALLOWED_MEMBERS and not _EVIDENCE_MEMBER.fullmatch(name)]
+                unsupported = [name for name in names if name not in ALLOWED_MEMBERS and not _EVIDENCE_MEMBER.fullmatch(name) and not _VLM_RAG_MEMBER.fullmatch(name)]
                 if not names or unsupported or "manifest.json" not in names or DB_NAME not in names:
                     raise BackupError("Backup contains missing or unsupported archive entries.")
                 if total_uncompressed > MAX_MEMBER_BYTES:
@@ -441,8 +476,15 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
     archive_file = archive_input.resolve(strict=True)
     manifest = _validate_archive(archive_file)
     evidence_members = [name for name in manifest["files"] if _EVIDENCE_MEMBER.fullmatch(name)]
+    rag_members = [name for name in manifest["files"] if _VLM_RAG_MEMBER.fullmatch(name)]
+    existing_local_rag = []
+    if is_real_directory(home / "vlm_rag") and not is_link_or_reparse_point(home / "vlm_rag"):
+        existing_local_rag = [
+            f"vlm_rag/{p.name}" for p in sorted((home / "vlm_rag").glob("*_rules.json"))
+            if _VLM_RAG_MEMBER.fullmatch(f"vlm_rag/{p.name}")
+        ]
     includes_vlm_memory = VLM_DB_NAME in manifest["files"]
-    managed_relative_names = [*CONFIG_NAMES, VLM_DB_NAME, *evidence_members]
+    managed_relative_names = list(dict.fromkeys([*CONFIG_NAMES, VLM_DB_NAME, *rag_members, *existing_local_rag, *evidence_members]))
     managed_paths = [Path(store.path), *(home / name for name in managed_relative_names)]
     for managed_path in managed_paths:
         try:
@@ -487,7 +529,7 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
             with zipfile.ZipFile(archive_stream, "r") as archive:
                 for name, member_metadata in manifest["files"].items():
                     if name not in ALLOWED_MEMBERS or name == "manifest.json":
-                        if not _EVIDENCE_MEMBER.fullmatch(name):
+                        if not _EVIDENCE_MEMBER.fullmatch(name) and not _VLM_RAG_MEMBER.fullmatch(name):
                             raise BackupError("Unsupported restore member")
                     target = reject_linked_path_components(stage_dir, stage_dir / name, label="Restore archive member")
                     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -512,6 +554,8 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
                         _check_vlm_memory_database(target)
                     elif _EVIDENCE_MEMBER.fullmatch(name):
                         _validate_evidence_file(target, name)
+                    elif _VLM_RAG_MEMBER.fullmatch(name):
+                        _validate_vlm_rag_file(target, name)
 
         staged_db = stage_dir / DB_NAME
         if not staged_db.is_file():
@@ -579,12 +623,41 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
             vlm_target = home / VLM_DB_NAME
             for suffix in ("", "-wal", "-shm"):
                 Path(str(vlm_target) + suffix).unlink(missing_ok=True)
+        for stale_rag_rel in set(existing_local_rag) - set(rag_members):
+            (home / stale_rag_rel).unlink(missing_ok=True)
+        for name in rag_members:
+            target = home / name
+            staged = stage_dir / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            reject_linked_path_components(home, target, label="Restored VLM RAG rules")
+            os.replace(staged, target)
         for name in evidence_members:
             target = home / name
             staged = stage_dir / name
             target.parent.mkdir(parents=True, exist_ok=True)
             reject_linked_path_components(home, target, label="Restored inference evidence")
             os.replace(staged, target)
+
+        # Clear any ephemeral Co-Pilot and VLM pending-action tokens from pre-restore sessions
+        # so stale tokens cannot execute against restored database state.
+        for ledger_file, tbl_name in (
+            (home / "ai_pending_actions.sqlite3", "pending_actions"),
+            (home / VLM_DB_NAME, "vlm_pending_actions"),
+        ):
+            if is_regular_nonsymlink_file(ledger_file):
+                try:
+                    p_conn = sqlite3.connect(str(ledger_file), timeout=5.0)
+                    try:
+                        has_tbl = p_conn.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (tbl_name,)
+                        ).fetchone()
+                        if has_tbl:
+                            p_conn.execute(f"DELETE FROM {tbl_name}")
+                            p_conn.commit()
+                    finally:
+                        p_conn.close()
+                except sqlite3.Error:
+                    pass
 
         # Re-open through the production store to validate schema/migrations.
         restored_store = SQLiteStore(store.path)

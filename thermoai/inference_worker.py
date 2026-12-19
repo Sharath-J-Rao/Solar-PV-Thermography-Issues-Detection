@@ -1,6 +1,8 @@
 """Headless, reusable child-process host for persisted inference jobs."""
 from __future__ import annotations
 
+from contextlib import closing
+
 import argparse
 import json
 import signal
@@ -148,7 +150,7 @@ def check_worker_health(database_path: str | Path, *, max_age_seconds: float = 1
 
     app_home, resolved_db = _resolve_worker_paths(database_path)
     store = SQLiteStore(resolved_db)
-    with store.connect() as conn:
+    with closing(store.connect()) as conn:
         conn.execute("SELECT 1").fetchone()
     heartbeat_file = app_home / "cache" / "inference_workers" / "worker_heartbeat.json"
     if not heartbeat_file.exists():

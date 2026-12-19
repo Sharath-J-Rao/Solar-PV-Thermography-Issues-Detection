@@ -1,15 +1,17 @@
 """Build a full-taxonomy YOLO-OBB dataset from a georeferenced orthomosaic and issue GeoJSON.
 
-SolarPV version 2.9.5; persistent publication locks and transaction semantics.
+SolarPV version 2.9.63; persistent publication locks and transaction semantics.
 """
 from __future__ import annotations
 
 import json
 import logging
+from concurrent.futures import ThreadPoolExecutor
 import math
 import os
 import re
 import shutil
+import threading
 from uuid import uuid4
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,13 +23,18 @@ from shapely.geometry import Polygon, box, shape
 from shapely.strtree import STRtree
 
 from .dataset_control import DatasetBuildCancelled
-from .filesystem import is_link_or_reparse_point, reject_linked_path_components, is_regular_nonsymlink_file
+from .filesystem import is_link_or_reparse_point, reject_linked_path_components, is_regular_nonsymlink_file, sha256_file
 from .georeference import write_png_georeference
 from .ingest import IngestError, inspect_asset
 from .inference import _open_asset_window_reader, _pad_tile, _to_rgb_uint8
 from .thermal_contrast import active_profile_name, apply_thermal_contrast_normalization, resolve_contrast_method
 from .tiling import TileWindow, make_tile_windows
-from .module_types import MODULE_TYPE_EXCLUDED_CLASS_NAMES, module_type_folder_name, normalize_module_type
+from .module_types import (
+    MODULE_TYPE_EXCLUDED_CLASS_NAMES,
+    module_type_folder_name,
+    normalize_module_type,
+    resolve_technology_class_consolidation,
+)
 from .defect_stitching import build_parent_defect_groups
 
 
@@ -89,7 +96,105 @@ _TILE_SPANNING_ISSUE_CLASSES = frozenset({
     "string_failure",          # String Hot
     "string_reverse_polarity", # String Short Circuit
     "table_disorientation",    # Table Disorientation
+    "combiner_box_offline",    # Combiner Box Offline
+    "table",                   # Table container
+    "strings",                 # String container
 })
+
+
+def _fit_inbounds_obb_corners(
+    component: Any,
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+    *,
+    min_area_px: float = 4.0,
+) -> list[tuple[float, float]] | None:
+    """Fit a valid 4-corner OBB strictly inside ``[x0..x1, y0..y1]`` for a tile-clipped polygon."""
+    import numpy as np
+
+    eps = 1e-7
+    mrr = component.minimum_rotated_rectangle
+    if mrr.geom_type == "Polygon" and mrr.area >= min_area_px:
+        raw_corners = [(float(px), float(py)) for px, py in list(mrr.exterior.coords)[:4]]
+        if len(raw_corners) == 4:
+            if all(x0 - eps <= px <= x1 + eps and y0 - eps <= py <= y1 + eps for px, py in raw_corners):
+                return [(min(x1, max(x0, px)), min(y1, max(y0, py))) for px, py in raw_corners]
+
+            p0, p1, p2, p3 = [np.asarray(pt, dtype=np.float64) for pt in raw_corners]
+            e01 = p1 - p0
+            e12 = p2 - p1
+            len01 = float(np.linalg.norm(e01))
+            len12 = float(np.linalg.norm(e12))
+            if len01 > 1e-6 and len12 > 1e-6:
+                if len01 >= len12:
+                    u, v = e01 / len01, e12 / len12
+                    half_L, half_W = 0.5 * len01, 0.5 * len12
+                else:
+                    u, v = e12 / len12, e01 / len01
+                    half_L, half_W = 0.5 * len12, 0.5 * len01
+                center = 0.25 * (p0 + p1 + p2 + p3)
+
+                t_lo, t_hi = -half_L, half_L
+                feasible = True
+                for s2 in (-1.0, 1.0):
+                    base_x = float(center[0] + s2 * half_W * v[0])
+                    base_y = float(center[1] + s2 * half_W * v[1])
+                    for coord_base, dir_comp, lo_b, hi_b in (
+                        (base_x, float(u[0]), x0, x1),
+                        (base_y, float(u[1]), y0, y1),
+                    ):
+                        if abs(dir_comp) <= 1e-12:
+                            if coord_base < lo_b - eps or coord_base > hi_b + eps:
+                                feasible = False
+                                break
+                        else:
+                            b1 = (lo_b - coord_base) / dir_comp
+                            b2 = (hi_b - coord_base) / dir_comp
+                            t_lo = max(t_lo, min(b1, b2))
+                            t_hi = min(t_hi, max(b1, b2))
+                    if not feasible:
+                        break
+
+                if feasible and (t_hi - t_lo) > 0.5 and (t_hi - t_lo) * (2.0 * half_W) >= min_area_px:
+                    c_new = center + 0.5 * (t_lo + t_hi) * u
+                    new_half_L = 0.5 * (t_hi - t_lo)
+                    inscribed = [
+                        c_new - new_half_L * u - half_W * v,
+                        c_new + new_half_L * u - half_W * v,
+                        c_new + new_half_L * u + half_W * v,
+                        c_new - new_half_L * u + half_W * v,
+                    ]
+                    clamped = [
+                        (min(x1, max(x0, float(pt[0]))), min(y1, max(y0, float(pt[1]))))
+                        for pt in inscribed
+                    ]
+                    poly_chk = Polygon(clamped)
+                    if poly_chk.is_valid and poly_chk.area >= min_area_px:
+                        return clamped
+
+            xs = [pt[0] for pt in raw_corners]
+            ys = [pt[1] for pt in raw_corners]
+            if (max(xs) - min(xs)) <= (x1 - x0) and (max(ys) - min(ys)) <= (y1 - y0):
+                dx = (x0 - min(xs)) if min(xs) < x0 else ((x1 - max(xs)) if max(xs) > x1 else 0.0)
+                dy = (y0 - min(ys)) if min(ys) < y0 else ((y1 - max(ys)) if max(ys) > y1 else 0.0)
+                shifted = [
+                    (min(x1, max(x0, px + dx)), min(y1, max(y0, py + dy)))
+                    for px, py in raw_corners
+                ]
+                poly_chk = Polygon(shifted)
+                if poly_chk.is_valid and poly_chk.area >= min_area_px:
+                    return shifted
+
+    bx0, by0, bx1, by1 = component.bounds
+    bx0 = min(x1, max(x0, float(bx0)))
+    by0 = min(y1, max(y0, float(by0)))
+    bx1 = min(x1, max(x0, float(bx1)))
+    by1 = min(y1, max(y0, float(by1)))
+    if (bx1 - bx0) * (by1 - by0) >= min_area_px and (bx1 - bx0) > 0.5 and (by1 - by0) > 0.5:
+        return [(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)]
+    return None
 
 
 def _components_for_tile(
@@ -102,36 +207,43 @@ def _components_for_tile(
     source_height: int,
     fully_covered: bool | None = None,
 ) -> tuple[list[Any], bool]:
-    """Return labelable polygon components and whether an unsafe partial remains.
-
-    Tracker/string-level annotations may legitimately cross an internal tile seam.
-    For those classes only, intersect the issue geometry with each tile and label the
-    visible polygon fragment. An issue clipped by the outer orthomosaic boundary is
-    still rejected because the source image itself does not contain the full evidence.
-
-    The boolean result is true when a partial issue cannot safely be represented and
-    therefore the whole tile must remain omitted to avoid an unlabelled defect fragment.
-    """
+    """Return labelable polygon components and whether an unsafe partial remains."""
     if fully_covered is None:
         fully_covered = tile_extent.covers(polygon)
     if fully_covered:
         return [part for part in _polygon_parts(polygon) if part.area >= min_area_px], False
 
     if source_class_name not in _TILE_SPANNING_ISSUE_CLASSES:
+        try:
+            inter = polygon.intersection(tile_extent)
+            if inter.is_empty or inter.area <= 0.5:
+                return [], False
+        except Exception:
+            pass
         return [], True
 
     min_x, min_y, max_x, max_y = polygon.bounds
     eps = 1e-7
+    work_poly = polygon
     if min_x < -eps or min_y < -eps or max_x > source_width + eps or max_y > source_height + eps:
-        return [], True
+        raster_box = box(0.0, 0.0, float(source_width), float(source_height))
+        try:
+            inside_raster = polygon.intersection(raster_box)
+        except Exception:
+            return [], True
+        total_area = float(getattr(polygon, "area", 0.0) or 0.0)
+        inside_area = float(getattr(inside_raster, "area", 0.0) or 0.0)
+        if total_area <= 0.0 or (inside_area / total_area) < 0.60 or inside_area < min_area_px:
+            return [], True
+        work_poly = inside_raster
 
     try:
-        clipped = polygon.intersection(tile_extent)
+        clipped = work_poly.intersection(tile_extent)
     except Exception:
         return [], True
+    if clipped.is_empty or float(clipped.area) < min_area_px:
+        return [], False
     components = [part for part in _polygon_parts(clipped) if part.area >= min_area_px]
-    if not components:
-        return [], True
     return components, False
 
 
@@ -146,13 +258,14 @@ def _build_dataset_from_geojson_impl(
     min_area_px: float = 4.0,
     geojson_crs: str | None = None,
     include_background_tiles: bool = False,
-    map_selected_classes_to_hotspot: bool = False,
+    map_selected_classes_to_hotspot: bool = True,
     thermal_contrast_normalization: bool = False,
     thermal_contrast_method: str = "none",
     thermal_contrast_tables_only: bool = False,
     module_type: str = "other",
     cancel_check: Callable[[], None] | None = None,
     progress_callback: Callable[[str, int, int], None] | None = None,
+    max_workers: int | None = None,
 ) -> dict[str, Any]:
     """Convert classified issue polygons to per-tile YOLO-OBB labels.
 
@@ -189,15 +302,18 @@ def _build_dataset_from_geojson_impl(
     source_data = _load_geojson(geojson_path)
     features = source_data["features"]
     try:
-        info = inspect_asset(tif_path)
+        info = inspect_asset(tif_path, calculate_hash=False)
     except IngestError as exc:
         raise DatasetBuildError(str(exc)) from exc
+    tile_workers = max(1, min(int(max_workers or min(8, max(2, os.cpu_count() or 4))), 12))
+    hash_pool: ThreadPoolExecutor | None = None
+    sha256_future = None
     if info.kind != "raster" or not info.crs or not info.transform:
         raise DatasetBuildError("Orthomosaic must be a georeferenced GeoTIFF with a valid CRS and affine transform")
 
     try:
-        from affine import Affine
-        source_transform = Affine(*info.transform)
+        from .geo import coerce_affine
+        source_transform = coerce_affine(info.transform)
         inverse_transform = ~source_transform
         input_crs = _geojson_crs(source_data, geojson_crs)
         raster_crs = CRS.from_user_input(info.crs_wkt or info.crs)
@@ -213,21 +329,17 @@ def _build_dataset_from_geojson_impl(
     class_by_id = {int(item["class_id"]): item for item in taxonomy_classes}
 
     # Preserve original feature boundaries. Two adjacent defects are never unioned.
-    # These source labels can optionally be consolidated into the existing Hotspot class.
-    # Coldspot is deliberately excluded; this mapping never changes the 41-class taxonomy.
-    hotspot_source_classes = {
-        "suspected_soiling", "dirt", "vegetation", "single_cell_hotspot",
-        "multicell_hotspot", "shadow", "suspected_hotspot", "cracked_modules",
-        "shade_induced_module_short_circuit", "junction_box_hot",
-    }
-    hotspot_index = name_to_index.get("hotspot")
-    if map_selected_classes_to_hotspot and hotspot_index is None:
-        raise DatasetBuildError("The configured taxonomy does not contain the Hotspot class")
-    if map_selected_classes_to_hotspot and "hotspot" in excluded_class_names:
+    # Default-on technology consolidation maps localized classes to 'hotspot' in Poly
+    # and to 'cell_failure' in Thin-Film (including the 4 positional thin-film cell-hot classes).
+    # Suspected Crack Module / PID ('potential_induced_degradation') and Coldspot remain separate.
+    remap_target_class, remap_source_classes_frozen = resolve_technology_class_consolidation(module_type)
+    hotspot_source_classes = set(remap_source_classes_frozen)
+    remap_target_index = name_to_index.get(remap_target_class or "") if remap_target_class else None
+    if map_selected_classes_to_hotspot and (not remap_target_class or remap_target_index is None):
+        raise DatasetBuildError(f"The configured taxonomy does not contain target class {remap_target_class!r}")
+    if map_selected_classes_to_hotspot and remap_target_class in excluded_class_names:
         raise DatasetBuildError(
-            f"Hotspot remapping is not valid for {module_type} modules because Hotspot is a "
-            "technology-inapplicable class. Turn off 'Map selected source classes to Hotspot' "
-            "or select the correct module technology."
+            f"Target consolidation class {remap_target_class!r} is excluded for {module_type} modules."
         )
     feature_polygons: list[tuple[int, int, str, str, Any]] = []
     classes_used: set[str] = set()
@@ -293,8 +405,8 @@ def _build_dataset_from_geojson_impl(
             feature_id = str(feature.get("id") or props.get("feature_id") or props.get("id") or f"feature-{feature_number:06d}")
             source_class_index = name_to_index[class_name]
             mapped_class_name = (
-                "hotspot"
-                if map_selected_classes_to_hotspot and class_name in hotspot_source_classes
+                str(remap_target_class)
+                if map_selected_classes_to_hotspot and remap_target_class and class_name in hotspot_source_classes
                 else class_name
             )
             mapped_class_index = name_to_index[mapped_class_name]
@@ -355,97 +467,201 @@ def _build_dataset_from_geojson_impl(
         )
     windows = make_tile_windows(width, height, overlap_fraction=overlap,
                                 tile_width=tile_width, tile_height=tile_height)
-    # Estimate output using candidate tiles that contain complete source polygons.
-    # PNG is RGB uint8, so three bytes per output pixel is a conservative uncompressed
-    # upper bound before metadata/sidecar overhead and a separate free-space reserve.
-    candidate_tile_count = 0
-    # Retain only empty-window IDs, not geometry objects or candidate arrays.
-    empty_window_ids: set[str] = set()
-    covered_issue_indices: set[int] = set()
-    for window_index, window in enumerate(windows):
-        if cancel_check is not None and window_index % 32 == 0:
-            cancel_check()
-        if progress_callback is not None and window_index % 128 == 0:
-            progress_callback("preflight", window_index, len(windows))
+    # Single-pass OBB evaluation per window avoids repeating STRtree queries and
+    # Shapely clipping/minimum_rotated_rectangle work in a second loop.
+    def _evaluate_window_labels(window: TileWindow, *, mask_partial_with_nodata: bool = False) -> dict[str, Any] | None:
         tile_extent = box(window.x_off, window.y_off,
                           window.x_off + window.width, window.y_off + window.height)
-        indices = spatial_index.query(tile_extent, predicate="intersects")
-        if not len(indices):
-            empty_window_ids.add(window.tile_id)
-            continue
-        tile_has_labelable_issue = False
-        tile_has_unsafe_partial = False
-        tile_covered: list[int] = []
-        for index in indices:
-            idx_int = int(index)
-            _, _, source_class_name, _, polygon = feature_polygons[idx_int]
-            # Fully contained indexed polygons need no component extraction in preflight.
-            # The generation pass still performs the authoritative label validation.
-            if tile_extent.covers(polygon) and polygon.geom_type == "Polygon":
-                if polygon.area >= min_area_px:
-                    tile_has_labelable_issue = True
-                    tile_covered.append(idx_int)
-                continue
+        raw_indices = spatial_index.query(tile_extent, predicate="intersects")
+        if not len(raw_indices):
+            return None
+        lines: list[str] = []
+        feature_ids: list[str] = []
+        covered_indices: list[int] = []
+        emitted_tile_polys: list[Any] = []
+        partial_clip_polys: list[Any] = []
+        nodata_mask_boxes: list[tuple[int, int, int, int]] = []
+        tile_source_classes: set[str] = set()
+        tile_training_classes: set[str] = set()
+        defect_fragments: list[dict[str, Any]] = []
+        partial_issue_in_tile = False
+        window_skipped_partial = 0
+        tile_clipped_labels = 0
+        tile_clipped_feature_ids: set[str] = set()
+        tile_clipped_source_classes: set[str] = set()
+        candidate_indices = sorted(int(index) for index in raw_indices)
+        eps = 1e-7
+        x0_win, y0_win = float(window.x_off), float(window.y_off)
+        x1_win, y1_win = float(window.x_off + window.width), float(window.y_off + window.height)
+        for index in candidate_indices:
+            class_index, _source_class_index, source_class_name, feature_id, polygon = feature_polygons[index]
+            fully_covered = tile_extent.covers(polygon)
             components, unsafe_partial = _components_for_tile(
                 polygon, source_class_name, tile_extent,
                 min_area_px=min_area_px, source_width=width, source_height=height,
-                fully_covered=False if polygon.geom_type == "Polygon" else None,
+                fully_covered=fully_covered,
             )
-            if components:
-                tile_has_labelable_issue = True
-                tile_covered.append(idx_int)
-            tile_has_unsafe_partial = tile_has_unsafe_partial or unsafe_partial
-            if tile_has_unsafe_partial:
-                break
-        if tile_has_labelable_issue and not tile_has_unsafe_partial:
-            candidate_tile_count += 1
-            covered_issue_indices.update(tile_covered)
-
-    # Generate centered recovery tiles for any defect omitted from all grid tiles
-    # because it sat across a grid seam (so neither it nor nearby defects are lost).
-    eps_bounds = 1e-7
-    for idx_int, (_, _, source_class_name, _, polygon) in enumerate(feature_polygons):
-        if idx_int in covered_issue_indices or polygon.area < min_area_px:
-            continue
-        min_x, min_y, max_x, max_y = polygon.bounds
-        if min_x < -eps_bounds or min_y < -eps_bounds or max_x > width + eps_bounds or max_y > height + eps_bounds:
-            continue
-        if (max_x - min_x) > tile_width or (max_y - min_y) > tile_height:
-            continue
-        cx = (min_x + max_x) / 2.0
-        cy = (min_y + max_y) / 2.0
-        x_off = int(round(max(0.0, min(float(max(0, width - tile_width)), cx - tile_width / 2.0))))
-        y_off = int(round(max(0.0, min(float(max(0, height - tile_height)), cy - tile_height / 2.0))))
-        w_win = min(tile_width, width - x_off)
-        h_win = min(tile_height, height - y_off)
-        rec_extent = box(x_off, y_off, x_off + w_win, y_off + h_win)
-        rec_indices = spatial_index.query(rec_extent, predicate="intersects")
-        rec_has_label = False
-        rec_unsafe = False
-        rec_covered: list[int] = []
-        for r_index in rec_indices:
-            r_int = int(r_index)
-            _, _, r_cls, _, r_poly = feature_polygons[r_int]
-            if rec_extent.covers(r_poly) and r_poly.geom_type == "Polygon":
-                if r_poly.area >= min_area_px:
-                    rec_has_label = True
-                    rec_covered.append(r_int)
+            if unsafe_partial:
+                window_skipped_partial += 1
+                partial_issue_in_tile = True
+                try:
+                    p_clip = polygon.intersection(tile_extent)
+                    if not p_clip.is_empty and p_clip.area > 0.0:
+                        partial_clip_polys.append(p_clip)
+                except Exception:
+                    pass
                 continue
-            r_comps, r_unsafe = _components_for_tile(
-                r_poly, r_cls, rec_extent,
-                min_area_px=min_area_px, source_width=width, source_height=height,
-                fully_covered=False if r_poly.geom_type == "Polygon" else None,
-            )
-            if r_comps:
-                rec_has_label = True
-                rec_covered.append(r_int)
-            if r_unsafe:
-                rec_unsafe = True
-                break
-        if rec_has_label and not rec_unsafe and idx_int in rec_covered:
-            windows.append(
-                TileWindow(
-                    tile_id=f"c{idx_int:05d}",
+            if not components:
+                continue
+            if not fully_covered:
+                tile_clipped_labels += 1
+                tile_clipped_feature_ids.add(feature_id)
+                tile_clipped_source_classes.add(source_class_name)
+            feature_emitted = False
+            for component in components:
+                corners = _fit_inbounds_obb_corners(
+                    component, x0_win, y0_win, x1_win, y1_win, min_area_px=min_area_px
+                )
+                if corners is None or len(corners) != 4:
+                    window_skipped_partial += 1
+                    partial_issue_in_tile = True
+                    partial_clip_polys.append(component)
+                    continue
+                normalized = []
+                for px, py in corners:
+                    nx = (px - window.x_off) / window.tile_width
+                    ny = (py - window.y_off) / window.tile_height
+                    if not (-eps <= nx <= 1.0 + eps and -eps <= ny <= 1.0 + eps):
+                        normalized = []
+                        break
+                    normalized.extend((f"{min(1.0, max(0.0, nx)):.6f}", f"{min(1.0, max(0.0, ny)):.6f}"))
+                if len(normalized) != 8:
+                    window_skipped_partial += 1
+                    partial_issue_in_tile = True
+                    partial_clip_polys.append(component)
+                    continue
+                lines.append(f"{class_index} " + " ".join(normalized))
+                feature_ids.append(feature_id)
+                emitted_tile_polys.append(Polygon(corners))
+                feature_emitted = True
+                tile_source_classes.add(source_class_name)
+                tile_training_classes.add(names[class_index])
+                defect_fragments.append({
+                    "parent_defect_id": feature_id,
+                    "source_class_name": source_class_name,
+                    "training_class_name": names[class_index],
+                    "fragment_index": len(defect_fragments),
+                    "clipped_at_tile_seam": feature_id in tile_clipped_feature_ids,
+                    "polygon_tile_norm": [float(value) for value in normalized],
+                })
+            if feature_emitted:
+                covered_indices.append(index)
+
+        auto_mask = mask_partial_with_nodata or bool(tile_source_classes & _TILE_SPANNING_ISSUE_CLASSES)
+        if partial_issue_in_tile and lines and auto_mask and partial_clip_polys:
+            can_mask_all = True
+            computed_masks: list[tuple[int, int, int, int]] = []
+            for p_poly in partial_clip_polys:
+                if any(
+                    ep.intersects(p_poly) and float(ep.intersection(p_poly).area) > 1.0
+                    for ep in emitted_tile_polys
+                ):
+                    can_mask_all = False
+                    break
+                pbx0, pby0, pbx1, pby1 = p_poly.bounds
+                mx0 = max(0, int(math.floor(pbx0 - window.x_off)) - 2)
+                my0 = max(0, int(math.floor(pby0 - window.y_off)) - 2)
+                mx1 = min(window.width, int(math.ceil(pbx1 - window.x_off)) + 2)
+                my1 = min(window.height, int(math.ceil(pby1 - window.y_off)) + 2)
+                if mx1 > mx0 and my1 > my0:
+                    computed_masks.append((mx0, my0, mx1, my1))
+            if can_mask_all:
+                nodata_mask_boxes = computed_masks
+                partial_issue_in_tile = False
+
+        return {
+            "window": window,
+            "lines": lines,
+            "feature_ids": feature_ids,
+            "covered_indices": covered_indices,
+            "nodata_mask_boxes": nodata_mask_boxes,
+            "tile_source_classes": tile_source_classes,
+            "tile_training_classes": tile_training_classes,
+            "defect_fragments": defect_fragments,
+            "partial_issue_in_tile": partial_issue_in_tile,
+            "skipped_partial": window_skipped_partial,
+            "tile_clipped_labels": tile_clipped_labels,
+            "tile_clipped_feature_ids": tile_clipped_feature_ids,
+            "tile_clipped_source_classes": tile_clipped_source_classes,
+        }
+
+    prepared_tiles: list[dict[str, Any]] = []
+    covered_issue_indices: set[int] = set()
+    skipped_partial_tile_labels = 0
+    partial_tile_ids: set[str] = set()
+    try:
+        for window_index, window in enumerate(windows):
+            if cancel_check is not None and window_index % 32 == 0:
+                cancel_check()
+            if progress_callback is not None and window_index % 128 == 0:
+                progress_callback("preflight", window_index, len(windows))
+            evaluated = _evaluate_window_labels(window)
+            if evaluated is None:
+                continue
+            skipped_partial_tile_labels += evaluated["skipped_partial"]
+            if evaluated["partial_issue_in_tile"]:
+                partial_tile_ids.add(window.tile_id)
+                continue
+            if not evaluated["lines"]:
+                continue
+            covered_issue_indices.update(evaluated["covered_indices"])
+            prepared_tiles.append(evaluated)
+
+        eps_bounds = 1e-7
+        existing_offsets = {(w.x_off, w.y_off) for w in (t["window"] for t in prepared_tiles)}
+        rec_seq = 0
+        for idx_int, (_, _, source_class_name, _, polygon) in enumerate(feature_polygons):
+            if idx_int in covered_issue_indices or polygon.area < min_area_px:
+                continue
+            min_x, min_y, max_x, max_y = polygon.bounds
+            is_spanning = source_class_name in _TILE_SPANNING_ISSUE_CLASSES
+            if not is_spanning:
+                if min_x < -eps_bounds or min_y < -eps_bounds or max_x > width + eps_bounds or max_y > height + eps_bounds:
+                    continue
+                if (max_x - min_x) > tile_width or (max_y - min_y) > tile_height:
+                    continue
+                centers = [((min_x + max_x) / 2.0, (min_y + max_y) / 2.0)]
+            else:
+                cl_min_x = max(0.0, float(min_x))
+                cl_min_y = max(0.0, float(min_y))
+                cl_max_x = min(float(width), float(max_x))
+                cl_max_y = min(float(height), float(max_y))
+                if cl_max_x <= cl_min_x or cl_max_y <= cl_min_y:
+                    continue
+                span_w = cl_max_x - cl_min_x
+                span_h = cl_max_y - cl_min_y
+                stride_x = max(64.0, tile_width * 0.8)
+                stride_y = max(64.0, tile_height * 0.8)
+                nx_steps = max(1, int(math.ceil(span_w / stride_x)))
+                ny_steps = max(1, int(math.ceil(span_h / stride_y)))
+                centers = []
+                for ix in range(nx_steps):
+                    cx_s = cl_min_x + (ix + 0.5) * (span_w / nx_steps)
+                    for iy in range(ny_steps):
+                        cy_s = cl_min_y + (iy + 0.5) * (span_h / ny_steps)
+                        centers.append((cx_s, cy_s))
+
+            for cx, cy in centers:
+                x_off = int(round(max(0.0, min(float(max(0, width - tile_width)), cx - tile_width / 2.0))))
+                y_off = int(round(max(0.0, min(float(max(0, height - tile_height)), cy - tile_height / 2.0))))
+                if (x_off, y_off) in existing_offsets:
+                    continue
+                w_win = min(tile_width, width - x_off)
+                h_win = min(tile_height, height - y_off)
+                if w_win < 1 or h_win < 1:
+                    continue
+                rec_window = TileWindow(
+                    tile_id=f"c{idx_int:04d}_{rec_seq:03d}",
                     x_off=x_off,
                     y_off=y_off,
                     width=w_win,
@@ -455,202 +671,158 @@ def _build_dataset_from_geojson_impl(
                     pad_right=max(0, tile_width - w_win),
                     pad_bottom=max(0, tile_height - h_win),
                     source_width=width,
+                    source_height=height,
                 )
-            )
-            candidate_tile_count += 1
-            covered_issue_indices.update(rec_covered)
-    estimated_tile_bytes = (tile_width * tile_height * 3 + 65536) * candidate_tile_count
-    estimated_metadata_bytes = 10 * 1024 * 1024
-    estimated_output_bytes = estimated_tile_bytes + estimated_metadata_bytes
-    try:
-        from .storage_guard import require_disk_space
+                rec_seq += 1
+                rec_eval = _evaluate_window_labels(rec_window, mask_partial_with_nodata=True)
+                if (
+                    rec_eval is not None
+                    and not rec_eval["partial_issue_in_tile"]
+                    and rec_eval["lines"]
+                    and idx_int in rec_eval["covered_indices"]
+                ):
+                    existing_offsets.add((x_off, y_off))
+                    windows.append(rec_window)
+                    skipped_partial_tile_labels += rec_eval["skipped_partial"]
+                    covered_issue_indices.update(rec_eval["covered_indices"])
+                    prepared_tiles.append(rec_eval)
 
-        raw_reserve = os.environ.get("SOLARPV_MAKE_DATASET_DISK_RESERVE_BYTES", str(512 * 1024 * 1024))
+        candidate_tile_count = len(prepared_tiles)
+        estimated_tile_bytes = (tile_width * tile_height * 3 + 65536) * candidate_tile_count
+        estimated_metadata_bytes = 10 * 1024 * 1024
+        estimated_output_bytes = estimated_tile_bytes + estimated_metadata_bytes
         try:
-            reserve_bytes = max(0, int(raw_reserve))
-        except (TypeError, ValueError):
-            reserve_bytes = 512 * 1024 * 1024
-        disk_report = require_disk_space(
-            out_dir, required_bytes=estimated_output_bytes, reserve_bytes=reserve_bytes,
-            purpose="Make Dataset raster tile generation",
-        )
-    except OSError as exc:
-        raise DatasetBuildError(str(exc)) from exc
-    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", tif_path.stem) or "orthomosaic"
-    dataset_dir = out_dir / f"{stem}_dataset"
-    if dataset_dir.exists():
-        raise FileExistsError(f"Output folder already exists: {dataset_dir}. Choose another folder or remove it first.")
-    images_dir, labels_dir = dataset_dir / "images", dataset_dir / "labels"
-    images_dir.mkdir(parents=True)
-    labels_dir.mkdir(parents=True)
+            from .storage_guard import require_disk_space
 
-    mapping = [
-        {"model_index": int(item["model_index"]), "class_id": int(item["class_id"]), "name": item["name"],
-         "display_name": item["display_name"], "color": item["color"], "group": item["group"]}
-        for item in taxonomy_classes
-    ]
-    tile_records: list[dict[str, Any]] = []
-    saved_tiles = saved_labels = negative_tiles = 0
-    skipped_partial_tile_labels = 0
-    clipped_partial_tile_labels = 0
-    partial_tile_ids: set[str] = set()
-    assigned_feature_ids: set[str] = set()
-    all_feature_ids = {item[3] for item in feature_polygons}
-    # Reuse the inference reader so every tile uses one asset-wide display range.
-    # It also applies embedded palettes and handles one/two/three/four-band inputs consistently.
-    effective_contrast_method = resolve_contrast_method(
-        thermal_contrast_method,
-        legacy_enabled=thermal_contrast_normalization,
-    )
-    normalized_orthomosaic_rgb = None
-    with _open_asset_window_reader(tif_path, info) as (read_window, value_range):
-        if effective_contrast_method != "none" and info.kind == "raster" and (width * height) <= 120_000_000:
-            full_raw, full_valid = read_window(0, 0, width, height)
-            full_rgb = _to_rgb_uint8(full_raw, full_valid, value_range=value_range, channel_first=True)
-            del full_raw
-            normalized_orthomosaic_rgb = apply_thermal_contrast_normalization(
-                full_rgb,
-                full_valid,
-                method=effective_contrast_method,
-                tables_only=thermal_contrast_tables_only,
+            raw_reserve = os.environ.get("SOLARPV_MAKE_DATASET_DISK_RESERVE_BYTES", str(512 * 1024 * 1024))
+            try:
+                reserve_bytes = max(0, int(raw_reserve))
+            except (TypeError, ValueError):
+                reserve_bytes = 512 * 1024 * 1024
+            disk_report = require_disk_space(
+                out_dir, required_bytes=estimated_output_bytes, reserve_bytes=reserve_bytes,
+                purpose="Make Dataset raster tile generation",
             )
-            del full_valid, full_rgb
-        for window_index, window in enumerate(windows):
-            if cancel_check is not None and window_index % 32 == 0:
-                cancel_check()
-            if progress_callback is not None and window_index % 32 == 0:
-                progress_callback("generating", window_index, len(windows))
-            # Empty windows cannot contribute labels or partial-issue counters.
-            if window.tile_id in empty_window_ids:
-                continue
-            tile_extent = box(window.x_off, window.y_off,
-                              window.x_off + window.width, window.y_off + window.height)
-            lines: list[str] = []
-            feature_ids: list[str] = []
-            tile_source_classes: set[str] = set()
-            tile_training_classes: set[str] = set()
-            clipped_partial_feature_ids: set[str] = set()
-            clipped_partial_source_classes: set[str] = set()
-            defect_fragments: list[dict[str, Any]] = []
-            partial_issue_in_tile = False
-            tile_clipped_labels = 0
-            tile_clipped_feature_ids: set[str] = set()
-            tile_clipped_source_classes: set[str] = set()
-            # Shapely 2 STRtree returns indices; sort to retain source-feature order deterministically.
-            candidate_indices = sorted(int(index) for index in spatial_index.query(tile_extent, predicate="intersects"))
-            for index in candidate_indices:
-                class_index, source_class_index, source_class_name, feature_id, polygon = feature_polygons[index]
-                fully_covered = tile_extent.covers(polygon)
-                components, unsafe_partial = _components_for_tile(
-                    polygon, source_class_name, tile_extent,
-                    min_area_px=min_area_px, source_width=width, source_height=height,
-                    fully_covered=fully_covered,
-                )
-                if unsafe_partial:
-                    skipped_partial_tile_labels += 1
-                    partial_issue_in_tile = True
-                    continue
-                if not fully_covered:
-                    # This is an intentionally clipped fragment of a tracker/string-level
-                    # annotation crossing an internal tile seam. Keep it labelled in the
-                    # current tile instead of omitting all tiles containing that issue.
-                    tile_clipped_labels += 1
-                    tile_clipped_feature_ids.add(feature_id)
-                    tile_clipped_source_classes.add(source_class_name)
-                for component in components:
-                    minimum_rectangle = component.minimum_rotated_rectangle
-                    if minimum_rectangle.geom_type != "Polygon":
-                        continue
-                    corners = list(minimum_rectangle.exterior.coords)[:4]
-                    if len(corners) != 4:
-                        continue
-                    # The minimum rotated rectangle can protrude beyond a tile even when
-                    # the original polygon is contained. Reject it rather than clamp and
-                    # create a truncated, misleading label at the image boundary.
-                    eps = 1e-7
-                    if any(
-                        px < window.x_off - eps or px > window.x_off + window.width + eps
-                        or py < window.y_off - eps or py > window.y_off + window.height + eps
-                        for px, py in corners
-                    ):
-                        skipped_partial_tile_labels += 1
-                        partial_issue_in_tile = True
-                        continue
-                    normalized = []
-                    for px, py in corners:
-                        nx = (px - window.x_off) / window.tile_width
-                        ny = (py - window.y_off) / window.tile_height
-                        if not (-eps <= nx <= 1.0 + eps and -eps <= ny <= 1.0 + eps):
-                            normalized = []
-                            break
-                        normalized.extend((f"{min(1.0, max(0.0, nx)):.6f}", f"{min(1.0, max(0.0, ny)):.6f}"))
-                    if len(normalized) != 8:
-                        skipped_partial_tile_labels += 1
-                        partial_issue_in_tile = True
-                        continue
-                    # Exactly 9 fields: class index + four (x,y) pairs.
-                    lines.append(f"{class_index} " + " ".join(normalized))
-                    feature_ids.append(feature_id)
-                    tile_source_classes.add(source_class_name)
-                    tile_training_classes.add(names[class_index])
-                    defect_fragments.append({
-                        "parent_defect_id": feature_id,
-                        "source_class_name": source_class_name,
-                        "training_class_name": names[class_index],
-                        "fragment_index": len(defect_fragments),
-                        "clipped_at_tile_seam": feature_id in tile_clipped_feature_ids,
-                        "polygon_tile_norm": [float(value) for value in normalized],
-                    })
+        except OSError as exc:
+            raise DatasetBuildError(str(exc)) from exc
 
-            # A tile containing any cropped part of an issue is omitted entirely;
-            # partial defects must never be treated as unlabelled background.
-            if partial_issue_in_tile:
-                partial_tile_ids.add(window.tile_id)
-                continue
-            if not lines:
-                continue
-            clipped_partial_tile_labels += tile_clipped_labels
-            clipped_partial_feature_ids.update(tile_clipped_feature_ids)
-            clipped_partial_source_classes.update(tile_clipped_source_classes)
-            if normalized_orthomosaic_rgb is not None:
-                tile_rgb = normalized_orthomosaic_rgb[
-                    window.y_off : window.y_off + window.height,
-                    window.x_off : window.x_off + window.width,
-                ].copy()
+        stem = re.sub(r"[^A-Za-z0-9._-]+", "_", tif_path.stem) or "orthomosaic"
+        dataset_dir = out_dir / f"{stem}_dataset"
+        if dataset_dir.exists():
+            raise FileExistsError(f"Output folder already exists: {dataset_dir}. Choose another folder or remove it first.")
+        images_dir, labels_dir = dataset_dir / "images", dataset_dir / "labels"
+        images_dir.mkdir(parents=True)
+        labels_dir.mkdir(parents=True)
+
+        mapping = [
+            {"model_index": int(item["model_index"]), "class_id": int(item["class_id"]), "name": item["name"],
+             "display_name": item["display_name"], "color": item["color"], "group": item["group"]}
+            for item in taxonomy_classes
+        ]
+        tile_records: list[dict[str, Any]] = []
+        saved_tiles = saved_labels = negative_tiles = 0
+        clipped_partial_tile_labels = 0
+        assigned_feature_ids: set[str] = set()
+        all_feature_ids = {item[3] for item in feature_polygons}
+
+        effective_contrast_method = resolve_contrast_method(
+            thermal_contrast_method,
+            legacy_enabled=thermal_contrast_normalization,
+        )
+        if not info.sha256:
+            hash_pool = ThreadPoolExecutor(max_workers=1)
+            sha256_future = hash_pool.submit(sha256_file, tif_path)
+        normalized_orthomosaic_rgb = None
+        dense_coverage = (
+            bool(thermal_contrast_tables_only)
+            or (len(prepared_tiles) * tile_width * tile_height) >= 0.45 * max(1, width * height)
+        )
+        with _open_asset_window_reader(tif_path, info) as (read_window, value_range):
+            if effective_contrast_method != "none" and info.kind == "raster" and dense_coverage and (width * height) <= 120_000_000:
+                full_raw, full_valid = read_window(0, 0, width, height)
+                full_rgb = _to_rgb_uint8(full_raw, full_valid, value_range=value_range, channel_first=True)
+                del full_raw
+                normalized_orthomosaic_rgb = apply_thermal_contrast_normalization(
+                    full_rgb,
+                    full_valid,
+                    method=effective_contrast_method,
+                    tables_only=thermal_contrast_tables_only,
+                )
+                del full_valid, full_rgb
+
+            read_lock = threading.Lock()
+            progress_lock = threading.Lock()
+            completed_tiles = 0
+            total_prepared = max(1, len(prepared_tiles))
+            crs_value = info.crs_wkt or info.crs
+
+            def _write_single_tile(item: dict[str, Any]) -> dict[str, Any]:
+                nonlocal completed_tiles
+                if cancel_check is not None:
+                    cancel_check()
+                win: TileWindow = item["window"]
+                if normalized_orthomosaic_rgb is not None:
+                    tile_rgb = normalized_orthomosaic_rgb[
+                        win.y_off : win.y_off + win.height,
+                        win.x_off : win.x_off + win.width,
+                    ].copy()
+                else:
+                    with read_lock:
+                        raw, valid = read_window(win.x_off, win.y_off, win.width, win.height)
+                    tile_rgb = _to_rgb_uint8(raw, valid, value_range=value_range, channel_first=(info.kind == "raster"))
+                    if effective_contrast_method != "none":
+                        tile_rgb = apply_thermal_contrast_normalization(
+                            tile_rgb,
+                            valid,
+                            method=effective_contrast_method,
+                            tables_only=thermal_contrast_tables_only,
+                        )
+                mask_boxes = item.get("nodata_mask_boxes") or ()
+                if mask_boxes:
+                    tile_rgb = tile_rgb.copy()
+                    for mx0, my0, mx1, my1 in mask_boxes:
+                        tile_rgb[my0:my1, mx0:mx1] = 0
+                rgb = _pad_tile(tile_rgb, win)
+                image_name = f"{stem}_{win.tile_id}.png"
+                image_path = images_dir / image_name
+                Image.fromarray(rgb).save(image_path, format="PNG", compress_level=1)
+                georef = write_png_georeference(image_path, source_transform, crs_value, win.x_off, win.y_off)
+                label_path = labels_dir / f"{stem}_{win.tile_id}.txt"
+                label_path.write_text("\n".join(item["lines"]) + "\n", encoding="utf-8")
+                if progress_callback is not None:
+                    with progress_lock:
+                        completed_tiles += 1
+                        if completed_tiles == total_prepared or completed_tiles % 16 == 0:
+                            progress_callback("generating", completed_tiles, total_prepared)
+                return {
+                    "tile_id": win.tile_id, "image": f"images/{image_name}", "label": f"labels/{label_path.name}",
+                    "x_off": win.x_off, "y_off": win.y_off,
+                    "valid_width": win.width, "valid_height": win.height,
+                    "output_width": win.tile_width, "output_height": win.tile_height,
+                    "labels": len(item["lines"]), "feature_ids": item["feature_ids"],
+                    "defect_fragments": item["defect_fragments"],
+                    "source_classes": sorted(item["tile_source_classes"]),
+                    "training_classes": sorted(item["tile_training_classes"]),
+                    "clipped_partial_feature_ids": sorted(item["tile_clipped_feature_ids"]),
+                    "clipped_partial_source_classes": sorted(item["tile_clipped_source_classes"]),
+                    "georeference": georef,
+                }
+
+            if len(prepared_tiles) <= 1 or tile_workers <= 1:
+                tile_records = [_write_single_tile(item) for item in prepared_tiles]
             else:
-                raw, valid = read_window(window.x_off, window.y_off, window.width, window.height)
-                tile_rgb = _to_rgb_uint8(raw, valid, value_range=value_range, channel_first=(info.kind == "raster"))
-                if effective_contrast_method != "none":
-                    tile_rgb = apply_thermal_contrast_normalization(
-                        tile_rgb,
-                        valid,
-                        method=effective_contrast_method,
-                        tables_only=thermal_contrast_tables_only,
-                    )
-            rgb = _pad_tile(tile_rgb, window)
-            image_name = f"{stem}_{window.tile_id}.png"
-            image_path = images_dir / image_name
-            # Moderate lossless compression avoids expensive PNG optimization for training tiles.
-            Image.fromarray(rgb).save(image_path, format="PNG", compress_level=3)
-            georef = write_png_georeference(image_path, source_transform, info.crs_wkt or info.crs, window.x_off, window.y_off)
-            label_path = labels_dir / f"{stem}_{window.tile_id}.txt"
-            label_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-            saved_tiles += 1
-            assigned_feature_ids.update(feature_ids)
-            saved_labels += len(lines)
-            tile_records.append({
-                "tile_id": window.tile_id, "image": f"images/{image_name}", "label": f"labels/{label_path.name}",
-                "x_off": window.x_off, "y_off": window.y_off,
-                "valid_width": window.width, "valid_height": window.height,
-                "output_width": window.tile_width, "output_height": window.tile_height,
-                "labels": len(lines), "feature_ids": feature_ids,
-                "defect_fragments": defect_fragments,
-                "source_classes": sorted(tile_source_classes),
-                "training_classes": sorted(tile_training_classes),
-                "clipped_partial_feature_ids": sorted(clipped_partial_feature_ids),
-                "clipped_partial_source_classes": sorted(clipped_partial_source_classes),
-                "georeference": georef,
-            })
+                with ThreadPoolExecutor(max_workers=min(tile_workers, len(prepared_tiles))) as pool:
+                    tile_records = list(pool.map(_write_single_tile, prepared_tiles))
+
+            for item in prepared_tiles:
+                saved_tiles += 1
+                saved_labels += len(item["lines"])
+                clipped_partial_tile_labels += item["tile_clipped_labels"]
+                assigned_feature_ids.update(item["feature_ids"])
+        orthomosaic_sha256 = info.sha256 or (sha256_future.result() if sha256_future is not None else "")
+    finally:
+        if hash_pool is not None:
+            hash_pool.shutdown(wait=True)
 
     if saved_tiles == 0:
         raise DatasetBuildError(
@@ -665,15 +837,17 @@ def _build_dataset_from_geojson_impl(
     yaml_names = "\n".join(f"  {item['model_index']}: {json.dumps(item['name'], ensure_ascii=False)}" for item in mapping)
     data_yaml_path = dataset_dir / "data.yaml"
     # Compute source GSD before writing the YAML once.
+    from . import __version__ as _app_version
     from .gsd import estimate_gsd_from_transform
 
     gsd = estimate_gsd_from_transform(source_transform, raster_crs, width, height)
     data_yaml_path.write_text(
-        "# Generated by Solar PV Thermography Detection App v2.1.10.71. All 41 configured QC classes are retained.\n"
+        f"# Generated by Solar PV Thermography Detection App v{_app_version}. All 41 configured QC classes are retained.\n"
         "# Training/validation are prepared by the Train workspace; do not use this single-folder YAML directly for final metrics.\n"
         f"path: {json.dumps(dataset_dir.resolve().as_posix(), ensure_ascii=False)}\n"
         f"module_type: {json.dumps(module_type)}\n"
         f"known_absent_classes: {json.dumps(sorted(excluded_class_names))}\n"
+        f"remapped_absent_classes: {json.dumps(sorted(hotspot_source_classes - set(excluded_class_names)) if map_selected_classes_to_hotspot else [])}\n"
         f"train: images\nval: images\nnc: {len(mapping)}\nnames:\n{yaml_names}\n"
         f"solar_pv_gsd: {json.dumps(gsd, allow_nan=False)}\n",
         encoding="utf-8",
@@ -685,7 +859,7 @@ def _build_dataset_from_geojson_impl(
         "schema_version": "2.1.0",
         "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "source": "make_dataset_tab",
-        "orthomosaic_path": str(tif_path.resolve()), "orthomosaic_sha256": info.sha256,
+        "orthomosaic_path": str(tif_path.resolve()), "orthomosaic_sha256": orthomosaic_sha256,
         "orthomosaic_size_px": [width, height],
         "orthomosaic_crs": info.crs, "orthomosaic_crs_wkt": raster_wkt,
         "orthomosaic_transform": list(info.transform),
@@ -716,9 +890,10 @@ def _build_dataset_from_geojson_impl(
                                  for item in taxonomy_classes if item["name"] in source_classes_used],
         "hotspot_remap": {
             "enabled": bool(map_selected_classes_to_hotspot),
-            "target_class": "hotspot" if map_selected_classes_to_hotspot else None,
+            "target_class": str(remap_target_class) if map_selected_classes_to_hotspot else None,
             "source_classes": sorted(hotspot_source_classes) if map_selected_classes_to_hotspot else [],
             "coldspot_excluded": True,
+            "potential_induced_degradation_excluded": True,
             "feature_mapping": feature_class_mappings,
         },
         "input_geojson_features": len(features),
@@ -849,12 +1024,7 @@ def _validate_staged_dataset(dataset_dir: Path, result: dict[str, Any], *,
     if not isinstance(tiles, list) or len(tiles) != int(result.get("tiles_written", -1)):
         raise DatasetBuildError("Export manifest tile count does not match the generated build summary.")
     tile_ids: set[str] = set()
-    total_labels = 0
-    for tile_index, tile in enumerate(tiles):
-        if cancel_check is not None and tile_index % 32 == 0:
-            cancel_check()
-        if progress_callback is not None and tile_index % 32 == 0:
-            progress_callback("validating", tile_index, len(tiles))
+    for tile in tiles:
         if not isinstance(tile, dict):
             raise DatasetBuildError("Export manifest contains an invalid tile record.")
         tile_id = str(tile.get("tile_id") or "")
@@ -862,6 +1032,15 @@ def _validate_staged_dataset(dataset_dir: Path, result: dict[str, Any], *,
             raise DatasetBuildError("Export manifest contains a missing or duplicate tile ID.")
         tile_ids.add(tile_id)
 
+    val_lock = threading.Lock()
+    validated_count = 0
+    num_expected_classes = len(expected_names)
+
+    def _validate_one_tile(tile: dict[str, Any]) -> int:
+        nonlocal validated_count
+        if cancel_check is not None:
+            cancel_check()
+        tile_id = str(tile.get("tile_id") or "")
         resolved_paths: dict[str, Path] = {}
         for field in ("image", "label"):
             relative = Path(str(tile.get(field) or ""))
@@ -893,7 +1072,6 @@ def _validate_staged_dataset(dataset_dir: Path, result: dict[str, Any], *,
                     )
                 if image.format != "PNG":
                     raise DatasetBuildError(f"Tile {tile_id} is not a PNG training image.")
-                # Verify the image stream after checking metadata, without reopening every tile.
                 image.verify()
         except DatasetBuildError:
             raise
@@ -917,11 +1095,23 @@ def _validate_staged_dataset(dataset_dir: Path, result: dict[str, Any], *,
                 coordinates = [float(value) for value in values[1:]]
             except ValueError as exc:
                 raise DatasetBuildError(f"Tile {tile_id} label line {line_number} is not numeric.") from exc
-            if not 0 <= class_index < len(expected_names):
+            if not 0 <= class_index < num_expected_classes:
                 raise DatasetBuildError(f"Tile {tile_id} label line {line_number} uses class index {class_index} outside 0–40.")
             if not all(math.isfinite(value) and 0.0 <= value <= 1.0 for value in coordinates):
                 raise DatasetBuildError(f"Tile {tile_id} label line {line_number} contains non-finite or non-normalized coordinates.")
-        total_labels += len(label_lines)
+        if progress_callback is not None:
+            with val_lock:
+                validated_count += 1
+                if validated_count == len(tiles) or validated_count % 32 == 0:
+                    progress_callback("validating", validated_count, len(tiles))
+        return len(label_lines)
+
+    val_workers = max(1, min(len(tiles), min(8, max(2, os.cpu_count() or 4))))
+    if val_workers <= 1:
+        total_labels = sum(_validate_one_tile(t) for t in tiles)
+    else:
+        with ThreadPoolExecutor(max_workers=val_workers) as pool:
+            total_labels = sum(pool.map(_validate_one_tile, tiles))
 
     if total_labels != int(result.get("label_instances_written", -1)):
         raise DatasetBuildError("Generated OBB label total does not match the build summary.")
@@ -956,7 +1146,7 @@ def build_dataset_from_geojson(
     min_area_px: float = 4.0,
     geojson_crs: str | None = None,
     include_background_tiles: bool = False,
-    map_selected_classes_to_hotspot: bool = False,
+    map_selected_classes_to_hotspot: bool = True,
     thermal_contrast_normalization: bool = False,
     thermal_contrast_method: str = "none",
     thermal_contrast_tables_only: bool = False,
@@ -965,6 +1155,7 @@ def build_dataset_from_geojson(
     grayscale_mirror_parent: str | Path | None = None,
     cancel_check: Callable[[], None] | None = None,
     progress_callback: Callable[[str, int, int], None] | None = None,
+    max_workers: int | None = None,
 ) -> dict[str, Any]:
     """Build a dataset transactionally; no partial final folder is left after failure."""
     import yaml
@@ -1019,6 +1210,7 @@ def build_dataset_from_geojson(
             module_type=module_type,
             cancel_check=cancel_check,
             progress_callback=progress_callback,
+            max_workers=max_workers,
         )
         staged_dir = Path(result["dataset_dir"]).resolve()
         if not staged_dir.is_dir():
@@ -1078,8 +1270,9 @@ def build_dataset_from_geojson(
 
 # GeoTIFF and JSON files are paired only within the same source folder. JSON metadata
 # files are ignored unless they contain a GeoJSON-like FeatureCollection.
-_RASTER_SUFFIXES = {".tif", ".tiff"}
+_RASTER_SUFFIXES = {".tif", ".tiff", ".btf"}
 _JSON_SUFFIXES = {".json", ".geojson"}
+_MAX_DISCOVERY_GEOJSON_BYTES = 256 * 1024 * 1024
 
 
 def _normalised_pair_stem(path: Path) -> str:
@@ -1090,19 +1283,41 @@ def _normalised_pair_stem(path: Path) -> str:
 
 
 def _is_issue_geojson(path: Path) -> bool:
-    """Return True only for JSON files containing a GeoJSON FeatureCollection."""
+    """Return True only for regular FeatureCollection JSON/GeoJSON files accepted by _load_geojson."""
+    if not is_regular_nonsymlink_file(path):
+        return False
     try:
+        st_size = int(path.stat().st_size)
+        if st_size <= 2 or st_size > _MAX_DISCOVERY_GEOJSON_BYTES:
+            return False
+        with path.open("rb") as stream:
+            head = stream.read(256).lstrip(b"\xef\xbb\xbf \t\r\n")
+        if not head or head[0:1] != b"{":
+            return False
         data = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeError, json.JSONDecodeError):
         return False
-    if not isinstance(data, dict) or not isinstance(data.get("features"), list):
+    if not isinstance(data, dict):
         return False
-    geo_type = str(data.get("type") or "FeatureCollection").casefold()
-    return geo_type == "featurecollection"
+    features = data.get("features")
+    if isinstance(features, list):
+        geo_type = str(data.get("type") or "FeatureCollection").casefold()
+        return geo_type in {"featurecollection", "geojson"}
+    return False
+
+
+def _explicit_folder_technology(name: str) -> str | None:
+    """Return canonical technology when a folder name explicitly declares one."""
+    try:
+        tech = normalize_module_type(name, allow_mixed=True)
+    except ValueError:
+        return None
+    return tech if tech in {"crystalline_silicon", "thin_film", "mixed", "other"} else None
 
 
 def discover_orthomosaic_geojson_pairs(source_root: str | Path, *,
                                        exclude_root: str | Path | None = None,
+                                       target_module_type: str | None = None,
                                        cancel_check: Callable[[], None] | None = None) -> dict[str, Any]:
     """Find TIFF + issue-GeoJSON pairs in the selected folder and its subfolders.
 
@@ -1127,6 +1342,26 @@ def discover_orthomosaic_geojson_pairs(source_root: str | Path, *,
 
     pairs: list[dict[str, str]] = []
     skipped: list[dict[str, str]] = []
+    filtered_technology_folders: list[str] = []
+    filter_tech = (
+        target_module_type
+        if target_module_type in {"crystalline_silicon", "thin_film", "other"}
+        else None
+    )
+    root_explicit_tech = _explicit_folder_technology(root.name)
+    if (
+        filter_tech is not None
+        and root_explicit_tech in {"crystalline_silicon", "thin_film"}
+        and root_explicit_tech != filter_tech
+    ):
+        filtered_technology_folders.append(str(root))
+        return {
+            "source_root": str(root),
+            "pairs": [],
+            "skipped_folders": [],
+            "filtered_technology_folders": filtered_technology_folders,
+        }
+
     for current, directories, filenames in os.walk(root, topdown=True, followlinks=False):
         if cancel_check is not None:
             cancel_check()
@@ -1144,6 +1379,14 @@ def discover_orthomosaic_geojson_pairs(source_root: str | Path, *,
                 continue
             if dirname.startswith(".") or dirname.casefold() in {".git", "__pycache__", "node_modules"}:
                 continue
+            if filter_tech is not None:
+                dir_tech = _explicit_folder_technology(dirname)
+                if dir_tech in {"crystalline_silicon", "thin_film"} and dir_tech != filter_tech:
+                    filtered_technology_folders.append(str(child))
+                    continue
+                if dir_tech == "other" and filter_tech in {"crystalline_silicon", "thin_film"}:
+                    filtered_technology_folders.append(str(child))
+                    continue
             safe_directories.append(dirname)
         directories[:] = safe_directories
 
@@ -1158,26 +1401,55 @@ def discover_orthomosaic_geojson_pairs(source_root: str | Path, *,
             continue
         folder_pairs: list[tuple[Path, Path]] = []
         used_json: set[Path] = set()
+        unmatched_tifs: list[Path] = []
         if len(tif_files) == 1 and len(geojson_files) == 1:
             folder_pairs = [(tif_files[0], geojson_files[0])]
+            used_json.add(geojson_files[0])
         elif tif_files and geojson_files:
+            # First pass: exact case-insensitive stem match (e.g. 11A101.tif <-> 11A101.json).
+            exact_matched_tifs: set[Path] = set()
             for tif in tif_files:
-                matches = [item for item in geojson_files
-                           if _normalised_pair_stem(item) == _normalised_pair_stem(tif)
-                           and item not in used_json]
-                if len(matches) == 1:
-                    folder_pairs.append((tif, matches[0]))
-                    used_json.add(matches[0])
-            if not folder_pairs or len(folder_pairs) != len(tif_files):
+                exact_hits = [
+                    item for item in geojson_files
+                    if item.stem.casefold() == tif.stem.casefold() and item not in used_json
+                ]
+                if len(exact_hits) == 1:
+                    folder_pairs.append((tif, exact_hits[0]))
+                    used_json.add(exact_hits[0])
+                    exact_matched_tifs.add(tif)
+            # Second pass: normalised stem match for remaining files.
+            for tif in tif_files:
+                if tif in exact_matched_tifs:
+                    continue
+                norm_hits = [
+                    item for item in geojson_files
+                    if _normalised_pair_stem(item) == _normalised_pair_stem(tif) and item not in used_json
+                ]
+                if len(norm_hits) == 1:
+                    folder_pairs.append((tif, norm_hits[0]))
+                    used_json.add(norm_hits[0])
+                else:
+                    unmatched_tifs.append(tif)
+            if not folder_pairs:
                 relative = folder.relative_to(root).as_posix() or "."
                 skipped.append({
                     "folder": str(folder),
                     "relative_folder": relative,
                     "reason": (f"Ambiguous pairing: found {len(tif_files)} GeoTIFF(s) and "
-                               f"{len(geojson_files)} GeoJSON FeatureCollection(s). "
+                               f"{len(geojson_files)} GeoJSON file(s) with no matching stems. "
                                "Use matching file names or put each pair in its own folder."),
                 })
                 continue
+            if unmatched_tifs:
+                relative = folder.relative_to(root).as_posix() or "."
+                skipped.append({
+                    "folder": str(folder),
+                    "relative_folder": relative,
+                    "reason": (
+                        f"Paired {len(folder_pairs)} matching file(s); skipped {len(unmatched_tifs)} "
+                        f"unmatched GeoTIFF(s): {', '.join(p.name for p in unmatched_tifs[:5])}."
+                    ),
+                })
         else:
             relative = folder.relative_to(root).as_posix() or "."
             skipped.append({
@@ -1198,7 +1470,7 @@ def discover_orthomosaic_geojson_pairs(source_root: str | Path, *,
             })
 
     pairs.sort(key=lambda item: (item["relative_folder"].casefold(), item["tif_path"].casefold()))
-    return {"source_root": str(root), "pairs": pairs, "skipped_folders": skipped}
+    return {"source_root": str(root), "pairs": pairs, "skipped_folders": skipped, "filtered_technology_folders": filtered_technology_folders}
 
 
 def _module_type_for_source_pair(
@@ -1245,7 +1517,7 @@ def build_datasets_from_folder(source_root: str | Path, out_dir: str | Path, *,
                                tile_width: int = 1024, tile_height: int = 1024,
                                overlap: float = 0.2, min_area_px: float = 4.0,
                                geojson_crs: str | None = None,
-                               map_selected_classes_to_hotspot: bool = False,
+                               map_selected_classes_to_hotspot: bool = True,
                                thermal_contrast_normalization: bool = False,
                                thermal_contrast_method: str = "none",
                                thermal_contrast_tables_only: bool = False,
@@ -1281,9 +1553,18 @@ def build_datasets_from_folder(source_root: str | Path, out_dir: str | Path, *,
         raise DatasetBuildError("Dataset output folder must be outside the selected source folder")
 
     discovery = discover_orthomosaic_geojson_pairs(
-        root, exclude_root=output_root, cancel_check=cancel_check,
+        root,
+        exclude_root=output_root,
+        target_module_type=fallback_module_type,
+        cancel_check=cancel_check,
     )
+    filtered_tech_folders = list(discovery.get("filtered_technology_folders") or [])
     if not discovery["pairs"]:
+        if filtered_tech_folders and fallback_module_type:
+            raise DatasetBuildError(
+                f"No orthomosaic / issue-GeoJSON pairs matched selected module technology '{fallback_module_type}'. "
+                f"Excluded {len(filtered_tech_folders)} folder(s) belonging to other module technologies."
+            )
         raise DatasetBuildError(
             "No unambiguous orthomosaic / issue-GeoJSON pairs were found. Each site folder must contain "
             "a .tif/.tiff file and a .json/.geojson FeatureCollection. "
@@ -1301,8 +1582,16 @@ def build_datasets_from_folder(source_root: str | Path, out_dir: str | Path, *,
                 "reason": reason or "Module technology is not identified.",
             })
             continue
+        if fallback_module_type is not None and pair_module_type != fallback_module_type:
+            filtered_tech_folders.append(pair["source_folder"])
+            continue
         classified_pairs.append((pair, pair_module_type))
     if not classified_pairs:
+        if filtered_tech_folders and fallback_module_type:
+            raise DatasetBuildError(
+                f"No source pairs matched selected module technology '{fallback_module_type}'. "
+                f"Excluded {len(filtered_tech_folders)} folder(s) belonging to other module technologies."
+            )
         raise DatasetBuildError(
             "No source pairs could be safely assigned to a module technology. Put each site under "
             "<source_root>/poly/<site>/ or <source_root>/thin_film/<site>/, or choose a default "
@@ -1310,16 +1599,20 @@ def build_datasets_from_folder(source_root: str | Path, out_dir: str | Path, *,
         )
 
     output_root.mkdir(parents=True, exist_ok=True)
-    results: list[dict[str, Any]] = []
-    for pair_index, (pair, module_type) in enumerate(classified_pairs):
+    cpu_budget = min(12, max(2, os.cpu_count() or 4))
+    site_workers = min(len(classified_pairs), max(1, cpu_budget // 2)) if len(classified_pairs) > 1 else 1
+    per_site_tile_workers = max(2, cpu_budget // site_workers)
+    batch_progress_lock = threading.Lock()
+    finished_sites = 0
+    total_sites = len(classified_pairs)
+
+    def _build_one_site(indexed_item: tuple[int, tuple[dict[str, str], str]]) -> dict[str, Any]:
+        nonlocal finished_sites
+        _pair_index, (pair, pair_tech) = indexed_item
         if cancel_check is not None:
             cancel_check()
-        if progress_callback is not None:
-            progress_callback("batch", pair_index, len(classified_pairs))
         relative = Path(pair["relative_folder"])
         parts = list(relative.parts) if str(relative) != "." else []
-        # Remove the technology marker from the dataset leaf name; the marker is
-        # represented by its own output bucket and dataset YAML metadata.
         leaf_parts: list[str] = []
         for part in parts:
             try:
@@ -1337,9 +1630,7 @@ def build_datasets_from_folder(source_root: str | Path, out_dir: str | Path, *,
             import hashlib
             digest = hashlib.sha256(dataset_name.encode("utf-8")).hexdigest()[:12]
             dataset_name = f"{dataset_name[:115]}_{digest}_dataset"
-        # Each site's generated dataset is placed in exactly one technology
-        # bucket, so the trainer can attach distinct supervision masks.
-        bucket = output_root / module_type_folder_name(module_type)
+        bucket = output_root / module_type_folder_name(pair_tech)
         try:
             result = build_dataset_from_geojson(
                 tif, pair["geojson_path"], bucket,
@@ -1351,12 +1642,13 @@ def build_datasets_from_folder(source_root: str | Path, out_dir: str | Path, *,
                 thermal_contrast_method=thermal_contrast_method,
                 thermal_contrast_tables_only=thermal_contrast_tables_only,
                 dataset_name=dataset_name,
-                module_type=module_type,
+                module_type=pair_tech,
                 grayscale_mirror_parent=(output_root / "gray scale" / bucket.name if create_grayscale_mirror else None),
                 cancel_check=cancel_check,
+                max_workers=per_site_tile_workers,
             )
-            results.append({
-                "status": "completed", "module_type": module_type,
+            entry = {
+                "status": "completed", "module_type": pair_tech,
                 "technology_folder": bucket.name,
                 "source_folder": pair["source_folder"],
                 "tif_path": pair["tif_path"], "geojson_path": pair["geojson_path"],
@@ -1367,24 +1659,40 @@ def build_datasets_from_folder(source_root: str | Path, out_dir: str | Path, *,
                 "label_instances_written": int(result.get("label_instances_written", 0)),
                 "classes_used": result.get("classes_used", []),
                 "result": result,
-            })
+            }
         except DatasetBuildCancelled:
-            raise  # Cancellation is a job lifecycle event, not a failed input folder.
+            raise
         except Exception as exc:
             logging.exception("Batch Make Dataset failed for source folder %s", pair["source_folder"])
-            results.append({
-                "status": "failed", "module_type": module_type,
+            entry = {
+                "status": "failed", "module_type": pair_tech,
                 "technology_folder": bucket.name,
                 "source_folder": pair["source_folder"],
                 "tif_path": pair["tif_path"], "geojson_path": pair["geojson_path"],
                 "error": f"{type(exc).__name__}: {exc}",
-            })
+            }
+        if progress_callback is not None:
+            with batch_progress_lock:
+                finished_sites += 1
+                progress_callback("batch", finished_sites, total_sites)
+        return entry
+
+    if progress_callback is not None:
+        progress_callback("batch", 0, total_sites)
+    indexed_pairs = list(enumerate(classified_pairs))
+    if site_workers <= 1:
+        results = [_build_one_site(item) for item in indexed_pairs]
+    else:
+        with ThreadPoolExecutor(max_workers=site_workers) as pool:
+            results = list(pool.map(_build_one_site, indexed_pairs))
 
     completed = [item for item in results if item["status"] == "completed"]
     failed = [item for item in results if item["status"] == "failed"]
     return {
         "status": "completed" if completed and not failed and not skipped else "partial" if completed else "failed",
         "source_root": str(root), "out_dir": str(output_root),
+        "selected_module_type": fallback_module_type,
+        "filtered_technology_folders": filtered_tech_folders,
         "discovered_count": len(discovery["pairs"]),
         "classified_count": len(classified_pairs),
         "built_count": len(completed), "failed_count": len(failed),
