@@ -202,6 +202,8 @@ class ExportRequest(BaseModel):
     reviewed_missed_issues: bool = False
     confirmed_positive_feedback: bool = False
     known_active_classes: list[int] = Field(default_factory=list, max_length=41)
+    module_type: str | None = Field(default=None, max_length=40)
+    consolidate_classes: bool = True
     review_annotation_id: str | None = Field(default=None, max_length=80)
     single_tile_per_label: bool = False
 
@@ -423,6 +425,20 @@ def export_dataset(req: ExportRequest, taxonomy: dict[str, Any]) -> dict[str, An
         yaml_fields.append("confirmed_positive_feedback: true")
     if requested_active:
         yaml_fields.append("known_active_classes: [" + ", ".join(str(value) for value in requested_active) + "]")
+    if req.module_type and str(req.module_type).strip():
+        try:
+            from .module_types import MODULE_TYPE_EXCLUDED_CLASS_NAMES, normalize_module_type, resolve_technology_class_consolidation
+            norm_mt = normalize_module_type(str(req.module_type), allow_mixed=False)
+            yaml_fields.append("module_type: " + json.dumps(norm_mt))
+            excl_m = sorted(MODULE_TYPE_EXCLUDED_CLASS_NAMES.get(norm_mt, frozenset()))
+            yaml_fields.append("known_absent_classes: " + json.dumps(excl_m))
+            if req.consolidate_classes:
+                _t_cls, rem_src = resolve_technology_class_consolidation(norm_mt)
+                rem_abs = sorted(set(rem_src) - set(excl_m))
+                if rem_abs:
+                    yaml_fields.append("remapped_absent_classes: " + json.dumps(rem_abs))
+        except ValueError:
+            pass
     if req.review_annotation_id:
         yaml_fields.append("review_annotation_id: " + json.dumps(req.review_annotation_id))
     yaml_extra = "\n".join(yaml_fields)

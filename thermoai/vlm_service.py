@@ -23,7 +23,7 @@ from .filesystem import is_link_or_reparse_point, is_regular_nonsymlink_file
 from .hybrid_pipeline import HybridRAGStore
 from .module_types import resolve_technology_class_consolidation
 from .schemas import DetectionEditRequest
-from .vlm_review import VLMReviewError, VLMReviewLedger, analyze_detection_patterns, encode_crop_jpeg_bytes
+from .vlm_review import DEFAULT_VLM_MAX_PIXELS, VLMReviewError, VLMReviewLedger, analyze_detection_patterns, encode_crop_jpeg_bytes, parse_qwen_bbox_2d, qwen_bbox_2d_to_asset_geometry, resize_pil_dynamic_qwen_vl, strip_vlm_thinking_blocks
 
 
 def _ensure_vlm_tables(db_path: Path) -> None:
@@ -301,9 +301,28 @@ def resolve_mentioned_class(text: str, module_type: str | None = None) -> dict[s
     return matched_entry
 
 
+
+
+def _active_vlm_vision_prefs() -> tuple[bool, int, bool, str]:
+    from . import ai_provider as _ap
+    st = getattr(_ap, "_SETTINGS_STORE", None)
+    if st is None:
+        return True, DEFAULT_VLM_MAX_PIXELS, True, ""
+    try:
+        vsec = (st.get() or {}).get("VLM") or {}
+        return (
+            bool(vsec.get("DynamicResolution", True)),
+            max(131072, min(4_194_304, int(vsec.get("MaxPixels") or DEFAULT_VLM_MAX_PIXELS))),
+            bool(vsec.get("EnableBBox2D", True)),
+            str(vsec.get("CompareModel") or "").strip(),
+        )
+    except Exception:
+        return True, DEFAULT_VLM_MAX_PIXELS, True, ""
+
+
 def _parse_optional_vlm_json_block(raw_text: str) -> tuple[str, dict[str, Any]]:
-    """Extract optional trailing ```json ... ``` audit block while keeping clean readable prose."""
-    text = str(raw_text or "").strip()
+    """Extract optional trailing ```json ... ``` audit block while stripping Qwen3-VL <think> blocks."""
+    text = strip_vlm_thinking_blocks(raw_text)
     fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL | re.IGNORECASE)
     if fenced:
         try:
@@ -344,6 +363,35 @@ def execute_vlm_approved_action(
     """Execute an operator-approved VLM Review mutation against the active run or VLM memory."""
     cmap = load_class_map()
     assoc_cb = refresh_detection_module_association or (lambda *_: None)
+
+    if name == "refine_detection_bbox":
+        from .routes.detection_actions import edit_detection_action
+        job_id = str(arguments.get("job_id") or "")
+        detection_id = str(arguments.get("detection_id") or "")
+        new_poly = arguments.get("polygon")
+        if not isinstance(new_poly, list) or len(new_poly) < 3:
+            raise VLMReviewError("Valid bbox_2d polygon is required for box refinement.")
+        job = store.get_job(job_id) or store.get_job_summary(job_id)
+        if not job or not job.get("run_id"):
+            raise VLMReviewError("Inference job not found.")
+        rows = _lookup_detections_by_ids(store, str(job["run_id"]), [detection_id])
+        if not rows:
+            raise VLMReviewError(f"Detection {detection_id} is no longer available.")
+        row = rows[0]
+        class_index = int(arguments.get("class_index", row.get("model_index", row.get("class_index", 0))))
+        class_item = cmap.model_by_index.get(class_index)
+        if not class_item:
+            raise VLMReviewError(f"Class index {class_index} is outside the 41-class taxonomy.")
+        edited = edit_detection_action(
+            store, job_id, detection_id,
+            DetectionEditRequest(asset_path=str(row.get("asset_path") or ""), class_index=class_index, polygon=new_poly),
+            assoc_cb,
+        )
+        notes = str(arguments.get("notes") or "").strip()
+        status = str(arguments.get("review_status") or "").strip()
+        if status in {"confirmed", "rejected", "needs_review"} or notes:
+            store.review_detection(detection_id, {"status": status or str(row.get("review_status") or "confirmed"), "notes": notes[:1000]})
+        return {"job_id": job_id, "detection_id": detection_id, "class_index": class_index, "class_name": class_item["name"], "polygon": new_poly, "bbox_2d": arguments.get("bbox_2d"), "review_status": status or edited.get("review_status")}
 
     if name == "reclassify_detection":
         from .routes.detection_actions import edit_detection_action
@@ -465,7 +513,7 @@ def execute_vlm_approved_action(
                 })
             return store.batch_reclassify_detections(job_id, enriched, notes=rationale)
         except Exception:
-            vlm_review_ledger.release_consumed(proposal_id)
+            vlm_review_ledger.release_consumed(proposal_id, conversation_id=conversation_id, job_id=job_id)
             raise
 
     if name == "save_visual_pattern":
@@ -555,14 +603,14 @@ def build_multiview_vlm_composite_jpeg(
     if len(panels) <= 1:
         return ortho_crop_bytes
 
-    target_h = 280
-    header_h = 22
-    gap = 6
+    target_h = 384
+    header_h = 24
+    gap = 8
     resized: list[tuple[str, Image.Image]] = []
     for title, pim in panels:
         w, h = pim.size
         scale = target_h / float(max(1, h))
-        nw = max(96, min(420, int(round(w * scale))))
+        nw = max(32, int(round(w * scale)))
         resized.append((title, pim.resize((nw, target_h), Image.Resampling.LANCZOS)))
 
     total_w = sum(im.size[0] for _, im in resized) + gap * (len(resized) - 1)
@@ -607,13 +655,14 @@ def _normalize_uploaded_vlm_images(
             work = Image.fromarray(u8, mode="L").convert("RGB")
         else:
             work = work.convert("RGB")
-        work.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
+        dyn_res, max_px, _bb, _cm = _active_vlm_vision_prefs()
+        work = resize_pil_dynamic_qwen_vl(work, dynamic_resolution=dyn_res, max_pixels=max_px)
         buf = BytesIO()
-        work.save(buf, format="JPEG", quality=82, optimize=True)
+        work.save(buf, format="JPEG", quality=86, optimize=True)
         raw_jpg = buf.getvalue()
-        if len(raw_jpg) > 450_000:
+        if len(raw_jpg) > 1_800_000:
             buf = BytesIO()
-            work.save(buf, format="JPEG", quality=66, optimize=True)
+            work.save(buf, format="JPEG", quality=72, optimize=True)
             raw_jpg = buf.getvalue()
         return "data:image/jpeg;base64," + base64.b64encode(raw_jpg).decode("ascii")
 
@@ -824,6 +873,8 @@ def handle_standalone_vlm_chat(
         user_msg = f"Audit focused detection {focused_detection_id or ''}: inspect its 20%-padded thermal crop, describe the thermal anomaly pattern, and verify whether its current class is accurate or misclassified."
     elif norm_mode == "fix_label" and not user_msg:
         user_msg = f"Inspect focused detection {focused_detection_id or ''} and suggest the exact corrected defect class if misclassified, or flag if false positive."
+    elif norm_mode == "refine_bbox" and not user_msg:
+        user_msg = f"Localize the exact solar PV defect boundary inside focused crop {focused_detection_id or ''} and return tight Qwen3-VL bbox_2d [x1, y1, x2, y2] coordinates scaled 0-1000."
 
     append_vlm_conversation_message(db_path, cid, "user", user_msg)
 
@@ -848,7 +899,9 @@ def handle_standalone_vlm_chat(
 
     taught_class_entry = resolve_mentioned_class(user_msg, module_type=module_type or None) if (is_teaching_assertion or wants_save_memory) else None
 
+    dyn_res_pref, max_px_pref, enable_bbox2d_pref, _cmp_pref = _active_vlm_vision_prefs()
     crop_data_uri: str | None = None
+    focused_crop_bounds = None
     crop_meta_line = "No single detection is currently focused on the canvas."
     cur_cls_idx = -1
     cur_cls_name = ""
@@ -864,8 +917,8 @@ def handle_standalone_vlm_chat(
         raw_markers_focus = focused_row.get("raw_image_markers") if isinstance(focused_row.get("raw_image_markers"), list) else []
         if ap and Path(ap).is_file() and len(poly) >= 3:
             try:
-                jpg_bytes, _bounds = encode_crop_jpeg_bytes(Path(ap), {"polygon": poly})
-                merged_jpg = build_multiview_vlm_composite_jpeg(jpg_bytes, raw_markers_focus) or jpg_bytes
+                jpg_bytes, focused_crop_bounds = encode_crop_jpeg_bytes(Path(ap), {"polygon": poly}, dynamic_resolution=dyn_res_pref, max_pixels=max_px_pref)
+                merged_jpg = jpg_bytes if norm_mode == "refine_bbox" else (build_multiview_vlm_composite_jpeg(jpg_bytes, raw_markers_focus) or jpg_bytes)
                 crop_data_uri = "data:image/jpeg;base64," + base64.b64encode(merged_jpg).decode("ascii")
             except Exception:
                 crop_data_uri = None
@@ -910,12 +963,16 @@ def handle_standalone_vlm_chat(
     mem_block = ("Saved project visual pattern memories:\n" + "\n".join(mem_lines)) if mem_lines else "Saved project visual pattern memories: none yet."
 
     allowed_class_names = [f"{int(c['model_index'])}:{c['name']} ({c['display_name']})" for c in sorted(canonical_class_entries(), key=lambda x: int(x["model_index"]))]
+    bbox_schema_hint = (
+        '{"verdict": "accurate"|"reclassify"|"false_positive"|"uncertain", "suggested_class": "<canonical_class_name_or_empty>", "bbox_2d": [x1, y1, x2, y2]|null, "pattern_summary": "<1-sentence reusable visual description>", "confidence": 0.0-1.0} (where bbox_2d is tight [x1, y1, x2, y2] integer coordinates scaled 0-1000 around the defect in the crop, or null if false_positive).'
+        if enable_bbox2d_pref
+        else '{"verdict": "accurate"|"reclassify"|"false_positive"|"uncertain", "suggested_class": "<canonical_class_name_or_empty>", "pattern_summary": "<1-sentence reusable visual description>", "confidence": 0.0-1.0}.'
+    )
     system_prompt = (
-        "You are the dedicated SolarPV Vision-Language Model (VLM) Detection Auditor (separate from AI Co-Pilot). "
-        "You visually inspect 20%-padded solar PV thermal crops alongside calibrated °C Delta-T telemetry, saved site visual patterns, and IEC TS 62446-3 / Site SOP rules.\n"
-        "Give a concise, grounded visual assessment of the thermal pattern (uniform table/tracker heating, string heating, single-module heating, localized hotspot/cell heating, or sun-glare reflection). "
-        "At the end of your reply, include a short fenced ```json block with keys: "
-        '{"verdict": "accurate"|"reclassify"|"false_positive"|"uncertain", "suggested_class": "<canonical_class_name_or_empty>", "pattern_summary": "<1-sentence reusable visual description>", "confidence": 0.0-1.0}.\n'
+        "You are the dedicated SolarPV Stage-2 Vision-Language Model (VLM) Detection Auditor (separate from AI Co-Pilot). "
+        "You visually inspect 20%-padded solar PV thermal/RGB crops alongside calibrated °C Delta-T telemetry, saved site visual patterns, and IEC TS 62446-3 / Site SOP rules.\n"
+        "Give a concise, grounded visual assessment of the anomaly pattern (uniform table/tracker heating, string heating, single-module heating, localized hotspot/cell crack, or sun-glare reflection). "
+        f"At the end of your reply, include a short fenced ```json block with keys: {bbox_schema_hint}\n"
         f"Canonical classes: {', '.join(allowed_class_names[:41])}."
     )
 
@@ -948,7 +1005,17 @@ def handle_standalone_vlm_chat(
         target="vlm_strict",
     )
     prose_reply, audit_json = _parse_optional_vlm_json_block(str(llm_res.get("content") or ""))
-
+    parsed_bbox2d = parse_qwen_bbox_2d(audit_json.get("bbox_2d")) if isinstance(audit_json, dict) else None
+    bbox2d_grounding = None
+    if parsed_bbox2d is not None:
+        audit_json["bbox_2d"] = parsed_bbox2d
+        if focused_crop_bounds is not None:
+            try:
+                bbox2d_grounding = qwen_bbox_2d_to_asset_geometry(parsed_bbox2d, focused_crop_bounds)
+                audit_json["asset_polygon"] = bbox2d_grounding["polygon"]
+            except Exception:
+                bbox2d_grounding = None
+    wants_bbox_refine = norm_mode == "refine_bbox" or any(tok in low_msg for tok in ("bbox_2d", "tighten box", "refine box", "localize", "bounding box"))
     pending_actions = []
     if job_id and focused_row is not None:
         det_id = str(focused_row["id"])
@@ -1004,6 +1071,16 @@ def handle_standalone_vlm_chat(
                 },
             ))
 
+        if bbox2d_grounding is not None and wants_bbox_refine and str(audit_json.get("verdict") or "").casefold() != "false_positive":
+            ref_entry = effective_target_entry or vlm_suggested_entry or cmap.model_by_index.get(cur_cls_idx, {})
+            ref_c_idx = int(ref_entry.get("model_index", cur_cls_idx)) if ref_entry else cur_cls_idx
+            ref_disp = inference_display_name(ref_entry) if ref_entry else cur_disp_name
+            pending_actions.append(stage_vlm_pending_action(
+                db_path, conversation_id=cid, tool="refine_detection_bbox",
+                summary=f"Apply Qwen3-VL bbox_2d {bbox2d_grounding['bbox_2d']} → {det_id} ({ref_disp})",
+                arguments={"job_id": job_id, "detection_id": det_id, "class_index": ref_c_idx, "polygon": bbox2d_grounding["polygon"], "bbox_2d": bbox2d_grounding["bbox_2d"], "review_status": "confirmed", "notes": f"[Qwen3-VL bbox_2d={bbox2d_grounding['bbox_2d']}] {pattern_desc}"[:300]},
+            ))
+
         if wants_save_memory:
             mem_entry = taught_class_entry or vlm_suggested_entry or cmap.model_by_index.get(cur_cls_idx, {})
             mem_idx = int(mem_entry.get("model_index", cur_cls_idx)) if mem_entry else cur_cls_idx
@@ -1047,3 +1124,135 @@ def handle_standalone_vlm_chat(
         "pending_actions": pending_actions,
         "tool_results": [],
     }
+
+
+
+def compare_vlm_models_on_target(
+    *,
+    store: Any,
+    app_home: Path,
+    model_a: str | None = None,
+    model_b: str | None = None,
+    job_id: str | None = None,
+    focused_detection_id: str | None = None,
+    sample_limit: int = 4,
+    instruction: str = "",
+) -> dict[str, Any]:
+    """Run an A/B side-by-side benchmark (e.g. Qwen3-VL-8B-Instruct vs Qwen3-VL-32B-Instruct) on real site crops."""
+    import time as _time
+
+    providers = configured_vlm_only_providers()
+    if not providers:
+        raise AIProviderError("Configure your VLM endpoint in Settings → Vision-Language Model (VLM) first.")
+    dyn_res, max_px, _bb, saved_cmp = _active_vlm_vision_prefs()
+    eff_a = str(model_a or providers[0].model or "qwen3-vl:8b-instruct").strip()
+    eff_b = str(model_b or saved_cmp or ("qwen3-vl:32b-instruct" if "8b" in eff_a.casefold() else "qwen3-vl:8b-instruct")).strip()
+    if eff_a == eff_b:
+        raise VLMReviewError(f"Select two distinct VLM model tags to compare (both are {eff_a!r}).")
+
+    cmap = load_class_map()
+    targets: list[dict[str, Any]] = []
+    module_type = "crystalline_silicon"
+    if job_id:
+        job = store.get_job(job_id) or store.get_job_summary(job_id)
+        if job and job.get("run_id"):
+            module_type = str(((job.get("request") or {}).get("module_type")) or ((job.get("result") or {}).get("module_type")) or "crystalline_silicon")
+            run_id = str(job["run_id"])
+            if focused_detection_id:
+                targets = _lookup_detections_by_ids(store, run_id, [str(focused_detection_id)])
+            if not targets:
+                all_rows = store.list_detections(run_id, limit=max(1, min(16, int(sample_limit) * 3)), include_retired=False, include_excluded=True)
+                targets = [r for r in all_rows if r.get("asset_path") and Path(str(r["asset_path"])).is_file()][:max(1, min(8, int(sample_limit)))]
+    if not targets:
+        proj = store.ensure_default_project() or {}
+        pid = str(proj.get("id") or "default")
+        recent_jobs = store.list_jobs(pid, limit=15) if hasattr(store, "list_jobs") else store.list_project_records(pid, "jobs")[:15]
+        for jm in recent_jobs:
+            if isinstance(jm, dict) and jm.get("kind") == "inference" and jm.get("status") == "completed" and jm.get("run_id"):
+                module_type = str(((jm.get("request") or {}).get("module_type")) or "crystalline_silicon")
+                cand_rows = store.list_detections(str(jm["run_id"]), limit=16, include_retired=False, include_excluded=True)
+                targets = [r for r in cand_rows if r.get("asset_path") and Path(str(r["asset_path"])).is_file()][:max(1, min(8, int(sample_limit)))]
+                if targets:
+                    job_id = str(jm["id"])
+                    break
+    if not targets:
+        raise VLMReviewError("Open or run at least one detection job with accessible source imagery to compare VLM models.")
+
+    allowed_names = [f"{int(c['model_index'])}:{c['name']}" for c in sorted(canonical_class_entries(), key=lambda x: int(x["model_index"]))]
+    sys_prompt = (
+        "You are a solar PV thermography & EL VLM auditor. Inspect the 20%-padded crop and return concise reasoning followed by a fenced ```json block: "
+        '{"verdict":"accurate"|"reclassify"|"false_positive"|"uncertain","suggested_class":"<canonical_class_name>","bbox_2d":[x1,y1,x2,y2]|null,"confidence":0.0-1.0,"pattern_summary":"<1 sentence>"}. '
+        f"Canonical 41 classes: {', '.join(allowed_names)}."
+    )
+    comparisons: list[dict[str, Any]] = []
+    totals: dict[str, dict[str, Any]] = {
+        eff_a: {"latency_ms_sum": 0, "calls": 0, "errors": 0, "human_agreements": 0, "human_labeled": 0, "bbox_emitted": 0},
+        eff_b: {"latency_ms_sum": 0, "calls": 0, "errors": 0, "human_agreements": 0, "human_labeled": 0, "bbox_emitted": 0},
+    }
+    agree_count = 0
+    for row in targets:
+        did = str(row.get("id") or "")
+        c_idx = int(row.get("model_index", row.get("class_index", 0)))
+        c_entry = cmap.model_by_index.get(c_idx, {})
+        cur_name = str(c_entry.get("name") or f"class_{c_idx}")
+        geom = row.get("geometry") if isinstance(row.get("geometry"), dict) else {}
+        poly = geom.get("polygon") or row.get("polygon") or []
+        if len(poly) < 3:
+            continue
+        jpg_bytes, c_bounds = encode_crop_jpeg_bytes(Path(str(row["asset_path"])), {"polygon": poly}, dynamic_resolution=dyn_res, max_pixels=max_px)
+        data_uri = "data:image/jpeg;base64," + base64.b64encode(jpg_bytes).decode("ascii")
+        dt_s = f", Delta_T={float(row['delta_t_c']):+.1f}C" if row.get("delta_t_c") is not None else ""
+        u_prompt = f"Detection {did}: current YOLO class='{cur_name}', module_type='{module_type}'{dt_s}. " + (instruction.strip() or "Audit this crop against the 41-class taxonomy and output tight bbox_2d [0-1000].")
+        human_st = str(row.get("review_status") or "needs_review")
+        is_human_fp = bool(row.get("excluded")) or human_st == "rejected"
+        is_human_tp = (not is_human_fp) and human_st == "confirmed"
+        per_model: dict[str, Any] = {}
+        for m_tag in (eff_a, eff_b):
+            t_start = _time.monotonic()
+            try:
+                res = chat(
+                    [{"role": "system", "content": sys_prompt}, {"role": "user", "content": [{"type": "text", "text": u_prompt}, {"type": "image_url", "image_url": {"url": data_uri}}]}],
+                    tools=None, max_tokens=700, temperature=0.1, target="vlm_strict", model_override=m_tag,
+                )
+                lat_ms = int((_time.monotonic() - t_start) * 1000)
+                prose, aj = _parse_optional_vlm_json_block(str(res.get("content") or ""))
+                bb = parse_qwen_bbox_2d(aj.get("bbox_2d"))
+                verdict = str(aj.get("verdict") or "uncertain").strip().casefold()
+                sug_cls = str(aj.get("suggested_class") or cur_name).strip()
+                resolved_sug = resolve_mentioned_class(sug_cls, module_type=module_type)
+                canon_sug = str(resolved_sug["name"]) if resolved_sug else (cur_name if verdict == "accurate" else sug_cls)
+                totals[m_tag]["latency_ms_sum"] += lat_ms
+                totals[m_tag]["calls"] += 1
+                if bb is not None:
+                    totals[m_tag]["bbox_emitted"] += 1
+                if is_human_fp or is_human_tp:
+                    totals[m_tag]["human_labeled"] += 1
+                    if (is_human_fp and verdict == "false_positive") or (is_human_tp and verdict in {"accurate", "reclassify"} and canon_sug == cur_name):
+                        totals[m_tag]["human_agreements"] += 1
+                per_model[m_tag] = {
+                    "ok": True, "latency_ms": lat_ms, "verdict": verdict, "suggested_class": canon_sug,
+                    "confidence": aj.get("confidence"), "bbox_2d": bb,
+                    "summary": str(aj.get("pattern_summary") or prose)[:260],
+                }
+            except Exception as exc:
+                lat_ms = int((_time.monotonic() - t_start) * 1000)
+                totals[m_tag]["errors"] += 1
+                per_model[m_tag] = {"ok": False, "latency_ms": lat_ms, "error": str(exc)[:240]}
+        ma, mb = per_model.get(eff_a, {}), per_model.get(eff_b, {})
+        models_agree = bool(ma.get("ok") and mb.get("ok") and ma.get("verdict") == mb.get("verdict") and ma.get("suggested_class") == mb.get("suggested_class"))
+        if models_agree:
+            agree_count += 1
+        comparisons.append({"detection_id": did, "current_class": cur_name, "human_review_status": "rejected_fp" if is_human_fp else human_st, "models_agree": models_agree, "model_a": ma, "model_b": mb})
+
+    def _sum_m(tag: str) -> dict[str, Any]:
+        t = totals[tag]
+        calls = max(1, int(t["calls"]))
+        hl = int(t["human_labeled"])
+        return {
+            "model": tag, "completed_crops": int(t["calls"]), "errors": int(t["errors"]),
+            "avg_latency_ms": round(t["latency_ms_sum"] / calls) if t["calls"] else None,
+            "bbox_2d_emission_rate": round(t["bbox_emitted"] / calls, 3) if t["calls"] else 0.0,
+            "human_qa_agreement": (f"{t['human_agreements']}/{hl} ({round(100.0 * t['human_agreements'] / hl, 1)}%)" if hl > 0 else "Unreviewed sample"),
+        }
+
+    return {"job_id": job_id, "model_a": _sum_m(eff_a), "model_b": _sum_m(eff_b), "crop_count": len(comparisons), "inter_model_agreement_count": agree_count, "comparisons": comparisons}

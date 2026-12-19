@@ -1,4 +1,4 @@
-"""Behavior checks for the v2.9.63 archive using local fixtures only."""
+"""Behavior checks for the v2.9.63.1 archive using local fixtures only."""
 import json  # Encode test data just as the training worker does.
 import pytest  # Exercise both module technologies.
 from PIL import Image  # Create a small image without production data.

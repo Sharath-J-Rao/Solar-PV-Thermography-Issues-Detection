@@ -1,8 +1,8 @@
-# Current status — Solar PV Thermography Detection App 2.9.63
+# Current status — Solar PV Thermography Detection App 2.9.67.2
 
 ## Source baseline
 
-The active code on `main` declares version **2.9.63**. It preserves the 41-class thermal taxonomy, four protected masks and their training algorithms, YOLO26-OBB workflows, saved thermal preprocessing defaults, and desktop behavior. M-01 and M-02 are explicitly excluded; P12 and P13 were skipped at user direction.
+The active code on `main` declares version **2.9.67.2**. It preserves the 41-class thermal taxonomy, four protected masks and their training algorithms, YOLO26-OBB workflows, saved thermal preprocessing defaults, and desktop behavior. M-01 and M-02 are explicitly excluded; P12 and P13 were skipped at user direction.
 
 Recently committed source work covers F-06 tile-profile preselection, H-01 Docker disk-backed temporary storage, H-02 default automatic ONNX provider selection, H-05 anomaly copy output and conservative retention, P15 bounded resumable upload concurrency, the hosted AI Co-Pilot flag, and historical PDF archiving. Full Windows/Linux/Docker/accelerator acceptance is **not yet certified** on the current head. Do not interpret individual successful commits or earlier CI runs as release acceptance.
 

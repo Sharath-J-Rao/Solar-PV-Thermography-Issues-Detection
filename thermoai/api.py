@@ -36,6 +36,7 @@ from .training_models import TrainRequest
 
 from .schemas import (
     StandaloneVLMChatRequest,
+    VLMCompareModelsRequest,
     AICopilotActionRequest, AICopilotDeclineRequest, AITrainingChatRequest, AITrainingExperimentCompareRequest, AITrainingExperimentPlanRequest, AITrainingRecommendationRequest, AITrainingStartRequest,
     DetectRequest,
     MakeDatasetRequest, MakeDatasetFolderRequest,
@@ -148,6 +149,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
     if deploy_mode not in {"desktop", "hosted"}:
         raise RuntimeError("SOLARPV_DEPLOY_MODE must be 'desktop' or 'hosted'.")
     # Hosted deployments can optionally hand persisted inference jobs to a separate worker.
+    inference_only_mode = os.environ.get("SOLARPV_INFERENCE_ONLY", "0").strip().lower() in {"1", "true", "yes", "on"}
     inference_dispatch_mode = os.environ.get("SOLARPV_INFERENCE_DISPATCH_MODE", "local").strip().casefold()
     if inference_dispatch_mode not in {"local", "external"}:
         raise RuntimeError("SOLARPV_INFERENCE_DISPATCH_MODE must be 'local' or 'external'.")
@@ -606,6 +608,14 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
     app.state.home_dir = app_home
     app.state.database_path = database_path
     app.state.deploy_mode = deploy_mode
+    app.state.inference_only_mode = inference_only_mode
+    if inference_only_mode:
+        @app.middleware("http")
+        async def enforce_inference_only_boundary(request: Request, call_next):
+            p = request.url.path.rstrip("/")
+            if any(p == pref or p.startswith(pref + "/") or p.startswith("/api/v1/annotation/export") for pref in ("/api/v1/train", "/api/v1/dataset", "/api/v1/labels")) and not (p.startswith("/api/v1/train/jobs/") and p.endswith("/detect")):
+                return JSONResponse(status_code=403, content={"detail": "Training and dataset-authoring endpoints are disabled in standalone inference-only deployment (SOLARPV_INFERENCE_ONLY=1)."})
+            return await call_next(request)
     app.state.inference_dispatch_mode = inference_dispatch_mode
     app.state.ai_copilot_enabled = ai_copilot_enabled
     app.state.data_root = hosted_data_root
@@ -1044,6 +1054,82 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except AIProviderError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+    @app.post("/api/v1/vlm/compare")
+    def compare_vlm_models_route(request: VLMCompareModelsRequest) -> dict[str, Any]:
+        from .ai_provider import AIProviderError
+        from .vlm_review import VLMReviewError
+        from .vlm_service import compare_vlm_models_on_target
+        try:
+            return compare_vlm_models_on_target(
+                store=store, app_home=app_home, model_a=request.model_a, model_b=request.model_b,
+                job_id=request.job_id, focused_detection_id=request.focused_detection_id,
+                sample_limit=request.sample_limit, instruction=request.instruction,
+            )
+        except VLMReviewError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except AIProviderError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.get("/api/v1/jobs/{job_id}/log")
+    def download_any_job_log(job_id: str) -> Response:
+        """Download complete persisted event timeline, status, and worker log tail for any Detect/Batch/Dataset/Training job."""
+        safe_jid = str(job_id or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", safe_jid):
+            raise HTTPException(status_code=422, detail="Invalid job identifier.")
+        job_doc = store.get_job_status(safe_jid)
+        if job_doc is None:
+            raise HTTPException(status_code=404, detail="Job not found.")
+        events = []
+        try:
+            events = store.get_job_events(safe_jid, limit=2500)
+        except Exception:
+            events = []
+        lines = [
+            f"=== SolarPV Job Execution Log ({safe_jid}) ===",
+            f"Kind: {job_doc.get('kind')} | Status: {job_doc.get('status')} | Phase: {job_doc.get('phase')}",
+            f"Message: {job_doc.get('message')}",
+        ]
+        if job_doc.get("error"):
+            lines.append(f"Error: {json.dumps(job_doc.get('error'), ensure_ascii=False)}")
+        if job_doc.get("progress"):
+            lines.append(f"Progress: {json.dumps(job_doc.get('progress'), ensure_ascii=False)}")
+        lines.append("\n--- Persisted Event Timeline ---")
+        for ev in events:
+            lines.append(f"[{ev.get('created_at') or ''}] {ev.get('event_type') or ev.get('status') or 'event'}: {json.dumps(ev.get('payload') or ev, ensure_ascii=False)}")
+        w_log = app_home / "logs" / f"training_worker_{safe_jid}.log"
+        if is_regular_nonsymlink_file(w_log):
+            lines.append("\n--- Worker Subprocess Log ---")
+            lines.append(w_log.read_text(encoding="utf-8", errors="replace")[-512000:])
+        body_bytes = ("\n".join(lines) + "\n").encode("utf-8")
+        fname = f"{job_doc.get('kind') or 'job'}_{safe_jid[:12]}.log"
+        return Response(
+            content=body_bytes,
+            media_type="text/plain; charset=utf-8",
+            headers={"Cache-Control": "no-store", "Content-Disposition": f'attachment; filename="{fname}"'},
+        )
+
+    @app.get("/api/v1/system/logs")
+    def list_downloadable_system_logs() -> dict[str, Any]:
+        items: list[dict[str, Any]] = []
+        logs_root = app_home / "logs"
+        if logs_root.is_dir() and not is_link_or_reparse_point(logs_root):
+            for p in sorted(logs_root.iterdir(), key=lambda x: x.stat().st_mtime if x.exists() else 0.0, reverse=True):
+                if is_regular_nonsymlink_file(p) and p.suffix.lower() in {".log", ".txt"}:
+                    st_p = p.stat()
+                    items.append({"name": p.name, "scope": "logs", "size_bytes": int(st_p.st_size), "download_url": f"/api/v1/system/logs/download?name={p.name}"})
+        return {"logs": items[:100]}
+
+    @app.get("/api/v1/system/logs/download")
+    def download_system_log_file(name: str = Query(..., min_length=1, max_length=200)):
+        if Path(name).name != name or Path(name).suffix.lower() not in {".log", ".txt"}:
+            raise HTTPException(status_code=422, detail="Invalid log file name.")
+        logs_root = (app_home / "logs").resolve()
+        target = resolve_within_root(logs_root, name, label="System log file", must_exist=True)
+        if not is_regular_nonsymlink_file(target):
+            raise HTTPException(status_code=404, detail="Log file not found.")
+        return FileResponse(target, media_type="text/plain; charset=utf-8", filename=target.name, headers={"Cache-Control": "no-store"})
 
     @app.post("/api/v1/vlm/actions/execute")
     def execute_standalone_vlm_action_route(request: AICopilotActionRequest) -> dict[str, Any]:
@@ -1606,6 +1692,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         return labels.get(name, "Approve SolarPV action") + suffix + ": " + json.dumps(arguments, ensure_ascii=False)[:1200]
 
     def execute_copilot_action(name: str, arguments: dict[str, Any], *, conversation_id: str | None = None) -> Any:
+        if inference_only_mode and name in {"start_training", "train_from_make_data_job", "start_make_data", "start_make_data_folder"}:
+            raise ValueError("Training disabled in inference-only deployment.")
         from .ai_copilot import resolve_setting_key, resolve_setting_section, sanitize_settings_section_values
         if name == "change_setting":
             section = resolve_setting_section(arguments.get("section", ""))
@@ -2474,6 +2562,17 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         except (TrainingDataError, OSError, ValueError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    @app.post("/api/v1/train/preflight")
+    def preflight_production_training(request: TrainRequest) -> dict[str, Any]:
+        from .training_preflight import run_production_training_preflight
+        saved_tr = (settings.get() or {}).get("TRAINING") or {}
+        ds_parent, d_yaml, val_dir = request.dataset_parent, request.data_yaml, request.validation_dataset_dir
+        if hosted_data_root is not None:
+            if ds_parent: ds_parent = str(resolve_within_root(hosted_data_root, Path(ds_parent).expanduser(), label="Preflight dataset", must_exist=True))
+            if d_yaml: d_yaml = str(resolve_within_root(hosted_data_root, Path(d_yaml).expanduser(), label="Preflight yaml", must_exist=True))
+            if val_dir: val_dir = str(resolve_within_root(hosted_data_root, Path(val_dir).expanduser(), label="Preflight val", must_exist=True))
+        return run_production_training_preflight(app_home=app_home, dataset_parent=ds_parent, data_yaml=d_yaml, variant=str(request.variant or saved_tr.get("Variant") or "yolo26m-obb"), requested_device=str(saved_tr.get("Device") or "auto"), split_strategy=str(request.split_strategy or "image"), validation_fraction=float(request.validation_fraction or 0.2), technology_filter=str(request.technology_filter or "all"), validation_dataset_dir=val_dir, base_weights=(str(saved_tr.get("BaseModel") or "").strip() if saved_tr.get("FineTune") else None), finetune_mode=bool(saved_tr.get("FineTune")))
+
     @app.post("/api/v1/train/prepare")
     def prepare_training_dataset(request: PrepareDatasetRequest) -> dict[str, Any]:
         from .training import TrainingDataError, prepare_virtual_dataset
@@ -2608,9 +2707,11 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             logs_dir = app_home / "logs"
             if is_link_or_reparse_point(logs_dir):
                 raise OSError("Training worker log directory cannot be a link or Windows reparse point.")
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", str(job_id)):
+                raise ValueError("Invalid training job identifier.")
             logs_dir.mkdir(parents=True, exist_ok=True)
             reject_linked_path_components(app_home, logs_dir, label="Training worker log directory")
-            worker_log = logs_dir / f"training_worker_{job_id}.log"
+            worker_log = resolve_within_root(logs_dir.resolve(strict=True), f"training_worker_{job_id}.log", label="Training worker log file", must_exist=False)
             if is_link_or_reparse_point(worker_log):
                 raise OSError("Training worker log file cannot be a link or Windows reparse point.")
             from .bundle_paths import executable_dir, is_frozen_exe
@@ -2875,7 +2976,9 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                     raise ValueError("Batch output contains additional or missing datasets; select an isolated output folder.")
                 dataset_parent, data_yaml = str(parent), None
             else:
-                dataset_parent, data_yaml = None, str(verified_source(result.get("data_yaml")))
+                single_yaml = verified_source(result.get("data_yaml"))
+                expected = {single_yaml}
+                dataset_parent, data_yaml = str(single_yaml.parent), None
         except (OSError, RuntimeError, ValueError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         selected = request.model_copy(update={"dataset_parent": dataset_parent, "data_yaml": data_yaml,

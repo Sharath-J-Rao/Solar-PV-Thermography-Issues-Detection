@@ -106,9 +106,8 @@ def validate_manifest_payload(
             raise SupervisionManifestError(f"Supervision group {group_id!r} contains an invalid class index")
         if len(set(raw_mask)) != len(raw_mask):
             raise SupervisionManifestError(f"Supervision group {group_id!r} contains duplicate class indices")
-        # A strict negative must be supervised, with one unambiguous class index.
         absent = (group_absent_masks or {}).get(group_id, [])
-        if len(set(absent)) != len(absent) or not set(absent).issubset(raw_mask):
+        if any(isinstance(i, bool) or not isinstance(i, int) for i in absent) or len(set(absent)) != len(absent) or not set(absent).issubset(raw_mask):
             raise SupervisionManifestError(f"Absent classes must be a unique subset of known classes in {group_id!r}")
         if group_class_names is not None:
             names = group_class_names.get(group_id)

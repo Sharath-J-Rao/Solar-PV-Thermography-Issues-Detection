@@ -435,16 +435,14 @@ def _source_module_type(config: dict[str, Any], yaml_path: Path) -> str:
     return "other"
 
 
-def folder_supervision_group_id(module_type: str, active_classes: list[int] | tuple[int, ...],
-                                absent_classes: list[int] | tuple[int, ...] = ()) -> str:
-    """Generate a stable augmentation group key that cannot cross module technologies."""
+def folder_supervision_group_id(module_type: str, active_classes: list[int] | tuple[int, ...], absent_classes: list[int] | tuple[int, ...] = (), negative_weight: float = 1.0) -> str:
     normalized_type = normalize_module_type(module_type, allow_mixed=False)
-    material = f"{normalized_type}|" + ",".join(str(int(item)) for item in active_classes)
-    # Strict negatives must not share augmentation partners with merely reviewed classes.
+    material = f"{normalized_type}|" + ",".join(str(int(item)) for item in sorted(set(int(x) for x in active_classes)))
     if absent_classes:
-        material += "|absent=" + ",".join(str(i) for i in sorted(absent_classes))
-    digest = hashlib.sha256(material.encode("ascii")).hexdigest()[:12]
-    return f"{normalized_type}_mask_{digest}"
+        material += "|absent=" + ",".join(str(int(i)) for i in sorted(set(int(x) for x in absent_classes)))
+    if abs(float(negative_weight) - 1.0) > 1e-6:
+        material += f"|negw={float(negative_weight):.4f}"
+    return f"{normalized_type}_mask_{hashlib.sha256(material.encode('ascii')).hexdigest()[:12]}"
 
 
 @lru_cache(maxsize=16384)
@@ -1292,6 +1290,13 @@ def prepare_virtual_dataset(
             group_module_types["hard_negative_2x"] = "all"
             group_negative_weights["hard_negative_2x"] = 2.0
 
+    val_sizes = {p.stat().st_size for p in val_images if p.is_file()}
+    val_shas = {_hash_image_file(vp): vp for vp in val_images if vp.is_file()}
+    for tp in dict.fromkeys(train_images):
+        if tp.is_file() and tp.stat().st_size in val_sizes:
+            ts = _hash_image_file(tp)
+            if ts in val_shas:
+                raise TrainingDataError(f"Train/validation SHA-256 duplicate content leakage detected: '{tp}' matches '{val_shas[ts]}'.")
     train_file = merged_dir / "train.txt"
     val_file = merged_dir / "val.txt"
     train_file.write_text("\n".join(p.as_posix() for p in train_images) + "\n", encoding="utf-8")
@@ -1616,7 +1621,10 @@ def stage_class_virtual_dataset(
         "nc": int(cfg.get("nc") or len(names)),
         "names": names,
     }
-    base_manifest = base_yaml.parent / "supervision_manifest.json"
+    raw_sup_m = cfg.get("supervision_manifest")
+    base_manifest = (Path(str(raw_sup_m)).expanduser() if raw_sup_m else (base_yaml.parent / "supervision_manifest.json"))
+    if not base_manifest.is_absolute():
+        base_manifest = (base_yaml.parent / base_manifest).resolve()
     if base_manifest.is_file():
         stage_manifest = stage_dir / "supervision_manifest.json"
         shutil.copy2(base_manifest, stage_manifest)
@@ -1667,7 +1675,7 @@ def update_replay_bank(
     sup_img_groups = sup_manifest.get("image_groups") or {}
     sup_group_masks = sup_manifest.get("group_masks") or {}
     sup_group_types = sup_manifest.get("group_module_types") or {}
-    sup_absent = sup_manifest.get("group_absent_masks") or {}  # Preserve strict negatives through replay.
+    sup_absent = sup_manifest.get("group_absent_masks") or {}
     rng = random.Random(int(seed))
     shuffled_paths = list(train_paths)
     rng.shuffle(shuffled_paths)
@@ -1709,8 +1717,7 @@ def update_replay_bank(
                 mod_type = "other"
             active_mask = sup_group_masks.get(grp_id) or sorted(classes)
             (cls_lbl_dir / f"{dest_name}.meta.json").write_text(
-                json.dumps({"module_type": mod_type, "known_active_classes": list(active_mask),
-                            "known_absent_classes": list(sup_absent.get(grp_id, []))}),
+                json.dumps({"module_type": mod_type, "known_active_classes": list(active_mask), "known_absent_classes": list(sup_absent.get(grp_id, []))}),
                 encoding="utf-8",
             )
             added += 1
@@ -1818,7 +1825,7 @@ def collect_replay_bank_yamls(
         meta_path = lbl.with_suffix(".meta.json")
         mod_type = "other"
         active_cls = sorted(_classes_in_label_file(img))
-        absent_cls = []  # Legacy records without an absence declaration remain unknown.
+        absent_cls: list[int] = []
         if meta_path.is_file():
             try:
                 meta = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -2066,12 +2073,6 @@ def read_run_metrics(
                     live_batch["stage"] = raw_live["stage"]
         except (OSError, ValueError, TypeError, OverflowError):
             live_batch = {}
-    classwise: dict[str, Any] | None = None
-    classwise_path = folder / "classwise_metrics.json"
-    if not is_regular_nonsymlink_file(classwise_path) and stage_dirs:
-        stage_cw = [sd / "classwise_metrics.json" for sd in stage_dirs if is_regular_nonsymlink_file(sd / "classwise_metrics.json")]
-        if stage_cw:
-            classwise_path = max(stage_cw, key=lambda p: p.stat().st_mtime_ns)
     metadata_path = folder / "run_metadata.json"
     metadata: dict[str, Any] = {}
     if is_regular_nonsymlink_file(metadata_path):
@@ -2081,22 +2082,26 @@ def read_run_metrics(
             metadata = parsed_metadata if isinstance(parsed_metadata, dict) else {}
         except (OSError, ValueError):
             metadata = {}
-    def read_classwise(path: Path) -> dict[str, Any] | None:
-        # Apply the same technology policy to the overall run and every sequential stage.
-        report = _read_classwise_json_file(path, classes=classes)
-        tech = metadata.get("technology_filter")
-        if report and tech in ("crystalline_silicon", "thin_film"):
+    run_tech_filter = str((metadata or {}).get("technology_filter") or "all")
+    classwise: dict[str, Any] | None = None
+    classwise_path = folder / "classwise_metrics.json"
+    if not is_regular_nonsymlink_file(classwise_path) and stage_dirs:
+        stage_cw = [sd / "classwise_metrics.json" for sd in stage_dirs if is_regular_nonsymlink_file(sd / "classwise_metrics.json")]
+        if stage_cw:
+            classwise_path = max(stage_cw, key=lambda p: p.stat().st_mtime_ns)
+    def _read_consolidated_classwise(cw_file: Path) -> dict[str, Any] | None:
+        report = _read_classwise_json_file(cw_file, classes=classes)
+        if report and isinstance(report.get("classes"), list):
             from .module_types import consolidate_classwise_rows_for_technology
-            rows = consolidate_classwise_rows_for_technology(report["classes"], tech)
-            report["classes"] = rows
-            # Rebuild each summary from the rows actually displayed.
-            report["summary_active"] = compute_class_subset_metrics(rows, None)
-            report["summary_selected"] = compute_class_subset_metrics(rows, classes)
-            report["summary_all"] = compute_class_subset_metrics(rows, [str(row.get("class_name") or "") for row in rows])
+            c_rows = consolidate_classwise_rows_for_technology(report["classes"], run_tech_filter)
+            report["classes"] = c_rows
+            report["summary_active"] = compute_class_subset_metrics(c_rows, None)
+            report["summary_selected"] = compute_class_subset_metrics(c_rows, classes)
+            report["summary_all"] = compute_class_subset_metrics(c_rows, [str(r.get("class_name") or "") for r in c_rows])
         return report
 
-    if not summary_only:
-        classwise = read_classwise(classwise_path)
+    if not summary_only and is_regular_nonsymlink_file(classwise_path):
+        classwise = _read_consolidated_classwise(classwise_path)
     is_sequential = bool(stage_dirs or metadata.get("sequential_class_finetuning"))
     stages_payload: list[dict[str, Any]] = []
     if not summary_only and stage_dirs:
@@ -2115,7 +2120,7 @@ def read_run_metrics(
                     if not isinstance(row_copy.get("epoch"), (int, float)):
                         row_copy["epoch"] = ep_pos
                     sd_rows.append(row_copy)
-            sd_cw = read_classwise(sd / "classwise_metrics.json")
+            sd_cw = _read_consolidated_classwise(sd / "classwise_metrics.json")
             sd_stage_meta = (sd_cw.get("stage") if isinstance(sd_cw, dict) and isinstance(sd_cw.get("stage"), dict) else None)
             if sd_stage_meta is None and is_regular_nonsymlink_file(sd / "live_metrics.json"):
                 try:

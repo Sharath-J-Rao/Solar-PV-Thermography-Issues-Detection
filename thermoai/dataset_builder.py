@@ -1,6 +1,6 @@
 """Build a full-taxonomy YOLO-OBB dataset from a georeferenced orthomosaic and issue GeoJSON.
 
-SolarPV version 2.9.63; persistent publication locks and transaction semantics.
+SolarPV version 2.9.67.2; persistent publication locks and transaction semantics.
 """
 from __future__ import annotations
 
@@ -278,7 +278,10 @@ def _build_dataset_from_geojson_impl(
     from .config import canonical_class_taxonomy
 
     try:
-        module_type = normalize_module_type(module_type, allow_mixed=False)
+        if str(module_type or "").strip().casefold() in {"", "auto"}:
+            module_type = next((t for p in reversed(Path(str(tif_path)).parts) for t in [_explicit_folder_technology(p)] if t in {"crystalline_silicon", "thin_film"}), "crystalline_silicon")
+        else:
+            module_type = normalize_module_type(module_type, allow_mixed=False)
     except ValueError as exc:
         raise DatasetBuildError(str(exc)) from exc
     # Technology-inapplicable classes are positively known absent for this
@@ -334,10 +337,11 @@ def _build_dataset_from_geojson_impl(
     # Suspected Crack Module / PID ('potential_induced_degradation') and Coldspot remain separate.
     remap_target_class, remap_source_classes_frozen = resolve_technology_class_consolidation(module_type)
     hotspot_source_classes = set(remap_source_classes_frozen)
+    effective_remap = bool(map_selected_classes_to_hotspot and remap_target_class is not None)
     remap_target_index = name_to_index.get(remap_target_class or "") if remap_target_class else None
-    if map_selected_classes_to_hotspot and (not remap_target_class or remap_target_index is None):
+    if effective_remap and remap_target_index is None:
         raise DatasetBuildError(f"The configured taxonomy does not contain target class {remap_target_class!r}")
-    if map_selected_classes_to_hotspot and remap_target_class in excluded_class_names:
+    if effective_remap and remap_target_class in excluded_class_names:
         raise DatasetBuildError(
             f"Target consolidation class {remap_target_class!r} is excluded for {module_type} modules."
         )
@@ -406,7 +410,7 @@ def _build_dataset_from_geojson_impl(
             source_class_index = name_to_index[class_name]
             mapped_class_name = (
                 str(remap_target_class)
-                if map_selected_classes_to_hotspot and remap_target_class and class_name in hotspot_source_classes
+                if effective_remap and remap_target_class and class_name in hotspot_source_classes
                 else class_name
             )
             mapped_class_index = name_to_index[mapped_class_name]
@@ -847,7 +851,7 @@ def _build_dataset_from_geojson_impl(
         f"path: {json.dumps(dataset_dir.resolve().as_posix(), ensure_ascii=False)}\n"
         f"module_type: {json.dumps(module_type)}\n"
         f"known_absent_classes: {json.dumps(sorted(excluded_class_names))}\n"
-        f"remapped_absent_classes: {json.dumps(sorted(hotspot_source_classes - set(excluded_class_names)) if map_selected_classes_to_hotspot else [])}\n"
+        f"remapped_absent_classes: {json.dumps(sorted(hotspot_source_classes - set(excluded_class_names)) if effective_remap else [])}\n"
         f"train: images\nval: images\nnc: {len(mapping)}\nnames:\n{yaml_names}\n"
         f"solar_pv_gsd: {json.dumps(gsd, allow_nan=False)}\n",
         encoding="utf-8",
@@ -889,9 +893,9 @@ def _build_dataset_from_geojson_impl(
                                   "class_id": int(item["class_id"])}
                                  for item in taxonomy_classes if item["name"] in source_classes_used],
         "hotspot_remap": {
-            "enabled": bool(map_selected_classes_to_hotspot),
-            "target_class": str(remap_target_class) if map_selected_classes_to_hotspot else None,
-            "source_classes": sorted(hotspot_source_classes) if map_selected_classes_to_hotspot else [],
+            "enabled": bool(effective_remap),
+            "target_class": str(remap_target_class) if effective_remap else None,
+            "source_classes": sorted(hotspot_source_classes) if effective_remap else [],
             "coldspot_excluded": True,
             "potential_induced_degradation_excluded": True,
             "feature_mapping": feature_class_mappings,
@@ -950,7 +954,7 @@ def _build_dataset_from_geojson_impl(
         "negative_tiles_written": negative_tiles, "classes": [item["display_name"] for item in taxonomy_classes],
         "classes_used": [item["name"] for item in taxonomy_classes if item["name"] in classes_used],
         "source_classes_used": [item["name"] for item in taxonomy_classes if item["name"] in source_classes_used],
-        "hotspot_remap_enabled": bool(map_selected_classes_to_hotspot),
+        "hotspot_remap_enabled": bool(effective_remap),
         "thermal_contrast_normalization": effective_contrast_method != "none",
         "thermal_contrast_method": effective_contrast_method,
         "thermal_contrast_tables_only": bool(thermal_contrast_tables_only),
@@ -1534,7 +1538,7 @@ def build_datasets_from_folder(source_root: str | Path, out_dir: str | Path, *,
     always takes precedence. A mixed source path is never assigned to training.
     """
     fallback_module_type = None
-    if module_type not in (None, ""):
+    if module_type not in (None, "", "auto", "AUTO"):
         try:
             fallback_module_type = normalize_module_type(module_type, allow_mixed=False)
         except ValueError as exc:

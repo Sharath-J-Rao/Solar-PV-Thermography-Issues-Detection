@@ -228,12 +228,21 @@ class FolderMaskedOBBLoss(v8OBBLoss):
                 "Training batch has no known_classes tensor. Refusing to fall back to ordinary YOLO BCE, "
                 "which would train unknown classes as negatives."
             )
+        if known.ndim != 2 or not bool(known.to(dtype=torch.bool).any(dim=1).all()):
+            raise RuntimeError("Invalid or all-zero known_classes tensor in training batch")
         absent = batch.get("confirmed_absent_classes")
         neg_weights = batch.get("negative_bce_weight")
-        self._active_known_classes = known.to(device=self.device, dtype=torch.bool)
-        self._active_absent_classes = (
-            absent.to(device=self.device, dtype=torch.bool) if isinstance(absent, torch.Tensor) else None
-        )
+        known_bool = known.to(device=self.device, dtype=torch.bool)
+        absent_bool = absent.to(device=self.device, dtype=torch.bool) if isinstance(absent, torch.Tensor) else None
+        b_cls, b_idx = batch.get("cls"), batch.get("batch_idx")
+        if isinstance(b_cls, torch.Tensor) and isinstance(b_idx, torch.Tensor) and b_cls.numel() > 0:
+            bi, ci = b_idx.reshape(-1).long().to(device=self.device), b_cls.reshape(-1).long().to(device=self.device)
+            if bool((ci < 0).any() or (ci >= known_bool.shape[1]).any()) or not bool(known_bool[bi, ci].all()):
+                raise RuntimeError("Positive target class is out of range or marked unknown in batch known_classes mask")
+            if absent_bool is not None and absent_bool.shape == known_bool.shape and bool(absent_bool[bi, ci].any()):
+                raise RuntimeError("Positive target class contradicts confirmed_absent_classes mask")
+        self._active_known_classes = known_bool
+        self._active_absent_classes = absent_bool
         self._active_negative_weights = (
             neg_weights.to(device=self.device, dtype=torch.float32) if isinstance(neg_weights, torch.Tensor) else None
         )
@@ -434,12 +443,11 @@ class FolderMaskYOLODataset(YOLODataset):
                     if 0 <= idx_int < class_count:
                         absent_mask[idx_int] = True
                 absent_by_group[group_id] = absent_mask
-            # Catch stale or contradictory labels before augmentation or GPU loss assignment.
             targets = np.asarray(label.get("cls", []), dtype=np.float64).reshape(-1)
             if not np.isfinite(targets).all() or np.any(targets != np.floor(targets)) or np.any((targets < 0) | (targets >= class_count)):
                 raise RuntimeError(f"Invalid class index in {image_path}")
             indices = targets.astype(np.int64)
-            if not mask[indices].all() or absent_mask[indices].any():
+            if indices.size > 0 and (not mask[indices].all() or absent_mask[indices].any()):
                 raise RuntimeError(f"Positive label contradicts supervision for {image_path}. Re-scan this dataset.")
             label["known_classes"] = mask.copy()
             label["confirmed_absent_classes"] = absent_mask.copy()
@@ -557,6 +565,7 @@ class FolderMaskOBBTrainer(OBBTrainer):
 
     def __init__(self, *args, **kwargs):
         self._step_active_classes: torch.Tensor | None = None
+        self._step_epoch: int | None = None
         super().__init__(*args, **kwargs)
 
     def get_dataloader(self, dataset_path: str, batch_size: int = 16, rank: int = 0, mode: str = "train"):
@@ -591,6 +600,7 @@ class FolderMaskOBBTrainer(OBBTrainer):
     def _build_train_pipeline(self):
         """Discard partial active-class state whenever Ultralytics rebuilds a loader (including OOM retry)."""
         self._step_active_classes = None
+        self._step_epoch = None
         return super()._build_train_pipeline()
 
     def build_dataset(self, img_path: str, mode: str = "train", batch: int | None = None):
@@ -693,28 +703,34 @@ class FolderMaskOBBTrainer(OBBTrainer):
         known = batch.get("known_classes")
         if known is None:
             raise RuntimeError("Training batch has no known_classes tensor")
+        cur_step_ep = int(getattr(self, "epoch", 0) or 0)
+        if self._step_epoch != cur_step_ep:
+            self._step_active_classes = None
+            self._step_epoch = cur_step_ep
         active_this_batch = known.to(dtype=torch.bool).any(dim=0)
         if self._step_active_classes is None:
             self._step_active_classes = active_this_batch.clone()
         else:
-            self._step_active_classes |= active_this_batch
+            self._step_active_classes = self._step_active_classes.to(device=active_this_batch.device) | active_this_batch
         return batch
 
     @staticmethod
     def _snapshot_inactive_rows(model, optimizer, active: torch.Tensor):
         """Snapshot inactive class projection rows and same-shaped optimizer state tensors."""
         snapshots = []
-        inactive = ~active
+        inactive_base = ~active.bool()
         for convolution in _class_output_convolutions(model):
             for parameter in (convolution.weight, convolution.bias):
                 if parameter is None:
                     continue
+                inactive_p = inactive_base.to(device=parameter.device)
                 parameter_state = optimizer.state.get(parameter, {}) if optimizer is not None else {}
                 state_snapshot = {}
                 for state_name, state_value in parameter_state.items():
                     if isinstance(state_value, torch.Tensor) and state_value.shape == parameter.shape:
-                        state_snapshot[state_name] = state_value.detach()[inactive].clone()
-                snapshots.append((parameter, inactive.clone(), parameter.detach()[inactive].clone(), state_snapshot))
+                        inactive_s = inactive_base.to(device=state_value.device)
+                        state_snapshot[state_name] = state_value.detach()[inactive_s].clone()
+                snapshots.append((parameter, inactive_p, parameter.detach()[inactive_p].clone(), state_snapshot))
         return snapshots
 
     @staticmethod
@@ -722,14 +738,16 @@ class FolderMaskOBBTrainer(OBBTrainer):
         """Restore inactive weights, biases and Adam/SGD per-row state after an optimizer step."""
         with torch.no_grad():
             for parameter, inactive, parameter_values, state_snapshot in snapshots:
-                parameter.data[inactive] = parameter_values
+                inactive_p = inactive.to(device=parameter.device)
+                parameter.data[inactive_p] = parameter_values.to(device=parameter.device, dtype=parameter.dtype)
                 parameter_state = optimizer.state.get(parameter, {}) if optimizer is not None else {}
                 for state_name, state_value in parameter_state.items():
                     if isinstance(state_value, torch.Tensor) and state_value.shape == parameter.shape:
+                        inactive_s = inactive.to(device=state_value.device)
                         if state_name in state_snapshot:
-                            state_value[inactive] = state_snapshot[state_name]
+                            state_value[inactive_s] = state_snapshot[state_name].to(device=state_value.device, dtype=state_value.dtype)
                         else:
-                            state_value[inactive] = 0
+                            state_value[inactive_s] = 0
 
     def optimizer_step(self):
         """Protect any class inactive across the entire (possibly accumulated) optimizer step."""
@@ -737,38 +755,40 @@ class FolderMaskOBBTrainer(OBBTrainer):
             raise RuntimeError("No active-class union was accumulated before optimizer_step")
         if self.optimizer is None:
             raise RuntimeError("Optimizer is not initialized before optimizer_step")
-        active = self._step_active_classes.to(device=self.device, dtype=torch.int32)
-        if dist.is_available() and dist.is_initialized():
-            dist.all_reduce(active, op=dist.ReduceOp.MAX)
-        active = active.bool()
-        if self.scaler is not None:
-            self.scaler.unscale_(self.optimizer)
-        if self.device.type == "npu":
-            torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=10.0, foreach=False)
-        else:
-            torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=10.0)
-        snapshots = self._snapshot_inactive_rows(self.model, self.optimizer, active)
-        has_ema = bool(self.ema and getattr(self.ema, "ema", None) is not None)
-        ema_snapshots = self._snapshot_inactive_rows(self.ema.ema, None, active) if has_ema else []
-        if self.scaler is not None:
-            self.scaler.step(self.optimizer)
-            self.scaler.update()
-        else:
-            self.optimizer.step()
-        self._restore_inactive_rows(snapshots, self.optimizer)
-        self.optimizer.zero_grad()
-        if has_ema:
-            self.ema.update(self.model)
-            # EMA averages can otherwise move a class row even when its model row is frozen.
-            self._restore_ema_rows(ema_snapshots)
-        self._step_active_classes = None
+        try:
+            active = self._step_active_classes.to(device=self.device, dtype=torch.int32)
+            if dist.is_available() and dist.is_initialized():
+                dist.all_reduce(active, op=dist.ReduceOp.MAX)
+            active = active.bool()
+            if self.scaler is not None:
+                self.scaler.unscale_(self.optimizer)
+            if self.device.type == "npu":
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=10.0, foreach=False)
+            else:
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=10.0)
+            snapshots = self._snapshot_inactive_rows(self.model, self.optimizer, active)
+            has_ema = bool(self.ema and getattr(self.ema, "ema", None) is not None)
+            ema_snapshots = self._snapshot_inactive_rows(self.ema.ema, None, active) if has_ema else []
+            if self.scaler is not None:
+                self.scaler.step(self.optimizer)
+                self.scaler.update()
+            else:
+                self.optimizer.step()
+            self._restore_inactive_rows(snapshots, self.optimizer)
+            self.optimizer.zero_grad()
+            if has_ema:
+                self.ema.update(self.model)
+                self._restore_ema_rows(ema_snapshots)
+        finally:
+            self._step_active_classes = None
 
     @staticmethod
     def _restore_ema_rows(snapshots):
         """Restore inactive EMA classifier rows so unknown classes do not drift through averaging."""
         with torch.no_grad():
             for parameter, inactive, parameter_values, _ in snapshots:
-                parameter.data[inactive] = parameter_values
+                inactive_p = inactive.to(device=parameter.device)
+                parameter.data[inactive_p] = parameter_values.to(device=parameter.device, dtype=parameter.dtype)
 
 
 def get_folder_supervision_trainer():

@@ -43,10 +43,18 @@ def build_router() -> APIRouter:
         if canonical_name not in class_map.model_index_by_name:
             raise HTTPException(status_code=422, detail=f"Unknown canonical detector class: {class_name}")
         guidance = get_defect_guidance(normalized_type, canonical_name)
-        return guidance or {
+        if guidance:
+            parts = [str(guidance.get(k) or "").strip() for k in ("summary", "description", "field_action", "recommended_action", "note", "message")]
+            merged_txt = " — ".join(p for p in parts if p)
+            if merged_txt and "guidance" not in guidance:
+                guidance = {**guidance, "guidance": merged_txt}
+            return guidance
+        msg = "No technology-specific field guidance is defined for this class."
+        return {
             "available": False, "module_type": normalized_type,
             "class_name": canonical_name,
-            "message": "No technology-specific field guidance is defined for this class.",
+            "message": msg,
+            "guidance": msg,
         }
 
     return router

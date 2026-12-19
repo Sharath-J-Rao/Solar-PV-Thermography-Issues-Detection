@@ -11,7 +11,7 @@
     <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32' fill='none'%3E%3Crect x='1.25' y='1.25' width='29.5' height='29.5' rx='7.5' fill='%23091220' stroke='%2322d3ee' stroke-width='1.8'/%3E%3Crect x='7.5' y='18' width='4.2' height='6.2' rx='1.2' fill='%230284c7'/%3E%3Crect x='13.9' y='13.5' width='4.2' height='10.7' rx='1.2' fill='%2338bdf8'/%3E%3Crect x='20.3' y='9' width='4.2' height='15.2' rx='1.2' fill='%23f59e0b'/%3E%3Cpath d='M22.4 4.2L23.05 5.95L24.8 6.6L23.05 7.25L22.4 9L21.75 7.25L20 6.6L21.75 5.95L22.4 4.2Z' fill='%23fef08a'/%3E%3C/svg%3E">
     <link rel="preconnect" href="https://fonts.googleapis.com/">
     <link rel="preconnect" href="https://fonts.gstatic.com/" crossorigin="">
-    <script id="solarpv-runtime-config">window.__SOLARPV_CONFIG__ = {"aiCopilotEnabled": true, "appVersion": "2.9.63"};</script>
+    <script id="solarpv-runtime-config">window.__SOLARPV_CONFIG__ = {"aiCopilotEnabled": true, "appVersion": "2.9.67.2"};</script>
     <script>
       try {
         var raw = localStorage.getItem('tpai.theme');
@@ -13089,9 +13089,9 @@ var ZoomOut = createLucideIcon("zoom-out", [
 // src/lib/api.ts
 var import_client = require_client();
 var STORAGE_PREFIX = "tpai.";
-var RUNTIME_CFG = (typeof window !== "undefined" && window.__SOLARPV_CONFIG__) ? window.__SOLARPV_CONFIG__ : { aiCopilotEnabled: true, appVersion: "2.9.63" };
+var RUNTIME_CFG = (typeof window !== "undefined" && window.__SOLARPV_CONFIG__) ? window.__SOLARPV_CONFIG__ : { aiCopilotEnabled: true, appVersion: "2.9.67.2" };
 var AI_COPILOT_ENABLED = RUNTIME_CFG.aiCopilotEnabled !== false;
-var APP_VERSION_LABEL = `v${RUNTIME_CFG.appVersion || "2.9.63"}`;
+var APP_VERSION_LABEL = `v${RUNTIME_CFG.appVersion || "2.9.67.2"}`;
 var UI_STATE_CACHE = {};
 var _uiStateTimer = null;
 
@@ -13123,23 +13123,15 @@ function loadLocal(key, fallback) {
 	}
 }
 
-// Preserve existing plain strings and distinguish structured state from free text.
-const statePrefix = "@solarpv-json:";
-function encodeState(value) {
-    return typeof value === "string" && !value.startsWith(statePrefix) ? value : statePrefix + JSON.stringify(value);
-}
-function decodeState(value) {
-    if (typeof value !== "string" || !value.startsWith(statePrefix)) return value;
-    try { return JSON.parse(value.slice(statePrefix.length)); } catch { return value; }
-}
+const _STATE_JSON_PREFIX = "@solarpv-json:";
+function encodeUiStateValue(v) { return (typeof v === "string" && !v.startsWith(_STATE_JSON_PREFIX)) ? v : (_STATE_JSON_PREFIX + JSON.stringify(v)); }
+function decodeUiStateValue(v) { if (typeof v !== "string" || !v.startsWith(_STATE_JSON_PREFIX)) return v; try { return JSON.parse(v.slice(_STATE_JSON_PREFIX.length)); } catch { return v; } }
 function scheduleServerUiStateSync() {
 	if (_uiStateTimer) clearTimeout(_uiStateTimer);
 	_uiStateTimer = setTimeout(() => {
 		_uiStateTimer = null;
 		const snapshot = {};
-		for (const [k, v] of Object.entries(UI_STATE_CACHE)) {
-			if (k !== "hosted_token") snapshot[k] = encodeState(v);
-		}
+		for (const [k, v] of Object.entries(UI_STATE_CACHE)) { if (k !== "hosted_token") snapshot[k] = encodeUiStateValue(v); }
 		put("/api/v1/ui-state", { values: snapshot }).catch(() => {});
 	}, 900);
 }
@@ -13156,7 +13148,7 @@ if (typeof window !== "undefined") {
 			if (navigator.sendBeacon && !getAuthToken()) {
 				const snapshot = {};
 				for (const [k, v] of Object.entries(UI_STATE_CACHE)) {
-					if (k !== "hosted_token") snapshot[k] = encodeState(v);
+					if (k !== "hosted_token") snapshot[k] = encodeUiStateValue(v);
 				}
 				const body = new Blob([JSON.stringify({ values: snapshot })], { type: "application/json" });
 				navigator.sendBeacon('/api/v1/ui-state', body);
@@ -13431,6 +13423,60 @@ function inferDefaultBrowseFolder(title = "", explicitKey = "") {
 	return String(p.DetectInputFolder || p.TrainingInputFolder || p.ExportDatasetFolder || "");
 }
 
+
+function subscribeJobLifecycle(jobId, onUpdate) {
+	if (!jobId || typeof onUpdate !== "function") return () => {};
+	let closed = false;
+	let es = null;
+	let pollTimer = null;
+	const isTerminal = (st) => ["completed", "failed", "cancelled", "interrupted"].includes(String(st || "").toLowerCase());
+	const stopAll = () => {
+		closed = true;
+		if (es) { try { es.close(); } catch {} es = null; }
+		if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+	};
+	const startPolling = () => {
+		if (closed || pollTimer) return;
+		const tick = async () => {
+			if (closed) return;
+			try {
+				const st = await api(`/api/v1/jobs/${encodeURIComponent(jobId)}/status`);
+				if (closed || !st) return;
+				onUpdate(st);
+				if (isTerminal(st.status)) stopAll();
+			} catch {}
+		};
+		void tick();
+		pollTimer = setInterval(tick, 1500);
+	};
+	if (typeof EventSource !== "undefined" && !getAuthToken()) {
+		try {
+			es = new EventSource(`/api/v1/jobs/${encodeURIComponent(jobId)}/events/stream`);
+			const handleEvt = (ev) => {
+				if (closed || !ev?.data) return;
+				try {
+					const payload = JSON.parse(ev.data);
+					const doc = payload?.job || payload;
+					onUpdate(doc);
+					if (isTerminal(doc?.status)) stopAll();
+				} catch {}
+			};
+			es.addEventListener("snapshot", handleEvt);
+			es.addEventListener("job", handleEvt);
+			es.onmessage = handleEvt;
+			es.onerror = () => {
+				if (es) { try { es.close(); } catch {} es = null; }
+				startPolling();
+			};
+		} catch {
+			startPolling();
+		}
+	} else {
+		startPolling();
+	}
+	return stopAll;
+}
+
 async function browseServerPath(kind, title, initialDir = "", fallbackKey = "") {
 	const seededDir = (initialDir && String(initialDir).trim()) ? String(initialDir).trim() : inferDefaultBrowseFolder(title, fallbackKey);
 	const res = await post("/api/v1/browse", {
@@ -13505,6 +13551,7 @@ function normalizeDetectionRecord(raw, classes = []) {
 		min_temp: (!uncal && rawTMin !== null && rawTMin !== void 0) ? Number(Number(rawTMin).toFixed(2)) : null,
 		delta_t: (!uncal && rawDelta !== null && rawDelta !== void 0) ? Number(Number(rawDelta).toFixed(2)) : null,
 		missed_diagnosis: raw.missed_diagnosis || meas.missed_diagnosis || null,
+		raw_image_check: raw.raw_image_check || meas.raw_image_check || null,
 		raw_images: rawImages
 	};
 }
@@ -13597,6 +13644,44 @@ function normalizeClassList(raw) {
 		});
 	}).filter((c) => c !== null).sort((a, b) => a.id - b.id);
 }
+
+const POLY_REMAP_NAMES = new Set([
+	"suspected_soiling","dirt","vegetation","single_cell_hotspot","multicell_hotspot",
+	"shadow","suspected_hotspot","cracked_modules","shade_induced_module_short_circuit","junction_box_hot"
+]);
+const THIN_FILM_REMAP_NAMES = new Set([
+	"vegetation","dirt","shadow","cracked_modules","suspected_hotspot",
+	"full_interior_cell_hot","partial_interior_cell_hot","full_edge_cell_hot","partial_edge_cell_hot"
+]);
+const ALL_STAGE1_REMAPPED_NAMES = new Set([...POLY_REMAP_NAMES, ...THIN_FILM_REMAP_NAMES]);
+const POLY_EXCLUDED_NAMES = new Set([
+	"cell_failure","full_interior_cell_hot","partial_interior_cell_hot","full_edge_cell_hot","partial_edge_cell_hot"
+]);
+const THIN_FILM_EXCLUDED_NAMES = new Set([
+	"hotspot","diode_failure","suspected_soiling","shade_induced_module_short_circuit",
+	"substring_short_circuit","single_cell_hotspot","multicell_hotspot","junction_box_hot"
+]);
+
+function filterStage1Classes(list, tech = "all", includeStage2Rgb = false) {
+	if (!Array.isArray(list)) return [];
+	const normTech = String(tech || "all").toLowerCase();
+	return list.filter((c) => {
+		const nm = String(c?.name || "").toLowerCase();
+		if (normTech === "crystalline_silicon" || normTech === "poly") {
+			if (POLY_EXCLUDED_NAMES.has(nm)) return false;
+			if (!includeStage2Rgb && POLY_REMAP_NAMES.has(nm)) return false;
+			return true;
+		}
+		if (normTech === "thin_film") {
+			if (THIN_FILM_EXCLUDED_NAMES.has(nm)) return false;
+			if (!includeStage2Rgb && THIN_FILM_REMAP_NAMES.has(nm)) return false;
+			return true;
+		}
+		if (!includeStage2Rgb && ALL_STAGE1_REMAPPED_NAMES.has(nm)) return false;
+		return true;
+	});
+}
+
 function getOrderedDetectionClasses(list) {
 	if (!list.length) return [];
 	const lc = (v) => String(v || "").toLowerCase();
@@ -14180,7 +14265,16 @@ function Kbd({ children }) {
 	});
 }
 // src/components/AiVlmSidebar.tsx
-function AiVlmSidebar({ open, onClose, activeTab, onNavigate, selectedBox, activeJobId, notify }) {
+function AiVlmSidebar({ open, onClose, activeTab, onNavigate, selectedBox, activeJobId, pastedAttachment, onClearPastedAttachment, notify }) {
+	const [vlmAtts, setVlmAtts] = import_react.useState([]);
+	const vlmFileRef = import_react.useRef(null);
+	import_react.useEffect(() => {
+		if (pastedAttachment?.id) {
+			setMode("vlm");
+			setVlmAtts((prev) => prev.some((x) => x.id === pastedAttachment.id) ? prev : [...prev, pastedAttachment]);
+			onClearPastedAttachment?.();
+		}
+	}, [pastedAttachment?.id]);
 	const [mode, setMode] = import_react.useState("vlm");
 	const [connStatus, setConnStatus] = import_react.useState(null);
 	const [testing, setTesting] = import_react.useState(false);
@@ -14273,7 +14367,7 @@ function AiVlmSidebar({ open, onClose, activeTab, onNavigate, selectedBox, activ
 				focused_detection_id: selectedBox?.id || null,
 				mode: "review",
 				image_data_urls: [],
-				attachment_ids: []
+				attachment_ids: sentAttIds
 			});
 			setVlmMsgs((prev) => [...prev, {
 				id: `a-${Date.now()}`,
@@ -14380,6 +14474,62 @@ function AiVlmSidebar({ open, onClose, activeTab, onNavigate, selectedBox, activ
 								onClick: () => void testConnection(),
 								disabled: testing,
 								children: testing ? "…" : "Test"
+							}),
+							mode === "vlm" && /* @__PURE__ */ import_jsx_runtime.jsx(Button, {
+								variant: "outline",
+								size: "xs",
+								disabled: vlmBusy || !selectedBox,
+								title: "Qwen3-VL direct bbox_2d [0-1000] localization to tighten YOLO OBB box",
+								onClick: async () => {
+									if (!selectedBox || vlmBusy) return;
+									setVlmBusy(true);
+									try {
+										const res = await post("/api/v1/vlm/chat", {
+											conversation_id: ensureUuid("vlm.sidebarConvId"),
+											message: "",
+											job_id: activeJobId || null,
+											focused_detection_id: selectedBox.id,
+											mode: "refine_bbox"
+										});
+										setVlmMsgs((prev) => [...prev, { id: `bb-${Date.now()}`, role: "assistant", content: res?.reply || "Generated bbox_2d proposal.", pending: res?.pending_actions || [], timestamp: (new Date()).toLocaleTimeString() }]);
+									} catch (e) {
+										notify(e.message || "bbox_2d refinement failed.", "err");
+									} finally {
+										setVlmBusy(false);
+									}
+								},
+								children: "Tighten bbox_2d"
+							}),
+							mode === "vlm" && /* @__PURE__ */ import_jsx_runtime.jsx(Button, {
+								variant: "outline",
+								size: "xs",
+								disabled: vlmBusy || !activeJobId,
+								title: "Benchmark Qwen3-VL-8B-Instruct vs Qwen3-VL-32B-Instruct",
+								onClick: async () => {
+									setVlmBusy(true);
+									try {
+										const cmp = await post("/api/v1/vlm/compare", { job_id: activeJobId, focused_detection_id: selectedBox?.id || null, sample_limit: selectedBox ? 1 : 3 });
+										const ma = cmp.model_a || {}, mb = cmp.model_b || {};
+										const lines = [
+											`A/B Benchmark (${cmp.crop_count} crop(s), agreement ${cmp.inter_model_agreement_count}/${cmp.crop_count}):`,
+											`• ${ma.model}: avg ${ma.avg_latency_ms ?? "—"} ms · bbox_2d ${(Number(ma.bbox_2d_emission_rate || 0)*100).toFixed(0)}% · QA ${ma.human_qa_agreement}`,
+											`• ${mb.model}: avg ${mb.avg_latency_ms ?? "—"} ms · bbox_2d ${(Number(mb.bbox_2d_emission_rate || 0)*100).toFixed(0)}% · QA ${mb.human_qa_agreement}`
+										];
+										setVlmMsgs((prev) => [...prev, { id: `cmp-${Date.now()}`, role: "assistant", content: lines.join("\n"), timestamp: (new Date()).toLocaleTimeString() }]);
+									} catch (e) {
+										notify(e.message || "VLM 8B vs 32B comparison failed.", "err");
+									} finally {
+										setVlmBusy(false);
+									}
+								},
+								children: "8B vs 32B"
+							}),
+							/* @__PURE__ */ import_jsx_runtime.jsx(Button, {
+								variant: "ghost",
+								size: "xs",
+								title: "Download full VLM / Co-Pilot transcript & JSON decisions",
+								onClick: () => downloadText(`${mode}_transcript_${Date.now()}.json`, JSON.stringify(mode === "vlm" ? vlmMsgs : copilotMsgs, null, 2), "application/json"),
+								children: "Export Log"
 							}),
 							/* @__PURE__ */ import_jsx_runtime.jsx(Button, {
 								variant: "ghost",
@@ -15892,6 +16042,13 @@ function parseYoloObb(text, imgW, imgH, classNames = []) {
 			[nums[5] * imgW, nums[6] * imgH],
 			[nums[7] * imgW, nums[8] * imgH]
 		];
+		const ccw = (A, B, C) => (C[1] - A[1]) * (B[0] - A[0]) - (B[1] - A[1]) * (C[0] - A[0]);
+		const segCross = (A, B, C, D) => (ccw(A, C, D) * ccw(B, C, D) < -1e-9) && (ccw(A, B, C) * ccw(A, B, D) < -1e-9);
+		const area2 = Math.abs((pts[0][0]*pts[1][1] - pts[1][0]*pts[0][1]) + (pts[1][0]*pts[2][1] - pts[2][0]*pts[1][1]) + (pts[2][0]*pts[3][1] - pts[3][0]*pts[2][1]) + (pts[3][0]*pts[0][1] - pts[0][0]*pts[3][1]));
+		if (segCross(pts[0], pts[1], pts[2], pts[3]) || segCross(pts[1], pts[2], pts[3], pts[0]) || area2 <= 1e-4) {
+			errors.push(`Line ${idx + 1}: self-intersecting polygon corners or zero-area OBB`);
+			return;
+		}
 		boxes.push({
 			id: `yolo-${idx}-${Date.now()}`,
 			class_id: classId,
@@ -16831,7 +16988,7 @@ function MakeDatasetView({ notify }) {
 	const [geojsonPath, setGeojsonPath] = import_react.useState("");
 	const [sourceRoot, setSourceRoot] = import_react.useState(() => String(SERVER_SETTINGS_CACHE?.PATHS?.DetectInputFolder || ""));
 	const [outDir, setOutDir] = import_react.useState(() => String(SERVER_SETTINGS_CACHE?.PATHS?.ExportDatasetFolder || SERVER_SETTINGS_CACHE?.PATHS?.TrainingInputFolder || ""));
-	const [moduleType, setModuleType] = import_react.useState("auto");
+	const [moduleType, setModuleType] = import_react.useState("crystalline_silicon");
 	const [geojsonCrs, setGeojsonCrs] = import_react.useState("");
 	const [tileProfile, setTileProfile] = import_react.useState(() => String(SERVER_SETTINGS_CACHE?.GENERAL?.TileProfile || "1024x1024"));
 	const [overlap, setOverlap] = import_react.useState(() => String(SERVER_SETTINGS_CACHE?.GENERAL?.TileOverlapPct ?? "20"));
@@ -16880,7 +17037,7 @@ function MakeDatasetView({ notify }) {
 			thermal_contrast_normalization: contrastMethod !== "none",
 			thermal_contrast_method: contrastMethod,
 			thermal_contrast_tables_only: tablesOnly,
-			module_type: moduleType
+			module_type: moduleType === "auto" ? null : moduleType
 		} : {
 			tif_path: tifPath.trim(),
 			geojson_path: geojsonPath.trim(),
@@ -16894,7 +17051,7 @@ function MakeDatasetView({ notify }) {
 			thermal_contrast_normalization: contrastMethod !== "none",
 			thermal_contrast_method: contrastMethod,
 			thermal_contrast_tables_only: tablesOnly,
-			module_type: moduleType
+			module_type: moduleType === "auto" ? ((/thin[_-]?film|cdte|first[_-]?solar/i).test(tifPath) ? "thin_film" : "crystalline_silicon") : moduleType
 		};
 		setBusy(true);
 		setResult(null);
@@ -16907,14 +17064,18 @@ function MakeDatasetView({ notify }) {
 			if (jid) {
 				subscribeJobLifecycle(jid, (st) => {
 					setResult(JSON.stringify(st, null, 2));
-					if (st?.status === "completed") notify("Make Dataset job completed.", "ok");
-					else if (st?.status === "failed") notify(st?.error?.message || "Make Dataset job failed.", "err");
+					if (["completed", "failed", "cancelled", "interrupted"].includes(String(st?.status || "").toLowerCase())) {
+						setBusy(false);
+						if (st?.status === "completed") notify("Make Dataset job completed.", "ok");
+						else if (st?.status === "failed") notify(st?.error?.message || st?.message || "Make Dataset job failed.", "err");
+					}
 				});
+			} else {
+				setBusy(false);
 			}
 		} catch (err) {
-			notify(err instanceof Error ? err.message : "Dataset build failed.", "err");
-		} finally {
 			setBusy(false);
+			notify(err instanceof Error ? err.message : "Dataset build failed.", "err");
 		}
 	}
 	async function handleCancel() {
@@ -17254,6 +17415,23 @@ function MakeDatasetView({ notify }) {
 				}),
 				result && import_jsx_runtime.jsx(Panel, {
 					title: "Build Output",
+					actions: import_jsx_runtime.jsxs("div", {
+						className: "flex flex-wrap gap-2",
+						children: [
+							jobId && import_jsx_runtime.jsxs(Button, {
+								variant: "outline",
+								size: "xs",
+								onClick: () => void downloadUrl(`/api/v1/jobs/${encodeURIComponent(jobId)}/log`, `dataset_job_${jobId.slice(0, 8)}.log`).catch((e) => notify(e.message, "warn")),
+								children: [import_jsx_runtime.jsx(Download, { className: "h-3.5 w-3.5" }), "Download Job Log"]
+							}),
+							outDir.trim() && import_jsx_runtime.jsxs(Button, {
+								variant: "primary",
+								size: "xs",
+								onClick: () => void downloadUrl(`/api/v1/dataset/export-zip?${qs({ path: outDir.trim() })}`, "solarpv_dataset.zip").catch((e) => notify(e.message, "warn")),
+								children: [import_jsx_runtime.jsx(Download, { className: "h-3.5 w-3.5" }), "Download Dataset ZIP"]
+							})
+						]
+					}),
 					bodyClassName: "p-0",
 					children: import_jsx_runtime.jsx("pre", {
 						className: "max-h-72 overflow-auto p-4 font-mono text-xs text-[var(--text-secondary)]",
@@ -18064,7 +18242,7 @@ function DetectPage({ subTab, onSubTabChange, classes, notify, confirmAction, ba
 						module_type: pair.module_type || batchModuleType || moduleType || "crystalline_silicon",
 						asset_path: pair.tif_path,
 						reflectance_map_path: pair.reflectance_map_path || null,
-						weights_path: weightsPath.trim() || null,
+						weights_path: weightsPath.trim() || savedModels[0]?.path || null,
 						conf: confThresh,
 						iou: nmsIou,
 						consolidate_technology_classes: consolidateTech,
@@ -18082,9 +18260,18 @@ function DetectPage({ subTab, onSubTabChange, classes, notify, confirmAction, ba
 					if (!jid) throw new Error("Server did not return a job_id.");
 					setActiveJobId(jid);
 					let finished = null;
+					let pollErrs = 0;
 					while (true) {
 						await new Promise((r) => setTimeout(r, 900));
-						const poll = await api(`/api/v1/detect/${encodeURIComponent(jid)}/status`);
+						let poll = null;
+						try {
+							poll = await api(`/api/v1/detect/${encodeURIComponent(jid)}/status`);
+							pollErrs = 0;
+						} catch (pe) {
+							pollErrs += 1;
+							if (pollErrs >= 3) throw pe;
+							continue;
+						}
 						const pr = poll?.progress || {};
 						const msg = `${pr.message || poll?.message || poll?.phase || "Running"}${pr.tile_total ? ` · tile ${pr.tile_current || 0}/${pr.tile_total}` : ""}`;
 						setBatchStatus(`${prefix}${msg}`);
@@ -18105,6 +18292,9 @@ function DetectPage({ subTab, onSubTabChange, classes, notify, confirmAction, ba
 					}
 					if (!finished || finished.status !== "completed") throw new Error(finished?.error?.message || `Job ended with status ${finished?.status || "stopped"}`);
 					const summary = await api(`/api/v1/detect/${encodeURIComponent(jid)}/summary`);
+					if (summary?.result?.partial_error || Number(summary?.result?.failed_asset_count || 0) > 0) {
+						throw new Error("Incomplete inference coverage (partial_error); skipped GeoJSON missed-issue feedback to protect training data.");
+					}
 					const detCount = Number(summary?.result?.detection_count || 0);
 					let matchedCount = 0;
 					let missedAdded = 0;
@@ -19601,11 +19791,15 @@ function ReviewPage({ subTab, onSubTabChange, classes, notify, confirmAction, ba
 	const [vectorTool, setVectorTool] = import_react.useState("select");
 	const [vertexSnap, setVertexSnap] = import_react.useState(true);
 	const [negCategory, setNegCategory] = import_react.useState("normal_pv");
-	const orderedClasses = import_react.useMemo(() => getOrderedDetectionClasses(classes), [classes]);
-	const [activeClassId, setActiveClassId] = import_react.useState(classes[0]?.id ?? 0);
+	const [showStage2RgbClasses, setShowStage2RgbClasses] = import_react.useState(false);
+	const orderedClasses = import_react.useMemo(
+		() => getOrderedDetectionClasses(filterStage1Classes(classes, moduleType || "all", showStage2RgbClasses)),
+		[classes, moduleType, showStage2RgbClasses]
+	);
+	const [activeClassId, setActiveClassId] = import_react.useState(() => orderedClasses[0]?.id ?? classes[0]?.id ?? 1);
 	import_react.useEffect(() => {
-		if (classes.length > 0 && !classes.some((c) => c.id === activeClassId)) setActiveClassId(classes[0].id);
-	}, [classes, activeClassId]);
+		if (orderedClasses.length > 0 && !orderedClasses.some((c) => c.id === activeClassId)) setActiveClassId(orderedClasses[0].id);
+	}, [orderedClasses, activeClassId]);
 	const [showRejected, setShowRejected] = import_react.useState(true);
 	const [showNames, setShowNames] = import_react.useState(true);
 	const [enhanceContrast, setEnhanceContrast] = import_react.useState(false);
@@ -19647,7 +19841,7 @@ function ReviewPage({ subTab, onSubTabChange, classes, notify, confirmAction, ba
 			class_name: selectedBox.class_name,
 			module_type: moduleType
 		})}`).then((res) => {
-			if (res?.guidance) setDefectGuidance(res.guidance);
+			const gTxt = res?.guidance || res?.summary || res?.description || res?.message; if (gTxt) setDefectGuidance(String(gTxt));
 		}).catch(() => {});
 	}, [
 		selectedBox?.id,
@@ -19702,6 +19896,49 @@ function ReviewPage({ subTab, onSubTabChange, classes, notify, confirmAction, ba
 		const idx = filteredDetections.findIndex((d) => d.id === selectedId);
 		const nextIdx = idx === -1 ? 0 : (idx + dir + filteredDetections.length) % filteredDetections.length;
 		setSelectedId(filteredDetections[nextIdx].id);
+	}
+	async function applyBatchActionToMultiSelected(actionKind) {
+		const targetIds = multiSelectedIds.length > 0 ? multiSelectedIds : (selectedId ? [selectedId] : []);
+		if (!targetIds.length) {
+			notify("Press S to select all visible detections (or Ctrl+Click boxes) first.", "warn");
+			return;
+		}
+		pushUndo(detections);
+		if (actionKind === "confirm" || actionKind === "reject") {
+			const st = actionKind === "confirm" ? "confirmed" : "rejected";
+			const excl = actionKind === "reject";
+			setDetections((prev) => prev.map((d) => targetIds.includes(d.id) ? { ...d, review_status: st, excluded: excl } : d));
+			if (backendOnline && activeJobId) {
+				await Promise.all(targetIds.slice(0, 250).map((did) => Promise.all([
+					post(`/api/v1/detections/${encodeURIComponent(did)}/review`, { status: st, notes: "" }).catch(() => {}),
+					excl ? post(`/api/v1/detections/${encodeURIComponent(did)}/exclude`, { excluded: true }).catch(() => {}) : Promise.resolve()
+				])));
+			}
+			notify(`${actionKind === "confirm" ? "Confirmed" : "Rejected & excluded"} ${targetIds.length} selected detection(s).`, "ok");
+		} else if (actionKind === "reclassify") {
+			const cls = classes.find((c) => c.id === activeClassId);
+			if (!cls) return;
+			setDetections((prev) => prev.map((d) => targetIds.includes(d.id) ? { ...d, class_id: cls.id, class_name: cls.name } : d));
+			setDirtyCount((c) => c + targetIds.length);
+			notify(`Reclassified ${targetIds.length} selected detection(s) to ${cls.name} (click Save All to persist).`, "ok");
+		}
+	}
+	function toggleSelectAllVisibleQgis() {
+		const visIds = filteredDetections.map((d) => d.id);
+		if (!visIds.length) {
+			notify("No visible detections match the active filter.", "info");
+			return;
+		}
+		setVectorTool("select");
+		const allAlready = visIds.every((id) => multiSelectedIds.includes(id));
+		if (allAlready) {
+			setMultiSelectedIds([]);
+			notify("Cleared multi-selection.", "info");
+		} else {
+			setMultiSelectedIds(visIds);
+			setSelectedId(visIds[0]);
+			notify(`Selected all ${visIds.length} visible detection(s) (QGIS shortcut S · Esc to clear).`, "ok");
+		}
 	}
 	function mergeSelected() {
 		if (multiSelectedIds.length < 2) {
@@ -19830,7 +20067,12 @@ function ReviewPage({ subTab, onSubTabChange, classes, notify, confirmAction, ba
 	}
 	function exportReview(format) {
 		if (format === "json") downloadText("detections-review.json", JSON.stringify(detections, null, 2), "application/json");
-		else downloadText("detections-review.csv", ["id,class_name,status,confidence,source,delta_t,module_id,notes", ...detections.map((d) => `"${d.id}","${d.class_name}","${d.review_status || "needs_review"}",${d.confidence ?? ""},"${d.source || "model"}",${d.delta_t ?? ""},"${d.module_id || ""}","${(d.notes || "").replace(/"/g, "\"\"")}"`)].join("\n"), "text/csv");
+		else downloadText("detections-review.csv", ["id,class_name,status,confidence,source,max_temp,min_temp,delta_t,module_id,missed_reason_code,missed_reason,raw_present_in_images,notes", ...detections.map((d) => {
+			const md = d.missed_diagnosis || {};
+			const rc = d.raw_image_check || {};
+			const escCsv = (v) => `"${String(v ?? "").replace(/"/g, "\"\"")}"`;
+			return [escCsv(d.id), escCsv(d.class_name), escCsv(d.review_status || "needs_review"), d.confidence ?? "", escCsv(d.source || "model"), d.max_temp ?? "", d.min_temp ?? "", d.delta_t ?? "", escCsv(d.module_id || ""), escCsv(md.reason_code || ""), escCsv(md.reason_summary || md.summary || ""), rc.present_in_raw_images ?? "", escCsv(d.notes || "")].join(",");
+		})].join("\n"), "text/csv");
 		notify(`Exported ${format.toUpperCase()}.`, "ok");
 	}
 	async function buildExportAssetsPayload() {
@@ -20041,6 +20283,15 @@ function ReviewPage({ subTab, onSubTabChange, classes, notify, confirmAction, ba
 					points: rotateQuad(d.points, 1)
 				} : d));
 				setDirtyCount((c) => c + 1);
+			} else if ((e.key === "s" || e.key === "S") && !e.ctrlKey && !e.metaKey && !e.altKey) {
+				e.preventDefault();
+				toggleSelectAllVisibleQgis();
+			} else if ((e.key === "a" || e.key === "A") && (e.ctrlKey || e.metaKey) && !e.altKey) {
+				e.preventDefault();
+				toggleSelectAllVisibleQgis();
+			} else if (e.key === "Escape" && multiSelectedIds.length > 0) {
+				e.preventDefault();
+				setMultiSelectedIds([]);
 			} else if (e.key === " " && selectedId) {
 				e.preventDefault();
 				updateBoxStatus("confirmed", true);
@@ -20756,9 +21007,27 @@ function ReviewPage({ subTab, onSubTabChange, classes, notify, confirmAction, ba
 										children: [/* @__PURE__ */ import_jsx_runtime.jsxs("div", {
 											className: "space-y-3 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)]/40 p-3",
 											children: [
-												/* @__PURE__ */ import_jsx_runtime.jsx("div", {
-													className: "text-[11px] font-semibold uppercase tracking-wider text-[var(--accent)]",
-													children: "Selected Issue Inspector"
+												import_jsx_runtime.jsxs("div", {
+													className: "flex items-center justify-between gap-2",
+													children: [
+														import_jsx_runtime.jsx("span", {
+															className: "text-[11px] font-semibold uppercase tracking-wider text-[var(--accent)]",
+															children: "Selected Issue Inspector"
+														}),
+														import_jsx_runtime.jsxs("label", {
+															className: "inline-flex items-center gap-1 text-[10px] text-[var(--text-muted)] cursor-pointer",
+															title: "Show Stage-2 visual classes (Dirt, Vegetation, Shadow, Soiling, Cracks) for manual RGB reclassification",
+															children: [
+																import_jsx_runtime.jsx("input", {
+																	type: "checkbox",
+																	checked: showStage2RgbClasses,
+																	onChange: (e) => setShowStage2RgbClasses(e.target.checked),
+																	className: "h-3 w-3 accent-cyan-600"
+																}),
+																"+ RGB classes"
+															]
+														})
+													]
 												}),
 												/* @__PURE__ */ import_jsx_runtime.jsx(Input, {
 													readOnly: true,
@@ -20863,6 +21132,10 @@ function ReviewPage({ subTab, onSubTabChange, classes, notify, confirmAction, ba
 																polygon: selectedBox.points
 															}).then((r) => notify(r?.verdict_summary || `Checked ${r?.checked_frame_count ?? 0} raw frame(s).`, "ok")).catch((e) => notify(e.message, "warn")),
 															children: "Check Issue in Covering Raw Frames"
+														}),
+														defectGuidance && import_jsx_runtime.jsx("div", {
+															className: "rounded border border-[var(--border-hairline)] bg-[var(--surface-primary)] px-2 py-1.5 text-[11px] leading-relaxed text-[var(--text-muted)]",
+															children: defectGuidance
 														})
 													]
 												}),
@@ -21492,7 +21765,39 @@ function ReviewPage({ subTab, onSubTabChange, classes, notify, confirmAction, ba
 										variant: "outline",
 										size: "md",
 										onClick: () => exportReview("json"),
-										children: [/* @__PURE__ */ import_jsx_runtime.jsx(Download, { className: "h-4 w-4" }), " Export JSON Report"]
+										children: [/* @__PURE__ */ import_jsx_runtime.jsx(Download, { className: "h-4 w-4" }),
+									/* @__PURE__ */ import_jsx_runtime.jsx(Button, {
+										variant: multiSelectedIds.length > 0 ? "primary" : "outline",
+										size: "xs",
+										title: "QGIS Shortcut S (or Ctrl+A): Select / Deselect all visible detections",
+										onClick: () => toggleSelectAllVisibleQgis(),
+										children: multiSelectedIds.length > 0 ? `Selected (${multiSelectedIds.length}) [S]` : "Select All [S]"
+									}),
+									multiSelectedIds.length > 0 && /* @__PURE__ */ import_jsx_runtime.jsx(Button, {
+										variant: "default",
+										size: "xs",
+										onClick: () => void applyBatchActionToMultiSelected("confirm"),
+										children: `Confirm (${multiSelectedIds.length})`
+									}),
+									multiSelectedIds.length > 0 && /* @__PURE__ */ import_jsx_runtime.jsx(Button, {
+										variant: "danger",
+										size: "xs",
+										onClick: () => void applyBatchActionToMultiSelected("reject"),
+										children: `Reject (${multiSelectedIds.length})`
+									}),
+									multiSelectedIds.length > 0 && /* @__PURE__ */ import_jsx_runtime.jsx(Button, {
+										variant: "outline",
+										size: "xs",
+										onClick: () => void applyBatchActionToMultiSelected("reclassify"),
+										children: "Set Active Class"
+									}),
+									activeJobId && /* @__PURE__ */ import_jsx_runtime.jsx(Button, {
+										variant: "outline",
+										size: "xs",
+										title: "Download execution & diagnostic log for this detection job",
+										onClick: () => void downloadUrl(`/api/v1/jobs/${encodeURIComponent(activeJobId)}/log`, `detect_job_${activeJobId.slice(0, 8)}.log`).catch((e) => notify(e.message, "warn")),
+										children: "Job Log"
+									}), " Export JSON Report"]
 									})
 								]
 							})
@@ -21734,6 +22039,26 @@ function SchemaSettingsView({ filter, backendOnline, notify, onNavigate }) {
 						className: "flex flex-wrap items-center gap-2",
 						children: [
 							filter === "detection_ai" && AI_COPILOT_ENABLED && h(Button, { variant: "outline", size: "xs", onClick: () => void testAiOrVlm("copilot"), children: "Test AI Co-Pilot" }),
+							filter === "detection_ai" && h(Button, {
+								variant: "primary",
+								size: "xs",
+								onClick: () => {
+									put("/api/v1/settings", { values: { VLM: { Provider: "local", Model: "qwen3-vl:8b-instruct", CompareModel: "qwen3-vl:32b-instruct", BaseUrl: "http://127.0.0.1:11434/v1", EnableBBox2D: true, DynamicResolution: true, MaxPixels: 1048576 } } })
+										.then((u) => { if (u) { setValues(u); publishServerSettings(u); } notify("Configured 24GB GPU Sweet Spot: qwen3-vl:8b-instruct (primary, ~8-12GB VRAM) + qwen3-vl:32b-instruct (compare).", "ok"); })
+										.catch((e) => notify(e.message, "err"));
+								},
+								children: "24GB GPU Preset: Qwen3-VL-8B-Instruct"
+							}),
+							filter === "detection_ai" && h(Button, {
+								variant: "default",
+								size: "xs",
+								onClick: () => {
+									put("/api/v1/settings", { values: { VLM: { Provider: "local", Model: "qwen3-vl:32b-instruct", CompareModel: "qwen3-vl:8b-instruct", BaseUrl: "http://127.0.0.1:11434/v1", EnableBBox2D: true, DynamicResolution: true, MaxPixels: 589824 } } })
+										.then((u) => { if (u) { setValues(u); publishServerSettings(u); } notify("Configured Qwen3-VL-32B-Instruct (4-bit ~21GB sequential mode, MaxPixels=589824).", "ok"); })
+										.catch((e) => notify(e.message, "err"));
+								},
+								children: "Preset: Qwen3-VL-32B-Instruct (4-bit)"
+							}),
 							filter === "detection_ai" && h(Button, { variant: "outline", size: "xs", onClick: () => void testAiOrVlm("vlm"), children: "Test Dedicated VLM" }),
 							jsxs(Button, { variant: "primary", size: "sm", onClick: () => onNavigate("train", "params"), children: [h(Cpu, { className: "h-3.5 w-3.5" }), "Open Training Parameters (58)"] })
 						]
@@ -22948,9 +23273,11 @@ function EndpointsCatalogView({ backendOnline, notify }) {
 }
 // src/components/workspaces/TrainVlmWorkspace.tsx
 var BASE_MODELS = [
-	{ value: "Qwen/Qwen2.5-VL-7B-Instruct", label: "Qwen2.5-VL-7B-Instruct (recommended)" },
-	{ value: "Qwen/Qwen2.5-VL-3B-Instruct", label: "Qwen2.5-VL-3B-Instruct (fast / 8GB+ VRAM)" },
-	{ value: "Qwen/Qwen2.5-VL-32B-Instruct", label: "Qwen2.5-VL-32B-Instruct (high accuracy)" },
+	{ value: "Qwen/Qwen3-VL-8B-Instruct", label: "Qwen3-VL-8B-Instruct (24GB GPU Sweet Spot · LoRA ~12GB VRAM · Fast Throughput)" },
+	{ value: "unsloth/Qwen3-VL-8B-Instruct-bnb-4bit", label: "unsloth/Qwen3-VL-8B-Instruct-bnb-4bit (Unsloth Fast 4-bit LoRA on 24GB GPU)" },
+	{ value: "Qwen/Qwen3-VL-32B-Instruct", label: "Qwen3-VL-32B-Instruct (Flagship 41-Class Teacher · 48GB+ LoRA / 24GB 4-bit Eval)" },
+	{ value: "Qwen/Qwen3-VL-4B-Instruct", label: "Qwen3-VL-4B-Instruct (Ultra-Fast / 8GB VRAM)" },
+	{ value: "Qwen/Qwen2.5-VL-7B-Instruct", label: "Qwen2.5-VL-7B-Instruct (Legacy Qwen2.5-VL)" },
 	{ value: "llava-hf/llava-onevision-qwen2-7b-ov-hf", label: "LLaVA-OneVision-Qwen2-7B" },
 	{ value: "custom", label: "Custom Hugging Face ID or local path…" }
 ];
@@ -22962,13 +23289,13 @@ function TrainVlmWorkspace({ subTab, onSubTabChange, classes, detections, active
 	const [sftPackages, setSftPackages] = import_react.useState([]);
 	const [scopeJobOnly, setScopeJobOnly] = import_react.useState(false);
 	const [includeNeedsReview, setIncludeNeedsReview] = import_react.useState(false);
-	const [baseModelPreset, setBaseModelPreset] = import_react.useState(() => loadLocal("vlm.baseModel", "Qwen/Qwen2.5-VL-7B-Instruct"));
+	const [baseModelPreset, setBaseModelPreset] = import_react.useState(() => loadLocal("vlm.baseModel", "Qwen/Qwen3-VL-8B-Instruct"));
 	const [customModelPath, setCustomModelPath] = import_react.useState(() => loadLocal("vlm.customModelPath", ""));
-	const [template, setTemplate] = import_react.useState(() => loadLocal("vlm.template", "qwen2_vl"));
+	const [template, setTemplate] = import_react.useState(() => loadLocal("vlm.template", "qwen3_vl"));
 	const [outputDir, setOutputDir] = import_react.useState(() => loadLocal("vlm.outputDir", ""));
 	const [ragRulesCount, setRagRulesCount] = import_react.useState(0);
 
-	const effectiveBaseModel = baseModelPreset === "custom" ? (customModelPath.trim() || "Qwen/Qwen2.5-VL-7B-Instruct") : baseModelPreset;
+	const effectiveBaseModel = baseModelPreset === "custom" ? (customModelPath.trim() || "Qwen/Qwen3-VL-8B-Instruct") : baseModelPreset;
 	const scopeJobId = (scopeJobOnly && activeJobId) ? activeJobId : null;
 
 	const refreshVlmStudio = import_react.useCallback(async () => {
@@ -23033,6 +23360,8 @@ function TrainVlmWorkspace({ subTab, onSubTabChange, classes, detections, active
 								},
 								children: installingDeps ? "Installing LoRA…" : "Install LoRA Engine (1-Click)"
 							}),
+							jsxs(Button, { variant: "outline", size: "xs", onClick: () => void downloadUrl("/api/v1/train/vlm/log", "vlm_studio.log").catch((e) => notify(e.message, "warn")), children: [h(Download, { className: "h-3 w-3" }), "VLM Log"] }),
+							jsxs(Button, { variant: "outline", size: "xs", onClick: () => void downloadUrl("/api/v1/train/vlm/download-file?file_kind=workspace_zip", "vlm_workspace_and_adapter.zip").catch((e) => notify(e.message, "warn")), children: [h(Download, { className: "h-3 w-3" }), "Workspace ZIP"] }),
 							h(Button, { variant: "outline", size: "xs", onClick: () => void refreshVlmStudio(), children: [h(RefreshCw, { className: "h-3 w-3" }), "Refresh"] }),
 							jsxs(Button, { variant: "ghost", size: "xs", onClick: () => onNavigate("settings", "detection_ai"), children: [h(Settings, { className: "h-3.5 w-3.5" }), "AI / VLM Settings"] })
 						]
@@ -23158,6 +23487,7 @@ function VlmDatasetView({ classes, activeJobId, vlmStatus, sftPackages, scopeJob
 										value: template,
 										onChange: (e) => setTemplate(e.target.value),
 										children: [
+											h("option", { value: "qwen3_vl", children: "qwen3_vl (Qwen3-VL-8B / Qwen3-VL-32B)" }),
 											h("option", { value: "qwen2_vl", children: "qwen2_vl (Qwen2 / Qwen2.5-VL)" }),
 											h("option", { value: "mllama", children: "mllama (Llama-3.2-Vision)" }),
 											h("option", { value: "llava", children: "llava (LLaVA-1.5 / OneVision)" }),
@@ -23225,7 +23555,8 @@ function VlmFinetuneView({ vlmStatus, activeJobId, scopeJobOnly, setScopeJobOnly
 	const [batchSize, setBatchSize] = import_react.useState("1");
 	const [gradAccum, setGradAccum] = import_react.useState("8");
 	const [cutoffLen, setCutoffLen] = import_react.useState("4096");
-	const [maxPixels, setMaxPixels] = import_react.useState("589824");
+	const [maxPixels, setMaxPixels] = import_react.useState("1048576");
+	const [loraBackend, setLoraBackend] = import_react.useState("auto");
 	const [scheduler, setScheduler] = import_react.useState("cosine");
 	const [warmupRatio, setWarmupRatio] = import_react.useState("0.05");
 	const [valSize, setValSize] = import_react.useState("0.1");
@@ -23242,6 +23573,7 @@ function VlmFinetuneView({ vlmStatus, activeJobId, scopeJobOnly, setScopeJobOnly
 			include_needs_review: includeNeedsReview,
 			base_model: effectiveBaseModel,
 			template,
+			lora_backend: loraBackend,
 			finetuning_type: finetuningType,
 			quantization_bit: finetuningType === "full" ? "none" : quantBit,
 			precision,
@@ -23329,7 +23661,7 @@ function VlmFinetuneView({ vlmStatus, activeJobId, scopeJobOnly, setScopeJobOnly
 													label: "Base vision-language model",
 													children: h(Select, {
 														value: baseModelPreset,
-														onChange: (e) => setBaseModelPreset(e.target.value),
+														onChange: (e) => { const v = e.target.value; setBaseModelPreset(v); if (v.toLowerCase().includes("qwen3")) setTemplate("qwen3_vl"); else if (v.toLowerCase().includes("qwen2")) setTemplate("qwen2_vl"); },
 														children: BASE_MODELS.map((m) => h("option", { value: m.value, children: m.label }, m.value))
 													})
 												}),
@@ -23339,7 +23671,8 @@ function VlmFinetuneView({ vlmStatus, activeJobId, scopeJobOnly, setScopeJobOnly
 														value: template,
 														onChange: (e) => setTemplate(e.target.value),
 														children: [
-															h("option", { value: "qwen2_vl", children: "qwen2_vl" }),
+															h("option", { value: "qwen3_vl", children: "qwen3_vl (Qwen3-VL)" }),
+															h("option", { value: "qwen2_vl", children: "qwen2_vl (Qwen2.5-VL)" }),
 															h("option", { value: "mllama", children: "mllama" }),
 															h("option", { value: "llava", children: "llava" }),
 															h("option", { value: "paligemma", children: "paligemma" })
@@ -23347,6 +23680,18 @@ function VlmFinetuneView({ vlmStatus, activeJobId, scopeJobOnly, setScopeJobOnly
 													})
 												})
 											]
+										}),
+										h(Field, {
+											label: "LoRA training engine (LLaMA-Factory vs. Unsloth FastVisionModel)",
+											children: jsxs(Select, {
+												value: loraBackend,
+												onChange: (e) => setLoraBackend(e.target.value),
+												children: [
+													h("option", { value: "auto", children: "Auto (LLaMA-Factory qwen3_vl CLI, or Unsloth fallback)" }),
+													h("option", { value: "llamafactory", children: "LLaMA-Factory CLI (qwen3_vl ShareGPT + bbox_2d)" }),
+													h("option", { value: "unsloth", children: "Unsloth FastVisionModel (train_unsloth_qwen3vl_lora.py)" })
+												]
+											})
 										}),
 										baseModelPreset === "custom" && h(Field, {
 											label: "Custom HF model ID or local checkpoint directory",
@@ -23608,7 +23953,29 @@ function VlmEvalRunsView({ vlmStatus, sftPackages, backendOnline, onRefresh, not
 	const h = import_jsx_runtime.jsx;
 	const jsxs = import_jsx_runtime.jsxs;
 	const [insights, setInsights] = import_react.useState(null);
+	const [cmpModelA, setCmpModelA] = import_react.useState("qwen3-vl:8b-instruct");
+	const [cmpModelB, setCmpModelB] = import_react.useState("qwen3-vl:32b-instruct");
+	const [cmpSamples, setCmpSamples] = import_react.useState("4");
+	const [cmpBusy, setCmpBusy] = import_react.useState(false);
+	const [cmpResult, setCmpResult] = import_react.useState(null);
 	const lossCanvasRef = import_react.useRef(null);
+
+	async function runModelComparison() {
+		setCmpBusy(true);
+		try {
+			const res = await post("/api/v1/vlm/compare", {
+				model_a: cmpModelA.trim() || "qwen3-vl:8b-instruct",
+				model_b: cmpModelB.trim() || "qwen3-vl:32b-instruct",
+				sample_limit: Number(cmpSamples) || 4
+			});
+			setCmpResult(res);
+			notify(`Compared ${res?.model_a?.model} vs ${res?.model_b?.model} on ${res?.crop_count ?? 0} crop(s).`, "ok");
+		} catch (e) {
+			notify(e.message || "A/B comparison failed.", "err");
+		} finally {
+			setCmpBusy(false);
+		}
+	}
 
 	const loadInsights = import_react.useCallback(async () => {
 		if (!backendOnline) return;
@@ -23633,6 +24000,49 @@ function VlmEvalRunsView({ vlmStatus, sftPackages, backendOnline, onRefresh, not
 	return jsxs("div", {
 		className: "mx-auto max-w-6xl space-y-5 px-6 py-7",
 		children: [
+			h(Panel, {
+				title: "Download All VLM Workspace Files, Logs & LoRA Adapters",
+				description: "Every generated Qwen3-VL JSONL dataset, YAML config, Unsloth/LLaMA-Factory script, Ollama Modelfile, RAG Knowledge Base, training log, and LoRA adapter bundle is directly downloadable.",
+				children: h("div", {
+					className: "flex flex-wrap gap-2",
+					children: [
+						{ kind: "sft_jsonl", file: "qwen3_vl_sharegpt_sft.jsonl", label: "ShareGPT SFT JSONL (bbox_2d)" },
+						{ kind: "openai_jsonl", file: "openai_vision_finetune.jsonl", label: "OpenAI Vision JSONL" },
+						{ kind: "unsloth_py", file: "train_unsloth_qwen3vl_lora.py", label: "Unsloth LoRA Script (.py)" },
+						{ kind: "llamafactory_py", file: "train_vlm_lora.py", label: "LLaMA-Factory Script (.py)" },
+						{ kind: "train_yaml", file: "train_qwen3vl_lora.yaml", label: "Train LoRA YAML" },
+						{ kind: "merge_yaml", file: "merge_qwen3vl_lora.yaml", label: "Merge LoRA YAML" },
+						{ kind: "modelfile", file: "Modelfile.ollama", label: "Modelfile.ollama" },
+						{ kind: "rag_kb", file: "rag_knowledge_base.json", label: "IEC + Site RAG KB (.json)" },
+						{ kind: "workspace_zip", file: "vlm_workspace_and_adapter.zip", label: "Full Workspace + Adapter (.zip)" }
+					].map((item) => jsxs(Button, {
+						key: item.kind,
+						variant: item.kind === "workspace_zip" ? "primary" : "outline",
+						size: "xs",
+						onClick: () => void downloadUrl(`/api/v1/train/vlm/download-file?${qs({ file_kind: item.kind })}`, item.file).catch((e) => notify(e.message, "warn")),
+						children: [h(Download, { className: "h-3 w-3" }), item.label]
+					}))
+				})
+			}),
+			h(Panel, {
+				title: "Qwen3-VL-8B-Instruct vs. Qwen3-VL-32B-Instruct Side-by-Side A/B Benchmark (/api/v1/vlm/compare)",
+				description: vlmStatus?.readiness?.recommended_qwen3_tier || "Compare 8B-Instruct (24GB GPU co-resident) vs 32B-Instruct (4-bit teacher) on real site crops.",
+				actions: jsxs(Button, { variant: "primary", size: "xs", disabled: cmpBusy, onClick: () => void runModelComparison(), children: [h(Play, { className: "h-3.5 w-3.5" }), cmpBusy ? "Benchmarking…" : "Run 8B vs 32B Benchmark"] }),
+				children: jsxs("div", {
+					className: "space-y-3",
+					children: [
+						jsxs("div", {
+							className: "grid grid-cols-1 gap-3 sm:grid-cols-3",
+							children: [
+								h(Field, { label: "Model A (24GB Primary)", children: h(Input, { value: cmpModelA, onChange: (e) => setCmpModelA(e.target.value), className: "font-mono text-xs" }) }),
+								h(Field, { label: "Model B (Teacher / Compare)", children: h(Input, { value: cmpModelB, onChange: (e) => setCmpModelB(e.target.value), className: "font-mono text-xs" }) }),
+								h(Field, { label: "Crops to evaluate (1–8)", children: h(Input, { type: "number", min: 1, max: 8, value: cmpSamples, onChange: (e) => setCmpSamples(e.target.value), className: "font-mono text-xs" }) })
+							]
+						}),
+						cmpResult && h("pre", { className: "max-h-56 overflow-auto rounded-md border border-[var(--border-hairline)] bg-[var(--canvas-stage)] p-2.5 font-mono text-[10.5px] text-[var(--text-secondary)]", children: JSON.stringify(cmpResult, null, 2) })
+					]
+				})
+			}),
 			h(Panel, {
 				title: "What the VLM Is Learning — Curriculum Breakdown, Loss Curve & Sample Lessons",
 				description: insights?.workspace_dir ? `Inspecting workspace: ${insights.workspace_dir}` : "Shows exact confirm/reject class counts, live LoRA train/eval loss progression, SFT prompt+JSON targets, and Ollama Modelfile rules.",
@@ -23757,7 +24167,7 @@ function VlmEvalRunsView({ vlmStatus, sftPackages, backendOnline, onRefresh, not
 												className: "inline-flex items-center gap-2",
 												children: [
 													p.path,
-													h(Button, { variant: "ghost", size: "xs", onClick: () => { navigator.clipboard?.writeText(p.path || ""); notify("Copied package path.", "ok"); }, children: "Copy" })
+													jsxs(Button, { variant: "outline", size: "xs", onClick: () => void downloadUrl(`/api/v1/vlm/sft-packages/download?${qs({ file_name: p.file_name })}`, p.file_name).catch((e) => notify(e.message, "warn")), children: [h(Download, { className: "h-3 w-3" }), "Download ZIP"] }), h(Button, { variant: "ghost", size: "xs", onClick: () => { navigator.clipboard?.writeText(p.path || ""); notify("Copied package path.", "ok"); }, children: "Copy" })
 												]
 											})
 										})
@@ -23775,7 +24185,7 @@ function VlmEvalRunsView({ vlmStatus, sftPackages, backendOnline, onRefresh, not
 function VlmDeployView({ activeJobId, scopeJobOnly, onRefresh, notify, onOpenAiSettings }) {
 	const h = import_jsx_runtime.jsx;
 	const jsxs = import_jsx_runtime.jsxs;
-	const [ollamaBase, setOllamaBase] = import_react.useState("qwen2.5vl:7b");
+	const [ollamaBase, setOllamaBase] = import_react.useState("qwen3-vl:8b-instruct");
 	const [ollamaName, setOllamaName] = import_react.useState("solarpv-domain-vlm");
 	const [ollamaTemp, setOllamaTemp] = import_react.useState("0.1");
 	const [ollamaCtx, setOllamaCtx] = import_react.useState("8192");
@@ -23788,7 +24198,7 @@ function VlmDeployView({ activeJobId, scopeJobOnly, onRefresh, notify, onOpenAiS
 		try {
 			const res = await post("/api/v1/train/vlm/build-ollama", {
 				scope_job_id: (scopeJobOnly && activeJobId) ? activeJobId : null,
-				ollama_base_model: ollamaBase.trim() || "qwen2.5vl:7b",
+				ollama_base_model: ollamaBase.trim() || "qwen3-vl:8b-instruct",
 				ollama_model_name: ollamaName.trim() || "solarpv-domain-vlm",
 				ollama_temperature: Number(ollamaTemp) || 0.1,
 				ollama_num_ctx: Number(ollamaCtx) || 8192,
@@ -23812,7 +24222,15 @@ function VlmDeployView({ activeJobId, scopeJobOnly, onRefresh, notify, onOpenAiS
 				children: [
 					jsxs("div", {
 						children: [
-							h("h1", { className: "text-xl font-semibold tracking-tight text-[var(--text-primary)]", children: "Local Ollama Domain-Model Builder (/api/v1/train/vlm/build-ollama)" }),
+							h("h1", { className: "text-xl font-semibold tracking-tight text-[var(--text-primary)]", children: "Local Ollama Domain-Model Builder — Qwen3-VL 24GB GPU Profiles (/api/v1/train/vlm/build-ollama)" }),
+							jsxs("div", {
+								className: "mt-2 flex flex-wrap gap-2",
+								children: [
+									h(Button, { variant: ollamaBase === "qwen3-vl:8b-instruct" ? "primary" : "outline", size: "xs", onClick: () => { setOllamaBase("qwen3-vl:8b-instruct"); setOllamaName("solarpv-qwen3vl-8b"); setOllamaCtx("8192"); }, children: "24GB GPU Recommended: qwen3-vl:8b-instruct (~8–12GB VRAM)" }),
+									h(Button, { variant: ollamaBase === "qwen3-vl:32b-instruct" ? "primary" : "outline", size: "xs", onClick: () => { setOllamaBase("qwen3-vl:32b-instruct"); setOllamaName("solarpv-qwen3vl-32b"); setOllamaCtx("4096"); }, children: "32B 4-bit Teacher: qwen3-vl:32b-instruct (~21GB VRAM · ctx 4096)" }),
+									h(Button, { variant: ollamaBase === "qwen2.5vl:7b" ? "primary" : "outline", size: "xs", onClick: () => { setOllamaBase("qwen2.5vl:7b"); setOllamaName("solarpv-qwen25vl-7b"); }, children: "Legacy: qwen2.5vl:7b" })
+								]
+							}),
 							h("p", { className: "mt-1 text-[13px] text-[var(--text-muted)]", children: "Compiles your 41-class taxonomy, IEC TS 62446-3 & Site SOP RAG rules, and reviewed examples into a ready-to-serve local Ollama vision model." })
 						]
 					}),
@@ -24084,7 +24502,8 @@ function TrainSetupView({ classes, notify, datasetParent, setDatasetParent, forc
 	const h = import_jsx_runtime.jsx;
 	const jsxs = import_jsx_runtime.jsxs;
 	const [valFraction, setValFraction] = import_react.useState("0.2");
-	const [splitStrategy, setSplitStrategy] = import_react.useState("image");
+	const [splitStrategy, setSplitStrategy] = import_react.useState(() => loadLocal("train.splitStrategy", "testing_dataset"));
+	import_react.useEffect(() => { saveLocal("train.splitStrategy", splitStrategy); }, [splitStrategy]);
 	const trSettings = useServerSettings();
 	const [valDatasetDir, setValDatasetDir] = import_react.useState(() => String(SERVER_SETTINGS_CACHE?.PATHS?.TestingDataFolder || ""));
 	const [includeMissed, setIncludeMissed] = import_react.useState(false);
@@ -24109,6 +24528,10 @@ function TrainSetupView({ classes, notify, datasetParent, setDatasetParent, forc
 	const [techFilter, setTechFilter] = import_react.useState("all");
 	const [sequential, setSequential] = import_react.useState(false);
 	const [focusClassIds, setFocusClassIds] = import_react.useState([]);
+	import_react.useEffect(() => {
+		const allowedIds = new Set(filterStage1Classes(classes, techFilter, false).map((c) => c.id));
+		setFocusClassIds((prev) => prev.filter((id) => allowedIds.has(id)));
+	}, [classes, techFilter]);
 	const [focusReplayPct, setFocusReplayPct] = import_react.useState("15");
 	const [seAttention, setSeAttention] = import_react.useState(false);
 	const [nwdLoss, setNwdLoss] = import_react.useState(true);
@@ -24159,15 +24582,27 @@ function TrainSetupView({ classes, notify, datasetParent, setDatasetParent, forc
 		return () => { cancelled = true; clearInterval(iv); };
 	}, [activeJobId]);
 
-    function replayIsValid() {
-        const focus = Number(focusReplayPct.trim() || "15");
-        const mix = Number(replayMix);
-        if (Number.isFinite(focus) && focus >= 0 && focus <= 50 && Number.isFinite(mix) && mix >= 0 && mix <= 30) return true;
-        notify("Use 0–50% for focus replay and 0–30% for experience replay.", "warn");
-        return false;
-    }
+	function replayIsValid() {
+		const focus = Number(focusReplayPct.trim() === "" ? "15" : focusReplayPct.trim());
+		const mix = Number(replayMix);
+		if (Number.isFinite(focus) && focus >= 0 && focus <= 50 && Number.isFinite(mix) && mix >= 0 && mix <= 30) return true;
+		notify("Use 0–50% for stage focus replay and 0–30% for experience replay.", "warn");
+		return false;
+	}
+	async function handlePreflight() {
+		if (!replayIsValid() || !datasetParent.trim()) { if (!datasetParent.trim()) notify("Enter dataset parent folder first.", "warn"); return; }
+		if (splitStrategy === "testing_dataset" && !valDatasetDir.trim()) { notify("Select your Testing Dataset validation folder below (or switch split strategy).", "warn"); return; }
+		const [w, hPx] = tileProfile.split("x").map(Number);
+		setConsoleLog("Running Production Training Preflight & PyTorch Math Oracle…");
+		try {
+			const res = await post("/api/v1/train/preflight", { dataset_parent: datasetParent.trim(), validation_fraction: Number(valFraction), split_strategy: splitStrategy, validation_dataset_dir: valDatasetDir.trim() || void 0, technology_filter: techFilter, sequential_class_finetuning: sequential, imgsz_w: w || 1024, imgsz_h: hPx || 1024 });
+			setConsoleLog([`PREFLIGHT: ${res.overall_status} · Receipt: ${String(res.receipt_sha256 || "").slice(0, 16)}`, ...(res.gates || []).map((g) => `[${g.status}] ${g.gate}: ${g.detail}`)].join("\n"));
+			notify(`Training Preflight: ${res.overall_status}`, res.overall_status === "FAIL" ? "err" : "ok");
+		} catch (e) { notify(e.message || "Preflight failed.", "err"); }
+	}
 	async function handleScan() {
-        if (!replayIsValid()) return;
+		if (!replayIsValid()) return;
+		if (splitStrategy === "testing_dataset" && !valDatasetDir.trim()) { notify("Select your Testing Dataset validation folder below before scanning.", "warn"); return; }
 		if (!datasetParent.trim()) {
 			notify("Enter or browse a dataset parent folder first.", "warn");
 			return;
@@ -24182,7 +24617,7 @@ function TrainSetupView({ classes, notify, datasetParent, setDatasetParent, forc
 				technology_filter: techFilter,
 				validation_dataset_dir: valDatasetDir.trim() || void 0,
 				focus_classes: sequential && focusClassIds.length ? [...focusClassIds].sort((a, b) => a - b) : void 0,
-				focus_replay_fraction: Math.max(0, Math.min(0.5, Number(focusReplayPct.trim() || "15") / 100)),
+				focus_replay_fraction: Math.max(0, Math.min(0.5, Number(focusReplayPct.trim() === "" ? "15" : focusReplayPct.trim()) / 100)),
 				include_reviewed_missed_issues: includeMissed
 			});
 			setScanData(res);
@@ -24215,7 +24650,8 @@ function TrainSetupView({ classes, notify, datasetParent, setDatasetParent, forc
 	}
 
 	async function handleStart() {
-        if (!replayIsValid()) return;
+		if (!replayIsValid()) return;
+		if (splitStrategy === "testing_dataset" && !valDatasetDir.trim()) { notify("Select your Testing Dataset validation folder below before starting training.", "warn"); return; }
 		if (!datasetParent.trim()) {
 			notify("Specify a dataset parent folder before starting training.", "warn");
 			return;
@@ -24231,7 +24667,7 @@ function TrainSetupView({ classes, notify, datasetParent, setDatasetParent, forc
 				include_reviewed_missed_issues: includeMissed,
 				technology_filter: techFilter,
 				sequential_class_finetuning: sequential,
-				focus_replay_fraction: Math.max(0, Math.min(0.5, Number(focusReplayPct.trim() || "15") / 100)),
+				focus_replay_fraction: Math.max(0, Math.min(0.5, Number(focusReplayPct.trim() === "" ? "15" : focusReplayPct.trim()) / 100)),
 				se_attention: seAttention,
 				nwd_loss: nwdLoss,
 				thermal_aug: thermalAug,
@@ -24319,6 +24755,78 @@ function TrainSetupView({ classes, notify, datasetParent, setDatasetParent, forc
 						className: "space-y-5 lg:col-span-7",
 						children: [
 							h(Panel, {
+								title: "0. Run Mode & 24GB GPU Presets — IR / RGB Fresh Run vs. Fine-Tuning",
+								description: trSettings?.TRAINING?.FineTune
+									? `ACTIVE: FINE-TUNING · LR0=${trSettings?.TRAINING?.LR0 ?? 0.0005} · Epochs=${trSettings?.TRAINING?.Epochs ?? 25} · Device=${trSettings?.TRAINING?.Device || "cuda"} · Select Base .pt checkpoint below.`
+									: `ACTIVE: FRESH RUN · LR0=${trSettings?.TRAINING?.LR0 ?? 0.002} · Epochs=${trSettings?.TRAINING?.Epochs ?? 150} · Device=${trSettings?.TRAINING?.Device || "cuda"} · Batch=${trSettings?.TRAINING?.Batch ?? 8}.`,
+								actions: jsxs("div", {
+									className: "flex flex-wrap gap-1.5",
+									children: [
+										jsxs(Button, {
+											variant: "outline",
+											size: "xs",
+											onClick: () => void downloadUrl(`/api/v1/train/log?${qs({ run_name: activeRunName || void 0, job_id: activeJobId || void 0 })}`, `${activeRunName || "active"}_training.log`).catch((e) => notify(e.message, "warn")),
+											children: [h(Download, { className: "h-3.5 w-3.5" }), "Download Training Log"]
+										}),
+										activeJobId && jsxs(Button, {
+											variant: "outline",
+											size: "xs",
+											onClick: () => void downloadUrl(`/api/v1/jobs/${encodeURIComponent(activeJobId)}/log`, `training_job_${activeJobId.slice(0, 8)}.log`).catch((e) => notify(e.message, "warn")),
+											children: [h(Download, { className: "h-3.5 w-3.5" }), "Worker Event Log"]
+										})
+									]
+								}),
+								children: jsxs("div", {
+									className: "space-y-3",
+									children: [
+										h("div", {
+											className: "flex flex-wrap gap-2",
+											children: [
+												{ id: "ir_gpu_fresh", label: "IR · GPU Fresh Run (150 ep)" },
+												{ id: "ir_gpu_finetune", label: "IR · GPU Fine-Tune (25 ep)" },
+												{ id: "rgb_gpu_fresh", label: "RGB · GPU Fresh Run (120 ep)" },
+												{ id: "rgb_gpu_finetune", label: "RGB · GPU Fine-Tune (25 ep)" }
+											].map((pr) => h(Button, {
+												key: pr.id,
+												variant: (pr.id.includes("finetune") === Boolean(trSettings?.TRAINING?.FineTune)) ? "primary" : "outline",
+												size: "xs",
+												onClick: () => {
+													post(`/api/v1/settings/preset/${encodeURIComponent(pr.id)}`, {})
+														.then((u) => { if (u) publishServerSettings(u); notify(`Applied ${pr.label} settings.`, "ok"); })
+														.catch((e) => notify(e.message, "err"));
+												},
+												children: pr.label
+											}))
+										}),
+										Boolean(trSettings?.TRAINING?.FineTune) && h(Field, {
+											label: "Fine-Tune Base Checkpoint (.pt) — TRAINING.BaseModel",
+											children: jsxs("div", {
+												className: "flex gap-2",
+												children: [
+													h(Input, {
+														value: String(trSettings?.TRAINING?.BaseModel || ""),
+														onChange: (e) => {
+															const v = e.target.value;
+															put("/api/v1/settings", { values: { TRAINING: { BaseModel: v } } }).then((u) => { if (u) publishServerSettings(u); }).catch(() => {});
+														},
+														placeholder: "Select trained YOLO26-OBB best.pt checkpoint to fine-tune…",
+														className: "font-mono text-xs"
+													}),
+													jsxs(Button, {
+														variant: "outline",
+														size: "sm",
+														onClick: () => void browseServerPath("file", "Select Base .pt Checkpoint", String(trSettings?.TRAINING?.BaseModel || "")).then((p) => {
+															if (p) put("/api/v1/settings", { values: { TRAINING: { BaseModel: p } } }).then((u) => { if (u) publishServerSettings(u); notify("Saved Fine-Tune BaseModel checkpoint.", "ok"); });
+														}).catch((e) => notify(e.message, "warn")),
+														children: [h(FolderOpen, { className: "h-3.5 w-3.5" }), "Browse .pt"]
+													})
+												]
+											})
+										})
+									]
+								})
+							}),
+							h(Panel, {
 								title: "1. Dataset & Split Preparation",
 								actions: h(Button, { variant: "outline", size: "xs", onClick: () => setShowSplit3((v) => !v), children: "3-Part Split" }),
 								children: jsxs("div", {
@@ -24374,7 +24882,7 @@ function TrainSetupView({ classes, notify, datasetParent, setDatasetParent, forc
 											checked: includeMissed,
 											onChange: setIncludeMissed
 										}),
-										jsxs(Button, { variant: "default", size: "sm", onClick: () => void handleScan(), disabled: scanning, children: [h(FolderOpen, { className: "h-3.5 w-3.5" }), scanning ? "Scanning…" : "Scan & Prepare"] }),
+										jsxs("div", { className: "flex flex-wrap gap-2", children: [jsxs(Button, { variant: "default", size: "sm", onClick: () => void handleScan(), disabled: scanning, children: [h(FolderOpen, { className: "h-3.5 w-3.5" }), scanning ? "Scanning…" : "Scan & Prepare"] }), jsxs(Button, { variant: "outline", size: "sm", onClick: () => void handlePreflight(), children: [h(ShieldCheck, { className: "h-3.5 w-3.5 text-[var(--accent)]" }), "Preflight Gate"] })] }),
 										showSplit3 && jsxs("div", {
 											className: "rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)] p-4 space-y-3",
 											children: [
@@ -24511,7 +25019,7 @@ function TrainSetupView({ classes, notify, datasetParent, setDatasetParent, forc
 												}),
 												h("div", {
 													className: "flex max-h-32 flex-wrap gap-1.5 overflow-y-auto",
-													children: classes.map((c) => h("button", {
+													children: filterStage1Classes(classes, techFilter, false).map((c) => h("button", {
 														key: c.id,
 														type: "button",
 														onClick: () => toggleFocusClass(c.id),
@@ -24947,6 +25455,7 @@ function MetricsView({ mode, notify, confirmAction, backendOnline }) {
 	const [classSearch, setClassSearch] = import_react.useState("");
 	const [hideZero, setHideZero] = import_react.useState(true);
 	const [shareInfo, setShareInfo] = import_react.useState(null);
+	const [liveBanner, setLiveBanner] = import_react.useState(null);
 	const lossCanvasRef = import_react.useRef(null);
 	const mapCanvasRef = import_react.useRef(null);
 
@@ -24987,14 +25496,28 @@ function MetricsView({ mode, notify, confirmAction, backendOnline }) {
 		const iv = setInterval(async () => {
 			try {
 				const live = await api("/api/v1/train/live-metrics");
-				if (live?.metrics?.rows?.length) {
-					if (live.run_name && live.run_name !== selectedRunName) setSelectedRunName(live.run_name);
-					applyMetricsPayload(live.metrics);
+				const st = String(live?.status || "").toLowerCase();
+				const lb = live?.metrics?.live_batch || live?.live_batch || null;
+				if (st && st !== "idle") {
+					setLiveBanner({ status: live.status, run_name: live.run_name, message: live.message, batch: lb });
+				} else {
+					setLiveBanner(null);
+				}
+				if (live?.run_name && !runs.some((r) => (r.run_name || r.run_id) === live.run_name)) {
+					await loadRuns();
+				}
+				if (live?.run_name && ["preparing", "running", "queued"].includes(st) && live.run_name !== selectedRunName) {
+					setSelectedRunName(live.run_name);
+				}
+				if (live?.metrics && (!selectedRunName || live.run_name === selectedRunName)) {
+					if ((live.metrics.rows && live.metrics.rows.length > 0) || live.metrics.classwise) {
+						applyMetricsPayload(live.metrics);
+					}
 				}
 			} catch {}
-		}, 4000);
+		}, 3000);
 		return () => clearInterval(iv);
-	}, [backendOnline, followLive, selectedRunName, stageIdx, mode]);
+	}, [backendOnline, followLive, selectedRunName, stageIdx, mode, runs.length]);
 
 	import_react.useEffect(() => {
 		drawLineChart(lossCanvasRef.current, epochs, [
@@ -25009,9 +25532,17 @@ function MetricsView({ mode, notify, confirmAction, backendOnline }) {
 		], "No validation metrics loaded");
 	}, [epochs]);
 
-	const filteredClasses = classwise.filter((c) => (!hideZero || Number(c.instances) > 0) && (!classSearch.trim() || String(c.class_name || "").toLowerCase().includes(classSearch.trim().toLowerCase())));
+	const filteredClasses = classwise.filter((c) => {
+		const cname = String(c.class_name || "").toLowerCase();
+		if (ALL_STAGE1_REMAPPED_NAMES.has(cname) && !(Number(c.instances) > 0)) return false;
+		if (c.consolidated_into) return false;
+		return (!hideZero || Number(c.instances) > 0) && (!classSearch.trim() || cname.includes(classSearch.trim().toLowerCase()));
+	});
 	const meanOf = (key) => {
-		const valid = filteredClasses.map((c) => Number(c[key])).filter((v) => Number.isFinite(v));
+		const activePool = filteredClasses.some((c) => Number(c.instances) > 0)
+			? filteredClasses.filter((c) => Number(c.instances) > 0)
+			: filteredClasses;
+		const valid = activePool.map((c) => c[key] === null || c[key] === void 0 ? NaN : Number(c[key])).filter((v) => Number.isFinite(v));
 		return valid.length ? valid.reduce((a, b) => a + b, 0) / valid.length : null;
 	};
 
@@ -25041,6 +25572,13 @@ function MetricsView({ mode, notify, confirmAction, backendOnline }) {
 	return jsxs("div", {
 		className: "mx-auto max-w-6xl px-6 py-7 space-y-6",
 		children: [
+			liveBanner && h("div", {
+				className: "rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-4 py-2.5 font-mono text-xs text-cyan-200 flex flex-wrap items-center justify-between gap-2",
+				children: [
+					h("span", { children: `LIVE TRAINING SYNC · ${liveBanner.run_name || "preparing"} · Status: ${liveBanner.status}${liveBanner.batch?.epoch ? ` · Epoch ${liveBanner.batch.epoch}/${liveBanner.batch.epochs || "?"} · Batch ${liveBanner.batch.batch || 0}/${liveBanner.batch.batches || "?"}${liveBanner.batch.progress_percent != null ? ` (${liveBanner.batch.progress_percent}%)` : ""}` : ""}` }),
+					liveBanner.batch?.losses && h("span", { className: "text-[11px] text-emerald-300", children: Object.entries(liveBanner.batch.losses).map(([k, v]) => `${k}=${Number(v).toFixed(4)}`).join(" · ") })
+				]
+			}),
 			jsxs("div", {
 				className: "flex flex-wrap items-center justify-between gap-3",
 				children: [
@@ -25156,11 +25694,19 @@ function MetricsView({ mode, notify, confirmAction, backendOnline }) {
 						h(Input, { value: classSearch, onChange: (e) => setClassSearch(e.target.value), placeholder: "Filter classes…", className: "h-8 w-40 text-xs" }),
 						h(SwitchRow, { label: "Hide 0-instance", checked: hideZero, onChange: setHideZero }),
 						jsxs(Button, {
-							variant: "outline",
+							variant: "default",
 							size: "xs",
 							disabled: !selectedRunName,
-							title: "Download full training run log (/api/v1/train/log)",
-							onClick: () => void downloadUrl(`/api/v1/train/log?${qs({ run_name: selectedRunName })}`, `${selectedRunName}_training.log`).catch((e) => notify(e.message, "warn")),
+							title: "Download binary .zip bundle of this training run (metrics, logs, preflight receipt, metadata & best.pt)",
+							onClick: () => void downloadUrl(`/api/v1/train/export-zip?${qs({ run_name: selectedRunName, include_weights: "true" })}`, `${selectedRunName}_bundle.zip`).catch((e) => notify(e.message, "warn")),
+							children: [h(Download, { className: "h-3.5 w-3.5" }), "Download Run ZIP"]
+						}),
+						jsxs(Button, {
+							variant: "outline",
+							size: "xs",
+							disabled: false,
+							title: "Download full training run or live worker log (/api/v1/train/log)",
+							onClick: () => void downloadUrl(`/api/v1/train/log?${qs({ run_name: selectedRunName || liveBanner?.run_name || void 0 })}`, `${selectedRunName || liveBanner?.run_name || "active"}_training.log`).catch((e) => notify(e.message, "warn")),
 							children: [h(Download, { className: "h-3.5 w-3.5" }), "Download Training Log"]
 						}),
 						jsxs(Button, {
@@ -25367,6 +25913,7 @@ function TrainingParamsView({ notify, backendOnline }) {
 						className: "flex items-center gap-2",
 						children: [
 							h(Input, { value: search, onChange: (e) => setSearch(e.target.value), placeholder: "Filter 58 parameters…", className: "h-8 w-52 text-xs" }),
+							jsxs(Button, { variant: "outline", size: "xs", onClick: () => void downloadUrl("/api/v1/system/logs/download?name=solarpv.log", "solarpv.log").catch((e) => notify(e.message, "warn")), children: [h(Download, { className: "h-3.5 w-3.5" }), "Download App Log"] }),
 							jsxs(Button, { variant: "outline", size: "xs", onClick: () => void resetDefaults(), children: [h(RotateCcw, { className: "h-3.5 w-3.5" }), "Reset Defaults"] })
 						]
 					})
@@ -25378,10 +25925,14 @@ function TrainingParamsView({ notify, backendOnline }) {
 				children: h("div", {
 					className: "flex flex-wrap gap-2",
 					children: [
-						{ id: "rgb_cpu", label: "RGB · CPU" },
-						{ id: "rgb_gpu", label: "RGB · GPU" },
+						{ id: "ir_gpu_fresh", label: "IR · GPU (Fresh Run)" },
+						{ id: "ir_gpu_finetune", label: "IR · GPU (Fine-Tune)" },
+						{ id: "rgb_gpu_fresh", label: "RGB · GPU (Fresh Run)" },
+						{ id: "rgb_gpu_finetune", label: "RGB · GPU (Fine-Tune)" },
+						{ id: "ir_gpu", label: "IR · GPU (Classic)" },
+						{ id: "rgb_gpu", label: "RGB · GPU (Classic)" },
 						{ id: "ir_cpu", label: "IR · CPU" },
-						{ id: "ir_gpu", label: "IR · GPU" }
+						{ id: "rgb_cpu", label: "RGB · CPU" }
 					].map((p) => jsxs(Button, { key: p.id, variant: "default", size: "sm", onClick: () => void applyPreset(p.id), children: [h(SlidersHorizontal, { className: "h-3.5 w-3.5" }), p.label] }))
 				})
 			}),
@@ -25531,6 +26082,20 @@ function ExportOnnxView({ notify }) {
 			}),
 			output && /* @__PURE__ */ import_jsx_runtime.jsx(Panel, {
 				title: "Export Result",
+					actions: (() => {
+						try {
+							const parsedOut = JSON.parse(output || "{}");
+							if (parsedOut?.zip_path) {
+								return import_jsx_runtime.jsxs(Button, {
+									variant: "primary",
+									size: "xs",
+									onClick: () => void downloadUrl(`/api/v1/model/export-onnx-zip?${qs({ zip_path: parsedOut.zip_path })}`, parsedOut.zip_path.split(/[\\/]/).pop() || "onnx_package.zip").catch((e) => notify(e.message, "warn")),
+									children: [import_jsx_runtime.jsx(Download, { className: "h-3.5 w-3.5" }), "Download ONNX ZIP"]
+								});
+							}
+						} catch {}
+						return null;
+					})(),
 				bodyClassName: "p-0",
 				children: /* @__PURE__ */ import_jsx_runtime.jsx("pre", {
 					className: "max-h-60 overflow-auto p-4 font-mono text-xs text-[var(--text-secondary)]",
@@ -25803,9 +26368,49 @@ function App() {
 	import_react.useEffect(() => {
 		saveLocal("datasetParent", datasetParent);
 	}, [datasetParent]);
+	const [pastedVlmAttachment, setPastedVlmAttachment] = import_react.useState(null);
 	import_react.useEffect(() => {
 		saveLocal("det.moduleType", detectModuleType);
 	}, [detectModuleType]);
+	import_react.useEffect(() => {
+		const onGlobalKey = (e) => {
+			if (e.ctrlKey && !e.altKey && !e.metaKey && e.key === "Tab") {
+				const tabs = openTabsRef.current || [];
+				if (tabs.length > 1) {
+					e.preventDefault();
+					setActiveTabId((cur) => {
+						const idx = Math.max(0, tabs.findIndex((t) => t.id === cur));
+						const next = (idx + (e.shiftKey ? -1 : 1) + tabs.length) % tabs.length;
+						return tabs[next].id;
+					});
+				}
+			}
+		};
+		const onGlobalPaste = async (e) => {
+			const items = Array.from(e.clipboardData?.items || []);
+			const imgItem = items.find((it) => it.kind === "file" && String(it.type || "").startsWith("image/"));
+			if (!imgItem) return;
+			const file = imgItem.getAsFile();
+			if (!file) return;
+			e.preventDefault();
+			try {
+				const uploaded = await uploadChatAttachment(file, "vlm");
+				if (uploaded?.attachment_id) {
+					setPastedVlmAttachment({ id: uploaded.attachment_id, name: file.name || "pasted_thermal.png" });
+					setSidebarOpen(true);
+					notify("Pasted thermal image attached to VLM Auditor.", "ok");
+				}
+			} catch (err) {
+				notify(err instanceof Error ? err.message : "Clipboard image attach failed.", "warn");
+			}
+		};
+		window.addEventListener("keydown", onGlobalKey);
+		document.addEventListener("paste", onGlobalPaste);
+		return () => {
+			window.removeEventListener("keydown", onGlobalKey);
+			document.removeEventListener("paste", onGlobalPaste);
+		};
+	}, [notify]);
 	import_react.useEffect(() => {
 		if (!newTabMenuOpen) return;
 		const onDown = (e) => {
@@ -25887,10 +26492,7 @@ function App() {
 		refreshClasses(false);
 		api("/api/v1/ui-state").then((st) => {
 			if (st?.values && typeof st.values === "object") {
-				for (const [key, raw] of Object.entries(st.values)) {
-                    if (key === "hosted_token") continue;
-                    UI_STATE_CACHE[key] = decodeState(raw);
-                }
+				for (const [k, raw] of Object.entries(st.values)) { if (k !== "hosted_token") UI_STATE_CACHE[k] = decodeUiStateValue(raw); }
 				if (UI_STATE_CACHE.datasetParent && !datasetParent) setDatasetParent(String(UI_STATE_CACHE.datasetParent));
 			}
 		}).catch(() => {});

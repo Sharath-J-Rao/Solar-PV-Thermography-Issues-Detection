@@ -18,7 +18,7 @@ def render_ui_html(*, ai_copilot_enabled: bool = True) -> str:
         html = asset.read_text(encoding="utf-8")
         flag = "true" if ai_copilot_enabled else "false"
         html = html.replace(
-            'window.__SOLARPV_CONFIG__ = {"aiCopilotEnabled": true, "appVersion": "2.9.63"};',
+            'window.__SOLARPV_CONFIG__ = {"aiCopilotEnabled": true, "appVersion": "2.9.67.2"};',
             f'window.__SOLARPV_CONFIG__ = {{"aiCopilotEnabled": {flag}, "appVersion": "{__version__}"}};',
         )
         return html

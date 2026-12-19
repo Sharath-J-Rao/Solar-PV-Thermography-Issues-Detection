@@ -41,7 +41,7 @@ def test_vlm_training_manager_stages_full_qwen2vl_qlora_workspace_and_normalizes
     from thermoai.store import SQLiteStore
     from thermoai.vlm_trainer import VLMTrainerError, VLMTrainingManager, normalize_vlm_template
 
-    assert __version__ == "2.9.63"
+    assert __version__ == "2.9.67.2"
     assert normalize_vlm_template("qwen2_5_vl") == "qwen2_vl"
     assert normalize_vlm_template("qwen2.5-vl") == "qwen2_vl"
     assert normalize_vlm_template("llava") == "llava"

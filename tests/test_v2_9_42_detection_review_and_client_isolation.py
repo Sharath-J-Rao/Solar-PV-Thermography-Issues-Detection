@@ -21,7 +21,7 @@ def test_reclassify_edit_thermal_sync_and_undo_on_clipped_option2_polygons(tmp_p
     from thermoai.schemas import DetectionEditRequest
     from thermoai.store import SQLiteStore
 
-    assert __version__ == "2.9.63"
+    assert __version__ == "2.9.67.2"
 
     app_home = tmp_path / "home"
     app_home.mkdir()

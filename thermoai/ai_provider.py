@@ -294,6 +294,7 @@ def _request_ollama_native_chat(provider: Provider, payload: dict[str, Any], *, 
         "model": provider.model,
         "messages": ollama_messages,
         "stream": False,
+        "keep_alive": "15m",
         "options": {
             "temperature": float(payload.get("temperature", 0.1)),
             "num_predict": int(payload.get("max_tokens", 1400)),
@@ -423,10 +424,14 @@ def _normalize_response(provider: Provider, result: dict[str, Any]) -> dict[str,
 
 def chat(messages: list[dict[str, Any]], *, tools: list[dict[str, Any]] | None = None,
          max_tokens: int = 1200, temperature: float = 0.2, target: str = "copilot",
-         timeout: float = 90.0) -> dict[str, Any]:
+         timeout: float | None = None, model_override: str | None = None) -> dict[str, Any]:
     """Call configured providers in order; fall back on quota or service failures."""
     norm_target = str(target or "copilot").strip().casefold()
+    eff_timeout = float(timeout) if timeout is not None else (240.0 if norm_target in {"vlm", "vlm_strict"} else 90.0)
     providers = configured_providers(target=norm_target)
+    if model_override and str(model_override).strip() and providers:
+        clean_ov = str(model_override).strip()
+        providers = [Provider(p.name, p.api_key, clean_ov, p.base_url) for p in providers]
     if not providers:
         if norm_target in {"vlm", "vlm_strict"}:
             raise AIProviderError(
@@ -441,7 +446,7 @@ def chat(messages: list[dict[str, Any]], *, tools: list[dict[str, Any]] | None =
     for provider in providers:
         try:
             _wait_for_provider_slot(provider.name)
-            return {**_normalize_response(provider, _request_json(provider, payload, timeout=timeout)),
+            return {**_normalize_response(provider, _request_json(provider, payload, timeout=eff_timeout)),
                     "provider": provider.name, "model": provider.model, "fallback": bool(failures)}
         except urllib.error.HTTPError as exc:
             detail = _extract_http_error_detail(exc)

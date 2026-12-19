@@ -97,12 +97,10 @@ def _checkpoint_deterministic_setting(resume_dir: Path | None) -> bool | None:
 
 
 def _effective_ignore_warmup(requested: int | None, metadata: dict[str, Any]) -> int | None:
-    """Resolve the UI override and the saved setting before constructing the model."""
     value = requested if requested is not None else metadata.get("incomplete_label_warmup_epochs")
     if value is not None and (type(value) is not int or not 0 <= value <= 200):
         raise ValueError("Saved ignore-mask warmup must be an integer from 0 to 200 or null")
     return value
-
 
 def execute_training_job(
     request: Any,
@@ -439,12 +437,26 @@ def execute_training_job(
             candidate_imgs: list[Path] = []
             if has_replay_bank or needs_replay_scan:
                 try:
-                    for y_cand in discover_dataset_yamls(dataset_parent_value):
-                        img_folder = y_cand.parent / "images"
-                        if img_folder.is_dir():
-                            for img_p in img_folder.rglob("*"):
-                                if img_p.is_file() and img_p.suffix.lower() in IMAGE_EXTENSIONS:
-                                    candidate_imgs.append(img_p)
+                    from .training import _read_split_image_paths as _scan_split_paths
+                    seen_cand_p: set[Path] = set()
+                    scan_roots = [Path(dataset_parent_value)]
+                    if request.validation_dataset_dir and str(request.validation_dataset_dir).strip():
+                        val_r = Path(str(request.validation_dataset_dir)).expanduser()
+                        if val_r.is_dir():
+                            scan_roots.append(val_r)
+                    for s_root in scan_roots:
+                        for y_cand in discover_dataset_yamls(s_root):
+                            for sp_k in ("train", "val"):
+                                for sp_im in _scan_split_paths(y_cand, sp_k):
+                                    if sp_im.is_file() and sp_im.suffix.lower() in IMAGE_EXTENSIONS and sp_im not in seen_cand_p:
+                                        seen_cand_p.add(sp_im)
+                                        candidate_imgs.append(sp_im)
+                            img_folder = y_cand.parent / "images"
+                            if img_folder.is_dir():
+                                for img_p in img_folder.rglob("*"):
+                                    if img_p.is_file() and img_p.suffix.lower() in IMAGE_EXTENSIONS and img_p not in seen_cand_p:
+                                        seen_cand_p.add(img_p)
+                                        candidate_imgs.append(img_p)
                     src_count_est = len(candidate_imgs)
                     if (has_replay_bank or needs_replay_scan) and candidate_imgs:
                         from concurrent.futures import ThreadPoolExecutor as _HashPool
@@ -569,10 +581,20 @@ def execute_training_job(
                                 "module_type": src_mod_type,
                                 "training_only": True,
                             }
-                            if y_cfg.get("known_active_classes"):
-                                sub_cfg["known_active_classes"] = y_cfg["known_active_classes"]
+                            folder_cls_union: set[int] = set()
+                            for full_im in raw_pool:
+                                if full_im.is_file() and _image_label_path(full_im).is_file():
+                                    folder_cls_union.update(_classes_in_label_file(full_im))
+                            if isinstance(y_cfg.get("known_active_classes"), list):
+                                for ka in y_cfg["known_active_classes"]:
+                                    if isinstance(ka, int) and not isinstance(ka, bool) and 0 <= ka < len(canonical_names):
+                                        folder_cls_union.add(ka)
+                            if folder_cls_union:
+                                sub_cfg["known_active_classes"] = sorted(folder_cls_union)
                             if y_cfg.get("known_absent_classes"):
                                 sub_cfg["known_absent_classes"] = y_cfg["known_absent_classes"]
+                            if y_cfg.get("remapped_absent_classes"):
+                                sub_cfg["remapped_absent_classes"] = y_cfg["remapped_absent_classes"]
                             sub_yaml.write_text(_mix_yaml.safe_dump(sub_cfg, sort_keys=False), encoding="utf-8")
                             mix_yamls.append(sub_yaml)
 
@@ -667,8 +689,24 @@ def execute_training_job(
                                                  "positive_source_images_copied": False})
                         data_yaml = cached_yaml
                 except PathBoundaryError:
-                    # External standalone YAMLs are intentionally allowed outside the app cache.
-                    pass
+                    # External standalone YAMLs without a supervision_manifest are auto-prepared via prepare_virtual_dataset
+                    # so single-folder datasets still get folder-level supervision masks and a disjoint train/val split.
+                    raw_ext_cfg = _safe_yaml_load(data_yaml)
+                    if isinstance(raw_ext_cfg, dict) and not raw_ext_cfg.get("supervision_manifest"):
+                        prep_ext = prepare_virtual_dataset(
+                            data_yaml.parent,
+                            app_home / "cache" / "datasets",
+                            expected_dataset_yamls=[str(data_yaml)],
+                            validation_fraction=request.validation_fraction,
+                            seed=request.split_seed,
+                            split_strategy=request.split_strategy,
+                            technology_filter=str(getattr(request, "technology_filter", "all") or "all"),
+                            validation_dataset_dir=request.validation_dataset_dir,
+                            negative_samples=negative_sample_store().collect_images(),
+                        )
+                        data_yaml = Path(prep_ext["data_yaml"]).resolve()
+                        virtual_dataset_dir = Path(prep_ext["dataset_dir"]).resolve()
+                        dataset_summary = prep_ext
 
         # Record a real split only for application-prepared virtual datasets; an external YAML
         # may define its own split and must not be mislabeled as image-level or source-folder.
@@ -847,7 +885,6 @@ def execute_training_job(
         eff_inc = bool(getattr(request, "incomplete_label_ignore", False)) or bool(
             resumed_meta.get("incomplete_label_ignore", False)
         )
-        # Preserve an explicit zero and reuse the prior warmup when the resume request omits it.
         eff_warmup = _effective_ignore_warmup(getattr(request, "incomplete_label_warmup_epochs", None), resumed_meta)
         eff_freeze_bn = bool(getattr(request, "freeze_bn_stats", False)) or bool(
             resumed_meta.get("freeze_bn_stats", False)
@@ -977,6 +1014,12 @@ def execute_training_job(
             initial_metadata["deterministic_cuda_performance_note"] = performance_note
             logging.getLogger(__name__).warning(performance_note)
         run_dir.mkdir(parents=True, exist_ok=True)
+        from .training_preflight import run_production_training_preflight
+        pf_rec = run_production_training_preflight(app_home=app_home, data_yaml=data_yaml, variant=variant, requested_device=str(training_device), split_strategy=split_strategy_used, technology_filter=str(getattr(request, "technology_filter", "all") or "all"), base_weights=weights)
+        _write_run_metadata(run_dir / "preflight_receipt.json", pf_rec)
+        if pf_rec.get("overall_status") == "FAIL":
+            raise TrainingDataError("Production training preflight gate failed: " + "; ".join(f"{g['gate']}: {g['detail']}" for g in pf_rec.get("gates", []) if g.get("status") == "FAIL"))
+        initial_metadata["preflight_receipt_sha256"] = pf_rec.get("receipt_sha256")
         _write_run_metadata(run_dir / "run_metadata.json", initial_metadata)
         update_training_snapshot(
             status="running", run_name=run_name, run_dir=str(run_dir.resolve()),
@@ -1053,7 +1096,15 @@ def execute_training_job(
                 if getattr(request, "sequential_class_finetuning", False) and resume_dir is None:
                     from .training import discover_present_classes_in_dataset, stage_class_virtual_dataset
 
-                    present_classes = discover_present_classes_in_dataset(data_yaml)
+                    from .module_types import ALL_STAGE1_REMAPPED_SOURCE_CLASSES, MODULE_TYPE_EXCLUDED_CLASS_NAMES
+                    raw_present = discover_present_classes_in_dataset(data_yaml)
+                    t_excl = MODULE_TYPE_EXCLUDED_CLASS_NAMES.get(tech_filter, frozenset()) if tech_filter in {"crystalline_silicon", "thin_film"} else frozenset()
+                    present_classes = [
+                        c for c in raw_present
+                        if 0 <= int(c) < len(dataset_class_names)
+                        and dataset_class_names[int(c)] not in ALL_STAGE1_REMAPPED_SOURCE_CLASSES
+                        and dataset_class_names[int(c)] not in t_excl
+                    ] or raw_present
                     if getattr(request, "focus_classes", None):
                         from .module_types import consolidate_focus_class_indices
                         norm_focus = consolidate_focus_class_indices(
@@ -1266,6 +1317,14 @@ def execute_training_job(
         }
         metrics = read_run_metrics(run_dir)
         cache_cleanup = cleanup_virtual_dataset_cache()
+        run_bundle_zip: dict[str, Any] | None = None
+        try:
+            from .training_preflight import create_training_run_bundle_zip
+            _write_run_metadata(run_dir / "run_metadata.json", metadata)
+            run_bundle_zip = create_training_run_bundle_zip(run_dir, include_weights=True)
+            metadata["bundle_zip"] = run_bundle_zip
+        except Exception:
+            logging.debug("Training run bundle ZIP generation skipped safely", exc_info=True)
         ended_utc = datetime.now(timezone.utc).isoformat(timespec="seconds")
         model_artifact = Path(model_copy)
         precomputed_model_sha256 = store._file_sha256(model_artifact)

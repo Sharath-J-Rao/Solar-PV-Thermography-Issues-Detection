@@ -6,7 +6,7 @@
 
 <br>
 
-![Release](https://img.shields.io/badge/release-v2.9.59-orange?style=for-the-badge)
+![Release](https://img.shields.io/badge/release-v2.9.67.2-orange?style=for-the-badge)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/Backend-FastAPI-009688?style=for-the-badge&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
 ![Detector](https://img.shields.io/badge/Detector-YOLO26--OBB-FF5722?style=for-the-badge)
@@ -114,6 +114,15 @@ On Windows, `Start_Hosted_Docker.bat` and `Stop_Hosted_Docker.bat` start and sto
 
 See [HOSTED_DEPLOYMENT.md](HOSTED_DEPLOYMENT.md) for the required environment variables: `SOLARPV_DATA_ROOT`, `SOLARPV_ALLOWED_HOSTS`, and `SOLARPV_API_TOKEN` / `SOLARPV_JWT_SECRET` / `SOLARPV_JWT_JWKS_URL`.
 
+### 📦 Option C: Prebuilt Windows `.exe` *(no Python needed)*
+
+Each build of the [**Build Windows EXE**](.github/workflows/build-windows-exe.yml) workflow produces a standalone `SolarPV_Thermography_App.exe` folder (PyInstaller, `SolarPV.spec`):
+
+1. Open the repository's **Actions** tab → **Build Windows EXE** → **Run workflow** (or push a `v*` tag to publish it as a **Release** asset).
+2. Download the `SolarPV_Thermography_App_win64` artifact, unzip it and run `SolarPV_Thermography_App.exe`.
+
+The CI build bundles inference, raster, image, vector and MCP support; YOLO training (`torch`) is not bundled. To build locally instead, run `Build_Windows_EXE.bat`.
+
 ## 📚 Documentation
 
 | 📄 Document | 🎯 Purpose |
@@ -145,6 +154,6 @@ See [HOSTED_DEPLOYMENT.md](HOSTED_DEPLOYMENT.md) for the required environment va
 
 <div align="center">
 
-**Built with ☀️ by [Sharath J Rao](https://github.com/Sharath-J-Rao)** · v2.9.59
+**Built with ☀️ by [Sharath J Rao](https://github.com/Sharath-J-Rao)** · v2.9.67.2
 
 </div>

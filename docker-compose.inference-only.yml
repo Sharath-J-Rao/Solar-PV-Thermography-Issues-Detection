@@ -1,0 +1,5 @@
+services:
+  solarpv:
+    environment:
+      SOLARPV_INFERENCE_ONLY: "1"
+      SOLARPV_INFERENCE_DISPATCH_MODE: external

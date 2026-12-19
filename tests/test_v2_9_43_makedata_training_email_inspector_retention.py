@@ -17,7 +17,7 @@ def test_makedata_bigtiff_discovery_and_strict_featurecollection_json_pairing(tm
     from thermoai import __version__
     from thermoai.dataset_builder import discover_orthomosaic_geojson_pairs
 
-    assert __version__ == "2.9.63"
+    assert __version__ == "2.9.67.2"
 
     src_root = tmp_path / "sources"
     site_dir = src_root / "poly" / "site_alpha"

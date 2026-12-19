@@ -29,7 +29,7 @@ def test_thinfilm_positional_cell_hot_remap_to_cell_failure_and_pid_suspected_cr
     from thermoai.store import SQLiteStore
     from thermoai.vlm_service import resolve_mentioned_class
 
-    assert __version__ == "2.9.63"
+    assert __version__ == "2.9.67.2"
     cmap = load_class_map()
 
     # 1. All 4 positional thin-film cell-hot classes are in THIN_FILM_CONSOLIDATED_SOURCE_CLASSES

@@ -22,7 +22,11 @@ from .hybrid_pipeline import HybridRAGStore, export_vlm_sft_and_rag_package
 import sys
 
 
-def resolve_lora_trainer_command(workspace_dir: Path | None = None) -> dict[str, Any]:
+def resolve_lora_trainer_command(workspace_dir: Path | None = None, *, preferred_backend: str = "auto") -> dict[str, Any]:
+    py_exe_u = Path(sys.executable)
+    if str(preferred_backend or "auto").strip().lower() == "unsloth" and importlib.util.find_spec("unsloth") is not None:
+        sp = str(workspace_dir / "train_unsloth_qwen3vl_lora.py") if workspace_dir is not None else "train_unsloth_qwen3vl_lora.py"
+        return {"available": True, "engine": "unsloth-fastvision", "path": str(py_exe_u), "cmd_prefix": [str(py_exe_u), sp]}
     """Detect LLaMA-Factory CLI across active venv Scripts/bin, PATH, `python -m llamafactory.cli`, or built-in PEFT fallback."""
     py_exe = Path(sys.executable)
     exe_names = ("llamafactory-cli.exe", "llamafactory-cli") if os.name == "nt" else ("llamafactory-cli",)
@@ -41,6 +45,9 @@ def resolve_lora_trainer_command(workspace_dir: Path | None = None) -> dict[str,
     if has_peft:
         script_p = str(workspace_dir / "train_vlm_lora.py") if workspace_dir is not None else "train_vlm_lora.py"
         return {"available": True, "engine": "peft-transformers-builtin", "path": str(py_exe), "cmd_prefix": [str(py_exe), script_p]}
+    if importlib.util.find_spec("unsloth") is not None:
+        sp = str(workspace_dir / "train_unsloth_qwen3vl_lora.py") if workspace_dir is not None else "train_unsloth_qwen3vl_lora.py"
+        return {"available": True, "engine": "unsloth-fastvision", "path": str(py_exe), "cmd_prefix": [str(py_exe), sp]}
     return {"available": False, "engine": None, "path": None, "cmd_prefix": None}
 
 
@@ -54,11 +61,16 @@ _SAFE_TEMPLATE = re.compile(r"^[A-Za-z0-9_.-]{2,64}$")
 _SAFE_LORA_TARGET = re.compile(r"^[A-Za-z0-9_,.-]{1,256}$")
 
 
-def normalize_vlm_template(template: str | None) -> str:
-    """Normalize Qwen2.5-VL template aliases to LLaMA-Factory's canonical `qwen2_vl`."""
-    raw = str(template or "qwen2_vl").strip()
-    if raw in {"", "qwen2_5_vl", "qwen2.5_vl", "qwen2.5-vl", "qwen2-vl"}:
-        return "qwen2_vl"
+def normalize_vlm_template(template: str | None, *, base_model: str | None = None) -> str:
+    """Normalize Qwen3-VL (`qwen3_vl`) and Qwen2.5-VL (`qwen2_vl`) template aliases."""
+    raw = str(template or "").strip()
+    bm_low = str(base_model or "").casefold()
+    if raw in {"", "auto"}:
+        return "qwen3_vl" if "qwen3" in bm_low else "qwen2_vl"
+    if raw in {"qwen3_vl", "qwen3-vl", "qwen3.5_vl", "qwen3_5_vl"}:
+        return "qwen3_vl"
+    if raw in {"qwen2_vl", "qwen2_5_vl", "qwen2.5_vl", "qwen2.5-vl", "qwen2-vl"}:
+        return "qwen3_vl" if ("qwen3" in bm_low and raw == "qwen2_vl") else "qwen2_vl"
     if not _SAFE_TEMPLATE.fullmatch(raw):
         raise VLMTrainerError(f"Unsupported VLM template identifier: {raw!r}")
     return raw
@@ -112,6 +124,7 @@ def inspect_vlm_training_dataset_and_env(
     rejected_fp_count = 0
     needs_review_count = 0
     multiview_3panel_count = 0
+    per_class_confirmed: dict[int, int] = {}
 
     for j_rec in jobs_to_scan:
         run_id = str(j_rec["run_id"])
@@ -131,6 +144,8 @@ def inspect_vlm_training_dataset_and_env(
                     multiview_3panel_count += 1
             elif st == "confirmed":
                 confirmed_count += 1
+                c_i = int(row.get("model_index", row.get("class_index", 0)) or 0)
+                per_class_confirmed[c_i] = per_class_confirmed.get(c_i, 0) + 1
                 if has_mv:
                     multiview_3panel_count += 1
             elif st == "needs_review":
@@ -176,7 +191,15 @@ def inspect_vlm_training_dataset_and_env(
         "multiview_3panel_samples": multiview_3panel_count,
         "total_rag_rules": len(rag_rules),
         "custom_site_rag_rules": custom_rag,
+        "classes_with_20plus_examples": sum(1 for n in per_class_confirmed.values() if n >= 20),
+        "classes_with_50plus_examples": sum(1 for n in per_class_confirmed.values() if n >= 50),
+        "recommended_qwen3_tier": (
+            "24GB GPU Sweet Spot: Qwen3-VL-8B-Instruct LoRA (~12GB VRAM; 20-50+ examples/class reached)"
+            if any(n >= 20 for n in per_class_confirmed.values())
+            else "24GB GPU Co-Resident: qwen3-vl:8b-instruct (~8-12GB VRAM) + IEC RAG, or qwen3-vl:32b-instruct (4-bit sequential teacher)"
+        ),
         "environment": {
+            "unsloth_installed": importlib.util.find_spec("unsloth") is not None,
             "llamafactory_cli_available": bool(lora_res["available"]),
             "llamafactory_cli_path": lf_bin,
             "lora_engine": lora_res["engine"],
@@ -394,7 +417,7 @@ class VLMTrainingManager:
             if j and j.get("project_id"):
                 pid = str(j["project_id"])
 
-        base_model = str(config.get("base_model") or "Qwen/Qwen2.5-VL-7B-Instruct").strip()
+        base_model = str(config.get("base_model") or "Qwen/Qwen3-VL-8B-Instruct").strip()
         is_hf_repo_id = bool(re.fullmatch(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}/[A-Za-z0-9][A-Za-z0-9._-]{0,119}$", base_model)) and not Path(base_model).exists()
         is_local_path = (not is_hf_repo_id) and (
             base_model.startswith(("/", "~", "."))
@@ -413,7 +436,7 @@ class VLMTrainingManager:
         elif not _SAFE_MODEL_TAG.fullmatch(base_model):
             raise VLMTrainerError(f"Invalid HuggingFace / local model identifier: {base_model!r}")
 
-        template = normalize_vlm_template(config.get("template"))
+        template = normalize_vlm_template(config.get("template"), base_model=base_model)
         lora_target = str(config.get("lora_target") or "all").strip()
         if not _SAFE_LORA_TARGET.fullmatch(lora_target):
             raise VLMTrainerError("Invalid lora_target string.")
@@ -467,7 +490,8 @@ class VLMTrainingManager:
             "lora_target": lora_target,
             "freeze_vision_tower": bool(config.get("freeze_vision_tower", True)),
             "freeze_multi_modal_projector": bool(config.get("freeze_multi_modal_projector", False)),
-            "image_max_pixels": int(config.get("image_max_pixels") or 589824),
+            "image_max_pixels": int(config.get("image_max_pixels") or 1048576),
+            "trust_remote_code": True,
             "dataset_dir": workspace_dir.as_posix(),
             "dataset": "solarpv_thermal_vlm_sft",
             "template": template,
@@ -551,7 +575,7 @@ class VLMTrainingManager:
             )
 
         ws_dir_check = Path(prepared["workspace_dir"])
-        lora_res = resolve_lora_trainer_command(ws_dir_check)
+        lora_res = resolve_lora_trainer_command(ws_dir_check, preferred_backend=str(config.get("lora_backend") or "auto"))
         lf_bin = lora_res["path"]
         has_qwen_utils = importlib.util.find_spec("qwen_vl_utils") is not None or lora_res["engine"] == "peft-transformers-builtin"
         if not lora_res["available"] or (lora_res["engine"] != "peft-transformers-builtin" and not has_qwen_utils):
@@ -591,13 +615,16 @@ class VLMTrainingManager:
             }
 
         def _runner() -> None:
-            cmd_train = ([*lora_res["cmd_prefix"]] if lora_res["engine"] == "peft-transformers-builtin" else [*lora_res["cmd_prefix"], "train", str(prepared["train_yaml_path"])])
+            is_direct_py = lora_res["engine"] in {"peft-transformers-builtin", "unsloth-fastvision"}
+            cmd_train = ([*lora_res["cmd_prefix"]] if is_direct_py else [*lora_res["cmd_prefix"], "train", str(prepared["train_yaml_path"])])
             self._append_log(f"$ {' '.join(cmd_train)}", log_file)
             rc = -1
             try:
+                child_env = {**os.environ, "DISABLE_VERSION_CHECK": "1"}
                 proc = subprocess.Popen(
                     cmd_train,
                     cwd=str(ws_dir),
+                    env=child_env,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     text=True,
@@ -611,7 +638,7 @@ class VLMTrainingManager:
                     self._append_log(line, log_file)
                 rc = proc.wait()
 
-                if rc == 0 and auto_merge and not self._cancel_requested and lora_res["engine"] != "peft-transformers-builtin":
+                if rc == 0 and auto_merge and not self._cancel_requested and not is_direct_py:
                     cmd_merge = [*lora_res["cmd_prefix"], "export", str(prepared["merge_yaml_path"])]
                     with self._lock:
                         self._state["message"] = "LoRA SFT finished; merging LoRA adapter into standalone checkpoint…"
@@ -667,7 +694,7 @@ class VLMTrainingManager:
             if self._proc is not None and self._proc.poll() is None:
                 raise VLMTrainerError("A VLM training or Ollama build job is already running.")
 
-        base_tag = str(request_cfg.get("ollama_base_model") or "qwen2.5vl:7b").strip()
+        base_tag = str(request_cfg.get("ollama_base_model") or "qwen3-vl:8b-instruct").strip()
         target_name = str(request_cfg.get("ollama_model_name") or "solarpv-vlm").strip()
         if not _SAFE_OLLAMA_NAME.fullmatch(base_tag):
             raise VLMTrainerError(f"Invalid Ollama base model tag: {base_tag!r}")
@@ -822,7 +849,7 @@ class VLMTrainingManager:
             cmd = [
                 sys.executable, "-m", "pip", "install", "--upgrade",
                 "--cache-dir", str(pip_cache),
-                "llamafactory", "qwen-vl-utils", "peft", "accelerate",
+                "llamafactory", "qwen-vl-utils>=0.0.14", "peft", "accelerate",
             ]
             self._append_log(f"$ {' '.join(cmd)}", log_file)
             try:

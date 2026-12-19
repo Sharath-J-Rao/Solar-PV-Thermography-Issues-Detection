@@ -79,7 +79,51 @@ def build_router(*, store: SQLiteStore, app_home: Path, state: Any) -> APIRouter
                 except Exception as evidence_exc:
                     raise StoreError(f"Persisted source-image evidence is unavailable: {evidence_exc}") from evidence_exc
         if not isinstance(image_assets, list) or not image_assets or not source_root_value:
-            raise StoreError("This inference run has no persisted source-image evidence for ZIP regeneration.")
+            # Orthomosaic-Only / Batch run: rebuild reviewed orthomosaic detection ZIP directly from persisted detections!
+            from ..export import create_orthomosaic_detection_zip
+            ortho_assets = [a for a in (result.get("assets") or []) if isinstance(a, dict) and not a.get("detail_only")] or list(result.get("assets") or [])
+            if not ortho_assets:
+                raise StoreError("This inference run has no persisted assets for ZIP regeneration.")
+            live_rows = store.list_detections(str(job.get("run_id") or ""), include_retired=False, include_excluded=True)
+            active_rows = [r for r in live_rows if not r.get("excluded")]
+            excl_cnt = len(live_rows) - len(active_rows)
+            project_id = str(job["project_id"])
+            export_dir = app_home / "projects" / project_id / "exports"
+            export_dir.mkdir(parents=True, exist_ok=True)
+            previous = dict(result.get("image_detection_zip") or {})
+            prev_stem = Path(str(previous.get("storage_name") or f"{job_id[:12]}_ortho_detections.zip")).stem
+            storage_name = f"{prev_stem}_reviewed_{uuid.uuid4().hex[:8]}.zip"
+            archive_path = export_dir / storage_name
+            enriched_ortho_assets = [{**a, "detections": [r for r in active_rows if not a.get("asset_path") or not r.get("asset_path") or str(r.get("asset_path")) == str(a.get("asset_path"))]} for a in ortho_assets]
+            arc_res = create_orthomosaic_detection_zip(
+                enriched_ortho_assets,
+                output_path=archive_path,
+                archive_root_name=str(metadata.get("archive_root_name") or prev_stem),
+                metadata={**metadata, "reviewed_export": True, "excluded_detection_count": excl_cnt, "reviewed_from_job": job_id},
+                class_map=load_class_map(),
+            )
+            export_id = store.register_export(
+                project_id, "image_detection_zip", archive_path, run_id=job.get("run_id"), job_id=job_id,
+                sha256=arc_res["sha256"],
+                metadata={"file_name": arc_res["file_name"], "detection_count": arc_res["detection_count"], "reviewed": True},
+            )
+            descriptor = {
+                "export_id": export_id, "file_name": arc_res["file_name"], "storage_name": storage_name,
+                "download_url": f"/api/v1/detect/{job_id}/export-image-zip",
+                "image_count": arc_res["image_count"], "annotated_image_count": arc_res["annotated_image_count"],
+                "metadata_inventory_count": arc_res["metadata_inventory_count"], "detection_count": arc_res["detection_count"],
+                "omitted_image_count": 0, "sha256": arc_res["sha256"], "file_size_bytes": arc_res["file_size_bytes"],
+                "reviewed": True, "excluded_detection_count": excl_cnt,
+            }
+            latest = store.get_raw_job_result(job_id) or job
+            latest_result = dict(latest.get("result") or {})
+            latest_result["image_detection_zip"] = descriptor
+            completed_task = {"task_id": task_id, "status": "completed", "descriptor": descriptor, "updated_at": datetime.now(timezone.utc).isoformat()}
+            latest_result["review_image_zip_task"] = completed_task
+            latest_progress = dict(latest.get("progress") or {})
+            latest_progress["review_image_zip"] = completed_task
+            store.update_job(job_id, result=latest_result, progress=latest_progress, message="Inference completed; reviewed orthomosaic ZIP refreshed.")
+            return descriptor
         detections = {
             item["id"]: item
             for item in store.list_detections(str(job.get("run_id") or ""), include_retired=False, include_excluded=True)
@@ -238,10 +282,11 @@ def build_router(*, store: SQLiteStore, app_home: Path, state: Any) -> APIRouter
         image_assets = job["result"].get("image_detection_assets")
         evidence_ref = job["result"].get("image_detection_evidence_ref")
         source_root_value = job["result"].get("image_zip_source_root")
-        if (not isinstance(image_assets, list) or not image_assets) and not evidence_ref:
-            raise HTTPException(status_code=409, detail="This inference run has no persisted source-image evidence for ZIP regeneration.")
-        if not source_root_value:
-            raise HTTPException(status_code=409, detail="This inference run has no source folder for ZIP regeneration.")
+        ortho_assets = job["result"].get("assets")
+        has_raw_evidence = bool((isinstance(image_assets, list) and image_assets) or evidence_ref) and bool(source_root_value)
+        has_ortho_assets = isinstance(ortho_assets, list) and len(ortho_assets) > 0
+        if not has_raw_evidence and not has_ortho_assets:
+            raise HTTPException(status_code=409, detail="This inference run has no persisted source-image or orthomosaic assets for ZIP regeneration.")
         with state.review_zip_tasks_lock:
             active = state.review_zip_tasks.get(job_id)
             if active:
@@ -321,6 +366,13 @@ def build_router(*, store: SQLiteStore, app_home: Path, state: Any) -> APIRouter
             raise HTTPException(status_code=409, detail="Image-detection ZIP is available after inference has completed.")
         descriptor = ((job.get("result") or {}).get("image_detection_zip") or {})
         storage_name = str(descriptor.get("storage_name") or "")
+        if (not storage_name or Path(storage_name).name != storage_name) and isinstance((job.get("result") or {}).get("assets"), list) and (job.get("result") or {}).get("assets"):
+            try:
+                built_desc = _build_reviewed_image_detection_zip(job_id, f"ondemand-{uuid.uuid4().hex[:8]}")
+                descriptor = built_desc
+                storage_name = str(built_desc.get("storage_name") or "")
+            except Exception:
+                pass
         if not storage_name or Path(storage_name).name != storage_name:
             raise HTTPException(status_code=404, detail="This inference job has no image-detection ZIP export.")
         exports_root = app_home / "projects" / str(job["project_id"]) / "exports"

@@ -594,7 +594,7 @@ def export_vlm_sft_and_rag_package(
 ) -> Path:
     """Export a complete VLM Fine-Tuning (SFT LoRA) & RAG Corpus ZIP from reviewed SolarPV detections."""
     from .config import canonical_class_entries, inference_display_name
-    from .vlm_review import encode_crop_jpeg_bytes
+    from .vlm_review import DEFAULT_VLM_MAX_PIXELS, asset_polygon_to_qwen_bbox_2d, encode_crop_jpeg_bytes
 
     app_home_p = Path(app_home)
     rag_store = HybridRAGStore(app_home_p)
@@ -648,7 +648,8 @@ def export_vlm_sft_and_rag_package(
                 if len(poly) < 3:
                     continue
                 try:
-                    jpeg_bytes, bounds = encode_crop_jpeg_bytes(Path(ap), {"polygon": poly})
+                    eff_sft_px = int((vlm_train_params or {}).get("image_max_pixels") or DEFAULT_VLM_MAX_PIXELS)
+                    jpeg_bytes, bounds = encode_crop_jpeg_bytes(Path(ap), {"polygon": poly}, dynamic_resolution=True, max_pixels=eff_sft_px)
                     raw_markers_row = row.get("raw_image_markers") if isinstance(row.get("raw_image_markers"), list) else None
                     if raw_markers_row:
                         from .vlm_service import build_multiview_vlm_composite_jpeg
@@ -683,10 +684,12 @@ def export_vlm_sft_and_rag_package(
                     + "). Classify the anomaly against the 41-class SolarPV taxonomy and IEC TS 62446-3 rules, "
                     "or reject if false positive / sun glare."
                 )
+                bbox_2d_sft = None if is_false_pos else asset_polygon_to_qwen_bbox_2d(poly, bounds)
                 target_json = json.dumps({
                     "verdict": "reject_false_positive" if is_false_pos else "confirm_defect",
                     "class_name": None if is_false_pos else c_info["name"],
                     "display_name": "False Positive / Sun Glare" if is_false_pos else c_info["display_name"],
+                    "bbox_2d": bbox_2d_sft,
                     "iec_rule_applied": rule_ref,
                     "notes": str(row.get("notes") or ("Rejected false positive during human QA." if is_false_pos else f"Confirmed {c_info['display_name']} defect.")),
                 }, ensure_ascii=False)
@@ -722,7 +725,9 @@ def export_vlm_sft_and_rag_package(
                     "crop_bounds": [bounds.left, bounds.top, bounds.right, bounds.bottom],
                 })
 
-        zf.writestr("qwen2_5_vl_sharegpt_sft.jsonl", ("\n".join(sharegpt_lines) + "\n") if sharegpt_lines else "")
+        sft_joined = ("\n".join(sharegpt_lines) + "\n") if sharegpt_lines else ""
+        zf.writestr("qwen3_vl_sharegpt_sft.jsonl", sft_joined)
+        zf.writestr("qwen2_5_vl_sharegpt_sft.jsonl", sft_joined)
         zf.writestr("openai_vision_finetune.jsonl", ("\n".join(openai_lines) + "\n") if openai_lines else "")
         zf.writestr(
             "rag_knowledge_base.json",
@@ -747,9 +752,9 @@ def export_vlm_sft_and_rag_package(
             }, indent=2) + "\n",
         )
         tp_cfg = dict(vlm_train_params or {})
-        raw_tpl = str(tp_cfg.get("template") or "qwen2_vl").strip()
-        eff_tpl = "qwen2_vl" if raw_tpl in {"", "qwen2_5_vl", "qwen2.5_vl"} else raw_tpl
-        eff_model = str(tp_cfg.get("base_model") or "Qwen/Qwen2.5-VL-7B-Instruct").strip()
+        eff_model = str(tp_cfg.get("base_model") or "Qwen/Qwen3-VL-8B-Instruct").strip()
+        raw_tpl = str(tp_cfg.get("template") or ("qwen3_vl" if "qwen3" in eff_model.casefold() else "qwen2_vl")).strip()
+        eff_tpl = ("qwen3_vl" if "qwen3" in eff_model.casefold() else "qwen2_vl") if raw_tpl in {"", "auto"} else ("qwen3_vl" if raw_tpl in {"qwen3-vl", "qwen3_vl"} else ("qwen2_vl" if raw_tpl in {"qwen2_5_vl", "qwen2.5_vl", "qwen2_vl"} else raw_tpl))
         eff_ft = str(tp_cfg.get("finetuning_type") or "lora").strip()
         eff_rank = int(tp_cfg.get("lora_rank") or 16)
         eff_alpha = int(tp_cfg.get("lora_alpha") or 32)
@@ -760,7 +765,7 @@ def export_vlm_sft_and_rag_package(
         eff_lr = float(tp_cfg.get("learning_rate") or 1e-4)
         eff_ep = float(tp_cfg.get("num_train_epochs") or 3.0)
         eff_cut = int(tp_cfg.get("cutoff_len") or 2048)
-        eff_max_px = int(tp_cfg.get("image_max_pixels") or 589824)
+        eff_max_px = int(tp_cfg.get("image_max_pixels") or 1048576)
         eff_freeze_vt = bool(tp_cfg.get("freeze_vision_tower", True))
         eff_prec = str(tp_cfg.get("precision") or "bf16").strip().lower()
         eff_qbit = str(tp_cfg.get("quantization_bit") or "none").strip().lower()
@@ -804,6 +809,38 @@ def export_vlm_sft_and_rag_package(
             '    print("Running:", " ".join(CMD))\n'
             "    sys.exit(subprocess.call(CMD))\n",
         )
+        unsloth_lines = [
+            '"""High-speed 24GB-GPU Unsloth LoRA / 4-bit QLoRA trainer for Qwen3-VL-8B-Instruct with bbox_2d grounding."""',
+            "import json",
+            "from pathlib import Path",
+            "from PIL import Image",
+            f"MODEL_ID = {json.dumps(eff_model)}",
+            f"LOAD_IN_4BIT = {'True' if eff_qbit != 'none' else 'False'}",
+            f"LORA_RANK = {eff_rank}",
+            f"LORA_ALPHA = {eff_alpha}",
+            f"LR = {eff_lr}",
+            f"EPOCHS = {eff_ep}",
+            f"BATCH = {eff_bs}",
+            f"GRAD_ACCUM = {eff_ga}",
+            f"FREEZE_VISION = {'True' if eff_freeze_vt else 'False'}",
+            "def main():",
+            "    from unsloth import FastVisionModel",
+            "    from unsloth.trainer import UnslothVisionDataCollator",
+            "    from trl import SFTTrainer, SFTConfig",
+            "    model, tokenizer = FastVisionModel.from_pretrained(MODEL_ID, load_in_4bit=LOAD_IN_4BIT, use_gradient_checkpointing='unsloth')",
+            "    model = FastVisionModel.get_peft_model(model, finetune_vision_layers=not FREEZE_VISION, finetune_language_layers=True, finetune_attention_modules=True, finetune_mlp_modules=True, r=LORA_RANK, lora_alpha=LORA_ALPHA, lora_dropout=0.0, bias='none', random_state=42)",
+            "    samples = []",
+            "    for ln in Path('qwen3_vl_sharegpt_sft.jsonl').read_text(encoding='utf-8').splitlines():",
+            "        if not ln.strip(): continue",
+            "        rec = json.loads(ln); im = Image.open(rec['images'][0]).convert('RGB'); convs = rec['conversations']",
+            "        u_txt = convs[0]['value'].replace('<image>', '').strip(); a_txt = convs[1]['value']",
+            "        samples.append({'messages': [{'role': 'user', 'content': [{'type': 'image', 'image': im}, {'type': 'text', 'text': u_txt}]}, {'role': 'assistant', 'content': [{'type': 'text', 'text': a_txt}]}]})",
+            "    FastVisionModel.for_training(model)",
+            "    trainer = SFTTrainer(model=model, tokenizer=tokenizer, data_collator=UnslothVisionDataCollator(model, tokenizer), train_dataset=samples, args=SFTConfig(per_device_train_batch_size=BATCH, gradient_accumulation_steps=GRAD_ACCUM, warmup_ratio=0.05, num_train_epochs=EPOCHS, learning_rate=LR, logging_steps=5, optim='adamw_8bit', weight_decay=0.01, lr_scheduler_type='cosine', seed=42, output_dir='adapter_output', report_to='none', remove_unused_columns=False, dataset_text_field='', dataset_kwargs={'skip_prepare_dataset': True}))",
+            "    trainer.train(); model.save_pretrained('adapter_output'); tokenizer.save_pretrained('adapter_output')",
+            "if __name__ == '__main__': main()",
+        ]
+        zf.writestr("train_unsloth_qwen3vl_lora.py", "\n".join(unsloth_lines) + "\n")
         tq = chr(34) * 3
         sq = chr(39) * 3
         ollama_rules_summary = "\n".join(

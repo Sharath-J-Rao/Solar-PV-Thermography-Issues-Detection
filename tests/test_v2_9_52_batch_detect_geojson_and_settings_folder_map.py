@@ -16,7 +16,7 @@ def test_ui_exposes_batch_folder_detect_tab_and_extended_settings_folder_map() -
     from thermoai.auth import required_role_for_request
     from thermoai.tiling import TileWindow, tile_affine
 
-    assert __version__ == "2.9.63"
+    assert __version__ == "2.9.67.2"
     root = Path(__file__).resolve().parents[1]
     html = (root / "thermoai/web/index.html").read_text(encoding="utf-8")
 

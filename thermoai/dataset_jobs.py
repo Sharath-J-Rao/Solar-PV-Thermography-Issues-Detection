@@ -65,7 +65,9 @@ class DatasetJobService:
             if payload.get("create_grayscale_mirror"):
                 derived.extend(output / "gray scale" / bucket for bucket in buckets)
         else:
-            bucket = module_type_folder_name(str(payload.get("module_type") or "other"))
+            _raw_pm = str(payload.get("module_type") or "crystalline_silicon").strip()
+            _eff_pm = ("thin_film" if any(tok in str(payload.get("tif_path") or "").casefold() for tok in ("thin_film", "thin-film", "cdte", "first_solar")) else "crystalline_silicon") if _raw_pm.casefold() in {"", "auto"} else _raw_pm
+            bucket = module_type_folder_name(_eff_pm)
             derived = [output / bucket]
             if payload.get("create_grayscale_mirror"):
                 derived.append(output / "gray scale" / bucket)
@@ -187,7 +189,9 @@ class DatasetJobService:
                 )
             else:
                 request = MakeDatasetRequest.model_validate(payload)
-                technology_folder = module_type_folder_name(request.module_type)
+                eff_single_mod = ("thin_film" if any(tok in str(request.tif_path).casefold() for tok in ("thin_film", "thin-film", "cdte", "first_solar")) else "crystalline_silicon") if str(request.module_type or "").strip().casefold() in {"", "auto"} else request.module_type
+                request = request.model_copy(update={"module_type": eff_single_mod})
+                technology_folder = module_type_folder_name(eff_single_mod)
                 result = build_dataset_from_geojson(
                     request.tif_path, request.geojson_path,
                     Path(request.out_dir).expanduser() / technology_folder,
@@ -208,6 +212,21 @@ class DatasetJobService:
             # Report partial batches accurately; never treat failed/skipped pairs as complete.
             outcome = result.get("status", "completed")
             status = "completed" if outcome in {"completed", "partial"} else "failed"
+            if status == "completed":
+                try:
+                    from .dataset_package import create_dataset_package_zip
+                    ds_target_dir = Path(str(result.get("dataset_dir") or result.get("out_dir") or "")).expanduser()
+                    if ds_target_dir.is_dir() and not is_link_or_reparse_point(ds_target_dir):
+                        exports_dir = self.app_home / "cache" / "dataset_exports"
+                        exports_dir.mkdir(parents=True, exist_ok=True)
+                        z_out = exports_dir / f"dataset_{job_id[:10]}.zip"
+                        z_meta = create_dataset_package_zip(ds_target_dir, output_path=z_out)
+                        result["dataset_zip"] = {
+                            **z_meta,
+                            "download_url": f"/api/v1/dataset/export-zip?path={ds_target_dir}",
+                        }
+                except Exception:
+                    logging.getLogger(__name__).debug("Make Data binary ZIP packaging skipped safely", exc_info=True)
             message = ("Make Data completed." if outcome == "completed" else
                        "Make Data partially completed; review failed or skipped folders."
                        if outcome == "partial" else

@@ -5,9 +5,10 @@ Opening a dataset is read-only. Explicit label edits retain the existing backup 
 """
 from __future__ import annotations
 
-import json  # Parse VLM results.
-import re  # Locate structured provider output.
-import uuid  # Isolate concurrent label writes.
+import json
+import re
+import uuid
+
 import math
 import os
 import shutil
@@ -297,7 +298,7 @@ def audit_dataset_labels_for_ground(
     flagged: list[dict[str, Any]] = []
     checked_images = 0
     checked_boxes = 0
-    vlm_success = 0  # Count usable provider replies separately from attempts.
+    vlm_success = 0
     vlm_checked = 0
 
     for img_p, lbl_p in pairs:

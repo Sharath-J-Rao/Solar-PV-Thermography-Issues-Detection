@@ -12,16 +12,16 @@ pause
 exit /b %LAUNCH_EXIT%
 :installer_locked
 set "SOLARPV_INSTALL_LOCK_HELD="
-title Install Solar PV MCP Co-Pilot Components v2.9.63
+title Install Solar PV Qwen3-VL LoRA Fine-Tuning Components v2.9.67.2
 for %%I in ("%~dp0.") do set "APP_ROOT=%%~fI"
 cd /d "%APP_ROOT%"
 set "STATE_DIR=%LOCALAPPDATA%\SolarPV_Thermography_AI"
-set "APP_VERSION=2.9.63"
+set "APP_VERSION=2.9.67.2"
 set "VERSION_STATE_DIR=%STATE_DIR%\versions\%APP_VERSION%"
 set "STATE_FILE=%VERSION_STATE_DIR%\installation_path.txt"
 set "LEGACY_STATE_FILE=%STATE_DIR%\installation_path.txt"
 if not exist "%VERSION_STATE_DIR%" mkdir "%VERSION_STATE_DIR%" >nul 2>nul
-set "RESOLVED_PATH_FILE=%TEMP%\solarpv_mcp_path_%RANDOM%_%RANDOM%.txt"
+set "RESOLVED_PATH_FILE=%TEMP%\solarpv_vlm_path_%RANDOM%_%RANDOM%.txt"
 powershell -NoProfile -ExecutionPolicy Bypass -File "%APP_ROOT%\Resolve_Application_Folder.ps1" -StateDir "%STATE_DIR%" -VersionStateFile "%STATE_FILE%" -LegacyStateFile "%LEGACY_STATE_FILE%" -DefaultPath "%LOCALAPPDATA%\SolarPV_Thermography_AI" -AdjacentPath "%APP_ROOT%\..\SolarPV_Thermography_AI" -OutputFile "%RESOLVED_PATH_FILE%"
 if errorlevel 1 goto :pathfail
 if not exist "%RESOLVED_PATH_FILE%" goto :pathfail
@@ -52,42 +52,27 @@ if not defined APP_DIR goto :pathfail
 if not exist "%APP_DIR%\pyproject.toml" goto :pathfail
 set "PYTHONPATH=%APP_DIR%"
 cd /d "%APP_DIR%"
-echo Installing the official MCP SDK into the permanent SolarPV environment:
+echo Installing Qwen3-VL LoRA Fine-Tuning components (LLaMA-Factory, qwen-vl-utils>=0.0.14, PEFT, Accelerate) into:
 echo %INSTALL_DIR%\venv
 echo Pip download cache:
 echo %PIP_CACHE_DIR%
-"%PYTHON%" -c "import mcp; from importlib.metadata import version; from packaging.version import Version; assert Version('1.28') <= Version(version('mcp')) < Version('2'); from mcp.server.fastmcp import FastMCP" >nul 2>nul
-if not errorlevel 1 goto :verify_mcp
-"%PYTHON%" -m pip install --upgrade --cache-dir "%PIP_CACHE_DIR%" llamafactory qwen-vl-utils peft accelerate
+"%PYTHON%" -m pip install --upgrade --cache-dir "%PIP_CACHE_DIR%" "qwen-vl-utils>=0.0.14" peft accelerate llamafactory --log "%INSTALL_DIR%\logs\vlm_lora_dependencies_install.log"
 if errorlevel 1 goto :installfail
-rem Repair damaged SDK files only when ordinary dependency resolution did not fix imports.
-"%PYTHON%" -c "from mcp.server.fastmcp import FastMCP" >nul 2>nul
-if not errorlevel 1 goto :verify_mcp
-"%PYTHON%" -m pip install --force-reinstall --no-deps "mcp>=1.28,<2" --disable-pip-version-check --no-input --cache-dir "%PIP_CACHE_DIR%" --log "%INSTALL_DIR%\logs\vlm_lora_dependencies_install.log"
-if errorlevel 1 goto :installfail
-:verify_mcp
-"%PYTHON%" -m pip check
-if errorlevel 1 goto :installfail
-"%PYTHON%" -c "import mcp; from importlib.metadata import version; from packaging.version import Version; assert Version('1.28') <= Version(version('mcp')) < Version('2'); from mcp.server.fastmcp import FastMCP; print('MCP SDK verified:',version('mcp'))"
+"%PYTHON%" -c "import qwen_vl_utils, peft, accelerate; print('Qwen3-VL LoRA core libraries verified.')"
 if errorlevel 1 goto :installfail
 echo.
-echo MCP SDK is installed in the same permanent venv used by SolarPV.
-echo Configure your MCP host using the client configuration shown in the AI Co-Pilot tab.
-echo Restart the external MCP host after saving its configuration.
+echo Qwen3-VL LoRA Fine-Tuning components are installed in the permanent SolarPV venv.
+echo Optional high-speed Unsloth engine: "%PYTHON%" -m pip install --upgrade unsloth
 echo Log: %INSTALL_DIR%\logs\vlm_lora_dependencies_install.log
-rem Pause is handled by the outer entrypoint after mutex release.
 exit /b 0
 :pathfail
 echo Could not resolve or access the permanent application folder.
 echo Check: %STATE_DIR%\path_resolution.log
-rem Pause is handled by the outer entrypoint after mutex release.
 exit /b 1
 :venvfail
 echo Run Launch_Solar_PV_Thermography_Detection_App.bat first to create the permanent private venv.
-rem Pause is handled by the outer entrypoint after mutex release.
 exit /b 1
 :installfail
-echo MCP SDK installation or verification failed. Review:
+echo VLM LoRA component installation or verification failed. Review:
 echo %INSTALL_DIR%\logs\vlm_lora_dependencies_install.log
-rem Pause is handled by the outer entrypoint after mutex release.
 exit /b 1

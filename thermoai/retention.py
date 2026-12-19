@@ -214,6 +214,7 @@ def cleanup_managed_artifacts(
                     referenced_copilot_inputs.add(staged)
 
     active_dataset_refs: set[Path] = set()
+    active_job_ids: set[str] = set()
     current_reviewed_names: set[tuple[str, str]] = set()
     active_review_projects: set[str] = set()
     referenced_evidence: set[str] = set()
@@ -223,6 +224,9 @@ def cleanup_managed_artifacts(
         progress = job.get("progress") if isinstance(job.get("progress"), dict) else {}
         result_meta = job.get("result") if isinstance(job.get("result"), dict) else {}
         if status in _ACTIVE_STATUSES:
+            jid_act = str(job.get("id") or job.get("job_id") or "").strip()
+            if jid_act:
+                active_job_ids.add(jid_act.casefold())
             for raw_ref in (
                 request.get("prepared_dataset_dir"), request.get("data_yaml"),
                 progress.get("virtual_dataset_dir"), progress.get("virtual_dataset_yaml"),
@@ -272,12 +276,13 @@ def cleanup_managed_artifacts(
             try:
                 cache_root_resolved = cache_root.resolve(strict=True)
                 for candidate in cache_root_resolved.iterdir():
-                    if not candidate.name.casefold().startswith(("virtual_merge_", "replay_", "mix_")):
+                    if not candidate.name.casefold().startswith(("virtual_merge_", "replay_", "mix_", "seq_")):
                         continue
                     managed = (
                         _managed_direct_child(cache_root_resolved, candidate, "virtual_merge_")
                         or _managed_direct_child(cache_root_resolved, candidate, "replay_")
                         or _managed_direct_child(cache_root_resolved, candidate, "mix_")
+                        or _managed_direct_child(cache_root_resolved, candidate, "seq_")
                     )
                     if managed is None or not managed.exists() or not is_real_directory(managed):
                         continue
@@ -286,7 +291,9 @@ def cleanup_managed_artifacts(
                         if mtime > current_ts - virtual_merge_retention_days * 86400:
                             continue
                         resolved = managed.resolve(strict=True)
-                        if resolved in active_dataset_refs:
+                        cand_low = managed.name.casefold()
+                        owned_by_active_job = any(cand_low.endswith(f"_{ajid}") for ajid in active_job_ids)
+                        if resolved in active_dataset_refs or owned_by_active_job:
                             result["virtual_merge_preserved"].append(str(resolved))
                             continue
                         shutil.rmtree(resolved)

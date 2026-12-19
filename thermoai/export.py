@@ -1819,6 +1819,164 @@ def create_image_detection_zip(
         raise ExportError(f"Could not prepare image annotation workspace: {type(exc).__name__}: {exc}") from exc
 
 
+
+
+def create_orthomosaic_detection_zip(
+    assets: list[dict[str, Any]],
+    *,
+    output_path: str | Path,
+    archive_root_name: str,
+    metadata: dict[str, Any] | None = None,
+    class_map: ClassMap | None = None,
+) -> dict[str, Any]:
+    """Build an atomic binary .zip package for Orthomosaic-Only and Batch inference runs."""
+    import csv
+    from io import StringIO
+
+    cmap = class_map or load_class_map()
+    archive_path = Path(output_path).expanduser()
+    archive_path.parent.mkdir(parents=True, exist_ok=True)
+    safe_root = re.sub(r"[^A-Za-z0-9._ -]+", "_", str(archive_root_name or "orthomosaic_detections")).strip(" ._-")[:80] or "orthomosaic_detections"
+
+    tmp_zip = archive_path.with_name(f".{archive_path.name}.{uuid.uuid4().hex[:8]}.tmp")
+    total_dets = 0
+    crops_written = 0
+    overviews_written = 0
+
+    csv_buf = StringIO()
+    writer = csv.writer(csv_buf)
+    writer.writerow([
+        "asset_name", "detection_id", "class_index", "class_name", "class_display_name",
+        "review_status", "confidence", "t_max_c", "t_min_c", "delta_t_c",
+        "module_id", "missed_reason_code", "missed_reason", "raw_present_in_images", "notes",
+    ])
+
+    try:
+        with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+            for a_idx, asset in enumerate(assets):
+                if not isinstance(asset, dict):
+                    continue
+                ap_str = str(asset.get("asset_path") or asset.get("path") or "").strip()
+                ap = Path(ap_str).expanduser() if ap_str else None
+                asset_label = ap.name if (ap and ap.name) else f"asset_{a_idx + 1}"
+                if ap is not None and ap.is_file() and not ap.is_symlink():
+                    try:
+                        from .annotation import render_overview_png
+                        aw = max(1, int(asset.get("width") or 1024))
+                        ah = max(1, int(asset.get("height") or 1024))
+                        ov_png = render_overview_png(str(ap), aw, ah, 1400)
+                        zf.writestr(f"{safe_root}/overviews/{ap.stem}_overview.png", ov_png)
+                        overviews_written += 1
+                    except Exception:
+                        pass
+
+                dets = [d for d in (asset.get("detections") or []) if isinstance(d, dict) and not d.get("excluded")]
+                for d_idx, det in enumerate(dets):
+                    total_dets += 1
+                    c_idx = int(det.get("model_index", det.get("class_index", 0)) or 0)
+                    c_info = cmap.model_by_index.get(c_idx, {})
+                    c_name = str(c_info.get("name") or det.get("class_name") or f"class_{c_idx}")
+                    c_disp = inference_display_name(c_info) if c_info else str(det.get("class_display_name") or c_name)
+                    did = str(det.get("id") or f"det_{d_idx + 1}")
+                    meas = det.get("extra_measurement") if isinstance(det.get("extra_measurement"), dict) else {}
+                    md = det.get("missed_diagnosis") or meas.get("missed_diagnosis") or {}
+                    rc = det.get("raw_image_check") or meas.get("raw_image_check") or {}
+                    writer.writerow([
+                        asset_label,
+                        did,
+                        c_idx,
+                        c_name,
+                        c_disp,
+                        str(det.get("review_status") or "needs_review"),
+                        det.get("confidence", ""),
+                        det.get("t_max_c", meas.get("t_max_c", "")),
+                        det.get("t_min_c", meas.get("t_min_c", "")),
+                        det.get("delta_t_c", meas.get("delta_t_c", "")),
+                        det.get("module_id") or "",
+                        md.get("reason_code") or "",
+                        md.get("reason_summary") or md.get("summary") or "",
+                        rc.get("present_in_raw_images", ""),
+                        str(det.get("notes") or ""),
+                    ])
+                    if crops_written < 64 and ap is not None and ap.is_file() and not ap.is_symlink():
+                        geom = det.get("geometry") if isinstance(det.get("geometry"), dict) else {}
+                        poly = geom.get("polygon") or det.get("polygon") or []
+                        if isinstance(poly, (list, tuple)) and len(poly) >= 3:
+                            try:
+                                from .vlm_review import encode_crop_jpeg_bytes
+                                jpg_bytes, _ = encode_crop_jpeg_bytes(ap, {"polygon": poly})
+                                safe_did = re.sub(r"[^A-Za-z0-9._-]+", "_", did)[:48]
+                                zf.writestr(f"{safe_root}/crops/{crops_written + 1:03d}_{safe_did}_{c_name}.jpg", jpg_bytes)
+                                crops_written += 1
+                            except Exception:
+                                pass
+
+                # Include georeferenced WGS84 GeoJSON & KML when CRS + affine transform exist
+                if asset.get("crs") and asset.get("transform") and dets:
+                    geo_asset_in = {
+                        "coordinate_space": "georeferenced",
+                        "asset_id": str(asset.get("asset_id") or f"asset_{a_idx + 1}"),
+                        "asset_path": ap_str or asset_label,
+                        "crs": asset.get("crs"),
+                        "crs_wkt": asset.get("crs_wkt"),
+                        "transform": asset.get("transform"),
+                        "width": int(asset.get("width") or 1024),
+                        "height": int(asset.get("height") or 1024),
+                        "detections": [
+                            {
+                                **d,
+                                "class_index": int(d.get("model_index", d.get("class_index", 0)) or 0),
+                                "polygon": ((d.get("geometry") or {}).get("polygon") if isinstance(d.get("geometry"), dict) else None) or d.get("polygon") or [],
+                                "confidence": float(d.get("confidence") if d.get("confidence") is not None else 1.0),
+                            }
+                            for d in dets
+                            if (((d.get("geometry") or {}).get("polygon") if isinstance(d.get("geometry"), dict) else None) or d.get("polygon"))
+                        ],
+                    }
+                    try:
+                        gj_doc = build_inference_geojson([geo_asset_in], class_map=cmap)
+                        zf.writestr(f"{safe_root}/{Path(asset_label).stem}_detections_wgs84.geojson", json.dumps(gj_doc, indent=2, ensure_ascii=False))
+                    except Exception:
+                        pass
+                    try:
+                        kml_bytes = build_inference_kml([geo_asset_in], class_map=cmap)
+                        zf.writestr(f"{safe_root}/{Path(asset_label).stem}_detections.kml", kml_bytes)
+                    except Exception:
+                        pass
+
+            zf.writestr(f"{safe_root}/detections_summary.csv", csv_buf.getvalue())
+            manifest_payload = {
+                "schema_version": "1.0.0",
+                "archive_kind": "orthomosaic_detection_package",
+                "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "archive_root_name": safe_root,
+                "asset_count": len(assets),
+                "detection_count": total_dets,
+                "overview_count": overviews_written,
+                "crop_count": crops_written,
+                "metadata": metadata or {},
+            }
+            zf.writestr(f"{safe_root}/manifest.json", json.dumps(manifest_payload, indent=2, ensure_ascii=False))
+
+        os.replace(tmp_zip, archive_path)
+    finally:
+        tmp_zip.unlink(missing_ok=True)
+
+    digest = _sha256_file(archive_path)
+    fsize = int(archive_path.stat().st_size)
+    return {
+        "file_name": f"{safe_root}.zip",
+        "output_path": str(archive_path),
+        "image_count": overviews_written + crops_written,
+        "annotated_image_count": crops_written,
+        "metadata_inventory_count": len(assets),
+        "detection_count": total_dets,
+        "omitted_image_count": 0,
+        "sha256": digest,
+        "file_size_bytes": fsize,
+    }
+
+
 def _sha256_stream(stream: Any) -> str:
     """Hash an already-open binary stream without loading the whole file into memory."""
     digest = hashlib.sha256()

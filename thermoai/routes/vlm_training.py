@@ -1,6 +1,8 @@
 """Routes for the in-app VLM Fine-Tuning & Local Ollama Domain-Model Studio."""
 from __future__ import annotations
 
+from pathlib import Path
+import shutil
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
@@ -63,5 +65,118 @@ def build_vlm_training_router(manager: VLMTrainingManager) -> APIRouter:
             return manager.get_learning_insights(project_id=project_id, scope_job_id=scope_job_id)
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+    @router.get("/api/v1/train/vlm/log")
+    def download_vlm_training_log(workspace_name: str | None = Query(default=None, max_length=160)):
+        import re as _re
+        from fastapi.responses import Response
+        from ..filesystem import is_regular_nonsymlink_file
+
+        st = manager.get_status()
+        ws_candidates = []
+        if workspace_name and _re.fullmatch(r"[A-Za-z0-9._:-]{1,160}", workspace_name):
+            ws_candidates.append(manager.app_home / "models" / "vlm_lora" / workspace_name)
+        if st.get("workspace_dir"):
+            ws_candidates.append(Path(str(st["workspace_dir"])))
+        vlm_root = manager.app_home / "models" / "vlm_lora"
+        if vlm_root.is_dir():
+            ws_candidates.extend(sorted((d for d in vlm_root.iterdir() if d.is_dir()), key=lambda p: p.stat().st_mtime, reverse=True)[:6])
+        for ws in ws_candidates:
+            for lf in ("vlm_training.log", "ollama_build.log"):
+                cand = ws / lf
+                if is_regular_nonsymlink_file(cand):
+                    return Response(
+                        content=cand.read_bytes(),
+                        media_type="text/plain; charset=utf-8",
+                        headers={"Cache-Control": "no-store", "Content-Disposition": f'attachment; filename="{ws.name}_{lf}"'},
+                    )
+        dep_log = manager.app_home / "logs" / "vlm_lora_dependencies_install.log"
+        if is_regular_nonsymlink_file(dep_log):
+            return Response(
+                content=dep_log.read_bytes(),
+                media_type="text/plain; charset=utf-8",
+                headers={"Cache-Control": "no-store", "Content-Disposition": 'attachment; filename="vlm_lora_dependencies_install.log"'},
+            )
+        mem_lines = "\n".join(st.get("logs") or []) or f"VLM Studio Status: {st.get('status')} — {st.get('message')}"
+        return Response(
+            content=(mem_lines + "\n").encode("utf-8"),
+            media_type="text/plain; charset=utf-8",
+            headers={"Cache-Control": "no-store", "Content-Disposition": 'attachment; filename="vlm_studio.log"'},
+        )
+
+    @router.get("/api/v1/train/vlm/download-file")
+    def download_vlm_workspace_artifact(
+        file_kind: str = Query(..., pattern="^(sft_jsonl|openai_jsonl|train_yaml|merge_yaml|unsloth_py|llamafactory_py|modelfile|rag_kb|dataset_info|workspace_zip)$"),
+        workspace_name: str | None = Query(default=None, max_length=160),
+    ):
+        import tempfile
+        import zipfile
+        from fastapi.responses import FileResponse
+        from starlette.background import BackgroundTask
+        from ..filesystem import is_link_or_reparse_point, is_regular_nonsymlink_file, resolve_within_root
+
+        vlm_root = (manager.app_home / "models" / "vlm_lora").resolve()
+        ws_dir: Path | None = None
+        if workspace_name:
+            if Path(workspace_name).name != workspace_name:
+                raise HTTPException(status_code=422, detail="Invalid VLM workspace name.")
+            ws_dir = resolve_within_root(vlm_root, workspace_name, label="VLM workspace", must_exist=True)
+        else:
+            st = manager.get_status()
+            if st.get("workspace_dir") and Path(str(st["workspace_dir"])).is_dir():
+                ws_dir = Path(str(st["workspace_dir"])).resolve()
+            elif vlm_root.is_dir():
+                dirs = sorted((d for d in vlm_root.iterdir() if d.is_dir() and not is_link_or_reparse_point(d)), key=lambda p: p.stat().st_mtime, reverse=True)
+                if dirs:
+                    ws_dir = dirs[0]
+        if ws_dir is None or not ws_dir.is_dir():
+            raise HTTPException(status_code=404, detail="No prepared VLM workspace found yet. Click 'Prepare SFT Workspace on Disk' first.")
+
+        if file_kind == "workspace_zip":
+            tmp_d = Path(tempfile.mkdtemp(prefix="solarpv_vlm_ws_"))
+            z_out = tmp_d / f"{ws_dir.name}_bundle.zip"
+            with zipfile.ZipFile(z_out, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+                for item in sorted(ws_dir.rglob("*")):
+                    if is_regular_nonsymlink_file(item) and item.stat().st_size <= 512 * 1024 * 1024:
+                        zf.write(item, f"{ws_dir.name}/{item.relative_to(ws_dir).as_posix()}")
+            return FileResponse(
+                z_out, media_type="application/zip", filename=z_out.name,
+                headers={"Cache-Control": "no-store"},
+                background=BackgroundTask(lambda d=tmp_d: shutil.rmtree(d, ignore_errors=True)),
+            )
+
+        file_map = {
+            "sft_jsonl": ("qwen3_vl_sharegpt_sft.jsonl", "qwen2_5_vl_sharegpt_sft.jsonl"),
+            "openai_jsonl": ("openai_vision_finetune.jsonl",),
+            "train_yaml": ("train_qwen25vl_lora.yaml",),
+            "merge_yaml": ("merge_qwen25vl_lora.yaml",),
+            "unsloth_py": ("train_unsloth_qwen3vl_lora.py",),
+            "llamafactory_py": ("train_vlm_lora.py",),
+            "modelfile": ("Modelfile.ollama",),
+            "rag_kb": ("rag_knowledge_base.json",),
+            "dataset_info": ("dataset_info.json",),
+        }
+        for cand_name in file_map[file_kind]:
+            fp = ws_dir / cand_name
+            if is_regular_nonsymlink_file(fp):
+                return FileResponse(fp, filename=f"{ws_dir.name}_{cand_name}", headers={"Cache-Control": "no-store"})
+        raise HTTPException(status_code=404, detail=f"Artifact '{file_kind}' was not found in VLM workspace {ws_dir.name}.")
+
+    @router.get("/api/v1/vlm/sft-packages/download")
+    def download_saved_vlm_sft_package(file_name: str = Query(..., min_length=3, max_length=220)):
+        from fastapi.responses import FileResponse
+        from ..filesystem import is_regular_nonsymlink_file, resolve_within_root
+
+        if Path(file_name).name != file_name or not file_name.lower().endswith(".zip"):
+            raise HTTPException(status_code=422, detail="Valid SFT package .zip file_name is required.")
+        pkg_root = manager.app_home / "vlm_sft_packages"
+        if pkg_root.is_dir():
+            for proj_dir in pkg_root.iterdir():
+                if proj_dir.is_dir():
+                    cand = resolve_within_root(proj_dir.resolve(), file_name, label="SFT package ZIP", must_exist=False)
+                    if is_regular_nonsymlink_file(cand):
+                        return FileResponse(cand, media_type="application/zip", filename=cand.name, headers={"Cache-Control": "no-store"})
+        raise HTTPException(status_code=404, detail=f"Saved SFT package not found: {file_name}")
 
     return router

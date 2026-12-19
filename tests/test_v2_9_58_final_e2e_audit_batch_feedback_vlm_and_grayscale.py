@@ -13,7 +13,7 @@ def test_auto_batch_geojson_only_review_tags_detected_vs_missed_without_auto_fp_
     from thermoai.missed_geojson_import import import_missed_issues_from_geojson
     from thermoai.store import SQLiteStore
 
-    assert __version__ == "2.9.63"
+    assert __version__ == "2.9.67.2"
 
     app_home = tmp_path / "home_58"
     app_home.mkdir()

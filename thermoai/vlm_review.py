@@ -19,8 +19,9 @@ from .filesystem import is_link_or_reparse_point, is_regular_nonsymlink_file
 
 MAX_VLM_DETECTIONS = 100
 MAX_VLM_CROP_BATCH = 16
-MAX_CROP_DIMENSION = 768
-MAX_CROP_BYTES = 450_000
+MAX_CROP_DIMENSION = 1536
+DEFAULT_VLM_MAX_PIXELS = 1_048_576
+MAX_CROP_BYTES = 1_800_000
 MAX_VLM_PATTERNS_PER_PROJECT = 100
 MAX_VLM_PATTERN_STORAGE_BYTES = 100 * 1024 * 1024
 
@@ -43,6 +44,123 @@ class CropBounds:
     @property
     def height(self) -> int:
         return self.bottom - self.top
+
+
+
+
+def strip_vlm_thinking_blocks(raw_text: str) -> str:
+    """Remove Qwen3-VL Thinking `<think>...</think>` blocks so structured JSON and concise prose stay clean."""
+    cleaned = re.sub(r"<think>.*?</think>", "", str(raw_text or ""), flags=re.DOTALL | re.IGNORECASE)
+    if "<think>" in cleaned.lower():
+        cleaned = re.split(r"</think>", cleaned, flags=re.IGNORECASE)[-1]
+    return cleaned.strip()
+
+
+def resize_pil_dynamic_qwen_vl(
+    image: Any,
+    *,
+    dynamic_resolution: bool = True,
+    max_pixels: int = DEFAULT_VLM_MAX_PIXELS,
+    min_pixels: int = 32 * 32 * 4,
+    patch_multiple: int = 32,
+) -> Any:
+    """Resize preserving native aspect ratio on Qwen3-VL's 32px grid without squashing thin hairlines."""
+    from PIL import Image
+    w, h = int(image.width), int(image.height)
+    if w < 1 or h < 1:
+        return image
+    if not dynamic_resolution:
+        work = image.copy()
+        work.thumbnail((768, 768), Image.Resampling.LANCZOS)
+        return work
+    eff_max = max(65536, min(4_194_304, int(max_pixels or DEFAULT_VLM_MAX_PIXELS)))
+    area = w * h
+    scale = 1.0
+    if area > eff_max:
+        scale = math.sqrt(eff_max / float(area))
+    elif area < min_pixels and max(w, h) < 256:
+        scale = min(2.0, math.sqrt(min_pixels / float(max(1, area))))
+    new_w = max(patch_multiple, int(round((w * scale) / patch_multiple)) * patch_multiple) if (w * scale) >= patch_multiple * 2 else max(1, int(round(w * scale)))
+    new_h = max(patch_multiple, int(round((h * scale) / patch_multiple)) * patch_multiple) if (h * scale) >= patch_multiple * 2 else max(1, int(round(h * scale)))
+    if new_w * new_h > eff_max and scale < 1.0:
+        shrink = math.sqrt(eff_max / float(new_w * new_h))
+        new_w = max(1, int(new_w * shrink))
+        new_h = max(1, int(new_h * shrink))
+    return image if (new_w, new_h) == (w, h) else image.resize((new_w, new_h), Image.Resampling.LANCZOS)
+
+
+def parse_qwen_bbox_2d(raw_val: Any) -> list[int] | None:
+    """Validate Qwen3-VL `bbox_2d` coordinates `[x1, y1, x2, y2]` scaled to `0..1000`."""
+    cand = raw_val
+    if isinstance(cand, list) and len(cand) >= 1 and isinstance(cand[0], dict) and "bbox_2d" in cand[0]:
+        cand = cand[0].get("bbox_2d")
+    elif isinstance(cand, dict) and "bbox_2d" in cand:
+        cand = cand.get("bbox_2d")
+    if not isinstance(cand, (list, tuple)) or len(cand) != 4:
+        return None
+    try:
+        vals = [float(v) for v in cand]
+    except (TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) for v in vals):
+        return None
+    if all(0.0 <= v <= 1.0 for v in vals) and max(vals) <= 1.0 and (vals[2] - vals[0]) > 0.01:
+        vals = [v * 1000.0 for v in vals]
+    x1, y1, x2, y2 = (max(0, min(1000, int(round(v)))) for v in vals)
+    if x2 < x1:
+        x1, x2 = x2, x1
+    if y2 < y1:
+        y1, y2 = y2, y1
+    if (x2 - x1) < 8 or (y2 - y1) < 8:
+        return None
+    return [x1, y1, x2, y2]
+
+
+def qwen_bbox_2d_to_asset_geometry(
+    bbox_2d: list[int] | tuple[int, int, int, int],
+    crop_bounds: CropBounds | list[int] | tuple[int, int, int, int],
+) -> dict[str, Any]:
+    """Map Qwen3-VL `[x1, y1, x2, y2]` (`0..1000` in crop space) directly to asset pixel OBB polygon."""
+    parsed = parse_qwen_bbox_2d(list(bbox_2d))
+    if parsed is None:
+        raise VLMReviewError("Invalid Qwen3-VL bbox_2d coordinates.")
+    if isinstance(crop_bounds, CropBounds):
+        left, top, right, bottom = crop_bounds.left, crop_bounds.top, crop_bounds.right, crop_bounds.bottom
+    else:
+        left, top, right, bottom = (int(crop_bounds[0]), int(crop_bounds[1]), int(crop_bounds[2]), int(crop_bounds[3]))
+    cw = max(1.0, float(right - left))
+    ch = max(1.0, float(bottom - top))
+    ax1 = round(left + (parsed[0] / 1000.0) * cw, 2)
+    ay1 = round(top + (parsed[1] / 1000.0) * ch, 2)
+    ax2 = round(left + (parsed[2] / 1000.0) * cw, 2)
+    ay2 = round(top + (parsed[3] / 1000.0) * ch, 2)
+    return {
+        "bbox_2d": parsed,
+        "box_xyxy_px": [ax1, ay1, ax2, ay2],
+        "polygon": [[ax1, ay1], [ax2, ay1], [ax2, ay2], [ax1, ay2]],
+    }
+
+
+def asset_polygon_to_qwen_bbox_2d(
+    polygon: list[list[float]],
+    crop_bounds: CropBounds | list[int] | tuple[int, int, int, int],
+) -> list[int]:
+    """Convert an asset-space OBB polygon into Qwen3-VL `[x1, y1, x2, y2]` (`0..1000`) within `crop_bounds`."""
+    if isinstance(crop_bounds, CropBounds):
+        left, top, right, bottom = crop_bounds.left, crop_bounds.top, crop_bounds.right, crop_bounds.bottom
+    else:
+        left, top, right, bottom = (int(crop_bounds[0]), int(crop_bounds[1]), int(crop_bounds[2]), int(crop_bounds[3]))
+    cw = max(1.0, float(right - left))
+    ch = max(1.0, float(bottom - top))
+    xs = [float(pt[0]) for pt in polygon if isinstance(pt, (list, tuple)) and len(pt) >= 2]
+    ys = [float(pt[1]) for pt in polygon if isinstance(pt, (list, tuple)) and len(pt) >= 2]
+    if not xs or not ys:
+        return [167, 167, 833, 833]
+    x1 = max(0, min(1000, int(round(((min(xs) - left) / cw) * 1000.0))))
+    y1 = max(0, min(1000, int(round(((min(ys) - top) / ch) * 1000.0))))
+    x2 = max(x1 + 8, min(1000, int(round(((max(xs) - left) / cw) * 1000.0))))
+    y2 = max(y1 + 8, min(1000, int(round(((max(ys) - top) / ch) * 1000.0))))
+    return [min(x1, 992), min(y1, 992), min(1000, x2), min(1000, y2)]
 
 
 def padded_crop_bounds(
@@ -98,7 +216,7 @@ def _scale_channel(channel: Any) -> Any:
     return out
 
 
-def _read_tiff_crop(path: Path, polygon: list[list[float]]) -> tuple[Any, CropBounds]:
+def _read_tiff_crop(path: Path, polygon: list[list[float]], *, dynamic_resolution: bool = True, max_pixels: int = DEFAULT_VLM_MAX_PIXELS) -> tuple[Any, CropBounds]:
     try:
         import numpy as np
         import rasterio
@@ -129,7 +247,7 @@ def _read_tiff_crop(path: Path, polygon: list[list[float]]) -> tuple[Any, CropBo
                     chs = [_scale_channel(sub[:, :, idx]) for idx in range(min(3, sub.shape[2]))]
                     rgb = np.stack(chs[:3], axis=2) if len(chs) >= 3 else np.repeat(chs[0][:, :, None], 3, axis=2)
                     im = Image.fromarray(rgb, mode="RGB")
-            im.thumbnail((MAX_CROP_DIMENSION, MAX_CROP_DIMENSION), Image.Resampling.LANCZOS)
+            im = resize_pil_dynamic_qwen_vl(im, dynamic_resolution=dynamic_resolution, max_pixels=max_pixels)
             return im, bounds
         except Exception as exc:
             raise VLMReviewError("GeoTIFF VLM crops require rasterio or tifffile + Pillow.") from exc
@@ -137,7 +255,7 @@ def _read_tiff_crop(path: Path, polygon: list[list[float]]) -> tuple[Any, CropBo
     with rasterio.open(path) as dataset:
         width, height = int(dataset.width), int(dataset.height)
         bounds = padded_crop_bounds(polygon, width, height)
-        scale = min(1.0, MAX_CROP_DIMENSION / max(bounds.width, bounds.height))
+        scale = (min(1.0, math.sqrt(max(65536, int(max_pixels)) / float(max(1, bounds.width * bounds.height)))) if dynamic_resolution else min(1.0, 768 / max(bounds.width, bounds.height)))
         out_w, out_h = max(1, round(bounds.width * scale)), max(1, round(bounds.height * scale))
         window = Window(bounds.left, bounds.top, bounds.width, bounds.height)
         if dataset.count == 1:
@@ -185,7 +303,7 @@ def _read_tiff_crop(path: Path, polygon: list[list[float]]) -> tuple[Any, CropBo
         return Image.fromarray(rgb, mode="RGB"), bounds
 
 
-def encode_crop_jpeg_bytes(path: str | Path, geometry: dict[str, Any]) -> tuple[bytes, CropBounds]:
+def encode_crop_jpeg_bytes(path: str | Path, geometry: dict[str, Any], *, dynamic_resolution: bool = True, max_pixels: int = DEFAULT_VLM_MAX_PIXELS) -> tuple[bytes, CropBounds]:
     """Read and encode a 20%-padded detection crop as bounded JPEG bytes."""
     try:
         from PIL import Image
@@ -198,7 +316,7 @@ def encode_crop_jpeg_bytes(path: str | Path, geometry: dict[str, Any]) -> tuple[
     if not isinstance(polygon, list):
         raise VLMReviewError("Detection source geometry does not contain a polygon.")
     if source.suffix.casefold() in {".tif", ".tiff", ".btf"}:
-        image, bounds = _read_tiff_crop(source, polygon)
+        image, bounds = _read_tiff_crop(source, polygon, dynamic_resolution=dynamic_resolution, max_pixels=max_pixels)
     elif source.suffix.casefold() in {".fff", ".seq"}:
         from .flir_radiometry import render_flir_raw_visual_uint8
         gray_u8 = render_flir_raw_visual_uint8(source)
@@ -206,8 +324,7 @@ def encode_crop_jpeg_bytes(path: str | Path, geometry: dict[str, Any]) -> tuple[
             raise VLMReviewError(f"Could not decode FLIR raw frame crop: {source.name}")
         bounds = padded_crop_bounds(polygon, int(gray_u8.shape[1]), int(gray_u8.shape[0]))
         cropped_u8 = gray_u8[bounds.top:bounds.bottom, bounds.left:bounds.right]
-        image = Image.fromarray(cropped_u8, mode="L").convert("RGB")
-        image.thumbnail((MAX_CROP_DIMENSION, MAX_CROP_DIMENSION), Image.Resampling.LANCZOS)
+        image = resize_pil_dynamic_qwen_vl(Image.fromarray(cropped_u8, mode="L").convert("RGB"), dynamic_resolution=dynamic_resolution, max_pixels=max_pixels)
     else:
         try:
             with Image.open(source) as original:
@@ -216,11 +333,9 @@ def encode_crop_jpeg_bytes(path: str | Path, geometry: dict[str, Any]) -> tuple[
                 if image.mode in {"I", "F"} or image.mode.startswith("I;16"):
                     import numpy as np
                     scaled = _scale_channel(np.asarray(image, dtype=np.float32))
-                    image = Image.fromarray(scaled, mode="L").convert("RGB")
-                    image.thumbnail((MAX_CROP_DIMENSION, MAX_CROP_DIMENSION), Image.Resampling.LANCZOS)
+                    image = resize_pil_dynamic_qwen_vl(Image.fromarray(scaled, mode="L").convert("RGB"), dynamic_resolution=dynamic_resolution, max_pixels=max_pixels)
                 else:
-                    image.thumbnail((MAX_CROP_DIMENSION, MAX_CROP_DIMENSION), Image.Resampling.LANCZOS)
-                    image = image.convert("RGB")
+                    image = resize_pil_dynamic_qwen_vl(image.convert("RGB"), dynamic_resolution=dynamic_resolution, max_pixels=max_pixels)
         except (OSError, ValueError, Image.DecompressionBombError) as exc:
             raise VLMReviewError(f"Could not read a selected detection crop: {exc}") from exc
     output = BytesIO()
@@ -242,7 +357,7 @@ def _encode_crop(path: str | Path, geometry: dict[str, Any]) -> tuple[str, CropB
 
 
 def _parse_json_response(raw: str) -> dict[str, Any]:
-    value = str(raw or "").strip()
+    value = strip_vlm_thinking_blocks(raw)
     if value.startswith("```"):
         value = value.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
     parsed: Any = None
@@ -476,6 +591,7 @@ def analyze_detection_patterns(
             "suggested_class": target, "confidence": confidence, "uncertain": uncertain,
             "explanation": str(raw.get("explanation") or "")[:600],
             "crop_bounds": current["crop_bounds"],
+            "bbox_2d": parse_qwen_bbox_2d(raw.get("bbox_2d")),
         })
     for detection_id, current in crop_metadata.items():
         if detection_id not in seen:
@@ -758,6 +874,11 @@ class VLMReviewLedger:
             } for item in examples],
         }
 
+    get_pattern_with_examples = get_pattern
+
+    def consume(self, *, conversation_id: str, job_id: str, proposal_id: str, changes: list[dict[str, Any]]) -> None:
+        self.validate(proposal_id, conversation_id=conversation_id, job_id=job_id, changes=changes, consume=True)
+
     def delete_pattern(self, project_id: str, pattern_id: str) -> bool:
         """Delete one project-scoped visual pattern and cascade-remove its reference crops."""
         clean_project = str(project_id or "").strip()
@@ -807,12 +928,15 @@ class VLMReviewLedger:
                 conn.execute("UPDATE proposals SET consumed_at=? WHERE proposal_id=? AND consumed_at IS NULL",
                              (now, str(proposal_id)))
 
-    def release_consumed(self, proposal_id: str, *, conversation_id: str, job_id: str) -> None:
+    def release_consumed(self, proposal_id: str, *, conversation_id: str | None = None, job_id: str | None = None) -> None:
         """Restore a claimed proposal if the downstream detection database commit fails."""
-        canonical_conv = self._canonical_conversation_id(conversation_id)
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            conn.execute(
-                "UPDATE proposals SET consumed_at=NULL WHERE proposal_id=? AND lower(conversation_id)=? AND job_id=?",
-                (str(proposal_id), canonical_conv, str(job_id)),
-            )
+            if conversation_id and job_id:
+                canonical_conv = self._canonical_conversation_id(conversation_id)
+                conn.execute(
+                    "UPDATE proposals SET consumed_at=NULL WHERE proposal_id=? AND lower(conversation_id)=? AND job_id=?",
+                    (str(proposal_id), canonical_conv, str(job_id)),
+                )
+            else:
+                conn.execute("UPDATE proposals SET consumed_at=NULL WHERE proposal_id=?", (str(proposal_id),))

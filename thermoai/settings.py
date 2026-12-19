@@ -173,18 +173,29 @@ SCHEMA: list[dict[str, Any]] = [
         ],
     },
     {
-        "id": "VLM", "title": "Vision-Language Model (VLM)", "accent": "#a855f7", "page": "settings",
+        "id": "VLM", "title": "Vision-Language Model (VLM — Qwen3-VL 24GB GPU Ready)", "accent": "#a855f7", "page": "settings",
         "groups": [
-            {"title": "VLM provider", "fields": [
-                F("Provider", "VLM provider", "select", "openai",
-                  "Dedicated vision-capable provider for the VLM Review sidebar — strictly separate from AI Co-Pilot and supports local Ollama / LM Studio / vLLM ('local', e.g. qwen2.5vl:7b) or cloud vision models.",
+            {"title": "VLM provider & Qwen3-VL A/B comparison", "fields": [
+                F("Provider", "VLM provider", "select", "local",
+                  "Dedicated Stage-2 vision auditor — strictly separate from AI Co-Pilot. Choose 'local' for Ollama / vLLM / LM Studio (recommended on 24GB GPU: qwen3-vl:8b-instruct at ~8-12GB VRAM, or qwen3-vl:32b-instruct 4-bit sequential) or cloud vision APIs.",
                   options=["openai", "gemini", "anthropic", "local"]),
-                F("Model", "VLM model", "str", "",
-                  'Vision-capable model name (e.g. "gpt-4o", "gemini-2.5-flash", "claude-sonnet-5", or local "qwen2.5-vl:7b" / "llama3.2-vision").'),
+                F("Model", "Primary VLM model", "str", "",
+                  'Primary vision model (24GB GPU sweet spot: "qwen3-vl:8b-instruct" or "Qwen/Qwen3-VL-8B-Instruct"; 32B teacher: "qwen3-vl:32b-instruct" or "Qwen/Qwen3-VL-32B-Instruct").'),
+                F("CompareModel", "Comparison VLM model (8B vs 32B A/B test)", "str", "",
+                  'Optional secondary VLM model on the same endpoint (e.g. "qwen3-vl:32b-instruct" when primary is "qwen3-vl:8b-instruct") for 1-click side-by-side accuracy & latency comparison.'),
                 F("BaseUrl", "VLM base URL (optional / local)", "str", "",
-                  "Optional custom or local OpenAI-compatible endpoint (e.g. http://127.0.0.1:11434/v1 for Ollama, http://127.0.0.1:1234/v1 for LM Studio, or https://... gateway). Leave blank for official cloud defaults."),
+                  "Local or custom OpenAI-compatible endpoint (e.g. http://127.0.0.1:11434/v1 for Ollama, http://127.0.0.1:8000/v1 for vLLM, or https://... gateway). Leave blank for default."),
                 F("ApiKey", "VLM API key", "secret", "",
                   "Stored encrypted on disk in its own SecretStore file, separate from user_settings.json and AI Co-Pilot. Optional when Provider is 'local' on localhost/127.0.0.1."),
+            ]},
+            {"title": "Qwen3-VL spatial grounding (bbox_2d) & dynamic resolution", "fields": [
+                F("EnableBBox2D", "Direct bounding-box output (bbox_2d 0–1000)", "bool", True,
+                  "Instructs Qwen3-VL to emit structured [x1, y1, x2, y2] coordinates scaled 0–1000 for 1-click YOLO OBB box tightening without needing SAM2.", wired=True),
+                F("DynamicResolution", "Native dynamic resolution (no aspect squashing)", "bool", True,
+                  "Preserves exact aspect ratios on Qwen3-VL's 32px patch stride without squashing elongated solar cell hairline cracks or busbar interruptions.", wired=True),
+                F("MaxPixels", "Dynamic visual pixel budget (max H×W)", "int", 1048576,
+                  "Maximum pixel area (H×W) per crop/image sent to VLM (1048576 = ~1024×1024 equivalent at arbitrary aspect ratio; lower to 589824 if running 32B-4bit on 24GB VRAM).",
+                  min=131072, max=4194304, wired=True),
             ]},
         ],
     },
@@ -227,10 +238,42 @@ SCHEMA: list[dict[str, Any]] = [
 
 # Hard-coded presets taken from the thermal app (Quick Presets).
 PRESETS: dict[str, dict[str, Any]] = {
-    "rgb_cpu": {"Epochs": 50, "Batch": 8, "Workers": 4, "LR0": 0.01, "Mosaic": 1.0, "Degrees": 5.0, "FlipLR": 0.5, "HSV_H": 0.0, "HSV_S": 0.0, "HSV_V": 0.2},
-    "rgb_gpu": {"Epochs": 100, "Batch": 8, "Workers": 8, "LR0": 0.01, "Mosaic": 1.0, "Degrees": 5.0, "FlipLR": 0.5, "HSV_H": 0.0, "HSV_S": 0.0, "HSV_V": 0.2},
-    "ir_cpu": {"Epochs": 75, "Batch": 8, "Workers": 4, "LR0": 0.005, "Mosaic": 0.5, "Degrees": 0.0, "FlipLR": 0.3, "HSV_H": 0.0, "HSV_S": 0.0, "HSV_V": 0.2},
-    "ir_gpu": {"Epochs": 150, "Batch": 8, "Workers": 8, "LR0": 0.005, "Mosaic": 0.5, "Degrees": 0.0, "FlipLR": 0.3, "HSV_H": 0.0, "HSV_S": 0.0, "HSV_V": 0.2},
+    "rgb_cpu": {"Device": "cpu", "FineTune": False, "ResumeFromLast": False, "Epochs": 50, "Batch": 8, "Workers": 4, "LR0": 0.01, "Mosaic": 1.0, "Degrees": 5.0, "FlipLR": 0.5, "HSV_H": 0.0, "HSV_S": 0.0, "HSV_V": 0.2},
+    "rgb_gpu": {"Device": "cuda", "FineTune": False, "ResumeFromLast": False, "Epochs": 100, "Batch": 8, "Workers": 8, "LR0": 0.01, "Mosaic": 1.0, "Degrees": 5.0, "FlipLR": 0.5, "HSV_H": 0.0, "HSV_S": 0.0, "HSV_V": 0.2},
+    "ir_cpu": {"Device": "cpu", "FineTune": False, "ResumeFromLast": False, "Epochs": 75, "Batch": 8, "Workers": 4, "LR0": 0.005, "Mosaic": 0.5, "Degrees": 0.0, "FlipLR": 0.3, "HSV_H": 0.0, "HSV_S": 0.0, "HSV_V": 0.2},
+    "ir_gpu": {"Device": "cuda", "FineTune": False, "ResumeFromLast": False, "Epochs": 150, "Batch": 8, "Workers": 8, "LR0": 0.005, "Mosaic": 0.5, "Degrees": 0.0, "FlipLR": 0.3, "HSV_H": 0.0, "HSV_S": 0.0, "HSV_V": 0.2},
+    "ir_gpu_fresh": {
+        "Device": "cuda", "FineTune": False, "ResumeFromLast": False,
+        "Epochs": 150, "Patience": 30, "Batch": 8, "Workers": 4, "AutoWorkers": True,
+        "Optimizer": "AdamW", "LR0": 0.002, "LR_Final": 0.01, "Cos_LR": True,
+        "Warmup_Epochs": 5.0, "Weight_Decay": 0.0005, "Freeze": 0, "AMP": True,
+        "Mosaic": 0.5, "Close_Mosaic": 15, "Degrees": 0.0, "FlipLR": 0.5, "FlipUD": 0.0,
+        "HSV_H": 0.0, "HSV_S": 0.0, "HSV_V": 0.2,
+    },
+    "ir_gpu_finetune": {
+        "Device": "cuda", "FineTune": True, "ResumeFromLast": False,
+        "Epochs": 25, "Patience": 8, "Batch": 8, "Workers": 4, "AutoWorkers": True,
+        "Optimizer": "AdamW", "LR0": 0.0005, "LR_Final": 0.05, "Cos_LR": True,
+        "Warmup_Epochs": 1.5, "Weight_Decay": 0.0005, "Freeze": 0, "AMP": True,
+        "Mosaic": 0.25, "Close_Mosaic": 5, "Degrees": 0.0, "FlipLR": 0.5, "FlipUD": 0.0,
+        "HSV_H": 0.0, "HSV_S": 0.0, "HSV_V": 0.2,
+    },
+    "rgb_gpu_fresh": {
+        "Device": "cuda", "FineTune": False, "ResumeFromLast": False,
+        "Epochs": 120, "Patience": 25, "Batch": 8, "Workers": 4, "AutoWorkers": True,
+        "Optimizer": "AdamW", "LR0": 0.002, "LR_Final": 0.01, "Cos_LR": True,
+        "Warmup_Epochs": 5.0, "Weight_Decay": 0.0005, "Freeze": 0, "AMP": True,
+        "Mosaic": 1.0, "Close_Mosaic": 12, "Degrees": 5.0, "FlipLR": 0.5, "FlipUD": 0.0,
+        "HSV_H": 0.0, "HSV_S": 0.0, "HSV_V": 0.2,
+    },
+    "rgb_gpu_finetune": {
+        "Device": "cuda", "FineTune": True, "ResumeFromLast": False,
+        "Epochs": 25, "Patience": 8, "Batch": 8, "Workers": 4, "AutoWorkers": True,
+        "Optimizer": "AdamW", "LR0": 0.0005, "LR_Final": 0.05, "Cos_LR": True,
+        "Warmup_Epochs": 1.5, "Weight_Decay": 0.0005, "Freeze": 0, "AMP": True,
+        "Mosaic": 0.35, "Close_Mosaic": 5, "Degrees": 5.0, "FlipLR": 0.5, "FlipUD": 0.0,
+        "HSV_H": 0.0, "HSV_S": 0.0, "HSV_V": 0.2,
+    },
 }
 
 

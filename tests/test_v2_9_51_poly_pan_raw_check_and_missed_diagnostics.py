@@ -16,7 +16,7 @@ from PIL import Image
 def test_p_draw_polygon_h_pan_shortcuts_and_missed_log_ui_wiring() -> None:
     from thermoai import __version__
 
-    assert __version__ == "2.9.63"
+    assert __version__ == "2.9.67.2"
     root = Path(__file__).resolve().parents[1]
     html = (root / "thermoai/web/index.html").read_text(encoding="utf-8")
 

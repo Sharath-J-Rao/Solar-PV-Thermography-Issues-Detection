@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
+import re
 import uuid
 
 from .config import canonical_class_entries, load_class_map
@@ -259,12 +260,13 @@ def run_batch_folder_detect_and_compare(
         if is_link_or_reparse_point(wp) or not is_regular_nonsymlink_file(wp) or wp.suffix.lower() not in {".pt", ".onnx"}:
             raise BatchDetectCompareError(f"Valid .pt or .onnx model weights not found: {weights_path}")
         resolved_weights_str = str(wp.resolve())
+        from .settings import resolve_device
         from .yolo26_obb import YOLO26OBBAdapter, YOLO26OBBConfig
-        adapter = YOLO26OBBAdapter(YOLO26OBBConfig(imgsz=(tile_height, tile_width)))
+        adapter = YOLO26OBBAdapter(YOLO26OBBConfig(imgsz=(tile_height, tile_width), device=resolve_device("auto")))
         adapter.load(wp)
 
     site_results: list[dict[str, Any]] = []
-    failed_sites = []  # Keep failures separate from sites eligible for comparison.
+    failed_sites: list[dict[str, Any]] = []
     total_detected = 0
     total_matched_in_geojson = 0
     total_missed_added = 0
@@ -281,7 +283,7 @@ def run_batch_folder_detect_and_compare(
             assert adapter is not None
             raw_pred_fn = lambda tile_img: adapter.predict(tile_img, conf=conf, iou=iou)
 
-        def _predict_tile(tile_img: Any, _mod: str = pair_mod, _predict=raw_pred_fn) -> list[Any]:
+        def _predict_tile(tile_img: Any, _mod: str = pair_mod, _predict: Callable[[Any], list[Any]] = raw_pred_fn) -> list[Any]:
             return consolidate_detections_for_module_type(
                 list(_predict(tile_img)),
                 cmap,
@@ -356,14 +358,10 @@ def run_batch_folder_detect_and_compare(
         store.persist_inference_result(job_id, result_doc)
         compacted_asset = {k: v for k, v in asset_payload.items() if k != "detections"}
         compacted_asset["detection_count"] = det_count
-        # Failed coverage cannot establish that a reference issue was missed by the model.
         if asset_res.status not in {"clean", "needs_review"}:
-            message = asset_res.error or f"Inference ended with {asset_res.status}"
-            store.update_job(job_id, status="failed", phase="failed", error=message, result={
-                **result_doc, "detections_compacted": True, "assets": [compacted_asset],
-            })
-            failed_sites.append({"job_id": job_id, "run_id": run_id, "site_label": pair["site_label"],
-                                 "status": asset_res.status, "error": message})
+            err_msg = asset_res.error or f"Inference ended with {asset_res.status}"
+            store.update_job(job_id, status="failed", phase="failed", error=err_msg, result={**result_doc, "detections_compacted": True, "assets": [compacted_asset]})
+            failed_sites.append({"job_id": job_id, "run_id": run_id, "site_label": pair["site_label"], "status": asset_res.status, "error": err_msg})
             continue
         store.update_job(job_id, status="completed", phase="completed", result={
             **result_doc,
@@ -394,6 +392,47 @@ def run_batch_folder_detect_and_compare(
             missed_added = int(compare_report.get("imported_missed_count") or 0)
             already_matched = int(compare_report.get("already_detected_skipped") or 0)
 
+        site_zip_descriptor: dict[str, Any] | None = None
+        try:
+            from .export import create_orthomosaic_detection_zip
+            safe_s_base = re.sub(r"[^A-Za-z0-9._ -]+", "_", tif_path.stem).strip(" ._-")[:80] or "site_detections"
+            exp_dir_b = app_home / "projects" / project_id / "exports"
+            exp_dir_b.mkdir(parents=True, exist_ok=True)
+            storage_name_b = f"{safe_s_base}_{job_id[:8]}_batch_detections.zip"
+            arc_path_b = exp_dir_b / storage_name_b
+            live_dets_b = store.list_detections(run_id, include_retired=False, include_excluded=False)
+            zip_res_b = create_orthomosaic_detection_zip(
+                [{**compacted_asset, "detections": live_dets_b}],
+                output_path=arc_path_b,
+                archive_root_name=safe_s_base,
+                metadata={"job_id": job_id, "run_id": run_id, "project_id": project_id, "site_label": pair["site_label"]},
+                class_map=cmap,
+            )
+            exp_id_b = store.register_export(
+                project_id, "image_detection_zip", arc_path_b, run_id=run_id, job_id=job_id,
+                sha256=zip_res_b["sha256"],
+                metadata={"file_name": f"{safe_s_base}.zip", "detection_count": zip_res_b["detection_count"]},
+            )
+            site_zip_descriptor = {
+                "export_id": exp_id_b,
+                "file_name": f"{safe_s_base}.zip",
+                "storage_name": storage_name_b,
+                "download_url": f"/api/v1/detect/{job_id}/export-image-zip",
+                "image_count": zip_res_b["image_count"],
+                "annotated_image_count": zip_res_b["annotated_image_count"],
+                "metadata_inventory_count": 1,
+                "detection_count": zip_res_b["detection_count"],
+                "omitted_image_count": 0,
+                "sha256": zip_res_b["sha256"],
+                "file_size_bytes": zip_res_b["file_size_bytes"],
+            }
+            cur_j = store.get_raw_job_result(job_id) or {}
+            cur_r = dict(cur_j.get("result") or {})
+            cur_r["image_detection_zip"] = site_zip_descriptor
+            store.update_job(job_id, result=cur_r)
+        except Exception:
+            site_zip_descriptor = None
+
         total_detected += det_count
         total_matched_in_geojson += already_matched
         total_missed_added += missed_added
@@ -410,8 +449,15 @@ def run_batch_folder_detect_and_compare(
             "missed_issues_added": missed_added,
             "final_total_issues": det_count + missed_added,
             "compare_report": compare_report,
+            "export_zip": site_zip_descriptor,
         })
 
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
     return {
         "status": ("partial_error" if site_results else "failed") if failed_sites else "completed",
         "failed_sites": failed_sites,

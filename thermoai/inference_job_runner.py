@@ -747,6 +747,61 @@ class InferenceJobRunner:
                     except Exception as archive_exc:
                         image_zip_error = f"Image-detection ZIP could not be prepared: {type(archive_exc).__name__}: {archive_exc}"
                         logging.exception("Could not create image-detection ZIP for inference job %s", job_id)
+                elif assets:
+                    try:
+                        from .export import create_orthomosaic_detection_zip
+                        from .config import load_class_map
+
+                        requested_base = Path(request.asset_path).stem if request.asset_path else "orthomosaic_detections"
+                        safe_base = re.sub(r"[^A-Za-z0-9._ -]+", "_", str(requested_base)).strip(" ._-")[:100] or "orthomosaic_detections"
+                        if safe_base.upper() in {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}:
+                            safe_base = "_" + safe_base
+                        export_dir = app_home / "projects" / project_id / "exports"
+                        export_dir.mkdir(parents=True, exist_ok=True)
+                        storage_name = f"{safe_base}_{job_id[:8]}_ortho_detections.zip"
+                        archive_path = export_dir / storage_name
+                        image_zip_metadata = {
+                            "job_id": job_id, "run_id": run_id, "project_id": project_id,
+                            "archive_root_name": safe_base,
+                            "inference_mode": mode.value,
+                            "source_orthomosaic": Path(request.asset_path).name if request.asset_path else None,
+                            "archive_kind": "orthomosaic_detection_package",
+                        }
+                        ortho_zip_res = create_orthomosaic_detection_zip(
+                            assets,
+                            output_path=archive_path,
+                            archive_root_name=safe_base,
+                            metadata=image_zip_metadata,
+                            class_map=load_class_map(),
+                        )
+                        export_id = store.register_export(
+                            project_id, "image_detection_zip", archive_path, run_id=run_id,
+                            job_id=job_id, sha256=ortho_zip_res["sha256"],
+                            metadata={
+                                "file_name": f"{safe_base}.zip",
+                                "image_count": ortho_zip_res["image_count"],
+                                "annotated_image_count": ortho_zip_res["annotated_image_count"],
+                                "detection_count": ortho_zip_res["detection_count"],
+                                "coordinate_space": "georeferenced",
+                                **image_zip_metadata,
+                            },
+                        )
+                        image_zip_descriptor = {
+                            "export_id": export_id,
+                            "file_name": f"{safe_base}.zip",
+                            "storage_name": storage_name,
+                            "download_url": f"/api/v1/detect/{job_id}/export-image-zip",
+                            "image_count": ortho_zip_res["image_count"],
+                            "annotated_image_count": ortho_zip_res["annotated_image_count"],
+                            "metadata_inventory_count": ortho_zip_res["metadata_inventory_count"],
+                            "detection_count": ortho_zip_res["detection_count"],
+                            "omitted_image_count": 0,
+                            "sha256": ortho_zip_res["sha256"],
+                            "file_size_bytes": ortho_zip_res["file_size_bytes"],
+                        }
+                    except Exception as archive_exc:
+                        image_zip_error = f"Orthomosaic detection ZIP could not be prepared: {type(archive_exc).__name__}: {archive_exc}"
+                        logging.exception("Could not create orthomosaic detection ZIP for inference job %s", job_id)
                 if image_detection_assets and raw_source_root is not None:
                     # Keep pixel-space evidence and the source root so review edits can
                     # rebuild the annotated JPEG ZIP instead of leaving a stale first-run archive.
@@ -770,21 +825,24 @@ class InferenceJobRunner:
                 completed_result = compact_inference_result(
                     completed_result, app_home, str(project_id), job_id
                 )
-                # Prevent incomplete coverage from being automatically delivered as a clean survey.
+                try:
+                    import torch
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                except Exception:
+                    pass
                 failures = [item for item in assets if item.get("status") in {"inference_error", "decode_error", "partial_error"}]
                 completed_result["failed_asset_count"] = len(failures)
                 if failures and len(failures) == len(assets) and not total_detections:
-                    _job_update(job_id, status="failed", phase="failed", message="No asset completed successfully.",
-                                result=completed_result, error={"type": "InferenceError", "message": "; ".join(errors) or "All assets failed"})
+                    _job_update(job_id, status="failed", phase="failed", message="No asset completed successfully.", result=completed_result, error={"type": "InferenceError", "message": "; ".join(errors) or "All assets failed"})
                     cancel_path.unlink(missing_ok=True)
                     return
                 if failures:
                     completed_result["partial_error"] = True
-                message = "Review required: incomplete inference coverage." if failures else "Inference completed."
-                _job_update(job_id, status="completed", phase="completed", message=message, result=completed_result)
+                _job_update(job_id, status="completed", phase="completed", message=("Review required: incomplete inference coverage." if failures else "Inference completed."), result=completed_result)
                 cancel_path.unlink(missing_ok=True)
                 if failures:
-                    return  # Keep partial detections available for manual review.
+                    return
                 try:
                     from .email_delivery import auto_enabled, enabled, enqueue
                     if enabled(app_home) and auto_enabled(app_home):

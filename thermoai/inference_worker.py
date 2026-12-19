@@ -352,9 +352,8 @@ def poll_persisted_jobs(runtime: Any, *, poll_seconds: float = 1.0,
                 continue
             # Failures are persisted by execute_one_job; no automatic replay.
             _write_heartbeat(runtime, mode="poll_queue", state="running", active_job_id=job_id)
-            # A long orthomosaic job may legitimately outlast the healthcheck timeout.
             finished = threading.Event()
-            def refresh_heartbeat(current_job=job_id, done=finished):
+            def refresh_heartbeat(current_job: str = job_id, done: threading.Event = finished) -> None:
                 while not done.wait(30.0):
                     _write_heartbeat(runtime, mode="poll_queue", state="running", active_job_id=current_job)
             ticker = threading.Thread(target=refresh_heartbeat, daemon=True, name="inference-heartbeat")
@@ -385,7 +384,6 @@ def main() -> int:
     if args.healthcheck:
         try:
             report = check_worker_health(args.database)
-            # The CLI monitors the queue service. Database access alone cannot prove it is running.
             heartbeat = report.get("heartbeat")
             if not isinstance(heartbeat, dict) or not heartbeat.get("updated_utc") or heartbeat.get("mode") != "poll_queue":
                 raise RuntimeError("No active polling worker heartbeat")

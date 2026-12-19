@@ -11,18 +11,50 @@ import sys
 import threading
 import uuid
 from pathlib import Path
+from typing import Any
 
 from thermoai.training_worker_service import TrainingWorkerContext, TrainingWorkerService
 
 
-def _check_training_worker_health(database_path: str) -> dict[str, str]:
+def _write_training_worker_heartbeat(app_home: Path, *, state: str, active_job_id: str | None = None) -> None:
+    from datetime import datetime, timezone
+    import time as _time
+    hb_dir = app_home / "cache" / "training_workers"
+    hb_dir.mkdir(parents=True, exist_ok=True)
+    hb_file = hb_dir / "training_worker_heartbeat.json"
+    tmp_hb = hb_dir / f".training_worker_heartbeat.{os.getpid()}.tmp"
+    payload = {
+        "pid": os.getpid(),
+        "mode": "poll_queue",
+        "state": state,
+        "active_job_id": active_job_id,
+        "monotonic": _time.monotonic(),
+        "updated_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    try:
+        tmp_hb.write_text(json.dumps(payload), encoding="utf-8")
+        os.replace(tmp_hb, hb_file)
+    except OSError:
+        tmp_hb.unlink(missing_ok=True)
+
+
+def _check_training_worker_health(database_path: str) -> dict[str, Any]:
     from thermoai.store import SQLiteStore
 
     db = Path(database_path).expanduser().resolve()
     store = SQLiteStore(db)
     with closing(store.connect()) as conn:
         conn.execute("SELECT 1").fetchone()
-    return {"status": "ok", "database": str(db)}
+    report: dict[str, Any] = {"status": "ok", "database": str(db)}
+    home_env = os.environ.get("SOLARPV_HOME", "").strip()
+    cand_home = Path(home_env).expanduser().resolve() if home_env else db.parent
+    hb_file = cand_home / "cache" / "training_workers" / "training_worker_heartbeat.json"
+    if hb_file.is_file():
+        try:
+            report["heartbeat"] = json.loads(hb_file.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return report
 
 
 def _poll_training_queue(database_path: str, app_home_path: str, poll_seconds: float, stop_event: threading.Event) -> int:
@@ -53,7 +85,9 @@ def _poll_training_queue(database_path: str, app_home_path: str, poll_seconds: f
         owner = f"training-worker:{uuid.uuid4().hex}"
         interval = max(0.2, min(60.0, float(poll_seconds)))
 
+        _write_training_worker_heartbeat(app_home, state="idle")
         while not stop_event.is_set():
+            _write_training_worker_heartbeat(app_home, state="idle")
             job_id = store.claim_queued_worker_job("training", owner)
             if not job_id:
                 stop_event.wait(interval)
@@ -69,6 +103,7 @@ def _poll_training_queue(database_path: str, app_home_path: str, poll_seconds: f
             def _heartbeat() -> None:
                 while not hb_stop.wait(10.0):
                     try:
+                        _write_training_worker_heartbeat(app_home, state="running", active_job_id=job_id)
                         store.heartbeat_worker_claim(job_id, owner)
                     except Exception:
                         break

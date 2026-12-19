@@ -15,7 +15,7 @@ def test_direct_rest_review_exclude_purges_tp_feedback_and_undo_restores_pid_ali
     from thermoai.schemas import ReviewDecisionRequest
     from thermoai.store import SQLiteStore
 
-    assert __version__ == "2.9.63"
+    assert __version__ == "2.9.67.2"
 
     app_home = tmp_path / "home_57_4"
     app_home.mkdir()

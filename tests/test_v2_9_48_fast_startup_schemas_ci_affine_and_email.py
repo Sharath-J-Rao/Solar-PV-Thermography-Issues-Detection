@@ -84,7 +84,7 @@ def test_geojson_and_manifest_validate_against_schemas_without_affine_pkg(tmp_pa
     from thermoai.manifest import new_manifest
     from thermoai.obb import OBBDetection, xywha_to_polygon
 
-    assert __version__ == "2.9.63"
+    assert __version__ == "2.9.67.2"
     root = Path(__file__).resolve().parents[1]
     fc_schema = json.loads((root / "schemas/thermo_feature_collection.schema.json").read_text(encoding="utf-8"))
     rm_schema = json.loads((root / "schemas/review_manifest.schema.json").read_text(encoding="utf-8"))

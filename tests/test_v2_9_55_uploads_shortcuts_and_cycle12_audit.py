@@ -25,7 +25,7 @@ def test_universal_image_uploads_and_ctrl_tab_shortcut_wiring() -> None:
     from thermoai import __version__
     from thermoai.routes.chunked_uploads import _ALLOWED_SUFFIXES
 
-    assert __version__ == "2.9.63"
+    assert __version__ == "2.9.67.2"
     assert {".yaml", ".yml", ".pgw", ".prj", ".tfw"}.issubset(_ALLOWED_SUFFIXES)
 
     root = Path(__file__).resolve().parents[1]

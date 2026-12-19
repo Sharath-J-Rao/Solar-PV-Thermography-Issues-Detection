@@ -23,7 +23,7 @@ def test_live_inference_wires_hotspot_proposals_when_hybrid_enabled(tmp_path: Pa
     from thermoai import __version__
     from thermoai.inference import InferenceConfig, InferenceMode, InferencePipeline
 
-    assert __version__ == "2.9.63"
+    assert __version__ == "2.9.67.2"
 
     arr = np.full((256, 256, 3), 85, dtype=np.uint8)
     arr[110:128, 130:146] = 238

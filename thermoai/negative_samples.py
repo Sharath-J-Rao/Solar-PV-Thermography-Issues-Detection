@@ -143,7 +143,7 @@ def preview_negative_source(path_value: str) -> dict[str, Any]:
             "width": width, "height": height, "is_orthomosaic": False, "preview_kind": "image"}
 
 
-def render_negative_raster_tile(path_value: str, z: int, x: int, y: int) -> bytes:
+def render_negative_raster_tile(path_value: str, z: int, x: int, y: int, *, allowed_root: str | Path | None = None) -> bytes:
     """Render one bounded 256px native-pixel PNG tile for Negative Samples zoom clarity."""
     import math
     import numpy as np
@@ -153,8 +153,17 @@ def render_negative_raster_tile(path_value: str, z: int, x: int, y: int) -> byte
     from PIL import Image
     from .inference import raster_window_to_rgb, get_raster_display_profile, _apply_raster_display_scaling
 
-    source = Path(path_value).expanduser().resolve(strict=True)
-    if not source.is_file() or source.suffix.lower() not in {".tif", ".tiff", ".btf"}:
+    from .filesystem import is_link_or_reparse_point, is_regular_nonsymlink_file, reject_linked_path_components, resolve_within_root
+    raw_src = Path(str(path_value)).expanduser()
+    if is_link_or_reparse_point(raw_src):
+        raise ValueError("Negative-sample raster path cannot be a symbolic link or reparse point.")
+    if allowed_root is not None:
+        boundary = Path(allowed_root).expanduser().resolve(strict=True)
+        reject_linked_path_components(boundary, raw_src, label="Negative-sample raster")
+        source = resolve_within_root(boundary, raw_src, label="Negative-sample raster", must_exist=True)
+    else:
+        source = raw_src.resolve(strict=True)
+    if not is_regular_nonsymlink_file(source) or source.suffix.lower() not in {".tif", ".tiff", ".btf"}:
         raise ValueError(f"Unsupported raster for tiled preview: {source}")
     if not 0 <= z <= 24:
         raise ValueError("Tile zoom is outside the supported range.")

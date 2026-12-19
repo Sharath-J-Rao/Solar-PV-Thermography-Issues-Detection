@@ -246,52 +246,106 @@ def build_router(*, settings: SettingsStore,
 
     @router.get("/api/v1/train/log")
     def download_training_log(
-        run_name: str = Query(..., min_length=1, max_length=160),
+        run_name: str | None = Query(default=None, max_length=160),
+        job_id: str | None = Query(default=None, max_length=128),
     ) -> Response:
         import json as _json
         from ..filesystem import is_regular_nonsymlink_file, open_regular_file_verified
 
-        candidate = resolve_run(run_name)
         log_candidate: Path | None = None
-        direct_log = candidate / "training.log"
-        if is_regular_nonsymlink_file(direct_log):
-            log_candidate = direct_log
-        elif app_home is not None:
+        label_slug = "training"
+        snap = get_training_snapshot() or {}
+        eff_run_name = (run_name or "").strip() or str(snap.get("run_name") or "").strip()
+        eff_job_id = (job_id or "").strip() or str(snap.get("job_id") or "").strip()
+
+        if eff_run_name:
+            label_slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", eff_run_name).strip("_") or "training"
+            try:
+                candidate = resolve_run(eff_run_name)
+                direct_log = candidate / "training.log"
+                if is_regular_nonsymlink_file(direct_log):
+                    log_candidate = direct_log
+                elif app_home is not None:
+                    logs_root = app_home / "logs"
+                    if logs_root.is_dir() and not is_link_or_reparse_point(logs_root):
+                        meta_file = candidate / "run_metadata.json"
+                        if is_regular_nonsymlink_file(meta_file):
+                            try:
+                                with open_regular_file_verified(meta_file) as mstream:
+                                    meta = _json.loads(mstream.read(2 * 1024 * 1024 + 1).decode("utf-8"))
+                                raw_log_name = str((meta or {}).get("log_file") or "").strip()
+                                if raw_log_name and Path(raw_log_name).name == raw_log_name:
+                                    named_log = resolve_within_root(logs_root.resolve(strict=True), raw_log_name, label="Training log", must_exist=False)
+                                    if is_regular_nonsymlink_file(named_log):
+                                        log_candidate = named_log
+                                if log_candidate is None and (meta or {}).get("job_id"):
+                                    eff_job_id = eff_job_id or str(meta["job_id"])
+                            except (OSError, ValueError):
+                                pass
+                        if log_candidate is None:
+                            matches = [
+                                p for p in logs_root.iterdir()
+                                if is_regular_nonsymlink_file(p)
+                                and p.name.startswith(f"training_{candidate.name}_")
+                                and p.suffix.lower() == ".log"
+                            ]
+                            if matches:
+                                log_candidate = max(matches, key=lambda p: p.stat().st_mtime_ns)
+            except HTTPException:
+                pass
+
+        if log_candidate is None and app_home is not None:
             logs_root = app_home / "logs"
             if logs_root.is_dir() and not is_link_or_reparse_point(logs_root):
-                meta_file = candidate / "run_metadata.json"
-                if is_regular_nonsymlink_file(meta_file):
-                    try:
-                        with open_regular_file_verified(meta_file) as mstream:
-                            meta = _json.loads(mstream.read(2 * 1024 * 1024 + 1).decode("utf-8"))
-                        raw_log_name = str((meta or {}).get("log_file") or "").strip()
-                        if raw_log_name and Path(raw_log_name).name == raw_log_name:
-                            named_log = resolve_within_root(logs_root.resolve(strict=True), raw_log_name, label="Training log", must_exist=False)
-                            if is_regular_nonsymlink_file(named_log):
-                                log_candidate = named_log
-                    except (OSError, ValueError):
-                        pass
+                if eff_job_id and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", eff_job_id):
+                    w_log = logs_root / f"training_worker_{eff_job_id}.log"
+                    if is_regular_nonsymlink_file(w_log):
+                        log_candidate = w_log
+                        label_slug = f"worker_{eff_job_id[:12]}"
                 if log_candidate is None:
-                    matches = [
-                        p for p in logs_root.iterdir()
-                        if is_regular_nonsymlink_file(p)
-                        and p.name.startswith(f"training_{candidate.name}_")
-                        and p.suffix.lower() == ".log"
-                    ]
-                    if matches:
-                        log_candidate = max(matches, key=lambda p: p.stat().st_mtime_ns)
+                    w_matches = [p for p in logs_root.iterdir() if is_regular_nonsymlink_file(p) and p.name.startswith("training_") and p.suffix.lower() == ".log"]
+                    if w_matches:
+                        log_candidate = max(w_matches, key=lambda p: p.stat().st_mtime_ns)
+                if log_candidate is None and is_regular_nonsymlink_file(logs_root / "solarpv.log"):
+                    log_candidate = logs_root / "solarpv.log"
+
         if log_candidate is None:
-            raise HTTPException(status_code=404, detail="Training log is not available for this run yet.")
-        try:
-            with open_regular_file_verified(log_candidate) as stream:
-                content = stream.read(64 * 1024 * 1024)
-        except OSError as exc:
-            raise HTTPException(status_code=404, detail="Training log could not be read.") from exc
-        safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", candidate.name).strip("_") or "training"
-        headers = {
-            "Cache-Control": "no-store",
-            "Content-Disposition": f'attachment; filename="{safe_name}_training.log"',
-        }
-        return Response(content=content, media_type="text/plain; charset=utf-8", headers=headers)
+            fallback_txt = f"SolarPV Training Log Snapshot\nstatus={snap.get('status')}\nrun_name={eff_run_name}\njob_id={eff_job_id}\nmessage={snap.get('message')}\n"
+            return Response(
+                content=fallback_txt.encode("utf-8"),
+                media_type="text/plain; charset=utf-8",
+                headers={"Cache-Control": "no-store", "Content-Disposition": f'attachment; filename="{label_slug}_training.log"'},
+            )
+        with open_regular_file_verified(log_candidate) as stream:
+            content = stream.read(64 * 1024 * 1024)
+        return Response(
+            content=content,
+            media_type="text/plain; charset=utf-8",
+            headers={"Cache-Control": "no-store", "Content-Disposition": f'attachment; filename="{label_slug}_training.log"'},
+        )
+
+    @router.get("/api/v1/train/export-zip")
+    def download_training_run_bundle_zip(
+        run_name: str = Query(..., min_length=1, max_length=160),
+        include_weights: bool = Query(True),
+    ):
+        from fastapi.responses import FileResponse
+        from ..filesystem import is_regular_nonsymlink_file
+        from ..training_preflight import create_training_run_bundle_zip
+
+        candidate = resolve_run(run_name)
+        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", candidate.name).strip("._-") or "training_run"
+        bundle_file = candidate / (f"{safe_name}_bundle.zip" if include_weights else f"{safe_name}_metrics_only.zip")
+        if not is_regular_nonsymlink_file(bundle_file):
+            try:
+                create_training_run_bundle_zip(candidate, output_path=bundle_file, include_weights=include_weights)
+            except Exception as exc:
+                raise HTTPException(status_code=422, detail=f"Could not package training run ZIP: {exc}") from exc
+        return FileResponse(
+            bundle_file,
+            media_type="application/zip",
+            filename=bundle_file.name,
+            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+        )
 
     return router

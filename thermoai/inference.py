@@ -1722,7 +1722,7 @@ class InferencePipeline:
                                 if self.multiband_profile is None else
                                 _to_multiband_float(raw_win, valid_mask, self.multiband_profile[1])
                             )
-                            # Only the validity mask can identify NoData. Low contrast can be real thermal signal.
+                            # Only the raster validity mask identifies NoData.
                             if effective_contrast_method != "none" and self.multiband_profile is None:
                                 tile_data = apply_thermal_contrast_normalization(
                                     tile_data,

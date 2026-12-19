@@ -21,7 +21,7 @@ MAX_RAW_ARCHIVE_TOTAL_BYTES = 32 * 1024 * 1024 * 1024
 
 def _clean_archive_member_relpath(raw_name: str) -> Path | None:
     """Validate a ZIP member path and reject Zip-Slip, macOS resource forks, and reserved names."""
-    norm = str(raw_name or "").replace("\\", "/").strip("/")
+    norm = str(raw_name or "").replace("\\", "/")
     if not norm or "\x00" in norm or ":" in norm:
         return None
     parts = norm.split("/")

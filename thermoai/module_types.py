@@ -75,12 +75,18 @@ THIN_FILM_CONSOLIDATED_SOURCE_CLASSES: frozenset[str] = frozenset({
 })
 
 
+
+ALL_STAGE1_REMAPPED_SOURCE_CLASSES: frozenset[str] = POLY_CONSOLIDATED_SOURCE_CLASSES | THIN_FILM_CONSOLIDATED_SOURCE_CLASSES
+POLY_ONLY_REMAPPED_SOURCE_CLASSES: frozenset[str] = POLY_CONSOLIDATED_SOURCE_CLASSES - THIN_FILM_CONSOLIDATED_SOURCE_CLASSES
+THIN_FILM_ONLY_REMAPPED_SOURCE_CLASSES: frozenset[str] = THIN_FILM_CONSOLIDATED_SOURCE_CLASSES - POLY_CONSOLIDATED_SOURCE_CLASSES
+
+
 def resolve_technology_class_consolidation(value: str | None) -> tuple[str | None, frozenset[str]]:
     """Return ``(target_canonical_class_name, source_class_names_frozenset)`` for a module technology."""
     normalized = normalize_module_type(value, allow_mixed=True)
     if normalized == "thin_film":
         return THIN_FILM_CONSOLIDATED_TARGET_CLASS, THIN_FILM_CONSOLIDATED_SOURCE_CLASSES
-    if normalized in {"crystalline_silicon", "other"}:
+    if normalized == "crystalline_silicon":
         return POLY_CONSOLIDATED_TARGET_CLASS, POLY_CONSOLIDATED_SOURCE_CLASSES
     return None, frozenset()
 
@@ -196,8 +202,15 @@ def consolidate_classwise_rows_for_technology(
     module_type: str | None,
 ) -> list[dict[str, Any]]:
     """Roll up any remapped source classes into their unified target class (hotspot or cell_failure) for Metrics."""
-    if not rows or not module_type or module_type not in {"crystalline_silicon", "thin_film"}:
+    if not rows:
         return rows
+    if module_type in {"other", "mixed"}:
+        return rows
+    if module_type not in {"crystalline_silicon", "thin_film"}:
+        # Even in combined 'all' technology runs, unambiguous Poly-only remapped classes belong to hotspot
+        # and Thin-Film-only remapped classes belong to cell_failure, and shared visual remapped classes roll into hotspot if present.
+        out_all = consolidate_classwise_rows_for_technology(rows, "crystalline_silicon")
+        return consolidate_classwise_rows_for_technology(out_all, "thin_film")
     target_name, source_names = resolve_technology_class_consolidation(module_type)
     if not target_name or not source_names:
         return rows

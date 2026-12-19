@@ -1,0 +1,4 @@
+{
+  "version": "2.9.67.2",
+  "package_scope": "24GB GPU Stage-1 YOLO26m + Stage-2 Qwen3-VL-8B/32B-Instruct Integration (bbox_2d, Dynamic Resolution, LLaMA-Factory + Unsloth LoRA, 8B vs 32B Benchmark, Sequential VRAM Release) + Make Data 'auto' Fix + Default Testing-Folder Validation + Live UI Metrics Sync + Poly Hotspot-Only & Harvested Mask Fidelity + QGIS Shortcut 'S' Select All + Universal Log & VLM Artifact Downloads"
+}

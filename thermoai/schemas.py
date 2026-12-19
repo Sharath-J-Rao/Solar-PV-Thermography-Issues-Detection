@@ -257,7 +257,7 @@ class MakeDatasetRequest(BaseModel):
     thermal_contrast_normalization: bool = False
     thermal_contrast_method: str = Field(default="none", pattern="^(none|auto|clahe|wallis|both)$")
     thermal_contrast_tables_only: bool = False
-    module_type: str = Field(default="other", pattern="^(crystalline_silicon|thin_film|other)$")
+    module_type: str = Field(default="crystalline_silicon", pattern="^(auto|crystalline_silicon|thin_film|other)$")
 
 
 class MakeDatasetFolderRequest(BaseModel):
@@ -395,8 +395,9 @@ class VLMTrainConfigRequest(BaseModel):
     project_id: str | None = Field(default=None, max_length=128)
     scope_job_id: str | None = Field(default=None, max_length=128)
     include_needs_review: bool = False
-    base_model: str = Field(default="Qwen/Qwen2.5-VL-7B-Instruct", min_length=2, max_length=512)
-    template: str = Field(default="qwen2_vl", min_length=2, max_length=64)
+    base_model: str = Field(default="Qwen/Qwen3-VL-8B-Instruct", min_length=2, max_length=512)
+    template: str = Field(default="qwen3_vl", min_length=2, max_length=64)
+    lora_backend: Literal["auto", "llamafactory", "unsloth"] = "auto"
     finetuning_type: Literal["lora", "full"] = "lora"
     quantization_bit: Literal["none", "4", "8"] = "4"
     precision: Literal["bf16", "fp16", "fp32"] = "bf16"
@@ -411,7 +412,7 @@ class VLMTrainConfigRequest(BaseModel):
     per_device_train_batch_size: int = Field(default=1, ge=1, le=32)
     gradient_accumulation_steps: int = Field(default=8, ge=1, le=128)
     cutoff_len: int = Field(default=2048, ge=512, le=16384)
-    image_max_pixels: int = Field(default=589824, ge=65536, le=4194304)
+    image_max_pixels: int = Field(default=1048576, ge=65536, le=4194304)
     lr_scheduler_type: Literal["cosine", "linear", "constant"] = "cosine"
     warmup_ratio: float = Field(default=0.10, ge=0.0, le=0.50)
     val_size: float = Field(default=0.10, ge=0.0, le=0.40)
@@ -424,8 +425,19 @@ class VLMOllamaBuildRequest(BaseModel):
 
     project_id: str | None = Field(default=None, max_length=128)
     scope_job_id: str | None = Field(default=None, max_length=128)
-    ollama_base_model: str = Field(default="qwen2.5vl:7b", min_length=2, max_length=160)
+    ollama_base_model: str = Field(default="qwen3-vl:8b-instruct", min_length=2, max_length=160)
     ollama_model_name: str = Field(default="solarpv-vlm", min_length=2, max_length=80)
     ollama_temperature: float = Field(default=0.10, ge=0.0, le=1.0)
     ollama_num_ctx: int = Field(default=8192, ge=2048, le=32768)
     auto_activate_in_settings: bool = True
+
+
+class VLMCompareModelsRequest(BaseModel):
+    """Side-by-side VLM benchmark request (e.g. Qwen3-VL-8B-Instruct vs Qwen3-VL-32B-Instruct)."""
+
+    model_a: str | None = Field(default=None, max_length=160)
+    model_b: str | None = Field(default=None, max_length=160)
+    job_id: str | None = Field(default=None, max_length=128)
+    focused_detection_id: str | None = Field(default=None, max_length=128)
+    sample_limit: int = Field(default=4, ge=1, le=8)
+    instruction: str = Field(default="", max_length=1000)

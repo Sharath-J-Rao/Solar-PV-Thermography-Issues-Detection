@@ -14,7 +14,7 @@ def test_module_hot_inside_string_hot_suppressed_in_obb_and_geonms() -> None:
     from thermoai.geo_nms import GeoNMSConfig, geospatial_nms
     from thermoai.obb import OBBDetection, deduplicate_tile_detections, suppress_subdefects_inside_spanning_strings
 
-    assert __version__ == "2.9.63"
+    assert __version__ == "2.9.67.2"
 
     string_hot = OBBDetection(((100.0, 40.0), (145.0, 40.0), (145.0, 320.0), (100.0, 320.0)), 0.81, 5, source_id="t1")
     nested_mod_hot = OBBDetection(((103.0, 80.0), (142.0, 80.0), (142.0, 140.0), (103.0, 140.0)), 0.96, 3, source_id="t1")

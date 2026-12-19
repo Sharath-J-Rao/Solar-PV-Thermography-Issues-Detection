@@ -13,7 +13,7 @@ def test_detect_review_vlm_refresh_hook_and_project_single_issue_reflectance_fal
     from thermoai.store import SQLiteStore
     from thermoai.ui import render_ui_html
 
-    assert __version__ == "2.9.63"
+    assert __version__ == "2.9.67.2"
     render_ui_html.cache_clear()
     html = render_ui_html()
     assert "typeof loadJobDetections" not in html

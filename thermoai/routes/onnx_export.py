@@ -1,3 +1,4 @@
+import os
 """ONNX checkpoint export endpoints."""
 from pathlib import Path
 from typing import Any, Callable
@@ -152,7 +153,7 @@ def build_router(*, state: Any, store: Any, settings: Any, app_home: Path,
                 cmap = class_map
                 onnx_model_id = store.register_model_version(
                     project["id"], target.stem, target, framework="onnx-export",
-                    variant=variant, taxonomy_profile=cmap.profile, class_map_sha256=cmap.hash,
+                    variant=release.variant, taxonomy_profile=cmap.profile, class_map_sha256=cmap.hash,
                     metadata={"source_checkpoint": str(source), "opset": request.opset,
                               "dynamic": request.dynamic, "inference_enabled": True, "inference_backend": "onnxruntime-obb",
                               "note": "ONNX Runtime OBB backend is enabled; validate output parity on representative site imagery before production rollout."},
@@ -185,8 +186,24 @@ def build_router(*, state: Any, store: Any, settings: Any, app_home: Path,
                 metadata_created = True
                 json.dump(payload, metadata_stream, indent=2, ensure_ascii=False)
                 metadata_stream.write("\n")
+            import zipfile
+            zip_target = output_dir / f"{source.stem}_onnx_package.zip"
+            tmp_ox_zip = output_dir / f".{source.stem}_onnx_package.{os.getpid()}.tmp.zip"
+            zip_sha = None
+            try:
+                with zipfile.ZipFile(tmp_ox_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+                    zf.write(target, target.name)
+                    zf.write(metadata_path, metadata_path.name)
+                os.replace(tmp_ox_zip, zip_target)
+                zip_sha = sha256_file(zip_target)
+            except Exception:
+                tmp_ox_zip.unlink(missing_ok=True)
             return {"status": "completed", "onnx_path": str(target),
                     "metadata_path": str(metadata_path), "onnx_sha256": payload["onnx_sha256"],
+                    "zip_path": str(zip_target) if zip_sha else None,
+                    "zip_sha256": zip_sha,
+                    "download_zip_url": f"/api/v1/model/export-onnx-zip?zip_path={zip_target}" if zip_sha else None,
+                    "variant": release.variant,
                     "class_count": len(payload["class_map"]), "input_size_hw": payload["input_size_hw"],
                     "opset": request.opset, "dynamic": bool(request.dynamic),
                     "provider_note": "The ONNX Runtime OBB inference backend is available. CUDAExecutionProvider is used when installed and selected; CPUExecutionProvider is the fallback. Validate output parity on representative site imagery before production rollout.",
@@ -206,5 +223,28 @@ def build_router(*, state: Any, store: Any, settings: Any, app_home: Path,
         finally:
             state.detection_run_lock.release()
             state.onnx_export_lock.release()
+
+
+    @router.get("/api/v1/model/export-onnx-zip")
+    def download_exported_onnx_zip(zip_path: str):
+        from fastapi.responses import FileResponse
+        raw_z = Path(str(zip_path or "").strip()).expanduser()
+        if hosted_data_root is not None:
+            try:
+                data_root = hosted_data_root.resolve()
+                if not raw_z.is_absolute():
+                    raw_z = data_root / raw_z
+                reject_linked_path_components(data_root, raw_z, label="ONNX package ZIP")
+                raw_z = resolve_within_root(data_root, raw_z, label="ONNX package ZIP", must_exist=True)
+            except (PathBoundaryError, OSError, ValueError) as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+        if is_link_or_reparse_point(raw_z) or not is_regular_nonsymlink_file(raw_z) or raw_z.suffix.lower() != ".zip":
+            raise HTTPException(status_code=404, detail="ONNX package ZIP not found.")
+        return FileResponse(
+            raw_z.resolve(strict=True),
+            media_type="application/zip",
+            filename=raw_z.name,
+            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+        )
 
     return router
