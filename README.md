@@ -15,7 +15,7 @@
 
 **🛰️ Orthomosaic / Raw IR &nbsp;➜&nbsp; 🎯 Detect &nbsp;➜&nbsp; 🧩 Map to Modules &nbsp;➜&nbsp; 🧑‍🔬 Review &nbsp;➜&nbsp; 📦 Report &nbsp;➜&nbsp; 🔁 Retrain**
 
-[Why](#-why-this-project-exists) · [What's unique](#-what-makes-it-unique) · [Workflow](#-end-to-end-workflow) · [Architecture](#-architecture) · [Capabilities](#-key-capabilities) · [Quick Start](#-quick-start) · [Docs](#-documentation) · [Scope](#-scope--boundaries)
+[Why](#-why-this-project-exists) · [Features](#-major-features) · [Workflow](#-end-to-end-workflow) · [Architecture](#-architecture) · [Capabilities](#-key-capabilities) · [Quick Start](#-quick-start) · [Docs](#-documentation) · [Scope](#-scope--boundaries)
 
 </div>
 
@@ -27,22 +27,33 @@
 
 It is built around one idea: **an AI detection is only useful when a human can verify it, trace it to a physical module and feed the correction back into the model.**
 
-## 🏆 What Makes It Unique
+## 🧰 Major Features
 
-| | Feature | Why it matters |
-| :-: | --- | --- |
-| 🧠 | **Rotation-aware detection (YOLO26-OBB)** | Oriented boxes follow tilted modules instead of axis-aligned boxes that swallow neighbours. |
-| 🧬 | **41-class, technology-aware taxonomy** | Poly/c-Si, Thin-Film, Mixed and Other sites each get the right classes; inapplicable hotspot and bypass-diode classes are suppressed automatically. |
-| 🗺️ | **Geo-NMS + tile-spanning stitching** | Gigapixel GeoTIFFs are streamed window by window and duplicates are merged *in map space*, so defects crossing tile borders stay single findings. |
-| 🔀 | **Three input workflows** | Orthomosaic only; raw IR frames as primary with orthomosaic gap-fill; or standalone raw batches, so you can trade seam artifacts against geolocation as the site demands. |
-| 🧩 | **Automatic module association** | Every detection is linked to a module footprint (GeoJSON / GeoPackage / Shapefile), so technicians know *which* panel failed. |
-| 👁️ | **Linked VLM Review** | A two-stage pipeline: YOLO finds, a vision-language model (e.g. Qwen3-VL) reviews the **20%-padded crop of the exact issue you clicked**. It *suggests*; it never changes a label without your approval. |
-| 🛡️ | **Human-in-the-loop by design** | Confirm, reject, reclassify, rotate and add missed defects; every mutating AI or MCP action needs explicit confirmation. |
-| 🔁 | **Closed learning loop** | Rejected detections become **hard negatives**; reviewed positives and missed defects feed the Tile Annotator, Make Dataset builder and Training Worker, then ONNX export. |
-| 🧪 | **Leakage-proof training** | Fail-closed **Preflight Gate** with train/validation SHA-256 duplicate detection, per-folder class supervision masks, and a `preflight_receipt.json` for every run. |
-| 🔐 | **Production-grade hosting** | JWT / OIDC JWKS, 4-level RBAC, rate limiting, path-jailing, audit logs, `s3://` and `gs://` staging, and an inference-only lock. |
-| 🔌 | **MCP-native** | Projects, datasets, jobs, queues and review actions are exposed to MCP clients for automation and an AI Co-Pilot. |
-| ⚡ | **Runs where you work** | Windows launcher, prebuilt `.exe`, or multi-service Docker with CPU, CUDA and DirectML ONNX acceleration. |
+> Oriented-box (OBB) detection on thermal imagery is common, and many tools do it. This project's value is in what surrounds the detector: training from messy real-world labels, recovering defects the detector misses, and keeping a human in control from first detection to retrained model.
+
+### 🏋️ Train on whatever labelled data you already have
+- **Partial-label (folder-level) supervision.** Each dataset folder declares which classes it actually labels and which are confirmed absent. Classes a folder never labelled receive **no** training signal from it, so datasets annotated for different defect subsets can be merged without relabelling or teaching the model that unlabelled defects are "background".
+- **Technology-aware class mapping.** One 41-class taxonomy spans Poly/c-Si, Thin-Film, Mixed and Other sites; each site type maps onto the right classes automatically.
+- **Make Dataset builder.** Turns reviewed detections, GeoJSON issue markings (including QGIS vector exports) and orthomosaic tiles into YOLO-OBB datasets, with geo-referenced tiles and a manifest that preserves which tiles belong to the same physical defect.
+- **Hard-negative mining and sequential fine-tuning.** Rejected detections become negatives; class-by-class fine-tuning uses replay banks so new classes don't erase old ones.
+- **Leakage guard.** A fail-closed **Preflight Gate** blocks runs where training and validation images are byte-identical, and writes a `preflight_receipt.json` per run. Label Inspector and a Tile Annotator let you fix labels in-app.
+- **Export** to ONNX (CPU, CUDA or DirectML) plus dataset and run `.zip` packages.
+
+### 🔎 Find what a single pass would miss
+- **Large-raster handling.** Gigapixel GeoTIFFs are streamed window by window, with **Geo-NMS** merging duplicates in map space and **stitching** joining defects that cross tile borders into one finding.
+- **Three input workflows:** orthomosaic only; raw IR frames as primary with orthomosaic gap-fill; or standalone raw batches.
+- **Hybrid missed-defect pipeline.** A high-confidence pass is accepted directly; a low-confidence pass with radiometric delta-T and a row-profile scanner recovers faint hotspots and whole-row anomalies (string hot, short circuit, tracker, combiner box). **3-2-1 multi-frame triangulation** confirms a defect seen in 3+ overlapping frames, flags 2 for QA, and re-examines single-frame sightings rather than dropping them.
+- **Missed-detection diagnostics** explain why something was missed and check whether it is visible in the raw frame.
+
+### 🧑‍🔬 Review with a human in control
+- **Detection Review** with filters, confirm/reject/reclassify, editable rotated boxes and native-resolution tile viewing; **automatic module association** from GeoJSON, GeoPackage or Shapefile footprints.
+- **Linked VLM Review.** A vision-language model (e.g. Qwen3-VL via Ollama) inspects the 20%-padded crop of the exact issue you select, with optional IEC TS 62446-3 and site-rule context. It only suggests: no label changes without your approval.
+- **Exports:** GeoJSON, KML, annotated image ZIPs, and project JSON/CSV reports.
+
+### 🚀 Deploy it your way
+- **Desktop:** Windows launcher or prebuilt `.exe`. **Server:** multi-service Docker with separate API, inference and training workers, and an inference-only lock.
+- **Hosted security:** JWT / OIDC, four RBAC roles, rate limiting, path-jailing, audit logs and `s3://` / `gs://` staging.
+- **MCP server and AI Co-Pilot** for automation, with explicit confirmation on every change.
 
 ## 🔄 End-to-End Workflow
 
