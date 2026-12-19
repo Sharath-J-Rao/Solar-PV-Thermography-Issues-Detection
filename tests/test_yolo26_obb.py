@@ -311,3 +311,20 @@ def test_freeze_bn_stats_switches_batchnorm_layers_to_eval() -> None:
     assert net[2].training is False
 
 
+
+
+@pytest.mark.parametrize("enabled,epoch,ignored", [(False, 2, False), (True, 1, False), (True, 2, True)])
+def test_optional_mask_only_skips_eligible_logits(enabled, epoch, ignored):
+    from types import SimpleNamespace  # Provide only the live criterion attributes under test.
+    from thermoai.folder_supervision import _MaskAwareBCE  # Use the production loss implementation.
+    c = SimpleNamespace(_active_known_classes=torch.tensor([[True, True, False]]),
+                        _active_absent_classes=torch.tensor([[False, True, False]]),
+                        _incomplete_label_ignore=enabled, _incomplete_label_warmup_epochs=2,
+                        _model_ref=lambda: SimpleNamespace(_current_epoch=epoch))
+    logits = torch.full((1, 2, 3), 2.0, requires_grad=True)  # High-confidence predictions.
+    target = torch.zeros_like(logits)  # Second anchor is unassigned.
+    target[0, 0, 0] = 1.0  # First anchor is a known positive.
+    _MaskAwareBCE(c)(logits, target).sum().backward()  # Measure actual gradients.
+    assert bool(logits.grad[0, 1, 0] == 0) == ignored  # Only ignore after warmup.
+    assert logits.grad[0, 0, 0] < 0 and logits.grad[0, 1, 1] > 0  # Keep positive and strict negatives.
+    assert torch.count_nonzero(logits.grad[:, :, 2]) == 0  # Unknown class remains masked.

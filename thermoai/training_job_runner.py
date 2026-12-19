@@ -96,6 +96,14 @@ def _checkpoint_deterministic_setting(resume_dir: Path | None) -> bool | None:
         return None
 
 
+def _effective_ignore_warmup(requested: int | None, metadata: dict[str, Any]) -> int | None:
+    """Resolve the UI override and the saved setting before constructing the model."""
+    value = requested if requested is not None else metadata.get("incomplete_label_warmup_epochs")
+    if value is not None and (type(value) is not int or not 0 <= value <= 200):
+        raise ValueError("Saved ignore-mask warmup must be an integer from 0 to 200 or null")
+    return value
+
+
 def execute_training_job(
     request: Any,
     *,
@@ -839,6 +847,8 @@ def execute_training_job(
         eff_inc = bool(getattr(request, "incomplete_label_ignore", False)) or bool(
             resumed_meta.get("incomplete_label_ignore", False)
         )
+        # Preserve an explicit zero and reuse the prior warmup when the resume request omits it.
+        eff_warmup = _effective_ignore_warmup(getattr(request, "incomplete_label_warmup_epochs", None), resumed_meta)
         eff_freeze_bn = bool(getattr(request, "freeze_bn_stats", False)) or bool(
             resumed_meta.get("freeze_bn_stats", False)
         )
@@ -851,7 +861,7 @@ def execute_training_job(
             se_attention=eff_se,
             nwd_loss=eff_nwd,
             incomplete_label_ignore=eff_inc,
-            incomplete_label_warmup_epochs=getattr(request, "incomplete_label_warmup_epochs", None),
+            incomplete_label_warmup_epochs=eff_warmup,
             freeze_bn_stats=eff_freeze_bn,
         )
         adapter = YOLO26OBBAdapter(
@@ -933,7 +943,7 @@ def execute_training_job(
             "se_attention": eff_se,
             "nwd_loss": eff_nwd,
             "incomplete_label_ignore": eff_inc,
-            "incomplete_label_warmup_epochs": getattr(request, "incomplete_label_warmup_epochs", None),
+            "incomplete_label_warmup_epochs": eff_warmup,
             "freeze_bn_stats": eff_freeze_bn,
             "replay_mix_fraction": max(0.0, min(0.30, float(getattr(request, "replay_mix_fraction", 0.0) or 0.0))),
             "thermal_aug": bool(getattr(request, "thermal_aug", False)),

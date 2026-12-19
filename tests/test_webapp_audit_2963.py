@@ -79,3 +79,12 @@ def test_polling_health_requires_live_heartbeat(tmp_path, monkeypatch):
     runtime = SimpleNamespace(state=SimpleNamespace(home_dir=tmp_path))  # Real writer with temporary paths.
     worker._write_heartbeat(runtime, mode="poll_queue", state="idle")  # Simulate an active polling process.
     assert worker.main() == 0  # Fresh heartbeat accepted.
+
+
+def test_resume_ignore_mask_warmup():
+    from thermoai.training_job_runner import _effective_ignore_warmup as resolve  # Test actual precedence.
+    saved = {"incomplete_label_warmup_epochs": 9}  # Simulate saved metadata.
+    assert resolve(None, saved) == 9 and resolve(0, saved) == 0  # An explicit zero matters.
+    assert resolve(None, {}) is None  # Keep auto mode for fresh runs.
+    with pytest.raises(ValueError):
+        resolve(None, {"incomplete_label_warmup_epochs": -1})  # Reject corrupt settings.
