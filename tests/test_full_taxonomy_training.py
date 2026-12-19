@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import zlib
 from pathlib import Path
 
 import pytest
@@ -90,7 +91,9 @@ def _write_dataset(folder: Path, names: list[str], source_tag: str, count: int =
         # Use real grayscale PNGs so training-mode inspection and OpenCV loader tests
         # exercise the same file formats that are used by customer datasets.
         from PIL import Image
-        Image.new("L", (32, 24), 96 + index).save(folder / "images" / f"{stem}.png")
+        img = Image.new("L", (32, 24), 96 + index)
+        img.putpixel((0, 0), zlib.crc32(stem.encode()) % 256)  # unique content: train/val SHA-256 leakage guard
+        img.save(folder / "images" / f"{stem}.png")
         (folder / "labels" / f"{stem}.txt").write_text(
             "0 0.10 0.10 0.20 0.10 0.20 0.20 0.10 0.20\n", encoding="utf-8"
         )

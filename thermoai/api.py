@@ -122,8 +122,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         from .worker_runtime import create_inference_runtime
         return create_inference_runtime(database_path)
 
-    from fastapi import FastAPI, HTTPException, Request
-    from fastapi.responses import Response
+    from fastapi import FastAPI, HTTPException, Query, Request
+    from fastapi.responses import FileResponse, JSONResponse, Response  # fix: missing imports (v2.9.67.2)
     from starlette.requests import ClientDisconnect
 
     def _bind_fastapi_request_type(handler):
@@ -1073,7 +1073,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     @app.get("/api/v1/jobs/{job_id}/log")
-    def download_any_job_log(job_id: str) -> Response:
+    def download_any_job_log(job_id: str):  # fix: local-import Response annotation broke OpenAPI schema
         """Download complete persisted event timeline, status, and worker log tail for any Detect/Batch/Dataset/Training job."""
         safe_jid = str(job_id or "").strip()
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", safe_jid):
@@ -1126,7 +1126,10 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         if Path(name).name != name or Path(name).suffix.lower() not in {".log", ".txt"}:
             raise HTTPException(status_code=422, detail="Invalid log file name.")
         logs_root = (app_home / "logs").resolve()
-        target = resolve_within_root(logs_root, name, label="System log file", must_exist=True)
+        try:
+            target = resolve_within_root(logs_root, name, label="System log file", must_exist=True)
+        except PathBoundaryError as exc:  # fix: missing/unsafe log returned HTTP 500
+            raise HTTPException(status_code=404, detail="Log file not found.") from exc
         if not is_regular_nonsymlink_file(target):
             raise HTTPException(status_code=404, detail="Log file not found.")
         return FileResponse(target, media_type="text/plain; charset=utf-8", filename=target.name, headers={"Cache-Control": "no-store"})

@@ -1,27 +1,63 @@
 <div align="center">
 
-# 🔥 Solar PV Thermography Detection App
-
-### Turn gigapixel drone thermal orthomosaics and raw IR frames into geo-referenced, module-mapped, operator-reviewed defect reports, locally or in hosted production.
-
-<br>
+<img src="https://capsule-render.vercel.app/api?type=waving&color=0:FF5722,50:FF9800,100:FFC107&height=190&section=header&text=Solar%20PV%20Thermography%20Detection&fontSize=40&fontColor=ffffff&fontAlignY=38&desc=Drone%20IR%20%E2%86%92%20Geo-referenced%20Defects%20%E2%86%92%20Reviewed%20Reports&descSize=17&descAlignY=60" alt="Solar PV Thermography Detection" width="100%"/>
 
 ![Release](https://img.shields.io/badge/release-v2.9.67.2-orange?style=for-the-badge)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/Backend-FastAPI-009688?style=for-the-badge&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
 ![Detector](https://img.shields.io/badge/Detector-YOLO26--OBB-FF5722?style=for-the-badge)
+![Classes](https://img.shields.io/badge/Taxonomy-41%20defect%20classes-8E24AA?style=for-the-badge)
 [![Docker](https://img.shields.io/badge/Deploy-Docker%20Multi--Service-2496ED?style=for-the-badge&logo=docker&logoColor=white)](docker-compose.multi.yml)
 [![MCP](https://img.shields.io/badge/AI-MCP%20%26%20Linked%20VLM-7C3AED?style=for-the-badge)](docs/MCP_COPILOT.md)
+![Platform](https://img.shields.io/badge/Windows%20%7C%20Linux%20%7C%20Docker-444?style=for-the-badge)
 
-<br>
+### Turn gigapixel drone thermal orthomosaics and raw IR frames into geo-referenced, module-mapped, operator-reviewed defect reports, on a workstation or in hosted production.
 
-**🛰️ Orthomosaic / Raw IR &nbsp;➜&nbsp; 🎯 Detect &nbsp;➜&nbsp; 🧩 Map to Modules &nbsp;➜&nbsp; 🧑‍🔬 Review &nbsp;➜&nbsp; 📦 Report**
+**🛰️ Orthomosaic / Raw IR &nbsp;➜&nbsp; 🎯 Detect &nbsp;➜&nbsp; 🧩 Map to Modules &nbsp;➜&nbsp; 🧑‍🔬 Review &nbsp;➜&nbsp; 📦 Report &nbsp;➜&nbsp; 🔁 Retrain**
 
-[Why](#-why-this-project-exists) · [Architecture](#-architecture) · [Capabilities](#-key-capabilities) · [Quick Start](#-quick-start) · [Docs](#-documentation) · [Scope](#-scope--boundaries)
+[Why](#-why-this-project-exists) · [What's unique](#-what-makes-it-unique) · [Workflow](#-end-to-end-workflow) · [Architecture](#-architecture) · [Capabilities](#-key-capabilities) · [Quick Start](#-quick-start) · [Docs](#-documentation) · [Scope](#-scope--boundaries)
 
 </div>
 
 ---
+
+## 🔆 What Is This?
+
+**Solar PV Thermography Detection** is a full-stack inspection workstation for utility-scale solar O&M teams and thermography analysts. A FastAPI backend, a browser-based UI (**HelioRise**), isolated inference and training workers, and an optional MCP server work together so that one team can **detect, review, correct, retrain and report** without leaving the app.
+
+It is built around one idea: **an AI detection is only useful when a human can verify it, trace it to a physical module and feed the correction back into the model.**
+
+## 🏆 What Makes It Unique
+
+| | Feature | Why it matters |
+| :-: | --- | --- |
+| 🧠 | **Rotation-aware detection (YOLO26-OBB)** | Oriented boxes follow tilted modules instead of axis-aligned boxes that swallow neighbours. |
+| 🧬 | **41-class, technology-aware taxonomy** | Poly/c-Si, Thin-Film, Mixed and Other sites each get the right classes; inapplicable hotspot and bypass-diode classes are suppressed automatically. |
+| 🗺️ | **Geo-NMS + tile-spanning stitching** | Gigapixel GeoTIFFs are streamed window by window and duplicates are merged *in map space*, so defects crossing tile borders stay single findings. |
+| 🔀 | **Three input workflows** | Orthomosaic only; raw IR frames as primary with orthomosaic gap-fill; or standalone raw batches, so you can trade seam artifacts against geolocation as the site demands. |
+| 🧩 | **Automatic module association** | Every detection is linked to a module footprint (GeoJSON / GeoPackage / Shapefile), so technicians know *which* panel failed. |
+| 👁️ | **Linked VLM Review** | A two-stage pipeline: YOLO finds, a vision-language model (e.g. Qwen3-VL) reviews the **20%-padded crop of the exact issue you clicked**. It *suggests*; it never changes a label without your approval. |
+| 🛡️ | **Human-in-the-loop by design** | Confirm, reject, reclassify, rotate and add missed defects; every mutating AI or MCP action needs explicit confirmation. |
+| 🔁 | **Closed learning loop** | Rejected detections become **hard negatives**; reviewed positives and missed defects feed the Tile Annotator, Make Dataset builder and Training Worker, then ONNX export. |
+| 🧪 | **Leakage-proof training** | Fail-closed **Preflight Gate** with train/validation SHA-256 duplicate detection, per-folder class supervision masks, and a `preflight_receipt.json` for every run. |
+| 🔐 | **Production-grade hosting** | JWT / OIDC JWKS, 4-level RBAC, rate limiting, path-jailing, audit logs, `s3://` and `gs://` staging, and an inference-only lock. |
+| 🔌 | **MCP-native** | Projects, datasets, jobs, queues and review actions are exposed to MCP clients for automation and an AI Co-Pilot. |
+| ⚡ | **Runs where you work** | Windows launcher, prebuilt `.exe`, or multi-service Docker with CPU, CUDA and DirectML ONNX acceleration. |
+
+## 🔄 End-to-End Workflow
+
+```mermaid
+flowchart LR
+    A["🛰️ Import<br/>Ortho / Raw IR"] --> B["🧱 Tile & Stream<br/>windowed GeoTIFF"]
+    B --> C["🎯 YOLO26-OBB<br/>41 classes"]
+    C --> D["🗺️ Geo-NMS<br/>+ stitching"]
+    D --> E["🧩 Module<br/>association"]
+    E --> F["🧑‍🔬 Review<br/>+ Linked VLM"]
+    F --> G["📦 Reports<br/>GeoJSON · CSV · ZIP · PDF"]
+    F -- "rejects & misses" --> H["🔁 Hard negatives<br/>+ annotation"]
+    H --> I["🏋️ Train & export ONNX"]
+    I --> C
+```
 
 ## 💡 Why This Project Exists
 
@@ -148,7 +184,7 @@ The CI build bundles inference, raster, image, vector and MCP support; YOLO trai
 - Historical audits and per-increment logs under `docs/history/` are kept for traceability and are superseded by the current source and top-level docs.
 
 > [!NOTE]
-> Local regression suite (`591 passed, 16 platform-skipped`), `mypy`/`ruff` static checks, Docker hosted runtime acceptance, and optional dependency profiles (`cuda`, `directml`, `vector`, `localization`) are verified. The raw-primary + orthomosaic gap-fill workflow (Option 2) is covered by unit/integration tests and remains pending end-to-end validation on representative field calibration + raw drone imagery. See [STATUS.md](STATUS.md) and [docs/AUDIT_HANDOVER.md](docs/AUDIT_HANDOVER.md).
+> Validation status (v2.9.67.2, Python 3.13 Linux): `697 passed, 9 skipped, 57 failed`. The failures are legacy contract tests that assert strings from the pre-HelioRise single-file UI (`thermoai/web/index.html` is now a compiled bundle) plus two tests tied to earlier VLM crop/template behaviour; they need updating to the new UI. The backend starts and passes its health check. The raw-primary + orthomosaic gap-fill workflow remains pending end-to-end validation on representative field imagery. See [STATUS.md](STATUS.md) and [docs/AUDIT_HANDOVER.md](docs/AUDIT_HANDOVER.md).
 
 ---
 
