@@ -15,117 +15,112 @@
 
 **🛰️ Orthomosaic / Raw IR &nbsp;➜&nbsp; 🎯 Detect &nbsp;➜&nbsp; 🧩 Map to Modules &nbsp;➜&nbsp; 🧑‍🔬 Review &nbsp;➜&nbsp; 📦 Report &nbsp;➜&nbsp; 🔁 Retrain**
 
-[Why](#-why-this-project-exists) · [Features](#-major-features) · [Workflow](#-end-to-end-workflow) · [Architecture](#-architecture) · [Capabilities](#-key-capabilities) · [Quick Start](#-quick-start) · [Docs](#-documentation) · [Scope](#-scope--boundaries)
+[Why](#-why-this-project-exists) · [Overview](#overview) · [Features](#core-features) · [Workflow](#how-it-works) · [Architecture](#architecture) · [Quick Start](#quick-start) · [Security](#hosted-deployment--security) · [Docs](#documentation) · [Scope](#scope--boundaries)
 
 </div>
 
 ---
 
-## 🔆 What Is This?
+## Overview
 
-**Solar PV Thermography Detection** is a full-stack inspection workstation for utility-scale solar O&M teams and thermography analysts. A FastAPI backend, a browser-based UI (**HelioRise**), isolated inference and training workers, and an optional MCP server work together so that one team can **detect, review, correct, retrain and report** without leaving the app.
+**Solar PV Thermography Detection** is an inspection workstation for utility-scale solar O&M teams and thermography analysts. It takes drone infrared surveys (gigapixel orthomosaics or raw IR frames) and produces **geo-referenced, module-mapped, human-reviewed defect records**, then feeds every correction back into model training.
 
-It is built around one idea: **an AI detection is only useful when a human can verify it, trace it to a physical module and feed the correction back into the model.**
+A FastAPI backend, a browser UI (**HelioRise**), isolated inference and training workers, and an optional MCP server cover the whole loop in one product: **detect, review, correct, retrain, report**.
 
-## 🧰 Major Features
-
-> Oriented-box (OBB) detection on thermal imagery is common, and many tools do it. This project's value is in what surrounds the detector: training from messy real-world labels, recovering defects the detector misses, and keeping a human in control from first detection to retrained model.
-
-### 🏋️ Train on whatever labelled data you already have
-- **Partial-label (folder-level) supervision.** Each dataset folder declares which classes it actually labels and which are confirmed absent. Classes a folder never labelled receive **no** training signal from it, so datasets annotated for different defect subsets can be merged without relabelling or teaching the model that unlabelled defects are "background".
-- **Technology-aware class mapping.** One 41-class taxonomy spans Poly/c-Si, Thin-Film, Mixed and Other sites; each site type maps onto the right classes automatically.
-- **Make Dataset builder.** Turns reviewed detections, GeoJSON issue markings (including QGIS vector exports) and orthomosaic tiles into YOLO-OBB datasets, with geo-referenced tiles and a manifest that preserves which tiles belong to the same physical defect.
-- **Hard-negative mining and sequential fine-tuning.** Rejected detections become negatives; class-by-class fine-tuning uses replay banks so new classes don't erase old ones.
-- **Leakage guard.** A fail-closed **Preflight Gate** blocks runs where training and validation images are byte-identical, and writes a `preflight_receipt.json` per run. Label Inspector and a Tile Annotator let you fix labels in-app.
-- **Export** to ONNX (CPU, CUDA or DirectML) plus dataset and run `.zip` packages.
-
-### 🔎 Find what a single pass would miss
-- **Large-raster handling.** Gigapixel GeoTIFFs are streamed window by window, with **Geo-NMS** merging duplicates in map space and **stitching** joining defects that cross tile borders into one finding.
-- **Three input workflows:** orthomosaic only; raw IR frames as primary with orthomosaic gap-fill; or standalone raw batches.
-- **Hybrid missed-defect pipeline.** A high-confidence pass is accepted directly; a low-confidence pass with radiometric delta-T and a row-profile scanner recovers faint hotspots and whole-row anomalies (string hot, short circuit, tracker, combiner box). **3-2-1 multi-frame triangulation** confirms a defect seen in 3+ overlapping frames, flags 2 for QA, and re-examines single-frame sightings rather than dropping them.
-- **Missed-detection diagnostics** explain why something was missed and check whether it is visible in the raw frame.
-
-### 🧑‍🔬 Review with a human in control
-- **Detection Review** with filters, confirm/reject/reclassify, editable rotated boxes and native-resolution tile viewing; **automatic module association** from GeoJSON, GeoPackage or Shapefile footprints.
-- **Linked VLM Review.** A vision-language model (e.g. Qwen3-VL via Ollama) inspects the 20%-padded crop of the exact issue you select, with optional IEC TS 62446-3 and site-rule context. It only suggests: no label changes without your approval.
-- **Exports:** GeoJSON, KML, annotated image ZIPs, and project JSON/CSV reports.
-
-### 🚀 Deploy it your way
-- **Desktop:** Windows launcher or prebuilt `.exe`. **Server:** multi-service Docker with separate API, inference and training workers, and an inference-only lock.
-- **Hosted security:** JWT / OIDC, four RBAC roles, rate limiting, path-jailing, audit logs and `s3://` / `gs://` staging.
-- **MCP server and AI Co-Pilot** for automation, with explicit confirmation on every change.
-
-## 🔄 End-to-End Workflow
-
-```mermaid
-flowchart LR
-    A["🛰️ Import<br/>Ortho / Raw IR"] --> B["🧱 Tile & Stream<br/>windowed GeoTIFF"]
-    B --> C["🎯 YOLO26-OBB<br/>41 classes"]
-    C --> D["🗺️ Geo-NMS<br/>+ stitching"]
-    D --> E["🧩 Module<br/>association"]
-    E --> F["🧑‍🔬 Review<br/>+ Linked VLM"]
-    F --> G["📦 Reports<br/>GeoJSON · CSV · ZIP · PDF"]
-    F -- "rejects & misses" --> H["🔁 Hard negatives<br/>+ annotation"]
-    H --> I["🏋️ Train & export ONNX"]
-    I --> C
-```
-
-## 💡 Why This Project Exists
-
-Utility-scale solar O&M teams and thermography analysts keep hitting the same bottlenecks when inspecting aerial infrared surveys. This app targets each one directly:
-
-| 🧱 Pain point in traditional PV thermography | ✅ How this app solves it |
+| | |
 | --- | --- |
-| **Gigapixel orthomosaics crash RAM**, or lose rotated module alignment in axis-aligned boxes | Streams large GeoTIFFs **window by window** with **YOLO26-OBB** (41 canonical PV defect classes), then deduplicates across tiles using **Geo-NMS** and tile-spanning stitching |
-| **Raw thermal frames vs. orthomosaic seam artifacts** force an accuracy-vs-geolocalization tradeoff | Supports **3 workflows**: orthomosaic-only, **raw images primary + orthomosaic gap-fill** (with camera pose/calibration support), and standalone raw-image batches |
-| **Detections without module IDs** leave technicians guessing which physical panel failed | **Automatic PV module association** overlays GeoJSON / GeoPackage / Shapefile module footprints in the orthomosaic CRS |
-| **Blind AI / VLM chats** have no link to what you are actually looking at | **Linked VLM Review** loads the **20%-padded thermal crop** of whichever issue you click, and never changes labels without explicit approval |
-| **Desktop-only scripts don't scale** to team or cloud deployments | **Hosted Mode** with **JWT / OIDC JWKS**, **RBAC**, **sliding-window rate limiting**, **S3 (`s3://`) and GCS (`gs://`)** object staging and presigning, and **multi-service Docker** (`api`, `inference-worker`, `training-worker`) |
-| **Retraining needs manual dataset wrangling** | Built-in **Tile Annotator**, **Make Dataset** builder, **Hard-Negative Mining** from rejected detections, **Training Worker**, and **ONNX** export |
+| **Detector** | YOLO26-OBB (oriented boxes), 41-class thermal defect taxonomy |
+| **Inputs** | Thermal orthomosaic GeoTIFFs, raw IR frames (incl. FLIR and DJI formats), module footprints (GeoJSON / GeoPackage / Shapefile) |
+| **Outputs** | GeoJSON, KML, annotated image ZIPs, project JSON/CSV reports, ONNX models |
+| **Runs on** | Windows desktop, prebuilt `.exe`, or multi-service Docker (CPU, CUDA, DirectML) |
+| **Design stance** | AI proposes, a human decides; nothing mutates a label without explicit approval |
 
-## 🧭 Architecture
+### The problems it addresses
 
-```mermaid
-flowchart LR
-    UI["🖥️ Browser UI<br/>Projects · Annotate · Train · Detect & Linked VLM"] --> API["⚙️ FastAPI App<br/>Auth / RBAC Gateway"]
-    MCP["🤖 MCP Server<br/>Co-Pilot & Automation"] --> API
-    API --> DB[("🗄️ SQLite Store<br/>& Artifact Ledger")]
-    API --> Obj["☁️ Object Storage<br/>Local · s3:// · gs://"]
-    API --> Inf["🎯 Isolated Inference Worker<br/>Tiled GeoTIFF / Raw IR + Geo-NMS"]
-    API --> Trn["🏋️ Isolated Training Worker<br/>YOLO26-OBB + Hard Negatives"]
-```
+| Bottleneck in aerial PV thermography | Approach here |
+| --- | --- |
+| Gigapixel orthomosaics exhaust memory; axis-aligned boxes blur rotated modules | Windowed GeoTIFF streaming with oriented boxes, then Geo-NMS and tile-spanning stitching |
+| Raw frames and orthomosaics each trade accuracy against geolocation | Three workflows: orthomosaic only, raw-primary with orthomosaic gap-fill, standalone raw batches |
+| Detections without module IDs leave technicians guessing | Automatic association with module footprints in the orthomosaic CRS |
+| Generic AI chat has no link to what the analyst is looking at | Linked VLM review of the exact selected issue, suggestion-only |
+| Training data is labelled for different defect subsets | Folder-level partial-label supervision, so datasets merge without relabelling |
+| Desktop scripts do not scale to teams | Hosted mode with JWT/OIDC, RBAC, rate limiting, cloud storage and separate workers |
 
-## ✨ Key Capabilities
+## Core Features
+
+> Oriented-box detection on thermal imagery is common. The value of this project is in the pipeline around the detector.
 
 <table>
 <tr>
 <td width="50%" valign="top">
 
-### 🌡️ 41-Class Thermal Taxonomy
-Supports **Poly / Crystalline Silicon**, **Thin-Film** (automatically suppresses inapplicable hotspot and bypass-diode classes), **Mixed**, and **Other / Unknown** sites, with IEC-aligned advisory guidance.
+#### Train on the data you already have
+- **Partial-label supervision:** each dataset folder declares the classes it labels and those confirmed absent; unlabelled classes receive no training signal from it.
+- **Technology-aware taxonomy:** Poly/c-Si, Thin-Film, Mixed and Other sites map onto the right classes automatically.
+- **Make Dataset builder:** reviewed detections, GeoJSON/QGIS issue markings and orthomosaic tiles become YOLO-OBB datasets with geo-referenced tiles.
+- **Hard negatives and sequential fine-tuning** with replay banks.
+- **Preflight Gate:** blocks train/validation duplicate leakage and writes a receipt per run.
+- **Label Inspector and Tile Annotator** for in-app label repair; **ONNX export** for CPU, CUDA and DirectML.
 
-### 🗺️ Interactive Review & XYZ Map
-Filter by status, class, confidence or text search. Confirm, reject or reclassify boxes, rotate OBBs, and inspect native-resolution tiles. Export **GeoJSON**, **annotated image ZIPs**, and **project-level JSON/CSV reports**.
-
-### 🔬 Linked VLM Helper
-Click any detection box or table row in the Detection Review window to inspect its 20%-padded thermal crop and ask the VLM about that exact issue or about recurring site patterns.
+#### Review with a human in control
+- Filter by status, class, confidence or text; confirm, reject, reclassify and rotate boxes; inspect native-resolution tiles.
+- **Module association** shows which physical panel failed.
+- **Linked VLM review** inspects a 20%-padded crop of the selected issue (e.g. Qwen3-VL via Ollama) with optional IEC TS 62446-3 and site-rule context, and only suggests.
 
 </td>
 <td width="50%" valign="top">
 
-### 🔐 Hosted Security & Cloud Storage
-Optional `SOLARPV_DEPLOY_MODE=hosted` enforces host allowlists, `SOLARPV_DATA_ROOT` path-jailing, static bearer tokens or **JWT / OIDC JWKS** (`viewer`, `reviewer`, `operator`, `admin` RBAC), audit logging, rate limiting, and `s3://` / `gs://` staging with presigned URLs.
+#### Find what one pass would miss
+- **Large-raster handling:** windowed streaming, Geo-NMS and cross-tile stitching.
+- **Hybrid missed-defect pipeline:** high-confidence pass, low-confidence pass with radiometric delta-T and row-profile scanning (string hot, short circuit, tracker, combiner box).
+- **3-2-1 multi-frame triangulation:** 3+ overlapping frames confirm a defect, 2 flag it for QA, single sightings are re-examined rather than dropped.
+- **Missed-detection diagnostics** explain why a defect was missed and whether it is visible in the raw frame.
 
-### 🔌 MCP Server Integration
-Exposes project, dataset, job, queue, storage, detection review and Co-Pilot workflows to MCP clients, with explicit confirmation for mutating actions.
+#### Deploy and automate
+- **Desktop or server:** Windows launcher, prebuilt `.exe`, or Docker with separate API, inference and training workers.
+- **MCP server and AI Co-Pilot** expose projects, datasets, jobs and review actions to MCP clients, with explicit confirmation on every change.
+- **Exports:** GeoJSON, KML, annotated image ZIPs and project JSON/CSV reports.
 
 </td>
 </tr>
 </table>
 
-## 🚀 Quick Start
+## How It Works
 
-### 🪟 Option A: Windows Desktop Launcher *(recommended for local workstations)*
+```mermaid
+flowchart LR
+    A["Import<br/>Ortho / Raw IR"] --> B["Tile and stream<br/>windowed GeoTIFF"]
+    B --> C["Detect<br/>YOLO26-OBB"]
+    C --> D["Geo-NMS<br/>and stitching"]
+    D --> E["Module<br/>association"]
+    E --> F["Review<br/>and Linked VLM"]
+    F --> G["Reports<br/>GeoJSON, CSV, ZIP"]
+    F -- "rejects and misses" --> H["Hard negatives<br/>and annotation"]
+    H --> I["Train and export ONNX"]
+    I --> C
+```
+
+## Architecture
+
+```mermaid
+flowchart LR
+    UI["Browser UI (HelioRise)<br/>Projects, Annotate, Train, Detect and VLM"] --> API["FastAPI app<br/>Auth and RBAC gateway"]
+    MCP["MCP server<br/>Co-Pilot and automation"] --> API
+    API --> DB[("SQLite store<br/>and artifact ledger")]
+    API --> Obj["Object storage<br/>local, s3://, gs://"]
+    API --> Inf["Isolated inference worker<br/>tiled GeoTIFF / raw IR, Geo-NMS"]
+    API --> Trn["Isolated training worker<br/>YOLO26-OBB, hard negatives"]
+```
+
+### 41-class thermal taxonomy
+Supports **Poly / Crystalline Silicon**, **Thin-Film** (inapplicable hotspot and bypass-diode classes are suppressed automatically), **Mixed** and **Other / Unknown** sites, with IEC-aligned advisory guidance.
+
+### Hosted deployment & security
+Setting `SOLARPV_DEPLOY_MODE=hosted` enforces host allowlists, `SOLARPV_DATA_ROOT` path-jailing, static bearer tokens or **JWT / OIDC JWKS** with `viewer`, `reviewer`, `operator` and `admin` roles, audit logging, sliding-window rate limiting, and `s3://` / `gs://` staging with presigned URLs. `SOLARPV_INFERENCE_ONLY=1` locks a deployment to inference.
+
+## Quick Start
+
+### Option A: Windows desktop launcher *(recommended for workstations)*
 
 1. **Clone** this repository or extract the release archive.
 2. **Run** `Launch_Solar_PV_Thermography_Detection_App.bat`. It creates the local virtual environment, initializes storage, and opens the browser UI.
@@ -143,7 +138,7 @@ Exposes project, dataset, job, queue, storage, detection review and Co-Pilot wor
 > [!NOTE]
 > Model weights and project datasets are not committed to this repository.
 
-### 🐳 Option B: Multi-Service Docker *(hosted production)*
+### Option B: Multi-Service Docker *(hosted production)*
 
 Run the API, inference worker and training worker as separate containers sharing a persistent volume:
 
@@ -161,7 +156,7 @@ On Windows, `Start_Hosted_Docker.bat` and `Stop_Hosted_Docker.bat` start and sto
 
 See [HOSTED_DEPLOYMENT.md](HOSTED_DEPLOYMENT.md) for the required environment variables: `SOLARPV_DATA_ROOT`, `SOLARPV_ALLOWED_HOSTS`, and `SOLARPV_API_TOKEN` / `SOLARPV_JWT_SECRET` / `SOLARPV_JWT_JWKS_URL`.
 
-### 📦 Option C: Prebuilt Windows `.exe` *(no Python needed)*
+### Option C: Prebuilt Windows `.exe` *(no Python needed)*
 
 Each build of the [**Build Windows EXE**](.github/workflows/build-windows-exe.yml) workflow produces a standalone `SolarPV_Thermography_App.exe` folder (PyInstaller, `SolarPV.spec`):
 
@@ -170,7 +165,7 @@ Each build of the [**Build Windows EXE**](.github/workflows/build-windows-exe.ym
 
 The CI build bundles inference, raster, image, vector and MCP support; YOLO training (`torch`) is not bundled. To build locally instead, run `Build_Windows_EXE.bat`.
 
-## 📚 Documentation
+## Documentation
 
 | 📄 Document | 🎯 Purpose |
 | --- | --- |
@@ -187,7 +182,7 @@ The CI build bundles inference, raster, image, vector and MCP support; YOLO trai
 | [docs/AI_TRAINING_ADVISOR.md](docs/AI_TRAINING_ADVISOR.md) | AI training advisor |
 | [docs/README.md](docs/README.md) | Full documentation index and archived logs |
 
-## 🎯 Scope & Boundaries
+## Scope & Boundaries
 
 - Inference uses the canonical **41-class thermal taxonomy** with **three-channel** model input by default.
 - Separately exported **4–6 channel** float32 ONNX OBB models are supported through a JSON metadata sidecar (see [docs/MULTIBAND_ONNX.md](docs/MULTIBAND_ONNX.md)). Training multi-band models is not supported, and multispectral accuracy is not certified.
