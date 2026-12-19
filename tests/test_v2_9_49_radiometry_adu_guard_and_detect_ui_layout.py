@@ -17,13 +17,13 @@ def test_raw_planck_adu_counts_do_not_produce_bogus_subzero_celsius_while_valid_
     from thermoai.flir_radiometry import _extract_exif_or_xmp_planck_celsius, extract_tiff_or_sentera_celsius
     from thermoai.radiometry import _convert_raster_window_to_celsius, measure_raw_frame_temperatures
 
-    assert __version__ == "2.9.59"
+    assert __version__ == "2.9.63"
 
     # 1. Raw 14-bit Planck ADU TIFF (~6,199 background, ~6,569 hotspot -> previously -25.2°C and -10.4°C!)
     adu_14 = np.full((64, 64), 6199, dtype=np.uint16)
     adu_14[20:40, 20:40] = 6569
     raw_14_tif = tmp_path / "uncalibrated_14bit_adu.tif"
-    Image.fromarray(adu_14, mode="I;16").save(raw_14_tif)
+    Image.fromarray(adu_14).save(raw_14_tif)
 
     assert extract_tiff_or_sentera_celsius(raw_14_tif) is None
     assert _convert_raster_window_to_celsius(adu_14) is None
@@ -34,7 +34,7 @@ def test_raw_planck_adu_counts_do_not_produce_bogus_subzero_celsius_while_valid_
     adu_16 = np.full((64, 64), 24795, dtype=np.uint16)
     adu_16[20:40, 20:40] = 26275
     raw_16_tif = tmp_path / "uncalibrated_16bit_adu.tif"
-    Image.fromarray(adu_16, mode="I;16").save(raw_16_tif)
+    Image.fromarray(adu_16).save(raw_16_tif)
     assert extract_tiff_or_sentera_celsius(raw_16_tif) is None
     assert _convert_raster_window_to_celsius(adu_16) is None
 
@@ -42,7 +42,7 @@ def test_raw_planck_adu_counts_do_not_produce_bogus_subzero_celsius_while_valid_
     ck_sunny = np.full((64, 64), 31815, dtype=np.uint16)
     ck_sunny[20:40, 20:40] = 33315
     ck_tif = tmp_path / "sunny_centikelvin.tif"
-    Image.fromarray(ck_sunny, mode="I;16").save(ck_tif)
+    Image.fromarray(ck_sunny).save(ck_tif)
     c_sunny = extract_tiff_or_sentera_celsius(ck_tif)
     assert c_sunny is not None
     assert 44.5 <= float(np.nanmedian(c_sunny)) <= 45.5

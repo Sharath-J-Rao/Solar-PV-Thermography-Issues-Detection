@@ -19,7 +19,7 @@ def test_ground_review_keeps_positive_verdict(tmp_path, monkeypatch):
     Image.new("RGB", (128, 128), "white").save(tmp_path / "images/a.png")  # Uniform background.
     (tmp_path / "labels/a.txt").write_text("0 0.2 0.2 0.7 0.2 0.7 0.7 0.2 0.7\n", encoding="utf-8")  # Valid box.
     monkeypatch.setattr(ai_provider, "configured_vlm_only_providers", lambda: ["fixture"])  # No credentials.
-    monkeypatch.setattr(ai_provider, "chat", lambda **kwargs: {"content": '{"covers_ground":true}'})  # Local reply.
+    monkeypatch.setattr(ai_provider, "chat", lambda *args, **kwargs: {"content": '{"covers_ground":true}'})  # Local reply.
     result = labelinspector.audit_dataset_labels_for_ground(tmp_path)  # Run actual parsing.
     assert any(item["verdict"] == "ground_overlap" for item in result["flagged"])  # Preserve the finding.
 

@@ -57,7 +57,7 @@ def test_16bit_thermal_png_crop_and_negative_preview_do_not_clip_to_solid_white(
     y_grid, x_grid = np.mgrid[0:120, 0:160]
     raw_u16 = (28000 + (x_grid * 30) + (y_grid * 15)).astype(np.uint16)
     png16 = tmp_path / "thermal_16bit.png"
-    Image.fromarray(raw_u16, mode="I;16").save(png16)
+    Image.fromarray(raw_u16).save(png16)
 
     jpeg_bytes, bounds = encode_crop_jpeg_bytes(
         png16, {"polygon": [[30, 30], [120, 30], [120, 90], [30, 90]]}

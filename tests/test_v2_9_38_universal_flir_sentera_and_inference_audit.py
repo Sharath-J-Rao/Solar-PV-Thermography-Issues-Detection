@@ -55,7 +55,7 @@ def _build_synthetic_flir_fff_bytes(
         # Simulate FLIR little-endian PNG bug: write byte-swapped uint16 into 16-bit PNG
         swapped = raw_u16.astype(np.uint16).byteswap()
         buf = io.BytesIO()
-        Image.fromarray(swapped, mode="I;16").save(buf, format="PNG")
+        Image.fromarray(swapped).save(buf, format="PNG")
         payload = buf.getvalue()
     else:
         payload = raw_u16.astype(ep + "u2").tobytes()
@@ -131,7 +131,7 @@ def test_universal_flir_rjpeg_byteswapped_png_bigendian_fff_and_tlinear(tmp_path
     # 3. FLIR Boson / Hadron TLinear 0.04 K 16-bit TIFF (`DN * 0.04 - 273.15`)
     boson_dn = np.full((48, 64), int(round((42.0 + 273.15) / 0.04)), dtype=np.uint16)
     boson_tif = tmp_path / "flir_boson_004k.tiff"
-    Image.fromarray(boson_dn, mode="I;16").save(boson_tif, description="FLIR Boson TLinear")
+    Image.fromarray(boson_dn).save(boson_tif, description="FLIR Boson TLinear")
     res_boson = extract_celsius_map(boson_tif)
     assert res_boson is not None
     assert abs(float(np.nanmedian(res_boson[0])) - 42.0) < 0.15
@@ -145,7 +145,7 @@ def test_sentera_6x_thermal_centikelvin_arcing_coldsky_kelvin_float_and_multispe
     ck[24:48, 24:48] = int(round((38.4 + 273.15) * 100.0))
     ck[30:35, 30:35] = int(round((275.0 + 273.15) * 100.0))  # 275°C severe arc hotspot
     sentera_tif = tmp_path / "sentera_6x_lwir.tif"
-    Image.fromarray(ck, mode="I;16").save(sentera_tif, description="Sentera 6X Thermal Pro BandName=LWIR")
+    Image.fromarray(ck).save(sentera_tif, description="Sentera 6X Thermal Pro BandName=LWIR")
     res_ck = extract_celsius_map(sentera_tif)
     assert res_ck is not None
     arr_ck, _ = res_ck
@@ -156,7 +156,7 @@ def test_sentera_6x_thermal_centikelvin_arcing_coldsky_kelvin_float_and_multispe
     # 2. Sentera 6X Multispectral reflectance band (`BandName="RedEdge"`, uint16 values ~8200) MUST NOT fabricate fake 0.04K temperatures!
     refl_dn = np.full((64, 64), 8200, dtype=np.uint16)
     sentera_rededge = tmp_path / "sentera_6x_rededge.tif"
-    Image.fromarray(refl_dn, mode="I;16").save(sentera_rededge, description='Sentera 6X BandName="RedEdge"')
+    Image.fromarray(refl_dn).save(sentera_rededge, description='Sentera 6X BandName="RedEdge"')
     assert extract_celsius_map(sentera_rededge) is None
 
     # 3. Float32 Kelvin TIFF (315.15 K = 42.0°C) vs Float32 Celsius TIFF (42.0°C)

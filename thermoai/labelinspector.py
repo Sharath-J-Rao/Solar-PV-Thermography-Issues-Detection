@@ -5,6 +5,9 @@ Opening a dataset is read-only. Explicit label edits retain the existing backup 
 """
 from __future__ import annotations
 
+import json  # Parse VLM results.
+import re  # Locate structured provider output.
+import uuid  # Isolate concurrent label writes.
 import math
 import os
 import shutil
@@ -294,6 +297,7 @@ def audit_dataset_labels_for_ground(
     flagged: list[dict[str, Any]] = []
     checked_images = 0
     checked_boxes = 0
+    vlm_success = 0  # Count usable provider replies separately from attempts.
     vlm_checked = 0
 
     for img_p, lbl_p in pairs:
@@ -384,7 +388,10 @@ def audit_dataset_labels_for_ground(
                     raw_content = str(resp.get("content") or "").strip()
                     m_j = re.search(r"\{.*\}", raw_content, flags=re.S)
                     parsed_j = json.loads(m_j.group(0)) if m_j else {}
-                    if bool(parsed_j.get("covers_ground")):
+                    if not isinstance(parsed_j.get("covers_ground"), bool):
+                        raise ValueError("Missing boolean VLM ground verdict")
+                    vlm_success += 1
+                    if parsed_j["covers_ground"]:
                         flagged.append({
                             "image": rel_img,
                             "box_index": b_idx + 1,
@@ -413,7 +420,9 @@ def audit_dataset_labels_for_ground(
         "checked_images": checked_images,
         "checked_boxes": checked_boxes,
         "vlm_crops_inspected": vlm_checked,
-        "vlm_used": vlm_checked > 0,
+        "vlm_used": vlm_success > 0,
+        "vlm_valid_replies": vlm_success,
+        "vlm_failed_replies": vlm_checked - vlm_success,
         "flagged_count": len(flagged),
         "flagged": flagged,
     }
@@ -455,7 +464,7 @@ def build_router(*, allowed_root: str | Path | None = None) -> "APIRouter":
         except LabelError as exc:
             raise fail(exc) from exc
 
-    @router.get("/image")
+    @router.get("/image", response_model=None, response_class=Response)
     def image(root: str = Query(...), rel: str = Query(...)) -> Response:
         try:
             _, p = safe(root, rel)
@@ -561,7 +570,7 @@ def build_router(*, allowed_root: str | Path | None = None) -> "APIRouter":
 
             lab.parent.mkdir(parents=True, exist_ok=True)
             body = "\n".join(f"{b['cls']} " + " ".join(f"{c:.6f}" for pt in b["points"] for c in pt) for b in boxes)
-            tmp_lab = lab.with_name(f".{lab.name}.{os.getpid()}.tmp")
+            tmp_lab = lab.with_name(f".{lab.name}.{uuid.uuid4().hex}.tmp")
             try:
                 tmp_lab.write_text(body + "\n", encoding="utf-8")
                 os.replace(tmp_lab, lab)

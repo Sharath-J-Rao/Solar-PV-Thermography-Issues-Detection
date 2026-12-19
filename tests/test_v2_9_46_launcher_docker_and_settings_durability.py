@@ -9,7 +9,7 @@ def test_settings_store_fsync_roundtrip_and_symlink_rejection(tmp_path: Path) ->
     from thermoai import __version__
     from thermoai.settings import SettingsError, SettingsStore
 
-    assert __version__ == "2.9.59"
+    assert __version__ == "2.9.63"
 
     cfg_path = tmp_path / "user_settings.json"
     store = SettingsStore(cfg_path)

@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, asdict
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 import numpy as np
 
 MeasurementState = Literal["radiometric_calibrated", "palette_calibrated", "relative_only", "raw_dn", "unavailable"]

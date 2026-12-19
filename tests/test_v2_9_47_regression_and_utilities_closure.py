@@ -24,7 +24,7 @@ def test_logging_handler_switch_gsd_sequence_sidecar_and_persistence_guards(tmp_
     from thermoai.manifest import new_manifest, write_manifest
     from thermoai.ui_state import UIStateError, UIStateStore
 
-    assert __version__ == "2.9.59"
+    assert __version__ == "2.9.63"
 
     # 1. registration_worker_count bounded concurrency
     assert registration_worker_count(0) == 0

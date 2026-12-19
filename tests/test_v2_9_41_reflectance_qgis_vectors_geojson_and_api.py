@@ -46,7 +46,7 @@ def test_strict_reflectance_map_temperatures_combiner_box_hot_escape_and_no_rgb_
 
     ck_u16 = np.round((temp_c + 273.15) * 100.0).astype(np.uint16)
     refl_tif = tmp_path / "plant_reflectance_lwir.tif"
-    Image.fromarray(ck_u16, mode="I;16").save(refl_tif, description="Sentera 6X Thermal LWIR")
+    Image.fromarray(ck_u16).save(refl_tif, description="Sentera 6X Thermal LWIR")
 
     dets = [{"class_index": 4, "class_name": "module_failure", "polygon": [[158.0, 70.0], [170.0, 70.0], [170.0, 95.0], [158.0, 95.0]]}]
     raw_tm = measure_raw_frame_temperatures(refl_tif, dets)

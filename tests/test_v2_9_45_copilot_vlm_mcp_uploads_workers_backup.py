@@ -19,7 +19,7 @@ def test_vlm_pattern_delete_cascade_and_uuid_case_canonicalization(tmp_path: Pat
     from thermoai.auth import required_role_for_request
     from thermoai.vlm_review import VLMReviewLedger
 
-    assert __version__ == "2.9.59"
+    assert __version__ == "2.9.63"
     assert required_role_for_request("DELETE", "/api/v1/detect/job-1/vlm-patterns/" + "a" * 32) == "reviewer"
 
     img_p = tmp_path / "ref.png"

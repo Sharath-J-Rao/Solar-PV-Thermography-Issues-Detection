@@ -16,7 +16,7 @@ from PIL import Image
 def test_p_draw_polygon_h_pan_shortcuts_and_missed_log_ui_wiring() -> None:
     from thermoai import __version__
 
-    assert __version__ == "2.9.59"
+    assert __version__ == "2.9.63"
     root = Path(__file__).resolve().parents[1]
     html = (root / "thermoai/web/index.html").read_text(encoding="utf-8")
 
@@ -59,13 +59,13 @@ def test_missed_issue_root_cause_diagnosis_logs_and_raw_image_presence_check(tmp
     raw1_ck = np.full((512, 640), 31815, dtype=np.uint16)
     raw1_ck[120:150, 120:150] = 33315  # +15.0°C hotspot at projected raw box (125..145, 125..145)
     raw1_path = raw_dir / "DJI_0001_T.tif"
-    Image.fromarray(raw1_ck, mode="I;16").save(raw1_path)
+    Image.fromarray(raw1_ck).save(raw1_path)
 
     # Healthy second raw frame with gentle normal 0.3°C ambient variation (no hotspot)
     raw2_ck = np.full((512, 640), 31815, dtype=np.uint16)
     raw2_ck[:256, :] = 31785
     raw2_path = raw_dir / "DJI_0002_T.tif"
-    Image.fromarray(raw2_ck, mode="I;16").save(raw2_path)
+    Image.fromarray(raw2_ck).save(raw2_path)
 
     h_raw_to_ortho = [[2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 1.0]]
     transform = [0.05, 0.0, 500000.0, 0.0, -0.05, 1500000.0]

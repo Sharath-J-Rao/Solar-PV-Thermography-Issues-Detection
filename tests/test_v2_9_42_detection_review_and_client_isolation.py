@@ -21,7 +21,7 @@ def test_reclassify_edit_thermal_sync_and_undo_on_clipped_option2_polygons(tmp_p
     from thermoai.schemas import DetectionEditRequest
     from thermoai.store import SQLiteStore
 
-    assert __version__ == "2.9.59"
+    assert __version__ == "2.9.63"
 
     app_home = tmp_path / "home"
     app_home.mkdir()
@@ -35,7 +35,7 @@ def test_reclassify_edit_thermal_sync_and_undo_on_clipped_option2_polygons(tmp_p
     temp_c[60:80, 60:80] = 62.0
     ck_u16 = np.round((temp_c + 273.15) * 100.0).astype(np.uint16)
     img_path = tmp_path / "thermal_frame.tif"
-    Image.fromarray(ck_u16, mode="I;16").save(img_path, description="Sentera 6X Thermal LWIR")
+    Image.fromarray(ck_u16).save(img_path, description="Sentera 6X Thermal LWIR")
 
     aid = store.register_asset(pid, {"path": str(img_path), "kind": "image", "width": 160, "height": 160})
     jid = "job-dr42-edit-undo"

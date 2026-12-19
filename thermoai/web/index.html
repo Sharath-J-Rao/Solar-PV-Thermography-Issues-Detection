@@ -13123,13 +13123,22 @@ function loadLocal(key, fallback) {
 	}
 }
 
+// Preserve existing plain strings and distinguish structured state from free text.
+const statePrefix = "@solarpv-json:";
+function encodeState(value) {
+    return typeof value === "string" && !value.startsWith(statePrefix) ? value : statePrefix + JSON.stringify(value);
+}
+function decodeState(value) {
+    if (typeof value !== "string" || !value.startsWith(statePrefix)) return value;
+    try { return JSON.parse(value.slice(statePrefix.length)); } catch { return value; }
+}
 function scheduleServerUiStateSync() {
 	if (_uiStateTimer) clearTimeout(_uiStateTimer);
 	_uiStateTimer = setTimeout(() => {
 		_uiStateTimer = null;
 		const snapshot = {};
 		for (const [k, v] of Object.entries(UI_STATE_CACHE)) {
-			if (k !== "hosted_token") snapshot[k] = v;
+			if (k !== "hosted_token") snapshot[k] = encodeState(v);
 		}
 		put("/api/v1/ui-state", { values: snapshot }).catch(() => {});
 	}, 900);
@@ -13147,7 +13156,7 @@ if (typeof window !== "undefined") {
 			if (navigator.sendBeacon && !getAuthToken()) {
 				const snapshot = {};
 				for (const [k, v] of Object.entries(UI_STATE_CACHE)) {
-					if (k !== "hosted_token") snapshot[k] = v;
+					if (k !== "hosted_token") snapshot[k] = encodeState(v);
 				}
 				const body = new Blob([JSON.stringify({ values: snapshot })], { type: "application/json" });
 				navigator.sendBeacon('/api/v1/ui-state', body);
@@ -24150,7 +24159,15 @@ function TrainSetupView({ classes, notify, datasetParent, setDatasetParent, forc
 		return () => { cancelled = true; clearInterval(iv); };
 	}, [activeJobId]);
 
+    function replayIsValid() {
+        const focus = Number(focusReplayPct.trim() || "15");
+        const mix = Number(replayMix);
+        if (Number.isFinite(focus) && focus >= 0 && focus <= 50 && Number.isFinite(mix) && mix >= 0 && mix <= 30) return true;
+        notify("Use 0–50% for focus replay and 0–30% for experience replay.", "warn");
+        return false;
+    }
 	async function handleScan() {
+        if (!replayIsValid()) return;
 		if (!datasetParent.trim()) {
 			notify("Enter or browse a dataset parent folder first.", "warn");
 			return;
@@ -24165,7 +24182,7 @@ function TrainSetupView({ classes, notify, datasetParent, setDatasetParent, forc
 				technology_filter: techFilter,
 				validation_dataset_dir: valDatasetDir.trim() || void 0,
 				focus_classes: sequential && focusClassIds.length ? [...focusClassIds].sort((a, b) => a - b) : void 0,
-				focus_replay_fraction: Math.max(0, Math.min(0.8, (Number(focusReplayPct) || 15) / 100)),
+				focus_replay_fraction: Math.max(0, Math.min(0.5, Number(focusReplayPct.trim() || "15") / 100)),
 				include_reviewed_missed_issues: includeMissed
 			});
 			setScanData(res);
@@ -24198,6 +24215,7 @@ function TrainSetupView({ classes, notify, datasetParent, setDatasetParent, forc
 	}
 
 	async function handleStart() {
+        if (!replayIsValid()) return;
 		if (!datasetParent.trim()) {
 			notify("Specify a dataset parent folder before starting training.", "warn");
 			return;
@@ -24213,7 +24231,7 @@ function TrainSetupView({ classes, notify, datasetParent, setDatasetParent, forc
 				include_reviewed_missed_issues: includeMissed,
 				technology_filter: techFilter,
 				sequential_class_finetuning: sequential,
-				focus_replay_fraction: Math.max(0, Math.min(0.8, (Number(focusReplayPct) || 15) / 100)),
+				focus_replay_fraction: Math.max(0, Math.min(0.5, Number(focusReplayPct.trim() || "15") / 100)),
 				se_attention: seAttention,
 				nwd_loss: nwdLoss,
 				thermal_aug: thermalAug,
@@ -24486,7 +24504,7 @@ function TrainSetupView({ classes, notify, datasetParent, setDatasetParent, forc
 															className: "flex items-center gap-2",
 															children: [
 																h("span", { className: "text-[11px] text-[var(--text-muted)]", children: "Stage replay (%):" }),
-																h(Input, { type: "number", min: 0, max: 80, value: focusReplayPct, onChange: (e) => setFocusReplayPct(e.target.value), className: "h-7 w-16 font-mono text-xs" })
+																h(Input, { type: "number", min: 0, max: 50, value: focusReplayPct, onChange: (e) => setFocusReplayPct(e.target.value), className: "h-7 w-16 font-mono text-xs" })
 															]
 														})
 													]
@@ -24506,7 +24524,7 @@ function TrainSetupView({ classes, notify, datasetParent, setDatasetParent, forc
 										jsxs("div", {
 											className: "grid grid-cols-1 gap-3 sm:grid-cols-2",
 											children: [
-												h(Field, { label: "Experience replay mix (%)", children: h(Input, { type: "number", min: 0, max: 80, value: replayMix, onChange: (e) => setReplayMix(e.target.value), className: "font-mono" }) }),
+												h(Field, { label: "Experience replay mix (%)", children: h(Input, { type: "number", min: 0, max: 30, value: replayMix, onChange: (e) => setReplayMix(e.target.value), className: "font-mono" }) }),
 												h(Field, {
 													label: "Replay source folder (optional)",
 													children: jsxs("div", {
@@ -25869,8 +25887,11 @@ function App() {
 		refreshClasses(false);
 		api("/api/v1/ui-state").then((st) => {
 			if (st?.values && typeof st.values === "object") {
-				Object.assign(UI_STATE_CACHE, st.values);
-				if (st.values.datasetParent && !datasetParent) setDatasetParent(String(st.values.datasetParent));
+				for (const [key, raw] of Object.entries(st.values)) {
+                    if (key === "hosted_token") continue;
+                    UI_STATE_CACHE[key] = decodeState(raw);
+                }
+				if (UI_STATE_CACHE.datasetParent && !datasetParent) setDatasetParent(String(UI_STATE_CACHE.datasetParent));
 			}
 		}).catch(() => {});
 	}, [backendOnline, refreshClasses]);

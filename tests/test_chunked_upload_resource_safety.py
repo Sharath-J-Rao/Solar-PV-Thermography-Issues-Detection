@@ -247,4 +247,4 @@ def test_folder_upload_records_safe_retention_ownership_marker(tmp_path: Path) -
         assert complete.status_code == 200, complete.text
     folder = Path(complete.json()["folder_path"])
     assert (folder / "calibration" / "locations.pos").read_bytes() == payload
-    assert (folder / ".solarpv-completed-upload").read_bytes() == b"SolarPV completed browser-folder upload v1\\n"
+    assert (folder / ".solarpv-completed-upload").read_bytes() == b"SolarPV completed browser-folder upload v1\n"

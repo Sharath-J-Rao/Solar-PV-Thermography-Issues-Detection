@@ -25,7 +25,7 @@ from PIL import Image
 def test_helium_ui_design_system_resizable_docks_settings_search_and_svg_integrity() -> None:
     from thermoai import __version__
 
-    assert __version__ == "2.9.59"
+    assert __version__ == "2.9.63"
     root = Path(__file__).resolve().parents[1]
     html = (root / "thermoai/web/index.html").read_text(encoding="utf-8")
 

@@ -13,7 +13,7 @@ def test_detect_review_vlm_refresh_hook_and_project_single_issue_reflectance_fal
     from thermoai.store import SQLiteStore
     from thermoai.ui import render_ui_html
 
-    assert __version__ == "2.9.59"
+    assert __version__ == "2.9.63"
     render_ui_html.cache_clear()
     html = render_ui_html()
     assert "typeof loadJobDetections" not in html
@@ -25,7 +25,7 @@ def test_detect_review_vlm_refresh_hook_and_project_single_issue_reflectance_fal
     temp_c[60:80, 60:80] = 59.0
     ck_u16 = np.round((temp_c + 273.15) * 100.0).astype(np.uint16)
     refl_tif = tmp_path / "site_reflectance.tif"
-    Image.fromarray(ck_u16, mode="I;16").save(refl_tif, description="Sentera 6X Thermal LWIR")
+    Image.fromarray(ck_u16).save(refl_tif, description="Sentera 6X Thermal LWIR")
 
     ortho_png = tmp_path / "ortho.tif"
     Image.new("RGB", (160, 160), (120, 120, 120)).save(ortho_png)

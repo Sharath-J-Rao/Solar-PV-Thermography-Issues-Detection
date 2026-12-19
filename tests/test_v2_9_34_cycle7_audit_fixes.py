@@ -11,7 +11,7 @@ def test_16bit_thermal_image_preview_scales_contrast_instead_of_clipping_white(t
 
     arr16 = np.linspace(29800, 33500, 64 * 64, dtype=np.uint16).reshape(64, 64)
     tiff_16 = tmp_path / "raw_radiometric_16bit.tiff"
-    Image.fromarray(arr16, mode="I;16").save(tiff_16)
+    Image.fromarray(arr16).save(tiff_16)
 
     with Image.open(tiff_16) as source:
         assert source.mode in {"I", "F"} or source.mode.startswith("I;16")

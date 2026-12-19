@@ -2059,13 +2059,6 @@ def read_run_metrics(
         stage_cw = [sd / "classwise_metrics.json" for sd in stage_dirs if is_regular_nonsymlink_file(sd / "classwise_metrics.json")]
         if stage_cw:
             classwise_path = max(stage_cw, key=lambda p: p.stat().st_mtime_ns)
-    run_tech_filter = str((metadata or {}).get("technology_filter") or "")
-    if not summary_only and is_regular_nonsymlink_file(classwise_path):
-        classwise = _read_classwise_json_file(classwise_path, classes=classes)
-        if classwise and run_tech_filter in {"crystalline_silicon", "thin_film"} and isinstance(classwise.get("classes"), list):
-            from .module_types import consolidate_classwise_rows_for_technology
-            classwise["classes"] = consolidate_classwise_rows_for_technology(classwise["classes"], run_tech_filter)
-            classwise["summary_active"] = compute_class_subset_metrics(classwise["classes"], None)
     metadata_path = folder / "run_metadata.json"
     metadata: dict[str, Any] = {}
     if is_regular_nonsymlink_file(metadata_path):
@@ -2075,6 +2068,22 @@ def read_run_metrics(
             metadata = parsed_metadata if isinstance(parsed_metadata, dict) else {}
         except (OSError, ValueError):
             metadata = {}
+    def read_classwise(path: Path) -> dict[str, Any] | None:
+        # Apply the same technology policy to the overall run and every sequential stage.
+        report = _read_classwise_json_file(path, classes=classes)
+        tech = metadata.get("technology_filter")
+        if report and tech in ("crystalline_silicon", "thin_film"):
+            from .module_types import consolidate_classwise_rows_for_technology
+            rows = consolidate_classwise_rows_for_technology(report["classes"], tech)
+            report["classes"] = rows
+            # Rebuild each summary from the rows actually displayed.
+            report["summary_active"] = compute_class_subset_metrics(rows, None)
+            report["summary_selected"] = compute_class_subset_metrics(rows, classes)
+            report["summary_all"] = compute_class_subset_metrics(rows, [str(row.get("class_name") or "") for row in rows])
+        return report
+
+    if not summary_only:
+        classwise = read_classwise(classwise_path)
     is_sequential = bool(stage_dirs or metadata.get("sequential_class_finetuning"))
     stages_payload: list[dict[str, Any]] = []
     if not summary_only and stage_dirs:
@@ -2093,7 +2102,7 @@ def read_run_metrics(
                     if not isinstance(row_copy.get("epoch"), (int, float)):
                         row_copy["epoch"] = ep_pos
                     sd_rows.append(row_copy)
-            sd_cw = _read_classwise_json_file(sd / "classwise_metrics.json", classes=classes)
+            sd_cw = read_classwise(sd / "classwise_metrics.json")
             sd_stage_meta = (sd_cw.get("stage") if isinstance(sd_cw, dict) and isinstance(sd_cw.get("stage"), dict) else None)
             if sd_stage_meta is None and is_regular_nonsymlink_file(sd / "live_metrics.json"):
                 try:

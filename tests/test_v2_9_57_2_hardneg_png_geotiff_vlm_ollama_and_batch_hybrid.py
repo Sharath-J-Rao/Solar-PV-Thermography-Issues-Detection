@@ -17,7 +17,7 @@ def test_hard_negative_2x_crop_export_works_on_georeferenced_png_and_tifffile_ge
     from thermoai.negative_samples import NegativeSampleStore, export_excluded_detection_crops
     from thermoai.store import SQLiteStore
 
-    assert __version__ == "2.9.59"
+    assert __version__ == "2.9.63"
 
     app_home = tmp_path / "home_57_2"
     app_home.mkdir()
