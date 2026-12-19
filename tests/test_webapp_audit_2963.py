@@ -40,3 +40,42 @@ def test_sequential_summary_and_history(tmp_path, tech):
     for view in (result, result["stages"][0]):  # Both must agree.
         counts = {row["class_name"]: row["instances"] for row in view["classwise"]["classes"]}  # Collect class totals.
         assert counts[target] == sum(counts.values()) == 2  # Avoid missing and double-counted objects.
+
+
+def test_mask_identity_and_invalid_absence(tmp_path):
+    from thermoai.training import folder_supervision_group_id as group  # Compare grouping policy.
+    from thermoai.supervision import validate_manifest_payload, SupervisionManifestError  # Validate real masks.
+    from thermoai.config import canonical_class_entries  # Keep stable class order.
+    assert group("poly", [1, 2], [2]) != group("poly", [1, 2], [])  # Strict negatives cannot mix.
+    data = {"schema_version": "1.0.0", "class_count": 41, "classes": [c["name"] for c in canonical_class_entries()],
+            "group_masks": {"g": [1, 2]}, "image_groups": {"a.png": "g"}}  # Single source sample.
+    for invalid in ([2, 2], [3], [-1], [True]):  # Test malformed and unknown IDs.
+        with pytest.raises(SupervisionManifestError):
+            validate_manifest_payload(dict(data, group_absent_masks={"g": invalid}))
+
+
+def test_failed_batch_never_creates_missed_feedback(tmp_path):
+    from test_batch_dataset_creation import _write_source_pair  # Real georeferenced raster and matching JSON.
+    from thermoai.batch_detect_compare import run_batch_folder_detect_and_compare  # Exercise the comparison path.
+    from thermoai.store import SQLiteStore  # Inspect persisted state.
+    root = tmp_path / "data"  # Separate source and output folders.
+    _write_source_pair(root / "poly/sample", "test")  # One source reference.
+    store = SQLiteStore(tmp_path / "test.sqlite")  # No external services.
+    def broken_detector(tile):
+        raise RuntimeError("intentional detector failure")  # Verify error propagation.
+    result = run_batch_folder_detect_and_compare(store=store, app_home=tmp_path, source_root=root,
+        detector_fn=broken_detector, geojson_crs="EPSG:32632")  # Keep automatic feedback enabled.
+    assert result["status"] == "failed" and result["total_missed_issues_added"] == 0  # No invented misses.
+    assert store.get_job_status(result["failed_sites"][0]["job_id"])["status"] == "failed"  # Durable result.
+
+
+def test_polling_health_requires_live_heartbeat(tmp_path, monkeypatch):
+    import sys  # Invoke CLI in process.
+    from thermoai import inference_worker as worker  # Test the real service probe.
+    from types import SimpleNamespace  # Supply only the isolated worker home.
+    monkeypatch.setenv("SOLARPV_HOME", str(tmp_path))  # Keep health data isolated.
+    monkeypatch.setattr(sys, "argv", ["worker", "--database", str(tmp_path / "app.sqlite3"), "--healthcheck"])
+    assert worker.main() == 1  # Database availability alone is insufficient.
+    runtime = SimpleNamespace(state=SimpleNamespace(home_dir=tmp_path))  # Real writer with temporary paths.
+    worker._write_heartbeat(runtime, mode="poll_queue", state="idle")  # Simulate an active polling process.
+    assert worker.main() == 0  # Fresh heartbeat accepted.

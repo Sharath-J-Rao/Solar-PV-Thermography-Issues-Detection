@@ -9,7 +9,7 @@ from thermoai.obb import OBBDetection, xywha_to_polygon
 
 
 def _write_rgb_geotiff(path: Path, width: int, height: int) -> None:
-    data = np.full((3, height, width), 128, dtype=np.uint8)  # Valid RGB coverage for geometry tests.
+    data = np.zeros((3, height, width), dtype=np.uint8)
     with rasterio.open(
         path,
         "w",

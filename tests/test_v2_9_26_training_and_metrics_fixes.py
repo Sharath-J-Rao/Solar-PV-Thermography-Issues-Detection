@@ -69,20 +69,6 @@ def test_classwise_metrics_reads_validator_nt_per_class_and_maps_ap_indices_corr
     assert subset["map50"] == round((0.84 + 0.95) / 2, 5)
 
 
-def test_freeze_bn_stats_switches_batchnorm_layers_to_eval() -> None:
-    import torch.nn as nn
-
-    net = nn.Sequential(nn.Conv2d(3, 8, 3), nn.BatchNorm2d(8), nn.SyncBatchNorm(8))
-    net.train()
-    assert net[1].training is True and net[2].training is True
-    for module in net.modules():
-        if isinstance(module, (nn.modules.batchnorm._BatchNorm, nn.SyncBatchNorm)) and module.training:
-            module.eval()
-    assert net[0].training is True
-    assert net[1].training is False
-    assert net[2].training is False
-
-
 def test_ui_live_preparing_placeholder_and_replay_controls_present() -> None:
     root = Path(__file__).resolve().parents[1]
     html = (root / "thermoai" / "web" / "index.html").read_text(encoding="utf-8")

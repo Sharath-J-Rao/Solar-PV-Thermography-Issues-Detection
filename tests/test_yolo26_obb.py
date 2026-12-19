@@ -190,6 +190,7 @@ def test_generated_model_yaml_persists_until_training_finishes(tmp_path: Path, m
         pass
     trainer_module.get_folder_supervision_trainer = lambda: FakeTrainer
     monkeypatch.setitem(sys.modules, "thermoai.folder_supervision", trainer_module)
+    monkeypatch.setattr(sys.modules["thermoai"], "folder_supervision", trainer_module, raising=False)  # Cover prior imports.
 
     # Reserved dataset/model arguments cannot be replaced by arbitrary UI overrides.
     result = adapter.train(
@@ -294,3 +295,19 @@ def test_export_accepts_upstream_created_destination_and_rejects_existing(tmp_pa
     with pytest.raises(FileExistsError):
         adapter.export_onnx(target)
     assert len(calls) == 1
+
+
+def test_freeze_bn_stats_switches_batchnorm_layers_to_eval() -> None:
+    import torch.nn as nn
+
+    net = nn.Sequential(nn.Conv2d(3, 8, 3), nn.BatchNorm2d(8), nn.SyncBatchNorm(8))
+    net.train()
+    assert net[1].training is True and net[2].training is True
+    for module in net.modules():
+        if isinstance(module, (nn.modules.batchnorm._BatchNorm, nn.SyncBatchNorm)) and module.training:
+            module.eval()
+    assert net[0].training is True
+    assert net[1].training is False
+    assert net[2].training is False
+
+

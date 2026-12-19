@@ -434,6 +434,13 @@ class FolderMaskYOLODataset(YOLODataset):
                     if 0 <= idx_int < class_count:
                         absent_mask[idx_int] = True
                 absent_by_group[group_id] = absent_mask
+            # Catch stale or contradictory labels before augmentation or GPU loss assignment.
+            targets = np.asarray(label.get("cls", []), dtype=np.float64).reshape(-1)
+            if not np.isfinite(targets).all() or np.any(targets != np.floor(targets)) or np.any((targets < 0) | (targets >= class_count)):
+                raise RuntimeError(f"Invalid class index in {image_path}")
+            indices = targets.astype(np.int64)
+            if not mask[indices].all() or absent_mask[indices].any():
+                raise RuntimeError(f"Positive label contradicts supervision for {image_path}. Re-scan this dataset.")
             label["known_classes"] = mask.copy()
             label["confirmed_absent_classes"] = absent_mask.copy()
             label["negative_bce_weight"] = float(self.group_negative_weights.get(group_id, 1.0) or 1.0)

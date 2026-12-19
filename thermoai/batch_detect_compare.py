@@ -264,6 +264,7 @@ def run_batch_folder_detect_and_compare(
         adapter.load(wp)
 
     site_results: list[dict[str, Any]] = []
+    failed_sites = []  # Keep failures separate from sites eligible for comparison.
     total_detected = 0
     total_matched_in_geojson = 0
     total_missed_added = 0
@@ -280,9 +281,9 @@ def run_batch_folder_detect_and_compare(
             assert adapter is not None
             raw_pred_fn = lambda tile_img: adapter.predict(tile_img, conf=conf, iou=iou)
 
-        def _predict_tile(tile_img: Any, _mod: str = pair_mod) -> list[Any]:
+        def _predict_tile(tile_img: Any, _mod: str = pair_mod, _predict=raw_pred_fn) -> list[Any]:
             return consolidate_detections_for_module_type(
-                list(raw_pred_fn(tile_img)),
+                list(_predict(tile_img)),
                 cmap,
                 _mod,
                 consolidate=consolidate_technology_classes,
@@ -355,6 +356,15 @@ def run_batch_folder_detect_and_compare(
         store.persist_inference_result(job_id, result_doc)
         compacted_asset = {k: v for k, v in asset_payload.items() if k != "detections"}
         compacted_asset["detection_count"] = det_count
+        # Failed coverage cannot establish that a reference issue was missed by the model.
+        if asset_res.status not in {"clean", "needs_review"}:
+            message = asset_res.error or f"Inference ended with {asset_res.status}"
+            store.update_job(job_id, status="failed", phase="failed", error=message, result={
+                **result_doc, "detections_compacted": True, "assets": [compacted_asset],
+            })
+            failed_sites.append({"job_id": job_id, "run_id": run_id, "site_label": pair["site_label"],
+                                 "status": asset_res.status, "error": message})
+            continue
         store.update_job(job_id, status="completed", phase="completed", result={
             **result_doc,
             "detections_compacted": True,
@@ -403,7 +413,9 @@ def run_batch_folder_detect_and_compare(
         })
 
     return {
-        "status": "completed",
+        "status": ("partial_error" if site_results else "failed") if failed_sites else "completed",
+        "failed_sites": failed_sites,
+        "failed_count": len(failed_sites),
         "source_root": discovery["source_root"],
         "sites_processed": len(site_results),
         "skipped_folders": discovery["skipped_folders"],

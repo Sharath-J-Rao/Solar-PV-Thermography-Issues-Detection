@@ -435,10 +435,14 @@ def _source_module_type(config: dict[str, Any], yaml_path: Path) -> str:
     return "other"
 
 
-def folder_supervision_group_id(module_type: str, active_classes: list[int] | tuple[int, ...]) -> str:
+def folder_supervision_group_id(module_type: str, active_classes: list[int] | tuple[int, ...],
+                                absent_classes: list[int] | tuple[int, ...] = ()) -> str:
     """Generate a stable augmentation group key that cannot cross module technologies."""
     normalized_type = normalize_module_type(module_type, allow_mixed=False)
     material = f"{normalized_type}|" + ",".join(str(int(item)) for item in active_classes)
+    # Strict negatives must not share augmentation partners with merely reviewed classes.
+    if absent_classes:
+        material += "|absent=" + ",".join(str(i) for i in sorted(absent_classes))
     digest = hashlib.sha256(material.encode("ascii")).hexdigest()[:12]
     return f"{normalized_type}_mask_{digest}"
 
@@ -995,7 +999,7 @@ def prepare_virtual_dataset(
         active_classes = list(source["folder_known_classes"])
         # Equal masks share an augmentation group; dissimilar masks never share Mosaic/MixUp sources.
         module_type = str(source.get("module_type") or "other")
-        group_id = folder_supervision_group_id(module_type, active_classes)
+        group_id = folder_supervision_group_id(module_type, active_classes, source["known_absent_classes"])
         group_masks[group_id] = active_classes
         group_absent_masks[group_id] = list(source.get("known_absent_classes") or [])
         group_labels[group_id] = [source["names"][index] for index in active_classes]
@@ -1656,12 +1660,14 @@ def update_replay_bank(
     sup_path = resolved_yaml.parent / "supervision_manifest.json"
     if sup_path.is_file():
         try:
-            sup_manifest = json.loads(sup_path.read_text(encoding="utf-8"))
-        except Exception:
-            sup_manifest = {}
+            from .supervision import validate_manifest_payload
+            sup_manifest = validate_manifest_payload(json.loads(sup_path.read_text(encoding="utf-8")))
+        except (OSError, ValueError) as exc:
+            raise TrainingDataError(f"Cannot use replay supervision at {sup_path}: {exc}") from exc
     sup_img_groups = sup_manifest.get("image_groups") or {}
     sup_group_masks = sup_manifest.get("group_masks") or {}
     sup_group_types = sup_manifest.get("group_module_types") or {}
+    sup_absent = sup_manifest.get("group_absent_masks") or {}  # Preserve strict negatives through replay.
     rng = random.Random(int(seed))
     shuffled_paths = list(train_paths)
     rng.shuffle(shuffled_paths)
@@ -1703,7 +1709,8 @@ def update_replay_bank(
                 mod_type = "other"
             active_mask = sup_group_masks.get(grp_id) or sorted(classes)
             (cls_lbl_dir / f"{dest_name}.meta.json").write_text(
-                json.dumps({"module_type": mod_type, "known_active_classes": list(active_mask)}),
+                json.dumps({"module_type": mod_type, "known_active_classes": list(active_mask),
+                            "known_absent_classes": list(sup_absent.get(grp_id, []))}),
                 encoding="utf-8",
             )
             added += 1
@@ -1805,32 +1812,37 @@ def collect_replay_bank_yamls(
     if first is None:
         return []
     selected = _read_split_image_paths(first, "train")
-    grouped: dict[tuple[str, tuple[int, ...]], list[Path]] = {}
+    grouped: dict[tuple[str, tuple[int, ...], tuple[int, ...]], list[Path]] = {}
     for img in selected:
         lbl = _image_label_path(img)
         meta_path = lbl.with_suffix(".meta.json")
         mod_type = "other"
         active_cls = sorted(_classes_in_label_file(img))
+        absent_cls = []  # Legacy records without an absence declaration remain unknown.
         if meta_path.is_file():
             try:
                 meta = json.loads(meta_path.read_text(encoding="utf-8"))
                 cand_mod = str(meta.get("module_type") or "other")
                 if cand_mod in {"crystalline_silicon", "thin_film", "other"}:
                     mod_type = cand_mod
-                cand_cls = [
-                    int(x) for x in (meta.get("known_active_classes") or [])
-                    if 0 <= int(x) < len(canonical_names)
-                ]
-                if cand_cls:
-                    active_cls = sorted(set(cand_cls) | _classes_in_label_file(img))
-            except Exception:
-                pass
+                if cand_mod != mod_type:
+                    raise ValueError("Unsupported technology in replay metadata")
+                cand_cls = meta.get("known_active_classes", [])
+                absent_cls = meta.get("known_absent_classes", [])
+                for mask in (cand_cls, absent_cls):
+                    if not isinstance(mask, list) or any(type(x) is not int or not 0 <= x < len(canonical_names) for x in mask):
+                        raise ValueError("Invalid replay class list")
+                if set(active_cls).intersection(absent_cls) or not set(absent_cls).issubset(cand_cls):
+                    raise ValueError("Contradictory replay supervision")
+                active_cls = sorted(set(cand_cls).union(active_cls))
+            except (OSError, ValueError, TypeError, AttributeError) as exc:
+                raise TrainingDataError(f"Invalid replay metadata {meta_path}: {exc}") from exc
         if technology_filter in {"crystalline_silicon", "thin_film"} and mod_type != technology_filter:
             continue
-        grouped.setdefault((mod_type, tuple(active_cls)), []).append(img)
+        grouped.setdefault((mod_type, tuple(active_cls), tuple(sorted(absent_cls))), []).append(img)
     out_root = Path(output_dir).expanduser().resolve()
     yamls: list[Path] = []
-    for idx, ((mod_type, mask_tuple), imgs) in enumerate(sorted(grouped.items()), start=1):
+    for idx, ((mod_type, mask_tuple, absent_tuple), imgs) in enumerate(sorted(grouped.items()), start=1):
         grp_dir = out_root / f"replay_grp_{idx:02d}"
         grp_dir.mkdir(parents=True, exist_ok=True)
         (grp_dir / "train.txt").write_text("\n".join(p.as_posix() for p in imgs) + "\n", encoding="utf-8")
@@ -1844,6 +1856,7 @@ def collect_replay_bank_yamls(
             "names": {i: name for i, name in enumerate(canonical_names)},
             "module_type": mod_type,
             "known_active_classes": list(mask_tuple),
+            "known_absent_classes": list(absent_tuple),
             "training_only": True,
         }
         grp_yaml.write_text(yaml.safe_dump(grp_cfg, sort_keys=False), encoding="utf-8")

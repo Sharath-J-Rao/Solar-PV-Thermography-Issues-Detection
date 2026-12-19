@@ -1722,15 +1722,7 @@ class InferencePipeline:
                                 if self.multiband_profile is None else
                                 _to_multiband_float(raw_win, valid_mask, self.multiband_profile[1])
                             )
-                            if (
-                                self.multiband_profile is None
-                                and isinstance(tile_data, np.ndarray)
-                                and tile_data.dtype == np.uint8
-                                and tile_data.size > 0
-                                and int(tile_data.max()) - int(tile_data.min()) <= 2
-                            ):
-                                prepared.append((win, None, None, True))
-                                continue
+                            # Only the validity mask can identify NoData. Low contrast can be real thermal signal.
                             if effective_contrast_method != "none" and self.multiband_profile is None:
                                 tile_data = apply_thermal_contrast_normalization(
                                     tile_data,

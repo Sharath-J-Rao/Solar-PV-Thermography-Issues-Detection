@@ -121,6 +121,7 @@ def test_yolo26_build_model_reattaches_se_from_yaml_flag(tmp_path, monkeypatch):
     from thermoai import yolo26_obb
     from thermoai.config import load_class_map
 
+    monkeypatch.setattr(yolo26_obb, "resolve_yolo26_obb_yaml", lambda variant: (tmp_path / "stub.yaml", "test"))  # Isolate optional runtime.
     ckpt = tmp_path / "dummy.pt"
     ckpt.write_bytes(b"pt")
     attached = []

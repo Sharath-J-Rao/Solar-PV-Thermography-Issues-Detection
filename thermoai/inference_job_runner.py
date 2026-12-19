@@ -770,8 +770,21 @@ class InferenceJobRunner:
                 completed_result = compact_inference_result(
                     completed_result, app_home, str(project_id), job_id
                 )
-                _job_update(job_id, status="completed", phase="completed", message="Inference completed.", result=completed_result)
+                # Prevent incomplete coverage from being automatically delivered as a clean survey.
+                failures = [item for item in assets if item.get("status") in {"inference_error", "decode_error", "partial_error"}]
+                completed_result["failed_asset_count"] = len(failures)
+                if failures and len(failures) == len(assets) and not total_detections:
+                    _job_update(job_id, status="failed", phase="failed", message="No asset completed successfully.",
+                                result=completed_result, error={"type": "InferenceError", "message": "; ".join(errors) or "All assets failed"})
+                    cancel_path.unlink(missing_ok=True)
+                    return
+                if failures:
+                    completed_result["partial_error"] = True
+                message = "Review required: incomplete inference coverage." if failures else "Inference completed."
+                _job_update(job_id, status="completed", phase="completed", message=message, result=completed_result)
                 cancel_path.unlink(missing_ok=True)
+                if failures:
+                    return  # Keep partial detections available for manual review.
                 try:
                     from .email_delivery import auto_enabled, enabled, enqueue
                     if enabled(app_home) and auto_enabled(app_home):

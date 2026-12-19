@@ -113,7 +113,7 @@ def test_create_app_executes_cleanly_in_desktop_and_hosted_modes(tmp_path: Path,
     assert app_desktop.state.deploy_mode == "desktop"
     assert app_desktop.state.vlm_training_manager.hosted_mode is False
     assert app_desktop.state.vlm_training_manager.settings_store is app_desktop.state.settings
-    desk_paths = {getattr(r, "path", "") for r in app_desktop.routes}
+    desk_paths = set(app_desktop.openapi()["paths"]) if hasattr(app_desktop, "openapi") else {getattr(r, "path", "") for r in app_desktop.routes}
     assert "/api/v1/train/vlm/status" in desk_paths
     assert "/api/v1/train/feedback" in desk_paths
     assert "/api/v1/vlm/test" in desk_paths

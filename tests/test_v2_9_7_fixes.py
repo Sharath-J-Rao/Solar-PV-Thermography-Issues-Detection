@@ -57,7 +57,7 @@ def test_technology_filter_and_replay_bank_preserve_partial_masks(tmp_path: Path
 
     names = [str(item["name"]) for item in canonical_class_entries()]
     parent = tmp_path / "Datasets"
-    for tech_folder, cls_idx in (("poly", 1), ("thin_film", 30)):
+    for tech_folder, cls_idx in (("poly", 1), ("thin_film", names.index("cell_failure"))):
         ds = parent / tech_folder / f"{tech_folder}_site"
         (ds / "images").mkdir(parents=True)
         (ds / "labels").mkdir(parents=True)
@@ -79,7 +79,11 @@ def test_technology_filter_and_replay_bank_preserve_partial_masks(tmp_path: Path
     assert "group_absent_masks" in manifest
     bank_dir = tmp_path / "replay_bank"
     update_replay_bank(bank_dir, both["data_yaml"], seed=7)
-    replay_yamls = collect_replay_bank_yamls(bank_dir, tmp_path / "replay_stage", names, current_train_count=20, seed=7)
+    # The 12% cap permits two samples at 20. Check the cap independently of random group coverage.
+    limited = collect_replay_bank_yamls(bank_dir, tmp_path / "limited", names, current_train_count=20, seed=7)
+    assert sum(len((path.parent / "train.txt").read_text().splitlines()) for path in limited) == 2
+    # A cap of six includes every exemplar in this four-image bank.
+    replay_yamls = collect_replay_bank_yamls(bank_dir, tmp_path / "replay_stage", names, current_train_count=50, seed=7)
     assert len(replay_yamls) == 2
     loaded_types = {yaml.safe_load(p.read_text(encoding="utf-8"))["module_type"] for p in replay_yamls}
     assert loaded_types == {"crystalline_silicon", "thin_film"}
