@@ -110,38 +110,79 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         return result
 
     @router.get("/api/v1/system/mcp/status")
-    def mcp_connection_status() -> dict[str, Any]:
-        """Report live MCP stdio server processes launched by configured local MCP hosts."""
+    def mcp_connection_status(request: Request | None = None) -> dict[str, Any]:
+        """Report live MCP stdio server processes, SDK readiness, install command, and host client JSON."""
+        import importlib.util
+        from ..bundle_paths import is_frozen_exe
+
         if deploy_mode != "desktop":
-            return {"available": False, "connected": False, "active_sessions": 0,
-                    "message": "MCP host-session status is available in local desktop mode."}
-        session_dir = app_home / "mcp_sessions"
-        if not session_dir.exists():
-            return {"available": True, "connected": False, "active_sessions": 0,
-                    "message": "No MCP host session is currently detected."}
+            msg_h = "MCP host-session status is available in local desktop mode."
+            return {"available": False, "sdk_installed": False, "connected": False, "active_sessions": 0,
+                    "message": msg_h, "detail": msg_h}
         try:
-            reject_linked_path_components(app_home, session_dir, label="MCP session directory")
-            if not is_real_directory(session_dir):
-                raise PathBoundaryError("MCP session directory is not a real directory.")
-            sessions: list[dict[str, str]] = []
-            for marker in list(session_dir.iterdir())[:64]:
-                if not re.fullmatch(r"[0-9]{1,10}-[0-9a-f]{32}\.json", marker.name):
-                    continue
-                try:
-                    with open_regular_file_verified(marker) as stream:
-                        record = json.loads(stream.read(4096).decode("utf-8"))
-                    pid = int(record.get("pid", 0))
-                    identity = str(record.get("process_identity", ""))
-                    if pid > 0 and identity and process_identity_for_pid(pid) == identity:
-                        sessions.append({"started_at": str(record.get("started_at", ""))[:40]})
-                except (OSError, ValueError, TypeError, UnicodeDecodeError, json.JSONDecodeError):
-                    continue
-        except (OSError, PathBoundaryError) as exc:
-            raise HTTPException(status_code=503, detail=f"MCP session status is unavailable: {exc}") from exc
-        return {"available": True, "connected": bool(sessions), "active_sessions": len(sessions),
-                "started_at": max((item["started_at"] for item in sessions), default=None),
-                "message": ("MCP server process detected; protocol connection is managed by the external host."
-                            if sessions else "No MCP host session is currently detected.")}
+            sdk_installed = importlib.util.find_spec("mcp") is not None
+        except (ImportError, ValueError):
+            sdk_installed = False
+        raw_base = str(getattr(request, "base_url", "") or "").rstrip("/")
+        mcp_api_url = raw_base if any(h in raw_base for h in ("127.0.0.1", "localhost", "[::1]", "https://")) else "http://127.0.0.1:8765"
+        package_root = Path(__file__).resolve().parents[2]
+        mcp_installer = package_root / "Install_MCP_Components.bat"
+        pip_cache_dir = app_home / "cache" / "pip"
+        install_command = (
+            f'cmd.exe /c ""{mcp_installer}""'
+            if os.name == "nt" and mcp_installer.is_file()
+            else f'"{sys.executable}" -m pip install -e "{package_root}[mcp]" --cache-dir "{pip_cache_dir}"'
+        )
+        client_config = {
+            "mcpServers": {
+                "solarpv": {
+                    "command": sys.executable,
+                    "args": ["--internal-mcp-server"] if is_frozen_exe() else ["-m", "thermoai.mcp_server"],
+                    "env": {
+                        "DRONETHERMO_DATA": str(app_home),
+                        "SOLARPV_MCP_API_URL": mcp_api_url,
+                    },
+                }
+            }
+        }
+        session_dir = app_home / "mcp_sessions"
+        sessions: list[dict[str, str]] = []
+        if session_dir.exists():
+            try:
+                reject_linked_path_components(app_home, session_dir, label="MCP session directory")
+                if not is_real_directory(session_dir):
+                    raise PathBoundaryError("MCP session directory is not a real directory.")
+                for marker in list(session_dir.iterdir())[:64]:
+                    if not re.fullmatch(r"[0-9]{1,10}-[0-9a-f]{32}\.json", marker.name):
+                        continue
+                    try:
+                        with open_regular_file_verified(marker) as stream:
+                            record = json.loads(stream.read(4096).decode("utf-8"))
+                        pid = int(record.get("pid", 0))
+                        identity = str(record.get("process_identity", ""))
+                        if pid > 0 and identity and process_identity_for_pid(pid) == identity:
+                            sessions.append({"started_at": str(record.get("started_at", ""))[:40]})
+                    except (OSError, ValueError, TypeError, UnicodeDecodeError, json.JSONDecodeError):
+                        continue
+            except (OSError, PathBoundaryError) as exc:
+                raise HTTPException(status_code=503, detail=f"MCP session status is unavailable: {exc}") from exc
+        msg = (
+            "MCP server process detected; protocol connection is managed by the external host."
+            if sessions
+            else ("MCP SDK installed; no active external MCP host session detected yet."
+                  if sdk_installed else "MCP Python SDK is not installed yet. Run Install_MCP_Components.bat below.")
+        )
+        return {
+            "available": True,
+            "sdk_installed": sdk_installed,
+            "connected": bool(sessions),
+            "active_sessions": len(sessions),
+            "started_at": max((item["started_at"] for item in sessions), default=None),
+            "message": msg,
+            "detail": msg,
+            "install_command": install_command,
+            "client_config": client_config,
+        }
 
     @router.get("/api/v1/system/email")
     def email_status() -> dict[str, Any]:
@@ -1382,6 +1423,59 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"Could not open folder in file manager: {exc}") from exc
         return {"opened": True, "path": str(resolved_dir)}
+
+    @router.get("/api/v1/system/worker-logs/download", response_model=None)
+    def download_worker_log_file(kind: str = "detect"):
+        """Download full redacted worker or missed-issue diagnostics log as a .log attachment."""
+        from fastapi.responses import Response
+        from ..diagnostics import _read_log_tail
+
+        log_root = app_home / "logs"
+        try:
+            if log_root.exists():
+                reject_linked_path_components(app_home, log_root, label="Worker log directory")
+        except PathBoundaryError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+        norm_k = str(kind or "detect").strip().lower()
+        target_file: Path | None = None
+        dl_name = f"{norm_k}_worker.log"
+        if norm_k == "missed":
+            cand = log_root / "missed_detections_diagnostics.log"
+            dl_name = "missed_detections_diagnostics.log"
+            if is_regular_nonsymlink_file(cand):
+                target_file = cand
+        elif norm_k == "detect":
+            inf_dir = log_root / "inference_workers"
+            dl_name = "persistent_inference_worker.log"
+            if is_real_directory(inf_dir):
+                cands = sorted(
+                    (p for p in inf_dir.glob("*.log") if is_regular_nonsymlink_file(p)),
+                    key=lambda p: p.stat().st_mtime if p.exists() else 0.0,
+                    reverse=True,
+                )
+                if cands:
+                    target_file = cands[0]
+        else:
+            dl_name = "training_worker.log"
+            if is_real_directory(log_root):
+                cands = sorted(
+                    (p for p in log_root.glob("training_*.log") if is_regular_nonsymlink_file(p)),
+                    key=lambda p: p.stat().st_mtime if p.exists() else 0.0,
+                    reverse=True,
+                )
+                if cands:
+                    target_file = cands[0]
+
+        if target_file is not None:
+            payload_bytes = _read_log_tail(target_file, app_home)
+        else:
+            payload_bytes = f"(No {norm_k} log entries recorded on disk yet.)\n".encode("utf-8")
+        return Response(
+            content=payload_bytes,
+            media_type="text/plain; charset=utf-8",
+            headers={"Cache-Control": "no-store", "Content-Disposition": f'attachment; filename="{dl_name}"'},
+        )
 
     @router.get("/api/v1/system/worker-logs")
     def get_worker_logs(kind: str = "train", tail: int = 120) -> dict[str, Any]:

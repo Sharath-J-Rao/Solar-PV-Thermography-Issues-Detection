@@ -1,6 +1,6 @@
 """Build a full-taxonomy YOLO-OBB dataset from a georeferenced orthomosaic and issue GeoJSON.
 
-SolarPV version 2.9.67.2; persistent publication locks and transaction semantics.
+SolarPV version 2.9.67.22; persistent publication locks and transaction semantics.
 """
 from __future__ import annotations
 
@@ -247,6 +247,81 @@ def _components_for_tile(
     return components, False
 
 
+def _first_geojson_xy(features: list[Any]) -> tuple[float, float] | None:
+    """Return the first finite (x, y) vertex from a GeoJSON feature list."""
+    def _dig(coords: Any) -> tuple[float, float] | None:
+        if isinstance(coords, (list, tuple)):
+            if len(coords) >= 2 and isinstance(coords[0], (int, float)) and isinstance(coords[1], (int, float)):
+                x, y = float(coords[0]), float(coords[1])
+                if math.isfinite(x) and math.isfinite(y):
+                    return (x, y)
+            for item in coords:
+                hit = _dig(item)
+                if hit is not None:
+                    return hit
+        return None
+
+    for feat in features:
+        if isinstance(feat, dict):
+            geom = feat.get("geometry")
+            if isinstance(geom, dict) and "coordinates" in geom:
+                hit = _dig(geom["coordinates"])
+                if hit is not None:
+                    return hit
+    return None
+
+
+def _build_raster_valid_interior_mask(tif_path: Path, width: int, height: int) -> tuple[Any, float, float] | None:
+    """Build a bounded (~1024px) boolean mask of valid non-collar pixels so Master GeoJSONs exclude neighboring blocks in rotated margins."""
+    try:
+        import numpy as np
+        import rasterio
+        from rasterio.enums import Resampling
+        mh = max(1, min(1024, int(height)))
+        mw = max(1, min(1024, int(width)))
+        with rasterio.open(tif_path) as ds:
+            valid = ds.dataset_mask(out_shape=(mh, mw), resampling=Resampling.nearest) > 0
+            if mh >= 16 and mw >= 16 and np.any(valid):
+                b1 = np.asarray(ds.read(1, out_shape=(mh, mw), resampling=Resampling.nearest))
+                edge = np.zeros((mh, mw), dtype=bool)
+                edge[0, :] = edge[-1, :] = edge[:, 0] = edge[:, -1] = True
+                edge_vals = b1[edge & valid]
+                if edge_vals.size >= 16:
+                    u_vals, u_cnts = np.unique(edge_vals, return_counts=True)
+                    dom_i = int(np.argmax(u_cnts))
+                    dom_v = float(u_vals[dom_i])
+                    if u_cnts[dom_i] >= 0.20 * edge_vals.size and (
+                        dom_v in {0.0, 255.0, 65535.0, 32767.0, -32768.0, -9999.0, 9999.0, -10000.0}
+                        or abs(dom_v) >= 1.0e15
+                    ):
+                        if ds.count >= 3:
+                            all_b = np.asarray(ds.read(list(range(1, min(4, ds.count) + 1)), out_shape=(min(3, ds.count), mh, mw), resampling=Resampling.nearest))
+                            same_c = np.all(np.isclose(all_b, dom_v, rtol=0.0, atol=1e-4), axis=0)
+                        else:
+                            same_c = np.isclose(b1, dom_v, rtol=0.0, atol=1e-4)
+                        seeds = np.argwhere(edge & same_c)
+                        if seeds.size > 0:
+                            collar = np.zeros((mh, mw), dtype=bool)
+                            q = [tuple(int(x) for x in pt) for pt in seeds]
+                            for rs, cs in q:
+                                collar[rs, cs] = True
+                            qi = 0
+                            while qi < len(q):
+                                cr, cc = q[qi]
+                                qi += 1
+                                for nr, nc in ((cr - 1, cc), (cr + 1, cc), (cr, cc - 1), (cr, cc + 1)):
+                                    if 0 <= nr < mh and 0 <= nc < mw and not collar[nr, nc] and same_c[nr, nc]:
+                                        collar[nr, nc] = True
+                                        q.append((nr, nc))
+                            if np.count_nonzero(valid & ~collar) >= max(16, int(0.01 * mh * mw)):
+                                valid = valid & ~collar
+        if not np.any(valid):
+            return None
+        return valid, (mw / float(max(1, width))), (mh / float(max(1, height)))
+    except Exception:
+        return None
+
+
 def _build_dataset_from_geojson_impl(
     tif_path: str | Path,
     geojson_path: str | Path,
@@ -278,8 +353,17 @@ def _build_dataset_from_geojson_impl(
     from .config import canonical_class_taxonomy
 
     try:
+        inferred_module_warning: str | None = None
         if str(module_type or "").strip().casefold() in {"", "auto"}:
-            module_type = next((t for p in reversed(Path(str(tif_path)).parts) for t in [_explicit_folder_technology(p)] if t in {"crystalline_silicon", "thin_film"}), "crystalline_silicon")
+            explicit_path_t = next((t for p in reversed(Path(str(tif_path)).parts) for t in [_explicit_folder_technology(p)] if t in {"crystalline_silicon", "thin_film"}), None)
+            if explicit_path_t is None:
+                module_type = "crystalline_silicon"
+                inferred_module_warning = (
+                    "module_type='auto' found no poly/thin_film path token; defaulted to 'crystalline_silicon'. "
+                    "Select 'thin_film' explicitly if this site uses Thin-Film / CdTe modules."
+                )
+            else:
+                module_type = explicit_path_t
         else:
             module_type = normalize_module_type(module_type, allow_mixed=False)
     except ValueError as exc:
@@ -320,6 +404,10 @@ def _build_dataset_from_geojson_impl(
         inverse_transform = ~source_transform
         input_crs = _geojson_crs(source_data, geojson_crs)
         raster_crs = CRS.from_user_input(info.crs_wkt or info.crs)
+        if not (geojson_crs and str(geojson_crs).strip()) and input_crs.is_geographic and raster_crs.is_projected:
+            sample_xy = _first_geojson_xy(features)
+            if sample_xy is not None and (abs(sample_xy[0]) > 180.0 or abs(sample_xy[1]) > 90.0):
+                input_crs = raster_crs
         transformer = Transformer.from_crs(input_crs, raster_crs, always_xy=True)
     except Exception as exc:
         raise DatasetBuildError(f"Could not initialise the orthomosaic/GeoJSON CRS transform: {exc}") from exc
@@ -351,6 +439,10 @@ def _build_dataset_from_geojson_impl(
     feature_class_mappings: dict[str, dict[str, Any]] = {}
     skipped_invalid = 0
     skipped_non_polygon = 0
+    import numpy as np
+    skipped_outside_raster = 0
+    raster_pixel_box = box(0.0, 0.0, float(width), float(height))
+    valid_interior_info = _build_raster_valid_interior_mask(tif_path, width, height)
     for feature_number, feature in enumerate(features, 1):
         if cancel_check is not None and feature_number % 256 == 1:
             cancel_check()
@@ -387,13 +479,6 @@ def _build_dataset_from_geojson_impl(
                 f"Feature {feature_number} uses unknown class_name '{class_name}'. "
                 "Use one of the configured classes in config/classes.json."
             )
-        if class_name in excluded_class_names:
-            raise DatasetBuildError(
-                f"Feature {feature_number} uses '{class_name}', which is not applicable to "
-                f"the selected {module_type} module technology. Correct the source GeoJSON or "
-                "select the matching technology; do not combine technologies in one dataset folder."
-            )
-
         geom_json = feature.get("geometry") or {}
         if geom_json.get("type") not in ("Polygon", "MultiPolygon"):
             skipped_non_polygon += 1
@@ -406,21 +491,7 @@ def _build_dataset_from_geojson_impl(
             if not parts:
                 skipped_invalid += 1
                 continue
-            feature_id = str(feature.get("id") or props.get("feature_id") or props.get("id") or f"feature-{feature_number:06d}")
-            source_class_index = name_to_index[class_name]
-            mapped_class_name = (
-                str(remap_target_class)
-                if effective_remap and remap_target_class and class_name in hotspot_source_classes
-                else class_name
-            )
-            mapped_class_index = name_to_index[mapped_class_name]
-            feature_class_mappings[feature_id] = {
-                "source_class_name": class_name,
-                "source_model_index": source_class_index,
-                "training_class_name": mapped_class_name,
-                "training_model_index": mapped_class_index,
-                "remapped_to_hotspot": mapped_class_name != class_name,
-            }
+            in_footprint_parts: list[Any] = []
             for part_no, part in enumerate(parts, 1):
                 def project_coords(coords):
                     xy = [(float(point[0]), float(point[1])) for point in coords]
@@ -436,12 +507,60 @@ def _build_dataset_from_geojson_impl(
                 if not pixel_geometry.is_valid:
                     pixel_geometry = make_valid(pixel_geometry)
                 for pixel_part in _polygon_parts(pixel_geometry):
-                    if pixel_part.area > 0:
-                        feature_polygons.append((mapped_class_index, source_class_index, class_name, feature_id, pixel_part))
-                        classes_used.add(mapped_class_name)
-                        source_classes_used.add(class_name)
-                    else:
+                    if pixel_part.area <= 0:
                         skipped_invalid += 1
+                        continue
+                    if not pixel_part.intersects(raster_pixel_box):
+                        skipped_outside_raster += 1
+                        continue
+                    clipped_in = pixel_part.intersection(raster_pixel_box)
+                    if clipped_in.is_empty or float(clipped_in.area) <= 0.0:
+                        skipped_outside_raster += 1
+                        continue
+                    if valid_interior_info is not None:
+                        v_mask, v_sx, v_sy = valid_interior_info
+                        vm_h, vm_w = v_mask.shape
+                        rep_pt = clipped_in.representative_point()
+                        rx_i = min(vm_w - 1, max(0, int(float(rep_pt.x) * v_sx)))
+                        ry_i = min(vm_h - 1, max(0, int(float(rep_pt.y) * v_sy)))
+                        if not bool(v_mask[ry_i, rx_i]):
+                            bx0, by0, bx1, by1 = clipped_in.bounds
+                            ix0 = min(vm_w - 1, max(0, int(math.floor(bx0 * v_sx))))
+                            iy0 = min(vm_h - 1, max(0, int(math.floor(by0 * v_sy))))
+                            ix1 = min(vm_w, max(ix0 + 1, int(math.ceil(bx1 * v_sx))))
+                            iy1 = min(vm_h, max(iy0 + 1, int(math.ceil(by1 * v_sy))))
+                            if not bool(np.any(v_mask[iy0:iy1, ix0:ix1])):
+                                skipped_outside_raster += 1
+                                continue
+                    in_footprint_parts.append(pixel_part)
+
+            if not in_footprint_parts:
+                continue
+            if class_name in excluded_class_names:
+                raise DatasetBuildError(
+                    f"Feature {feature_number} uses '{class_name}', which is not applicable to "
+                    f"the selected {module_type} module technology. Correct the source GeoJSON or "
+                    "select the matching technology; do not combine technologies in one dataset folder."
+                )
+            feature_id = str(feature.get("id") or props.get("feature_id") or props.get("id") or f"feature-{feature_number:06d}")
+            source_class_index = name_to_index[class_name]
+            mapped_class_name = (
+                str(remap_target_class)
+                if effective_remap and remap_target_class and class_name in hotspot_source_classes
+                else class_name
+            )
+            mapped_class_index = name_to_index[mapped_class_name]
+            feature_class_mappings[feature_id] = {
+                "source_class_name": class_name,
+                "source_model_index": source_class_index,
+                "training_class_name": mapped_class_name,
+                "training_model_index": mapped_class_index,
+                "remapped_to_hotspot": mapped_class_name != class_name,
+            }
+            for pixel_part in in_footprint_parts:
+                feature_polygons.append((mapped_class_index, source_class_index, class_name, feature_id, pixel_part))
+                classes_used.add(mapped_class_name)
+                source_classes_used.add(class_name)
         except DatasetBuildError:
             raise
         except Exception as exc:
@@ -846,7 +965,7 @@ def _build_dataset_from_geojson_impl(
 
     gsd = estimate_gsd_from_transform(source_transform, raster_crs, width, height)
     data_yaml_path.write_text(
-        f"# Generated by Solar PV Thermography Detection App v{_app_version}. All 41 configured QC classes are retained.\n"
+        f"# Generated by HelioRise — Solar PV Thermography Workstation v{_app_version}. All 41 configured QC classes are retained.\n"
         "# Training/validation are prepared by the Train workspace; do not use this single-folder YAML directly for final metrics.\n"
         f"path: {json.dumps(dataset_dir.resolve().as_posix(), ensure_ascii=False)}\n"
         f"module_type: {json.dumps(module_type)}\n"
@@ -885,6 +1004,7 @@ def _build_dataset_from_geojson_impl(
         "taxonomy_name": taxonomy["name"], "taxonomy_schema_version": taxonomy["schema_version"],
         "taxonomy_hash": taxonomy["hash"], "num_classes": len(mapping),
         "module_type": module_type,
+        "module_type_inferred_warning": inferred_module_warning,
         "known_absent_classes": sorted(excluded_class_names),
         "classes_used": [{"class_name": item["name"], "class_display_name": item["display_name"],
                           "class_id": int(item["class_id"])}
@@ -1322,7 +1442,9 @@ def _explicit_folder_technology(name: str) -> str | None:
 def discover_orthomosaic_geojson_pairs(source_root: str | Path, *,
                                        exclude_root: str | Path | None = None,
                                        target_module_type: str | None = None,
-                                       cancel_check: Callable[[], None] | None = None) -> dict[str, Any]:
+                                       cancel_check: Callable[[], None] | None = None,
+                                       master_geojson_path: str | Path | None = None,
+                                       allow_folder_master_geojson: bool = False) -> dict[str, Any]:
     """Find TIFF + issue-GeoJSON pairs in the selected folder and its subfolders.
 
     Files are paired within their containing folder only. A unique TIFF + unique
@@ -1366,6 +1488,16 @@ def discover_orthomosaic_geojson_pairs(source_root: str | Path, *,
             "filtered_technology_folders": filtered_technology_folders,
         }
 
+    resolved_master_geo: Path | None = None
+    if master_geojson_path is not None and str(master_geojson_path).strip():
+        mg_cand = Path(str(master_geojson_path).strip()).expanduser()
+        if is_link_or_reparse_point(mg_cand) or not mg_cand.is_file():
+            raise DatasetBuildError(f"Master GeoJSON file not found or invalid: {master_geojson_path}")
+        if not _is_issue_geojson(mg_cand):
+            raise DatasetBuildError(f"Master GeoJSON is not a valid GeoJSON FeatureCollection: {master_geojson_path}")
+        resolved_master_geo = mg_cand.resolve(strict=True)
+    folder_master_geo: dict[Path, Path] = {}
+
     for current, directories, filenames in os.walk(root, topdown=True, followlinks=False):
         if cancel_check is not None:
             cancel_check()
@@ -1401,12 +1533,19 @@ def discover_orthomosaic_geojson_pairs(source_root: str | Path, *,
                              if Path(name).suffix.casefold() in _JSON_SUFFIXES
                              and not is_link_or_reparse_point(folder / name)), key=lambda p: p.name.casefold())
         geojson_files = [path for path in json_files if _is_issue_geojson(path)]
+        if allow_folder_master_geojson and len(geojson_files) == 1:
+            folder_master_geo[folder] = geojson_files[0].resolve()
         if not tif_files and not geojson_files:
+            continue
+        if not tif_files and geojson_files and (resolved_master_geo is not None or (allow_folder_master_geojson and len(geojson_files) == 1)):
+            # Folder holds a master GeoJSON for child subfolders; do not report a false "Incomplete pair" skip.
             continue
         folder_pairs: list[tuple[Path, Path]] = []
         used_json: set[Path] = set()
         unmatched_tifs: list[Path] = []
-        if len(tif_files) == 1 and len(geojson_files) == 1:
+        if resolved_master_geo is not None:
+            folder_pairs = [(tif, resolved_master_geo) for tif in tif_files]
+        elif len(tif_files) == 1 and len(geojson_files) == 1:
             folder_pairs = [(tif_files[0], geojson_files[0])]
             used_json.add(geojson_files[0])
         elif tif_files and geojson_files:
@@ -1434,6 +1573,10 @@ def discover_orthomosaic_geojson_pairs(source_root: str | Path, *,
                     used_json.add(norm_hits[0])
                 else:
                     unmatched_tifs.append(tif)
+            if allow_folder_master_geojson and len(geojson_files) == 1 and (not folder_pairs or unmatched_tifs):
+                # Single folder-level Master GeoJSON applies to all GeoTIFF blocks in this folder.
+                folder_pairs = [(tif, geojson_files[0]) for tif in tif_files]
+                unmatched_tifs = []
             if not folder_pairs:
                 relative = folder.relative_to(root).as_posix() or "."
                 skipped.append({
@@ -1455,14 +1598,27 @@ def discover_orthomosaic_geojson_pairs(source_root: str | Path, *,
                     ),
                 })
         else:
-            relative = folder.relative_to(root).as_posix() or "."
-            skipped.append({
-                "folder": str(folder),
-                "relative_folder": relative,
-                "reason": (f"Incomplete pair: found {len(tif_files)} GeoTIFF(s) and "
-                           f"{len(geojson_files)} valid issue GeoJSON file(s)."),
-            })
-            continue
+            inherited_master: Path | None = None
+            if allow_folder_master_geojson and tif_files and not geojson_files:
+                anc = folder.parent
+                while True:
+                    if anc in folder_master_geo:
+                        inherited_master = folder_master_geo[anc]
+                        break
+                    if anc == root or root not in anc.parents:
+                        break
+                    anc = anc.parent
+            if inherited_master is not None:
+                folder_pairs = [(tif, inherited_master) for tif in tif_files]
+            else:
+                relative = folder.relative_to(root).as_posix() or "."
+                skipped.append({
+                    "folder": str(folder),
+                    "relative_folder": relative,
+                    "reason": (f"Incomplete pair: found {len(tif_files)} GeoTIFF(s) and "
+                               f"{len(geojson_files)} valid issue GeoJSON file(s)."),
+                })
+                continue
 
         relative = folder.relative_to(root).as_posix() or "."
         for tif, geojson in folder_pairs:
@@ -1526,9 +1682,12 @@ def build_datasets_from_folder(source_root: str | Path, out_dir: str | Path, *,
                                thermal_contrast_method: str = "none",
                                thermal_contrast_tables_only: bool = False,
                                module_type: str | None = None,
+                               master_geojson_path: str | Path | None = None,
+                               allow_folder_master_geojson: bool = False,
                                create_grayscale_mirror: bool = False,
                                cancel_check: Callable[[], None] | None = None,
-                               progress_callback: Callable[[str, int, int], None] | None = None) -> dict[str, Any]:
+                               progress_callback: Callable[[str, int, int], None] | None = None,
+                               max_workers: int | None = None) -> dict[str, Any]:
     """Create independent technology-separated datasets from recursively discovered source pairs.
 
     Expected source layout is ``source_root/poly/site/...`` and/or
@@ -1561,6 +1720,8 @@ def build_datasets_from_folder(source_root: str | Path, out_dir: str | Path, *,
         exclude_root=output_root,
         target_module_type=fallback_module_type,
         cancel_check=cancel_check,
+        master_geojson_path=master_geojson_path,
+        allow_folder_master_geojson=bool(allow_folder_master_geojson or master_geojson_path),
     )
     filtered_tech_folders = list(discovery.get("filtered_technology_folders") or [])
     if not discovery["pairs"]:
@@ -1604,7 +1765,7 @@ def build_datasets_from_folder(source_root: str | Path, out_dir: str | Path, *,
 
     output_root.mkdir(parents=True, exist_ok=True)
     cpu_budget = min(12, max(2, os.cpu_count() or 4))
-    site_workers = min(len(classified_pairs), max(1, cpu_budget // 2)) if len(classified_pairs) > 1 else 1
+    site_workers = max(1, min(len(classified_pairs), int(max_workers))) if max_workers is not None else (min(len(classified_pairs), max(1, cpu_budget // 2)) if len(classified_pairs) > 1 else 1)
     per_site_tile_workers = max(2, cpu_budget // site_workers)
     batch_progress_lock = threading.Lock()
     finished_sites = 0

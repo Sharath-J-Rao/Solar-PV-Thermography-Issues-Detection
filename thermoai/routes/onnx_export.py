@@ -225,7 +225,7 @@ def build_router(*, state: Any, store: Any, settings: Any, app_home: Path,
             state.onnx_export_lock.release()
 
 
-    @router.get("/api/v1/model/export-onnx-zip")
+    @router.get("/api/v1/model/export-onnx-zip", response_model=None)
     def download_exported_onnx_zip(zip_path: str):
         from fastapi.responses import FileResponse
         raw_z = Path(str(zip_path or "").strip()).expanduser()

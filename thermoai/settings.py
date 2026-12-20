@@ -135,9 +135,9 @@ SCHEMA: list[dict[str, Any]] = [
                   "Used for .onnx inference. Auto tries CUDA, then DirectML, then CPU. An explicitly selected CUDA or DirectML provider falls back only to CPU if it is unavailable or cannot initialize. Actual selection and fallback are recorded on each inference job.",
                   options=["CPUExecutionProvider", "CUDAExecutionProvider", "DmlExecutionProvider", "auto"], wired=True),
                 F("Device", "YOLO inference device", "select", "auto", "Auto selects CUDA when PyTorch reports an available NVIDIA GPU; choose CPU to force CPU inference.", options=_DEVICES, wired=True),
-                F("RawBatchSize", "Raw-image GPU batch size", "int", 8, "Number of complete raw images sent together through the single loaded YOLO model. Reduce if GPU memory is exhausted.", min=1, max=32, wired=True),
+                F("RawBatchSize", "Raw-image GPU batch size", "int", 8, "Number of complete raw images sent together through the single loaded YOLO model (auto-scales to 24 on >=20 GB CUDA GPUs when left at 8).", min=1, max=64, wired=True),
                 F("RawLoadWorkers", "Raw-image loading workers", "int", 4, "CPU threads that decode and prepare raw images in parallel before GPU batching. Does not create extra YOLO models.", min=1, max=16, wired=True),
-                F("TileBatchSize", "Orthomosaic GPU tile batch size", "int", 8, "Number of orthomosaic tiles sent together to the single loaded YOLO model. Reduce if GPU memory is exhausted.", min=1, max=32, wired=True),
+                F("TileBatchSize", "Orthomosaic GPU tile batch size", "int", 8, "Number of orthomosaic tiles sent together to the single loaded YOLO model (auto-scales to 24 on >=20 GB CUDA GPUs when left at 8).", min=1, max=64, wired=True),
                 F("AnomalyOutputMode", "Detected raw-image copy location", "select", "sibling",
                   "Sibling keeps the traditional folder beside raw inputs. Application stores copies under the selected project in the application data folder (useful for read-only inputs).",
                   options=["sibling", "application"], wired=True),
@@ -145,11 +145,11 @@ SCHEMA: list[dict[str, Any]] = [
         ],
     },
     {
-        "id": "AI_COPILOT", "title": "AI Co-Pilot", "accent": "#f39c12", "page": "settings",
+        "id": "AI_COPILOT", "title": "AI Advisor", "accent": "#f39c12", "page": "settings",
         "groups": [
             {"title": "Provider", "fields": [
                 F("Provider", "AI provider", "select", "openai",
-                  "Used by the built-in AI Co-Pilot tab when no SOLARPV_AI_* environment variables are set.",
+                  "Used by the built-in AI Advisor tab when no SOLARPV_AI_* environment variables are set.",
                   options=["openai", "gemini", "anthropic"]),
                 F("Model", "AI model", "str", "",
                   'Model name for the selected provider (e.g. "gpt-4o-mini", "gemini-2.5-flash", "claude-sonnet-5").'),
@@ -177,7 +177,7 @@ SCHEMA: list[dict[str, Any]] = [
         "groups": [
             {"title": "VLM provider & Qwen3-VL A/B comparison", "fields": [
                 F("Provider", "VLM provider", "select", "local",
-                  "Dedicated Stage-2 vision auditor — strictly separate from AI Co-Pilot. Choose 'local' for Ollama / vLLM / LM Studio (recommended on 24GB GPU: qwen3-vl:8b-instruct at ~8-12GB VRAM, or qwen3-vl:32b-instruct 4-bit sequential) or cloud vision APIs.",
+                  "Dedicated Stage-2 vision auditor — strictly separate from AI Advisor. Choose 'local' for Ollama / vLLM / LM Studio (recommended on 24GB GPU: qwen3-vl:8b-instruct at ~8-12GB VRAM, or qwen3-vl:32b-instruct 4-bit sequential) or cloud vision APIs.",
                   options=["openai", "gemini", "anthropic", "local"]),
                 F("Model", "Primary VLM model", "str", "",
                   'Primary vision model (24GB GPU sweet spot: "qwen3-vl:8b-instruct" or "Qwen/Qwen3-VL-8B-Instruct"; 32B teacher: "qwen3-vl:32b-instruct" or "Qwen/Qwen3-VL-32B-Instruct").'),
@@ -186,7 +186,7 @@ SCHEMA: list[dict[str, Any]] = [
                 F("BaseUrl", "VLM base URL (optional / local)", "str", "",
                   "Local or custom OpenAI-compatible endpoint (e.g. http://127.0.0.1:11434/v1 for Ollama, http://127.0.0.1:8000/v1 for vLLM, or https://... gateway). Leave blank for default."),
                 F("ApiKey", "VLM API key", "secret", "",
-                  "Stored encrypted on disk in its own SecretStore file, separate from user_settings.json and AI Co-Pilot. Optional when Provider is 'local' on localhost/127.0.0.1."),
+                  "Stored encrypted on disk in its own SecretStore file, separate from user_settings.json and AI Advisor. Optional when Provider is 'local' on localhost/127.0.0.1."),
             ]},
             {"title": "Qwen3-VL spatial grounding (bbox_2d) & dynamic resolution", "fields": [
                 F("EnableBBox2D", "Direct bounding-box output (bbox_2d 0–1000)", "bool", True,
@@ -238,8 +238,6 @@ SCHEMA: list[dict[str, Any]] = [
 
 # Hard-coded presets taken from the thermal app (Quick Presets).
 PRESETS: dict[str, dict[str, Any]] = {
-    "rgb_cpu": {"Device": "cpu", "FineTune": False, "ResumeFromLast": False, "Epochs": 50, "Batch": 8, "Workers": 4, "LR0": 0.01, "Mosaic": 1.0, "Degrees": 5.0, "FlipLR": 0.5, "HSV_H": 0.0, "HSV_S": 0.0, "HSV_V": 0.2},
-    "rgb_gpu": {"Device": "cuda", "FineTune": False, "ResumeFromLast": False, "Epochs": 100, "Batch": 8, "Workers": 8, "LR0": 0.01, "Mosaic": 1.0, "Degrees": 5.0, "FlipLR": 0.5, "HSV_H": 0.0, "HSV_S": 0.0, "HSV_V": 0.2},
     "ir_cpu": {"Device": "cpu", "FineTune": False, "ResumeFromLast": False, "Epochs": 75, "Batch": 8, "Workers": 4, "LR0": 0.005, "Mosaic": 0.5, "Degrees": 0.0, "FlipLR": 0.3, "HSV_H": 0.0, "HSV_S": 0.0, "HSV_V": 0.2},
     "ir_gpu": {"Device": "cuda", "FineTune": False, "ResumeFromLast": False, "Epochs": 150, "Batch": 8, "Workers": 8, "LR0": 0.005, "Mosaic": 0.5, "Degrees": 0.0, "FlipLR": 0.3, "HSV_H": 0.0, "HSV_S": 0.0, "HSV_V": 0.2},
     "ir_gpu_fresh": {
@@ -256,22 +254,6 @@ PRESETS: dict[str, dict[str, Any]] = {
         "Optimizer": "AdamW", "LR0": 0.0005, "LR_Final": 0.05, "Cos_LR": True,
         "Warmup_Epochs": 1.5, "Weight_Decay": 0.0005, "Freeze": 0, "AMP": True,
         "Mosaic": 0.25, "Close_Mosaic": 5, "Degrees": 0.0, "FlipLR": 0.5, "FlipUD": 0.0,
-        "HSV_H": 0.0, "HSV_S": 0.0, "HSV_V": 0.2,
-    },
-    "rgb_gpu_fresh": {
-        "Device": "cuda", "FineTune": False, "ResumeFromLast": False,
-        "Epochs": 120, "Patience": 25, "Batch": 8, "Workers": 4, "AutoWorkers": True,
-        "Optimizer": "AdamW", "LR0": 0.002, "LR_Final": 0.01, "Cos_LR": True,
-        "Warmup_Epochs": 5.0, "Weight_Decay": 0.0005, "Freeze": 0, "AMP": True,
-        "Mosaic": 1.0, "Close_Mosaic": 12, "Degrees": 5.0, "FlipLR": 0.5, "FlipUD": 0.0,
-        "HSV_H": 0.0, "HSV_S": 0.0, "HSV_V": 0.2,
-    },
-    "rgb_gpu_finetune": {
-        "Device": "cuda", "FineTune": True, "ResumeFromLast": False,
-        "Epochs": 25, "Patience": 8, "Batch": 8, "Workers": 4, "AutoWorkers": True,
-        "Optimizer": "AdamW", "LR0": 0.0005, "LR_Final": 0.05, "Cos_LR": True,
-        "Warmup_Epochs": 1.5, "Weight_Decay": 0.0005, "Freeze": 0, "AMP": True,
-        "Mosaic": 0.35, "Close_Mosaic": 5, "Degrees": 5.0, "FlipLR": 0.5, "FlipUD": 0.0,
         "HSV_H": 0.0, "HSV_S": 0.0, "HSV_V": 0.2,
     },
 }

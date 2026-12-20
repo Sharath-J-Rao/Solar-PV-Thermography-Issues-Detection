@@ -17,7 +17,7 @@ def test_raw_planck_adu_counts_do_not_produce_bogus_subzero_celsius_while_valid_
     from thermoai.flir_radiometry import _extract_exif_or_xmp_planck_celsius, extract_tiff_or_sentera_celsius
     from thermoai.radiometry import _convert_raster_window_to_celsius, measure_raw_frame_temperatures
 
-    assert __version__ == "2.9.67.2"
+    assert __version__ == "2.9.67.22"
 
     # 1. Raw 14-bit Planck ADU TIFF (~6,199 background, ~6,569 hotspot -> previously -25.2°C and -10.4°C!)
     adu_14 = np.full((64, 64), 6199, dtype=np.uint16)

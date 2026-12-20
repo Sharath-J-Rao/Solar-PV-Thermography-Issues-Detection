@@ -435,18 +435,33 @@ class YOLO26OBBAdapter:
             np.ascontiguousarray(image[:, :, 2::-1]) if image.ndim == 3 and image.shape[2] >= 3 else image
             for image in images
         ]
-        results = self.model.predict(
-            model_inputs,
-            imgsz=list(self.predict_imgsz),
-            conf=conf,
-            iou=iou,
-            nms=not self.config.nms_free,
-            max_det=self.config.max_det,
-            device=self.config.device,
-            rect=self.config.rect,
-            stream=False,
-            verbose=False,
-        )
+        from contextlib import nullcontext
+        use_half = False
+        try:
+            dev_str = str(self.config.device).strip().lower()
+            is_cuda_dev = dev_str.startswith("cuda") or (
+                bool(dev_str) and all(p.strip().isdigit() for p in dev_str.split(",") if p.strip())
+            )
+            if _torch is not None and _torch.cuda.is_available() and is_cuda_dev:
+                use_half = True
+        except Exception:
+            use_half = False
+        infer_ctx = _torch.inference_mode() if (_torch is not None and hasattr(_torch, "inference_mode")) else nullcontext()
+        with infer_ctx:
+            results = self.model.predict(
+                model_inputs,
+                batch=len(model_inputs),
+                half=use_half,
+                imgsz=list(self.predict_imgsz),
+                conf=conf,
+                iou=iou,
+                nms=not self.config.nms_free,
+                max_det=self.config.max_det,
+                device=self.config.device,
+                rect=self.config.rect,
+                stream=False,
+                verbose=False,
+            )
         if results is None:
             return [[] for _ in images]
         if not isinstance(results, (list, tuple)):
@@ -644,7 +659,20 @@ class YOLO26OBBAdapter:
                     if cw_sig != telemetry_state.get("last_classwise_sig"):
                         telemetry_state["last_classwise_sig"] = cw_sig
                         import logging
-                        table_text = format_classwise_log(payload)
+                        from .module_types import consolidate_classwise_rows_for_technology
+                        from .training_live_metrics import summarize_classwise_rows
+                        log_payload = dict(payload)
+                        if isinstance(log_payload.get("classes"), list):
+                            c_rows = consolidate_classwise_rows_for_technology(
+                                log_payload["classes"],
+                                str(getattr(self.config, "technology_filter", "") or "all"),
+                            )
+                            eval_r = [r for r in c_rows if r.get("map50") is not None and not r.get("consolidated_into")]
+                            act_r = [r for r in eval_r if int(r.get("instances") or 0) > 0]
+                            log_payload["classes"] = [r for r in c_rows if not r.get("consolidated_into")]
+                            log_payload["summary_all"] = summarize_classwise_rows(eval_r)
+                            log_payload["summary_active"] = summarize_classwise_rows(act_r)
+                        table_text = format_classwise_log(log_payload)
                         logging.getLogger("thermoai.training").info("%s", table_text)
                         print(table_text, flush=True)
             except Exception:

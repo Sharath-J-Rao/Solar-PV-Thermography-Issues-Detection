@@ -32,14 +32,15 @@ class ReviewDecisionRequest(BaseModel):
 
 class AITrainingRecommendationRequest(BaseModel):
     """Request bounded AI training guidance for one selected project dataset."""
-    project_id: str = Field(min_length=1, max_length=128)
-    data_yaml: str = Field(min_length=1, max_length=4096)
+    project_id: str | None = Field(default=None, max_length=128)
+    data_yaml: str | None = Field(default=None, max_length=4096)
+    dataset_parent: str | None = Field(default=None, max_length=4096)
     current_config: dict[str, Any] = Field(default_factory=dict)
 
 
 class AITrainingExperimentPlanRequest(BaseModel):
     """Request a bounded set of independently approved training experiments."""
-    project_id: str = Field(min_length=1, max_length=128)
+    project_id: str | None = Field(default=None, max_length=128)
     data_yaml: str | None = Field(default=None, max_length=4096)
     dataset_parent: str | None = Field(default=None, max_length=4096)
     current_config: dict[str, Any] = Field(default_factory=dict)
@@ -170,6 +171,7 @@ class CheckIssueInRawImagesRequest(BaseModel):
 class BatchDetectDiscoverRequest(BaseModel):
     source_root: str = Field(min_length=1, max_length=1024)
     module_type: str | None = Field(default=None, max_length=64)
+    master_geojson_path: str | None = Field(default=None, max_length=4096)
 
 
 class OpenFolderRequest(BaseModel):
@@ -276,6 +278,8 @@ class MakeDatasetFolderRequest(BaseModel):
     # Optional fallback for incoming folders that do not encode technology in
     # their path. Explicit poly/thin_film path markers are detected automatically.
     module_type: str | None = Field(default=None, max_length=40)
+    master_geojson_path: str | None = Field(default=None, max_length=4096)
+    allow_folder_master_geojson: bool = True
 
 
 class ModuleFootprintsInspectRequest(BaseModel):

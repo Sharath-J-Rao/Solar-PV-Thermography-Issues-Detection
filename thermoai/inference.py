@@ -614,12 +614,12 @@ class InferenceConfig:
             raise ValueError("Confidence threshold must be in [0, 1]")
         if not np.isfinite(self.iou_thresh) or not 0.0 <= self.iou_thresh <= 1.0:
             raise ValueError("IoU threshold must be in [0, 1]")
-        if isinstance(self.raw_batch_size, bool) or not isinstance(self.raw_batch_size, int) or not 1 <= self.raw_batch_size <= 32:
-            raise ValueError("Raw image batch size must be an integer in [1, 32]")
+        if isinstance(self.raw_batch_size, bool) or not isinstance(self.raw_batch_size, int) or not 1 <= self.raw_batch_size <= 64:
+            raise ValueError("Raw image batch size must be an integer in [1, 64]")
         if isinstance(self.raw_workers, bool) or not isinstance(self.raw_workers, int) or not 1 <= self.raw_workers <= 16:
             raise ValueError("Raw image loading workers must be an integer in [1, 16]")
-        if isinstance(self.tile_batch_size, bool) or not isinstance(self.tile_batch_size, int) or not 1 <= self.tile_batch_size <= 32:
-            raise ValueError("Orthomosaic tile batch size must be an integer in [1, 32]")
+        if isinstance(self.tile_batch_size, bool) or not isinstance(self.tile_batch_size, int) or not 1 <= self.tile_batch_size <= 64:
+            raise ValueError("Orthomosaic tile batch size must be an integer in [1, 64]")
         if isinstance(self.tile_reader_workers, bool) or not isinstance(self.tile_reader_workers, int) or not 1 <= self.tile_reader_workers <= 4:
             raise ValueError("Orthomosaic tile reader workers must be an integer in [1, 4]")
         if isinstance(self.tile_prefetch_batches, bool) or not isinstance(self.tile_prefetch_batches, int) or not 1 <= self.tile_prefetch_batches <= 4:
@@ -811,6 +811,40 @@ def _cached_raster_display_profile(
                 ).astype(np.float32, copy=False)
                 valid = ~np.ma.getmaskarray(sample) & np.isfinite(values)
                 valid &= (ds.dataset_mask(out_shape=(sample_h, sample_w)) > 0)[None, :, :]
+                if ds.nodata is None and sample_h >= 16 and sample_w >= 16 and np.any(valid):
+                    b0 = values[0]
+                    v0 = valid[0]
+                    edge_mask = np.zeros((sample_h, sample_w), dtype=bool)
+                    edge_mask[0, :] = True
+                    edge_mask[-1, :] = True
+                    edge_mask[:, 0] = True
+                    edge_mask[:, -1] = True
+                    edge_vals = b0[edge_mask & v0]
+                    if edge_vals.size >= 16:
+                        u_vals, u_cnts = np.unique(edge_vals, return_counts=True)
+                        dom_idx = int(np.argmax(u_cnts))
+                        dom_val = float(u_vals[dom_idx])
+                        if u_cnts[dom_idx] >= 0.25 * edge_vals.size and (
+                            dom_val in {0.0, 65535.0, 32767.0, -32768.0, -9999.0, 9999.0, -10000.0}
+                            or abs(dom_val) >= 1.0e15
+                        ):
+                            same_all = np.all(np.isclose(values, dom_val, rtol=0.0, atol=1e-4), axis=0)
+                            seeds = np.argwhere(edge_mask & same_all)
+                            if seeds.size > 0:
+                                collar = np.zeros((sample_h, sample_w), dtype=bool)
+                                stack_pts = [tuple(int(x) for x in pt) for pt in seeds]
+                                for r_s, c_s in stack_pts:
+                                    collar[r_s, c_s] = True
+                                idx_q = 0
+                                while idx_q < len(stack_pts):
+                                    cr, cc = stack_pts[idx_q]
+                                    idx_q += 1
+                                    for nr, nc in ((cr - 1, cc), (cr + 1, cc), (cr, cc - 1), (cr, cc + 1)):
+                                        if 0 <= nr < sample_h and 0 <= nc < sample_w and not collar[nr, nc] and same_all[nr, nc]:
+                                            collar[nr, nc] = True
+                                            stack_pts.append((nr, nc))
+                                if np.count_nonzero(v0 & ~collar) >= max(16, int(0.02 * sample_h * sample_w)):
+                                    valid = valid & (~collar)[None, :, :]
                 if np.any(valid):
                     from .thermal_contrast import estimate_value_range
                     measured = estimate_value_range(values[valid], contrast_profile)
@@ -1630,7 +1664,7 @@ class InferencePipeline:
             channels = 3 if self.multiband_profile is None else len(self.multiband_profile[0])
             bytes_per_channel = 1 if self.multiband_profile is None else 4
             tile_bytes = self.config.tile_width * self.config.tile_height * channels * bytes_per_channel
-            buffer_budget = 256 * 1024 * 1024
+            buffer_budget = 1024 * 1024 * 1024
             # Reserve one batch for the consumer and one for the producer.
             memory_batch_limit = max(1, buffer_budget // max(1, 3 * tile_bytes))
             effective_batch_size = min(self.config.tile_batch_size, memory_batch_limit)

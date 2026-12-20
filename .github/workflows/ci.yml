@@ -1,8 +1,8 @@
-name: Solar PV Thermography CI
+name: HelioRise CI
 
 on:
   push:
-    branches: [main, "release/**"]
+    branches: [main, "release/**", "codex/solar-pv-**"]
   pull_request:
     branches: [main]
   workflow_dispatch:

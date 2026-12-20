@@ -25,6 +25,30 @@ from .inference_adapter_cache import InferenceAdapterCache
 from .store import process_identity_for_pid
 
 
+def resolve_vram_aware_batch_size(configured_batch: int, device: Any) -> int:
+    """Auto-scale untouched default batch size (8) to 24 on >=20 GiB CUDA GPUs unless disabled."""
+    val = int(configured_batch)
+    if val != 8 or os.environ.get("SOLARPV_DISABLE_AUTO_VRAM_BATCH", "0").strip() == "1":
+        return val
+    dev_str = str(device).strip().lower()
+    if not (dev_str.startswith("cuda") or (dev_str and dev_str.split(",")[0].strip().isdigit())):
+        return val
+    try:
+        import torch
+        if torch.cuda.is_available():
+            dev_idx = int(dev_str.split(":")[1]) if ":" in dev_str and dev_str.split(":")[1].isdigit() else (
+                int(dev_str.split(",")[0]) if dev_str.split(",")[0].isdigit() else 0
+            )
+            total_bytes = int(torch.cuda.get_device_properties(dev_idx).total_memory)
+            if total_bytes >= 20 * (1024 ** 3):
+                return 24
+            if total_bytes >= 11 * (1024 ** 3):
+                return 16
+    except Exception:
+        pass
+    return val
+
+
 def _persisted_inference_job_identity(job_record: dict[str, Any]) -> tuple[str, str]:
     """Resolve required project/run ownership before optional result-export branches execute."""
     if not isinstance(job_record, dict) or job_record.get("kind") != "inference":
@@ -282,18 +306,18 @@ class InferenceJobRunner:
                     raise ValueError("Tile overlap percentage must be between 0% and 85%.")
                 device = resolve_device(str(detection_settings.get("Device", "auto")))
                 max_det = int(detection_settings.get("MaxDetections", 1000))
-                raw_batch_size = int(detection_settings.get("RawBatchSize", 8))
+                raw_batch_size = resolve_vram_aware_batch_size(int(detection_settings.get("RawBatchSize", 8)), device)
                 raw_workers = int(detection_settings.get("RawLoadWorkers", 4))
-                tile_batch_size = int(detection_settings.get("TileBatchSize", 8))
+                tile_batch_size = resolve_vram_aware_batch_size(int(detection_settings.get("TileBatchSize", 8)), device)
                 onnx_provider = str(detection_settings.get("Provider", "auto"))
                 if max_det < 1:
                     raise ValueError("Maximum detections per tile must be at least 1")
-                if not 1 <= raw_batch_size <= 32:
-                    raise ValueError("Raw-image GPU batch size must be between 1 and 32")
+                if not 1 <= raw_batch_size <= 64:
+                    raise ValueError("Raw-image GPU batch size must be between 1 and 64")
                 if not 1 <= raw_workers <= 16:
                     raise ValueError("Raw-image loading workers must be between 1 and 16")
-                if not 1 <= tile_batch_size <= 32:
-                    raise ValueError("Orthomosaic tile batch size must be between 1 and 32")
+                if not 1 <= tile_batch_size <= 64:
+                    raise ValueError("Orthomosaic tile batch size must be between 1 and 64")
                 weights_value = str(getattr(request, "weights_path", None) or "").strip()
                 if not weights_value:
                     raise ValueError(
@@ -324,6 +348,7 @@ class InferenceJobRunner:
                             prefer_cuda=str(device).lower() not in {"cpu", "mps"},
                             execution_provider=onnx_provider,
                             max_det=max_det,
+                            max_batch_size=tile_batch_size,
                         )
                         provider_selection = created.load()
                         return created, f"ONNX Runtime / {provider_selection.provider}"
@@ -843,6 +868,79 @@ class InferenceJobRunner:
                 cancel_path.unlink(missing_ok=True)
                 if failures:
                     return
+                raw_req_dict = existing_job.get("request") if isinstance(existing_job.get("request"), dict) else {}
+                batch_geo_cfg = raw_req_dict.get("batch_geojson_compare")
+                if (
+                    isinstance(batch_geo_cfg, dict)
+                    and bool(batch_geo_cfg.get("auto_add_missed"))
+                    and batch_geo_cfg.get("geojson_path")
+                    and request.asset_path
+                ):
+                    try:
+                        from .batch_detect_compare import _filter_geojson_to_raster_bounds
+                        from .missed_geojson_import import import_missed_issues_from_geojson
+
+                        raw_geo_p = Path(str(batch_geo_cfg["geojson_path"]))
+                        tif_p = Path(str(request.asset_path))
+                        eff_geo_p = (
+                            _filter_geojson_to_raster_bounds(
+                                raw_geo_p,
+                                tif_p,
+                                app_home / "cache" / "batch_detect",
+                                geojson_crs=batch_geo_cfg.get("geojson_crs"),
+                            )
+                            if bool(batch_geo_cfg.get("master_geojson"))
+                            else raw_geo_p
+                        )
+                        cmp_rep = import_missed_issues_from_geojson(
+                            store=store,
+                            app_home=app_home,
+                            job_id=job_id,
+                            asset_path=str(tif_p),
+                            reflectance_map_path=request.reflectance_map_path or None,
+                            geojson_path=str(eff_geo_p),
+                            geojson_crs=batch_geo_cfg.get("geojson_crs") or None,
+                            match_same_class_only=bool(batch_geo_cfg.get("match_same_class_only", False)),
+                            include_layout_features=bool(batch_geo_cfg.get("include_layout_features", False)),
+                            replace_existing=False,
+                            review_geojson_only=bool(batch_geo_cfg.get("review_geojson_only", False)),
+                            reward_matched_positives=bool(batch_geo_cfg.get("reward_matched_positives", True)),
+                            penalize_unmatched_false_positives=bool(batch_geo_cfg.get("penalize_unmatched_false_positives", False)),
+                            exclude_hotspots_from_2x_weight=bool(batch_geo_cfg.get("exclude_hotspots_from_2x_weight", True)),
+                        )
+                        active_rows = store.list_detections(str(run_id), include_retired=False, include_excluded=False)
+                        missed_n = int(cmp_rep.get("imported_missed_count") or 0)
+                        matched_n = int(cmp_rep.get("matched_geojson_imported_count") or cmp_rep.get("already_detected_skipped") or 0)
+                        completed_result["detection_count"] = len(active_rows)
+                        completed_result["batch_geojson_compare_summary"] = {
+                            "geojson_path": str(raw_geo_p),
+                            "imported_missed_count": missed_n,
+                            "matched_count": matched_n,
+                            "already_detected_skipped": int(cmp_rep.get("already_detected_skipped") or 0),
+                            "matched_geojson_imported_count": int(cmp_rep.get("matched_geojson_imported_count") or 0),
+                            "missed_hotspots_1x_count": int(cmp_rep.get("missed_hotspots_1x_count") or 0),
+                            "missed_2x_count": int(cmp_rep.get("missed_2x_count") or 0),
+                            "confirmed_true_positive_count": int(cmp_rep.get("confirmed_true_positive_count") or 0),
+                            "penalized_false_positive_count": int(cmp_rep.get("penalized_false_positive_count") or 0),
+                            "retired_raw_model_detections_count": int(cmp_rep.get("retired_raw_model_detections_count") or 0),
+                        }
+                        _job_update(
+                            job_id,
+                            status="completed",
+                            phase="completed",
+                            message=f"Inference & GeoJSON compare completed ({len(active_rows)} active · {matched_n} matched · +{missed_n} missed).",
+                            result=completed_result,
+                        )
+                    except Exception as geo_exc:
+                        logging.exception("Post-inference GeoJSON compare failed for batch job %s", job_id)
+                        completed_result["batch_geojson_compare_error"] = f"{type(geo_exc).__name__}: {geo_exc}"
+                        _job_update(
+                            job_id,
+                            status="completed",
+                            phase="completed",
+                            message=f"Inference completed; GeoJSON compare warning: {geo_exc}",
+                            result=completed_result,
+                        )
                 try:
                     from .email_delivery import auto_enabled, enabled, enqueue
                     if enabled(app_home) and auto_enabled(app_home):

@@ -1,8 +1,8 @@
 <div align="center">
 
-<img src="https://capsule-render.vercel.app/api?type=waving&color=0:FF5722,50:FF9800,100:FFC107&height=190&section=header&text=Solar%20PV%20Thermography%20Detection&fontSize=40&fontColor=ffffff&fontAlignY=38&desc=Drone%20IR%20%E2%86%92%20Geo-referenced%20Defects%20%E2%86%92%20Reviewed%20Reports&descSize=17&descAlignY=60" alt="Solar PV Thermography Detection" width="100%"/>
+# HelioRise — Solar PV Thermography Workstation
 
-![Release](https://img.shields.io/badge/release-v2.9.67.2-orange?style=for-the-badge)
+![Release](https://img.shields.io/badge/release-v2.9.67.22-orange?style=for-the-badge)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/Backend-FastAPI-009688?style=for-the-badge&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
 ![Detector](https://img.shields.io/badge/Detector-YOLO26--OBB-FF5722?style=for-the-badge)
@@ -23,7 +23,7 @@
 
 ## Overview
 
-**Solar PV Thermography Detection** is an inspection workstation for utility-scale solar O&M teams and thermography analysts. It takes drone infrared surveys (gigapixel orthomosaics or raw IR frames) and produces **geo-referenced, module-mapped, human-reviewed defect records**, then feeds every correction back into model training.
+**HelioRise** is an inspection workstation for utility-scale solar O&M teams and thermography analysts. It takes drone infrared surveys (gigapixel orthomosaics or raw IR frames) and produces **geo-referenced, module-mapped, human-reviewed defect records**, then feeds every correction back into model training.
 
 A FastAPI backend, a browser UI (**HelioRise**), isolated inference and training workers, and an optional MCP server cover the whole loop in one product: **detect, review, correct, retrain, report**.
 
@@ -190,12 +190,12 @@ The CI build bundles inference, raster, image, vector and MCP support; YOLO trai
 - Historical audits and per-increment logs under `docs/history/` are kept for traceability and are superseded by the current source and top-level docs.
 
 > [!NOTE]
-> Validation status (v2.9.67.2, Python 3.13 Linux): `697 passed, 9 skipped, 57 failed`. The failures are legacy contract tests that assert strings from the pre-HelioRise single-file UI (`thermoai/web/index.html` is now a compiled bundle) plus two tests tied to earlier VLM crop/template behaviour; they need updating to the new UI. The backend starts and passes its health check. The raw-primary + orthomosaic gap-fill workflow remains pending end-to-end validation on representative field imagery. See [STATUS.md](STATUS.md) and [docs/AUDIT_HANDOVER.md](docs/AUDIT_HANDOVER.md).
+> This is an audit build. See [validation status](STATUS.md) and the [audit handover](docs/AUDIT_HANDOVER.md) for verification coverage and remaining hardware checks.
 
 ---
 
 <div align="center">
 
-**Built with ☀️ by [Sharath J Rao](https://github.com/Sharath-J-Rao)** · v2.9.67.2
+**Built with ☀️ by [Sharath J Rao](https://github.com/Sharath-J-Rao)** · v2.9.67.22
 
 </div>

@@ -1828,6 +1828,7 @@ def create_orthomosaic_detection_zip(
     archive_root_name: str,
     metadata: dict[str, Any] | None = None,
     class_map: ClassMap | None = None,
+    max_crops: int | None = None,
 ) -> dict[str, Any]:
     """Build an atomic binary .zip package for Orthomosaic-Only and Batch inference runs."""
     import csv
@@ -1898,7 +1899,8 @@ def create_orthomosaic_detection_zip(
                         rc.get("present_in_raw_images", ""),
                         str(det.get("notes") or ""),
                     ])
-                    if crops_written < 64 and ap is not None and ap.is_file() and not ap.is_symlink():
+                    eff_max_crops = max(16, min(2000, int(max_crops if max_crops is not None else (os.environ.get("SOLARPV_MAX_ZIP_CROPS", "250") or "250"))))
+                    if crops_written < eff_max_crops and ap is not None and ap.is_file() and not ap.is_symlink():
                         geom = det.get("geometry") if isinstance(det.get("geometry"), dict) else {}
                         poly = geom.get("polygon") or det.get("polygon") or []
                         if isinstance(poly, (list, tuple)) and len(poly) >= 3:

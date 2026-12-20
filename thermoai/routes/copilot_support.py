@@ -1,4 +1,4 @@
-"""Co-Pilot attachment upload and deletion routes."""
+"""AI Advisor attachment upload and deletion routes."""
 from pathlib import Path
 import json
 import os
@@ -19,7 +19,7 @@ def build_router(*, app_home: Path,
     """Use the app's attachment retention policy for upload and deletion."""
     router = APIRouter()
 
-    async def _save_streamed_chat_attachment(request: Request, *, label: str = "Co-Pilot") -> dict[str, Any]:
+    async def _save_streamed_chat_attachment(request: Request, *, label: str = "AI Advisor") -> dict[str, Any]:
         """Stream one image/raster into a private temporary folder for AI review and detection."""
         filename = unquote(request.headers.get("x-filename", "")).strip()
         safe_name = Path(filename).name
@@ -28,10 +28,10 @@ def build_router(*, app_home: Path,
             raise HTTPException(status_code=415, detail="Choose supported image files: JPG, PNG, BMP, WebP or GeoTIFF.")
         upload_root = app_home / "cache" / "ai_attachments"
         if is_link_or_reparse_point(app_home / "cache") or is_link_or_reparse_point(upload_root):
-            raise HTTPException(status_code=409, detail="Co-Pilot attachment folder is unsafe.")
+            raise HTTPException(status_code=409, detail="AI Advisor attachment folder is unsafe.")
         upload_root.mkdir(parents=True, exist_ok=True)
         try:
-            reject_linked_path_components(app_home, upload_root, label="Co-Pilot attachment folder")
+            reject_linked_path_components(app_home, upload_root, label="AI Advisor attachment folder")
         except PathBoundaryError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         sweep_copilot_attachments()
@@ -48,7 +48,7 @@ def build_router(*, app_home: Path,
                 async for chunk in request.stream():
                     total += len(chunk)
                     if total > maximum:
-                        raise HTTPException(status_code=413, detail="Each Co-Pilot attachment must be 512 MiB or smaller.")
+                        raise HTTPException(status_code=413, detail="Each AI Advisor attachment must be 512 MiB or smaller.")
                     stream.write(chunk)
                 stream.flush()
                 os.fsync(stream.fileno())
@@ -62,7 +62,7 @@ def build_router(*, app_home: Path,
         except ClientDisconnect as exc:
             raise HTTPException(status_code=400, detail="Attachment upload disconnected.") from exc
         except OSError as exc:
-            raise HTTPException(status_code=507, detail="Could not save this Co-Pilot attachment.") from exc
+            raise HTTPException(status_code=507, detail="Could not save this AI Advisor attachment.") from exc
         finally:
             if owned and not completed:
                 for partial in (target, metadata):
@@ -71,7 +71,7 @@ def build_router(*, app_home: Path,
                     except OSError:
                         pass
 
-    def _remove_chat_attachment(attachment_id: str, *, label: str = "Co-Pilot") -> dict[str, Any]:
+    def _remove_chat_attachment(attachment_id: str, *, label: str = "AI Advisor") -> dict[str, Any]:
         from ..ai_attachments import delete_attachment
         if not re.fullmatch(r"[0-9a-f]{32}", attachment_id):
             raise HTTPException(status_code=422, detail=f"Invalid {label} attachment ID.")
@@ -82,17 +82,17 @@ def build_router(*, app_home: Path,
 
     @router.post("/api/v1/train/ai/attachments")
     async def upload_copilot_attachment(request: Request) -> dict[str, Any]:
-        """Stream one image/raster into a private temporary folder for AI Co-Pilot."""
-        return await _save_streamed_chat_attachment(request, label="Co-Pilot")
+        """Stream one image/raster into a private temporary folder for AI AI Advisor."""
+        return await _save_streamed_chat_attachment(request, label="AI Advisor")
 
     @router.delete("/api/v1/train/ai/attachments/{attachment_id}")
     def delete_copilot_attachment(attachment_id: str) -> dict[str, Any]:
-        """Remove one Co-Pilot chat attachment."""
-        return _remove_chat_attachment(attachment_id, label="Co-Pilot")
+        """Remove one AI Advisor chat attachment."""
+        return _remove_chat_attachment(attachment_id, label="AI Advisor")
 
     @router.post("/api/v1/vlm/attachments")
     async def upload_vlm_attachment(request: Request) -> dict[str, Any]:
-        """Stream one thermal image/GeoTIFF into private staging for standalone VLM Review (independent of Co-Pilot)."""
+        """Stream one thermal image/GeoTIFF into private staging for standalone VLM Review (independent of AI Advisor)."""
         return await _save_streamed_chat_attachment(request, label="VLM")
 
     @router.delete("/api/v1/vlm/attachments/{attachment_id}")

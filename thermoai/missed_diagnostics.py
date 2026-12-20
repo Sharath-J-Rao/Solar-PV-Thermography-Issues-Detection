@@ -35,13 +35,14 @@ def append_missed_diagnostic_log(app_home: Path, entry: dict[str, Any]) -> str:
     if is_link_or_reparse_point(txt_path) or is_link_or_reparse_point(jsonl_path):
         return ""
 
-    ts = str(entry.get("diagnosed_at_utc") or datetime.now(timezone.utc).isoformat(timespec="seconds"))
+    ts = str(entry.get("recorded_utc") or entry.get("diagnosed_at_utc") or datetime.now(timezone.utc).isoformat(timespec="seconds"))
     job_id = str(entry.get("job_id") or "-")
     det_id = str(entry.get("detection_id") or "-")
     cls_name = str(entry.get("class_name") or "-")
     src_kind = str(entry.get("origin") or "manual")
     code = str(entry.get("reason_code") or "unknown")
-    summary = str(entry.get("summary") or "")
+    summary = str(entry.get("reason_summary") or entry.get("summary") or "")
+    entry = {**entry, "diagnosed_at_utc": ts, "recorded_utc": ts, "summary": summary, "reason_summary": summary}
     raw_verdict = str(((entry.get("factors") or {}).get("raw_image_check") or {}).get("verdict_summary") or "")
     human_line = (
         f"[{ts}] job={job_id} id={det_id} origin={src_kind} class={cls_name} "

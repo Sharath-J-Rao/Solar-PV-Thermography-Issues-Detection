@@ -48,7 +48,7 @@ class DatasetJobService:
         """Enforce hosted confinement even for callers bypassing HTTP middleware."""
         if self.allowed_root is None:
             return
-        keys = ("source_root", "out_dir") if folder else ("tif_path", "geojson_path", "out_dir")
+        keys = (("source_root", "out_dir", "master_geojson_path") if payload.get("master_geojson_path") else ("source_root", "out_dir")) if folder else ("tif_path", "geojson_path", "out_dir")
         for key in keys:
             raw = Path(str(payload[key])).expanduser()
             if not raw.is_absolute():
@@ -91,6 +91,12 @@ class DatasetJobService:
                 raise DatasetJobBusy("Make Data worker is stopping.")
             if self._active_id is not None:
                 raise DatasetJobBusy("Another Make Data job is active; inspect its status first.")
+            active_train = self.store.get_latest_active_job_status("training")
+            if active_train is not None:
+                raise DatasetJobBusy(
+                    f"Make Data cannot run while training job {active_train.get('job_id') or active_train.get('id')} is active; "
+                    "parallel Make Data is permitted during inference only."
+                )
             job_id = uuid.uuid4().hex
             project = self.store.ensure_default_project()
             try:
@@ -172,6 +178,8 @@ class DatasetJobService:
                                   message="Validating Make Data inputs.",
                                   progress={**owner_metadata, "stage": "preparing", "percent": 0,
                                             "cancel_file": str(cancel_file)})
+            infer_active = self.store.get_latest_active_job_status("inference") is not None
+            parallel_worker_cap = max(1, min(3, (os.cpu_count() or 4) // 2)) if infer_active else None
             if folder:
                 request = MakeDatasetFolderRequest.model_validate(payload)
                 result = build_datasets_from_folder(
@@ -184,8 +192,11 @@ class DatasetJobService:
                     thermal_contrast_method=request.thermal_contrast_method,
                     thermal_contrast_tables_only=request.thermal_contrast_tables_only,
                     module_type=request.module_type,
+                    master_geojson_path=request.master_geojson_path,
+                    allow_folder_master_geojson=request.allow_folder_master_geojson,
                     create_grayscale_mirror=request.create_grayscale_mirror,
                     cancel_check=check_cancel, progress_callback=on_progress,
+                    max_workers=parallel_worker_cap,
                 )
             else:
                 request = MakeDatasetRequest.model_validate(payload)
@@ -208,6 +219,7 @@ class DatasetJobService:
                         Path(request.out_dir).expanduser() / "gray scale" / technology_folder
                         if request.create_grayscale_mirror else None),
                     cancel_check=check_cancel, progress_callback=on_progress,
+                    max_workers=parallel_worker_cap,
                 )
             # Report partial batches accurately; never treat failed/skipped pairs as complete.
             outcome = result.get("status", "completed")

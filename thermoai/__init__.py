@@ -1,2 +1,2 @@
-"""Solar PV Thermography Detection App core engine."""
-__version__ = "2.9.67.2"
+"""HelioRise — Solar PV Thermography Workstation core engine."""
+__version__ = "2.9.67.22"

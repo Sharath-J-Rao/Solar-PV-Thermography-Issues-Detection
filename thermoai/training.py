@@ -205,23 +205,60 @@ def _validate_obb_labels(label_paths: Iterable[Path], class_count: int, yaml_pat
     return labelled, missing
 
 
+_LEAF_ASSET_DIRS: frozenset[str] = frozenset({
+    "images", "labels", "masks", "crops", "overviews", "annotated_images", "issue_images", "__pycache__",
+})
+
+
+def _walk_dataset_branch_for_yamls(branch_root: Path) -> list[Path]:
+    hits: list[Path] = []
+    for cur, dirs, files in os.walk(branch_root, topdown=True, followlinks=False):
+        cur_path = Path(cur)
+        has_yaml = any(fn.casefold() == "data.yaml" for fn in files)
+        if has_yaml:
+            cand = cur_path / "data.yaml"
+            if cand.is_file():
+                hits.append(cand.resolve())
+        dirs[:] = [
+            d for d in dirs
+            if not d.startswith(".")
+            and d.lower() not in EXCLUDED_DIRS
+            and d.lower() not in _LEAF_ASSET_DIRS
+        ]
+    return hits
+
+
 def discover_dataset_yamls(parent_dir: str | Path) -> list[Path]:
-    """Find data.yaml files under a selected parent, or accept a dataset folder directly."""
+    """Find data.yaml files in parallel across subfolders while pruning leaf images/labels directories."""
+    from concurrent.futures import ThreadPoolExecutor
+
     parent = Path(parent_dir).expanduser()
     if not parent.exists() or not parent.is_dir():
         raise TrainingDataError(f"Dataset parent folder does not exist: {parent}")
     direct = parent / "data.yaml"
     if direct.is_file():
         return [direct.resolve()]
+    top_subdirs: list[Path] = []
+    try:
+        for entry in sorted(parent.iterdir(), key=lambda p: p.name.casefold()):
+            if not entry.is_dir() or entry.is_symlink():
+                continue
+            if entry.name.startswith(".") or entry.name.lower() in EXCLUDED_DIRS or entry.name.lower() in _LEAF_ASSET_DIRS:
+                continue
+            top_subdirs.append(entry)
+    except OSError as exc:
+        raise TrainingDataError(f"Cannot scan dataset parent folder {parent}: {exc}") from exc
+    if not top_subdirs:
+        return []
+    workers = min(len(top_subdirs), min(8, max(1, os.cpu_count() or 4)))
     found: list[Path] = []
-    for candidate in parent.rglob("data.yaml"):
-        try:
-            relative_parts = candidate.relative_to(parent).parts[:-1]
-        except ValueError:
-            continue
-        if any(part.lower() in EXCLUDED_DIRS or part.startswith(".") for part in relative_parts):
-            continue
-        found.append(candidate.resolve())
+    if workers <= 1:
+        for sub in top_subdirs:
+            found.extend(_walk_dataset_branch_for_yamls(sub))
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for sub_hits in pool.map(_walk_dataset_branch_for_yamls, top_subdirs):
+                found.extend(sub_hits)
     return sorted(set(found), key=lambda p: str(p).casefold())
 
 
@@ -520,28 +557,43 @@ def _load_source(yaml_path: Path) -> dict[str, Any]:
     empty_label_files = 0
     classes_present: set[int] = set()
     per_image_class_counts: dict[Path, tuple[tuple[int, int], ...]] = {}
-    for image in images:
+    nc_expected = len(names)
+
+    def _check_one_image_label(image: Path) -> tuple[Path, str, tuple[tuple[int, int], ...]]:
         label_path = _image_label_path(image)
         if not label_path.is_file():
-            missing_label_files += 1
-            continue
+            return image, "missing", ()
         try:
             st = label_path.stat()
         except OSError as exc:
             raise TrainingDataError(f"Cannot read label file {label_path}: {exc}") from exc
         if st.st_size == 0:
-            empty_label_files += 1
-            continue
+            return image, "empty", ()
         cls_pairs = _validate_and_count_single_obb_label(
-            str(label_path), int(st.st_mtime_ns), int(st.st_size), len(names)
+            str(label_path), int(st.st_mtime_ns), int(st.st_size), nc_expected
         )
         if not cls_pairs:
+            return image, "empty", ()
+        return image, "ok", cls_pairs
+
+    if len(images) >= 256:
+        from concurrent.futures import ThreadPoolExecutor as _ImgPool
+        lbl_workers = min(8, max(2, os.cpu_count() or 4))
+        with _ImgPool(max_workers=lbl_workers) as pool:
+            checked_rows = list(pool.map(_check_one_image_label, images))
+    else:
+        checked_rows = [_check_one_image_label(img) for img in images]
+
+    for image, state_tag, cls_pairs in checked_rows:
+        if state_tag == "missing":
+            missing_label_files += 1
+        elif state_tag == "empty":
             empty_label_files += 1
-            continue
-        labelled_images.append(image)
-        per_image_class_counts[image] = cls_pairs
-        for c_idx, _cnt in cls_pairs:
-            classes_present.add(c_idx)
+        else:
+            labelled_images.append(image)
+            per_image_class_counts[image] = cls_pairs
+            for c_idx, _cnt in cls_pairs:
+                classes_present.add(c_idx)
     images = labelled_images
     if not images:
         raise TrainingDataError(
@@ -916,15 +968,21 @@ def prepare_virtual_dataset(
     extra_yaml_set = set(extra_yaml_files)
     candidate_yaml_files: list[Path] = []
     if technology_filter in {"crystalline_silicon", "thin_film"}:
-        for y_path in all_yaml_files:
+        def _filter_tech_yaml(y_path: Path) -> Path | None:
             y_cfg = _safe_yaml_load(y_path)
             if y_path in extra_yaml_set and not bool(y_cfg.get("training_only", False)):
                 raise TrainingDataError(
                     f"Additional source {y_path} is not marked training_only: true. "
                     "Only reviewer-derived training-only datasets can use this input."
                 )
-            if _source_module_type(y_cfg, y_path) == technology_filter:
-                candidate_yaml_files.append(y_path)
+            return y_path if _source_module_type(y_cfg, y_path) == technology_filter else None
+
+        filter_workers = min(len(all_yaml_files), min(8, max(1, os.cpu_count() or 4)))
+        if filter_workers <= 1:
+            candidate_yaml_files = [p for p in (_filter_tech_yaml(y) for y in all_yaml_files) if p is not None]
+        else:
+            with ThreadPoolExecutor(max_workers=filter_workers) as pool:
+                candidate_yaml_files = [p for p in pool.map(_filter_tech_yaml, all_yaml_files) if p is not None]
         if not candidate_yaml_files:
             raise TrainingDataError(
                 f"No source dataset folders matched module technology filter {technology_filter!r}."
@@ -2097,7 +2155,8 @@ def read_run_metrics(
             report["classes"] = c_rows
             report["summary_active"] = compute_class_subset_metrics(c_rows, None)
             report["summary_selected"] = compute_class_subset_metrics(c_rows, classes)
-            report["summary_all"] = compute_class_subset_metrics(c_rows, [str(r.get("class_name") or "") for r in c_rows])
+            non_donor_names = [str(r.get("class_name") or "") for r in c_rows if not r.get("consolidated_into")]
+            report["summary_all"] = compute_class_subset_metrics(c_rows, non_donor_names)
         return report
 
     if not summary_only and is_regular_nonsymlink_file(classwise_path):

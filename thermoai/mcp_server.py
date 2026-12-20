@@ -88,7 +88,7 @@ def _conversation_id(value: str | None) -> str:
     try:
         return str(uuid.UUID(str(value)))
     except (TypeError, ValueError, AttributeError) as exc:
-        raise ValueError("conversation_id must be a valid UUID returned by SolarPV Co-Pilot.") from exc
+        raise ValueError("conversation_id must be a valid UUID returned by SolarPV AI Advisor.") from exc
 
 
 _EMBEDDED_LOCAL_PATH_RE = re.compile(
@@ -466,10 +466,37 @@ def _metric_numbers(value: Any) -> dict[str, Any]:
             and (not isinstance(number, float) or math.isfinite(number))}
 
 
-def _metrics_summary(value: Any, max_epochs: int = 100) -> dict[str, Any]:
+def _clean_classwise_block(cw: Any) -> dict[str, Any] | None:
+    if not isinstance(cw, dict):
+        return None
+    cw_clean = _select(cw, ("epoch", "updated_utc"))
+    if isinstance(cw.get("summary_active"), dict):
+        cw_clean["summary_active"] = _metric_numbers(cw["summary_active"])
+    if isinstance(cw.get("summary_all"), dict):
+        cw_clean["summary_all"] = _metric_numbers(cw["summary_all"])
+    if isinstance(cw.get("stage"), dict):
+        cw_clean["stage"] = _select(cw["stage"], ("index", "total", "class_index", "label"))
+    if isinstance(cw.get("classes"), list):
+        cw_clean["classes"] = [
+            _select(row, ("class_index", "class_name", "images", "instances", "present", "precision", "recall", "map50", "map50_95", "consolidated_into"))
+            for row in cw["classes"][:64]
+            if isinstance(row, dict)
+        ]
+    return cw_clean
+
+
+def _metrics_summary(value: Any, max_epochs: int = 100, *, stage_index: int | None = None) -> dict[str, Any]:
     if not isinstance(value, dict):
         return {}
-    result = _select(value, ("run_name", "epochs_recorded", "metrics_available", "status", "is_live", "age_hours", "updated_utc"))
+    result = _select(value, (
+        "run_name", "is_sequential", "stage_count", "epochs_recorded",
+        "metrics_available", "status", "is_live", "age_hours", "updated_utc",
+    ))
+    meta = value.get("metadata")
+    if isinstance(meta, dict):
+        safe_meta = _select(meta, ("technology_filter", "sequential_class_finetuning", "variant", "split_strategy"))
+        if safe_meta:
+            result["metadata"] = safe_meta
     rows = value.get("rows")
     if isinstance(rows, list):
         result["rows"] = [_metric_numbers(row) for row in rows[-max_epochs:]]
@@ -480,22 +507,30 @@ def _metrics_summary(value: Any, max_epochs: int = 100) -> dict[str, Any]:
         result["live_batch"] = _metric_numbers(live)
         for key in ("losses", "learning_rates"):
             result["live_batch"][key] = _metric_numbers(live.get(key))
-    cw = value.get("classwise")
-    if isinstance(cw, dict):
-        cw_clean = _select(cw, ("epoch", "updated_utc"))
-        if isinstance(cw.get("summary_active"), dict):
-            cw_clean["summary_active"] = _metric_numbers(cw["summary_active"])
-        if isinstance(cw.get("summary_all"), dict):
-            cw_clean["summary_all"] = _metric_numbers(cw["summary_all"])
-        if isinstance(cw.get("stage"), dict):
-            cw_clean["stage"] = _select(cw["stage"], ("index", "total", "class_index", "label"))
-        if isinstance(cw.get("classes"), list):
-            cw_clean["classes"] = [
-                _select(row, ("class_index", "class_name", "images", "instances", "present", "precision", "recall", "map50", "map50_95"))
-                for row in cw["classes"][:64]
-                if isinstance(row, dict)
-            ]
+        if isinstance(live.get("stage"), dict):
+            result["live_batch"]["stage"] = _select(live["stage"], ("index", "total", "class_index", "label"))
+    cw_clean = _clean_classwise_block(value.get("classwise"))
+    if cw_clean is not None:
         result["classwise"] = cw_clean
+    raw_stages = value.get("stages")
+    if isinstance(raw_stages, list) and raw_stages:
+        stages_out: list[dict[str, Any]] = []
+        for idx_pos, st in enumerate(raw_stages[:48], start=1):
+            if not isinstance(st, dict):
+                continue
+            st_num = int(st.get("index") or idx_pos)
+            if stage_index is not None and st_num != int(stage_index) and idx_pos != int(stage_index):
+                continue
+            st_clean = _select(st, ("stage_id", "index", "total", "class_index", "label", "epochs_recorded"))
+            st_rows = st.get("rows")
+            if isinstance(st_rows, list):
+                st_clean["rows"] = [_metric_numbers(r) for r in st_rows[-max_epochs:]]
+            st_clean["final"] = _metric_numbers(st.get("final"))
+            st_cw = _clean_classwise_block(st.get("classwise"))
+            if st_cw is not None:
+                st_clean["classwise"] = st_cw
+            stages_out.append(st_clean)
+        result["stages"] = stages_out
     return result
 
 
@@ -509,11 +544,19 @@ class SolarPVMCPService:
         payload = self.client.request("GET", "/api/v1/healthz", tool="health")
         return _select(payload, ("status", "version", "profile", "class_count", "storage"))
 
-    def list_training_runs(self) -> list[dict[str, Any]]:
+    def list_training_runs(self, mode: str = "all") -> list[dict[str, Any]]:
+        norm_mode = str(mode or "all").strip().casefold()
+        if norm_mode not in {"all", "standard", "normal", "sequential"}:
+            raise ValueError("mode must be 'all', 'standard', or 'sequential'.")
         payload = self.client.request("GET", "/api/v1/train/runs", tool="list_training_runs")
         if not isinstance(payload, list):
             raise MCPServiceError("SolarPV API returned an invalid training run list.")
-        return [_metrics_summary(item) for item in payload[:_MAX_LIST_ITEMS]]
+        summaries = [_metrics_summary(item) for item in payload[:_MAX_LIST_ITEMS]]
+        if norm_mode == "sequential":
+            return [r for r in summaries if bool(r.get("is_sequential"))]
+        if norm_mode in {"standard", "normal"}:
+            return [r for r in summaries if not bool(r.get("is_sequential"))]
+        return summaries
 
     def get_live_training_metrics(self) -> dict[str, Any]:
         payload = self.client.request("GET", "/api/v1/train/live-metrics", tool="get_live_training_metrics")
@@ -523,13 +566,16 @@ class SolarPVMCPService:
         result["metrics"] = _metrics_summary(payload.get("metrics"))
         return result
 
-    def get_training_metrics(self, run_name: str, max_epochs: int = 100) -> dict[str, Any]:
+    def get_training_metrics(self, run_name: str, max_epochs: int = 100,
+                             stage_index: int | None = None) -> dict[str, Any]:
         name = _safe_metrics_run_name(run_name)
         if not 1 <= max_epochs <= 100:
             raise ValueError("max_epochs must be between 1 and 100.")
+        if stage_index is not None and (isinstance(stage_index, bool) or not isinstance(stage_index, int) or not 1 <= stage_index <= 64):
+            raise ValueError("stage_index must be an integer between 1 and 64.")
         payload = self.client.request("GET", "/api/v1/train/metrics", tool="get_training_metrics",
                                       metrics_run_name=name)
-        return _metrics_summary(payload, max_epochs)
+        return _metrics_summary(payload, max_epochs, stage_index=stage_index)
 
     def list_projects(self) -> list[dict[str, Any]]:
         payload = self.client.request("GET", "/api/v1/projects", tool="list_projects")
@@ -775,10 +821,15 @@ class SolarPVMCPService:
             tool="copilot_action_decline", resource_id=action_name, sensitive=True,
         )
 
-    def create_ai_training_recommendation(self, *, project_id: str, data_yaml: str,
+    def create_ai_training_recommendation(self, *, project_id: str | None = None,
+                                          data_yaml: str | None = None,
+                                          dataset_parent: str | None = None,
                                           current_config: dict[str, Any] | None = None) -> dict[str, Any]:
-        project_id = _safe_id(project_id, "project_id")
-        data_yaml = _bounded_text(data_yaml, "data_yaml")
+        safe_pid = _safe_id(project_id, "project_id") if project_id else None
+        if not data_yaml and not dataset_parent:
+            raise ValueError("Provide data_yaml or dataset_parent.")
+        safe_yaml = _bounded_text(data_yaml, "data_yaml") if data_yaml else None
+        safe_parent = _bounded_text(dataset_parent, "dataset_parent") if dataset_parent else None
         raw_config = current_config if isinstance(current_config, dict) else {}
         allowed = {"epochs", "batch", "imgsz_h", "imgsz_w"}
         config: dict[str, int] = {}
@@ -791,8 +842,8 @@ class SolarPVMCPService:
             config[key] = value
         payload = self.client.request(
             "POST", "/api/v1/train/ai/recommendations",
-            payload={"project_id": project_id, "data_yaml": data_yaml, "current_config": config},
-            tool="ai_training_recommendation", resource_id=project_id, sensitive=True,
+            payload={k: v for k, v in {"project_id": safe_pid, "data_yaml": safe_yaml, "dataset_parent": safe_parent, "current_config": config}.items() if v is not None},
+            tool="ai_training_recommendation", resource_id=safe_pid, sensitive=True,
         )
         if not isinstance(payload, dict) or not isinstance(payload.get("recommendation_id"), str):
             raise MCPServiceError("SolarPV AI advisor returned an invalid recommendation.")
@@ -872,6 +923,9 @@ class SolarPVMCPService:
 
     def start_batch_make_data(self, *, confirmed: bool, source_root: str,
                               out_dir: str, module_type: str | None = None,
+                              master_geojson_path: str | None = None,
+                              allow_folder_master_geojson: bool = True,
+                              map_selected_classes_to_hotspot: bool = True,
                               tile_width: int = 1024, tile_height: int = 1024,
                               overlap: float = 0.2, min_area_px: float = 4.0,
                               geojson_crs: str | None = None,
@@ -883,6 +937,9 @@ class SolarPVMCPService:
             "source_root": _bounded_text(source_root, "source_root"),
             "out_dir": _bounded_text(out_dir, "out_dir"),
             "module_type": _bounded_text(module_type, "module_type", 40) if module_type else None,
+            "master_geojson_path": _bounded_text(master_geojson_path, "master_geojson_path") if master_geojson_path else None,
+            "allow_folder_master_geojson": bool(allow_folder_master_geojson),
+            "map_selected_classes_to_hotspot": bool(map_selected_classes_to_hotspot),
             "tile_width": tile_width, "tile_height": tile_height,
             "overlap": overlap, "min_area_px": min_area_px,
             "geojson_crs": geojson_crs,
@@ -920,7 +977,8 @@ class SolarPVMCPService:
                        validation_fraction: float = 0.2, split_seed: int = 42,
                        split_strategy: str = "image", validation_dataset_dir: str | None = None,
                        include_reviewed_missed_issues: bool = False,
-                       technology_filter: str = "all") -> dict[str, Any]:
+                       technology_filter: str = "all",
+                       sequential_class_finetuning: bool = False) -> dict[str, Any]:
         if confirmed is not True:
             raise PermissionError("Training requires an explicit confirmed=true approval from the MCP host user.")
         if bool(data_yaml) == bool(dataset_parent):
@@ -937,6 +995,7 @@ class SolarPVMCPService:
             "validation_dataset_dir": _bounded_text(validation_dataset_dir, "validation_dataset_dir") if validation_dataset_dir else None,
             "include_reviewed_missed_issues": bool(include_reviewed_missed_issues),
             "technology_filter": _bounded_text(technology_filter, "technology_filter", 40) if technology_filter else "all",
+            **({"sequential_class_finetuning": True} if sequential_class_finetuning else {}),
         }
         # The API owns full Pydantic, path, dataset and worker-side validation.
         payload = self.client.request("POST", "/api/v1/train", payload=request,
@@ -1003,6 +1062,80 @@ class SolarPVMCPService:
         payload = self.client.request("POST", f"/api/v1/jobs/{job_id}/pause", payload={},
                                       tool="pause_job", resource_id=job_id, sensitive=True)
         return _select(payload, ("job_id", "status", "message"))
+
+    def get_active_batch_folder_job(self) -> dict[str, Any]:
+        payload = self.client.request("GET", "/api/v1/detect/batch-folder-job/active", tool="get_active_batch_folder_job")
+        return _sanitize_mcp_value(payload) if isinstance(payload, dict) else {"active": False, "batch": None}
+
+    def get_batch_folder_job_status(self, batch_id: str) -> dict[str, Any]:
+        safe_bid = _safe_id(batch_id, "batch_id")
+        payload = self.client.request("GET", f"/api/v1/detect/batch-folder-job/{safe_bid}/status",
+                                      tool="get_batch_folder_job_status", resource_id=safe_bid)
+        return _sanitize_mcp_value(payload) if isinstance(payload, dict) else {}
+
+    def start_batch_folder_detection(
+        self, *, confirmed: bool, source_root: str, module_type: str | None = None,
+        master_geojson_path: str | None = None, weights_path: str | None = None,
+        auto_add_missed: bool = True, consolidate_technology_classes: bool = True,
+    ) -> dict[str, Any]:
+        if confirmed is not True:
+            raise PermissionError("Batch Folder detection requires explicit host-user approval.")
+        req_body = {
+            "source_root": _bounded_text(source_root, "source_root"),
+            "module_type": _bounded_text(module_type, "module_type", 40) if module_type else None,
+            "master_geojson_path": _bounded_text(master_geojson_path, "master_geojson_path") if master_geojson_path else None,
+            "weights_path": _bounded_text(weights_path, "weights_path") if weights_path else None,
+            "auto_add_missed": bool(auto_add_missed),
+            "consolidate_technology_classes": bool(consolidate_technology_classes),
+        }
+        payload = self.client.request("POST", "/api/v1/detect/batch-folder-job", payload=req_body,
+                                      tool="start_batch_folder_detection", sensitive=True)
+        return _sanitize_mcp_value(payload) if isinstance(payload, dict) else {}
+
+    def cancel_batch_folder_job(self, batch_id: str, *, confirmed: bool, mode: str = "after_current") -> dict[str, Any]:
+        if confirmed is not True:
+            raise PermissionError("Cancelling a Batch Folder job requires explicit host-user approval.")
+        safe_bid = _safe_id(batch_id, "batch_id")
+        norm_m = "immediate" if str(mode or "").strip().casefold() == "immediate" else "after_current"
+        payload = self.client.request("POST", f"/api/v1/detect/batch-folder-job/{safe_bid}/cancel",
+                                      payload={"mode": norm_m}, tool="cancel_batch_folder_job",
+                                      resource_id=safe_bid, sensitive=True)
+        return _sanitize_mcp_value(payload) if isinstance(payload, dict) else {}
+
+    def bulk_review_detections(
+        self, job_id: str, detection_ids: list[str], *, confirmed: bool,
+        status: str = "confirmed", excluded: bool | None = None, notes: str = "",
+    ) -> dict[str, Any]:
+        if confirmed is not True:
+            raise PermissionError("Bulk review requires explicit host-user approval.")
+        safe_jid = _safe_id(job_id, "job_id")
+        if not 1 <= len(detection_ids) <= 5000:
+            raise ValueError("Provide 1–5000 detection_ids.")
+        safe_ids = [_safe_id(did, "detection_id") for did in detection_ids]
+        norm_st = str(status or "confirmed").strip().casefold()
+        if norm_st not in {"confirmed", "rejected", "needs_review"}:
+            raise ValueError("status must be confirmed, rejected, or needs_review.")
+        req_body: dict[str, Any] = {
+            "detection_ids": safe_ids,
+            "status": norm_st,
+            "notes": str(notes or "")[:1000],
+        }
+        if excluded is not None:
+            req_body["excluded"] = bool(excluded)
+        payload = self.client.request("POST", f"/api/v1/detect/{safe_jid}/detections/bulk-review",
+                                      payload=req_body, tool="bulk_review_detections",
+                                      resource_id=safe_jid, sensitive=True)
+        return _select(payload, ("job_id", "status", "excluded", "updated_count", "skipped_count", "active_detection_count"))
+
+    def get_missed_diagnostics_log(self, job_id: str) -> dict[str, Any]:
+        safe_jid = _safe_id(job_id, "job_id")
+        payload = self.client.request("GET", f"/api/v1/detect/{safe_jid}/missed-diagnostics-log",
+                                      tool="get_missed_diagnostics_log", resource_id=safe_jid)
+        return _sanitize_mcp_value(payload) if isinstance(payload, dict) else {}
+
+    def get_vlm_training_status(self) -> dict[str, Any]:
+        payload = self.client.request("GET", "/api/v1/train/vlm/status", tool="get_vlm_training_status")
+        return _sanitize_mcp_value(payload) if isinstance(payload, dict) else {}
 
     def resume_job(self, job_id: str, *, confirmed: bool) -> dict[str, Any]:
         """Resume a cooperatively paused training job after explicit host-user approval."""
@@ -1083,7 +1216,7 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
     service = service or SolarPVMCPService(SolarPVApiClient())
     # FastMCP resolves postponed annotations against each tool's module globals.
     globals()["Context"] = Context
-    server = FastMCP("SolarPV Co-Pilot")
+    server = FastMCP("SolarPV AI Advisor")
 
     class _UserApproval(BaseModel):
         approve: bool = Field(description="Approve this SolarPV operation")
@@ -1105,9 +1238,9 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
         return service.health()
 
     @server.tool()
-    def solarpv_list_training_runs() -> list[dict[str, Any]]:
-        """List training runs and numeric final metrics without filesystem paths."""
-        return service.list_training_runs()
+    def solarpv_list_training_runs(mode: str = "all") -> list[dict[str, Any]]:
+        """List standard and/or sequential training runs (`mode`: 'all', 'standard', or 'sequential') with stage counts and final metrics."""
+        return service.list_training_runs(mode=mode)
 
     @server.tool()
     def solarpv_get_live_training_metrics() -> dict[str, Any]:
@@ -1115,9 +1248,10 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
         return service.get_live_training_metrics()
 
     @server.tool()
-    def solarpv_get_training_metrics(run_name: str, max_epochs: int = 100) -> dict[str, Any]:
-        """Read up to 100 latest epochs from a selected training run."""
-        return service.get_training_metrics(run_name, max_epochs)
+    def solarpv_get_training_metrics(run_name: str, max_epochs: int = 100,
+                                     stage_index: int | None = None) -> dict[str, Any]:
+        """Read normal or sequential per-stage training metrics, loss curves, and consolidated Hotspot/Cell Failure classwise accuracy."""
+        return service.get_training_metrics(run_name, max_epochs, stage_index=stage_index)
 
     @server.tool()
     def solarpv_list_projects() -> list[dict[str, Any]]:
@@ -1308,19 +1442,23 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
     @server.tool()
     async def solarpv_start_batch_make_data(
         ctx: Context, source_root: str, out_dir: str, module_type: str | None = None,
+        master_geojson_path: str | None = None, allow_folder_master_geojson: bool = True,
+        map_selected_classes_to_hotspot: bool = True,
         tile_width: int = 1024, tile_height: int = 1024,
         overlap: float = 0.2, min_area_px: float = 4.0,
         geojson_crs: str | None = None, create_grayscale_mirror: bool = False,
     ) -> dict[str, Any]:
-        """Approve asynchronous per-site Make Data; each orthomosaic keeps its own CRS."""
+        """Approve asynchronous per-site Make Data (supporting 1-to-1, per-folder Master GeoJSON, or portfolio Master GeoJSON)."""
         source = _display_basename(_bounded_text(source_root, "source_root"), fallback="selected source folder")
-        if not await _approved(ctx, f"Build independently georeferenced training datasets from paired images and GeoJSON files under {source}?"):
+        if not await _approved(ctx, f"Build independently georeferenced training datasets from {source}?"):
             _record_declined("start_batch_make_data")
             return {"status": "cancelled", "message": "User did not approve batch Make Data."}
         return service.start_batch_make_data(
             confirmed=True, source_root=source_root, out_dir=out_dir,
-            module_type=module_type, tile_width=tile_width,
-            tile_height=tile_height, overlap=overlap, min_area_px=min_area_px,
+            module_type=module_type, master_geojson_path=master_geojson_path,
+            allow_folder_master_geojson=allow_folder_master_geojson,
+            map_selected_classes_to_hotspot=map_selected_classes_to_hotspot,
+            tile_width=tile_width, tile_height=tile_height, overlap=overlap, min_area_px=min_area_px,
             geojson_crs=geojson_crs, create_grayscale_mirror=create_grayscale_mirror,
         )
 
@@ -1345,9 +1483,10 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
                                split_seed: int = 42, split_strategy: str = "image",
                                validation_dataset_dir: str | None = None,
                                include_reviewed_missed_issues: bool = False,
-                               technology_filter: str = "all") -> dict[str, Any]:
-        """Request user confirmation, then start training with these settings."""
-        if not await _approved(ctx, f"Start SolarPV training (variant={variant or 'default'}, epochs={epochs or 'default'})? Dataset paths are sent to the configured SolarPV API."):
+                               technology_filter: str = "all",
+                               sequential_class_finetuning: bool = False) -> dict[str, Any]:
+        """Request user confirmation, then start standard or sequential YOLO26-OBB training."""
+        if not await _approved(ctx, f"Start SolarPV {'sequential ' if sequential_class_finetuning else ''}training (variant={variant or 'default'}, epochs={epochs or 'default'})? Dataset paths are sent to the configured SolarPV API."):
             _record_declined("start_training")
             return {"status": "cancelled", "message": "User did not approve training."}
         return service.start_training(confirmed=True, data_yaml=data_yaml, dataset_parent=dataset_parent,
@@ -1356,7 +1495,8 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
                                      split_strategy=split_strategy,
                                      validation_dataset_dir=validation_dataset_dir,
                                      include_reviewed_missed_issues=include_reviewed_missed_issues,
-                                     technology_filter=technology_filter)
+                                     technology_filter=technology_filter,
+                                     sequential_class_finetuning=sequential_class_finetuning)
 
     @server.tool()
     async def solarpv_detect_from_training_job(ctx: Context, job_id: str, mode: str, module_type: str,
@@ -1423,25 +1563,31 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
 
     @server.tool()
     async def solarpv_copilot_chat(ctx: Context, message: str, conversation_id: str | None = None) -> dict[str, Any]:
-        """Chat with SolarPV Co-Pilot. Read tools run immediately; every proposed mutation is individually approved by the host user."""
+        """Chat with SolarPV AI Advisor. Read tools run immediately; every proposed mutation is individually approved by the host user."""
         return await run_copilot_chat(service, message, conversation_id,
                                       lambda prompt: _approved(ctx, prompt))
 
     @server.tool()
     async def solarpv_ai_training_recommendation(
-        ctx: Context, project_id: str, data_yaml: str, epochs: int | None = None,
+        ctx: Context, project_id: str | None = None, data_yaml: str | None = None,
+        dataset_parent: str | None = None, epochs: int | None = None,
         batch: int | None = None, imgsz_h: int | None = None, imgsz_w: int | None = None,
     ) -> dict[str, Any]:
-        """Ask the configured AI advisor for bounded training settings. The host asks the user before sending aggregate dataset statistics to the provider; no images or raw labels are sent."""
-        safe_project_id = _safe_id(project_id, "project_id")
-        dataset_name = _display_basename(_bounded_text(data_yaml, "data_yaml"), fallback="selected dataset")[:120]
-        if not await _approved(ctx, f"Use dataset YAML {dataset_name} on the configured SolarPV API for local inspection, then send aggregate image/class/label statistics to the configured AI training advisor? Images and raw label contents are not sent to the AI provider."):
+        """Ask the configured AI Advisor for bounded training settings using either data_yaml or dataset_parent."""
+        safe_project_id = _safe_id(project_id, "project_id") if project_id else None
+        raw_src = data_yaml or dataset_parent
+        if not raw_src:
+            raise ValueError("Provide either data_yaml or dataset_parent.")
+        dataset_name = _display_basename(_bounded_text(raw_src, "dataset_source"), fallback="selected dataset")[:120]
+        if not await _approved(ctx, f"Inspect {dataset_name} locally on the SolarPV API and send aggregate image/class/label statistics to the configured AI Advisor? Raw imagery and labels are not sent."):
             _record_declined("ai_training_recommendation", safe_project_id)
             return {"status": "cancelled", "message": "User did not approve sending aggregate dataset statistics to the AI provider."}
         config = {key: value for key, value in {"epochs": epochs, "batch": batch,
                   "imgsz_h": imgsz_h, "imgsz_w": imgsz_w}.items() if value is not None}
-        return service.create_ai_training_recommendation(project_id=safe_project_id,
-                                                         data_yaml=data_yaml, current_config=config)
+        return service.create_ai_training_recommendation(
+            project_id=safe_project_id, data_yaml=data_yaml,
+            dataset_parent=dataset_parent, current_config=config,
+        )
 
     @server.tool()
     async def solarpv_compare_ai_experiments(ctx: Context, job_ids: list[str]) -> dict[str, Any]:
@@ -1459,6 +1605,69 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
             _record_declined("start_ai_recommended_training", safe_recommendation_id)
             return {"status": "cancelled", "message": "User did not approve AI-recommended training."}
         return service.start_ai_recommended_training(safe_recommendation_id, confirmed=True)
+
+    @server.tool()
+    def solarpv_get_active_batch_folder_job() -> dict[str, Any]:
+        """Return the active or most recent persistent worker-queued Batch Folder detection manifest."""
+        return service.get_active_batch_folder_job()
+
+    @server.tool()
+    def solarpv_get_batch_folder_job_status(batch_id: str) -> dict[str, Any]:
+        """Read per-site detection, GeoJSON matched, and missed-issue counts for a Batch Folder job."""
+        return service.get_batch_folder_job_status(batch_id)
+
+    @server.tool()
+    async def solarpv_start_batch_folder_detection(
+        ctx: Context, source_root: str, module_type: str | None = None,
+        master_geojson_path: str | None = None, weights_path: str | None = None,
+        auto_add_missed: bool = True, consolidate_technology_classes: bool = True,
+    ) -> dict[str, Any]:
+        """Enqueue a persistent multi-site Batch Folder detection & GeoJSON grading job on thermoai.inference_worker after approval."""
+        src_name = _display_basename(_bounded_text(source_root, "source_root"), fallback="batch folder")
+        if not await _approved(ctx, f"Queue persistent Batch Folder detection on {src_name} (auto_add_missed={auto_add_missed})?"):
+            _record_declined("start_batch_folder_detection")
+            return {"status": "cancelled"}
+        return service.start_batch_folder_detection(
+            confirmed=True, source_root=source_root, module_type=module_type,
+            master_geojson_path=master_geojson_path, weights_path=weights_path,
+            auto_add_missed=auto_add_missed,
+            consolidate_technology_classes=consolidate_technology_classes,
+        )
+
+    @server.tool()
+    async def solarpv_cancel_batch_folder_job(
+        ctx: Context, batch_id: str, mode: str = "after_current",
+    ) -> dict[str, Any]:
+        """Cancel remaining queued batch sites ('after_current') or also stop the active site ('immediate') after approval."""
+        safe_bid = _safe_id(batch_id, "batch_id")
+        if not await _approved(ctx, f"Cancel Batch Folder job {safe_bid} (mode={mode})?"):
+            _record_declined("cancel_batch_folder_job", safe_bid)
+            return {"status": "cancelled"}
+        return service.cancel_batch_folder_job(safe_bid, confirmed=True, mode=mode)
+
+    @server.tool()
+    async def solarpv_bulk_review_detections(
+        ctx: Context, job_id: str, detection_ids: list[str],
+        status: str = "confirmed", excluded: bool | None = None, notes: str = "",
+    ) -> dict[str, Any]:
+        """Bulk confirm, reject, or reset review status across up to 5,000 detections after approval."""
+        safe_jid = _safe_id(job_id, "job_id")
+        if not await _approved(ctx, f"Bulk update {len(detection_ids)} detection(s) in job {safe_jid} to status={status!r}?"):
+            _record_declined("bulk_review_detections", safe_jid)
+            return {"status": "cancelled"}
+        return service.bulk_review_detections(
+            safe_jid, detection_ids, confirmed=True, status=status, excluded=excluded, notes=notes,
+        )
+
+    @server.tool()
+    def solarpv_get_missed_diagnostics_log(job_id: str) -> dict[str, Any]:
+        """Read structured root-cause missed-detection diagnostic entries for an inference run."""
+        return service.get_missed_diagnostics_log(job_id)
+
+    @server.tool()
+    def solarpv_get_vlm_training_status() -> dict[str, Any]:
+        """Read Stage-2 Qwen3-VL LoRA/QLoRA fine-tuning studio status and dataset readiness."""
+        return service.get_vlm_training_status()
 
     return server
 

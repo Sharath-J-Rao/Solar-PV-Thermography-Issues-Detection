@@ -1,12 +1,12 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
 chcp 65001 >nul
-title Build SolarPV Windows EXE v2.9.67.2
+title Build SolarPV Windows EXE v2.9.59
 for %%I in ("%~dp0.") do set "APP_ROOT=%%~fI"
 cd /d "%APP_ROOT%"
 
 echo ============================================================
-echo   SolarPV Thermography Detection App v2.9.67.2 - EXE Builder
+echo   HelioRise Detection App v2.9.59 - EXE Builder
 echo ============================================================
 echo.
 

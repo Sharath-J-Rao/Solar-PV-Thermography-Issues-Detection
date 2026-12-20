@@ -137,8 +137,107 @@ def _write_annotation_tiles_bounded(info, windows, tile_indices, image_root: Pat
             future.result()
 
 
-def render_overview_png(path: str, width: int, height: int, max_side: int) -> bytes:
-    """Render a bounded overview for either GeoTIFF/raster or ordinary image assets."""
+def auto_lift_crushed_dark_rgb(rgb: Any, valid_2d: Any | None = None) -> Any:
+    """Auto-stretch only genuinely crushed near-black thermal previews (92nd percentile < 42) while keeping normal rasters untouched."""
+    import numpy as np
+    arr = np.asarray(rgb, dtype=np.uint8)
+    if arr.ndim != 3 or arr.shape[2] < 3 or arr.size == 0:
+        return arr
+    h, w = arr.shape[:2]
+    if h < 16 or w < 16:
+        return arr
+    interior = np.ones((h, w), dtype=bool) if valid_2d is None else np.asarray(valid_2d, dtype=bool).copy()
+    zero_px = np.all(arr[:, :, :3] <= 1, axis=2)
+    edge = np.zeros((h, w), dtype=bool)
+    edge[0, :] = edge[-1, :] = edge[:, 0] = edge[:, -1] = True
+    if np.count_nonzero(edge & zero_px) >= 0.20 * np.count_nonzero(edge):
+        col = np.zeros((h, w), dtype=bool)
+        q = [tuple(int(x) for x in pt) for pt in np.argwhere(edge & zero_px)]
+        for rs, cs in q:
+            col[rs, cs] = True
+        qi = 0
+        while qi < len(q):
+            cr, cc = q[qi]
+            qi += 1
+            for nr, nc in ((cr - 1, cc), (cr + 1, cc), (cr, cc - 1), (cr, cc + 1)):
+                if 0 <= nr < h and 0 <= nc < w and not col[nr, nc] and zero_px[nr, nc]:
+                    col[nr, nc] = True
+                    q.append((nr, nc))
+        if np.count_nonzero(interior & ~col) >= 32:
+            interior &= ~col
+    if np.count_nonzero(interior) < 32:
+        return arr
+    luma = arr[:, :, :3].max(axis=2)[interior]
+    p1, p92, p995 = (float(v) for v in np.percentile(luma, (1.0, 92.0, 99.5)))
+    if p92 >= 42.0 or (p995 <= 1.0 and p92 <= 1.0):
+        return arr
+    work = arr[:, :, :3].astype(np.float32)
+    lo = max(0.0, p1 - 3.0) if p1 > 1.0 else 0.0
+    hi = max(p995, lo + 6.0)
+    stretched = np.clip((work - lo) / (hi - lo), 0.0, 1.0)
+    med = max(0.012, float(np.median(stretched[interior])))
+    if med < 0.26:
+        gamma = max(0.20, min(0.85, math.log(0.38) / math.log(med)))
+        stretched = np.power(stretched, gamma)
+    out = np.clip(np.round(stretched * 255.0), 0, 255).astype(np.uint8)
+    out[~interior] = 0
+    return out
+
+
+def enhance_display_rgb_uint8(rgb: Any, valid_2d: Any | None = None) -> Any:
+    """Stretch dark / low-contrast thermal uint8 previews & XYZ tiles while preserving NoData/collar black."""
+    import numpy as np
+    arr = np.asarray(rgb, dtype=np.uint8)
+    if arr.ndim != 3 or arr.shape[2] < 3 or arr.size == 0:
+        return arr
+    h, w = arr.shape[:2]
+    interior = np.ones((h, w), dtype=bool) if valid_2d is None else np.asarray(valid_2d, dtype=bool).copy()
+    if h >= 8 and w >= 8:
+        zero_px = np.all(arr[:, :, :3] <= 2, axis=2)
+        white_px = np.all(arr[:, :, :3] >= 253, axis=2)
+        edge = np.zeros((h, w), dtype=bool)
+        edge[0, :] = edge[-1, :] = edge[:, 0] = edge[:, -1] = True
+        for cand_m in (zero_px, white_px):
+            if np.count_nonzero(edge & cand_m) >= 0.20 * np.count_nonzero(edge):
+                col = np.zeros((h, w), dtype=bool)
+                q = [tuple(int(x) for x in pt) for pt in np.argwhere(edge & cand_m)]
+                for rs, cs in q:
+                    col[rs, cs] = True
+                qi = 0
+                while qi < len(q):
+                    cr, cc = q[qi]
+                    qi += 1
+                    for nr, nc in ((cr - 1, cc), (cr + 1, cc), (cr, cc - 1), (cr, cc + 1)):
+                        if 0 <= nr < h and 0 <= nc < w and not col[nr, nc] and cand_m[nr, nc]:
+                            col[nr, nc] = True
+                            q.append((nr, nc))
+                if np.count_nonzero(interior & ~col) >= 16:
+                    interior &= ~col
+    if np.count_nonzero(interior) < 8:
+        return arr
+    work = arr[:, :, :3].astype(np.float32)
+    samples = work[interior]
+    lo, hi = float(np.percentile(samples, 1.0)), float(np.percentile(samples, 99.5))
+    out = arr[:, :, :3].copy()
+    if hi > lo + 1e-3:
+        stretched = np.clip((work - lo) / (hi - lo), 0.0, 1.0)
+        med = float(np.median(stretched[interior]))
+        if 0.005 < med < 0.28:
+            gamma = max(0.45, min(0.85, math.log(0.42) / math.log(med)))
+            stretched = np.power(stretched, gamma)
+        out_u8 = np.clip(np.round(stretched * 255.0), 0, 255).astype(np.uint8)
+        out_u8[~interior] = 0
+        out = out_u8
+    try:
+        from .thermal_contrast import apply_thermal_contrast
+        out = apply_thermal_contrast(out, valid_mask=interior, method="clahe")
+    except Exception:
+        pass
+    return out
+
+
+def render_overview_png(path: str, width: int, height: int, max_side: int, *, enhance: bool = False) -> bytes:
+    """Render a bounded bilinear overview for either GeoTIFF/raster or ordinary image assets."""
     from PIL import Image
 
     scale = min(1.0, max_side / max(width, height))
@@ -151,9 +250,10 @@ def render_overview_png(path: str, width: int, height: int, max_side: int) -> by
         from .inference import raster_window_to_rgb, get_raster_display_profile, _apply_raster_display_scaling
 
         indexes, value_range, palette_values = get_raster_display_profile(source_path)
+        ov_resampling = Resampling.nearest if palette_values is not None else Resampling.bilinear
         with rasterio.open(source_path) as ds:
             data = ds.read(indexes=list(indexes), out_shape=(len(indexes), oh, ow),
-                           resampling=Resampling.nearest, masked=True)
+                           resampling=ov_resampling, masked=True)
             dataset_valid = ds.dataset_mask(out_shape=(oh, ow), resampling=Resampling.nearest) > 0
             values = np.asarray(data.data)
             if palette_values is None:
@@ -163,6 +263,9 @@ def render_overview_png(path: str, width: int, height: int, max_side: int) -> by
         rgb = raster_window_to_rgb(
             values, valid, value_range, palette_values, channel_first=True
         )
+        if palette_values is None:
+            eff_valid_2d = dataset_valid & np.any(valid, axis=0)
+            rgb = enhance_display_rgb_uint8(rgb, eff_valid_2d) if enhance else auto_lift_crushed_dark_rgb(rgb, eff_valid_2d)
         preview = Image.fromarray(rgb)
     else:
         with Image.open(source_path) as source:
@@ -175,6 +278,9 @@ def render_overview_png(path: str, width: int, height: int, max_side: int) -> by
             else:
                 source.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
                 preview = source.convert("RGB").copy()
+        if enhance:
+            import numpy as np
+            preview = Image.fromarray(enhance_display_rgb_uint8(np.asarray(preview)))
 
     buf = BytesIO()
     preview.save(buf, format="PNG", optimize=True)
@@ -443,7 +549,7 @@ def export_dataset(req: ExportRequest, taxonomy: dict[str, Any]) -> dict[str, An
         yaml_fields.append("review_annotation_id: " + json.dumps(req.review_annotation_id))
     yaml_extra = "\n".join(yaml_fields)
     (root / "data.yaml").write_text(
-        "# Generated by Solar PV Thermography Detection App annotation export.\n"
+        "# Generated by HelioRise — Solar PV Thermography Workstation annotation export.\n"
         + ("# This reviewer-derived source is training-only; it is excluded from validation.\n" if req.training_only else "")
         + f"path: {json.dumps(root.resolve().as_posix(), ensure_ascii=False)}\ntrain: images\nval: images\nnc: {len(mapping)}\nnames:\n{names_yaml}\n"
         + (yaml_extra + "\n" if yaml_extra else ""),
@@ -460,6 +566,7 @@ def export_dataset(req: ExportRequest, taxonomy: dict[str, Any]) -> dict[str, An
         "reviewed_missed_issues": bool(req.reviewed_missed_issues),
         "confirmed_positive_feedback": bool(req.confirmed_positive_feedback),
         "known_active_classes": requested_active,
+        "module_type": (req.module_type if req.module_type else None),
         "review_annotation_id": req.review_annotation_id,
         "classes_used": [{"class_id": int(cid), "class_name": by_id[cid]["name"],
                           "class_display_name": by_id[cid]["display_name"]} for cid in used],
@@ -583,11 +690,38 @@ def _review_export_count(root: Path) -> int:
         connection.close()
 
 
+def _resolve_review_export_mask_metadata(
+    module_type: str | None,
+    *,
+    consolidate_classes: bool = True,
+) -> tuple[str | None, list[str], list[str]]:
+    """Resolve training-safe module_type (`crystalline_silicon` | `thin_film` | `other` | None) and absent masks."""
+    raw = str(module_type or "").strip()
+    if not raw:
+        return None, [], []
+    try:
+        from .module_types import (
+            MODULE_TYPE_EXCLUDED_CLASS_NAMES,
+            normalize_module_type,
+            resolve_technology_class_consolidation,
+        )
+        norm_mt = normalize_module_type(raw, allow_mixed=False)
+    except ValueError:
+        return None, [], []
+    excl_m = sorted(MODULE_TYPE_EXCLUDED_CLASS_NAMES.get(norm_mt, frozenset()))
+    rem_abs: list[str] = []
+    if consolidate_classes and norm_mt in {"crystalline_silicon", "thin_film"}:
+        _target, rem_src = resolve_technology_class_consolidation(norm_mt)
+        rem_abs = sorted(set(rem_src) - set(excl_m))
+    return norm_mt, excl_m, rem_abs
+
+
 def export_reviewed_missed_issue(
     *, asset_path: str | Path, polygon: list[list[float]], class_id: int,
     class_index: int, output_root: str | Path, annotation_id: str,
     project_id: str, job_id: str, taxonomy: dict[str, Any] | None = None,
-    oversample_missed: bool = True,
+    oversample_missed: bool = True, module_type: str | None = None,
+    consolidate_classes: bool = True,
 ) -> dict[str, Any]:
     """Export one existing manual OBB through the normal annotation tile exporter.
 
@@ -605,7 +739,7 @@ def export_reviewed_missed_issue(
     if class_item is None:
         raise AnnotationError("The supplied class_id and model_index do not match the canonical 41-class taxonomy.")
     client_id = str(annotation_id)
-    if not re.fullmatch(r"man-[A-Za-z0-9._-]{8,72}", client_id):
+    if not re.fullmatch(r"(?:man|tp)-[A-Za-z0-9._-]{8,72}", client_id):
         raise AnnotationError("The annotation ID is not a valid existing manual Draw Box annotation ID.")
     source = Path(asset_path).expanduser().resolve(strict=True)
     info = _inspect(str(source))
@@ -640,6 +774,9 @@ def export_reviewed_missed_issue(
             existing = {}
         old_labels = existing.get("labels_source_px") or []
         old_active = sorted(int(value) for value in existing.get("known_active_classes") or [])
+        norm_mt_single, _excl_s, _rem_s = _resolve_review_export_mask_metadata(
+            module_type, consolidate_classes=consolidate_classes
+        )
         same_sample = (
             existing.get("review_annotation_id") == client_id
             and existing.get("asset_sha256") == info.sha256
@@ -649,6 +786,7 @@ def export_reviewed_missed_issue(
             and old_active == [int(class_index)]
             and existing.get("training_only") is True
             and bool(existing.get("reviewed_missed_issues")) == bool(oversample_missed)
+            and (norm_mt_single is None or existing.get("module_type") == norm_mt_single)
         )
         if same_sample:
             tile = next((item for item in existing.get("tiles", []) if int(item.get("labels", 0)) > 0), None)
@@ -675,11 +813,15 @@ def export_reviewed_missed_issue(
     if sample_parent.exists() and resolved_root in sample_parent.resolve().parents and not sample_parent.is_symlink():
         shutil.rmtree(sample_parent, ignore_errors=True)
 
+    norm_mt_req, _, _ = _resolve_review_export_mask_metadata(
+        module_type, consolidate_classes=consolidate_classes
+    )
     req = ExportRequest(
         asset_path=str(source), out_dir=str(sample_parent), tile_width=1024, tile_height=1024,
         overlap=0.20, labels=[LabelIn(class_id=int(class_id), points=points)],
         training_only=True, reviewed_missed_issues=bool(oversample_missed), confirmed_positive_feedback=(not bool(oversample_missed)),
-        known_active_classes=[int(class_index)], review_annotation_id=client_id,
+        known_active_classes=[int(class_index)], module_type=norm_mt_req,
+        consolidate_classes=bool(consolidate_classes), review_annotation_id=client_id,
         single_tile_per_label=True,
     )
     exported = export_dataset(req, document)
@@ -737,6 +879,8 @@ def export_reviewed_missed_issues_batch(
     overlap: float = 0.20,
     taxonomy: dict[str, Any] | None = None,
     oversample_missed: bool = True,
+    module_type: str | None = None,
+    consolidate_classes: bool = True,
 ) -> list[dict[str, Any]]:
     """Export many missed-issue OBBs from one asset using a single open reader & cached tile PNGs."""
     if not items:
@@ -777,6 +921,9 @@ def export_reviewed_missed_issues_batch(
     index_upserts: list[tuple[str, str, str, str | None, int, str]] = []
     crs_value = getattr(info, "crs_wkt", None) or info.crs
     created_utc = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    norm_mt_batch, excl_batch, rem_abs_batch = _resolve_review_export_mask_metadata(
+        module_type, consolidate_classes=consolidate_classes
+    )
 
     with _open_asset_window_reader(source, info) as (read_window, value_range):
         for entry in items:
@@ -813,6 +960,7 @@ def export_reviewed_missed_issues_batch(
                     and int(old_labels[0].get("class_id", -1)) == cls_id
                     and old_labels[0].get("points") == points
                     and old_active == [cls_idx]
+                    and (norm_mt_batch is None or existing_doc.get("module_type") == norm_mt_batch)
                 ):
                     tile_doc = next((t for t in existing_doc.get("tiles", []) if int(t.get("labels", 0)) > 0), None)
                     if tile_doc and Path(tile_doc.get("image_path", "")).is_file() and Path(tile_doc.get("label_path", "")).is_file():
@@ -897,16 +1045,23 @@ def export_reviewed_missed_issues_batch(
                 coords.append(f"{min(1.0, max(0.0, (y_pt - win.y_off) / win.tile_height)):.6f}")
             lbl_out.write_text(f"{cls_idx} " + " ".join(coords) + "\n", encoding="utf-8")
 
+            extra_yaml_lines = ""
+            if norm_mt_batch is not None:
+                extra_yaml_lines += f"module_type: {json.dumps(norm_mt_batch)}\n"
+                extra_yaml_lines += f"known_absent_classes: {json.dumps(excl_batch)}\n"
+                if rem_abs_batch and class_item["name"] not in rem_abs_batch:
+                    extra_yaml_lines += f"remapped_absent_classes: {json.dumps(rem_abs_batch)}\n"
             yaml_out = dataset_dir / "data.yaml"
             yaml_out.write_text(
-                "# Generated by Solar PV Thermography Detection App annotation export.\n"
+                "# Generated by HelioRise — Solar PV Thermography Workstation annotation export.\n"
                 "# This reviewer-derived source is training-only; it is excluded from validation.\n"
                 f"path: {json.dumps(dataset_dir.resolve().as_posix(), ensure_ascii=False)}\n"
                 f"train: images\nval: images\nnc: {len(mapping)}\nnames:\n{names_yaml}\n"
                 f"training_only: true\nreviewed_missed_issues: {'true' if is_missed_flag else 'false'}\n"
                 f"confirmed_positive_feedback: {'false' if is_missed_flag else 'true'}\n"
                 f"known_active_classes: [{cls_idx}]\n"
-                f"review_annotation_id: {json.dumps(client_id)}\n",
+                + extra_yaml_lines
+                + f"review_annotation_id: {json.dumps(client_id)}\n",
                 encoding="utf-8",
             )
             manifest_out = dataset_dir / "export_manifest.json"
@@ -925,7 +1080,7 @@ def export_reviewed_missed_issues_batch(
                 "taxonomy_name": document["name"], "taxonomy_schema_version": document["schema_version"],
                 "taxonomy_hash": document["hash"], "num_classes": len(mapping),
                 "training_only": True, "reviewed_missed_issues": is_missed_flag, "confirmed_positive_feedback": (not is_missed_flag),
-                "known_active_classes": [cls_idx], "review_annotation_id": client_id,
+                "known_active_classes": [cls_idx], "module_type": norm_mt_batch, "known_absent_classes": excl_batch, "remapped_absent_classes": (rem_abs_batch if (rem_abs_batch and class_item["name"] not in rem_abs_batch) else []), "review_annotation_id": client_id,
                 "classes_used": [{"class_id": cls_id, "class_name": class_item["name"], "class_display_name": class_item["display_name"]}],
                 "tiles": tiles_meta, "unassigned_labels": [],
                 "labels_source_px": [{"class_id": cls_id, "class_name": class_item["name"], "class_display_name": class_item["display_name"], "points": points}],
@@ -963,6 +1118,97 @@ def export_reviewed_missed_issues_batch(
     for rec in exported_records:
         rec["sample_count"] = total_samples
     return exported_records
+
+
+def sync_confirmed_positive_feedback_for_detection(
+    *,
+    store: Any,
+    app_home: str | Path,
+    job_id: str,
+    detection_id: str,
+    asset_path: str | Path | None = None,
+) -> dict[str, Any] | None:
+    """Export or update the latest confirmed model detection in `reviewed_confirmed_positives` (1.0x pool)."""
+    import hashlib
+    from .config import canonical_class_entries, canonical_class_taxonomy
+    from .missed_geojson_import import _training_tile_obb_for_polygon
+    from .module_types import consolidate_class_index_for_technology
+
+    det_str = str(detection_id or "").strip()
+    if not det_str or det_str.startswith("man-"):
+        return None
+    eff_job_id = str(job_id or "").strip()
+    ctx = store.get_detection_inference_context(det_str) if hasattr(store, "get_detection_inference_context") else None
+    if not eff_job_id and isinstance(ctx, dict):
+        eff_job_id = str(ctx.get("job_id") or "").strip()
+    if not eff_job_id:
+        return None
+    job = store.get_job_summary(eff_job_id)
+    if not isinstance(job, dict) or job.get("kind") != "inference" or not job.get("run_id"):
+        return None
+    project_id = str(job.get("project_id") or (ctx or {}).get("project_id") or "").strip()
+    run_id = str(job.get("run_id") or "").strip()
+    if not project_id or not run_id:
+        return None
+    rows = store.list_detections_by_ids(run_id, [det_str])
+    if not rows:
+        return None
+    row = rows[0]
+    if row.get("excluded") or str(row.get("review_status") or "") != "confirmed":
+        return None
+    raw_asset = str(asset_path or row.get("asset_path") or (ctx or {}).get("asset_path") or "").strip()
+    if not raw_asset:
+        return None
+    source = Path(raw_asset).expanduser().resolve(strict=True)
+    info = _inspect(str(source))
+    geom = row.get("geometry") if isinstance(row.get("geometry"), dict) else {}
+    poly = geom.get("polygon") or row.get("polygon") or []
+    if not isinstance(poly, list) or len(poly) != 4:
+        return None
+    pts = [[float(p[0]), float(p[1])] for p in poly]
+    train_pts = _training_tile_obb_for_polygon([(p[0], p[1]) for p in pts], int(info.width), int(info.height))
+    raw_cls_idx = int(row.get("model_index", row.get("class_index", 0)) or 0)
+    j_req_cfg = (job.get("request") or {}) if isinstance(job.get("request"), dict) else {}
+    j_res_cfg = (job.get("result") or {}) if isinstance(job.get("result"), dict) else {}
+    run_mod_type = str(j_req_cfg.get("module_type") or j_res_cfg.get("module_type") or "")
+    run_consolidate = bool(j_req_cfg.get("consolidate_technology_classes", True))
+    train_cls_idx = consolidate_class_index_for_technology(raw_cls_idx, run_mod_type, consolidate=run_consolidate)
+    entries_list = sorted(canonical_class_entries(), key=lambda item: int(item["model_index"]))
+    train_cls_item = next((item for item in entries_list if int(item["model_index"]) == train_cls_idx), None)
+    if train_cls_item is None:
+        return None
+    tp_hash = hashlib.sha256(f"{eff_job_id}|{source}|{det_str}".encode("utf-8")).hexdigest()[:16]
+    ann_id = f"tp-geo-{tp_hash}"
+    tp_root = Path(app_home).expanduser().resolve() / "reviewed_confirmed_positives" / project_id
+    taxonomy = canonical_class_taxonomy()
+    saved = export_reviewed_missed_issue(
+        asset_path=source,
+        polygon=train_pts,
+        class_id=int(train_cls_item["class_id"]),
+        class_index=int(train_cls_idx),
+        output_root=tp_root,
+        annotation_id=ann_id,
+        project_id=project_id,
+        job_id=eff_job_id,
+        taxonomy=taxonomy,
+        oversample_missed=False,
+        module_type=run_mod_type,
+        consolidate_classes=run_consolidate,
+    )
+    store.register_dataset(
+        project_id,
+        "Reviewed Confirmed Positives",
+        tp_root,
+        taxonomy_profile=taxonomy["name"],
+        summary={
+            "kind": "reviewed_confirmed_positives",
+            "training_only": True,
+            "class_count": 41,
+            "sample_count": saved["sample_count"],
+            "taxonomy_hash": taxonomy["hash"],
+        },
+    )
+    return saved
 
 
 def remove_confirmed_positive_feedback_for_detection(
@@ -1197,7 +1443,7 @@ def export_folder_dataset(req: FolderExportRequest, taxonomy: dict[str, Any]) ->
     ]
     names_yaml = "\n".join(f"  {m['model_index']}: {json.dumps(m['name'], ensure_ascii=False)}" for m in mapping)
     (out_root / "data.yaml").write_text(
-        "# Generated by Solar PV Thermography Detection App folder annotation export.\n"
+        "# Generated by HelioRise — Solar PV Thermography Workstation folder annotation export.\n"
         f"path: {json.dumps(out_root.resolve().as_posix(), ensure_ascii=False)}\ntrain: images\nval: images\nnc: {len(mapping)}\nnames:\n{names_yaml}\n",
         encoding="utf-8",
     )
@@ -1270,11 +1516,15 @@ def build_router(*, allowed_root: str | Path | None = None) -> "APIRouter":
         return Response(content=png, media_type="image/png", headers={"Cache-Control": "private, max-age=3600"})
 
     @router.get("/overview", response_model=None)
-    def overview(path: str = Query(..., min_length=1), max_side: int = Query(768, ge=128, le=2048)) -> Any:
+    def overview(
+        path: str = Query(..., min_length=1),
+        max_side: int = Query(768, ge=128, le=4096),
+        enhance: bool = Query(False),
+    ) -> Any:
         try:
             safe_path = _constrain_annotation_path(path, allowed_root=boundary, must_exist=True, label="Annotation asset")
             info = _inspect(safe_path)
-            png = render_overview_png(info.path, info.width, info.height, max_side)
+            png = render_overview_png(info.path, info.width, info.height, max_side, enhance=bool(enhance))
         except PathBoundaryError as exc:
             raise fail(exc, 403) from exc
         except Exception as exc:

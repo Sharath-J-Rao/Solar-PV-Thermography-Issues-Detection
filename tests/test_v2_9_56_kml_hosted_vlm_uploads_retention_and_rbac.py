@@ -19,7 +19,7 @@ def test_kml_export_core_route_plugin_and_ui_wiring(tmp_path: Path) -> None:
     from thermoai.schemas import GeoJSONExportRequest
     from thermoai.store import SQLiteStore
 
-    assert __version__ == "2.9.67.2"
+    assert __version__ == "2.9.67.22"
     root = Path(__file__).resolve().parents[1]
     html = (root / "thermoai/web/index.html").read_text(encoding="utf-8")
     assert 'onclick="exportKML()"' in html

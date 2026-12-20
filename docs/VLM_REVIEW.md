@@ -24,7 +24,7 @@ The library has bounded storage: a project can contain at most 100 patterns and 
 
 The VLM can stage a batch reclassification proposal after comparing candidate detections. A proposed change includes the detection ID, the expected source class and the proposed canonical target class. Before execution the API verifies that the detection is still active and its class has not changed since analysis. The operator must approve the action. Stale, duplicate, excluded or retired detections are not changed.
 
-Saving a reusable pattern also requires its own approval. Read-only analysis may inspect and summarize detections, but it cannot mutate a project. MCP Co-Pilot uses the same approval boundary.
+Saving a reusable pattern also requires its own approval. Read-only analysis may inspect and summarize detections, but it cannot mutate a project. MCP AI Advisor uses the same approval boundary.
 
 ## Configuration and privacy
 

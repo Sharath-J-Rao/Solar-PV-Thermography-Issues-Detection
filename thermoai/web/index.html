@@ -11,7 +11,7 @@
     <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32' fill='none'%3E%3Crect x='1.25' y='1.25' width='29.5' height='29.5' rx='7.5' fill='%23091220' stroke='%2322d3ee' stroke-width='1.8'/%3E%3Crect x='7.5' y='18' width='4.2' height='6.2' rx='1.2' fill='%230284c7'/%3E%3Crect x='13.9' y='13.5' width='4.2' height='10.7' rx='1.2' fill='%2338bdf8'/%3E%3Crect x='20.3' y='9' width='4.2' height='15.2' rx='1.2' fill='%23f59e0b'/%3E%3Cpath d='M22.4 4.2L23.05 5.95L24.8 6.6L23.05 7.25L22.4 9L21.75 7.25L20 6.6L21.75 5.95L22.4 4.2Z' fill='%23fef08a'/%3E%3C/svg%3E">
     <link rel="preconnect" href="https://fonts.googleapis.com/">
     <link rel="preconnect" href="https://fonts.gstatic.com/" crossorigin="">
-    <script id="solarpv-runtime-config">window.__SOLARPV_CONFIG__ = {"aiCopilotEnabled": true, "appVersion": "2.9.67.2"};</script>
+    <script id="solarpv-runtime-config">window.__SOLARPV_CONFIG__ = {"aiCopilotEnabled": true, "appVersion": "2.9.67.22"};</script>
     <script>
       try {
         var raw = localStorage.getItem('tpai.theme');
@@ -13089,9 +13089,9 @@ var ZoomOut = createLucideIcon("zoom-out", [
 // src/lib/api.ts
 var import_client = require_client();
 var STORAGE_PREFIX = "tpai.";
-var RUNTIME_CFG = (typeof window !== "undefined" && window.__SOLARPV_CONFIG__) ? window.__SOLARPV_CONFIG__ : { aiCopilotEnabled: true, appVersion: "2.9.67.2" };
+var RUNTIME_CFG = (typeof window !== "undefined" && window.__SOLARPV_CONFIG__) ? window.__SOLARPV_CONFIG__ : { aiCopilotEnabled: true, appVersion: "2.9.67.22" };
 var AI_COPILOT_ENABLED = RUNTIME_CFG.aiCopilotEnabled !== false;
-var APP_VERSION_LABEL = `v${RUNTIME_CFG.appVersion || "2.9.67.2"}`;
+var APP_VERSION_LABEL = `v${RUNTIME_CFG.appVersion || "2.9.67.22"}`;
 var UI_STATE_CACHE = {};
 var _uiStateTimer = null;
 
@@ -13194,7 +13194,7 @@ async function api(path, opts = {}) {
 	if (token && !headers.has("Authorization")) headers.set("Authorization", `Bearer ${token}`);
 	let res;
 	try { res = await fetch(path, { ...opts, headers }); } catch {
-		throw new ApiError("Local backend unreachable. Start the SolarPV API server to run live operations.", 0);
+		throw new ApiError("Local backend unreachable. Start the HelioRise API server to run live operations.", 0);
 	}
 	if (res.status === 401) throw new ApiError("Authentication required. Provide a valid hosted Bearer token.", 401);
 	const contentType = res.headers.get("content-type") || "";
@@ -13235,7 +13235,7 @@ async function downloadUrl(path, fallbackFilename, postOpts = null) {
 	if (token && !headers.has("Authorization")) headers.set("Authorization", `Bearer ${token}`);
 	let res;
 	try { res = await fetch(path, { ...(postOpts || {}), headers }); } catch {
-		throw new ApiError("Local backend unreachable. Start the SolarPV API server to download files.", 0);
+		throw new ApiError("Local backend unreachable. Start the HelioRise API server to download files.", 0);
 	}
 	if (res.status === 401) throw new ApiError("Authentication required. Provide a valid hosted Bearer token.", 401);
 	if (!res.ok) {
@@ -13509,6 +13509,27 @@ function hasSuspiciousUncalibratedNegativeTemp(tMax, tMin) {
 	return mx < -35 || mn < -45 || mx > 350;
 }
 
+function mapMarkersAndPathsToRawImages(markers = [], nearPaths = []) {
+	if (Array.isArray(markers) && markers.length > 0) {
+		return markers.map((m, idx) => ({
+			slot: idx + 1,
+			path: m.image_path || nearPaths[idx] || "",
+			filename: m.image_name || (m.image_path ? String(m.image_path).split(/[\\/]/).pop() : `Raw ${idx + 1}`),
+			marker_px: Array.isArray(m.marker_px) ? m.marker_px : void 0,
+			polygon_px: Array.isArray(m.polygon_px) ? m.polygon_px : void 0,
+			image_size: Array.isArray(m.image_size) ? m.image_size : void 0,
+			inside_frame: m.inside_frame !== false
+		})).filter((item) => item.path);
+	}
+	if (Array.isArray(nearPaths) && nearPaths.length > 0) {
+		return nearPaths.map((p, idx) => ({
+			slot: idx + 1,
+			path: p,
+			filename: String(p).split(/[\\/]/).pop() || `Raw ${idx + 1}`
+		})).filter((item) => item.path);
+	}
+	return [];
+}
 function normalizeDetectionRecord(raw, classes = []) {
 	if (!raw || typeof raw !== "object") return null;
 	const geom = raw.geometry && typeof raw.geometry === "object" ? raw.geometry : null;
@@ -13526,13 +13547,7 @@ function normalizeDetectionRecord(raw, classes = []) {
 	const uncal = hasSuspiciousUncalibratedNegativeTemp(rawTMax, rawTMin);
 	const nearPaths = Array.isArray(raw.nearest_raw_images) ? raw.nearest_raw_images : Array.isArray(meas.nearest_raw_images) ? meas.nearest_raw_images : [];
 	const markers = Array.isArray(raw.raw_image_markers) ? raw.raw_image_markers : Array.isArray(meas.raw_image_markers) ? meas.raw_image_markers : [];
-	const rawImages = Array.isArray(raw.raw_images) && raw.raw_images.length ? raw.raw_images : (
-		markers.length ? markers.map((m, idx) => ({
-			slot: idx + 1,
-			path: m.image_path || nearPaths[idx] || "",
-			filename: m.image_name || (m.image_path ? String(m.image_path).split(/[\\/]/).pop() : `Raw ${idx + 1}`)
-		})) : nearPaths.map((p, idx) => ({ slot: idx + 1, path: p, filename: String(p).split(/[\\/]/).pop() || `Raw ${idx + 1}` }))
-	);
+	const rawImages = Array.isArray(raw.raw_images) && raw.raw_images.length ? raw.raw_images : mapMarkersAndPathsToRawImages(markers, nearPaths);
 	return {
 		id: idStr,
 		asset_id: raw.asset_id || void 0,
@@ -13550,6 +13565,8 @@ function normalizeDetectionRecord(raw, classes = []) {
 		max_temp: (!uncal && rawTMax !== null && rawTMax !== void 0) ? Number(Number(rawTMax).toFixed(2)) : null,
 		min_temp: (!uncal && rawTMin !== null && rawTMin !== void 0) ? Number(Number(rawTMin).toFixed(2)) : null,
 		delta_t: (!uncal && rawDelta !== null && rawDelta !== void 0) ? Number(Number(rawDelta).toFixed(2)) : null,
+		persisted: raw.persisted !== false,
+		unsavedGeometry: Boolean(raw.unsavedGeometry),
 		missed_diagnosis: raw.missed_diagnosis || meas.missed_diagnosis || null,
 		raw_image_check: raw.raw_image_check || meas.raw_image_check || null,
 		raw_images: rawImages
@@ -13819,7 +13836,7 @@ function ProtectedImg({ src, alt = "", className = "", style, draggable = false,
 		return () => { cancelled = true; ctrl.abort(); if (objUrl) URL.revokeObjectURL(objUrl); };
 	}, [src]);
 	if (!blobUrl) return null;
-	return import_jsx_runtime.jsx(ProtectedImg, {
+	return import_jsx_runtime.jsx("img", {
 		src: blobUrl,
 		alt,
 		className,
@@ -14265,7 +14282,7 @@ function Kbd({ children }) {
 	});
 }
 // src/components/AiVlmSidebar.tsx
-function AiVlmSidebar({ open, onClose, activeTab, onNavigate, selectedBox, activeJobId, pastedAttachment, onClearPastedAttachment, notify }) {
+function AiVlmSidebar({ open, onClose, activeTab, onNavigate, selectedBox, activeJobId, datasetParent, pastedAttachment, onClearPastedAttachment, onReloadActiveJob, notify }) {
 	const [vlmAtts, setVlmAtts] = import_react.useState([]);
 	const vlmFileRef = import_react.useRef(null);
 	import_react.useEffect(() => {
@@ -14307,6 +14324,49 @@ function AiVlmSidebar({ open, onClose, activeTab, onNavigate, selectedBox, activ
 			setTesting(false);
 		}
 	}
+	async function handleSidebarAction(channel, msgId, action, approve) {
+		const tok = action.token || action.id || "";
+		if (!tok) return;
+		const convId = ensureUuid(channel === "vlm" ? "vlm.sidebarConvId" : "copilot.sidebarConvId");
+		const url = channel === "vlm"
+			? (approve ? "/api/v1/vlm/actions/execute" : "/api/v1/vlm/actions/decline")
+			: (approve ? "/api/v1/train/ai/actions/execute" : "/api/v1/train/ai/actions/decline");
+		try {
+			await post(url, approve ? { action_token: tok, conversation_id: convId, confirmed: true } : { action_token: tok, conversation_id: convId });
+			const upd = (prev) => prev.map((m) => m.id === msgId && Array.isArray(m.pending) ? {
+				...m,
+				pending: m.pending.map((pa) => (pa.token || pa.id) === tok ? { ...pa, status: approve ? "executed" : "declined" } : pa)
+			} : m);
+			if (channel === "vlm") {
+				setVlmMsgs(upd);
+				if (approve && onReloadActiveJob) await onReloadActiveJob();
+			} else {
+				setCopilotMsgs(upd);
+			}
+			notify(approve ? "Action approved and applied." : "Action declined.", approve ? "ok" : "info");
+		} catch (err) {
+			notify(err instanceof Error ? err.message : "Action failed.", "err");
+		}
+	}
+	function renderSidebarPendingCards(channel, msg) {
+		if (!Array.isArray(msg.pending) || msg.pending.length === 0) return null;
+		return msg.pending.map((pa, idx) => import_jsx_runtime.jsxs("div", {
+			className: "mt-2 rounded border border-amber-500/40 bg-amber-500/10 p-2 space-y-1.5",
+			children: [
+				import_jsx_runtime.jsx("div", { className: "font-semibold text-[11px] text-[var(--text-primary)]", children: pa.title || pa.tool || "Approval required" }),
+				pa.summary && import_jsx_runtime.jsx("div", { className: "text-[11px] text-[var(--text-secondary)]", children: pa.summary }),
+				pa.status && pa.status !== "pending"
+					? import_jsx_runtime.jsx("span", { className: "font-mono text-[10px] uppercase text-[var(--text-muted)]", children: pa.status })
+					: import_jsx_runtime.jsxs("div", {
+						className: "flex gap-1.5 pt-0.5",
+						children: [
+							import_jsx_runtime.jsx(Button, { variant: "primary", size: "xs", onClick: () => void handleSidebarAction(channel, msg.id, pa, true), children: "Approve" }),
+							import_jsx_runtime.jsx(Button, { variant: "outline", size: "xs", onClick: () => void handleSidebarAction(channel, msg.id, pa, false), children: "Decline" })
+						]
+					})
+			]
+		}, pa.token || pa.id || idx));
+	}
 	async function sendCopilot() {
 		const text = copilotInput.trim();
 		if (!text || copilotBusy) return;
@@ -14328,20 +14388,23 @@ function AiVlmSidebar({ open, onClose, activeTab, onNavigate, selectedBox, activ
 				attachment_ids: [],
 				ui_context: {
 					tab: activeTab,
-					job_id: activeJobId || void 0
+					job_id: activeJobId || void 0,
+					dataset_parent: (datasetParent || "").trim() || void 0
 				}
 			});
+			const rawActs = Array.isArray(res?.pending_actions) ? res.pending_actions : (res?.pending_action ? [res.pending_action] : []);
 			setCopilotMsgs((prev) => [...prev, {
 				id: `a-${Date.now()}`,
 				role: "assistant",
 				content: res?.reply || res?.message || "Request processed.",
+				pending: rawActs,
 				timestamp: (/* @__PURE__ */ new Date()).toLocaleTimeString()
 			}]);
 		} catch (err) {
 			setCopilotMsgs((prev) => [...prev, {
 				id: `e-${Date.now()}`,
 				role: "system",
-				content: err instanceof Error ? err.message : "Co-Pilot backend unavailable.",
+				content: err instanceof Error ? err.message : "AI Advisor backend unavailable.",
 				timestamp: (/* @__PURE__ */ new Date()).toLocaleTimeString()
 			}]);
 		} finally {
@@ -14350,31 +14413,36 @@ function AiVlmSidebar({ open, onClose, activeTab, onNavigate, selectedBox, activ
 	}
 	async function sendVlm(customPrompt) {
 		const text = (customPrompt ?? vlmInput).trim();
-		if (!text || vlmBusy) return;
+		const sentAttIds = vlmAtts.map((a) => a.id).filter(Boolean);
+		if ((!text && sentAttIds.length === 0) || vlmBusy) return;
 		if (!customPrompt) setVlmInput("");
+		if (sentAttIds.length > 0) setVlmAtts([]);
 		setVlmMsgs((prev) => [...prev, {
 			id: `u-${Date.now()}`,
 			role: "user",
-			content: text,
+			content: text || `(Attached ${sentAttIds.length} thermal image(s))`,
 			timestamp: (/* @__PURE__ */ new Date()).toLocaleTimeString()
 		}]);
 		setVlmBusy(true);
 		try {
 			const res = await post("/api/v1/vlm/chat", {
 				conversation_id: ensureUuid("vlm.sidebarConvId"),
-				message: text,
+				message: text || "Inspect attached thermal image(s) for PV defects.",
 				job_id: activeJobId || null,
 				focused_detection_id: selectedBox?.id || null,
 				mode: "review",
 				image_data_urls: [],
 				attachment_ids: sentAttIds
 			});
+			const rawVlmActs = Array.isArray(res?.pending_actions) ? res.pending_actions : [];
 			setVlmMsgs((prev) => [...prev, {
 				id: `a-${Date.now()}`,
 				role: "assistant",
 				content: res?.reply || res?.message || "Audit completed.",
+				pending: rawVlmActs,
 				timestamp: (/* @__PURE__ */ new Date()).toLocaleTimeString()
 			}]);
+			if (res?.auto_applied_count > 0 && onReloadActiveJob) await onReloadActiveJob();
 		} catch (err) {
 			setVlmMsgs((prev) => [...prev, {
 				id: `e-${Date.now()}`,
@@ -14435,7 +14503,7 @@ function AiVlmSidebar({ open, onClose, activeTab, onNavigate, selectedBox, activ
 	];
 	const scopedToReview = activeTab === "review" || activeTab === "detect" || activeTab === "annotate";
 	return /* @__PURE__ */ import_jsx_runtime.jsxs("aside", {
-		"aria-label": "Interactive AI Co-Pilot and VLM Sidebar",
+		"aria-label": "Interactive AI Advisor and VLM Sidebar",
 		className: "flex h-full w-[340px] max-w-[92vw] shrink-0 flex-col border-l border-[var(--border-hairline)] bg-[var(--surface-primary)]",
 		children: [
 			/* @__PURE__ */ import_jsx_runtime.jsxs("div", {
@@ -14451,7 +14519,7 @@ function AiVlmSidebar({ open, onClose, activeTab, onNavigate, selectedBox, activ
 							"aria-selected": mode === "copilot",
 							onClick: () => setMode("copilot"),
 							className: `rounded px-2 py-1 text-[11px] font-semibold transition-colors cursor-pointer ${mode === "copilot" ? "bg-cyan-600 dark:bg-cyan-500 text-white dark:text-slate-950" : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"}`,
-							children: "AI Co-Pilot"
+							children: "AI Advisor"
 						}), /* @__PURE__ */ import_jsx_runtime.jsx("button", {
 							type: "button",
 							role: "tab",
@@ -14527,7 +14595,7 @@ function AiVlmSidebar({ open, onClose, activeTab, onNavigate, selectedBox, activ
 							/* @__PURE__ */ import_jsx_runtime.jsx(Button, {
 								variant: "ghost",
 								size: "xs",
-								title: "Download full VLM / Co-Pilot transcript & JSON decisions",
+								title: "Download full VLM / AI Advisor transcript & JSON decisions",
 								onClick: () => downloadText(`${mode}_transcript_${Date.now()}.json`, JSON.stringify(mode === "vlm" ? vlmMsgs : copilotMsgs, null, 2), "application/json"),
 								children: "Export Log"
 							}),
@@ -14568,9 +14636,9 @@ function AiVlmSidebar({ open, onClose, activeTab, onNavigate, selectedBox, activ
 				className: "flex min-h-0 flex-1 flex-col",
 				children: [/* @__PURE__ */ import_jsx_runtime.jsx("div", {
 					className: "flex-1 space-y-2.5 overflow-y-auto bg-[var(--canvas-stage)] p-3",
-					children: copilotMsgs.map((m) => /* @__PURE__ */ import_jsx_runtime.jsx("div", {
+					children: copilotMsgs.map((m) => /* @__PURE__ */ import_jsx_runtime.jsxs("div", {
 						className: `max-w-[90%] rounded-lg border px-3 py-2 text-xs leading-relaxed whitespace-pre-wrap ${m.role === "user" ? "ml-auto border-cyan-500/40 bg-cyan-500/15 text-[var(--text-primary)]" : m.role === "system" ? "border-red-500/40 bg-red-500/10 text-red-400" : "border-[var(--border-hairline)] bg-[var(--surface-primary)] text-[var(--text-secondary)]"}`,
-						children: m.content
+						children: [m.content, renderSidebarPendingCards("copilot", m)]
 					}, m.id))
 				}), /* @__PURE__ */ import_jsx_runtime.jsxs("div", {
 					className: "space-y-2 border-t border-[var(--border-hairline)] p-2.5",
@@ -14587,7 +14655,7 @@ function AiVlmSidebar({ open, onClose, activeTab, onNavigate, selectedBox, activ
 									sendCopilot();
 								}
 							},
-							placeholder: "Ask AI Co-Pilot about this page…",
+							placeholder: "Ask AI Advisor about this page…",
 							className: "text-xs"
 						}), /* @__PURE__ */ import_jsx_runtime.jsx(Button, {
 							variant: "primary",
@@ -14659,16 +14727,58 @@ function AiVlmSidebar({ open, onClose, activeTab, onNavigate, selectedBox, activ
 					}),
 					/* @__PURE__ */ import_jsx_runtime.jsx("div", {
 						className: "flex-1 space-y-2.5 overflow-y-auto bg-[var(--canvas-stage)] p-3",
-						children: vlmMsgs.map((m) => /* @__PURE__ */ import_jsx_runtime.jsx("div", {
+						children: vlmMsgs.map((m) => /* @__PURE__ */ import_jsx_runtime.jsxs("div", {
 							className: `max-w-[90%] rounded-lg border px-3 py-2 text-xs leading-relaxed whitespace-pre-wrap ${m.role === "user" ? "ml-auto border-cyan-500/40 bg-cyan-500/15 text-[var(--text-primary)]" : m.role === "system" ? "border-red-500/40 bg-red-500/10 text-red-400" : "border-[var(--border-hairline)] bg-[var(--surface-primary)] text-[var(--text-secondary)]"}`,
-							children: m.content
+							children: [m.content, renderSidebarPendingCards("vlm", m)]
 						}, m.id))
 					}),
 					/* @__PURE__ */ import_jsx_runtime.jsxs("div", {
 						className: "space-y-2 border-t border-[var(--border-hairline)] p-2.5",
-						children: [/* @__PURE__ */ import_jsx_runtime.jsxs("div", {
-							className: "flex items-end gap-2",
-							children: [/* @__PURE__ */ import_jsx_runtime.jsx(Textarea, {
+						children: [
+							import_jsx_runtime.jsx("input", {
+								ref: vlmFileRef,
+								type: "file",
+								accept: ".jpg,.jpeg,.png,.bmp,.webp,.tif,.tiff",
+								className: "hidden",
+								onChange: async (e) => {
+									const f = e.target.files?.[0];
+									e.target.value = "";
+									if (!f) return;
+									try {
+										const up = await uploadChatAttachment(f, "vlm");
+										if (up?.attachment_id) setVlmAtts((prev) => [...prev, { id: up.attachment_id, name: f.name }]);
+									} catch (err) {
+										notify(err instanceof Error ? err.message : "Image upload failed.", "warn");
+									}
+								}
+							}),
+							vlmAtts.length > 0 && import_jsx_runtime.jsx("div", {
+								className: "flex flex-wrap gap-1",
+								children: vlmAtts.map((a) => import_jsx_runtime.jsxs("span", {
+									className: "inline-flex items-center gap-1 rounded border border-cyan-500/40 bg-cyan-500/10 px-1.5 py-0.5 font-mono text-[10px] text-cyan-300",
+									children: [
+										a.name,
+										import_jsx_runtime.jsx("button", {
+											type: "button",
+											onClick: () => setVlmAtts((prev) => prev.filter((x) => x.id !== a.id)),
+											className: "cursor-pointer",
+											children: "×"
+										})
+									]
+								}, a.id))
+							}),
+							/* @__PURE__ */ import_jsx_runtime.jsxs("div", {
+							className: "flex items-end gap-1.5",
+							children: [
+								import_jsx_runtime.jsx(Button, {
+									variant: "outline",
+									size: "icon",
+									className: "h-8 w-8 shrink-0",
+									title: "Attach thermal image (or Ctrl+V paste)",
+									onClick: () => vlmFileRef.current?.click(),
+									children: import_jsx_runtime.jsx(Upload, { className: "h-3.5 w-3.5" })
+								}),
+								/* @__PURE__ */ import_jsx_runtime.jsx(Textarea, {
 								rows: 2,
 								maxLength: 1500,
 								value: vlmInput,
@@ -14929,7 +15039,7 @@ function HostedAuthModal({ open, currentToken, onClose, onSave, notify }) {
 		try {
 			onSave(trimmed);
 			await api("/api/v1/auth/me", { headers: { Authorization: `Bearer ${trimmed}` } });
-			notify("Connected to hosted SolarPV server.", "ok");
+			notify("Connected to hosted HelioRise server.", "ok");
 			onClose();
 		} catch (err) {
 			setError(err instanceof Error ? err.message : "Unable to verify token.");
@@ -14942,7 +15052,7 @@ function HostedAuthModal({ open, currentToken, onClose, onSave, notify }) {
 		onClose,
 		title: /* @__PURE__ */ import_jsx_runtime.jsxs("span", {
 			className: "inline-flex items-center gap-2",
-			children: [/* @__PURE__ */ import_jsx_runtime.jsx(Lock, { className: "h-4 w-4 text-[var(--accent)]" }), "Connect to hosted SolarPV"]
+			children: [/* @__PURE__ */ import_jsx_runtime.jsx(Lock, { className: "h-4 w-4 text-[var(--accent)]" }), "Connect to hosted HelioRise"]
 		}),
 		maxWidth: "max-w-md",
 		footer: /* @__PURE__ */ import_jsx_runtime.jsxs(import_jsx_runtime.Fragment, { children: [
@@ -14977,7 +15087,7 @@ function HostedAuthModal({ open, currentToken, onClose, onSave, notify }) {
 			children: [
 				/* @__PURE__ */ import_jsx_runtime.jsx("p", {
 					className: "text-xs leading-relaxed text-[var(--text-muted)]",
-					children: "This SolarPV server requires its deployment access token. It is kept locally in your browser and is never sent to AI providers."
+					children: "This HelioRise server requires its deployment access token. It is kept locally in your browser and is never sent to AI providers."
 				}),
 				/* @__PURE__ */ import_jsx_runtime.jsx(Field, {
 					label: "Bearer token",
@@ -15251,6 +15361,17 @@ function RawImageModal({ open, onClose, image, images, index = 0, onIndexChange,
 								className: "block max-h-[62vh] max-w-full object-contain",
 								onNaturalSize: (w, hPx) => setNatSize([w, hPx])
 							}),
+							!activeImg?.alreadyMarked && !localSrc && Array.isArray(activeImg?.polygon_px) && activeImg.polygon_px.length >= 3 && h("svg", {
+								viewBox: `0 0 ${imgW} ${imgH}`,
+								className: "pointer-events-none absolute inset-0 h-full w-full",
+								shapeRendering: "geometricPrecision",
+								children: h("polygon", {
+									points: activeImg.polygon_px.map(([px, py]) => `${px},${py}`).join(" "),
+									fill: "rgba(34,211,238,0.12)",
+									stroke: "#22d3ee",
+									strokeWidth: Math.max(1.5, Math.min(imgW, imgH) * 0.004)
+								})
+							}),
 							pinCoords && h(GpsPinSvgOverlay, { x: pinCoords[0], y: pinCoords[1], imgW, imgH })
 						]
 					}) : h("p", { className: "py-16 text-xs text-[var(--text-muted)]", children: "No thermal frame loaded." })
@@ -15284,122 +15405,250 @@ function RawImageModal({ open, onClose, image, images, index = 0, onIndexChange,
 		})
 	});
 }
-function NativeTileModal({ open, onClose, assetPath, detections, jobId }) {
+function useNativeXyzTiles({ enabled, runId, assetPath, zoom, pan, stageBox, padding = 20, fallbackW = 2048, fallbackH = 2048 }) {
+	const [tileInfo, setTileInfo] = import_react.useState(null);
+	import_react.useEffect(() => {
+		if (!enabled || !runId || !assetPath) { setTileInfo(null); return; }
+		let cancelled = false;
+		api(`/api/v1/runs/${encodeURIComponent(runId)}/tiles/info?${qs({ asset_path: assetPath })}`)
+			.then((info) => { if (!cancelled && info?.asset_id) setTileInfo(info); })
+			.catch(() => { if (!cancelled) setTileInfo(null); });
+		return () => { cancelled = true; };
+	}, [enabled, runId, assetPath]);
+
+	return import_react.useMemo(() => {
+		const effW = Math.max(1, Number(tileInfo?.width) || Number(fallbackW) || 1024);
+		const effH = Math.max(1, Number(tileInfo?.height) || Number(fallbackH) || 1024);
+		const effScale = Math.min(Math.max(200, (stageBox[0] || 1100) - padding) / effW, Math.max(200, (stageBox[1] || 780) - padding) / effH);
+		const effDispW = Math.max(200, Math.round(effW * effScale));
+		const effDispH = Math.max(200, Math.round(effH * effScale));
+		if (!tileInfo || !tileInfo.asset_id || zoom <= 1.15) {
+			return { tileInfo, tileZoom: null, tiles: [], effW, effH, effScale, effDispW, effDispH };
+		}
+		const effPx = effScale * zoom;
+		const maxZ = Math.max(0, Number(tileInfo.max_zoom) || 0);
+		const z = Math.max(0, Math.min(maxZ, Math.ceil(maxZ + Math.log2(Math.max(1e-6, effPx)))));
+		const tileSpan = 256 * Math.pow(2, maxZ - z);
+		const vw = Math.max(256, stageBox[0] || 1100);
+		const vh = Math.max(256, stageBox[1] || 780);
+		const lx0 = (-vw / 2 - pan[0]) / zoom + effDispW / 2;
+		const ly0 = (-vh / 2 - pan[1]) / zoom + effDispH / 2;
+		const lx1 = (vw / 2 - pan[0]) / zoom + effDispW / 2;
+		const ly1 = (vh / 2 - pan[1]) / zoom + effDispH / 2;
+		const rx0 = Math.max(0, (Math.min(lx0, lx1) / Math.max(1, effDispW)) * effW);
+		const ry0 = Math.max(0, (Math.min(ly0, ly1) / Math.max(1, effDispH)) * effH);
+		const rx1 = Math.min(effW, (Math.max(lx0, lx1) / Math.max(1, effDispW)) * effW);
+		const ry1 = Math.min(effH, (Math.max(ly0, ly1) / Math.max(1, effDispH)) * effH);
+		if (rx1 <= rx0 || ry1 <= ry0) {
+			return { tileInfo, tileZoom: z, tiles: [], effW, effH, effScale, effDispW, effDispH };
+		}
+		const maxTx = Math.max(0, Math.ceil(effW / tileSpan) - 1);
+		const maxTy = Math.max(0, Math.ceil(effH / tileSpan) - 1);
+		const x0 = Math.max(0, Math.min(maxTx, Math.floor(rx0 / tileSpan)));
+		const y0 = Math.max(0, Math.min(maxTy, Math.floor(ry0 / tileSpan)));
+		const x1 = Math.max(x0, Math.min(maxTx, Math.floor((rx1 - 1e-3) / tileSpan)));
+		const y1 = Math.max(y0, Math.min(maxTy, Math.floor((ry1 - 1e-3) / tileSpan)));
+		const list = [];
+		for (let ty = y0; ty <= y1 && list.length < 64; ty++) {
+			for (let tx = x0; tx <= x1 && list.length < 64; tx++) {
+				list.push({
+					key: `${z}-${tx}-${ty}`,
+					z,
+					x: tx,
+					y: ty,
+					leftPct: ((tx * tileSpan) / effW) * 100,
+					topPct: ((ty * tileSpan) / effH) * 100,
+					widthPct: (tileSpan / effW) * 100,
+					heightPct: (tileSpan / effH) * 100
+				});
+			}
+		}
+		return { tileInfo, tileZoom: z, tiles: list, effW, effH, effScale, effDispW, effDispH };
+	}, [tileInfo, zoom, pan, stageBox, padding, fallbackW, fallbackH]);
+}
+function NativeTileModal({ open, onClose, assetPath, detections, jobId, runId, rasterDims = [2048, 2048], classes = [] }) {
 	const [showDetections, setShowDetections] = import_react.useState(true);
-	const [syncFilters, setSyncFilters] = import_react.useState(true);
+	const [enhance, setEnhance] = import_react.useState(false);
 	const [zoom, setZoom] = import_react.useState(1);
 	const [pan, setPan] = import_react.useState([0, 0]);
 	const [dragging, setDragging] = import_react.useState(null);
-	const [coordsText, setCoordsText] = import_react.useState("Click on the map to read native CRS and longitude/latitude.");
-	const [page, setPage] = import_react.useState(0);
+	const [movedDuringDrag, setMovedDuringDrag] = import_react.useState(false);
+	const [stageBox, setStageBox] = import_react.useState([1024, 620]);
+	const [coordsText, setCoordsText] = import_react.useState("Scroll to stream native 256px XYZ pyramid tiles (up to 24×) · Click any pixel for CRS & WGS84 lon/lat.");
 	const stageRef = import_react.useRef(null);
+
 	import_react.useEffect(() => {
 		if (open) {
 			setZoom(1);
 			setPan([0, 0]);
-			setCoordsText("Click on the map to read native CRS and longitude/latitude.");
+			setCoordsText("Scroll to stream native 256px XYZ pyramid tiles (up to 24×) · Click any pixel for CRS & WGS84 lon/lat.");
 		}
 	}, [open, assetPath]);
-	const tileUrl = assetPath ? `/api/v1/annotation/overview?${qs({
-		path: assetPath,
-		max_side: 1600
-	})}` : "";
+
+	import_react.useEffect(() => {
+		if (!open || !stageRef.current || typeof ResizeObserver === "undefined") return;
+		const el = stageRef.current;
+		const upd = () => {
+			const r = el.getBoundingClientRect();
+			if (r.width > 100 && r.height > 100) setStageBox([Math.round(r.width), Math.round(r.height)]);
+		};
+		upd();
+		const ro = new ResizeObserver(upd);
+		ro.observe(el);
+		return () => ro.disconnect();
+	}, [open]);
+
+	const liveXyz = useNativeXyzTiles({
+		enabled: Boolean(open && runId && assetPath),
+		runId,
+		assetPath,
+		zoom,
+		pan,
+		stageBox,
+		padding: 24,
+		fallbackW: rasterDims?.[0] || 2048,
+		fallbackH: rasterDims?.[1] || 2048
+	});
+	const tInfo = liveXyz.tileInfo;
+	const rW = liveXyz.effW;
+	const rH = liveXyz.effH;
+	const sScale = liveXyz.effScale;
+	const dispW = liveXyz.effDispW;
+	const dispH = liveXyz.effDispH;
+	const overviewUrl = assetPath ? `/api/v1/annotation/overview?${qs({ path: assetPath, max_side: 2560, enhance: enhance ? "1" : void 0 })}` : "";
+	const visDets = Array.isArray(detections) ? detections.filter((d) => !d.excluded && d.review_status !== "rejected") : [];
+
+	async function handlePixelClick(e) {
+		if (movedDuringDrag) return;
+		const rect = stageRef.current?.getBoundingClientRect();
+		if (!rect) return;
+		const lx = (e.clientX - rect.left - rect.width / 2 - pan[0]) / zoom + dispW / 2;
+		const ly = (e.clientY - rect.top - rect.height / 2 - pan[1]) / zoom + dispH / 2;
+		const px = (lx / dispW) * rW;
+		const py = (ly / dispH) * rH;
+		if (px < 0 || py < 0 || px >= rW || py >= rH) return;
+		if (runId && tInfo?.asset_id) {
+			try {
+				const loc = await api(`/api/v1/runs/${encodeURIComponent(runId)}/tiles/${encodeURIComponent(tInfo.asset_id)}/coordinates?${qs({ pixel_x: px.toFixed(2), pixel_y: py.toFixed(2) })}`);
+				const ll = loc?.latitude != null && loc?.longitude != null ? ` · WGS84 (${Number(loc.latitude).toFixed(6)}, ${Number(loc.longitude).toFixed(6)})` : "";
+				const nc = loc?.native_x != null ? ` · ${loc.crs || "CRS"} (${Number(loc.native_x).toFixed(2)}, ${Number(loc.native_y).toFixed(2)})` : "";
+				setCoordsText(`Pixel (${Math.round(px)}, ${Math.round(py)})${nc}${ll} · XYZ z${liveXyz.tileZoom ?? 0}/${tInfo.max_zoom}`);
+				return;
+			} catch {}
+		}
+		setCoordsText(`Pixel (${Math.round(px)}, ${Math.round(py)}) · Zoom ${Math.round(zoom * 100)}%`);
+	}
+
 	return /* @__PURE__ */ import_jsx_runtime.jsx(Modal, {
 		open,
 		onClose,
-		title: "Native-resolution orthomosaic",
-		subtitle: assetPath ? assetPath : "No orthomosaic path loaded yet.",
+		title: `Native-Resolution XYZ Tile Viewer${tInfo ? ` (${tInfo.width}×${tInfo.height} px · max z${tInfo.max_zoom})` : ""}`,
+		subtitle: assetPath || "No orthomosaic path loaded yet.",
 		maxWidth: "max-w-6xl",
 		footer: /* @__PURE__ */ import_jsx_runtime.jsxs("div", {
 			className: "flex w-full flex-wrap items-center justify-between gap-3",
-			children: [/* @__PURE__ */ import_jsx_runtime.jsxs("div", {
-				className: "flex flex-wrap items-center gap-4",
-				children: [
-					/* @__PURE__ */ import_jsx_runtime.jsx(SwitchRow, {
-						label: "Detection layer",
-						checked: showDetections,
-						onChange: setShowDetections
-					}),
-					/* @__PURE__ */ import_jsx_runtime.jsx(SwitchRow, {
-						label: "Apply review visibility",
-						checked: syncFilters,
-						onChange: setSyncFilters
-					}),
-					/* @__PURE__ */ import_jsx_runtime.jsxs(Button, {
-						variant: "outline",
-						size: "xs",
-						disabled: !jobId,
-						onClick: () => setPage((p) => p + 1),
-						children: [
-							"Next detection page (",
-							page + 1,
-							")"
-						]
-					})
-				]
-			}), /* @__PURE__ */ import_jsx_runtime.jsx(Button, {
-				variant: "default",
-				size: "sm",
-				onClick: onClose,
-				children: "Close"
-			})]
+			children: [
+				/* @__PURE__ */ import_jsx_runtime.jsxs("div", {
+					className: "flex flex-wrap items-center gap-3",
+					children: [
+						/* @__PURE__ */ import_jsx_runtime.jsx(SwitchRow, { label: "SVG Detection Layer", checked: showDetections, onChange: setShowDetections }),
+						/* @__PURE__ */ import_jsx_runtime.jsx(SwitchRow, { label: "Thermal Contrast Stretch", checked: enhance, onChange: setEnhance }),
+						/* @__PURE__ */ import_jsx_runtime.jsx(Button, { variant: "outline", size: "xs", onClick: () => { setZoom(1); setPan([0, 0]); }, children: "Fit (100%)" }),
+						/* @__PURE__ */ import_jsx_runtime.jsx(Button, { variant: "outline", size: "xs", onClick: () => setZoom((z) => Math.min(24, z * 2)), children: "Zoom 2×" })
+					]
+				}),
+				/* @__PURE__ */ import_jsx_runtime.jsx(Button, { variant: "default", size: "sm", onClick: onClose, children: "Close" })
+			]
 		}),
 		children: /* @__PURE__ */ import_jsx_runtime.jsxs("div", {
 			ref: stageRef,
 			className: "relative h-[66vh] w-full overflow-hidden rounded-lg border border-[var(--border-hairline)] bg-[#080b12] select-none",
 			style: { cursor: dragging ? "grabbing" : "grab" },
 			onWheel: (e) => {
-				const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
-				setZoom((z) => Math.max(.25, Math.min(8, z * factor)));
+				e.preventDefault();
+				const factor = e.deltaY < 0 ? 1.18 : 1 / 1.18;
+				setZoom((z) => Math.max(0.25, Math.min(24, z * factor)));
 			},
-			onPointerDown: (e) => setDragging([e.clientX, e.clientY]),
+			onPointerDown: (e) => { setDragging([e.clientX, e.clientY]); setMovedDuringDrag(false); },
 			onPointerMove: (e) => {
 				if (!dragging) return;
 				const dx = e.clientX - dragging[0];
 				const dy = e.clientY - dragging[1];
+				if (Math.hypot(dx, dy) > 2) setMovedDuringDrag(true);
 				setPan(([px, py]) => [px + dx, py + dy]);
 				setDragging([e.clientX, e.clientY]);
 			},
 			onPointerUp: () => setDragging(null),
-			onClick: (e) => {
-				const rect = stageRef.current?.getBoundingClientRect();
-				if (!rect) return;
-				const x = Math.round((e.clientX - rect.left - rect.width / 2 - pan[0]) / zoom);
-				const y = Math.round((e.clientY - rect.top - rect.height / 2 - pan[1]) / zoom);
-				setCoordsText(`Local pixel offset: (${x}, ${y}) · Zoom ${Math.round(zoom * 100)}% · Page ${page + 1}`);
-			},
-			children: [/* @__PURE__ */ import_jsx_runtime.jsx("div", {
-				className: "absolute left-1/2 top-1/2 flex items-center justify-center",
-				style: { transform: `translate(-50%, -50%) translate(${pan[0]}px, ${pan[1]}px) scale(${zoom})` },
-				children: tileUrl ? /* @__PURE__ */ import_jsx_runtime.jsx(ProtectedImg, {
-					src: tileUrl,
-					alt: "Native orthomosaic preview",
-					draggable: false,
-					className: "max-h-[60vh] max-w-[80vw] rounded border border-slate-700 object-contain"
-				}) : /* @__PURE__ */ import_jsx_runtime.jsx("div", {
-					className: "rounded-lg border border-dashed border-slate-700 px-8 py-12 text-center text-xs text-slate-400",
-					children: "Load an orthomosaic in Detect to stream native-resolution tiles here."
+			onClick: (e) => void handlePixelClick(e),
+			children: [
+				/* @__PURE__ */ import_jsx_runtime.jsx("div", {
+					className: "absolute left-1/2 top-1/2",
+					style: {
+						width: dispW,
+						height: dispH,
+						transform: `translate(-50%, -50%) translate(${pan[0]}px, ${pan[1]}px) scale(${zoom})`
+					},
+					children: /* @__PURE__ */ import_jsx_runtime.jsxs("div", {
+						className: "relative h-full w-full overflow-hidden rounded border border-slate-700 bg-slate-950",
+						children: [
+							overviewUrl && /* @__PURE__ */ import_jsx_runtime.jsx(ProtectedImg, {
+								src: overviewUrl,
+								alt: "Orthomosaic overview",
+								draggable: false,
+								className: "h-full w-full pointer-events-none",
+								style: { width: "100%", height: "100%", objectFit: "fill" }
+							}),
+							tInfo?.asset_id && liveXyz.tiles.map((t) => /* @__PURE__ */ import_jsx_runtime.jsx(ProtectedImg, {
+								src: `/api/v1/runs/${encodeURIComponent(runId)}/tiles/${encodeURIComponent(tInfo.asset_id)}/${t.z}/${t.x}/${t.y}.png${enhance ? "?enhance=1" : ""}`,
+								alt: "",
+								draggable: false,
+								className: "pointer-events-none absolute",
+								style: {
+									position: "absolute",
+									left: `${t.leftPct}%`,
+									top: `${t.topPct}%`,
+									width: `${t.widthPct}%`,
+									height: `${t.heightPct}%`,
+									maxWidth: "none",
+									pointerEvents: "none"
+								}
+							}, t.key)),
+							showDetections && visDets.length > 0 && /* @__PURE__ */ import_jsx_runtime.jsx("svg", {
+								className: "pointer-events-none absolute inset-0 h-full w-full",
+								viewBox: `0 0 ${rW} ${rH}`,
+								shapeRendering: "geometricPrecision",
+								children: visDets.map((b) => {
+									const cls = classes.find((c) => c.id === b.class_id);
+									const pxPerUnit = Math.max(0.01, sScale * zoom);
+									return /* @__PURE__ */ import_jsx_runtime.jsx("polygon", {
+										points: (b.points || []).map(([x, y]) => `${x},${y}`).join(" "),
+										fill: "rgba(34,211,238,0.08)",
+										stroke: classColor(cls || b.class_id || 0),
+										strokeWidth: 1.8 / pxPerUnit
+									}, b.id);
+								})
+							})
+						]
+					})
+				}),
+				/* @__PURE__ */ import_jsx_runtime.jsx("div", {
+					className: "pointer-events-none absolute bottom-3 left-3 right-3 flex items-center justify-between gap-2",
+					children: /* @__PURE__ */ import_jsx_runtime.jsx("div", {
+						className: "rounded-md border border-slate-700/70 bg-slate-900/90 px-3 py-1.5 font-mono text-[11px] text-slate-200",
+						children: coordsText
+					})
 				})
-			}), /* @__PURE__ */ import_jsx_runtime.jsxs("div", {
-				className: "pointer-events-none absolute bottom-3 left-3 right-3 flex flex-col items-start gap-1.5",
-				children: [/* @__PURE__ */ import_jsx_runtime.jsxs("div", {
-					className: "rounded-md bg-slate-900/90 px-2.5 py-1 text-[11px] text-slate-300 border border-slate-700/70",
-					children: ["Wheel: zoom · Drag empty map: pan · Click empty map: coordinates · ", showDetections ? `${detections.length} overlays active` : "Overlays hidden"]
-				}), /* @__PURE__ */ import_jsx_runtime.jsx("div", {
-					className: "rounded-md bg-slate-900/90 px-2.5 py-1 font-mono text-[11px] text-cyan-300 border border-slate-700/70",
-					children: coordsText
-				})]
-			})]
+			]
 		})
 	});
 }
-// src/components/workspaces/AiWorkspace.tsx
+
 function AiWorkspace({ subTab, onSubTabChange, datasetParent, backendOnline, notify }) {
 	const [providerStatus, setProviderStatus] = import_react.useState("Checking provider…");
 	const [messages, setMessages] = import_react.useState([{
 		id: "welcome",
 		role: "assistant",
-		content: "Hi. I can inspect SolarPV jobs and detections, explain errors, and prepare settings, training, detection, and review actions for your approval.",
+		content: "Hi. I can inspect HelioRise jobs and detections, explain errors, and prepare settings, training, detection, and review actions for your approval.",
 		timestamp: ""
 	}]);
 	const [input, setInput] = import_react.useState("");
@@ -15410,7 +15659,7 @@ function AiWorkspace({ subTab, onSubTabChange, datasetParent, backendOnline, not
 	const [recBusy, setRecBusy] = import_react.useState(false);
 	const [planResult, setPlanResult] = import_react.useState(null);
 	const [mcpStatus, setMcpStatus] = import_react.useState("Checking SDK…");
-	const [mcpDetail, setMcpDetail] = import_react.useState("Checking for an active SolarPV MCP server process…");
+	const [mcpDetail, setMcpDetail] = import_react.useState("Checking for an active HelioRise MCP server process…");
 	const [mcpInstallCmd, setMcpInstallCmd] = import_react.useState("Load configuration to see the install command.");
 	const [mcpConfigJson, setMcpConfigJson] = import_react.useState("Loading local connector details…");
 	const [mcpActionStatus, setMcpActionStatus] = import_react.useState("");
@@ -15419,11 +15668,11 @@ function AiWorkspace({ subTab, onSubTabChange, datasetParent, backendOnline, not
 	import_react.useEffect(() => {
 		if (backendOnline) {
 			loadMcpStatus();
-			setProviderStatus("Connected to local SolarPV API");
+			setProviderStatus("Connected to local HelioRise API");
 		} else {
 			setProviderStatus("Backend offline");
 			setMcpStatus("Server offline");
-			setMcpDetail("Connect the local SolarPV backend to verify MCP host status.");
+			setMcpDetail("Connect the local HelioRise backend to verify MCP host status.");
 		}
 	}, [backendOnline]);
 	async function loadMcpStatus() {
@@ -15439,14 +15688,16 @@ function AiWorkspace({ subTab, onSubTabChange, datasetParent, backendOnline, not
 	}
 	async function handleSend() {
 		const text = input.trim();
-		if (!text || busy) return;
+		const sentAttIds = attachments.map((a) => typeof a === "object" ? a.id : "").filter(Boolean);
+		const sentAttNames = attachments.map((a) => typeof a === "object" ? a.name : String(a));
+		if ((!text && sentAttIds.length === 0) || busy) return;
 		setInput("");
 		const userMsg = {
 			id: `u-${Date.now()}`,
 			role: "user",
-			content: text,
+			content: text || `(Attached ${sentAttNames.length} file(s))`,
 			timestamp: (/* @__PURE__ */ new Date()).toLocaleTimeString(),
-			attachments: attachments.length ? [...attachments] : void 0
+			attachments: sentAttNames.length ? sentAttNames : void 0
 		};
 		setMessages((prev) => [...prev, userMsg]);
 		setAttachments([]);
@@ -15456,23 +15707,29 @@ function AiWorkspace({ subTab, onSubTabChange, datasetParent, backendOnline, not
 				conversation_id: ensureUuid("copilot.workspaceConvId"),
 				messages: [{
 					role: "user",
-					content: text
+					content: text || "Inspect attached thermal image(s)."
 				}],
-				attachment_ids: [],
+				attachment_ids: sentAttIds,
 				ui_context: { dataset_parent: datasetParent.trim() || void 0 }
 			});
+			const rawActs = Array.isArray(res?.pending_actions) ? res.pending_actions : (res?.pending_action ? [res.pending_action] : []);
 			setMessages((prev) => [...prev, {
 				id: `a-${Date.now()}`,
 				role: "assistant",
 				content: res?.reply || res?.message || "Done.",
 				timestamp: (/* @__PURE__ */ new Date()).toLocaleTimeString(),
-				pendingAction: res?.pending_action || null
+				pendingActions: rawActs.map((act) => ({
+					token: act.token || act.id || "",
+					title: act.title || act.tool || "Proposed action",
+					summary: act.summary || "",
+					status: act.status || "pending"
+				}))
 			}]);
 		} catch (err) {
 			setMessages((prev) => [...prev, {
 				id: `e-${Date.now()}`,
 				role: "system",
-				content: err instanceof Error ? err.message : "Unable to reach AI Co-Pilot backend.",
+				content: err instanceof Error ? err.message : "Unable to reach AI Advisor backend.",
 				timestamp: (/* @__PURE__ */ new Date()).toLocaleTimeString()
 			}]);
 		} finally {
@@ -15480,27 +15737,30 @@ function AiWorkspace({ subTab, onSubTabChange, datasetParent, backendOnline, not
 		}
 	}
 	async function handleAction(msgId, action, approve) {
+		const convId = ensureUuid("copilot.workspaceConvId");
+		const tok = action.token || action.id || "";
 		try {
 			await post(approve ? "/api/v1/train/ai/actions/execute" : "/api/v1/train/ai/actions/decline", approve ? {
-				action_token: action.id,
-				conversation_id: ensureUuid("copilot.workspaceConvId"),
+				action_token: tok,
+				conversation_id: convId,
 				confirmed: true
 			} : {
-				action_token: action.id,
-				conversation_id: "default"
+				action_token: tok,
+				conversation_id: convId
 			});
-			setMessages((prev) => prev.map((m) => m.id === msgId && m.pendingAction ? {
+			setMessages((prev) => prev.map((m) => m.id === msgId && Array.isArray(m.pendingActions) ? {
 				...m,
-				pendingAction: {
-					...m.pendingAction,
+				pendingActions: m.pendingActions.map((pa) => (pa.token || pa.id) === tok ? {
+					...pa,
 					status: approve ? "executed" : "declined"
-				}
+				} : pa)
 			} : m));
 			notify(approve ? "Action approved and executed." : "Action declined.", approve ? "ok" : "info");
 		} catch (err) {
 			notify(err instanceof Error ? err.message : "Action request failed.", "err");
 		}
 	}
+	const [recId, setRecId] = import_react.useState("");
 	async function requestRecommendation() {
 		if (!datasetParent.trim()) {
 			notify("Scan a dataset parent folder in Train first.", "warn");
@@ -15509,10 +15769,24 @@ function AiWorkspace({ subTab, onSubTabChange, datasetParent, backendOnline, not
 		setRecBusy(true);
 		try {
 			const res = await post("/api/v1/train/ai/recommendations", { dataset_parent: datasetParent.trim() });
+			setRecId(res?.recommendation_id || "");
 			setRecResult(JSON.stringify(res, null, 2));
 			notify("Training recommendation loaded.", "ok");
 		} catch (err) {
 			notify(err instanceof Error ? err.message : "Recommendation request failed.", "err");
+		} finally {
+			setRecBusy(false);
+		}
+	}
+	async function approveAndStartRecommendation() {
+		if (!recId) return;
+		setRecBusy(true);
+		try {
+			const res = await post("/api/v1/train/ai/start", { recommendation_id: recId, confirmed: true });
+			notify(`Approved & started training run (${res?.job_id || "queued"}).`, "ok");
+			setRecId("");
+		} catch (err) {
+			notify(err instanceof Error ? err.message : "Could not start recommended training.", "err");
 		} finally {
 			setRecBusy(false);
 		}
@@ -15556,11 +15830,22 @@ function AiWorkspace({ subTab, onSubTabChange, datasetParent, backendOnline, not
 			setMcpActionStatus(err instanceof Error ? err.message : "Auto-configure failed.");
 		}
 	}
-	function addFiles(files) {
+	async function addFiles(files) {
 		if (!files?.length) return;
-		const names = Array.from(files).map((f) => f.name);
-		setAttachments((prev) => [...prev, ...names]);
-		notify(`Attached ${names.length} file${names.length === 1 ? "" : "s"}.`, "info");
+		const list = Array.from(files).slice(0, 8);
+		const uploadedItems = [];
+		for (const f of list) {
+			try {
+				const up = await uploadChatAttachment(f, "copilot");
+				if (up?.attachment_id) uploadedItems.push({ id: up.attachment_id, name: f.name });
+			} catch (err) {
+				notify(err instanceof Error ? err.message : `Could not attach ${f.name}.`, "warn");
+			}
+		}
+		if (uploadedItems.length > 0) {
+			setAttachments((prev) => [...prev, ...uploadedItems]);
+			notify(`Uploaded ${uploadedItems.length} attachment${uploadedItems.length === 1 ? "" : "s"}.`, "ok");
+		}
 	}
 	return /* @__PURE__ */ import_jsx_runtime.jsxs("div", {
 		className: "flex h-full min-h-0 flex-col",
@@ -15588,7 +15873,7 @@ function AiWorkspace({ subTab, onSubTabChange, datasetParent, backendOnline, not
 				children: [
 					/* @__PURE__ */ import_jsx_runtime.jsxs("div", { children: [/* @__PURE__ */ import_jsx_runtime.jsx("h1", {
 						className: "text-2xl font-semibold tracking-tight text-[var(--text-primary)]",
-						children: "AI Co-Pilot"
+						children: "AI Advisor"
 					}), /* @__PURE__ */ import_jsx_runtime.jsx("p", {
 						className: "mt-1 max-w-3xl text-[13px] text-[var(--text-muted)]",
 						children: "Ask questions, inspect jobs and detections, plan experiments, or configure local MCP hosts. Changes require your approval before executing."
@@ -15596,7 +15881,7 @@ function AiWorkspace({ subTab, onSubTabChange, datasetParent, backendOnline, not
 					subTab === "assistant" && /* @__PURE__ */ import_jsx_runtime.jsx("div", {
 						className: "max-w-4xl",
 						children: /* @__PURE__ */ import_jsx_runtime.jsx(Panel, {
-							title: "SolarPV Assistant",
+							title: "HelioRise Assistant",
 							description: `Provider: ${providerStatus}`,
 							actions: /* @__PURE__ */ import_jsx_runtime.jsxs(Button, {
 								variant: "outline",
@@ -15642,36 +15927,36 @@ function AiWorkspace({ subTab, onSubTabChange, datasetParent, backendOnline, not
 														children: a
 													}, a))
 												}),
-												m.pendingAction && /* @__PURE__ */ import_jsx_runtime.jsxs("div", {
+												Array.isArray(m.pendingActions) && m.pendingActions.map((pa, paIdx) => /* @__PURE__ */ import_jsx_runtime.jsxs("div", {
 													className: "mt-3 rounded-md border border-amber-500/40 bg-amber-500/10 p-2.5 space-y-2",
 													children: [
 														/* @__PURE__ */ import_jsx_runtime.jsxs("div", {
 															className: "text-xs font-semibold text-[var(--text-primary)]",
-															children: ["Approval required: ", m.pendingAction.title]
+															children: ["Approval required: ", pa.title]
 														}),
 														/* @__PURE__ */ import_jsx_runtime.jsx("p", {
 															className: "text-xs text-[var(--text-secondary)]",
-															children: m.pendingAction.summary
+															children: pa.summary
 														}),
-														m.pendingAction.status && m.pendingAction.status !== "pending" ? /* @__PURE__ */ import_jsx_runtime.jsx("span", {
+														pa.status && pa.status !== "pending" ? /* @__PURE__ */ import_jsx_runtime.jsx("span", {
 															className: "font-mono text-[11px] uppercase text-[var(--text-muted)]",
-															children: m.pendingAction.status
+															children: pa.status
 														}) : /* @__PURE__ */ import_jsx_runtime.jsxs("div", {
 															className: "flex gap-2",
 															children: [/* @__PURE__ */ import_jsx_runtime.jsxs(Button, {
 																variant: "primary",
 																size: "xs",
-																onClick: () => void handleAction(m.id, m.pendingAction, true),
+																onClick: () => void handleAction(m.id, pa, true),
 																children: [/* @__PURE__ */ import_jsx_runtime.jsx(Check, { className: "h-3 w-3" }), " Approve & Run"]
 															}), /* @__PURE__ */ import_jsx_runtime.jsxs(Button, {
 																variant: "outline",
 																size: "xs",
-																onClick: () => void handleAction(m.id, m.pendingAction, false),
+																onClick: () => void handleAction(m.id, pa, false),
 																children: [/* @__PURE__ */ import_jsx_runtime.jsx(X, { className: "h-3 w-3" }), " Decline"]
 															})]
 														})
 													]
-												})
+												}, pa.token || paIdx))
 											]
 										}, m.id))
 									}),
@@ -15732,15 +16017,15 @@ function AiWorkspace({ subTab, onSubTabChange, datasetParent, backendOnline, not
 									}),
 									attachments.length > 0 && /* @__PURE__ */ import_jsx_runtime.jsx("div", {
 										className: "flex flex-wrap gap-1.5",
-										children: attachments.map((name, i) => /* @__PURE__ */ import_jsx_runtime.jsxs("span", {
+										children: attachments.map((attItem, i) => /* @__PURE__ */ import_jsx_runtime.jsxs("span", {
 											className: "inline-flex items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--surface-subtle)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)]",
-											children: [name, /* @__PURE__ */ import_jsx_runtime.jsx("button", {
+											children: [typeof attItem === "object" ? attItem.name : attItem, /* @__PURE__ */ import_jsx_runtime.jsx("button", {
 												type: "button",
 												onClick: () => setAttachments((prev) => prev.filter((_, idx) => idx !== i)),
 												className: "text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer",
 												children: /* @__PURE__ */ import_jsx_runtime.jsx(X, { className: "h-3 w-3" })
 											})]
-										}, `${name}-${i}`))
+										}, `${typeof attItem === "object" ? attItem.id : attItem}-${i}`))
 									}),
 									/* @__PURE__ */ import_jsx_runtime.jsxs("div", {
 										className: "flex items-end gap-2",
@@ -15766,7 +16051,7 @@ function AiWorkspace({ subTab, onSubTabChange, datasetParent, backendOnline, not
 									}),
 									/* @__PURE__ */ import_jsx_runtime.jsx("p", {
 										className: "text-[11px] text-[var(--text-muted)]",
-										children: "Messages and attached imagery are sent only to your configured provider. SolarPV never executes action-changing tool calls until you approve them above."
+										children: "Messages and attached imagery are sent only to your configured provider. HelioRise never executes action-changing tool calls until you approve them above."
 									})
 								]
 							})
@@ -15798,6 +16083,12 @@ function AiWorkspace({ subTab, onSubTabChange, datasetParent, backendOnline, not
 											disabled: !datasetParent || recBusy,
 											onClick: () => void planExperiments(),
 											children: "Plan experiments"
+										}), recId && /* @__PURE__ */ import_jsx_runtime.jsxs(Button, {
+											variant: "primary",
+											size: "sm",
+											disabled: recBusy,
+											onClick: () => void approveAndStartRecommendation(),
+											children: [/* @__PURE__ */ import_jsx_runtime.jsx(Play, { className: "h-3.5 w-3.5" }), " Approve & Start Recommended Run"]
 										})]
 									}),
 									/* @__PURE__ */ import_jsx_runtime.jsx("pre", {
@@ -15838,7 +16129,7 @@ function AiWorkspace({ subTab, onSubTabChange, datasetParent, backendOnline, not
 								children: [
 									/* @__PURE__ */ import_jsx_runtime.jsx("p", {
 										className: "text-xs text-[var(--text-muted)] leading-relaxed",
-										children: "SolarPV's MCP server runs as a separate stdio process managed by your MCP host. Tool calls that start or cancel jobs require host approval."
+										children: "HelioRise's MCP server runs as a separate stdio process managed by your MCP host. Tool calls that start or cancel jobs require host approval."
 									}),
 									/* @__PURE__ */ import_jsx_runtime.jsx("div", {
 										className: "rounded-md border border-[var(--border-hairline)] bg-[var(--surface-subtle)] px-3 py-2 text-xs text-[var(--text-secondary)]",
@@ -16278,7 +16569,13 @@ function CanvasAnnotatorView({ classes, notify, onOpenSourceModal, assetInfo, la
 	}
 	function handlePointerUp() {
 		if (panning) setPanning(null);
-		if (movingBox) setMovingBox(null);
+		if (movingBox) {
+			if (movingBox.moved) {
+				const movedDet = detections.find((d) => d.id === movingBox.id);
+				if (movedDet) void projectSingleIssueToRaw(movedDet.id, movedDet.points, movedDet.class_id);
+			}
+			setMovingBox(null);
+		}
 		if (dragBox) {
 			const { start, current } = dragBox;
 			if (Math.abs(current[0] - start[0]) > 6 && Math.abs(current[1] - start[1]) > 6) {
@@ -16986,6 +17283,7 @@ function MakeDatasetView({ notify }) {
 	const [mode, setMode] = import_react.useState("single");
 	const [tifPath, setTifPath] = import_react.useState("");
 	const [geojsonPath, setGeojsonPath] = import_react.useState("");
+	const [folderMasterGeojson, setFolderMasterGeojson] = import_react.useState("");
 	const [sourceRoot, setSourceRoot] = import_react.useState(() => String(SERVER_SETTINGS_CACHE?.PATHS?.DetectInputFolder || ""));
 	const [outDir, setOutDir] = import_react.useState(() => String(SERVER_SETTINGS_CACHE?.PATHS?.ExportDatasetFolder || SERVER_SETTINGS_CACHE?.PATHS?.TrainingInputFolder || ""));
 	const [moduleType, setModuleType] = import_react.useState("crystalline_silicon");
@@ -17008,8 +17306,27 @@ function MakeDatasetView({ notify }) {
 	const [grayMirror, setGrayMirror] = import_react.useState(false);
 	const [contrastMethod, setContrastMethod] = import_react.useState("none");
 	const [tablesOnly, setTablesOnly] = import_react.useState(false);
-	const [jobId, setJobId] = import_react.useState(null);
+	const [jobId, setJobId] = import_react.useState(() => loadLocal("md.activeJobId", "") || null);
 	const [busy, setBusy] = import_react.useState(false);
+	import_react.useEffect(() => { saveLocal("md.activeJobId", jobId || ""); }, [jobId]);
+	import_react.useEffect(() => {
+		if (!jobId || busy) return;
+		let stopSub = null;
+		api(`/api/v1/jobs/${encodeURIComponent(jobId)}`).then((st0) => {
+			const s = String(st0?.status || "").toLowerCase();
+			if (s === "queued" || s === "running") {
+				setBusy(true);
+				setResult(JSON.stringify(st0, null, 2));
+				stopSub = subscribeJobLifecycle(jobId, (st) => {
+					setResult(JSON.stringify(st, null, 2));
+					if (["completed", "failed", "cancelled", "interrupted"].includes(String(st?.status || "").toLowerCase())) {
+						setBusy(false);
+					}
+				});
+			}
+		}).catch(() => {});
+		return () => { if (typeof stopSub === "function") stopSub(); };
+	}, []);
 	const [result, setResult] = import_react.useState(null);
 	async function handleBuild() {
 		if (!outDir.trim()) {
@@ -17037,7 +17354,9 @@ function MakeDatasetView({ notify }) {
 			thermal_contrast_normalization: contrastMethod !== "none",
 			thermal_contrast_method: contrastMethod,
 			thermal_contrast_tables_only: tablesOnly,
-			module_type: moduleType === "auto" ? null : moduleType
+			module_type: moduleType === "auto" ? null : moduleType,
+			master_geojson_path: folderMasterGeojson.trim() || void 0,
+			allow_folder_master_geojson: true
 		} : {
 			tif_path: tifPath.trim(),
 			geojson_path: geojsonPath.trim(),
@@ -17955,7 +18274,8 @@ function DetectPage({ subTab, onSubTabChange, classes, notify, confirmAction, ba
 		});
 	};
 	const [batchSkipped, setBatchSkipped] = import_react.useState([]);
-	const batchStopRef = import_react.useRef(false);
+	const [activeBatchId, setActiveBatchId] = import_react.useState(() => loadLocal("det.activeBatchId", ""));
+	const batchNotifiedRef = import_react.useRef("");
 	const [historyAge, setHistoryAge] = import_react.useState("12");
 	const [jobs, setJobs] = import_react.useState([]);
 	const [gpuQueueSummary, setGpuQueueSummary] = import_react.useState("GPU queue: idle");
@@ -17966,7 +18286,75 @@ function DetectPage({ subTab, onSubTabChange, classes, notify, confirmAction, ba
 			loadModels();
 		}
 	}, [backendOnline, historyAge]);
+	function applyServerBatchSnapshot(bs, allowAutoOpen = false) {
+		if (!bs || !bs.batch_id) return;
+		if (Array.isArray(bs.sites)) setBatchResults(bs.sites);
+		if (bs.summary_message) setBatchStatus(bs.summary_message);
+		const isAct = Boolean(bs.active || bs.status === "running");
+		setBatchRunning(isAct);
+		if (!isAct && batchNotifiedRef.current === `watching:${bs.batch_id}`) {
+			batchNotifiedRef.current = `done:${bs.batch_id}`;
+			notify(bs.summary_message || "Batch folder job finished.", bs.completed_sites > 0 ? "ok" : "warn");
+			void refreshHistory();
+			if (allowAutoOpen && bs.last_completed_job_id) void reopenJob(bs.last_completed_job_id);
+		}
+	}
+	import_react.useEffect(() => {
+		if (!backendOnline) return;
+		let cancelled = false;
+		(async () => {
+			try {
+				const act = await api("/api/v1/detect/batch-folder-job/active").catch(() => null);
+				if (cancelled) return;
+				const b = act?.batch;
+				if (b?.batch_id) {
+					setActiveBatchId(b.batch_id);
+					saveLocal("det.activeBatchId", b.batch_id);
+					if (b.active || b.status === "running") batchNotifiedRef.current = `watching:${b.batch_id}`;
+					applyServerBatchSnapshot(b, false);
+				}
+			} catch {}
+		})();
+		return () => { cancelled = true; };
+	}, [backendOnline]);
+	import_react.useEffect(() => {
+		if (!backendOnline || !activeBatchId || !batchRunning) return;
+		let cancelled = false;
+		const iv = setInterval(async () => {
+			try {
+				const bs = await api(`/api/v1/detect/batch-folder-job/${encodeURIComponent(activeBatchId)}/status`);
+				if (!cancelled && bs) applyServerBatchSnapshot(bs, true);
+			} catch {}
+		}, 1000);
+		return () => { cancelled = true; clearInterval(iv); };
+	}, [backendOnline, activeBatchId, batchRunning]);
+	import_react.useEffect(() => {
+		if (!backendOnline || !activeJobId || running || batchRunning) return;
+		let cancelled = false;
+		(async () => {
+			const st0 = await api(`/api/v1/detect/${encodeURIComponent(activeJobId)}/status`).catch(() => null);
+			if (cancelled || !st0 || !["queued", "running"].includes(st0.status || "")) return;
+			setRunning(true);
+			try {
+				while (!cancelled) {
+					const st = await api(`/api/v1/detect/${encodeURIComponent(activeJobId)}/status`);
+					const pr = st?.progress || {};
+					setLiveRunMsg(`${pr.message || st?.message || st?.phase || st?.status || "Running"}${pr.tile_total ? ` · tile ${pr.tile_current || 0}/${pr.tile_total}` : ""}`);
+					if (["completed", "failed", "cancelled", "interrupted"].includes(st?.status || "")) {
+						if (st?.status === "completed") await reopenJob(activeJobId);
+						void refreshHistory();
+						break;
+					}
+					await new Promise((r) => setTimeout(r, 950));
+				}
+			} catch {} finally {
+				if (!cancelled) { setRunning(false); setLiveRunMsg(""); }
+			}
+		})();
+		return () => { cancelled = true; };
+	}, [backendOnline, activeJobId]);
 	async function refreshHistory() {
+
 		try {
 			const projs = await api("/api/v1/projects");
 			const pList = Array.isArray(projs) ? projs : [];
@@ -18196,13 +18584,30 @@ function DetectPage({ subTab, onSubTabChange, classes, notify, confirmAction, ba
 			setBatchBusy(false);
 		}
 	}
-	function stopBatchDetect() {
-		batchStopRef.current = true;
-		notify("Batch will stop cleanly after the current orthomosaic finishes.", "info");
+	async function stopBatchDetect(immediate = false) {
+		if (!activeBatchId) return;
+		try {
+			const res = await post(`/api/v1/detect/batch-folder-job/${encodeURIComponent(activeBatchId)}/cancel`, {
+				mode: immediate ? "immediate" : "after_current"
+			});
+			applyServerBatchSnapshot(res, false);
+			notify(
+				immediate
+					? "Requested immediate safe stop for active & queued batch sites."
+					: "Cancelled remaining queued sites; current orthomosaic will finish cleanly.",
+				"info"
+			);
+		} catch (err) {
+			notify(err instanceof Error ? err.message : "Could not cancel batch job.", "err");
+		}
 	}
 	async function runBatchDetectAndCompare() {
 		if (running || batchRunning) {
 			notify("An inference job is already running. Wait for it to finish or cancel it first.", "warn");
+			return;
+		}
+		if (!batchRoot.trim()) {
+			notify("Specify a batch folder first.", "warn");
 			return;
 		}
 		const pairs = batchResults.length > 0 && batchResults.every((p) => p.tif_path) ? batchResults : await scanBatchPairs();
@@ -18212,151 +18617,52 @@ function DetectPage({ subTab, onSubTabChange, classes, notify, confirmAction, ba
 			onSubTabChange("setup");
 			return;
 		}
-		batchStopRef.current = false;
-		setBatchRunning(true);
-		setBatchResults(pairs.map((p) => ({
-			...p,
-			status: "queued",
-			status_message: "Queued",
-			error: void 0
-		})));
-		let totalDet = 0;
-		let totalMatched = 0;
-		let totalMissed = 0;
-		let okSites = 0;
-		let lastJobId = null;
+		setBatchBusy(true);
+		setBatchStatus("Queueing all sites in persistent SQLite GPU worker queue…");
 		try {
-			for (let i = 0; i < pairs.length; i++) {
-				if (batchStopRef.current) break;
-				const pair = pairs[i];
-				const prefix = `[Site ${i + 1}/${pairs.length}] ${pair.tif_name || pair.site_label}: `;
-				setBatchResults((prev) => prev.map((item, idx) => idx === i ? {
-					...item,
-					status: "running",
-					status_message: "Starting detection…"
-				} : item));
-				setBatchStatus(`${prefix}Starting YOLO26-OBB detection…`);
-				try {
-					const jid = (await post("/api/v1/detect", {
-						mode: "orthomosaic_only",
-						module_type: pair.module_type || batchModuleType || moduleType || "crystalline_silicon",
-						asset_path: pair.tif_path,
-						reflectance_map_path: pair.reflectance_map_path || null,
-						weights_path: weightsPath.trim() || savedModels[0]?.path || null,
-						conf: confThresh,
-						iou: nmsIou,
-						consolidate_technology_classes: consolidateTech,
-						force_grayscale: forceGrayscale,
-						class_agnostic_nms: crossClassNms,
-						thermal_contrast_method: thermalContrast,
-						thermal_contrast_tables_only: tablesOnly,
-						thermal_contrast_normalization: thermalContrast !== "none",
-						tile_profile: tileProfile || null,
-						overlap_pct: overlapPct !== "" ? Number(overlapPct) : null,
-						hybrid_missed_defect_pipeline: hybridPass2,
-						pass2_conf_floor: Number(pass2Conf) || .12,
-						pass2_min_delta_t_c: Number(pass2DeltaT) || 2.5
-					}))?.job_id;
-					if (!jid) throw new Error("Server did not return a job_id.");
-					setActiveJobId(jid);
-					let finished = null;
-					let pollErrs = 0;
-					while (true) {
-						await new Promise((r) => setTimeout(r, 900));
-						let poll = null;
-						try {
-							poll = await api(`/api/v1/detect/${encodeURIComponent(jid)}/status`);
-							pollErrs = 0;
-						} catch (pe) {
-							pollErrs += 1;
-							if (pollErrs >= 3) throw pe;
-							continue;
-						}
-						const pr = poll?.progress || {};
-						const msg = `${pr.message || poll?.message || poll?.phase || "Running"}${pr.tile_total ? ` · tile ${pr.tile_current || 0}/${pr.tile_total}` : ""}`;
-						setBatchStatus(`${prefix}${msg}`);
-						setBatchResults((prev) => prev.map((item, idx) => idx === i ? {
-							...item,
-							status_message: msg,
-							job_id: jid
-						} : item));
-						if ([
-							"completed",
-							"failed",
-							"cancelled",
-							"interrupted"
-						].includes(poll?.status || "")) {
-							finished = poll;
-							break;
-						}
-					}
-					if (!finished || finished.status !== "completed") throw new Error(finished?.error?.message || `Job ended with status ${finished?.status || "stopped"}`);
-					const summary = await api(`/api/v1/detect/${encodeURIComponent(jid)}/summary`);
-					if (summary?.result?.partial_error || Number(summary?.result?.failed_asset_count || 0) > 0) {
-						throw new Error("Incomplete inference coverage (partial_error); skipped GeoJSON missed-issue feedback to protect training data.");
-					}
-					const detCount = Number(summary?.result?.detection_count || 0);
-					let matchedCount = 0;
-					let missedAdded = 0;
-					if (batchAutoAddMissed && pair.geojson_path) {
-						setBatchStatus(`${prefix}Comparing against ${pair.geojson_name || "GeoJSON"} & auto-adding missed issues…`);
-						setBatchResults((prev) => prev.map((item, idx) => idx === i ? {
-							...item,
-							status_message: "Comparing against GeoJSON…"
-						} : item));
-						const imp = await post(`/api/v1/detect/${encodeURIComponent(jid)}/import-missed-geojson`, {
-							asset_path: pair.tif_path,
-							reflectance_map_path: pair.reflectance_map_path || null,
-							geojson_path: pair.geojson_path,
-							geojson_crs: batchCrs.trim() || null,
-							match_same_class_only: batchSameClassOnly,
-							include_layout_features: false,
-							replace_existing: false,
-							review_geojson_only: batchGeojsonOnly,
-							reward_matched_positives: batchRewardTp,
-							penalize_unmatched_false_positives: batchPenalizeFp,
-							exclude_hotspots_from_2x_weight: batchExcludeHotspot2x
-						});
-						missedAdded = Number(imp?.imported_missed_count || 0);
-						matchedCount = Number(imp?.matched_geojson_imported_count ?? imp?.already_detected_skipped ?? 0);
-					}
-					okSites += 1;
-					totalDet += detCount;
-					totalMatched += matchedCount;
-					totalMissed += missedAdded;
-					lastJobId = jid;
-					setBatchResults((prev) => prev.map((item, idx) => idx === i ? {
-						...item,
-						status: "completed",
-						status_message: void 0,
-						job_id: jid,
-						detections: detCount,
-						matched: matchedCount,
-						missed: missedAdded
-					} : item));
-				} catch (siteErr) {
-					const msg = siteErr instanceof Error ? siteErr.message : String(siteErr);
-					setBatchResults((prev) => prev.map((item, idx) => idx === i ? {
-						...item,
-						status: "failed",
-						status_message: void 0,
-						error: msg
-					} : item));
-				}
-			}
+			const res = await post("/api/v1/detect/batch-folder-job", {
+				source_root: batchRoot.trim(),
+				master_geojson_path: batchMasterGeojson.trim() || null,
+				module_type: (batchModuleType || moduleType || "").trim() || null,
+				weights_path: weightsPath.trim() || savedModels[0]?.path || null,
+				conf: confThresh,
+				iou: nmsIou,
+				class_agnostic_nms: crossClassNms,
+				consolidate_technology_classes: consolidateTech,
+				force_grayscale: forceGrayscale,
+				thermal_contrast_method: thermalContrast,
+				thermal_contrast_tables_only: tablesOnly,
+				tile_profile: tileProfile || null,
+				overlap_pct: overlapPct !== "" ? Number(overlapPct) : null,
+				hybrid_missed_defect_pipeline: hybridPass2,
+				pass2_conf_floor: Number(pass2Conf) || 0.12,
+				pass2_min_delta_t_c: Number(pass2DeltaT) || 2.5,
+				auto_add_missed: batchAutoAddMissed,
+				geojson_crs: batchCrs.trim() || null,
+				match_same_class_only: batchSameClassOnly,
+				review_geojson_only: batchGeojsonOnly,
+				reward_matched_positives: batchRewardTp,
+				penalize_unmatched_false_positives: batchPenalizeFp,
+				exclude_hotspots_from_2x_weight: batchExcludeHotspot2x
+			});
+			if (!res?.batch_id) throw new Error("Server did not return a batch_id.");
+			setActiveBatchId(res.batch_id);
+			saveLocal("det.activeBatchId", res.batch_id);
+			batchNotifiedRef.current = `watching:${res.batch_id}`;
+			applyServerBatchSnapshot(res, false);
+			notify(`Queued ${res.total_sites || pairs.length} site(s) on persistent GPU inference worker (${res.batch_id}). Safe to switch tabs or refresh.`, "ok");
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : String(err);
+			setBatchStatus(`Batch start failed: ${msg}`);
+			notify(msg, "err");
 		} finally {
-			setBatchRunning(false);
+			setBatchBusy(false);
 		}
-		const doneMsg = `Batch complete: ${okSites}/${pairs.length} site(s) · ${totalDet} detected · ${totalMatched} matched · +${totalMissed} missed auto-added.`;
-		setBatchStatus(doneMsg);
-		notify(doneMsg, okSites ? "ok" : "warn");
-		refreshHistory();
-		if (lastJobId) await reopenJob(lastJobId);
 	}
 	async function viewLog(kind) {
 		try {
 			const res = await api(`/api/v1/system/worker-logs?${qs({ kind })}`);
-			setWorkerLogText(typeof res === "string" ? res : res?.log || JSON.stringify(res, null, 2));
+			setWorkerLogText(typeof res === "string" ? res : (res?.content ?? res?.log ?? JSON.stringify(res, null, 2)));
 		} catch (err) {
 			notify(err instanceof Error ? err.message : "Log unavailable.", "warn");
 		}
@@ -18866,10 +19172,16 @@ function DetectPage({ subTab, onSubTabChange, classes, notify, confirmAction, ba
 												]
 											}),
 											batchRunning && /* @__PURE__ */ import_jsx_runtime.jsxs(Button, {
+												variant: "outline",
+												size: "sm",
+												onClick: () => void stopBatchDetect(false),
+												children: [/* @__PURE__ */ import_jsx_runtime.jsx(Square, { className: "h-3.5 w-3.5" }), " Stop after site"]
+											}),
+											batchRunning && /* @__PURE__ */ import_jsx_runtime.jsxs(Button, {
 												variant: "danger",
 												size: "sm",
-												onClick: stopBatchDetect,
-												children: [/* @__PURE__ */ import_jsx_runtime.jsx(Square, { className: "h-3.5 w-3.5" }), " Stop after site"]
+												onClick: () => void stopBatchDetect(true),
+												children: [/* @__PURE__ */ import_jsx_runtime.jsx(Square, { className: "h-3.5 w-3.5" }), " Cancel now"]
 											})
 										]
 									}),
@@ -19347,6 +19659,10 @@ function DetectPage({ subTab, onSubTabChange, classes, notify, confirmAction, ba
 											children: "Count"
 										}),
 										/* @__PURE__ */ import_jsx_runtime.jsx("th", {
+											className: "px-4 py-2.5 text-right",
+											children: "Missed Log"
+										}),
+										/* @__PURE__ */ import_jsx_runtime.jsx("th", {
 											className: "px-5 py-2.5 text-right",
 											children: "Action"
 										})
@@ -19367,6 +19683,34 @@ function DetectPage({ subTab, onSubTabChange, classes, notify, confirmAction, ba
 											/* @__PURE__ */ import_jsx_runtime.jsx("td", {
 												className: "px-4 py-2.5 text-right font-mono tabular-nums",
 												children: j.count ?? "—"
+											}),
+											/* @__PURE__ */ import_jsx_runtime.jsx("td", {
+												className: "px-4 py-2.5 text-right",
+												children: /* @__PURE__ */ import_jsx_runtime.jsxs("div", {
+													className: "inline-flex items-center justify-end gap-1",
+													children: [
+														/* @__PURE__ */ import_jsx_runtime.jsx(Button, {
+															variant: "ghost",
+															size: "xs",
+															onClick: () => void api(`/api/v1/detect/${encodeURIComponent(j.job_id)}/missed-diagnostics-log`).then((res) => {
+																const rows = Array.isArray(res?.entries) ? res.entries : [];
+																const formatted = rows.length
+																	? rows.map((e, i) => `${i + 1}. [${e.recorded_utc || e.diagnosed_at_utc || ""}] ${e.detection_id || ""} · ${e.class_name || ""} (${e.origin || "added"}) -> ${e.reason_code || ""}: ${e.reason_summary || e.summary || e.reason_label || ""}`).join("\n")
+																	: `No added/imported missed-issue diagnostic entries recorded yet for run ${j.job_id}.`;
+																setWorkerLogText(formatted);
+																notify(`Loaded ${rows.length} missed-issue log entry(ies).`, "ok");
+															}).catch((e) => notify(e.message, "warn")),
+															children: "View"
+														}),
+														/* @__PURE__ */ import_jsx_runtime.jsx(Button, {
+															variant: "outline",
+															size: "xs",
+															title: "Download missed-issue diagnostic log for this run",
+															onClick: () => void downloadUrl(`/api/v1/detect/${encodeURIComponent(j.job_id)}/missed-diagnostics-log/download`, `missed_issues_${String(j.job_id).slice(0, 8)}.log`).catch((e) => notify(e.message, "warn")),
+															children: /* @__PURE__ */ import_jsx_runtime.jsx(Download, { className: "h-3 w-3" })
+														})
+													]
+												})
 											}),
 											/* @__PURE__ */ import_jsx_runtime.jsx("td", {
 												className: "px-5 py-2.5 text-right",
@@ -19405,6 +19749,24 @@ function DetectPage({ subTab, onSubTabChange, classes, notify, confirmAction, ba
 									size: "xs",
 									onClick: () => void viewLog("missed"),
 									children: "Missed-issue log"
+								}),
+								/* @__PURE__ */ import_jsx_runtime.jsxs(Button, {
+									variant: "outline",
+									size: "xs",
+									onClick: () => void downloadUrl("/api/v1/system/worker-logs/download?kind=detect", "persistent_inference_worker.log").catch((e) => notify(e.message, "warn")),
+									children: [/* @__PURE__ */ import_jsx_runtime.jsx(Download, { className: "h-3 w-3" }), " Download Worker Log"]
+								}),
+								/* @__PURE__ */ import_jsx_runtime.jsxs(Button, {
+									variant: "outline",
+									size: "xs",
+									onClick: () => void downloadUrl("/api/v1/system/worker-logs/download?kind=missed", "missed_detections_diagnostics.log").catch((e) => notify(e.message, "warn")),
+									children: [/* @__PURE__ */ import_jsx_runtime.jsx(Download, { className: "h-3 w-3" }), " Download Missed Log"]
+								}),
+								activeJobId && /* @__PURE__ */ import_jsx_runtime.jsxs(Button, {
+									variant: "outline",
+									size: "xs",
+									onClick: () => void downloadUrl(`/api/v1/jobs/${encodeURIComponent(activeJobId)}/log`, `detect_job_${String(activeJobId).slice(0, 8)}.log`).catch((e) => notify(e.message, "warn")),
+									children: [/* @__PURE__ */ import_jsx_runtime.jsx(Download, { className: "h-3 w-3" }), " Active Job Log"]
 								})
 							]
 						}),
@@ -19680,7 +20042,7 @@ function ProjectsWorkspace({ subTab, onSubTabChange, onNavigate, notify, pipelin
 					}) : filtered.length === 0 ? /* @__PURE__ */ import_jsx_runtime.jsx(EmptyState, {
 						icon: /* @__PURE__ */ import_jsx_runtime.jsx(FolderKanban, { className: "h-5 w-5" }),
 						title: projects.length ? "No matching projects" : "No projects yet",
-						description: projects.length ? "Clear or adjust your search filter to see all registered projects." : backendOnline ? "Create your first project above to track thermography runs and export reports." : "Connect the local SolarPV API server to load existing projects or create new ones.",
+						description: projects.length ? "Clear or adjust your search filter to see all registered projects." : backendOnline ? "Create your first project above to track thermography runs and export reports." : "Connect the local HelioRise API server to load existing projects or create new ones.",
 						action: projects.length ? /* @__PURE__ */ import_jsx_runtime.jsx(Button, {
 							variant: "outline",
 							size: "sm",
@@ -19775,7 +20137,7 @@ function ProjectsWorkspace({ subTab, onSubTabChange, onNavigate, notify, pipelin
 	});
 }
 // src/components/workspaces/ReviewPage.tsx
-function ReviewPage({ subTab, onSubTabChange, classes, notify, confirmAction, backendOnline, assetPath, rasterDims, moduleType, activeJobId, detections, setDetections, batchSites, onSwitchBatchSite, onReloadActiveJob, vlmAutoPrompt, setVlmAutoPrompt, onOpenRawModal, onOpenNativeModal, onSelectionChange, onOpenDetect, onOpenTrainVlm, onRefreshClasses }) {
+function ReviewPage({ isActiveTab = true, subTab, onSubTabChange, classes, notify, confirmAction, backendOnline, assetPath, rasterDims, moduleType, activeJobId, activeRunId, detections, setDetections, batchSites, onSwitchBatchSite, onReloadActiveJob, vlmAutoPrompt, setVlmAutoPrompt, onOpenRawModal, onOpenNativeModal, onSelectionChange, onOpenDetect, onOpenTrainVlm, onRefreshClasses }) {
 	const [rasterW, rasterH] = Array.isArray(rasterDims) && rasterDims[0] > 0 && rasterDims[1] > 0 ? rasterDims : [1024, 1024];
 	const [missedGeoOnlyReview, setMissedGeoOnlyReview] = import_react.useState(false);
 	const [missedRewardTp, setMissedRewardTp] = import_react.useState(true);
@@ -19785,8 +20147,16 @@ function ReviewPage({ subTab, onSubTabChange, classes, notify, confirmAction, ba
 	const [showRight, setShowRight] = import_react.useState(true);
 	const [selectedId, setSelectedId] = import_react.useState(null);
 	const [multiSelectedIds, setMultiSelectedIds] = import_react.useState([]);
+	const [deletedItems, setDeletedItems] = import_react.useState([]);
 	const [dirtyCount, setDirtyCount] = import_react.useState(0);
 	const [undoStack, setUndoStack] = import_react.useState([]);
+	import_react.useEffect(() => {
+		setDeletedItems([]);
+		setMultiSelectedIds([]);
+		setSelectedId(null);
+		setDirtyCount(0);
+		setUndoStack([]);
+	}, [activeJobId]);
 	const [clipboard, setClipboard] = import_react.useState(null);
 	const [vectorTool, setVectorTool] = import_react.useState("select");
 	const [vertexSnap, setVertexSnap] = import_react.useState(true);
@@ -19877,8 +20247,8 @@ function ReviewPage({ subTab, onSubTabChange, classes, notify, confirmAction, ba
 			notify(err instanceof Error ? err.message : "Server file browser unavailable.", "warn");
 		}
 	}
-	function pushUndo(prev) {
-		setUndoStack((s) => [...s.slice(-24), prev]);
+	function pushUndo(prev, prevDeleted = deletedItems) {
+		setUndoStack((s) => [...s.slice(-24), { detections: prev, deletedItems: prevDeleted }]);
 	}
 	function updateBoxStatus(status, advance = false) {
 		if (!selectedId) return;
@@ -19909,10 +20279,12 @@ function ReviewPage({ subTab, onSubTabChange, classes, notify, confirmAction, ba
 			const excl = actionKind === "reject";
 			setDetections((prev) => prev.map((d) => targetIds.includes(d.id) ? { ...d, review_status: st, excluded: excl } : d));
 			if (backendOnline && activeJobId) {
-				await Promise.all(targetIds.slice(0, 250).map((did) => Promise.all([
-					post(`/api/v1/detections/${encodeURIComponent(did)}/review`, { status: st, notes: "" }).catch(() => {}),
-					excl ? post(`/api/v1/detections/${encodeURIComponent(did)}/exclude`, { excluded: true }).catch(() => {}) : Promise.resolve()
-				])));
+				await post(`/api/v1/detect/${encodeURIComponent(activeJobId)}/detections/bulk-review`, {
+					detection_ids: targetIds,
+					status: st,
+					excluded: excl,
+					notes: ""
+				});
 			}
 			notify(`${actionKind === "confirm" ? "Confirmed" : "Rejected & excluded"} ${targetIds.length} selected detection(s).`, "ok");
 		} else if (actionKind === "reclassify") {
@@ -19947,7 +20319,12 @@ function ReviewPage({ subTab, onSubTabChange, classes, notify, confirmAction, ba
 		}
 		const chosen = detections.filter((d) => multiSelectedIds.includes(d.id));
 		const bb = quadBbox(chosen.flatMap((d) => d.points));
-		pushUndo(detections);
+		pushUndo(detections, deletedItems);
+		setDeletedItems((prevDel) => {
+			const seen = new Set(prevDel.map((x) => x.id));
+			const extra = chosen.filter((c) => !seen.has(c.id)).map((c) => ({ id: c.id, manual: Boolean(c.manual), asset_path: c.asset_path || assetPath || void 0 }));
+			return [...prevDel, ...extra];
+		});
 		const merged = {
 			...chosen[0],
 			id: makeManualAnnotationId("man"),
@@ -19967,22 +20344,34 @@ function ReviewPage({ subTab, onSubTabChange, classes, notify, confirmAction, ba
 			return;
 		}
 		try {
-			const payloadItems = detections.map((d) => ({
-				id: d.id,
-				asset_path: assetPath || void 0,
-				manual: Boolean(d.manual),
-				deleted: false,
-				excluded: d.excluded === void 0 ? null : Boolean(d.excluded),
-				class_index: d.class_id,
-				polygon: d.points,
-				review_status: d.review_status === "excluded" ? "rejected" : (d.review_status || "needs_review"),
-				notes: d.notes ?? "",
-				edit_geometry_or_class: true,
-				edit_review: true
+			const activeIds = new Set(detections.map((d) => d.id));
+			const deletedPayload = deletedItems.filter((x) => x?.id && !activeIds.has(x.id)).map((x) => ({
+				id: x.id,
+				asset_path: x.asset_path || assetPath || void 0,
+				manual: Boolean(x.manual || String(x.id).startsWith("man-")),
+				deleted: true
 			}));
+			const payloadItems = [
+				...deletedPayload,
+				...detections.map((d) => ({
+					id: d.id,
+					asset_path: d.asset_path || assetPath || void 0,
+					manual: Boolean(d.manual),
+					deleted: false,
+					excluded: d.excluded === void 0 ? null : Boolean(d.excluded),
+					class_index: d.class_id,
+					polygon: d.points,
+					review_status: d.review_status === "excluded" ? "rejected" : (d.review_status || "needs_review"),
+					notes: d.notes ?? "",
+					edit_geometry_or_class: true,
+					edit_review: true
+				}))
+			];
 			await post(`/api/v1/detect/${encodeURIComponent(activeJobId)}/save-all`, { items: payloadItems });
+			setDeletedItems([]);
 			setDirtyCount(0);
-			notify("Saved all review changes & synced manual boxes.", "ok");
+			if (onReloadActiveJob) await onReloadActiveJob();
+			notify("Saved latest review changes & synced reviewed training datasets.", "ok");
 		} catch (err) {
 			notify(err instanceof Error ? err.message : "Save all failed.", "err");
 		}
@@ -19991,7 +20380,12 @@ function ReviewPage({ subTab, onSubTabChange, classes, notify, confirmAction, ba
 		if (!undoStack.length) return;
 		const prev = undoStack[undoStack.length - 1];
 		setUndoStack((s) => s.slice(0, -1));
-		setDetections(prev);
+		if (Array.isArray(prev)) {
+			setDetections(prev);
+		} else if (prev && Array.isArray(prev.detections)) {
+			setDetections(prev.detections);
+			setDeletedItems(Array.isArray(prev.deletedItems) ? prev.deletedItems : []);
+		}
 		setDirtyCount((c) => Math.max(0, c - 1));
 	}
 	async function handleImportGeoJson(replaceAll) {
@@ -20227,6 +20621,7 @@ function ReviewPage({ subTab, onSubTabChange, classes, notify, confirmAction, ba
 		if (page !== safePage) setPage(safePage);
 	}, [page, safePage]);
 	import_react.useEffect(() => {
+		if (!isActiveTab) return;
 		const onKey = (e) => {
 			const target = e.target;
 			const inInput = target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable);
@@ -20316,6 +20711,32 @@ function ReviewPage({ subTab, onSubTabChange, classes, notify, confirmAction, ba
 	const stageScale = Math.min(Math.max(200, stageBox[0] - 20) / Math.max(1, rasterW), Math.max(200, stageBox[1] - 20) / Math.max(1, rasterH));
 	const stageDispW = Math.max(200, Math.round(rasterW * stageScale));
 	const stageDispH = Math.max(200, Math.round(rasterH * stageScale));
+	const reviewXyz = useNativeXyzTiles({ enabled: Boolean(backendOnline && activeRunId && assetPath && subTab === "map"), runId: activeRunId, assetPath, zoom, pan, stageBox, padding: 20, fallbackW: rasterW, fallbackH: rasterH });
+	async function projectSingleIssueToRaw(detId, polyPts, clsId) {
+		if (!backendOnline || !activeJobId || !detId || !Array.isArray(polyPts) || polyPts.length < 3) return;
+		try {
+			const res = await post(`/api/v1/detect/${encodeURIComponent(activeJobId)}/project-single-issue`, {
+				polygon: polyPts,
+				class_index: clsId ?? 1
+			});
+			if (!res || typeof res !== "object") return;
+			const nextRawImgs = mapMarkersAndPathsToRawImages(res.raw_image_markers || [], res.nearest_raw_images || []);
+			const rMax = res.t_max_c ?? null;
+			const rMin = res.t_min_c ?? null;
+			const rDt = res.delta_t_c ?? null;
+			const uncal = hasSuspiciousUncalibratedNegativeTemp(rMax, rMin);
+			setDetections((prev) => prev.map((d) => {
+				if (d.id !== detId) return d;
+				return {
+					...d,
+					raw_images: nextRawImgs.length > 0 ? nextRawImgs : d.raw_images,
+					max_temp: (!uncal && rMax != null) ? Number(Number(rMax).toFixed(2)) : d.max_temp,
+					min_temp: (!uncal && rMin != null) ? Number(Number(rMin).toFixed(2)) : d.min_temp,
+					delta_t: (!uncal && rDt != null) ? Number(Number(rDt).toFixed(2)) : d.delta_t
+				};
+			}));
+		} catch {}
+	}
 	function toCanvasCoords(clientX, clientY) {
 		const rect = stageRef.current?.getBoundingClientRect();
 		if (!rect) return [0, 0];
@@ -20346,12 +20767,15 @@ function ReviewPage({ subTab, onSubTabChange, classes, notify, confirmAction, ba
 					points: pts,
 					source: "manual",
 					manual: true,
+					persisted: false,
+					unsavedGeometry: true,
 					review_status: "needs_review"
 				};
 				setDetections((prev) => [...prev, created]);
 				setSelectedId(created.id);
 				setDirtyCount((c) => c + 1);
 				setPolyDraft([]);
+				void projectSingleIssueToRaw(created.id, created.points, created.class_id);
 			} else setPolyDraft(next);
 			return;
 		}
@@ -20391,7 +20815,8 @@ function ReviewPage({ subTab, onSubTabChange, classes, notify, confirmAction, ba
 			}
 			setDetections((prev) => prev.map((d) => d.id === movingBox.id ? {
 				...d,
-				points: translateQuad(d.points, dx, dy)
+				points: translateQuad(d.points, dx, dy),
+				unsavedGeometry: true
 			} : d));
 			setMovingBox({
 				id: movingBox.id,
@@ -20431,11 +20856,14 @@ function ReviewPage({ subTab, onSubTabChange, classes, notify, confirmAction, ba
 						points: rectToQuad(start[0], start[1], current[0], current[1]),
 						source: "manual",
 						manual: true,
+						persisted: false,
+						unsavedGeometry: true,
 						review_status: "needs_review"
 					};
 					setDetections((prev) => [...prev, created]);
 					setSelectedId(created.id);
 					setDirtyCount((c) => c + 1);
+					void projectSingleIssueToRaw(created.id, created.points, created.class_id);
 				}
 			}
 			setDragBox(null);
@@ -20581,6 +21009,10 @@ function ReviewPage({ subTab, onSubTabChange, classes, notify, confirmAction, ba
 									import_jsx_runtime.jsxs(Button, { variant: "outline", size: "xs", className: "h-6 px-1.5 text-[11px] text-amber-600 dark:text-amber-400", disabled: !selectedId, onClick: () => updateBoxStatus("needs_review"), children: [import_jsx_runtime.jsx(CircleQuestionMark, { className: "h-3 w-3" }), "Review"] }),
 									import_jsx_runtime.jsxs(Button, { variant: "outline", size: "xs", className: "h-6 px-1.5 text-[11px] text-red-600 dark:text-red-400", disabled: !selectedId, onClick: () => updateBoxStatus("rejected"), children: [import_jsx_runtime.jsx(X, { className: "h-3 w-3" }), "Reject"] }),
 									import_jsx_runtime.jsx(Button, { variant: "ghost", size: "xs", className: "h-6 px-1.5 text-[11px]", disabled: !selectedId, onClick: () => updateBoxStatus("excluded"), children: "Exclude" }),
+									import_jsx_runtime.jsx(Button, { variant: multiSelectedIds.length > 1 ? "primary" : "outline", size: "xs", className: "h-6 px-1.5 text-[11px] shrink-0", title: "QGIS Shortcut S (or Ctrl+A): Select / Deselect all visible detections", onClick: () => toggleSelectAllVisibleQgis(), children: multiSelectedIds.length > 1 ? `Selected (${multiSelectedIds.length}) [S]` : "Select All [S]" }),
+									multiSelectedIds.length > 1 && import_jsx_runtime.jsx(Button, { variant: "outline", size: "xs", className: "h-6 px-1.5 text-[11px] shrink-0 text-emerald-500", onClick: () => void applyBatchActionToMultiSelected("confirm"), children: `✓ All (${multiSelectedIds.length})` }),
+									multiSelectedIds.length > 1 && import_jsx_runtime.jsx(Button, { variant: "outline", size: "xs", className: "h-6 px-1.5 text-[11px] shrink-0 text-red-500", onClick: () => void applyBatchActionToMultiSelected("reject"), children: `✕ All (${multiSelectedIds.length})` }),
+									multiSelectedIds.length > 1 && import_jsx_runtime.jsx(Button, { variant: "outline", size: "xs", className: "h-6 px-1.5 text-[11px] shrink-0", onClick: () => void applyBatchActionToMultiSelected("reclassify"), children: "Set Class" }),
 									import_jsx_runtime.jsx("div", { className: "mx-0.5 h-4 w-px shrink-0 bg-[var(--border-hairline)]" }),
 									import_jsx_runtime.jsx(Button, { variant: "ghost", size: "icon", className: "h-6 w-6", disabled: !undoStack.length, onClick: performUndo, title: "Undo (Ctrl+Z)", children: import_jsx_runtime.jsx(Undo2, { className: "h-3.5 w-3.5" }) }),
 									import_jsx_runtime.jsx(Button, { variant: "ghost", size: "icon", className: "h-6 w-6", disabled: !selectedBox, onClick: () => { if (selectedBox) { setClipboard(selectedBox); notify("Copied box.", "info"); } }, title: "Copy", children: import_jsx_runtime.jsx(Copy, { className: "h-3.5 w-3.5" }) }),
@@ -20592,10 +21024,11 @@ function ReviewPage({ subTab, onSubTabChange, classes, notify, confirmAction, ba
 										onClick: () => {
 											if (!clipboard) return;
 											pushUndo(detections);
-											const copy = { ...clipboard, id: makeManualAnnotationId("man"), points: translateQuad(clipboard.points, 18, 18), manual: true, source: "manual" };
+											const copy = { ...clipboard, id: makeManualAnnotationId("man"), points: translateQuad(clipboard.points, 18, 18), manual: true, persisted: false, unsavedGeometry: true, source: "manual" };
 											setDetections((prev) => [...prev, copy]);
 											setSelectedId(copy.id);
 											setDirtyCount((c) => c + 1);
+											void projectSingleIssueToRaw(copy.id, copy.points, copy.class_id);
 										},
 										title: "Paste",
 										children: import_jsx_runtime.jsx(Plus, { className: "h-3.5 w-3.5" })
@@ -20607,8 +21040,13 @@ function ReviewPage({ subTab, onSubTabChange, classes, notify, confirmAction, ba
 										disabled: !selectedId,
 										onClick: () => {
 											if (!selectedId) return;
-											pushUndo(detections);
+											const targetBox = detections.find((d) => d.id === selectedId);
+											pushUndo(detections, deletedItems);
+											if (targetBox) {
+												setDeletedItems((prevDel) => prevDel.some((x) => x.id === targetBox.id) ? prevDel : [...prevDel, { id: targetBox.id, manual: Boolean(targetBox.manual), asset_path: targetBox.asset_path || assetPath || void 0 }]);
+											}
 											setDetections((prev) => prev.filter((d) => d.id !== selectedId));
+											setMultiSelectedIds((prevIds) => prevIds.filter((id) => id !== selectedId));
 											setSelectedId(null);
 											setDirtyCount((c) => c + 1);
 										},
@@ -20712,7 +21150,7 @@ function ReviewPage({ subTab, onSubTabChange, classes, notify, confirmAction, ba
 										children: [
 											import_jsx_runtime.jsx(Button, { variant: "ghost", size: "icon", className: "h-6 w-6", onClick: () => setZoom((z) => Math.max(0.25, z / 1.25)), title: "Zoom out", children: import_jsx_runtime.jsx(ZoomOut, { className: "h-3.5 w-3.5" }) }),
 											import_jsx_runtime.jsx(Button, { variant: "ghost", size: "xs", className: "h-6 px-1.5 text-[11px]", onClick: () => { setZoom(1); setPan([0, 0]); }, title: "Fit view", children: "Fit" }),
-											import_jsx_runtime.jsx(Button, { variant: "ghost", size: "icon", className: "h-6 w-6", onClick: () => setZoom((z) => Math.min(6, z * 1.25)), title: "Zoom in", children: import_jsx_runtime.jsx(ZoomIn, { className: "h-3.5 w-3.5" }) }),
+											import_jsx_runtime.jsx(Button, { variant: "ghost", size: "icon", className: "h-6 w-6", onClick: () => setZoom((z) => Math.min(24, z * 1.25)), title: "Zoom in", children: import_jsx_runtime.jsx(ZoomIn, { className: "h-3.5 w-3.5" }) }),
 											import_jsx_runtime.jsx(Button, { variant: showRejected ? "outline" : "ghost", size: "icon", className: "h-6 w-6", onClick: () => setShowRejected((v) => !v), title: "Show/hide rejected", children: showRejected ? import_jsx_runtime.jsx(Eye, { className: "h-3.5 w-3.5" }) : import_jsx_runtime.jsx(EyeOff, { className: "h-3.5 w-3.5" }) }),
 											import_jsx_runtime.jsx(Button, { variant: showNames ? "outline" : "ghost", size: "xs", className: "h-6 px-1.5 text-[11px]", onClick: () => setShowNames((v) => !v), children: "Names" }),
 											import_jsx_runtime.jsx(Button, { variant: enhanceContrast ? "outline" : "ghost", size: "xs", className: "h-6 px-1.5 text-[11px]", onClick: () => setEnhanceContrast((v) => !v), children: "Contrast" }),
@@ -20822,13 +21260,13 @@ function ReviewPage({ subTab, onSubTabChange, classes, notify, confirmAction, ba
 										onPointerMove: handlePointerMove,
 										onPointerUp: handlePointerUp,
 										onContextMenu: (e) => e.preventDefault(),
-										onWheel: (e) => setZoom((z) => Math.max(.25, Math.min(6, z * (e.deltaY < 0 ? 1.12 : 1 / 1.12)))),
+										onWheel: (e) => setZoom((z) => Math.max(.25, Math.min(24, z * (e.deltaY < 0 ? 1.15 : 1 / 1.15)))),
 										className: "relative flex-1 overflow-hidden bg-[var(--canvas-stage)] select-none",
 										style: { cursor: vectorTool === "pan" || panning ? "grab" : vectorTool === "poly4" || vectorTool === "obb3" || vectorTool === "neg" ? "crosshair" : "default" },
 										children: [
 											/* @__PURE__ */ import_jsx_runtime.jsx("div", {
 												className: "pointer-events-none absolute left-3 top-3 z-10 rounded-md border border-[var(--border-hairline)] bg-[var(--surface-primary)]/90 px-2.5 py-1 text-[11px] text-[var(--text-secondary)]",
-												children: activeJobId ? `Run: ${activeJobId}` : "No active run"
+												children: activeJobId ? `Run: ${activeJobId.slice(0, 12)}${reviewXyz.tileInfo && reviewXyz.tiles.length > 0 ? ` · XYZ z${reviewXyz.tileZoom}/${reviewXyz.tileInfo.max_zoom} (${reviewXyz.tiles.length} tiles)` : ""}` : "No active run"
 											}),
 											/* @__PURE__ */ import_jsx_runtime.jsx("div", {
 												className: "absolute right-3 top-3 z-10",
@@ -20870,59 +21308,60 @@ function ReviewPage({ subTab, onSubTabChange, classes, notify, confirmAction, ba
 												},
 												children: /* @__PURE__ */ import_jsx_runtime.jsxs("div", {
 													className: "relative h-full w-full overflow-hidden rounded border border-[var(--border-strong)] bg-slate-900 shadow-xl",
-													style: { filter: enhanceContrast ? "contrast(1.35) brightness(1.06)" : void 0 },
-													children: [assetPath && /* @__PURE__ */ import_jsx_runtime.jsx(ProtectedImg, {
-														src: `/api/v1/annotation/overview?${qs({
-															path: assetPath,
-															max_side: 1536
-														})}`,
-														alt: "Orthomosaic",
-														draggable: false,
-														className: "h-full w-full object-fill pointer-events-none"
-													}), /* @__PURE__ */ import_jsx_runtime.jsxs("svg", {
-														className: "pointer-events-none absolute inset-0 h-full w-full",
-														viewBox: `0 0 ${rasterW} ${rasterH}`,
+													children: [
+														assetPath && /* @__PURE__ */ import_jsx_runtime.jsx(ProtectedImg, {
+															src: `/api/v1/annotation/overview?${qs({
+																path: assetPath,
+																max_side: 2560,
+																enhance: enhanceContrast ? "1" : void 0
+															})}`,
+															alt: "Orthomosaic",
+															draggable: false,
+															className: "h-full w-full pointer-events-none",
+															style: { width: "100%", height: "100%", objectFit: "fill" }
+														}),
+														activeRunId && reviewXyz.tileInfo?.asset_id && reviewXyz.tiles.map((t) => /* @__PURE__ */ import_jsx_runtime.jsx(ProtectedImg, {
+															src: `/api/v1/runs/${encodeURIComponent(activeRunId)}/tiles/${encodeURIComponent(reviewXyz.tileInfo.asset_id)}/${t.z}/${t.x}/${t.y}.png${enhanceContrast ? "?enhance=1" : ""}`,
+															alt: "",
+															draggable: false,
+															className: "pointer-events-none absolute",
+															style: {
+																position: "absolute",
+																left: `${t.leftPct}%`,
+																top: `${t.topPct}%`,
+																width: `${t.widthPct}%`,
+																height: `${t.heightPct}%`,
+																maxWidth: "none",
+																pointerEvents: "none"
+															}
+														}, t.key)),
+														/* @__PURE__ */ import_jsx_runtime.jsxs("svg", {
+															className: "pointer-events-none absolute inset-0 h-full w-full",
+															viewBox: `0 0 ${rasterW} ${rasterH}`,
+															shapeRendering: "geometricPrecision",
 														children: [
 															filteredDetections.map((b) => {
 																const cls = classes.find((c) => c.id === b.class_id);
 																const isSel = b.id === selectedId || multiSelectedIds.includes(b.id);
 																const bb = quadBbox(b.points);
-																const [cx, cy] = quadCenter(b.points);
-																const triR = Math.max(5, Math.min(13, 10 / Math.sqrt(Math.max(0.5, zoom))));
-																const badgeColor = b.review_status === "rejected" ? "#ef4444" : b.manual ? "#d946ef" : "#16a34a";
-																const strokeCol = isSel ? "#22d3ee" : "#1e1b4b";
-																const dash = `${Math.max(3, 5 / zoom)} ${Math.max(2.5, 4 / zoom)}`;
+																const pxPerUnit = Math.max(0.01, stageScale * zoom);
+																const strokeCol = isSel ? "#22d3ee" : classColor(cls || b.class_id || 0);
+																const sw = (isSel ? 2.4 : 1.6) / pxPerUnit;
+																const dash = `${5 / pxPerUnit} ${4 / pxPerUnit}`;
 																return import_jsx_runtime.jsxs("g", {
 																	children: [
 																		import_jsx_runtime.jsx("polygon", {
 																			points: b.points.map(([x, y]) => `${x},${y}`).join(" "),
-																			fill: isSel ? "rgba(34,211,238,0.10)" : "transparent",
+																			fill: isSel ? "rgba(34,211,238,0.12)" : "rgba(255,255,255,0.03)",
 																			stroke: strokeCol,
-																			strokeWidth: (isSel ? 2.4 : 1.6) / zoom,
+																			strokeWidth: sw,
 																			strokeDasharray: dash
-																		}),
-																		import_jsx_runtime.jsx("polygon", {
-																			points: `${cx},${cy - triR} ${cx + triR * 0.95},${cy + triR * 0.78} ${cx - triR * 0.95},${cy + triR * 0.78}`,
-																			fill: badgeColor,
-																			stroke: "#ffffff",
-																			strokeWidth: Math.max(0.8, 1.2 / zoom),
-																			strokeLinejoin: "round"
-																		}),
-																		import_jsx_runtime.jsx("text", {
-																			x: cx,
-																			y: cy + triR * 0.48,
-																			textAnchor: "middle",
-																			fill: "#ffffff",
-																			fontSize: triR * 1.15,
-																			fontFamily: "Plus Jakarta Sans, sans-serif",
-																			fontWeight: "800",
-																			children: "!"
 																		}),
 																		showNames && isSel && import_jsx_runtime.jsx("text", {
 																			x: bb.x,
-																			y: Math.max(12, bb.y - 4),
+																			y: Math.max(12 / pxPerUnit, bb.y - 4 / pxPerUnit),
 																			fill: "#22d3ee",
-																			fontSize: Math.max(10, 11.5 / zoom),
+																			fontSize: 12 / pxPerUnit,
 																			fontFamily: "JetBrains Mono, monospace",
 																			fontWeight: "600",
 																			children: getClassDisplayName(cls, b.class_name)
@@ -21014,19 +21453,7 @@ function ReviewPage({ subTab, onSubTabChange, classes, notify, confirmAction, ba
 															className: "text-[11px] font-semibold uppercase tracking-wider text-[var(--accent)]",
 															children: "Selected Issue Inspector"
 														}),
-														import_jsx_runtime.jsxs("label", {
-															className: "inline-flex items-center gap-1 text-[10px] text-[var(--text-muted)] cursor-pointer",
-															title: "Show Stage-2 visual classes (Dirt, Vegetation, Shadow, Soiling, Cracks) for manual RGB reclassification",
-															children: [
-																import_jsx_runtime.jsx("input", {
-																	type: "checkbox",
-																	checked: showStage2RgbClasses,
-																	onChange: (e) => setShowStage2RgbClasses(e.target.checked),
-																	className: "h-3 w-3 accent-cyan-600"
-																}),
-																"+ RGB classes"
-															]
-														})
+null
 													]
 												}),
 												/* @__PURE__ */ import_jsx_runtime.jsx(Input, {
@@ -21121,16 +21548,48 @@ function ReviewPage({ subTab, onSubTabChange, classes, notify, confirmAction, ba
 															className: "rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-[11px] text-[var(--text-secondary)]",
 															children: `Why missed: ${selectedBox.missed_diagnosis.reason_summary}`
 														}),
+														selectedBox.raw_image_check?.verdict_summary && import_jsx_runtime.jsx("div", {
+															className: `rounded border px-2 py-1.5 text-[11px] ${selectedBox.raw_image_check.present_in_raw_images ? "border-emerald-500/40 bg-emerald-500/10 text-[var(--text-primary)]" : "border-[var(--border-hairline)] bg-[var(--surface-primary)] text-[var(--text-secondary)]"}`,
+															children: selectedBox.raw_image_check.verdict_summary
+														}),
 														import_jsx_runtime.jsx(Button, {
 															variant: "outline",
 															size: "xs",
 															className: "w-full",
-															onClick: () => void post(`/api/v1/detect/${encodeURIComponent(activeJobId)}/check-issue-in-raw-images`, {
-																detection_id: selectedBox.id,
-																asset_path: assetPath || null,
-																class_index: selectedBox.class_id || 1,
-																polygon: selectedBox.points
-															}).then((r) => notify(r?.verdict_summary || `Checked ${r?.checked_frame_count ?? 0} raw frame(s).`, "ok")).catch((e) => notify(e.message, "warn")),
+															onClick: () => {
+																const targetId = selectedBox.id;
+																void post(`/api/v1/detect/${encodeURIComponent(activeJobId)}/check-issue-in-raw-images`, {
+																	detection_id: targetId,
+																	asset_path: assetPath || null,
+																	class_index: selectedBox.class_id || 1,
+																	polygon: selectedBox.points
+																}).then((r) => {
+																	if (r && typeof r === "object") {
+																		const nextImgs = mapMarkersAndPathsToRawImages(r.raw_image_markers || [], r.nearest_raw_images || []);
+																		const rMax = r.t_max_c ?? null;
+																		const rMin = r.t_min_c ?? null;
+																		const rDt = r.delta_t_c ?? null;
+																		const uncal = hasSuspiciousUncalibratedNegativeTemp(rMax, rMin);
+																		setDetections((prev) => prev.map((d) => d.id !== targetId ? d : {
+																			...d,
+																			missed_diagnosis: r.missed_diagnosis || d.missed_diagnosis,
+																			raw_image_check: {
+																				checked_frame_count: r.checked_frame_count,
+																				present_frame_count: r.present_frame_count,
+																				present_in_raw_images: r.present_in_raw_images,
+																				verdict_summary: r.verdict_summary,
+																				frame_checks: r.frame_checks
+																			},
+																			raw_images: nextImgs.length > 0 ? nextImgs : d.raw_images,
+																			max_temp: (!uncal && rMax != null) ? Number(Number(rMax).toFixed(2)) : d.max_temp,
+																			min_temp: (!uncal && rMin != null) ? Number(Number(rMin).toFixed(2)) : d.min_temp,
+																			delta_t: (!uncal && rDt != null) ? Number(Number(rDt).toFixed(2)) : d.delta_t,
+																			unsavedGeometry: d.persisted !== false ? false : d.unsavedGeometry
+																		}));
+																	}
+																	notify(r?.verdict_summary || `Checked ${r?.checked_frame_count ?? 0} raw frame(s).`, "ok");
+																}).catch((e) => notify(e.message, "warn"));
+															},
 															children: "Check Issue in Covering Raw Frames"
 														}),
 														defectGuidance && import_jsx_runtime.jsx("div", {
@@ -21148,7 +21607,8 @@ function ReviewPage({ subTab, onSubTabChange, classes, notify, confirmAction, ba
 											const h = import_jsx_runtime.jsx;
 											const jsxs = import_jsx_runtime.jsxs;
 											const galleryItems = [];
-											if (selectedBox && activeJobId && !selectedBox.id.startsWith("man-")) {
+											const isPersistedBox = Boolean(selectedBox && selectedBox.persisted !== false);
+											if (selectedBox && activeJobId && isPersistedBox && !selectedBox.unsavedGeometry) {
 												galleryItems.push({
 													url: `/api/v1/detect/${encodeURIComponent(activeJobId)}/detections/${encodeURIComponent(selectedBox.id)}/crop`,
 													filename: `${selectedBox.id}_ortho_crop.jpg`,
@@ -21157,19 +21617,18 @@ function ReviewPage({ subTab, onSubTabChange, classes, notify, confirmAction, ba
 												});
 											}
 											if (assetPath) {
-												const centerPt = selectedBox?.points?.length ? quadCenter(selectedBox.points) : null;
 												galleryItems.push({
 													url: `/api/v1/annotation/overview?${qs({ path: assetPath, max_side: 1200 })}`,
 													filename: shortPath(assetPath, 1),
 													label: "Site Map",
-													marker_px: centerPt,
 													image_size: [rasterW, rasterH],
-													alreadyMarked: false
+													alreadyMarked: true
 												});
 											}
 											for (const [idx, rImg] of (selectedBox?.raw_images || []).slice(0, 4).entries()) {
 												const slotNo = rImg.slot || (idx + 1);
-												const markedUrl = (activeJobId && selectedBox && !selectedBox.id.startsWith("manual-"))
+												const canUseServerMarked = Boolean(activeJobId && selectedBox && isPersistedBox && !selectedBox.unsavedGeometry);
+												const markedUrl = canUseServerMarked
 													? `/api/v1/detect/${encodeURIComponent(activeJobId)}/detections/${encodeURIComponent(selectedBox.id)}/issue-raw-image/${slotNo}`
 													: "";
 												galleryItems.push({
@@ -21218,6 +21677,27 @@ function ReviewPage({ subTab, onSubTabChange, classes, notify, confirmAction, ba
 																		title: `Open ${gItem.filename} (${gIdx + 1}/${galleryItems.length})`,
 																		children: [
 																			h(ProtectedImg, { src: gItem.url, alt: gItem.filename, className: "h-full w-full object-cover transition-transform duration-150 group-hover:scale-105" }),
+																			!gItem.alreadyMarked && Array.isArray(gItem.image_size) && gItem.image_size[0] > 0 && gItem.image_size[1] > 0 && (Array.isArray(gItem.polygon_px) || Array.isArray(gItem.marker_px)) && h("svg", {
+																				viewBox: `0 0 ${gItem.image_size[0]} ${gItem.image_size[1]}`,
+																				preserveAspectRatio: "xMidYMid slice",
+																				className: "pointer-events-none absolute inset-0 h-full w-full",
+																				children: [
+																					Array.isArray(gItem.polygon_px) && gItem.polygon_px.length >= 3 && h("polygon", {
+																						points: gItem.polygon_px.map(([px, py]) => `${px},${py}`).join(" "),
+																						fill: "rgba(34,211,238,0.16)",
+																						stroke: "#22d3ee",
+																						strokeWidth: Math.max(3, Math.min(gItem.image_size[0], gItem.image_size[1]) * 0.012)
+																					}, "poly"),
+																					Array.isArray(gItem.marker_px) && gItem.marker_px.length >= 2 && h("circle", {
+																						cx: gItem.marker_px[0],
+																						cy: gItem.marker_px[1],
+																						r: Math.max(5, Math.min(gItem.image_size[0], gItem.image_size[1]) * 0.018),
+																						fill: "#ef4444",
+																						stroke: "#ffffff",
+																						strokeWidth: Math.max(2, Math.min(gItem.image_size[0], gItem.image_size[1]) * 0.007)
+																					}, "pin")
+																				]
+																			}),
 																			h("span", { className: "absolute bottom-1.5 left-1.5 rounded bg-slate-950/80 px-1.5 py-0.5 font-mono text-[9.5px] text-slate-200", children: gItem.label })
 																		]
 																	}))
@@ -21765,39 +22245,14 @@ function ReviewPage({ subTab, onSubTabChange, classes, notify, confirmAction, ba
 										variant: "outline",
 										size: "md",
 										onClick: () => exportReview("json"),
-										children: [/* @__PURE__ */ import_jsx_runtime.jsx(Download, { className: "h-4 w-4" }),
-									/* @__PURE__ */ import_jsx_runtime.jsx(Button, {
-										variant: multiSelectedIds.length > 0 ? "primary" : "outline",
-										size: "xs",
-										title: "QGIS Shortcut S (or Ctrl+A): Select / Deselect all visible detections",
-										onClick: () => toggleSelectAllVisibleQgis(),
-										children: multiSelectedIds.length > 0 ? `Selected (${multiSelectedIds.length}) [S]` : "Select All [S]"
+										children: [/* @__PURE__ */ import_jsx_runtime.jsx(Download, { className: "h-4 w-4" }), " Export JSON Report"]
 									}),
-									multiSelectedIds.length > 0 && /* @__PURE__ */ import_jsx_runtime.jsx(Button, {
-										variant: "default",
-										size: "xs",
-										onClick: () => void applyBatchActionToMultiSelected("confirm"),
-										children: `Confirm (${multiSelectedIds.length})`
-									}),
-									multiSelectedIds.length > 0 && /* @__PURE__ */ import_jsx_runtime.jsx(Button, {
-										variant: "danger",
-										size: "xs",
-										onClick: () => void applyBatchActionToMultiSelected("reject"),
-										children: `Reject (${multiSelectedIds.length})`
-									}),
-									multiSelectedIds.length > 0 && /* @__PURE__ */ import_jsx_runtime.jsx(Button, {
+									activeJobId && /* @__PURE__ */ import_jsx_runtime.jsxs(Button, {
 										variant: "outline",
-										size: "xs",
-										onClick: () => void applyBatchActionToMultiSelected("reclassify"),
-										children: "Set Active Class"
-									}),
-									activeJobId && /* @__PURE__ */ import_jsx_runtime.jsx(Button, {
-										variant: "outline",
-										size: "xs",
+										size: "md",
 										title: "Download execution & diagnostic log for this detection job",
 										onClick: () => void downloadUrl(`/api/v1/jobs/${encodeURIComponent(activeJobId)}/log`, `detect_job_${activeJobId.slice(0, 8)}.log`).catch((e) => notify(e.message, "warn")),
-										children: "Job Log"
-									}), " Export JSON Report"]
+										children: [/* @__PURE__ */ import_jsx_runtime.jsx(Download, { className: "h-4 w-4" }), " Download Job Log"]
 									})
 								]
 							})
@@ -22031,14 +22486,14 @@ function SchemaSettingsView({ filter, backendOnline, notify, onNavigate }) {
 				children: [
 					jsxs("div", {
 						children: [
-							h("h1", { className: "text-xl font-semibold tracking-tight text-[var(--text-primary)]", children: filter === "general" ? "Global Tiling, Paths & Appearance" : "Detection, AI Co-Pilot & VLM Settings" }),
+							h("h1", { className: "text-xl font-semibold tracking-tight text-[var(--text-primary)]", children: filter === "general" ? "Global Tiling, Paths & Appearance" : "Detection, AI Advisor & VLM Settings" }),
 							h("p", { className: "mt-1 text-[13px] text-[var(--text-muted)]", children: "Validated against /api/v1/settings/schema. API keys are encrypted in dedicated SecretStore files and masked as ********." })
 						]
 					}),
 					jsxs("div", {
 						className: "flex flex-wrap items-center gap-2",
 						children: [
-							filter === "detection_ai" && AI_COPILOT_ENABLED && h(Button, { variant: "outline", size: "xs", onClick: () => void testAiOrVlm("copilot"), children: "Test AI Co-Pilot" }),
+							filter === "detection_ai" && AI_COPILOT_ENABLED && h(Button, { variant: "outline", size: "xs", onClick: () => void testAiOrVlm("copilot"), children: "Test AI Advisor" }),
 							filter === "detection_ai" && h(Button, {
 								variant: "primary",
 								size: "xs",
@@ -22089,7 +22544,7 @@ function SchemaSettingsView({ filter, backendOnline, notify, onNavigate }) {
 				title: "Configuration Schema",
 				children: h(EmptyState, {
 					title: backendOnline ? "No matching settings" : "Settings schema unavailable",
-					description: backendOnline ? "Clear the search filter above to view all parameters." : "Start the SolarPV API server to load and edit validated settings."
+					description: backendOnline ? "Clear the search filter above to view all parameters." : "Start the HelioRise API server to load and edit validated settings."
 				})
 			}) : visibleSections.map((sec) => h(Panel, {
 				key: sec.id,
@@ -22163,7 +22618,7 @@ function FolderMapSettingsView({ backendOnline, notify }) {
 		children: [
 			h(Panel, {
 				title: "Application Data & Environment Folder",
-				description: "Configure where SolarPV stores its SQLite database, reviewed feedback pools, models, logs, and cache on next startup.",
+				description: "Configure where HelioRise stores its SQLite database, reviewed feedback pools, models, logs, and cache on next startup.",
 				children: jsxs("div", {
 					className: "space-y-3",
 					children: [
@@ -22192,7 +22647,7 @@ function FolderMapSettingsView({ backendOnline, notify }) {
 				}),
 				children: locations.length === 0 ? h(EmptyState, {
 					title: "No folder locations loaded",
-					description: "Connect the local SolarPV API server to inspect all 40 storage paths."
+					description: "Connect the local HelioRise API server to inspect all 40 storage paths."
 				}) : h("div", {
 					className: "overflow-x-auto",
 					children: jsxs("table", {
@@ -22884,7 +23339,7 @@ function RuntimeDockerView({ backendOnline, notify }) {
 							h("tbody", {
 								className: "divide-y divide-[var(--border-hairline)]",
 								children: components.length === 0 ? h("tr", {
-									children: h("td", { colSpan: 3, className: "px-4 py-6 text-center text-[var(--text-muted)]", children: "Connect the local SolarPV API server to inspect installed runtime components." })
+									children: h("td", { colSpan: 3, className: "px-4 py-6 text-center text-[var(--text-muted)]", children: "Connect the local HelioRise API server to inspect installed runtime components." })
 								}) : components.map((c) => jsxs("tr", {
 									children: [
 										jsxs("td", {
@@ -23226,7 +23681,7 @@ function EndpointsCatalogView({ backendOnline, notify }) {
 							children: filtered.length === 0 ? /* @__PURE__ */ import_jsx_runtime.jsx("tr", { children: /* @__PURE__ */ import_jsx_runtime.jsx("td", {
 								colSpan: 5,
 								className: "px-4 py-10 text-center text-[var(--text-muted)]",
-								children: "Connect the local SolarPV API server to load the live OpenAPI endpoint catalog."
+								children: "Connect the local HelioRise API server to load the live OpenAPI endpoint catalog."
 							}) }) : filtered.map((ep) => /* @__PURE__ */ import_jsx_runtime.jsxs("tr", {
 								className: "hover:bg-[var(--surface-subtle)]",
 								children: [
@@ -23282,7 +23737,7 @@ var BASE_MODELS = [
 	{ value: "custom", label: "Custom Hugging Face ID or local path…" }
 ];
 
-function TrainVlmWorkspace({ subTab, onSubTabChange, classes, detections, activeJobId, datasetParent, backendOnline, notify, confirmAction, onNavigate }) {
+function TrainVlmWorkspace({ isActiveTab = true, subTab, onSubTabChange, classes, detections, activeJobId, datasetParent, backendOnline, notify, confirmAction, onNavigate }) {
 	const h = import_jsx_runtime.jsx;
 	const jsxs = import_jsx_runtime.jsxs;
 	const [vlmStatus, setVlmStatus] = import_react.useState(null);
@@ -23316,11 +23771,11 @@ function TrainVlmWorkspace({ subTab, onSubTabChange, classes, detections, active
 	import_react.useEffect(() => { saveLocal("vlm.outputDir", outputDir); }, [outputDir]);
 
 	import_react.useEffect(() => {
-		if (!backendOnline) return;
+		if (!backendOnline || !isActiveTab) return;
 		void refreshVlmStudio();
 		const iv = setInterval(() => { void refreshVlmStudio(); }, 4000);
 		return () => clearInterval(iv);
-	}, [backendOnline, refreshVlmStudio]);
+	}, [backendOnline, isActiveTab, refreshVlmStudio]);
 
 	return jsxs("div", {
 		className: "flex h-full min-h-0 flex-col",
@@ -23908,7 +24363,7 @@ function VlmRagView({ classes, backendOnline, notify, confirmAction, onCountChan
 						h(Button, { variant: "outline", size: "xs", onClick: () => void loadRules(), disabled: loading, children: "Refresh" })
 					]
 				}),
-				children: filtered.length === 0 ? h(EmptyState, { title: "No RAG rules loaded", description: "Connect the local SolarPV server to view built-in IEC TS 62446-3 and Site SOP rules." }) : h("div", {
+				children: filtered.length === 0 ? h(EmptyState, { title: "No RAG rules loaded", description: "Connect the local HelioRise server to view built-in IEC TS 62446-3 and Site SOP rules." }) : h("div", {
 					className: "divide-y divide-[var(--border-hairline)]",
 					children: filtered.map((r) => jsxs("div", {
 						key: r.id,
@@ -24595,7 +25050,7 @@ function TrainSetupView({ classes, notify, datasetParent, setDatasetParent, forc
 		const [w, hPx] = tileProfile.split("x").map(Number);
 		setConsoleLog("Running Production Training Preflight & PyTorch Math Oracle…");
 		try {
-			const res = await post("/api/v1/train/preflight", { dataset_parent: datasetParent.trim(), validation_fraction: Number(valFraction), split_strategy: splitStrategy, validation_dataset_dir: valDatasetDir.trim() || void 0, technology_filter: techFilter, sequential_class_finetuning: sequential, imgsz_w: w || 1024, imgsz_h: hPx || 1024 });
+			const res = await post("/api/v1/train/preflight", { data_yaml: scanData?.data_yaml || void 0, dataset_parent: scanData?.data_yaml ? void 0 : datasetParent.trim(), validation_fraction: Number(valFraction), split_strategy: splitStrategy, validation_dataset_dir: valDatasetDir.trim() || void 0, technology_filter: techFilter, sequential_class_finetuning: sequential, imgsz_w: w || 1024, imgsz_h: hPx || 1024 });
 			setConsoleLog([`PREFLIGHT: ${res.overall_status} · Receipt: ${String(res.receipt_sha256 || "").slice(0, 16)}`, ...(res.gates || []).map((g) => `[${g.status}] ${g.gate}: ${g.detail}`)].join("\n"));
 			notify(`Training Preflight: ${res.overall_status}`, res.overall_status === "FAIL" ? "err" : "ok");
 		} catch (e) { notify(e.message || "Preflight failed.", "err"); }
@@ -24755,7 +25210,7 @@ function TrainSetupView({ classes, notify, datasetParent, setDatasetParent, forc
 						className: "space-y-5 lg:col-span-7",
 						children: [
 							h(Panel, {
-								title: "0. Run Mode & 24GB GPU Presets — IR / RGB Fresh Run vs. Fine-Tuning",
+								title: "0. Run Mode & 24GB GPU Presets — Thermal IR Fresh Run vs. Fine-Tuning",
 								description: trSettings?.TRAINING?.FineTune
 									? `ACTIVE: FINE-TUNING · LR0=${trSettings?.TRAINING?.LR0 ?? 0.0005} · Epochs=${trSettings?.TRAINING?.Epochs ?? 25} · Device=${trSettings?.TRAINING?.Device || "cuda"} · Select Base .pt checkpoint below.`
 									: `ACTIVE: FRESH RUN · LR0=${trSettings?.TRAINING?.LR0 ?? 0.002} · Epochs=${trSettings?.TRAINING?.Epochs ?? 150} · Device=${trSettings?.TRAINING?.Device || "cuda"} · Batch=${trSettings?.TRAINING?.Batch ?? 8}.`,
@@ -24783,9 +25238,7 @@ function TrainSetupView({ classes, notify, datasetParent, setDatasetParent, forc
 											className: "flex flex-wrap gap-2",
 											children: [
 												{ id: "ir_gpu_fresh", label: "IR · GPU Fresh Run (150 ep)" },
-												{ id: "ir_gpu_finetune", label: "IR · GPU Fine-Tune (25 ep)" },
-												{ id: "rgb_gpu_fresh", label: "RGB · GPU Fresh Run (120 ep)" },
-												{ id: "rgb_gpu_finetune", label: "RGB · GPU Fine-Tune (25 ep)" }
+												{ id: "ir_gpu_finetune", label: "IR · GPU Fine-Tune (25 ep)" }
 											].map((pr) => h(Button, {
 												key: pr.id,
 												variant: (pr.id.includes("finetune") === Boolean(trSettings?.TRAINING?.FineTune)) ? "primary" : "outline",
@@ -25449,7 +25902,7 @@ function MetricsView({ mode, notify, confirmAction, backendOnline }) {
 	const [selectedRunName, setSelectedRunName] = import_react.useState("");
 	const [followLive, setFollowLive] = import_react.useState(true);
 	const [stages, setStages] = import_react.useState([]);
-	const [stageIdx, setStageIdx] = import_react.useState(0);
+	const [stageIdx, setStageIdx] = import_react.useState(-1);
 	const [epochs, setEpochs] = import_react.useState([]);
 	const [classwise, setClasswise] = import_react.useState([]);
 	const [classSearch, setClassSearch] = import_react.useState("");
@@ -25463,7 +25916,7 @@ function MetricsView({ mode, notify, confirmAction, backendOnline }) {
 		if (!res) return;
 		const stList = Array.isArray(res.stages) ? res.stages : [];
 		setStages(stList);
-		const activeView = (mode === "sequential" && stList.length > 0) ? (stList[Math.min(stageIdx, stList.length - 1)] || res) : res;
+		const activeView = (mode === "sequential" && stList.length > 0 && stageIdx >= 0) ? (stList[Math.min(stageIdx, stList.length - 1)] || res) : res;
 		setEpochs(normalizeEpochRows(activeView.rows || activeView.epochs || []));
 		const cwRaw = Array.isArray(activeView.classwise) ? activeView.classwise : (activeView.classwise?.classes || []);
 		setClasswise(cwRaw);
@@ -25652,15 +26105,23 @@ function MetricsView({ mode, notify, confirmAction, backendOnline }) {
 					})
 				]
 			}),
-			mode === "sequential" && stages.length > 0 && h("div", {
+			mode === "sequential" && stages.length > 0 && jsxs("div", {
 				className: "flex flex-wrap items-center gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-primary)] px-4 py-2.5",
-				children: stages.map((st, idx) => h("button", {
-					key: idx,
-					type: "button",
-					onClick: () => setStageIdx(idx),
-					className: `rounded-md border px-2.5 py-1 text-xs font-medium cursor-pointer ${stageIdx === idx ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text-primary)]" : "border-[var(--border-hairline)] text-[var(--text-secondary)]"}`,
-					children: st.label || `Stage ${idx + 1}`
-				}))
+				children: [
+					h("button", {
+						type: "button",
+						onClick: () => setStageIdx(-1),
+						className: `rounded-md border px-2.5 py-1 text-xs font-medium cursor-pointer ${stageIdx === -1 ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text-primary)]" : "border-[var(--border-hairline)] text-[var(--text-secondary)]"}`,
+						children: `All Stages (${stages.length})`
+					}),
+					...stages.map((st, idx) => h("button", {
+						key: st.stage_id || idx,
+						type: "button",
+						onClick: () => setStageIdx(idx),
+						className: `rounded-md border px-2.5 py-1 text-xs font-medium cursor-pointer ${stageIdx === idx ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text-primary)]" : "border-[var(--border-hairline)] text-[var(--text-secondary)]"}`,
+						children: st.label || `Stage ${idx + 1}`
+					}))
+				]
 			}),
 			jsxs("div", {
 				className: "grid grid-cols-1 gap-5 lg:grid-cols-2",
@@ -25716,7 +26177,7 @@ function MetricsView({ mode, notify, confirmAction, backendOnline }) {
 							title: "Download sequential stage & classwise accuracy / filtered mAP log",
 							onClick: () => {
 								const header = [
-									`SolarPV ${mode === "sequential" ? "Sequential" : "Standard"} Classwise Accuracy & Filtered mAP Log`,
+									`HelioRise ${mode === "sequential" ? "Sequential" : "Standard"} Classwise Accuracy & Filtered mAP Log`,
 									`Run: ${selectedRunName || "active"}`,
 									mode === "sequential" && stages[stageIdx] ? `Stage: ${stageIdx + 1}/${stages.length} (${stages[stageIdx].label || ""})` : `Mode: ${mode}`,
 									`Filtered mAP@50: ${fmtPct(meanOf("map50"))} | Filtered mAP@50-95: ${fmtPct(meanOf("map50_95"))} | Mean P: ${fmtPct(meanOf("precision"))} | Mean R: ${fmtPct(meanOf("recall"))}`,
@@ -25927,12 +26388,8 @@ function TrainingParamsView({ notify, backendOnline }) {
 					children: [
 						{ id: "ir_gpu_fresh", label: "IR · GPU (Fresh Run)" },
 						{ id: "ir_gpu_finetune", label: "IR · GPU (Fine-Tune)" },
-						{ id: "rgb_gpu_fresh", label: "RGB · GPU (Fresh Run)" },
-						{ id: "rgb_gpu_finetune", label: "RGB · GPU (Fine-Tune)" },
 						{ id: "ir_gpu", label: "IR · GPU (Classic)" },
-						{ id: "rgb_gpu", label: "RGB · GPU (Classic)" },
-						{ id: "ir_cpu", label: "IR · CPU" },
-						{ id: "rgb_cpu", label: "RGB · CPU" }
+						{ id: "ir_cpu", label: "IR · CPU" }
 					].map((p) => jsxs(Button, { key: p.id, variant: "default", size: "sm", onClick: () => void applyPreset(p.id), children: [h(SlidersHorizontal, { className: "h-3.5 w-3.5" }), p.label] }))
 				})
 			}),
@@ -25941,7 +26398,7 @@ function TrainingParamsView({ notify, backendOnline }) {
 				children: h(EmptyState, {
 					icon: h(Activity, { className: "h-5 w-5" }),
 					title: backendOnline ? "No matching training parameters" : "Parameter schema unavailable",
-					description: backendOnline ? "Clear the search filter above." : "Start the SolarPV API server to load all 58 YOLO26-OBB training parameters."
+					description: backendOnline ? "Clear the search filter above." : "Start the HelioRise API server to load all 58 YOLO26-OBB training parameters."
 				})
 			}) : filteredGroups.map((g) => h(Panel, {
 				key: g.title,
@@ -26148,7 +26605,7 @@ var PAGE_META = {
 		defaultSubTab: "map"
 	},
 	ai: {
-		label: "AI Co-Pilot",
+		label: "AI Advisor",
 		description: "Assistant, training advisor & MCP",
 		defaultSubTab: "assistant"
 	},
@@ -26293,9 +26750,9 @@ function App() {
 	const [reviewedTiles, setReviewedTiles] = import_react.useState(() => /* @__PURE__ */ new Set());
 	const [tileIndex, setTileIndex] = import_react.useState(0);
 	const [datasetParent, setDatasetParent] = import_react.useState(() => loadLocal("datasetParent", ""));
-	const [detectAssetPath, setDetectAssetPath] = import_react.useState("");
+	const [detectAssetPath, setDetectAssetPath] = import_react.useState(() => loadLocal("det.assetPath", ""));
 	const [detectModuleType, setDetectModuleType] = import_react.useState(() => loadLocal("det.moduleType", ""));
-	const [activeDetectJobId, setActiveDetectJobId] = import_react.useState(null);
+	const [activeDetectJobId, setActiveDetectJobId] = import_react.useState(() => loadLocal("det.activeJobId", "") || null);
 	const [activeRunId, setActiveRunId] = import_react.useState("");
 	const [detectRasterDims, setDetectRasterDims] = import_react.useState([1024, 1024]);
 	const [batchSites, setBatchSites] = import_react.useState([]);
@@ -26372,6 +26829,15 @@ function App() {
 	import_react.useEffect(() => {
 		saveLocal("det.moduleType", detectModuleType);
 	}, [detectModuleType]);
+	import_react.useEffect(() => {
+		saveLocal("det.assetPath", detectAssetPath);
+	}, [detectAssetPath]);
+	import_react.useEffect(() => {
+		saveLocal("det.activeJobId", activeDetectJobId || "");
+		if (backendOnline && activeDetectJobId) {
+			put("/api/v1/ui-state", { values: { activeDetectJobId: String(activeDetectJobId) } }).catch(() => {});
+		}
+	}, [activeDetectJobId, backendOnline]);
 	import_react.useEffect(() => {
 		const onGlobalKey = (e) => {
 			if (e.ctrlKey && !e.altKey && !e.metaKey && e.key === "Tab") {
@@ -26468,7 +26934,7 @@ function App() {
 				if (showToast) notify(`Loaded ${annList.length} canonical annotation classes.`, "ok");
 			} else if (showToast) notify("Backend returned an empty class list.", "warn");
 		} catch (e) {
-			if (showToast) notify(e instanceof Error ? e.message : "Unable to load the 41-class taxonomy from the SolarPV server.", "err");
+			if (showToast) notify(e instanceof Error ? e.message : "Unable to load the 41-class taxonomy from the HelioRise server.", "err");
 		}
 	}, [notify]);
 	const openOrReloadDetectionJob = import_react.useCallback(async (jobId, switchToReview = false) => {
@@ -26494,6 +26960,13 @@ function App() {
 			if (st?.values && typeof st.values === "object") {
 				for (const [k, raw] of Object.entries(st.values)) { if (k !== "hosted_token") UI_STATE_CACHE[k] = decodeUiStateValue(raw); }
 				if (UI_STATE_CACHE.datasetParent && !datasetParent) setDatasetParent(String(UI_STATE_CACHE.datasetParent));
+			}
+			const candJid = loadLocal("det.activeJobId", "") || String(UI_STATE_CACHE.activeDetectJobId || "");
+			if (candJid && detections.length === 0) {
+				api(`/api/v1/detect/${encodeURIComponent(candJid)}/status`).then((jst) => {
+					if (jst?.status === "completed") void openOrReloadDetectionJob(candJid, false);
+					else if (jst?.status === "queued" || jst?.status === "running") setActiveDetectJobId(candJid);
+				}).catch(() => {});
 			}
 		}).catch(() => {});
 	}, [backendOnline, refreshClasses]);
@@ -26786,14 +27259,14 @@ function App() {
 							}),
 							/* @__PURE__ */ import_jsx_runtime.jsxs("span", {
 								className: "hidden xl:inline-flex items-center gap-1.5 px-1.5 text-[11px] text-[var(--text-muted)]",
-								title: backendOnline ? "Connected to local SolarPV API server" : "UI mode — local API offline",
+								title: backendOnline ? "Connected to local HelioRise API server" : "UI mode — local API offline",
 								children: [/* @__PURE__ */ import_jsx_runtime.jsx("span", { className: `h-2 w-2 rounded-full ${backendOnline ? "bg-emerald-500" : "bg-slate-400 dark:bg-slate-600"}` }), /* @__PURE__ */ import_jsx_runtime.jsx("span", { children: backendOnline ? "Connected" : "UI Ready" })]
 							}),
 							/* @__PURE__ */ import_jsx_runtime.jsxs(Button, {
 								variant: sidebarOpen ? "primary" : "outline",
 								size: "xs",
 								onClick: () => setSidebarOpen((v) => !v),
-								title: "Toggle AI Co-Pilot & VLM sidebar",
+								title: "Toggle AI Advisor & VLM sidebar",
 								children: [/* @__PURE__ */ import_jsx_runtime.jsx(Sparkles, { className: "h-3 w-3" }), /* @__PURE__ */ import_jsx_runtime.jsx("span", {
 									className: "hidden sm:inline",
 									children: "AI / VLM"
@@ -26888,10 +27361,13 @@ function App() {
 								}) })
 							]
 						})
-					}) : /* @__PURE__ */ import_jsx_runtime.jsxs(import_jsx_runtime.Fragment, { children: [
-						activeTab.page === "projects" && /* @__PURE__ */ import_jsx_runtime.jsx(ProjectsWorkspace, {
-							subTab: activeTab.subTab || "overview",
-							onSubTabChange: (sub) => updateTabSubTab(activeTab.id, sub),
+					}) : openTabs.map((tab) => /* @__PURE__ */ import_jsx_runtime.jsxs("div", {
+						className: activeTab.id === tab.id ? "h-full w-full overflow-hidden" : "hidden",
+						"aria-hidden": activeTab.id !== tab.id,
+						children: [
+						tab.page === "projects" && /* @__PURE__ */ import_jsx_runtime.jsx(ProjectsWorkspace, {
+							subTab: tab.subTab || "overview",
+							onSubTabChange: (sub) => updateTabSubTab(tab.id, sub),
 							onNavigate: handleNavigate,
 							notify,
 							backendOnline,
@@ -26901,10 +27377,10 @@ function App() {
 								detect: activeDetectJobId ? `Run ${activeDetectJobId.slice(0, 8)}` : detectAssetPath ? detectAssetPath.split(/[\\/]/).slice(-1)[0] : "Ready to run inference",
 								review: detections.length ? `${detections.length} detections loaded` : "No detections loaded"
 							}
-						}, activeTab.id),
-						activeTab.page === "annotate" && /* @__PURE__ */ import_jsx_runtime.jsx(AnnotateWorkspace, {
-							subTab: activeTab.subTab || "canvas",
-							onSubTabChange: (sub) => updateTabSubTab(activeTab.id, sub),
+						}),
+						tab.page === "annotate" && /* @__PURE__ */ import_jsx_runtime.jsx(AnnotateWorkspace, {
+							subTab: tab.subTab || "canvas",
+							onSubTabChange: (sub) => updateTabSubTab(tab.id, sub),
 							classes,
 							notify,
 							onOpenSourceModal: () => setSrcModalOpen(true),
@@ -26915,20 +27391,21 @@ function App() {
 							setReviewedTiles,
 							tileIndex,
 							setTileIndex
-						}, activeTab.id),
-						activeTab.page === "train" && /* @__PURE__ */ import_jsx_runtime.jsx(TrainWorkspace, {
-							subTab: activeTab.subTab || "setup",
-							onSubTabChange: (sub) => updateTabSubTab(activeTab.id, sub),
+						}),
+						tab.page === "train" && /* @__PURE__ */ import_jsx_runtime.jsx(TrainWorkspace, {
+							subTab: tab.subTab || "setup",
+							onSubTabChange: (sub) => updateTabSubTab(tab.id, sub),
 							classes,
 							notify,
 							datasetParent,
 							setDatasetParent,
 							confirmAction,
 							backendOnline
-						}, activeTab.id),
-						activeTab.page === "train_vlm" && /* @__PURE__ */ import_jsx_runtime.jsx(TrainVlmWorkspace, {
-							subTab: activeTab.subTab || "dataset",
-							onSubTabChange: (sub) => updateTabSubTab(activeTab.id, sub),
+						}),
+						tab.page === "train_vlm" && /* @__PURE__ */ import_jsx_runtime.jsx(TrainVlmWorkspace, {
+							isActiveTab: activeTab.id === tab.id,
+							subTab: tab.subTab || "dataset",
+							onSubTabChange: (sub) => updateTabSubTab(tab.id, sub),
 							classes,
 							detections,
 							activeJobId: activeDetectJobId,
@@ -26937,10 +27414,10 @@ function App() {
 							notify,
 							confirmAction,
 							onNavigate: handleNavigate
-						}, activeTab.id),
-						activeTab.page === "detect" && /* @__PURE__ */ import_jsx_runtime.jsx(DetectPage, {
-							subTab: activeTab.subTab || "setup",
-							onSubTabChange: (sub) => updateTabSubTab(activeTab.id, sub),
+						}),
+						tab.page === "detect" && /* @__PURE__ */ import_jsx_runtime.jsx(DetectPage, {
+							subTab: tab.subTab || "setup",
+							onSubTabChange: (sub) => updateTabSubTab(tab.id, sub),
 							classes,
 							onJobLoaded: (loaded) => {
 								setActiveRunId(loaded.runId || "");
@@ -26960,10 +27437,11 @@ function App() {
 							setDetections,
 							onOpenReview: (sub) => handleNavigate("review", sub || "map"),
 							onVlmAutoPrompt: setVlmAutoPrompt
-						}, activeTab.id),
-						activeTab.page === "review" && /* @__PURE__ */ import_jsx_runtime.jsx(ReviewPage, {
-							subTab: activeTab.subTab || "map",
-							onSubTabChange: (sub) => updateTabSubTab(activeTab.id, sub),
+						}),
+						tab.page === "review" && /* @__PURE__ */ import_jsx_runtime.jsx(ReviewPage, {
+							isActiveTab: activeTab.id === tab.id,
+							subTab: tab.subTab || "map",
+							onSubTabChange: (sub) => updateTabSubTab(tab.id, sub),
 							classes,
 							notify,
 							confirmAction,
@@ -26972,6 +27450,7 @@ function App() {
 							rasterDims: detectRasterDims,
 							moduleType: detectModuleType,
 							activeJobId: activeDetectJobId,
+							activeRunId,
 							detections,
 							setDetections,
 							batchSites,
@@ -27004,23 +27483,23 @@ function App() {
 							onOpenDetect: () => handleNavigate("detect", "setup"),
 							onOpenTrainVlm: () => handleNavigate("train_vlm", "dataset"),
 							onRefreshClasses: () => void refreshClasses(true)
-						}, activeTab.id),
-						activeTab.page === "ai" && /* @__PURE__ */ import_jsx_runtime.jsx(AiWorkspace, {
-							subTab: activeTab.subTab || "assistant",
-							onSubTabChange: (sub) => updateTabSubTab(activeTab.id, sub),
+						}),
+						tab.page === "ai" && /* @__PURE__ */ import_jsx_runtime.jsx(AiWorkspace, {
+							subTab: tab.subTab || "assistant",
+							onSubTabChange: (sub) => updateTabSubTab(tab.id, sub),
 							datasetParent,
 							backendOnline,
 							notify
-						}, activeTab.id),
-						activeTab.page === "settings" && /* @__PURE__ */ import_jsx_runtime.jsx(SettingsWorkspace, {
-							subTab: activeTab.subTab || "general",
-							onSubTabChange: (sub) => updateTabSubTab(activeTab.id, sub),
+						}),
+						tab.page === "settings" && /* @__PURE__ */ import_jsx_runtime.jsx(SettingsWorkspace, {
+							subTab: tab.subTab || "general",
+							onSubTabChange: (sub) => updateTabSubTab(tab.id, sub),
 							backendOnline,
 							notify,
 							confirmAction,
 							onNavigate: handleNavigate
-						}, activeTab.id)
-					] })
+						})
+					] }, tab.id))
 				}), /* @__PURE__ */ import_jsx_runtime.jsx(AiVlmSidebar, {
 					open: sidebarOpen,
 					onClose: () => setSidebarOpen(false),
@@ -27028,6 +27507,10 @@ function App() {
 					onNavigate: handleNavigate,
 					selectedBox: selectedDetectBox,
 					activeJobId: activeDetectJobId,
+					datasetParent,
+					pastedAttachment: pastedVlmAttachment,
+					onClearPastedAttachment: () => setPastedVlmAttachment(null),
+					onReloadActiveJob: () => activeDetectJobId ? openOrReloadDetectionJob(activeDetectJobId, false) : Promise.resolve(),
 					notify
 				})]
 			}),
@@ -27135,6 +27618,9 @@ function App() {
 				assetPath: nativeModalState.assetPath,
 				detections: nativeModalState.detections,
 				jobId: nativeModalState.jobId,
+				runId: activeRunId,
+				rasterDims: detectRasterDims,
+				classes,
 				onClose: () => setNativeModalState({
 					open: false,
 					assetPath: "",

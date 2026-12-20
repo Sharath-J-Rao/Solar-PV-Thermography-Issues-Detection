@@ -363,6 +363,10 @@ async def test_official_mcp_protocol_lists_and_calls_allowlisted_tools(tmp_path)
             "solarpv_start_make_data", "solarpv_start_batch_make_data",
             "solarpv_train_from_make_data_job", "solarpv_detect_from_training_job",
             "solarpv_compare_ai_experiments",
+            "solarpv_get_active_batch_folder_job", "solarpv_get_batch_folder_job_status",
+            "solarpv_start_batch_folder_detection", "solarpv_cancel_batch_folder_job",
+            "solarpv_bulk_review_detections", "solarpv_get_missed_diagnostics_log",
+            "solarpv_get_vlm_training_status",
         }
         training_tool = next(tool for tool in tools.tools if tool.name == "solarpv_start_training")
         assert "confirmed" not in training_tool.inputSchema["properties"]

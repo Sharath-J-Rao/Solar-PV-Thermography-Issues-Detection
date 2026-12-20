@@ -466,13 +466,59 @@ def import_missed_issues_from_geojson(
     ortho_mask_sy = 1.0
     if ortho_path.suffix.casefold() in {".tif", ".tiff", ".btf"}:
         try:
+            from collections import deque as _deque
             import rasterio
             from rasterio.enums import Resampling
             with rasterio.open(ortho_path) as _mds:
-                mw = min(int(_mds.width), 2048)
-                mh = min(int(_mds.height), 2048)
+                mw = min(int(_mds.width), 1024)
+                mh = min(int(_mds.height), 1024)
                 if mw >= 8 and mh >= 8:
-                    ortho_nodata_mask_2d = (_mds.dataset_mask(out_shape=(mh, mw), resampling=Resampling.nearest) > 0)
+                    mask_2d = (_mds.dataset_mask(out_shape=(mh, mw), resampling=Resampling.nearest) > 0)
+                    if bool(np.all(mask_2d)) and int(_mds.count) >= 1:
+                        band_idxs = list(range(1, min(int(_mds.count), 3) + 1))
+                        ov_bands = _mds.read(indexes=band_idxs, out_shape=(len(band_idxs), mh, mw), resampling=Resampling.nearest)
+                        if ov_bands.dtype == np.uint8:
+                            is_black = np.all(ov_bands <= 1, axis=0)
+                            is_white = np.all(ov_bands >= 254, axis=0)
+                            for cand_bg in (is_black, is_white):
+                                border_hits = (
+                                    int(cand_bg[0, :].sum()) + int(cand_bg[-1, :].sum())
+                                    + int(cand_bg[:, 0].sum()) + int(cand_bg[:, -1].sum())
+                                )
+                                if border_hits >= max(16, (mw + mh) // 5):
+                                    visited = np.zeros((mh, mw), dtype=bool)
+                                    q: _deque[tuple[int, int]] = _deque()
+                                    for bx in range(mw):
+                                        if cand_bg[0, bx] and not visited[0, bx]:
+                                            visited[0, bx] = True
+                                            q.append((0, bx))
+                                        if cand_bg[mh - 1, bx] and not visited[mh - 1, bx]:
+                                            visited[mh - 1, bx] = True
+                                            q.append((mh - 1, bx))
+                                    for by in range(mh):
+                                        if cand_bg[by, 0] and not visited[by, 0]:
+                                            visited[by, 0] = True
+                                            q.append((by, 0))
+                                        if cand_bg[by, mw - 1] and not visited[by, mw - 1]:
+                                            visited[by, mw - 1] = True
+                                            q.append((by, mw - 1))
+                                    while q:
+                                        cy, cx = q.popleft()
+                                        if cy > 0 and cand_bg[cy - 1, cx] and not visited[cy - 1, cx]:
+                                            visited[cy - 1, cx] = True
+                                            q.append((cy - 1, cx))
+                                        if cy + 1 < mh and cand_bg[cy + 1, cx] and not visited[cy + 1, cx]:
+                                            visited[cy + 1, cx] = True
+                                            q.append((cy + 1, cx))
+                                        if cx > 0 and cand_bg[cy, cx - 1] and not visited[cy, cx - 1]:
+                                            visited[cy, cx - 1] = True
+                                            q.append((cy, cx - 1))
+                                        if cx + 1 < mw and cand_bg[cy, cx + 1] and not visited[cy, cx + 1]:
+                                            visited[cy, cx + 1] = True
+                                            q.append((cy, cx + 1))
+                                    if int(visited.sum()) < int(0.95 * mh * mw):
+                                        mask_2d = mask_2d & (~visited)
+                    ortho_nodata_mask_2d = mask_2d
                     ortho_mask_sx = float(mw) / float(width)
                     ortho_mask_sy = float(mh) / float(height)
         except Exception:
@@ -752,6 +798,8 @@ def import_missed_issues_from_geojson(
             job_id=job_id,
             taxonomy=taxonomy,
             oversample_missed=True,
+            module_type=norm_mod_type,
+            consolidate_classes=req_consolidate,
         ) if missed_2x_items else []
         tp_1x_root_for_hotspots = app_home / "reviewed_confirmed_positives" / context["project_id"]
         batch_saved_1x = export_reviewed_missed_issues_batch(
@@ -762,6 +810,8 @@ def import_missed_issues_from_geojson(
             job_id=job_id,
             taxonomy=taxonomy,
             oversample_missed=False,
+            module_type=norm_mod_type,
+            consolidate_classes=req_consolidate,
         ) if missed_1x_hotspot_items else []
         batch_saved = [*batch_saved_2x, *batch_saved_1x]
         saved_by_ann = {rec["annotation_id"]: rec for rec in batch_saved}
@@ -991,6 +1041,8 @@ def import_missed_issues_from_geojson(
                 job_id=job_id,
                 taxonomy=taxonomy,
                 oversample_missed=False,
+                module_type=norm_mod_type,
+                consolidate_classes=req_consolidate,
             )
             tp_saved_map = {rec["annotation_id"]: rec for rec in tp_geo_saved}
             tp_ds_id = store.register_dataset(
@@ -1149,6 +1201,8 @@ def import_missed_issues_from_geojson(
                     job_id=job_id,
                     taxonomy=taxonomy,
                     oversample_missed=False,
+                    module_type=norm_mod_type,
+                    consolidate_classes=req_consolidate,
                 )
                 if tp_saved:
                     tp_sample_count = int(tp_saved[-1].get("sample_count", len(tp_saved)))
@@ -1210,6 +1264,16 @@ def import_missed_issues_from_geojson(
             except Exception:
                 penalized_false_positive_count = len(fp_ids_to_export)
 
+    try:
+        raw_j = store.get_raw_job_result(job_id) if hasattr(store, "get_raw_job_result") else store.get_job(job_id)
+        if isinstance(raw_j, dict) and isinstance(raw_j.get("result"), dict):
+            act_rows = store.list_detections(run_id, limit=200000, include_retired=False, include_excluded=False)
+            upd_res = dict(raw_j["result"])
+            upd_res["detection_count"] = len(act_rows)
+            upd_res["persisted_detection_count"] = len(act_rows)
+            store.update_job(job_id, result=upd_res)
+    except Exception:
+        pass
     return {
         "status": "completed",
         "job_id": job_id,

@@ -17,7 +17,7 @@ def test_hard_negative_2x_crop_export_works_on_georeferenced_png_and_tifffile_ge
     from thermoai.negative_samples import NegativeSampleStore, export_excluded_detection_crops
     from thermoai.store import SQLiteStore
 
-    assert __version__ == "2.9.67.2"
+    assert __version__ == "2.9.67.22"
 
     app_home = tmp_path / "home_57_2"
     app_home.mkdir()
@@ -130,9 +130,9 @@ def test_vlm_sft_package_uses_qwen2_5_vl_template_pid_alias_and_bundles_ollama_m
         names = set(zf.namelist())
         assert "Modelfile.ollama" in names
         lora_py = zf.read("train_vlm_lora.py").decode("utf-8")
-        assert '"--template", "qwen2_vl"' in lora_py and "qwen-vl-utils" in lora_py
+        assert ('"--template", "qwen3_vl"' in lora_py or '"--template", "qwen2_vl"' in lora_py) and "qwen-vl-utils" in lora_py
         modelfile = zf.read("Modelfile.ollama").decode("utf-8")
-        assert "FROM qwen2.5vl:7b" in modelfile and "Weekend Site Glare Rule" in modelfile
+        assert ("FROM qwen3-vl:8b-instruct" in modelfile or "FROM qwen2.5vl:7b" in modelfile) and "Weekend Site Glare Rule" in modelfile
         sft_line = json.loads(zf.read("qwen2_5_vl_sharegpt_sft.jsonl").decode("utf-8").strip().splitlines()[0])
         gpt_target = json.loads(sft_line["conversations"][1]["value"])
         assert gpt_target["class_name"] == "potential_induced_degradation"

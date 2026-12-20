@@ -1360,3 +1360,66 @@ MCP compatibility checks and targeted repair: aa96bb7, dfab65e, cd3a8bf, 26c3561
 ## 2026-12-19 — v2.9.67.2 24GB GPU Two-Stage YOLO26m + Qwen3-VL-8B/32B Release, Make Data Fix, Live Metrics Sync, QGIS Select-All & Universal Log/VLM Downloads
 - **Current application version:** `2.9.67.2`
 - **Delivered archive:** `SolarPV_v2_9_67_2.zip`
+
+
+## 2026-12-19 — v2.9.67.3 Startup `Query` / `FileResponse` / `JSONResponse` Hotfix & Live `create_app()` Verification
+- **Current application version:** `2.9.67.3`
+- **Delivered archive:** `SolarPV_v2_9_67_3.zip`
+
+
+## 2026-12-19 — v2.9.67.4 Cycle 36 Audit Closure (VLM Model-First Loop, Unlimited Bulk Review, Persistent VLM State & Make Data Warning)
+- **Current application version:** `2.9.67.4`
+- **Delivered archive:** `SolarPV_v2_9_67_4.zip`
+
+
+## 2026-12-19 — v2.9.67.7 Cycle 37 Full Audit Limitation & Regression Closure
+- **Current application version:** `2.9.67.7`
+- **Delivered archive:** `SolarPV_v2_9_67_7.zip`
+
+
+## 2026-12-20 — v2.9.67.13 & v2.9.67.14 Cycle 38 Increments 1–2 (Save-All Sync, RGB Removal, Logs, 24GB GPU Batching, Master GeoJSON Collar Guard, Inference-Only Make-Data Parallelism & Parallel Train Scan)
+- **Current application version:** `2.9.67.14`
+- **Delivered archive:** `SolarPV_v2_9_67_14.zip`
+- **Current audit cycle:** Cycle 38 (Increment 2 of 4 completed).
+- **Completed in Increment 1 (`v2.9.67.13`) & Increment 2 (`v2.9.67.14`):**
+  1. `ProtectedImg` recursion fix, OpenAPI log route annotation fix (`404` on missing log), Exports button unsplicing, restored `Select All [S]` bulk toolbar actions, RGB training preset & `+ RGB classes` removal, orthomosaic pin marker removal, Save-All `deleted: true` retirement + `sync_confirmed_positive_feedback_for_detection()` (`1.0x` pool copy), `viewLog()` `res.content` fix, and full inference/missed job-log download.
+  2. `YOLO26OBBAdapter.predict_batch()` `torch.inference_mode()` + multi-GPU FP16, `resolve_vram_aware_batch_size()` (`8 -> 24` on `>=20 GiB` CUDA GPUs, max `64`), `1 GiB` tile prefetch buffer, batched + ONNX-capable `run_batch_folder_detect_and_compare()`, Master GeoJSON projected-CRS + exterior border-collar flood masking, Make-Data `HTTP 409` block during active `training` while allowing throttled parallelism during `inference`, and parallel pruned `discover_dataset_yamls()` + `_load_source()` label scanning.
+- **Verification summary:** Source-code verified (`268` Python files passed `ast.parse` and `symtable` lexical-scope check with `0` undefined symbols; targeted unit tests executed on collar flood-masking, parallel YAML discovery, and VRAM batch resolver). Live FastAPI/CUDA 24 GB runtime acceptance pending on target workstation.
+- **Next exact implementation (Increment 3 — `v2.9.67.15`):** Replace FastAPI in-process thread in `/api/v1/detect/batch-folder-job` (`thermoai/routes/detection_actions.py`) and browser `for`-loop in `DetectPage.runBatchDetectAndCompare()` (`thermoai/web/index.html`) with durable SQLite queued `inference` jobs drained by `thermoai.inference_worker` (`local` subprocess or `external` `--poll-queue` worker) with post-inference GeoJSON auto-grading in `InferenceJobRunner`, plus non-unmounting workspace tab persistence so switching tabs or refreshing never drops live progress.
+
+
+## 2026-12-20 — v2.9.67.15 Cycle 38 Increment 3 (Decoupled SQLite Worker Batch Queue & Non-Unmounting Tab/Refresh Persistence)
+- **Current application version:** `2.9.67.15` (Increment 3 of 4 completed).
+- **Delivered archive:** `SolarPV_v2_9_67_15.zip`
+- **Next exact implementation (Increment 4 — `v2.9.67.16`):** Native XYZ tile pyramid streaming (`/api/v1/runs/{run_id}/tiles/...`) + bilinear high-res GeoTIFF overviews with crisp SVG overlays, `open_manual_workspace` asset-link fix, full version synchronization, and test-suite fixture alignment.
+
+
+## 2026-12-20 — v2.9.67.16 Cycle 38 Increment 4 Complete (Native XYZ Tile Streaming, Bilinear Thermal Overviews, Manual Workspace Asset Link & Full Version/Test Sync)
+- **Current application version:** `2.9.67.16` (Cycle 38 Increment 4 of 4 completed).
+- **Delivered archive:** `SolarPV_v2_9_67_16.zip`
+- **Verification summary:** Source-verified across all 268 Python files (`ast.parse`, `symtable`, undefined-name analyzer = 0 errors), balanced JS lexer on React UI bundle, `test_detection_review_ui.py` all 6 test functions executed & passed, `enhance_display_rgb_uint8` dark-thermal stretch test passed, `open_manual_workspace` -> `run_assets` link smoke test passed, and `run_preflight` (`application_tree`, `version_consistency`, `class_taxonomy` = passed). Physical 24 GB CUDA GPU & live ASGI workstation verification remain pending on the target Windows host.
+
+
+## 2026-12-20 — v2.9.67.17 Cycle 39 Full Extracted Audit, Deduplication, RBAC & Regression Closure
+- **Current application version:** `2.9.67.17`
+- **Delivered archive:** `SolarPV_v2_9_67_17.zip`
+
+
+## 2026-12-20 — v2.9.67.18 Harvested Feedback Supervision Mask Parity & Make Dataset Master-GeoJSON Closure
+- **Current application version:** `2.9.67.18`
+- **Delivered archive:** `SolarPV_v2_9_67_18.zip`
+
+
+## 2026-12-20 — v2.9.67.19 Review Raw-Frame Inspector Live Ortho↔Raw UI Wiring Closure
+- **Current application version:** `2.9.67.19`
+- **Delivered archive:** `SolarPV_v2_9_67_19.zip`
+
+
+## 2026-12-20 — v2.9.67.20 AI Advisor Rebranding, 41-Tool MCP Expansion with Sequential Metrics, and 24GB Run Settings Recommender
+- **Current application version:** `2.9.67.20`
+- **Delivered archive:** `SolarPV_v2_9_67_20.zip`
+
+
+## 2026-12-20 — v2.9.67.21 Cycle 40 Sidebar VLM/Advisor Fix, MCP Connector Status & `mcp>=1.30.0` Security Floor
+- **Current application version:** `2.9.67.21`
+- **Delivered archive:** `SolarPV_v2_9_67_21.zip`

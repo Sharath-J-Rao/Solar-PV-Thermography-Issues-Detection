@@ -1,3 +1,4 @@
+import os
 """Image preview and native-pixel raster tile endpoints."""
 
 import math
@@ -104,6 +105,25 @@ def build_router(*, store: Any, raster_cache: RasterCacheLifecycle | None = None
             ) from exc
 
         asset_record = store.get_run_asset_by_path(run_id, asset_path)
+        if asset_record is None and hasattr(store, "get_run"):
+            try:
+                run_doc = store.get_run(run_id)
+                cfg_ap = str(((run_doc or {}).get("config") or {}).get("asset_path") or "").strip()
+                if run_doc and cfg_ap:
+                    norm_req = os.path.normcase(str(Path(asset_path).expanduser().resolve(strict=False)))
+                    norm_cfg = os.path.normcase(str(Path(cfg_ap).expanduser().resolve(strict=False)))
+                    if norm_req == norm_cfg:
+                        src_checked = linked_raster_source(cfg_ap)
+                        aid = store.register_asset(
+                            str(run_doc["project_id"]),
+                            {"path": str(src_checked), "asset_path": str(src_checked), "source_type": "orthomosaic"},
+                        )
+                        store.link_run_asset(run_id, aid, "inference_input")
+                        asset_record = store.get_run_asset_by_path(run_id, str(src_checked))
+            except HTTPException:
+                raise
+            except Exception:
+                asset_record = None
         if asset_record is None:
             raise HTTPException(status_code=404, detail="The requested raster is not linked to this inference run.")
         source = linked_raster_source(asset_record["asset_path"])
@@ -169,8 +189,8 @@ def build_router(*, store: Any, raster_cache: RasterCacheLifecycle | None = None
             # Rasterio/PROJ can raise driver-specific errors outside OSError.
             raise HTTPException(status_code=422, detail=f"Could not locate pixel: {type(exc).__name__}: {exc}") from exc
 
-    @router.get("/api/v1/runs/{run_id}/tiles/{asset_id}/{z}/{x}/{y}.png")
-    def get_native_raster_tile(run_id: str, asset_id: str, z: int, x: int, y: int) -> Response:
+    @router.get("/api/v1/runs/{run_id}/tiles/{asset_id}/{z}/{x}/{y}.png", response_model=None)
+    def get_native_raster_tile(run_id: str, asset_id: str, z: int, x: int, y: int, enhance: bool = Query(default=False)) -> Response:
         """Render one bounded 256px tile from the run-linked raster at native-pixel XYZ coordinates."""
         try:
             import numpy as np
@@ -239,6 +259,10 @@ def build_router(*, store: Any, raster_cache: RasterCacheLifecycle | None = None
                 rgb = raster_window_to_rgb(
                     values, valid, value_range, palette_values, channel_first=True
                 )
+                if palette_values is None:
+                    from ..annotation import auto_lift_crushed_dark_rgb, enhance_display_rgb_uint8
+                    eff_valid_2d = dataset_valid & np.any(valid, axis=0)
+                    rgb = enhance_display_rgb_uint8(rgb, eff_valid_2d) if enhance else auto_lift_crushed_dark_rgb(rgb, eff_valid_2d)
                 # Pixels with no valid selected band must remain transparent.
                 alpha = (dataset_valid & np.any(valid, axis=0)).astype(np.uint8) * 255
                 rgba = np.dstack((rgb, alpha))

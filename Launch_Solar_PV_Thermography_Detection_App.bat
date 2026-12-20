@@ -12,10 +12,10 @@ if not "%LAUNCH_EXIT%"=="0" (
 exit /b %LAUNCH_EXIT%
 :installer_locked
 set "SOLARPV_INSTALL_LOCK_HELD="
-title Solar PV Thermography Detection App v2.9.67.2
+title HelioRise v2.9.67.22
 for %%I in ("%~dp0.") do set "APP_ROOT=%%~fI"
 cd /d "%APP_ROOT%"
-set "APP_VERSION=2.9.67.2"
+set "APP_VERSION=2.9.67.22"
 set "RUNTIME_DEPS_REV=8"
 set "INSTALL_DIR="
 
@@ -233,7 +233,7 @@ if errorlevel 1 goto :preflightfail
 >"%FAST_READY_MARKER%" echo %APP_VERSION%
 echo       Application runtime and deployment preflight are ready.
 :fast_launch_server
-echo [6/6] Starting Solar PV Thermography Detection App v%APP_VERSION%...
+echo [6/6] Starting HelioRise v%APP_VERSION%...
 echo       Saved data folder: %INSTALL_DIR%
 echo       Application log: %INSTALL_DIR%\logs\application.log
 echo       The browser will open after the web server reports healthy startup.

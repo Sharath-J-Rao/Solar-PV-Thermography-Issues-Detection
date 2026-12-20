@@ -31,6 +31,23 @@ _SETTING_SECTIONS = list(FIELDS.keys())  # ["TRAINING", "DETECTION", "AI_COPILOT
 
 TOOLS = [
     _tool("list_jobs", "List recent SolarPV training and inference jobs.", {}, []),
+    _tool("list_training_runs",
+          "List SolarPV training runs with final mAP/loss metrics and sequential stage counts. Filterable by mode ('all', 'standard', or 'sequential').",
+          {"mode": {"type": "string", "enum": ["all", "standard", "sequential"]},
+           "limit": {"type": "integer", "minimum": 1, "maximum": 100}}, []),
+    _tool("get_training_metrics",
+          "Read detailed epoch metrics, consolidated Hotspot / Cell Failure classwise validation accuracy, and per-stage sequential training metrics for a selected run_name.",
+          {"run_name": {"type": "string", "minLength": 1, "maxLength": 160},
+           "stage_index": {"type": "integer", "minimum": 1, "maximum": 64},
+           "max_epochs": {"type": "integer", "minimum": 1, "maximum": 100}}, ["run_name"]),
+    _tool("get_live_training_metrics",
+          "Read live in-progress training batch/epoch telemetry, active sequential stage, and latest validation metrics.",
+          {}, []),
+    _tool("recommend_training_settings",
+          "Inspect the prepared or parent training dataset, class balance, image resolution, GPU VRAM, and recent standard/sequential run metrics to recommend concrete settings (Variant, Epochs, Batch, ImgSz, LR0, Optimizer, SplitStrategy, Sequential_Class_Finetuning) for the next training run.",
+          {"dataset_parent": {"type": "string", "maxLength": 4096},
+           "data_yaml": {"type": "string", "maxLength": 4096},
+           "run_goal": {"type": "string", "enum": ["fresh_model", "fine_tune", "sequential_rare_classes"]}}, []),
     _tool("get_job", "Get a job's status, progress and sanitized error details.",
           {"job_id": {"type": "string"}}, ["job_id"]),
     _tool("list_settings",
@@ -176,7 +193,8 @@ TOOLS = [
 ]
 
 TOOLS.append(_tool("audit_folder_labels_for_ground", "Inspect YOLO-OBB labels in a dataset folder (using VLM vision crops + thermal boundary checks) to flag any boxes covering bare ground or inter-row soil.", {"root": {"type": "string", "minLength": 1, "maxLength": 4096}, "max_images": {"type": "integer", "minimum": 1, "maximum": 120}}, ["root"]))
-READ_ONLY_TOOLS = {"audit_folder_labels_for_ground", "list_jobs", "get_job", "list_settings", "get_setting", "list_detections", "analyze_detection_patterns", "list_visual_patterns"}
+READ_ONLY_TOOLS = {
+    "list_training_runs", "get_training_metrics", "get_live_training_metrics", "recommend_training_settings","audit_folder_labels_for_ground", "list_jobs", "get_job", "list_settings", "get_setting", "list_detections", "analyze_detection_patterns", "list_visual_patterns"}
 _PENDING: dict[str, tuple[float, str, dict[str, Any]]] = {}
 _PENDING_LOCK = threading.Lock()
 

@@ -12,11 +12,11 @@ pause
 exit /b %LAUNCH_EXIT%
 :installer_locked
 set "SOLARPV_INSTALL_LOCK_HELD="
-title Install Solar PV Thermography Detection App Training Components v2.9.67.2
+title Install HelioRise Training Components v2.9.67.22
 for %%I in ("%~dp0.") do set "APP_ROOT=%%~fI"
 cd /d "%APP_ROOT%"
 set "STATE_DIR=%LOCALAPPDATA%\SolarPV_Thermography_AI"
-set "APP_VERSION=2.9.67.2"
+set "APP_VERSION=2.9.67.22"
 set "VERSION_STATE_DIR=%STATE_DIR%\versions\%APP_VERSION%"
 set "STATE_FILE=%VERSION_STATE_DIR%\installation_path.txt"
 set "LEGACY_STATE_FILE=%STATE_DIR%\installation_path.txt"
@@ -77,7 +77,7 @@ if errorlevel 1 goto :installfail
 
 echo.
 echo Training components are installed and verified in the app environment.
-echo Restart Solar PV Thermography Detection App before starting training.
+echo Restart HelioRise before starting training.
 echo Details: %INSTALL_DIR%\logs\training_dependencies_install.log
 rem Pause is handled by the outer entrypoint after mutex release.
 exit /b 0

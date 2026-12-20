@@ -324,7 +324,7 @@ def build_router(*, settings: SettingsStore,
             headers={"Cache-Control": "no-store", "Content-Disposition": f'attachment; filename="{label_slug}_training.log"'},
         )
 
-    @router.get("/api/v1/train/export-zip")
+    @router.get("/api/v1/train/export-zip", response_model=None)
     def download_training_run_bundle_zip(
         run_name: str = Query(..., min_length=1, max_length=160),
         include_weights: bool = Query(True),

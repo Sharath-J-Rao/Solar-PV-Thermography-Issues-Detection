@@ -17,7 +17,7 @@ def test_makedata_bigtiff_discovery_and_strict_featurecollection_json_pairing(tm
     from thermoai import __version__
     from thermoai.dataset_builder import discover_orthomosaic_geojson_pairs
 
-    assert __version__ == "2.9.67.2"
+    assert __version__ == "2.9.67.22"
 
     src_root = tmp_path / "sources"
     site_dir = src_root / "poly" / "site_alpha"
@@ -169,4 +169,4 @@ def test_label_inspector_bowtie_guard_and_retention_dedup_walker(tmp_path: Path)
     render_ui_html.cache_clear()
     html = render_ui_html()
     assert "self-intersecting polygon corners" in html
-    assert "v2.9.59" in html
+    assert f"v{__version__}" in html

@@ -902,6 +902,7 @@ def handle_standalone_vlm_chat(
     dyn_res_pref, max_px_pref, enable_bbox2d_pref, _cmp_pref = _active_vlm_vision_prefs()
     crop_data_uri: str | None = None
     focused_crop_bounds = None
+    is_multiview_composite = False
     crop_meta_line = "No single detection is currently focused on the canvas."
     cur_cls_idx = -1
     cur_cls_name = ""
@@ -918,7 +919,13 @@ def handle_standalone_vlm_chat(
         if ap and Path(ap).is_file() and len(poly) >= 3:
             try:
                 jpg_bytes, focused_crop_bounds = encode_crop_jpeg_bytes(Path(ap), {"polygon": poly}, dynamic_resolution=dyn_res_pref, max_pixels=max_px_pref)
-                merged_jpg = jpg_bytes if norm_mode == "refine_bbox" else (build_multiview_vlm_composite_jpeg(jpg_bytes, raw_markers_focus) or jpg_bytes)
+                if norm_mode == "refine_bbox":
+                    merged_jpg = jpg_bytes
+                    is_multiview_composite = False
+                else:
+                    mv_jpg = build_multiview_vlm_composite_jpeg(jpg_bytes, raw_markers_focus)
+                    is_multiview_composite = bool(mv_jpg is not None and mv_jpg is not jpg_bytes)
+                    merged_jpg = mv_jpg or jpg_bytes
                 crop_data_uri = "data:image/jpeg;base64," + base64.b64encode(merged_jpg).decode("ascii")
             except Exception:
                 crop_data_uri = None
@@ -1009,7 +1016,8 @@ def handle_standalone_vlm_chat(
     bbox2d_grounding = None
     if parsed_bbox2d is not None:
         audit_json["bbox_2d"] = parsed_bbox2d
-        if focused_crop_bounds is not None:
+        audit_json["bbox_2d_coordinate_space"] = "multiview_3panel_composite" if is_multiview_composite else "single_crop_0_1000"
+        if focused_crop_bounds is not None and not is_multiview_composite:
             try:
                 bbox2d_grounding = qwen_bbox_2d_to_asset_geometry(parsed_bbox2d, focused_crop_bounds)
                 audit_json["asset_polygon"] = bbox2d_grounding["polygon"]
@@ -1138,7 +1146,7 @@ def compare_vlm_models_on_target(
     sample_limit: int = 4,
     instruction: str = "",
 ) -> dict[str, Any]:
-    """Run an A/B side-by-side benchmark (e.g. Qwen3-VL-8B-Instruct vs Qwen3-VL-32B-Instruct) on real site crops."""
+    """Run an A/B side-by-side benchmark (model-first order to prevent Ollama VRAM thrashing)."""
     import time as _time
 
     providers = configured_vlm_only_providers()
@@ -1184,12 +1192,9 @@ def compare_vlm_models_on_target(
         '{"verdict":"accurate"|"reclassify"|"false_positive"|"uncertain","suggested_class":"<canonical_class_name>","bbox_2d":[x1,y1,x2,y2]|null,"confidence":0.0-1.0,"pattern_summary":"<1 sentence>"}. '
         f"Canonical 41 classes: {', '.join(allowed_names)}."
     )
-    comparisons: list[dict[str, Any]] = []
-    totals: dict[str, dict[str, Any]] = {
-        eff_a: {"latency_ms_sum": 0, "calls": 0, "errors": 0, "human_agreements": 0, "human_labeled": 0, "bbox_emitted": 0},
-        eff_b: {"latency_ms_sum": 0, "calls": 0, "errors": 0, "human_agreements": 0, "human_labeled": 0, "bbox_emitted": 0},
-    }
-    agree_count = 0
+
+    # Pre-encode all crops once before invoking models
+    prepared_crops: list[dict[str, Any]] = []
     for row in targets:
         did = str(row.get("id") or "")
         c_idx = int(row.get("model_index", row.get("class_index", 0)))
@@ -1206,30 +1211,42 @@ def compare_vlm_models_on_target(
         human_st = str(row.get("review_status") or "needs_review")
         is_human_fp = bool(row.get("excluded")) or human_st == "rejected"
         is_human_tp = (not is_human_fp) and human_st == "confirmed"
-        per_model: dict[str, Any] = {}
-        for m_tag in (eff_a, eff_b):
+        prepared_crops.append({
+            "did": did, "cur_name": cur_name, "data_uri": data_uri, "u_prompt": u_prompt,
+            "human_st": human_st, "is_human_fp": is_human_fp, "is_human_tp": is_human_tp,
+            "results": {},
+        })
+
+    totals: dict[str, dict[str, Any]] = {
+        eff_a: {"latency_ms_sum": 0, "calls": 0, "errors": 0, "human_agreements": 0, "human_labeled": 0, "bbox_emitted": 0},
+        eff_b: {"latency_ms_sum": 0, "calls": 0, "errors": 0, "human_agreements": 0, "human_labeled": 0, "bbox_emitted": 0},
+    }
+
+    # Model-first outer loop: evaluate ALL crops on Model A, then ALL crops on Model B (at most 1 VRAM swap!)
+    for m_tag in (eff_a, eff_b):
+        for item in prepared_crops:
             t_start = _time.monotonic()
             try:
                 res = chat(
-                    [{"role": "system", "content": sys_prompt}, {"role": "user", "content": [{"type": "text", "text": u_prompt}, {"type": "image_url", "image_url": {"url": data_uri}}]}],
+                    [{"role": "system", "content": sys_prompt}, {"role": "user", "content": [{"type": "text", "text": item["u_prompt"]}, {"type": "image_url", "image_url": {"url": item["data_uri"]}}]}],
                     tools=None, max_tokens=700, temperature=0.1, target="vlm_strict", model_override=m_tag,
                 )
                 lat_ms = int((_time.monotonic() - t_start) * 1000)
                 prose, aj = _parse_optional_vlm_json_block(str(res.get("content") or ""))
                 bb = parse_qwen_bbox_2d(aj.get("bbox_2d"))
                 verdict = str(aj.get("verdict") or "uncertain").strip().casefold()
-                sug_cls = str(aj.get("suggested_class") or cur_name).strip()
+                sug_cls = str(aj.get("suggested_class") or item["cur_name"]).strip()
                 resolved_sug = resolve_mentioned_class(sug_cls, module_type=module_type)
-                canon_sug = str(resolved_sug["name"]) if resolved_sug else (cur_name if verdict == "accurate" else sug_cls)
+                canon_sug = str(resolved_sug["name"]) if resolved_sug else (item["cur_name"] if verdict == "accurate" else sug_cls)
                 totals[m_tag]["latency_ms_sum"] += lat_ms
                 totals[m_tag]["calls"] += 1
                 if bb is not None:
                     totals[m_tag]["bbox_emitted"] += 1
-                if is_human_fp or is_human_tp:
+                if item["is_human_fp"] or item["is_human_tp"]:
                     totals[m_tag]["human_labeled"] += 1
-                    if (is_human_fp and verdict == "false_positive") or (is_human_tp and verdict in {"accurate", "reclassify"} and canon_sug == cur_name):
+                    if (item["is_human_fp"] and verdict == "false_positive") or (item["is_human_tp"] and verdict in {"accurate", "reclassify"} and canon_sug == item["cur_name"]):
                         totals[m_tag]["human_agreements"] += 1
-                per_model[m_tag] = {
+                item["results"][m_tag] = {
                     "ok": True, "latency_ms": lat_ms, "verdict": verdict, "suggested_class": canon_sug,
                     "confidence": aj.get("confidence"), "bbox_2d": bb,
                     "summary": str(aj.get("pattern_summary") or prose)[:260],
@@ -1237,12 +1254,24 @@ def compare_vlm_models_on_target(
             except Exception as exc:
                 lat_ms = int((_time.monotonic() - t_start) * 1000)
                 totals[m_tag]["errors"] += 1
-                per_model[m_tag] = {"ok": False, "latency_ms": lat_ms, "error": str(exc)[:240]}
-        ma, mb = per_model.get(eff_a, {}), per_model.get(eff_b, {})
+                item["results"][m_tag] = {"ok": False, "latency_ms": lat_ms, "error": str(exc)[:240]}
+
+    comparisons: list[dict[str, Any]] = []
+    agree_count = 0
+    for item in prepared_crops:
+        ma = item["results"].get(eff_a, {})
+        mb = item["results"].get(eff_b, {})
         models_agree = bool(ma.get("ok") and mb.get("ok") and ma.get("verdict") == mb.get("verdict") and ma.get("suggested_class") == mb.get("suggested_class"))
         if models_agree:
             agree_count += 1
-        comparisons.append({"detection_id": did, "current_class": cur_name, "human_review_status": "rejected_fp" if is_human_fp else human_st, "models_agree": models_agree, "model_a": ma, "model_b": mb})
+        comparisons.append({
+            "detection_id": item["did"],
+            "current_class": item["cur_name"],
+            "human_review_status": "rejected_fp" if item["is_human_fp"] else item["human_st"],
+            "models_agree": models_agree,
+            "model_a": ma,
+            "model_b": mb,
+        })
 
     def _sum_m(tag: str) -> dict[str, Any]:
         t = totals[tag]
@@ -1255,4 +1284,12 @@ def compare_vlm_models_on_target(
             "human_qa_agreement": (f"{t['human_agreements']}/{hl} ({round(100.0 * t['human_agreements'] / hl, 1)}%)" if hl > 0 else "Unreviewed sample"),
         }
 
-    return {"job_id": job_id, "model_a": _sum_m(eff_a), "model_b": _sum_m(eff_b), "crop_count": len(comparisons), "inter_model_agreement_count": agree_count, "comparisons": comparisons}
+    return {
+        "job_id": job_id,
+        "execution_order": "model_first_no_vram_thrash",
+        "model_a": _sum_m(eff_a),
+        "model_b": _sum_m(eff_b),
+        "crop_count": len(comparisons),
+        "inter_model_agreement_count": agree_count,
+        "comparisons": comparisons,
+    }

@@ -67,7 +67,7 @@ def build_vlm_training_router(manager: VLMTrainingManager) -> APIRouter:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
-    @router.get("/api/v1/train/vlm/log")
+    @router.get("/api/v1/train/vlm/log", response_model=None)
     def download_vlm_training_log(workspace_name: str | None = Query(default=None, max_length=160)):
         import re as _re
         from fastapi.responses import Response
@@ -105,7 +105,7 @@ def build_vlm_training_router(manager: VLMTrainingManager) -> APIRouter:
             headers={"Cache-Control": "no-store", "Content-Disposition": 'attachment; filename="vlm_studio.log"'},
         )
 
-    @router.get("/api/v1/train/vlm/download-file")
+    @router.get("/api/v1/train/vlm/download-file", response_model=None)
     def download_vlm_workspace_artifact(
         file_kind: str = Query(..., pattern="^(sft_jsonl|openai_jsonl|train_yaml|merge_yaml|unsloth_py|llamafactory_py|modelfile|rag_kb|dataset_info|workspace_zip)$"),
         workspace_name: str | None = Query(default=None, max_length=160),
@@ -163,7 +163,7 @@ def build_vlm_training_router(manager: VLMTrainingManager) -> APIRouter:
                 return FileResponse(fp, filename=f"{ws_dir.name}_{cand_name}", headers={"Cache-Control": "no-store"})
         raise HTTPException(status_code=404, detail=f"Artifact '{file_kind}' was not found in VLM workspace {ws_dir.name}.")
 
-    @router.get("/api/v1/vlm/sft-packages/download")
+    @router.get("/api/v1/vlm/sft-packages/download", response_model=None)
     def download_saved_vlm_sft_package(file_name: str = Query(..., min_length=3, max_length=220)):
         from fastapi.responses import FileResponse
         from ..filesystem import is_regular_nonsymlink_file, resolve_within_root

@@ -137,8 +137,8 @@ def test_upload_cleanup_reclaims_expired_and_crash_abandoned_storage(tmp_path):
 
 def test_ui_html_is_loaded_from_packaged_static_asset():
     html = render_ui_html()
-    assert "Solar PV Thermography Detection App" in html
-    assert "nativeTileCanvas" in html
+    assert "<title>HelioRise — Solar PV Thermography Workstation</title>" in html
+    assert "NativeTileModal" in html
 
 
 def test_inference_reader_pool_configuration_is_bounded():

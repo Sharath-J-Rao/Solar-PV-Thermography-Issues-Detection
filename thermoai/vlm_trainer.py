@@ -242,6 +242,38 @@ class VLMTrainingManager:
             "ollama_model_name": None,
         }
         self._logs: deque[str] = deque(maxlen=200)
+        self._state_file = self.app_home / "models" / "vlm_lora" / "vlm_trainer_state.json"
+        self._load_persisted_state()
+
+    def _load_persisted_state(self) -> None:
+        """Restore the last persisted VLM LoRA / Ollama job state after an API restart."""
+        if not self._state_file.is_file() or is_link_or_reparse_point(self._state_file):
+            return
+        try:
+            saved = json.loads(self._state_file.read_text(encoding="utf-8"))
+            if isinstance(saved, dict):
+                if str(saved.get("status") or "").lower() == "running":
+                    saved["status"] = "detached"
+                    saved["message"] = (
+                        "API restarted while VLM job was running. Download VLM Log to inspect subprocess progress."
+                    )
+                for k in self._state:
+                    if k in saved:
+                        self._state[k] = saved[k]
+        except Exception:
+            pass
+
+    def _persist_state(self) -> None:
+        """Atomically save VLMTrainingManager state to disk so restarts preserve run history."""
+        try:
+            self._state_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp_f = self._state_file.with_name(f".{self._state_file.name}.{os.getpid()}.tmp")
+            with self._lock:
+                snap = dict(self._state)
+            tmp_f.write_text(json.dumps(snap, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            os.replace(tmp_f, self._state_file)
+        except OSError:
+            pass
 
     def _append_log(self, line: str, log_file: Path | None = None) -> None:
         clean = str(line).rstrip("\r\n")
@@ -682,7 +714,9 @@ class VLMTrainingManager:
                     self._state["status"] = "failed"
                     self._state["finished_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
                     self._state["message"] = f"VLM LoRA execution failed: {exc}"
+            self._persist_state()
 
+        self._persist_state()
         threading.Thread(target=_runner, name=f"solarpv-{job_id}", daemon=True).start()
         return self.get_status(project_id=prepared["project_id"])
 
@@ -817,6 +851,7 @@ class VLMTrainingManager:
                     + (" and activated it in Settings → VLM!" if activated else ".")
                 ),
             })
+        self._persist_state()
         return {**self.get_status(project_id=pid), "modelfile_path": str(modelfile_path), "activated_in_settings": activated}
 
 

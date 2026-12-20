@@ -28,7 +28,7 @@ def test_default_on_poly_hotspot_and_thinfilm_cell_failure_remapping_and_detecti
     from thermoai.store import SQLiteStore
     from thermoai.training import _known_absent_indices
 
-    assert __version__ == "2.9.67.2"
+    assert __version__ == "2.9.67.22"
 
     req_single = MakeDatasetRequest(tif_path="a.tif", geojson_path="a.geojson", out_dir="out")
     req_folder = MakeDatasetFolderRequest(source_root="src", out_dir="out")

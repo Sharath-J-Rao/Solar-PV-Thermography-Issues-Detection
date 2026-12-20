@@ -147,30 +147,82 @@ def discover_batch_detect_pairs(
         raw_pairs = _discover_tifs_with_single_master_geojson(root, resolved_master)
         skipped: list[dict[str, Any]] = []
     else:
-        try:
-            raw_discovery = discover_orthomosaic_geojson_pairs(source_root, target_module_type=None)
-        except DatasetBuildError as exc:
-            raise BatchDetectCompareError(str(exc)) from exc
-        raw_pairs = list(raw_discovery.get("pairs") or [])
-        skipped = list(raw_discovery.get("skipped_folders") or [])
-        # Auto-fallback: if folder has 1 master GeoJSON at root + multiple orthomosaics across root/subfolders!
-        root_geos = [
-            p for p in root.iterdir()
-            if p.is_file() and not is_link_or_reparse_point(p) and p.suffix.casefold() in {".geojson", ".json"}
-        ]
-        if len(root_geos) == 1:
-            all_master_cand = _discover_tifs_with_single_master_geojson(root, root_geos[0])
-            if len(all_master_cand) > len(raw_pairs):
-                resolved_master = root_geos[0].resolve(strict=True)
-                raw_pairs = all_master_cand
-                skipped = []
+        # Walk root and all subfolders: each subfolder may have 1+ orthomosaics and 0 or 1 optional GeoJSON.
+        import os as _os
+        raw_pairs = []
+        skipped = []
+        # Track single master GeoJSON per folder so nested subfolders inherit their nearest ancestor's master GeoJSON.
+        folder_master_geo: dict[Path, Path] = {}
+        for cur, dirs, files in _os.walk(root, topdown=True, followlinks=False):
+            folder = Path(cur)
+            dirs[:] = [
+                d for d in sorted(dirs)
+                if not d.startswith(".")
+                and d.casefold() not in {".git", "__pycache__", "node_modules"}
+                and not is_link_or_reparse_point(folder / d)
+            ]
+            geos = sorted(
+                (
+                    folder / fn for fn in files
+                    if Path(fn).suffix.casefold() in {".geojson", ".json"}
+                    and not is_link_or_reparse_point(folder / fn)
+                ),
+                key=lambda p: p.name.casefold(),
+            )
+            if len(geos) == 1:
+                folder_master_geo[folder] = geos[0].resolve(strict=True)
+
+            tifs = sorted(
+                (
+                    folder / fn for fn in files
+                    if Path(fn).suffix.casefold() in {".tif", ".tiff", ".btf"}
+                    and not is_link_or_reparse_point(folder / fn)
+                    and not _is_probable_reflectance_companion(folder / fn)
+                ),
+                key=lambda p: p.name.casefold(),
+            )
+            if not tifs:
+                continue
+
+            # Nearest ancestor (from folder up to root) that has a single master GeoJSON
+            inherited_master: Path | None = None
+            anc = folder.parent
+            while True:
+                if anc in folder_master_geo:
+                    inherited_master = folder_master_geo[anc]
+                    break
+                if anc == root or root not in anc.parents:
+                    break
+                anc = anc.parent
+
+            rel_f = "." if folder == root else folder.relative_to(root).as_posix()
+            for tif_p in tifs:
+                matched_geo: Path | None = None
+                is_folder_master = False
+                if len(geos) == 1:
+                    matched_geo = geos[0].resolve(strict=True)
+                    is_folder_master = len(tifs) > 1
+                elif len(geos) > 1:
+                    stem_hits = [g for g in geos if g.stem.casefold() == tif_p.stem.casefold()]
+                    matched_geo = (stem_hits[0] if stem_hits else geos[0]).resolve(strict=True)
+                elif inherited_master is not None:
+                    matched_geo = inherited_master
+                    is_folder_master = True
+                raw_pairs.append({
+                    "source_folder": str(folder),
+                    "relative_folder": rel_f,
+                    "tif_path": str(tif_p.resolve(strict=True)),
+                    "geojson_path": str(matched_geo) if matched_geo is not None else None,
+                    "master_geojson": is_folder_master,
+                })
 
     enriched_pairs: list[dict[str, Any]] = []
     for pair in raw_pairs:
         tif_p = Path(pair["tif_path"])
-        geo_p = Path(pair["geojson_path"])
+        raw_geo = pair.get("geojson_path")
+        geo_p = Path(raw_geo) if raw_geo else None
         if _is_probable_reflectance_companion(tif_p):
-            if geo_p.stem.casefold() != tif_p.stem.casefold():
+            if geo_p is None or geo_p.stem.casefold() != tif_p.stem.casefold():
                 continue
         eff_mod = _infer_pair_module_type(root, pair, norm_default)
         if not eff_mod:
@@ -192,9 +244,9 @@ def discover_batch_detect_pairs(
             "relative_folder": rel_folder,
             "tif_path": str(tif_p),
             "tif_name": tif_p.name,
-            "geojson_path": str(geo_p),
-            "geojson_name": geo_p.name,
-            "master_geojson": resolved_master is not None,
+            "geojson_path": str(geo_p) if geo_p is not None else None,
+            "geojson_name": geo_p.name if geo_p is not None else None,
+            "master_geojson": bool(resolved_master is not None or pair.get("master_geojson")),
             "reflectance_map_path": refl_sibling,
             "module_type": eff_mod,
         })
@@ -208,6 +260,80 @@ def discover_batch_detect_pairs(
         "skipped_count": len(skipped),
         "skipped_folders": skipped,
     }
+
+
+
+def _filter_geojson_to_raster_bounds(
+    geojson_path: Path,
+    tif_path: Path,
+    out_dir: Path,
+    *,
+    geojson_crs: str | None = None,
+) -> Path:
+    """Clip a master/block GeoJSON to features intersecting the target block raster's CRS bounds."""
+    try:
+        import hashlib as _hashlib
+        import json as _json
+        import rasterio
+        from pyproj import CRS, Transformer
+        from shapely.geometry import box, shape
+        from shapely.ops import transform as shp_transform
+        from .dataset_builder import _geojson_crs
+        from .missed_geojson_import import _first_sample_coord
+
+        raw = _json.loads(geojson_path.read_text(encoding="utf-8-sig"))
+        if not isinstance(raw, dict) or not isinstance(raw.get("features"), list):
+            return geojson_path
+        features = raw["features"]
+        if not features:
+            return geojson_path
+        with rasterio.open(tif_path) as ds:
+            if ds.crs is None:
+                return geojson_path
+            raster_crs = CRS.from_user_input(ds.crs)
+            b = ds.bounds
+            raster_box = box(b.left, b.bottom, b.right, b.top)
+            explicit_override = geojson_crs.strip() if isinstance(geojson_crs, str) and geojson_crs.strip() else None
+            sample_xy = _first_sample_coord(features)
+            if explicit_override:
+                input_crs = CRS.from_user_input(explicit_override)
+            elif sample_xy is not None and (abs(sample_xy[0]) > 180.0 or abs(sample_xy[1]) > 90.0) and raster_crs.is_projected:
+                try:
+                    declared_cand = _geojson_crs(raw, None)
+                    input_crs = raster_crs if declared_cand.is_geographic else declared_cand
+                except Exception:
+                    input_crs = raster_crs
+            else:
+                try:
+                    input_crs = _geojson_crs(raw, None)
+                except Exception:
+                    input_crs = CRS.from_epsg(4326)
+            transformer = (
+                Transformer.from_crs(input_crs, raster_crs, always_xy=True).transform
+                if input_crs != raster_crs else None
+            )
+            kept = []
+            for feat in features:
+                geom = (feat or {}).get("geometry")
+                if not geom:
+                    continue
+                try:
+                    shp = shape(geom)
+                    if transformer is not None:
+                        shp = shp_transform(transformer, shp)
+                    if shp.intersects(raster_box):
+                        kept.append(feat)
+                except Exception:
+                    continue
+            clipped_dir = out_dir / ".clipped_master_geojson"
+            clipped_dir.mkdir(parents=True, exist_ok=True)
+            path_digest = _hashlib.sha256(str(tif_path.resolve()).encode("utf-8")).hexdigest()[:10]
+            clipped_path = clipped_dir / f"{tif_path.stem}_{path_digest}_{geojson_path.stem[:32]}.geojson"
+            clipped = {**raw, "features": kept}
+            clipped_path.write_text(_json.dumps(clipped), encoding="utf-8")
+            return clipped_path
+    except Exception:
+        return geojson_path
 
 def run_batch_folder_detect_and_compare(
     *,
@@ -223,12 +349,18 @@ def run_batch_folder_detect_and_compare(
     tile_width: int = 1024,
     tile_height: int = 1024,
     overlap: float = 0.20,
+    tile_batch_size: int | None = None,
     class_agnostic_nms: bool = True,
     consolidate_technology_classes: bool = True,
+    force_grayscale: bool = False,
+    thermal_contrast_normalization: bool = False,
+    thermal_contrast_method: str = "none",
+    thermal_contrast_tables_only: bool = False,
     hybrid_missed_defect_pipeline: bool = False,
     pass2_conf_floor: float = 0.12,
     pass2_min_delta_t_c: float = 2.5,
     auto_add_missed: bool = True,
+    review_geojson_only: bool = False,
     reward_matched_positives: bool = True,
     penalize_unmatched_false_positives: bool = False,
     exclude_hotspots_from_2x_weight: bool = True,
@@ -251,8 +383,12 @@ def run_batch_folder_detect_and_compare(
     project = store.ensure_default_project()
     project_id = str(project["id"])
 
-    adapter = None
+    adapter: Any = None
     resolved_weights_str: str | None = None
+    from .inference_job_runner import resolve_vram_aware_batch_size
+    from .settings import resolve_device
+    resolved_device = resolve_device("auto")
+    eff_tile_batch = max(1, min(64, int(tile_batch_size) if tile_batch_size is not None else resolve_vram_aware_batch_size(8, resolved_device)))
     if detector_fn is None:
         if not weights_path:
             raise BatchDetectCompareError("Select a trained YOLO26-OBB .pt or .onnx model before running batch detection.")
@@ -260,10 +396,20 @@ def run_batch_folder_detect_and_compare(
         if is_link_or_reparse_point(wp) or not is_regular_nonsymlink_file(wp) or wp.suffix.lower() not in {".pt", ".onnx"}:
             raise BatchDetectCompareError(f"Valid .pt or .onnx model weights not found: {weights_path}")
         resolved_weights_str = str(wp.resolve())
-        from .settings import resolve_device
-        from .yolo26_obb import YOLO26OBBAdapter, YOLO26OBBConfig
-        adapter = YOLO26OBBAdapter(YOLO26OBBConfig(imgsz=(tile_height, tile_width), device=resolve_device("auto")))
-        adapter.load(wp)
+        if wp.suffix.lower() == ".onnx":
+            from .onnx_detector import ONNXRuntimeOBBAdapter
+            adapter = ONNXRuntimeOBBAdapter(
+                str(wp),
+                class_map=cmap,
+                prefer_cuda=str(resolved_device).lower() not in {"cpu", "mps"},
+                execution_provider="auto",
+                max_batch_size=eff_tile_batch,
+            )
+            adapter.load()
+        else:
+            from .yolo26_obb import YOLO26OBBAdapter, YOLO26OBBConfig
+            adapter = YOLO26OBBAdapter(YOLO26OBBConfig(imgsz=(tile_height, tile_width), device=resolved_device))
+            adapter.build_model(weights=str(wp), strict_variant=False)
 
     site_results: list[dict[str, Any]] = []
     failed_sites: list[dict[str, Any]] = []
@@ -273,15 +419,24 @@ def run_batch_folder_detect_and_compare(
 
     for site_idx, pair in enumerate(pairs, start=1):
         tif_path = Path(pair["tif_path"])
-        geojson_path = Path(pair["geojson_path"])
+        geojson_path = Path(pair["geojson_path"]) if pair.get("geojson_path") else None
         pair_mod = str(pair["module_type"])
         refl_path = pair.get("reflectance_map_path")
 
         if detector_fn is not None:
             raw_pred_fn = detector_fn
+            batch_pred_fn = None
         else:
             assert adapter is not None
             raw_pred_fn = lambda tile_img: adapter.predict(tile_img, conf=conf, iou=iou)
+            def _predict_tile_batch(tile_imgs: list[Any], _mod: str = pair_mod) -> list[list[Any]]:
+                return [
+                    consolidate_detections_for_module_type(
+                        list(dets), cmap, _mod, consolidate=consolidate_technology_classes
+                    )
+                    for dets in adapter.predict_batch(tile_imgs, conf=conf, iou=iou)
+                ]
+            batch_pred_fn = _predict_tile_batch
 
         def _predict_tile(tile_img: Any, _mod: str = pair_mod, _predict: Callable[[Any], list[Any]] = raw_pred_fn) -> list[Any]:
             return consolidate_detections_for_module_type(
@@ -298,14 +453,21 @@ def run_batch_folder_detect_and_compare(
                 tile_width=tile_width,
                 tile_height=tile_height,
                 overlap_fraction=overlap,
+                tile_batch_size=eff_tile_batch,
                 conf_thresh=conf,
                 iou_thresh=iou,
                 class_agnostic_nms=class_agnostic_nms,
+                force_grayscale=force_grayscale,
+                thermal_contrast_normalization=thermal_contrast_normalization,
+                thermal_contrast_method=thermal_contrast_method,
+                thermal_contrast_tables_only=thermal_contrast_tables_only,
                 hybrid_missed_defect_pipeline=hybrid_missed_defect_pipeline,
                 pass2_conf_floor=pass2_conf_floor,
                 pass2_min_delta_t_c=pass2_min_delta_t_c,
                 reflectance_map_path=refl_path,
             ),
+            batch_detector_fn=batch_pred_fn,
+            multiband_profile=getattr(adapter, "multiband_profile", None) if adapter is not None else None,
         )
         job_id = uuid.uuid4().hex
         asset_res = pipeline.run_orthomosaic(tif_path)
@@ -337,7 +499,7 @@ def run_batch_folder_detect_and_compare(
             "hybrid_missed_defect_pipeline": hybrid_missed_defect_pipeline,
             "pass2_conf_floor": pass2_conf_floor,
             "pass2_min_delta_t_c": pass2_min_delta_t_c,
-            "batch_reference_geojson": str(geojson_path),
+            "batch_reference_geojson": str(geojson_path) if geojson_path is not None else None,
             "exclude_hotspots_from_2x_weight": bool(exclude_hotspots_from_2x_weight),
         }
         run_id = store.create_run(project_id, "ortho_only", req_record)
@@ -372,18 +534,25 @@ def run_batch_folder_detect_and_compare(
         compare_report: dict[str, Any] = {}
         missed_added = 0
         already_matched = 0
-        if auto_add_missed:
+        if auto_add_missed and geojson_path is not None:
+            eff_geojson_path = (
+                _filter_geojson_to_raster_bounds(
+                    geojson_path, tif_path, app_home / 'cache' / 'batch_detect', geojson_crs=geojson_crs
+                )
+                if pair.get('master_geojson') else geojson_path
+            )
             compare_report = import_missed_issues_from_geojson(
                 store=store,
                 app_home=app_home,
                 job_id=job_id,
                 asset_path=str(tif_path),
                 reflectance_map_path=refl_path,
-                geojson_path=str(geojson_path),
+                geojson_path=str(eff_geojson_path),
                 geojson_crs=geojson_crs,
                 match_same_class_only=match_same_class_only,
                 include_layout_features=include_layout_features,
                 replace_existing=False,
+                review_geojson_only=review_geojson_only,
                 reward_matched_positives=reward_matched_positives,
                 penalize_unmatched_false_positives=penalize_unmatched_false_positives,
                 exclude_hotspots_from_2x_weight=exclude_hotspots_from_2x_weight,
@@ -442,7 +611,7 @@ def run_batch_folder_detect_and_compare(
             "run_id": run_id,
             "module_type": pair_mod,
             "tif_path": str(tif_path),
-            "geojson_path": str(geojson_path),
+            "geojson_path": str(geojson_path) if geojson_path is not None else None,
             "reflectance_map_path": refl_path,
             "model_detected_count": det_count,
             "already_detected_in_geojson": already_matched,

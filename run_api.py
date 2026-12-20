@@ -316,7 +316,7 @@ def main() -> None:
     # Desktop mode: preserve the existing Windows-friendly loopback startup behavior.
     data_root = Path(os.environ.get("DRONETHERMO_DATA", Path.home() / "DroneThermoAI" / "data"))
     data_root.mkdir(parents=True, exist_ok=True)
-    print(f"[startup] Preparing Solar PV Thermography Detection App v{__version__}...", flush=True)
+    print(f"[startup] Preparing HelioRise — Solar PV Thermography Workstation v{__version__}...", flush=True)
     print(f"[startup] Application data directory: {data_root}", flush=True)
 
     # Bind DEFAULT_PORT directly first (~0.05ms) to avoid a 2s Windows TCP SYN timeout when closed.

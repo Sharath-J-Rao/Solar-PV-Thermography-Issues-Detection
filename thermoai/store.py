@@ -1847,7 +1847,12 @@ class SQLiteStore:
             # Legacy callers and administrative updates retain their existing API.
             if dispatch_owner is not None:
                 progress = _load(current["progress_json"], {})
-                if (not dispatch_owner or current["status"] != "running"
+                same_completed_owner_refresh = (
+                    current["status"] == "completed"
+                    and str(updates.get("status", "completed")) == "completed"
+                    and set(updates.keys()).issubset({"status", "phase", "message", "result"})
+                )
+                if (not dispatch_owner or (current["status"] != "running" and not same_completed_owner_refresh)
                         or not isinstance(progress, dict)
                         or progress.get("dispatch_owner") != dispatch_owner):
                     raise StoreError(f"Worker claim is no longer active for job {job_id}")

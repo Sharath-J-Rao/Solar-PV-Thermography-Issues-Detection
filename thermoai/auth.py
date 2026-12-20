@@ -181,7 +181,10 @@ def required_role_for_request(method: str, path: str) -> str:
         if norm_path in {
             "/api/v1/backup",
             "/api/v1/support/bundle",
+            "/api/v1/system/logs",
+            "/api/v1/system/logs/download",
             "/api/v1/system/worker-logs",
+            "/api/v1/system/worker-logs/download",
             "/api/v1/system/email/config",
             "/api/v1/system/docker-host",
         }:
@@ -200,6 +203,7 @@ def required_role_for_request(method: str, path: str) -> str:
         return "admin"
     if (
         norm_path.endswith("/review")
+        or norm_path.endswith("/bulk-review")
         or norm_path.endswith("/vlm-review")
         or norm_path.endswith("/exclude")
         or norm_path.endswith("/undo")

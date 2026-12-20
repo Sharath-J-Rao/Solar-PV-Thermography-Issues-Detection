@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "drone-thermoai-engine"
-version = "2.9.67.2"
-description = "Solar PV Thermography Detection App with full QC taxonomy"
+version = "2.9.67.22"
+description = "HelioRise — Solar PV Thermography Workstation with full QC taxonomy"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -17,7 +17,7 @@ dependencies = [
   "uvicorn[standard]>=0.27,<1",
   "PyYAML>=6.0,<7",
   "PyJWT>=2.8,<3",
-  "cryptography>=50,<51",  # encrypts the AI Co-Pilot API key at rest (thermoai/secret_store.py)
+  "cryptography>=50,<51",  # encrypts the AI Advisor API key at rest (thermoai/secret_store.py)
   "tomli>=2; python_version < '3.11'",  # Python 3.10 TOML parser
   "packaging>=23",  # launcher dependency validation
   "filelock>=3.32.7,<4; python_version < '3.11'",  # latest 3.x security-compatible line for Python 3.10
@@ -37,7 +37,7 @@ directml = ["onnxruntime-directml>=1.17"]
 # Optional NVIDIA CUDA provider. Mutually exclusive with CPU and DirectML ONNX Runtime wheels.
 # TensorRT is intentionally not installed or enabled by this extra.
 cuda = ["onnxruntime-gpu>=1.17"]
-mcp = ["mcp>=1.28,<2"]  # Official MCP SDK v1 maintenance line supports Python 3.10+.
+mcp = ["mcp>=1.30.0,<2"]  # Official MCP SDK v1 security-patched maintenance line (Python 3.10+ & FastMCP).
 cloud = ["boto3>=1.34,<2", "google-cloud-storage>=2.16,<4"]
 test = ["pytest>=8", "httpx>=0.27", "jsonschema>=4.21"]
 runtime = ["httpx>=0.27"]  # Enables live ASGI and hosted-upload smoke acceptance without pytest.

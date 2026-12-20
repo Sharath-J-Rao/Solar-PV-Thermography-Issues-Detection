@@ -122,8 +122,14 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         from .worker_runtime import create_inference_runtime
         return create_inference_runtime(database_path)
 
-    from fastapi import FastAPI, HTTPException, Query, Request
-    from fastapi.responses import FileResponse, JSONResponse, Response  # fix: missing imports (v2.9.67.2)
+    from fastapi import Body, FastAPI, HTTPException, Query, Request
+    from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
+    globals().setdefault("Request", Request)
+    globals().setdefault("Response", Response)
+    globals().setdefault("FileResponse", FileResponse)
+    globals().setdefault("JSONResponse", JSONResponse)
+    globals().setdefault("Query", Query)
+    globals().setdefault("Body", Body)
     from starlette.requests import ClientDisconnect
 
     def _bind_fastapi_request_type(handler):
@@ -332,7 +338,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             finally:
                 live_app.state.inference_worker_process = None
 
-    app = FastAPI(title="Solar PV Thermography Detection App", version=__version__, lifespan=app_lifespan)
+    app = FastAPI(title="HelioRise — Solar PV Thermography Workstation", version=__version__, lifespan=app_lifespan)
     from .auth import (
         AuthError,
         SlidingWindowRateLimiter,
@@ -415,7 +421,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         # Authorize hosted callers before reporting disabled feature availability.
         # This prevents a disabled endpoint from bypassing the usual API auth check.
         if not ai_copilot_enabled and path.startswith("/api/v1/train/ai/"):
-            return Response(content='{"detail":"AI Co-Pilot is disabled for this deployment."}',
+            return Response(content='{"detail":"AI Advisor is disabled for this deployment."}',
                             status_code=404, media_type="application/json")
         if not external_client_api_enabled and path.startswith("/api/v1/plugin/"):
             return Response(content='{"detail":"External client integration API is disabled for this deployment."}',
@@ -615,6 +621,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             p = request.url.path.rstrip("/")
             if any(p == pref or p.startswith(pref + "/") or p.startswith("/api/v1/annotation/export") for pref in ("/api/v1/train", "/api/v1/dataset", "/api/v1/labels")) and not (p.startswith("/api/v1/train/jobs/") and p.endswith("/detect")):
                 return JSONResponse(status_code=403, content={"detail": "Training and dataset-authoring endpoints are disabled in standalone inference-only deployment (SOLARPV_INFERENCE_ONLY=1)."})
+            if (p == "/api/v1/system/logs" or p.startswith("/api/v1/system/logs/")) and os.environ.get("SOLARPV_ALLOW_INFERENCE_ONLY_LOGS", "0").strip() != "1":
+                return JSONResponse(status_code=403, content={"detail": "System log endpoints are disabled in standalone inference-only deployment unless SOLARPV_ALLOW_INFERENCE_ONLY_LOGS=1."})
             return await call_next(request)
     app.state.inference_dispatch_mode = inference_dispatch_mode
     app.state.ai_copilot_enabled = ai_copilot_enabled
@@ -889,6 +897,10 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         refresh_detection_module_association=refresh_detection_module_association,
         hosted_data_root=hosted_data_root if deploy_mode == "hosted" else None,
         upload_root=upload_root,
+        settings=settings,
+        ui_state=ui_state,
+        inference_dispatch_mode=inference_dispatch_mode,
+        pump_inference_queue=lambda: getattr(app.state, "pump_local_inference_queue", lambda: None)(),
     ))
 
     def negative_sample_store():
@@ -1072,8 +1084,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         except AIProviderError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
-    @app.get("/api/v1/jobs/{job_id}/log")
-    def download_any_job_log(job_id: str):  # fix: local-import Response annotation broke OpenAPI schema
+    @app.get("/api/v1/jobs/{job_id}/log", response_model=None)
+    def download_any_job_log(job_id: str):
         """Download complete persisted event timeline, status, and worker log tail for any Detect/Batch/Dataset/Training job."""
         safe_jid = str(job_id or "").strip()
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", safe_jid):
@@ -1102,6 +1114,30 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         if is_regular_nonsymlink_file(w_log):
             lines.append("\n--- Worker Subprocess Log ---")
             lines.append(w_log.read_text(encoding="utf-8", errors="replace")[-512000:])
+        if str(job_doc.get("kind") or "") == "inference":
+            inf_log = app_home / "logs" / "inference_workers" / "persistent_worker.log"
+            if is_regular_nonsymlink_file(inf_log):
+                lines.append("\n--- Persistent Inference Worker Log (Tail) ---")
+                lines.append(inf_log.read_text(encoding="utf-8", errors="replace")[-128000:])
+            missed_jsonl = app_home / "logs" / "missed_detections_diagnostics.jsonl"
+            if is_regular_nonsymlink_file(missed_jsonl):
+                m_entries = []
+                for raw_ln in missed_jsonl.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if not raw_ln.strip():
+                        continue
+                    try:
+                        rec = json.loads(raw_ln)
+                        if isinstance(rec, dict) and str(rec.get("job_id") or "") == safe_jid:
+                            m_entries.append(rec)
+                    except Exception:
+                        continue
+                lines.append(f"\n--- Added / Imported Missed-Issue Diagnostics ({len(m_entries)}) ---")
+                for rec in m_entries:
+                    lines.append(
+                        f"[{rec.get('recorded_utc') or rec.get('diagnosed_at_utc') or ''}] {rec.get('detection_id')} | "
+                        f"class={rec.get('class_name')} | origin={rec.get('origin')} | "
+                        f"reason={rec.get('reason_code')}: {rec.get('reason_summary') or rec.get('summary') or rec.get('reason_label') or ''}"
+                    )
         body_bytes = ("\n".join(lines) + "\n").encode("utf-8")
         fname = f"{job_doc.get('kind') or 'job'}_{safe_jid[:12]}.log"
         return Response(
@@ -1121,15 +1157,15 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                     items.append({"name": p.name, "scope": "logs", "size_bytes": int(st_p.st_size), "download_url": f"/api/v1/system/logs/download?name={p.name}"})
         return {"logs": items[:100]}
 
-    @app.get("/api/v1/system/logs/download")
+    @app.get("/api/v1/system/logs/download", response_model=None)
     def download_system_log_file(name: str = Query(..., min_length=1, max_length=200)):
         if Path(name).name != name or Path(name).suffix.lower() not in {".log", ".txt"}:
             raise HTTPException(status_code=422, detail="Invalid log file name.")
         logs_root = (app_home / "logs").resolve()
         try:
             target = resolve_within_root(logs_root, name, label="System log file", must_exist=True)
-        except PathBoundaryError as exc:  # fix: missing/unsafe log returned HTTP 500
-            raise HTTPException(status_code=404, detail="Log file not found.") from exc
+        except (PathBoundaryError, FileNotFoundError, OSError):
+            raise HTTPException(status_code=404, detail="Log file not found.")
         if not is_regular_nonsymlink_file(target):
             raise HTTPException(status_code=404, detail="Log file not found.")
         return FileResponse(target, media_type="text/plain; charset=utf-8", filename=target.name, headers={"Cache-Control": "no-store"})
@@ -1207,7 +1243,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         user_text = submitted_messages[-1]["content"]
         attachment_ids = list(dict.fromkeys(request.attachment_ids))
         if any(not re.fullmatch(r"[0-9a-f]{32}", item) for item in attachment_ids):
-            raise HTTPException(status_code=422, detail="Invalid Co-Pilot attachment ID.")
+            raise HTTPException(status_code=422, detail="Invalid AI Advisor attachment ID.")
         attachment_root = app_home / "cache" / "ai_attachments"
         attachment_parts: list[dict[str, Any]] = []
         attachment_descriptions: list[str] = []
@@ -1238,7 +1274,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                         # Large/unsupported raster formats remain usable for detection tools; omit vision preview.
                         pass
             except (OSError, ValueError, TypeError, json.JSONDecodeError, UnicodeDecodeError) as exc:
-                raise HTTPException(status_code=404, detail=f"Co-Pilot attachment is missing or invalid: {exc}") from exc
+                raise HTTPException(status_code=404, detail=f"AI Advisor attachment is missing or invalid: {exc}") from exc
         if attachment_ids:
             messages[-1]["content"] = [{"type": "text", "text": messages[-1]["content"] +
                                         "\n\nAttachments available to inspect and detect: " + "; ".join(attachment_descriptions)},
@@ -1264,7 +1300,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 )}
             else:
                 system = {"role": "system", "content": (
-                    "You are SolarPV Co-Pilot. Use tools for real app state and actions; never claim an action happened "
+                    "You are SolarPV AI Advisor. Use tools for real app state, standard and sequential training metrics (list_training_runs, get_training_metrics, get_live_training_metrics), concrete 24GB-VRAM run-settings recommendations (recommend_training_settings), and actions; never claim an action happened "
                     "unless its tool result confirms it. Read-only tools execute immediately. For every state-changing "
                     "tool, SolarPV asks the operator to confirm before execution. Never invent IDs, paths, classes, "
                     "or results. Valid settings sections are TRAINING, DETECTION, AI_COPILOT, VLM, GENERAL, PATHS, and UI; "
@@ -1344,7 +1380,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                             round_read_outputs.append({"tool": name, "result": value})
                         else:
                             if conversation_id is None:
-                                raise ValueError("State-changing actions require a saved Co-Pilot conversation. Start a conversation and retry.")
+                                raise ValueError("State-changing actions require a saved AI Advisor conversation. Start a conversation and retry.")
                             if name == "batch_reclassify_detections":
                                 from .vlm_review import VLMReviewError
                                 try:
@@ -1647,6 +1683,153 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 return vlm_out
             except VLMReviewError as exc:
                 raise ValueError(str(exc)) from exc
+        if name == "list_training_runs":
+            from .training import list_training_runs
+            mode_f = str(arguments.get("mode") or "all").strip().casefold()
+            lim = max(1, min(60, int(arguments.get("limit") or 25)))
+            runs_dir = resolve_configured_runs_dir((settings.get().get("TRAINING") or {}).get("RunsDir"))
+            snap = get_training_snapshot() or {}
+            act_st = str(snap.get("status") or "").strip().lower()
+            act_name = str(snap.get("run_name") or "").strip() or None if act_st in {"queued", "preparing", "running", "paused", "cancelling"} else None
+            all_runs = list_training_runs(runs_dir, limit=lim, active_run_name=act_name, active_status=act_st if act_name else None)
+            if mode_f == "sequential":
+                all_runs = [r for r in all_runs if bool(r.get("is_sequential"))]
+            elif mode_f == "standard":
+                all_runs = [r for r in all_runs if not bool(r.get("is_sequential"))]
+            return {"mode": mode_f, "count": len(all_runs), "runs": all_runs}
+        if name == "get_live_training_metrics":
+            from .training import TrainingDataError, read_run_metrics
+            snap = get_training_snapshot() or {}
+            rdir = snap.get("run_dir")
+            if not rdir:
+                return snap
+            try:
+                m_doc = read_run_metrics(rdir)
+            except (TrainingDataError, OSError):
+                m_doc = {"run_name": snap.get("run_name"), "metrics_available": False}
+            return {**snap, "metrics": m_doc}
+        if name == "get_training_metrics":
+            from .training import TrainingDataError, read_run_metrics
+            rname = str(arguments.get("run_name") or "").strip()
+            if not rname or Path(rname).name != rname:
+                raise ValueError("Provide a valid run_name from list_training_runs.")
+            runs_root = Path(resolve_configured_runs_dir((settings.get().get("TRAINING") or {}).get("RunsDir"))).resolve(strict=True)
+            cand_dir = resolve_within_root(runs_root, rname, label="Training run", must_exist=False)
+            if cand_dir.parent != runs_root or not cand_dir.is_dir():
+                raise ValueError(f"Training run {rname!r} was not found.")
+            max_ep = max(1, min(100, int(arguments.get("max_epochs") or 60)))
+            st_filter = arguments.get("stage_index")
+            m_doc = read_run_metrics(cand_dir)
+            if isinstance(m_doc.get("rows"), list) and len(m_doc["rows"]) > max_ep:
+                m_doc["rows"] = m_doc["rows"][-max_ep:]
+            if st_filter is not None and isinstance(m_doc.get("stages"), list):
+                st_int = int(st_filter)
+                m_doc["stages"] = [
+                    s for pos_i, s in enumerate(m_doc["stages"], start=1)
+                    if int(s.get("index") or pos_i) == st_int or pos_i == st_int
+                ]
+            if isinstance(m_doc.get("classwise"), dict) and isinstance(m_doc["classwise"].get("classes"), list):
+                m_doc["classwise"]["active_classes_only"] = [
+                    c for c in m_doc["classwise"]["classes"]
+                    if int(c.get("instances") or 0) > 0 and not c.get("consolidated_into")
+                ]
+            return m_doc
+        if name == "recommend_training_settings":
+            from .ai_training import summarize_dataset, summarize_training_sources
+            saved_tr = dict((settings.get() or {}).get("TRAINING") or {})
+            saved_paths = dict((settings.get() or {}).get("PATHS") or {})
+            goal = str(arguments.get("run_goal") or ("fine_tune" if saved_tr.get("FineTune") else "fresh_model")).strip()
+            saved_ui_vals = (ui_state.get() or {}) if ui_state is not None else {}
+            raw_yaml = str(arguments.get("data_yaml") or saved_ui_vals.get("dataYaml") or "").strip()
+            raw_parent = str(arguments.get("dataset_parent") or saved_ui_vals.get("datasetParent") or saved_paths.get("TrainingInputFolder") or "").strip()
+            ds_summary: dict[str, Any] = {}
+            source_desc = "unscanned"
+            if raw_yaml:
+                yp = Path(raw_yaml).expanduser()
+                if hosted_data_root is not None:
+                    yp = resolve_within_root(hosted_data_root, yp, label="data_yaml", must_exist=True)
+                ds_summary = summarize_dataset(yp, allowed_root=hosted_data_root)
+                source_desc = yp.parent.name
+            elif raw_parent:
+                pp = Path(raw_parent).expanduser()
+                if hosted_data_root is not None:
+                    pp = resolve_within_root(hosted_data_root, pp, label="dataset_parent", must_exist=True)
+                if pp.is_dir():
+                    neg_imgs = negative_sample_store().collect_images()
+                    ds_summary = summarize_training_sources(
+                        pp, allowed_root=hosted_data_root,
+                        split_strategy="image", validation_fraction=0.2, negative_samples=neg_imgs,
+                    )
+                    source_desc = pp.name
+            vram_gib = 0.0
+            gpu_name = "CPU / undetected"
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    props = torch.cuda.get_device_properties(0)
+                    vram_gib = round(float(props.total_memory) / (1024 ** 3), 1)
+                    gpu_name = str(props.name)
+            except Exception:
+                pass
+            train_imgs = int(ds_summary.get("train_image_count") or 0)
+            val_imgs = int(ds_summary.get("validation_image_count") or 0)
+            total_imgs = train_imgs + val_imgs
+            cls_counts = ds_summary.get("class_instance_counts") if isinstance(ds_summary.get("class_instance_counts"), list) else []
+            nonzero_cls = [int(c) for c in cls_counts if int(c or 0) > 0]
+            imbalance_ratio = round(max(nonzero_cls) / max(1, min(nonzero_cls)), 1) if len(nonzero_cls) >= 2 else 1.0
+            rec_imgsz = 1024
+            rec_variant = "yolo26m-obb.pt" if vram_gib >= 15.0 or vram_gib == 0.0 else "yolo26s-obb.pt"
+            if vram_gib >= 20.0:
+                rec_batch = 16 if rec_imgsz >= 1024 else 24
+            elif vram_gib >= 11.0:
+                rec_batch = 8
+            else:
+                rec_batch = 8 if vram_gib == 0.0 else 4
+            if goal == "fine_tune":
+                rec_epochs, rec_lr0, rec_patience, rec_mosaic, rec_close = 30, 0.0005, 10, 0.25, 5
+            else:
+                rec_epochs = 150 if total_imgs < 1500 else (120 if total_imgs < 5000 else 100)
+                rec_lr0, rec_patience, rec_mosaic, rec_close = 0.002, 30, 0.5, 15
+            use_seq = bool(goal == "sequential_rare_classes" or (imbalance_ratio >= 25.0 and len(nonzero_cls) >= 3))
+            warnings_out: list[str] = []
+            if total_imgs and total_imgs < 80:
+                warnings_out.append(f"Small positive tile count ({total_imgs} tiles); consider harvesting additional Missed/TP tiles or keeping Patience={rec_patience}.")
+            if imbalance_ratio >= 20.0:
+                warnings_out.append(f"High class imbalance ({imbalance_ratio}:1 across {len(nonzero_cls)} active classes); Sequential Class Fine-Tuning or 2.0x missed-issue harvesting can help rare classes.")
+            return {
+                "source": source_desc,
+                "gpu_detected": gpu_name,
+                "vram_gib": vram_gib or "24.0 (target profile)",
+                "dataset_summary": {
+                    "total_positive_tiles": total_imgs,
+                    "active_class_count": len(nonzero_cls),
+                    "total_instances": sum(nonzero_cls),
+                    "imbalance_ratio": imbalance_ratio,
+                },
+                "recommended_settings": {
+                    "Variant": rec_variant,
+                    "FineTune": goal == "fine_tune",
+                    "Epochs": rec_epochs,
+                    "Patience": rec_patience,
+                    "Batch": rec_batch,
+                    "ImgSz_W": rec_imgsz,
+                    "ImgSz_H": rec_imgsz,
+                    "Optimizer": "AdamW",
+                    "LR0": rec_lr0,
+                    "Cos_LR": True,
+                    "AMP": True,
+                    "Mosaic": rec_mosaic,
+                    "Close_Mosaic": rec_close,
+                    "Degrees": 0.0,
+                    "HSV_H": 0.0,
+                    "HSV_S": 0.0,
+                    "HSV_V": 0.2,
+                    "SplitStrategy": "testing_dataset",
+                    "Sequential_Class_Finetuning": use_seq,
+                },
+                "current_training_settings": {k: saved_tr.get(k) for k in ("Variant", "FineTune", "Epochs", "Batch", "Optimizer", "LR0", "Patience", "Mosaic")},
+                "warnings": warnings_out,
+            }
         raise ValueError("This read tool is not available.")
 
     def copilot_action_summary(name: str, arguments: dict[str, Any], inherited_fields: list[str] | None = None) -> str:
@@ -1741,7 +1924,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 if selected:
                     inputs_parent = app_home / "cache" / "ai_detection_inputs"
                     if is_link_or_reparse_point(app_home / "cache") or is_link_or_reparse_point(inputs_parent):
-                        raise ValueError("Co-Pilot detection input folder is unsafe.")
+                        raise ValueError("AI Advisor detection input folder is unsafe.")
                     candidate_root = inputs_parent / uuid.uuid4().hex
                     reject_linked_path_components(app_home, candidate_root, label="Co-Pilot detection input")
                     candidate_root.mkdir(parents=True, exist_ok=False)
@@ -2171,7 +2354,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         pending = consume_pending_action(request.action_token, ledger=ai_action_ledger,
                                          conversation_id=request.conversation_id)
         if pending is None:
-            raise HTTPException(status_code=404, detail="Action expired or was already used. Ask the Co-Pilot again.")
+            raise HTTPException(status_code=404, detail="Action expired or was already used. Ask AI Advisor again.")
         name, arguments = pending
         try:
             result = execute_copilot_action(name, arguments, conversation_id=request.conversation_id)
@@ -2198,7 +2381,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         from .ai_training import AITrainingError, request_experiment_plan, summarize_dataset, summarize_training_sources
 
         default_project = store.ensure_default_project()
-        if request.project_id != default_project["id"]:
+        if request.project_id and request.project_id != default_project["id"]:
             raise HTTPException(status_code=422, detail="AI experiment planning currently supports the default training project only.")
         if bool(request.data_yaml) == bool(request.dataset_parent):
             raise HTTPException(status_code=422, detail="Provide exactly one source data.yaml or dataset parent folder.")
@@ -2406,13 +2589,34 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         from .ai_training import AITrainingError, create_training_recommendation
 
         default_project = store.ensure_default_project()
-        if request.project_id != default_project["id"]:
+        if request.project_id and request.project_id != default_project["id"]:
             raise HTTPException(status_code=422, detail="AI training guidance currently supports the default training project only.")
         try:
-            data_yaml = Path(request.data_yaml).expanduser().resolve(strict=True)
-            summary, recommendation = create_training_recommendation(
-                data_yaml, request.current_config, allowed_root=hosted_data_root,
-            )
+            saved_rec_source: dict[str, Any]
+            if request.data_yaml and str(request.data_yaml).strip():
+                data_yaml = Path(str(request.data_yaml)).expanduser().resolve(strict=True)
+                summary, recommendation = create_training_recommendation(
+                    data_yaml, request.current_config, allowed_root=hosted_data_root,
+                )
+                saved_rec_source = {"data_yaml": str(data_yaml)}
+            elif request.dataset_parent and str(request.dataset_parent).strip():
+                from .ai_training import request_recommendation, summarize_training_sources, validate_recommendation
+                parent_dir = Path(str(request.dataset_parent)).expanduser().resolve(strict=True)
+                neg_samples = negative_sample_store().collect_images()
+                summary = summarize_training_sources(
+                    parent_dir, allowed_root=hosted_data_root,
+                    validation_fraction=0.2, split_strategy="image", split_seed=42,
+                    negative_samples=neg_samples,
+                )
+                recommendation = validate_recommendation(request_recommendation(summary, request.current_config))
+                saved_rec_source = {
+                    "dataset_parent": str(parent_dir),
+                    "validation_fraction": 0.2,
+                    "split_seed": 42,
+                    "split_strategy": "image",
+                }
+            else:
+                raise AITrainingError("Provide either data_yaml or dataset_parent.")
             from .ai_provider import configured_providers
             providers = configured_providers()
             active_model = os.environ.get("SOLARPV_AI_MODEL", "").strip() or (providers[0].model if providers else "")
@@ -2420,7 +2624,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             record = store.create_ai_training_recommendation(
                 recommendation_id, default_project["id"], summary["dataset_fingerprint"],
                 "openai-compatible", active_model,
-                {"data_yaml": str(data_yaml), "configuration": recommendation, "dataset_summary": summary},
+                {**saved_rec_source, "configuration": recommendation, "dataset_summary": summary},
             )
         except AITrainingError as exc:
             status = 503 if "SOLARPV_AI_API_KEY" in str(exc) or "provider failed" in str(exc) else 422
@@ -2867,6 +3071,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
 
     @app.post("/api/v1/train", status_code=202)
     def start_training(request: TrainRequest) -> dict[str, Any]:
+        if store.get_latest_active_job_status("dataset") is not None:
+            raise HTTPException(status_code=409, detail="Make Data is currently running. Wait for Make Data to finish or cancel it before starting training (parallel Make Data is permitted during inference only).")
         # Validate a directly selected dataset YAML before creating a persistent job
         # or spawning a worker. Without this preflight, malformed class taxonomies
         # were accepted with HTTP 202 and only failed asynchronously in the child,
@@ -3430,8 +3636,27 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                     "phase": existing["phase"] if existing else "queued",
                     "worker_mode": "external_polling", "duplicate": duplicate,
                     "gsd_comparison": gsd_comparison}
-        import subprocess
-        import sys
+        dispatch_owner = uuid.uuid4().hex
+        if not store.claim_worker_job(job_id, dispatch_owner, kind="inference"):
+            raise HTTPException(status_code=409, detail="Could not atomically claim this inference job; another accelerator job may be active.")
+        try:
+            process = _dispatch_claimed_job_to_local_worker(job_id, dispatch_owner)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Could not start/dispatch inference worker: {exc}") from exc
+        latest_job = store.get_job_status(job_id) or {}
+        return {
+            "job_id": job_id, "run_id": run_id, "project_id": project["id"], "model_id": model_id,
+            "worker_pid": process.pid, "status": latest_job.get("status", "running"),
+            "phase": latest_job.get("phase"), "worker_mode": "persistent_headless",
+            "gsd_comparison": gsd_comparison,
+        }
+
+    _queue_pump_guard = threading.Lock()
+
+    def _dispatch_claimed_job_to_local_worker(claimed_jid: str, dispatch_owner: str) -> Any:
+        """Single shared local headless inference worker launcher & supervisor (zero duplicate implementations)."""
         worker_log_dir = app_home / "logs" / "inference_workers"
         try:
             if is_link_or_reparse_point(app_home / "logs") or is_link_or_reparse_point(worker_log_dir):
@@ -3440,157 +3665,153 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             worker_log_dir.mkdir(parents=True, exist_ok=True)
             reject_linked_path_components(app_home, worker_log_dir, label="Inference worker log directory")
         except (OSError, PathBoundaryError) as exc:
-            store.update_job(job_id, status="failed", phase="worker_log_path_failed",
-                             message="Could not create a safe inference worker log directory.",
-                             error={"type": type(exc).__name__, "message": str(exc)})
-            raise HTTPException(status_code=500, detail=f"Could not create inference worker log directory: {exc}") from exc
-
-        # The worker is persistent for the lifetime of this API process. Its own
-        # framework-independent runtime owns the adapter cache, so ONNX/PyTorch model
-        # initialization is paid only for the first job after worker startup.
+            store.update_job(
+                claimed_jid, dispatch_owner=dispatch_owner, status="failed", phase="worker_log_path_failed",
+                message="Could not create a safe inference worker log directory.",
+                error={"type": type(exc).__name__, "message": str(exc)},
+            )
+            raise
         worker_log_path = worker_log_dir / "persistent_worker.log"
         if is_link_or_reparse_point(worker_log_path):
-            store.update_job(job_id, status="failed", phase="worker_log_path_failed",
-                             message="Inference worker log path is unsafe.", error={"type": "unsafe_log_path"})
-            raise HTTPException(status_code=500, detail="Inference worker log path is a link or Windows reparse point.")
-        from .bundle_paths import executable_dir, is_frozen_exe
+            store.update_job(
+                claimed_jid, dispatch_owner=dispatch_owner, status="failed", phase="worker_log_path_failed",
+                message="Inference worker log path is unsafe.", error={"type": "unsafe_log_path"},
+            )
+            raise OSError("Inference worker log path is a link or Windows reparse point.")
 
+        from .bundle_paths import executable_dir, is_frozen_exe
         worker_env = os.environ.copy()
         if is_frozen_exe():
-            package_root = str(executable_dir())
-            infer_worker_cmd = [
-                sys.executable, "--internal-inference-worker",
-                "--database", str(database_path), "--serve",
-            ]
+            pkg_root = str(executable_dir())
+            infer_cmd = [sys.executable, "--internal-inference-worker", "--database", str(database_path), "--serve"]
         else:
-            package_root = str(Path(__file__).resolve().parent.parent)
-            existing_pythonpath = worker_env.get("PYTHONPATH", "")
-            worker_env["PYTHONPATH"] = package_root + (os.pathsep + existing_pythonpath if existing_pythonpath else "")
-            infer_worker_cmd = [
-                sys.executable, "-m", "thermoai.inference_worker",
-                "--database", str(database_path), "--serve",
-            ]
-        creationflags = (
-            getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-            if os.name == "nt" else 0
-        )
+            pkg_root = str(Path(__file__).resolve().parent.parent)
+            existing_pp = worker_env.get("PYTHONPATH", "")
+            worker_env["PYTHONPATH"] = pkg_root + (os.pathsep + existing_pp if existing_pp else "")
+            infer_cmd = [sys.executable, "-m", "thermoai.inference_worker", "--database", str(database_path), "--serve"]
+        cflags = (getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)) if os.name == "nt" else 0
 
-        def start_persistent_inference_worker():
-            """Start a headless serial worker whose stdin accepts persisted job ids."""
-            with worker_log_path.open("ab") as worker_log:
-                child = subprocess.Popen(
-                    infer_worker_cmd,
-                    cwd=package_root, env=worker_env, stdin=subprocess.PIPE,
-                    stdout=worker_log, stderr=subprocess.STDOUT, close_fds=True,
-                    creationflags=creationflags, start_new_session=(os.name != "nt"),
+        def _start_worker():
+            with worker_log_path.open("ab") as wlog:
+                return subprocess.Popen(
+                    infer_cmd, cwd=pkg_root, env=worker_env, stdin=subprocess.PIPE,
+                    stdout=wlog, stderr=subprocess.STDOUT, close_fds=True,
+                    creationflags=cflags, start_new_session=(os.name != "nt"),
                     text=True, encoding="utf-8", bufsize=1,
                 )
-            return child
 
         channel = getattr(app.state, "inference_worker_channel", None)
         if channel is None:
-            channel = PersistentWorkerChannel(start_persistent_inference_worker,
-                                              lock=app.state.inference_worker_lock)
+            channel = PersistentWorkerChannel(_start_worker, lock=app.state.inference_worker_lock)
             app.state.inference_worker_channel = channel
 
-        dispatch_owner = uuid.uuid4().hex
         try:
-            if not store.claim_worker_job(job_id, dispatch_owner, kind="inference"):
-                raise HTTPException(status_code=409, detail="Could not atomically claim this inference job; another accelerator job may be active.")
-            def attach_before_dispatch(worker_process: Any) -> None:
-                # Persist the PID and creation identity before the command reaches
-                # the warm worker, closing the API-crash window between dispatch and attach.
-                worker_identity = process_identity_for_pid(worker_process.pid)
-                if not worker_identity:
+            def _attach_before_send(wproc: Any) -> None:
+                w_ident = process_identity_for_pid(wproc.pid)
+                if not w_ident:
                     raise RuntimeError("Could not verify the inference worker process identity before dispatch.")
                 store.attach_worker_process(
-                    job_id, "inference_process", worker_process.pid, worker_identity,
-                    metadata={"worker_log": str(worker_log_path), "worker_mode": "persistent_headless",
-                              "cancel_file": str(app_home / "cache" / "inference_workers" / f"{job_id}.cancel")},
+                    claimed_jid, "inference_process", wproc.pid, w_ident,
+                    metadata={
+                        "worker_log": str(worker_log_path),
+                        "worker_mode": "persistent_headless",
+                        "cancel_file": str(app_home / "cache" / "inference_workers" / f"{claimed_jid}.cancel"),
+                    },
                     dispatch_owner=dispatch_owner,
                 )
 
-            process = channel.dispatch(job_id, dispatch_owner=dispatch_owner,
-                                       before_send=attach_before_dispatch)
-            app.state.inference_worker_process = process
+            proc = channel.dispatch(claimed_jid, dispatch_owner=dispatch_owner, before_send=_attach_before_send)
+            app.state.inference_worker_process = proc
         except (OSError, BrokenPipeError, WorkerDispatchError, RuntimeError, StoreError) as exc:
-            # A broken warm process is discarded. The active job is not silently
-            # retried: the supervisor will persist a clear start/dispatch failure.
-            failed_worker = channel.process
-            if failed_worker is not None:
-                channel.discard(failed_worker)
+            fw = channel.process
+            if fw is not None:
+                channel.discard(fw)
             app.state.inference_worker_process = None
-            store.update_job(job_id, dispatch_owner=dispatch_owner, status="failed", phase="worker_start_failed",
-                             message="Could not dispatch the job to the persistent inference worker.",
-                             error={"type": type(exc).__name__, "message": str(exc)})
-            raise HTTPException(status_code=500, detail=f"Could not start/dispatch inference worker: {exc}") from exc
+            store.update_job(
+                claimed_jid, dispatch_owner=dispatch_owner, status="failed", phase="worker_start_failed",
+                message="Could not dispatch the job to the persistent inference worker.",
+                error={"type": type(exc).__name__, "message": str(exc)},
+            )
+            raise
 
         with app.state.inference_processes_lock:
-            app.state.inference_processes[job_id] = process
+            app.state.inference_processes[claimed_jid] = proc
 
-        def supervise_inference_worker() -> None:
+        def _supervise() -> None:
             try:
-                last_heartbeat = time.monotonic()
+                last_hb = time.monotonic()
                 while True:
-                    if time.monotonic() - last_heartbeat >= 3.0:
-                        if not store.heartbeat_worker_claim(job_id, dispatch_owner):
-                            logging.warning("Inference worker claim was lost for job %s; supervisor stopped writing.", job_id)
+                    if time.monotonic() - last_hb >= 3.0:
+                        if not store.heartbeat_worker_claim(claimed_jid, dispatch_owner):
+                            logging.warning("Inference worker claim was lost for job %s; supervisor stopped writing.", claimed_jid)
                             break
-                        last_heartbeat = time.monotonic()
-                    latest = store.get_job_status(job_id)
+                        last_hb = time.monotonic()
+                    latest = store.get_job_status(claimed_jid)
                     if latest is None or latest.get("status") not in {"queued", "running"}:
                         break
-                    exit_code = process.poll()
-                    if exit_code is not None:
-                        cancelling = latest.get("phase") == "cancelling"
+                    ec = proc.poll()
+                    if ec is not None:
+                        canc = latest.get("phase") == "cancelling"
                         store.update_job(
-                            job_id, dispatch_owner=dispatch_owner,
-                            status="cancelled" if cancelling else "failed",
-                            phase="cancelled" if cancelling else "worker_exit",
-                            message=("Inference worker exited after a cancellation request." if cancelling else
-                                     f"Persistent inference worker exited unexpectedly with code {exit_code}."),
-                            error=None if cancelling else {"type": "worker_exit", "exit_code": exit_code,
-                                                             "log_path": str(worker_log_path)},
+                            claimed_jid, dispatch_owner=dispatch_owner,
+                            status="cancelled" if canc else "failed",
+                            phase="cancelled" if canc else "worker_exit",
+                            message=("Inference worker exited after a cancellation request." if canc else f"Persistent inference worker exited unexpectedly with code {ec}."),
+                            error=None if canc else {"type": "worker_exit", "exit_code": ec, "log_path": str(worker_log_path)},
                         )
                         break
                     time.sleep(0.25)
             except Exception:
-                logging.exception("Could not supervise persistent inference worker job %s", job_id)
+                logging.exception("Could not supervise persistent inference worker job %s", claimed_jid)
                 try:
-                    latest = store.get_job_status(job_id)
+                    latest = store.get_job_status(claimed_jid)
                     if latest and latest.get("status") in {"queued", "running"}:
-                        store.update_job(job_id, dispatch_owner=dispatch_owner,
-                                         status="failed", phase="worker_supervision_failed",
-                                         message="Inference worker supervision failed.",
-                                         error={"type": "worker_supervision_failed",
-                                                "log_path": str(worker_log_path)})
+                        store.update_job(
+                            claimed_jid, dispatch_owner=dispatch_owner,
+                            status="failed", phase="worker_supervision_failed",
+                            message="Inference worker supervision failed.",
+                            error={"type": "worker_supervision_failed", "log_path": str(worker_log_path)},
+                        )
                 except Exception:
-                    logging.exception("Could not persist inference worker supervision failure for %s", job_id)
+                    logging.exception("Could not persist inference worker supervision failure for %s", claimed_jid)
             finally:
-                cancel_file = app_home / "cache" / "inference_workers" / f"{job_id}.cancel"
+                cf = app_home / "cache" / "inference_workers" / f"{claimed_jid}.cancel"
                 try:
-                    if not is_link_or_reparse_point(cancel_file) and is_regular_nonsymlink_file(cancel_file):
-                        cancel_file.unlink(missing_ok=True)
+                    if not is_link_or_reparse_point(cf) and is_regular_nonsymlink_file(cf):
+                        cf.unlink(missing_ok=True)
                 except OSError:
-                    logging.warning("Could not remove inference cancellation marker for %s", job_id, exc_info=True)
+                    logging.warning("Could not remove inference cancellation marker for %s", claimed_jid, exc_info=True)
                 with app.state.inference_processes_lock:
-                    app.state.inference_processes.pop(job_id, None)
-                # A dead process must not remain cached; a live one stays warm for
-                # the next job and is closed by the app shutdown hook.
-                if process.poll() is not None:
-                    channel.clear_if_exited(process)
-                    if app.state.inference_worker_process is process:
+                    app.state.inference_processes.pop(claimed_jid, None)
+                if proc.poll() is not None:
+                    channel.clear_if_exited(proc)
+                    if app.state.inference_worker_process is proc:
                         app.state.inference_worker_process = None
+                _pump_local_inference_queue()
 
-        threading.Thread(target=supervise_inference_worker, daemon=True,
-                         name=f"inference-supervisor-{job_id[:8]}").start()
-        # The worker may claim, start, or even finish before this HTTP response
-        # is assembled; report the durable state rather than a stale queued default.
-        latest_job = store.get_job_status(job_id) or {}
-        return {"job_id": job_id, "run_id": run_id, "project_id": project["id"], "model_id": model_id,
-                "worker_pid": process.pid, "status": latest_job.get("status", "running"),
-                "phase": latest_job.get("phase"), "worker_mode": "persistent_headless",
-                "gsd_comparison": gsd_comparison}
+        threading.Thread(target=_supervise, daemon=True, name=f"inference-supervisor-{claimed_jid[:8]}").start()
+        return proc
+
+    def _pump_local_inference_queue() -> dict[str, Any] | None:
+        """Claim and dispatch the oldest queued SQLite inference job via the shared worker helper."""
+        if inference_dispatch_mode == "external":
+            return None
+        if not _queue_pump_guard.acquire(blocking=False):
+            return None
+        try:
+            dispatch_owner = uuid.uuid4().hex
+            claimed_jid = store.claim_queued_worker_job("inference", dispatch_owner)
+            if not claimed_jid:
+                return None
+            proc = _dispatch_claimed_job_to_local_worker(claimed_jid, dispatch_owner)
+            return {"job_id": claimed_jid, "worker_pid": proc.pid}
+        except Exception:
+            logging.exception("Failed to pump queued inference job to local worker")
+            return None
+        finally:
+            _queue_pump_guard.release()
+
+    app.state.pump_local_inference_queue = _pump_local_inference_queue
 
     from .routes.detection_exports import build_router as build_detection_exports_router
     app.include_router(build_detection_exports_router(store=store, app_home=app_home, state=app.state))
@@ -3738,6 +3959,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                                             worker.get("kind"), worker["job_id"], pid)
                         except Exception:
                             logging.exception("Could not persist retained worker loss for job %s", worker["job_id"])
+                    if inference_dispatch_mode != "external":
+                        _pump_local_inference_queue()
                 except Exception:
                     logging.exception("Retained worker reaper iteration failed")
 
