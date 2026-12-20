@@ -110,7 +110,7 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         return result
 
     @router.get("/api/v1/system/mcp/status")
-    def mcp_connection_status(request: Request | None = None) -> dict[str, Any]:
+    def mcp_connection_status(request: Request) -> dict[str, Any]:
         """Report live MCP stdio server processes, SDK readiness, install command, and host client JSON."""
         import importlib.util
         from ..bundle_paths import is_frozen_exe

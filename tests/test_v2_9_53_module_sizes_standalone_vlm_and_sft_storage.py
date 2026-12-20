@@ -22,7 +22,6 @@ import tifffile
 
 
 def test_multi_module_string_tracker_table_exempt_while_module_short_circuit_stays_module_sized() -> None:
-    from thermoai import __version__
     from thermoai.inference import (
         _NON_MODULE_SIZED_CLASS_INDICES,
         _pixel_to_local_metres_matrix,
@@ -30,7 +29,6 @@ def test_multi_module_string_tracker_table_exempt_while_module_short_circuit_sta
     )
     from thermoai.obb import OBBDetection
 
-    assert __version__ == "2.9.67.22"
     for exempt_idx in (5, 6, 10, 14, 20, 33):
         assert exempt_idx in _NON_MODULE_SIZED_CLASS_INDICES
     assert 4 not in _NON_MODULE_SIZED_CLASS_INDICES

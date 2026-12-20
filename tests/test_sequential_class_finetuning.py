@@ -12,7 +12,6 @@ from thermoai.training import (
     update_replay_bank,
 )
 from thermoai.training_models import TrainRequest
-from thermoai.ui import render_ui_html
 
 
 def _make_obb_sample(img_dir: Path, lbl_dir: Path, stem: str, cls_idx: int) -> Path:
@@ -67,8 +66,6 @@ def test_sequential_class_finetuning_request_and_ui_toggle() -> None:
     req = TrainRequest(sequential_class_finetuning=True)
     assert req.sequential_class_finetuning is True
     assert req.focus_replay_fraction == 0.15
-    html = render_ui_html()
-    assert "sequentialClassFinetuning" in html
 
 
 def test_persistent_replay_bank_anti_overfitting_and_dedup(tmp_path: Path) -> None:

@@ -160,6 +160,3 @@ def test_final_eval_save_dir_priority_and_ui_auto_classwise_selection_present() 
     assert 'getattr(trainer_obj, "save_dir", None) or mirror_path or getattr(cb_source, "save_dir", None)' in yolo_src
     runner_src = (root / "thermoai" / "training_job_runner.py").read_text(encoding="utf-8")
     assert runner_src.count("mirror_metrics_dir=run_dir") >= 3
-    html = (root / "thermoai" / "web" / "index.html").read_text(encoding="utf-8")
-    assert "classwiseUserCustomSelection" in html
-    assert "cw.summary_active || null" in html

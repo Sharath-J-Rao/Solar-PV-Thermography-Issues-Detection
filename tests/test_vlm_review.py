@@ -109,7 +109,7 @@ def test_vlm_analysis_sends_only_bounded_padded_crop_and_returns_canonical_chang
     crop_bytes = base64.b64decode(data_uri.split(",", 1)[1], validate=True)
     import io
     with Image.open(io.BytesIO(crop_bytes)) as crop:
-        assert crop.size == (140, 112)
+        assert crop.size == (160, 128)  # 140 x 112 pixels centered on the 32px grid
     assert captured["kwargs"]["max_tokens"] <= 2400
 
 
@@ -220,8 +220,6 @@ def test_non_tiff_georeferenced_flag_does_not_reinterpret_pixel_geometry(tmp_pat
     assert (bounds.left, bounds.top, bounds.right, bounds.bottom) == (80, 84, 220, 196)
 
 
-
-
 def test_project_pattern_memory_survives_new_run_and_is_isolated_between_projects(tmp_path):
     _source_image(tmp_path / "reference.png")
     ledger_path = tmp_path / "vlm-memory.sqlite3"
@@ -278,7 +276,6 @@ def test_pattern_proposals_are_conversation_bound_exact_and_single_use(tmp_path)
         ledger.validate(
             proposal_id, conversation_id=conversation_id, job_id="job-10", changes=changes,
         )
-
 
 
 def test_store_batch_reclassification_is_atomic_audited_and_rejects_stale_source_class(tmp_path):

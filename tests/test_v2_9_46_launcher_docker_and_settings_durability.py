@@ -6,10 +6,8 @@ from pathlib import Path
 
 
 def test_settings_store_fsync_roundtrip_and_symlink_rejection(tmp_path: Path) -> None:
-    from thermoai import __version__
     from thermoai.settings import SettingsError, SettingsStore
 
-    assert __version__ == "2.9.67.22"
 
     cfg_path = tmp_path / "user_settings.json"
     store = SettingsStore(cfg_path)
@@ -21,7 +19,13 @@ def test_settings_store_fsync_roundtrip_and_symlink_rejection(tmp_path: Path) ->
         target = tmp_path / "real.json"
         target.write_text("{}", encoding="utf-8")
         link = tmp_path / "linked_settings.json"
-        os.symlink(target, link)
+        try:
+            os.symlink(target, link)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) != 1314:
+                raise
+            import pytest
+            pytest.skip("Windows symlink privilege unavailable")
         linked_store = SettingsStore(link)
         try:
             linked_store.get()

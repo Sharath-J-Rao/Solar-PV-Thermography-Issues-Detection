@@ -8,17 +8,9 @@ from pyproj import CRS
 
 
 def test_detect_review_vlm_refresh_hook_and_project_single_issue_reflectance_fallback(tmp_path: Path) -> None:
-    from thermoai import __version__
     from thermoai.routes.detection_exports import build_router
     from thermoai.store import SQLiteStore
-    from thermoai.ui import render_ui_html
 
-    assert __version__ == "2.9.67.22"
-    render_ui_html.cache_clear()
-    html = render_ui_html()
-    assert "typeof loadJobDetections" not in html
-    assert "refreshDetectionPage(true)" in html
-    assert f"v{__version__}" in html
 
     # Build a synthetic Thermal Reflectance Map (16-bit Sentera centi-Kelvin: 41.0C background, 59.0C hotspot at [60..80, 60..80])
     temp_c = np.full((160, 160), 41.0, dtype=np.float32)

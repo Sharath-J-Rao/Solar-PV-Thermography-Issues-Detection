@@ -515,13 +515,13 @@ def build_router(*, allowed_root: str | Path | None = None) -> "APIRouter":
             boxes, errors = parse_label_text(req.text, len(names) or None)
             if errors:
                 raise LabelError("Not saved. " + "; ".join(errors[:5]) + (" ..." if len(errors) > 5 else ""))
-            if p.suffix.lower() not in IMG_EXTS or not p.is_file():
-                raise LabelError("The selected image no longer exists in the dataset")
-            lab = _safe_label_path(r, p)
-            backup = None
-            key = (str(r), lab.relative_to(r).as_posix())
-            # Protect the check-copy-register sequence from concurrent reviewer requests.
+            # A second save or clear must not race the backup, publication or removal.
             with _BACKUP_LOCK:
+                if p.suffix.lower() not in IMG_EXTS or not p.is_file():
+                    raise LabelError("The selected image no longer exists in the dataset")
+                lab = _safe_label_path(r, p)
+                backup = None
+                key = (str(r), lab.relative_to(r).as_posix())
                 if lab.is_file() and key not in _backed_up:
                     backup_root = _ensure_within_root(r, r / BACKUP_DIR, label="Label backup path")
                     dest = backup_root / _SESSION_TS / lab.relative_to(r)
@@ -531,54 +531,54 @@ def build_router(*, allowed_root: str | Path | None = None) -> "APIRouter":
                     _backed_up.add(key)
                     backup = dest.relative_to(r).as_posix()
 
-            if not boxes:
-                # An intentionally cleared annotation is not a background training example.
-                # Back up the image and sidecars first, then remove the image, label and sidecars.
-                backup_root = _ensure_within_root(r, r / BACKUP_DIR, label="Label backup path")
-                image_rel = p.relative_to(r).as_posix()
-                image_backup_dest = backup_root / _SESSION_TS / p.relative_to(r)
-                _ensure_within_root(r, image_backup_dest.parent, label="Image backup destination")
-                image_backup_dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(p, image_backup_dest)
-                image_backup = image_backup_dest.relative_to(r).as_posix()
+                if not boxes:
+                    # An intentionally cleared annotation is not a background training example.
+                    # Back up the image and sidecars first, then remove the image, label and sidecars.
+                    backup_root = _ensure_within_root(r, r / BACKUP_DIR, label="Label backup path")
+                    image_rel = p.relative_to(r).as_posix()
+                    image_backup_dest = backup_root / _SESSION_TS / p.relative_to(r)
+                    _ensure_within_root(r, image_backup_dest.parent, label="Image backup destination")
+                    image_backup_dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(p, image_backup_dest)
+                    image_backup = image_backup_dest.relative_to(r).as_posix()
 
-                candidate_sidecars: list[Path] = [
-                    p.with_name(p.name + ".aux.xml"),
-                    *(p.with_suffix(suffix) for suffix in (".pgw", ".wld", ".prj", ".tfw", ".jgw", ".aux.xml")),
-                ]
-                seen_sidecars: set[Path] = set()
-                removed_sidecars: list[str] = []
-                for sidecar in candidate_sidecars:
-                    if sidecar in seen_sidecars or sidecar == p or not sidecar.is_file() or sidecar.is_symlink():
-                        continue
-                    seen_sidecars.add(sidecar)
-                    _ensure_within_root(r, sidecar, label="Sidecar path")
-                    sc_backup = backup_root / _SESSION_TS / sidecar.relative_to(r)
-                    _ensure_within_root(r, sc_backup.parent, label="Sidecar backup destination")
-                    sc_backup.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(sidecar, sc_backup)
-                    sidecar.unlink()
-                    removed_sidecars.append(sidecar.relative_to(r).as_posix())
+                    candidate_sidecars: list[Path] = [
+                        p.with_name(p.name + ".aux.xml"),
+                        *(p.with_suffix(suffix) for suffix in (".pgw", ".wld", ".prj", ".tfw", ".jgw", ".aux.xml")),
+                    ]
+                    seen_sidecars: set[Path] = set()
+                    removed_sidecars: list[str] = []
+                    for sidecar in candidate_sidecars:
+                        if sidecar in seen_sidecars or sidecar == p or not sidecar.is_file() or sidecar.is_symlink():
+                            continue
+                        seen_sidecars.add(sidecar)
+                        _ensure_within_root(r, sidecar, label="Sidecar path")
+                        sc_backup = backup_root / _SESSION_TS / sidecar.relative_to(r)
+                        _ensure_within_root(r, sc_backup.parent, label="Sidecar backup destination")
+                        sc_backup.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(sidecar, sc_backup)
+                        sidecar.unlink()
+                        removed_sidecars.append(sidecar.relative_to(r).as_posix())
 
-                lab_removed = lab.is_file()
-                if lab_removed:
-                    lab.unlink()
-                p.unlink()
-                return {"saved": True, "deleted": True, "deleted_image": image_rel,
-                        "image_backup": image_backup,
-                        "label_path": lab.relative_to(r).as_posix(), "label_removed": lab_removed,
-                        "boxes": 0, "backup": backup, "deleted_sidecars": removed_sidecars}
+                    lab_removed = lab.is_file()
+                    if lab_removed:
+                        lab.unlink()
+                    p.unlink()
+                    return {"saved": True, "deleted": True, "deleted_image": image_rel,
+                            "image_backup": image_backup,
+                            "label_path": lab.relative_to(r).as_posix(), "label_removed": lab_removed,
+                            "boxes": 0, "backup": backup, "deleted_sidecars": removed_sidecars}
 
-            lab.parent.mkdir(parents=True, exist_ok=True)
-            body = "\n".join(f"{b['cls']} " + " ".join(f"{c:.6f}" for pt in b["points"] for c in pt) for b in boxes)
-            tmp_lab = lab.with_name(f".{lab.name}.{uuid.uuid4().hex}.tmp")
-            try:
-                tmp_lab.write_text(body + "\n", encoding="utf-8")
-                os.replace(tmp_lab, lab)
-            finally:
-                tmp_lab.unlink(missing_ok=True)
-            return {"saved": True, "deleted": False, "label_path": lab.relative_to(r).as_posix(),
-                    "boxes": len(boxes), "backup": backup}
+                lab.parent.mkdir(parents=True, exist_ok=True)
+                body = "\n".join(f"{b['cls']} " + " ".join(f"{c:.6f}" for pt in b["points"] for c in pt) for b in boxes)
+                tmp_lab = lab.with_name(f".{lab.name}.{uuid.uuid4().hex}.tmp")
+                try:
+                    tmp_lab.write_text(body + "\n", encoding="utf-8")
+                    os.replace(tmp_lab, lab)
+                finally:
+                    tmp_lab.unlink(missing_ok=True)
+                return {"saved": True, "deleted": False, "label_path": lab.relative_to(r).as_posix(),
+                        "boxes": len(boxes), "backup": backup}
         except LabelError as exc:
             raise fail(exc) from exc
 

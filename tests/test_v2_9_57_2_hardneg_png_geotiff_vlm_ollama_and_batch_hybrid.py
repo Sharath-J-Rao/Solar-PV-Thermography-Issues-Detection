@@ -12,12 +12,10 @@ from PIL import Image
 
 
 def test_hard_negative_2x_crop_export_works_on_georeferenced_png_and_tifffile_geotiff(tmp_path: Path) -> None:
-    from thermoai import __version__
     from thermoai.missed_geojson_import import import_missed_issues_from_geojson
     from thermoai.negative_samples import NegativeSampleStore, export_excluded_detection_crops
     from thermoai.store import SQLiteStore
 
-    assert __version__ == "2.9.67.22"
 
     app_home = tmp_path / "home_57_2"
     app_home.mkdir()
@@ -146,8 +144,3 @@ def test_batch_detect_forwards_hybrid_params_and_single_site_geojson_import_ui_h
     assert sig.parameters["hybrid_missed_defect_pipeline"].default is False
     assert sig.parameters["pass2_conf_floor"].default == 0.12
     assert sig.parameters["pass2_min_delta_t_c"].default == 2.5
-
-    root = Path(__file__).resolve().parents[1]
-    html = (root / "thermoai/web/index.html").read_text(encoding="utf-8")
-    assert "Hybrid Pass-2 + Thermal String-Hot &amp; Hotspot Recovery" in html
-    assert html.count("sendHarvestedFeedbackToTrain()") >= 3

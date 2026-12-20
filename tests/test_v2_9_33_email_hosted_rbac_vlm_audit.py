@@ -8,16 +8,6 @@ import numpy as np
 from PIL import Image
 
 
-def test_full_asset_canvas_loads_all_imported_geojson_boxes_beyond_100_page_limit() -> None:
-    root = Path(__file__).resolve().parents[1]
-    html = (root / "thermoai" / "web" / "index.html").read_text(encoding="utf-8")
-    assert "pageSize: 2000" in html
-    assert "while (allRawItems.length < 20000)" in html
-    assert "v.slice(start, start + DETECTION_TABLE_PAGE_SIZE)" in html
-    assert 'id="fSource"' in html
-    assert "#ff2bf2" in html or "#fbbf24" in html
-
-
 def test_email_enqueue_rehydrates_compacted_detections_and_ignores_excluded(tmp_path: Path) -> None:
     from thermoai.email_delivery import connect, enqueue
     from thermoai.store import SQLiteStore

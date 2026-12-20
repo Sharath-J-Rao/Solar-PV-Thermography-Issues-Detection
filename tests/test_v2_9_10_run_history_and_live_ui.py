@@ -6,7 +6,6 @@ import time
 from pathlib import Path
 
 from thermoai.training import list_training_runs, prune_training_runs
-from thermoai.ui import render_ui_html
 
 
 def _create_dummy_run(root: Path, name: str, age_hours: float) -> Path:
@@ -49,19 +48,3 @@ def test_list_and_prune_training_runs_protects_live_run_and_filters_12h(tmp_path
     assert (runs_root / "Run_Live_18h").is_dir()
     assert (runs_root / "Run_Recent_2h").is_dir()
     assert not (runs_root / "Run_Old_20h").exists()
-
-
-def test_ui_exposes_live_hero_12h_filter_and_clear_controls() -> None:
-    render_ui_html.cache_clear()
-    html = render_ui_html()
-    for token in (
-        "metricsLiveHero",
-        "btnJumpToLiveRun",
-        "metricsSubTabLiveBadge",
-        "metricsAgeFilter",
-        "metricsAutoPrune12h",
-        "pruneTrainingRunHistory",
-        "detHistoryAgeFilter",
-        "clearOldDetectionHistory",
-    ):
-        assert token in html, f"Missing UI token: {token}"

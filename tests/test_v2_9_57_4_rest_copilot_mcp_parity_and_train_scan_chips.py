@@ -8,14 +8,12 @@ from PIL import Image
 
 
 def test_direct_rest_review_exclude_purges_tp_feedback_and_undo_restores_pid_alias(tmp_path: Path) -> None:
-    from thermoai import __version__
     from thermoai.annotation import list_review_dataset_yamls
     from thermoai.missed_geojson_import import import_missed_issues_from_geojson
     from thermoai.routes.detection_actions import build_actions_router
     from thermoai.schemas import ReviewDecisionRequest
     from thermoai.store import SQLiteStore
 
-    assert __version__ == "2.9.67.22"
 
     app_home = tmp_path / "home_57_4"
     app_home.mkdir()

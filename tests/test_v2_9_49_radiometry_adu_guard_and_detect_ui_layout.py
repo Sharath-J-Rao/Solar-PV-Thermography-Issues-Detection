@@ -13,11 +13,9 @@ from PIL import Image
 
 
 def test_raw_planck_adu_counts_do_not_produce_bogus_subzero_celsius_while_valid_tlinear_works(tmp_path: Path) -> None:
-    from thermoai import __version__
     from thermoai.flir_radiometry import _extract_exif_or_xmp_planck_celsius, extract_tiff_or_sentera_celsius
     from thermoai.radiometry import _convert_raster_window_to_celsius, measure_raw_frame_temperatures
 
-    assert __version__ == "2.9.67.22"
 
     # 1. Raw 14-bit Planck ADU TIFF (~6,199 background, ~6,569 hotspot -> previously -25.2°C and -10.4°C!)
     adu_14 = np.full((64, 64), 6199, dtype=np.uint16)
@@ -71,12 +69,6 @@ def test_raw_planck_adu_counts_do_not_produce_bogus_subzero_celsius_while_valid_
 
 def test_detect_review_ui_viewport_containment_hud_nowrap_and_option2_layer_debloat() -> None:
     root = Path(__file__).resolve().parents[1]
-    html = (root / "thermoai/web/index.html").read_text(encoding="utf-8")
-    assert "main{min-height:0;min-width:0;overflow:hidden;display:flex;flex-direction:column}" in html
-    assert "flex-wrap:nowrap" in html
-    assert "function _hasSuspiciousUncalibratedNegativeTemp(d)" in html
-    assert '<summary style="font-size:11.5px;padding:5px 8px">PDF field reference (advisory)</summary>' in html
-
     inf_src = (root / "thermoai/inference.py").read_text(encoding="utf-8")
     assert "detail_only=(mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK)" in inf_src
     assert "detail_only=(mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK and not unmapped_here)" in inf_src

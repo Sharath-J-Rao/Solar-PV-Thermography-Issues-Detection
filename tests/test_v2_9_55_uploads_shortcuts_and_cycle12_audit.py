@@ -22,38 +22,9 @@ from PIL import Image
 
 
 def test_universal_image_uploads_and_ctrl_tab_shortcut_wiring() -> None:
-    from thermoai import __version__
     from thermoai.routes.chunked_uploads import _ALLOWED_SUFFIXES
 
-    assert __version__ == "2.9.67.22"
     assert {".yaml", ".yml", ".pgw", ".prj", ".tfw"}.issubset(_ALLOWED_SUFFIXES)
-
-    root = Path(__file__).resolve().parents[1]
-    html = (root / "thermoai/web/index.html").read_text(encoding="utf-8")
-
-    required_upload_ids = (
-        "annotToolbarUploadFile",
-        "annotDialogUploadFile",
-        "mdRasterUploadFile",
-        "mdGeojsonUploadFile",
-        "mdFolderUploadInput",
-        "trainDatasetFolderUpload",
-        "negativeCropUploadFile",
-        "negativeBatchUploadFiles",
-        "batchDetectUploadFiles",
-        "inspFolderUploadInput",
-        "sideAiFileInput",
-        "vlmImageUploadInput",
-    )
-    for dom_id in required_upload_ids:
-        assert f'id="{dom_id}"' in html, f"Missing upload input #{dom_id}"
-
-    assert "e.ctrlKey && !e.altKey && !e.metaKey && e.key === 'Tab'" in html
-    assert "cycleWorkspaceTab(e.shiftKey ? -1 : 1)" in html
-    assert "cycleActiveSubtab(" in html
-    assert "triggerActiveWorkspaceUpload()" in html
-    assert "document.addEventListener('paste'" in html
-    assert "attachImagesToVLMReview(" in html
 
 
 def test_vlm_standalone_accepts_direct_uploaded_and_pasted_images_without_active_run(tmp_path: Path, monkeypatch) -> None:

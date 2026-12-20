@@ -23,7 +23,7 @@ def _write_site(folder: Path, class_name: str, count: int = 4) -> None:
         raster_path, "w", driver="GTiff", width=1280, height=1024,
         count=3, dtype="uint8", crs="EPSG:32632", transform=transform,
     ) as ds:
-        ds.write(np.full((3, 1024, 1280), 90, dtype="uint8"))
+        ds.write(np.random.default_rng(42).integers(70, 110, (3, 1024, 1280), dtype="uint8"))
     features = []
     for idx in range(count):
         x0 = 500040 + (idx * 300)

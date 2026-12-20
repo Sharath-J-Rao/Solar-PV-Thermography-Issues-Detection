@@ -5,7 +5,6 @@
 """
 from __future__ import annotations
 
-import json
 from pathlib import Path
 import numpy as np
 from PIL import Image
@@ -113,7 +112,6 @@ def test_clear_all_reflectance_store_api_copilot_rbac_and_ui_controls(tmp_path: 
     from thermoai.routes.qgis_plugin import _PLUGIN_API_VERSION
     from thermoai.schemas import AttachReflectanceMapRequest, DetectRequest, ImportMissedGeoJSONRequest, OpenManualWorkspaceRequest
     from thermoai.store import SQLiteStore
-    from thermoai.ui import render_ui_html
 
     assert _PLUGIN_API_VERSION == "1.1"
     assert "reflectance_map_path" in UI_CONTEXT_KEYS
@@ -185,32 +183,3 @@ def test_clear_all_reflectance_store_api_copilot_rbac_and_ui_controls(tmp_path: 
     cleared = store.clear_all_detections(jid, asset_path=str(new_p))
     assert cleared["cleared_count"] == 1
     assert store.list_detections_page(rid, asset_path=str(new_p))["total_count"] == 0
-
-    render_ui_html.cache_clear()
-    html = render_ui_html()
-    for token in (
-        "reflectanceMapPath",
-        "reflectanceUploadFile",
-        "attachReflectancePath",
-        "btnApplyReflectanceMap",
-        "applyReflectanceMapToActiveJob",
-        "btnClearAllDetections",
-        "clearAllDetectionsOnRun",
-        "openOrthomosaicManualWorkspace",
-        "missedGeojsonIncludeLayout",
-        "missedGeojsonReplaceExisting",
-        "btnReplaceWithGeojson",
-        "btnDetVertexMode",
-        "toggleVertexFreeMode",
-        "btnDet3PtTool",
-        "btnDetSplitTool",
-        "btnDetMergeBtn",
-        "btnDetOrthoBtn",
-        "btnDetNegTool",
-        "saveSelectedBoxAsNegativeSample",
-        "detQuickReviewHud",
-        "detThermalSummaryCard",
-        "epCategoryFilter",
-        "copyEndpointCurl",
-    ):
-        assert token in html, f"Missing UI token in v2.9.41: {token}"

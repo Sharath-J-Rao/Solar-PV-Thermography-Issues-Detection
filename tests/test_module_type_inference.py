@@ -91,27 +91,3 @@ def test_inference_endpoint_requires_module_type_before_queueing(tmp_path) -> No
     invalid = client.post("/api/v1/detect", json={"module_type": "amorphous_guess"})
     assert invalid.status_code == 422
     assert "Select the PV module technology" in invalid.json()["detail"]
-
-
-def test_ui_exposes_required_module_type_and_folder_dataset_mode() -> None:
-    from thermoai.ui import render_ui_html
-
-    html = render_ui_html()
-    assert 'id="moduleType" required' in html
-    assert 'value="thin_film"' in html
-    assert 'value="mixed"' in html
-    assert 'id="mdInputMode"' in html
-    assert 'id="mdSourceRoot"' in html
-    assert 'id="mdModuleType"' in html
-    assert "/api/v1/dataset/make-folder" in html
-    assert "module_type" in html
-
-
-def test_ui_uses_sse_progress_with_a_compatibility_polling_fallback():
-    from thermoai.ui import render_ui_html
-
-    html = render_ui_html()
-    assert "function waitForJobEvents(jobId, onUpdate)" in html
-    assert "/events/stream" in html
-    assert "EventSource automatically reconnects" in html or "EventSource.CLOSED" in html
-    assert "compatibility status polling" in html

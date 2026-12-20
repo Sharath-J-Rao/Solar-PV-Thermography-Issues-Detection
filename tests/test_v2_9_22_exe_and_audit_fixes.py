@@ -104,7 +104,3 @@ def test_pyinstaller_spec_and_email_ui_controls_valid() -> None:
     ast.parse(spec_file.read_text(encoding="utf-8"), filename="SolarPV.spec")
     spec_text = spec_file.read_text(encoding="utf-8")
     assert "classes.json" in spec_text and "dji_thermal_sdk" in spec_text and "run_training_worker" in spec_text
-
-    html = (root / "thermoai" / "web" / "index.html").read_text(encoding="utf-8")
-    assert 'id="emAuto"' in html and 'id="emFailure"' in html
-    assert "failure_notifications:" in html

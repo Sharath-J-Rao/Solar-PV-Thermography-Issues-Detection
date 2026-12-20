@@ -1060,6 +1060,9 @@ def measure_reflectance_map_temperatures(
                 and len(ortho_transform) >= 6
                 and refl_transform is not None
                 and not refl_transform.is_degenerate
+                # Rasterio uses the identity matrix for an ungeoreferenced TIFF.
+                # The visual map's CRS alone does not place the thermal pixels in world space.
+                and not (refl_crs is None and refl_transform.is_identity)
                 and (bool(refl_crs) or bool(ortho_crs))
             )
             crs_transformer = None

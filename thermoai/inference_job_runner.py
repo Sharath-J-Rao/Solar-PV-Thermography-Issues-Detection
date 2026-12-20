@@ -864,9 +864,9 @@ class InferenceJobRunner:
                     return
                 if failures:
                     completed_result["partial_error"] = True
-                _job_update(job_id, status="completed", phase="completed", message=("Review required: incomplete inference coverage." if failures else "Inference completed."), result=completed_result)
-                cancel_path.unlink(missing_ok=True)
-                if failures:
+                    _job_update(job_id, status="completed", phase="completed",
+                                message="Review required: incomplete inference coverage.", result=completed_result)
+                    cancel_path.unlink(missing_ok=True)
                     return
                 raw_req_dict = existing_job.get("request") if isinstance(existing_job.get("request"), dict) else {}
                 batch_geo_cfg = raw_req_dict.get("batch_geojson_compare")
@@ -877,6 +877,8 @@ class InferenceJobRunner:
                     and request.asset_path
                 ):
                     try:
+                        _job_update(job_id, status="running", phase="geojson_compare",
+                                    message="Comparing GeoJSON annotations.", result=completed_result)
                         from .batch_detect_compare import _filter_geojson_to_raster_bounds
                         from .missed_geojson_import import import_missed_issues_from_geojson
 
@@ -893,6 +895,7 @@ class InferenceJobRunner:
                             else raw_geo_p
                         )
                         cmp_rep = import_missed_issues_from_geojson(
+                            _batch_in_progress=True,
                             store=store,
                             app_home=app_home,
                             job_id=job_id,
@@ -908,10 +911,10 @@ class InferenceJobRunner:
                             penalize_unmatched_false_positives=bool(batch_geo_cfg.get("penalize_unmatched_false_positives", False)),
                             exclude_hotspots_from_2x_weight=bool(batch_geo_cfg.get("exclude_hotspots_from_2x_weight", True)),
                         )
-                        active_rows = store.list_detections(str(run_id), include_retired=False, include_excluded=False)
+                        active_count = store.active_detection_count(str(run_id))
                         missed_n = int(cmp_rep.get("imported_missed_count") or 0)
                         matched_n = int(cmp_rep.get("matched_geojson_imported_count") or cmp_rep.get("already_detected_skipped") or 0)
-                        completed_result["detection_count"] = len(active_rows)
+                        completed_result["detection_count"] = completed_result["persisted_detection_count"] = active_count
                         completed_result["batch_geojson_compare_summary"] = {
                             "geojson_path": str(raw_geo_p),
                             "imported_missed_count": missed_n,
@@ -928,19 +931,22 @@ class InferenceJobRunner:
                             job_id,
                             status="completed",
                             phase="completed",
-                            message=f"Inference & GeoJSON compare completed ({len(active_rows)} active · {matched_n} matched · +{missed_n} missed).",
+                            message=f"Inference & GeoJSON compare completed ({active_count} active · {matched_n} matched · +{missed_n} missed).",
                             result=completed_result,
                         )
                     except Exception as geo_exc:
                         logging.exception("Post-inference GeoJSON compare failed for batch job %s", job_id)
                         completed_result["batch_geojson_compare_error"] = f"{type(geo_exc).__name__}: {geo_exc}"
-                        _job_update(
-                            job_id,
-                            status="completed",
-                            phase="completed",
-                            message=f"Inference completed; GeoJSON compare warning: {geo_exc}",
-                            result=completed_result,
-                        )
+                        _job_update(job_id, status="failed", phase="geojson_compare",
+                                    message="Inference finished but GeoJSON comparison failed.",
+                                    error={"type": type(geo_exc).__name__, "message": str(geo_exc)},
+                                    result=completed_result)
+                        cancel_path.unlink(missing_ok=True)
+                        return
+                else:
+                    _job_update(job_id, status="completed", phase="completed",
+                                message="Inference completed.", result=completed_result)
+                cancel_path.unlink(missing_ok=True)
                 try:
                     from .email_delivery import auto_enabled, enabled, enqueue
                     if enabled(app_home) and auto_enabled(app_home):

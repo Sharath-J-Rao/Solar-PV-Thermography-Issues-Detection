@@ -13437,14 +13437,20 @@ function subscribeJobLifecycle(jobId, onUpdate) {
 	};
 	const startPolling = () => {
 		if (closed || pollTimer) return;
+		let pending = false;
 		const tick = async () => {
-			if (closed) return;
+			if (closed || pending) return;
+			pending = true;
 			try {
 				const st = await api(`/api/v1/jobs/${encodeURIComponent(jobId)}/status`);
 				if (closed || !st) return;
 				onUpdate(st);
 				if (isTerminal(st.status)) stopAll();
-			} catch {}
+			} catch {
+				// Keep polling after a transient network error.
+			} finally {
+				pending = false;
+			}
 		};
 		void tick();
 		pollTimer = setInterval(tick, 1500);
@@ -13477,6 +13483,27 @@ function subscribeJobLifecycle(jobId, onUpdate) {
 	return stopAll;
 }
 
+// Each mounted chat owns its job subscriptions and disposes them on unmount.
+function useActionJobs(notify) {
+	const watchers = import_react.useRef(new Map());
+	import_react.useEffect(() => () => {
+		for (const stop of watchers.current.values()) stop();
+		watchers.current.clear();
+	}, []);
+	return (response) => {
+		const jobId = response?.result?.job_id;
+		const tools = ["start_training", "train_from_make_data_job", "start_detection",
+			"detect_from_training_job", "start_make_data", "start_batch_make_data"];
+		if (!tools.includes(response?.tool) || !jobId || watchers.current.has(jobId)) return;
+		const stop = subscribeJobLifecycle(jobId, (job) => {
+			if (!["completed", "failed", "cancelled", "interrupted"].includes(job.status)) return;
+			watchers.current.delete(jobId);
+			notify(`${response.tool} · ${job.status}: ${job.message || jobId}`, job.status === "completed" ? "ok" : "warn");
+		});
+		watchers.current.set(jobId, stop);
+	};
+}
+
 async function browseServerPath(kind, title, initialDir = "", fallbackKey = "") {
 	const seededDir = (initialDir && String(initialDir).trim()) ? String(initialDir).trim() : inferDefaultBrowseFolder(title, fallbackKey);
 	const res = await post("/api/v1/browse", {
@@ -13502,6 +13529,11 @@ function flattenSettingsSchema(sRes) {
 	return { sections, presets: sRes.presets || {} };
 }
 
+function meetsDeltaThreshold(value, threshold) {
+	if (threshold === null) return true;
+	return value !== null && value !== undefined && String(value).trim() !== ""
+		&& Number.isFinite(Number(value)) && Number(value) >= threshold;
+}
 function hasSuspiciousUncalibratedNegativeTemp(tMax, tMin) {
 	if (tMax === null || tMax === void 0 || Number.isNaN(Number(tMax))) return false;
 	const mx = Number(tMax);
@@ -13576,7 +13608,8 @@ function normalizeDetectionRecord(raw, classes = []) {
 async function fetchAllRunDetections(runId, classes = [], assetPath = "") {
 	const items = [];
 	let cursor = null;
-	for (let page = 0; page < 25; page++) {
+	const cursors = new Set();
+	while (true) {
 		const res = await api(`/api/v1/runs/${encodeURIComponent(runId)}/detections/page?${qs({
 			limit: 2000,
 			cursor: cursor || void 0,
@@ -13588,7 +13621,11 @@ async function fetchAllRunDetections(runId, classes = [], assetPath = "") {
 			const n = normalizeDetectionRecord(r, classes);
 			if (n) items.push(n);
 		}
-		if (!res?.next_cursor || !rows.length) break;
+		if (!res?.next_cursor) break;
+		if (!rows.length || cursors.has(res.next_cursor)) {
+			throw new Error("Detection pagination stalled. Reload the run before reviewing it.");
+		}
+		cursors.add(res.next_cursor);
 		cursor = res.next_cursor;
 	}
 	return items;
@@ -14324,15 +14361,19 @@ function AiVlmSidebar({ open, onClose, activeTab, onNavigate, selectedBox, activ
 			setTesting(false);
 		}
 	}
+	const watchAction = useActionJobs(notify);
+	const acting = import_react.useRef(new Set());
 	async function handleSidebarAction(channel, msgId, action, approve) {
 		const tok = action.token || action.id || "";
-		if (!tok) return;
+		if (!tok || acting.current.has(tok)) return;
+		acting.current.add(tok);
 		const convId = ensureUuid(channel === "vlm" ? "vlm.sidebarConvId" : "copilot.sidebarConvId");
 		const url = channel === "vlm"
 			? (approve ? "/api/v1/vlm/actions/execute" : "/api/v1/vlm/actions/decline")
 			: (approve ? "/api/v1/train/ai/actions/execute" : "/api/v1/train/ai/actions/decline");
 		try {
-			await post(url, approve ? { action_token: tok, conversation_id: convId, confirmed: true } : { action_token: tok, conversation_id: convId });
+			const response = await post(url, approve ? { action_token: tok, conversation_id: convId, confirmed: true } : { action_token: tok, conversation_id: convId });
+			watchAction(response);
 			const upd = (prev) => prev.map((m) => m.id === msgId && Array.isArray(m.pending) ? {
 				...m,
 				pending: m.pending.map((pa) => (pa.token || pa.id) === tok ? { ...pa, status: approve ? "executed" : "declined" } : pa)
@@ -14346,6 +14387,8 @@ function AiVlmSidebar({ open, onClose, activeTab, onNavigate, selectedBox, activ
 			notify(approve ? "Action approved and applied." : "Action declined.", approve ? "ok" : "info");
 		} catch (err) {
 			notify(err instanceof Error ? err.message : "Action failed.", "err");
+		} finally {
+			acting.current.delete(tok);
 		}
 	}
 	function renderSidebarPendingCards(channel, msg) {
@@ -14442,8 +14485,13 @@ function AiVlmSidebar({ open, onClose, activeTab, onNavigate, selectedBox, activ
 				pending: rawVlmActs,
 				timestamp: (/* @__PURE__ */ new Date()).toLocaleTimeString()
 			}]);
-			if (res?.auto_applied_count > 0 && onReloadActiveJob) await onReloadActiveJob();
+			if (res?.auto_applied_count > 0 && onReloadActiveJob) {
+				try { await onReloadActiveJob(); }
+				catch { notify("Edits were applied. Reload the review to see them.", "warn"); }
+			}
 		} catch (err) {
+			if (!customPrompt) setVlmInput((current) => current || text);
+			if (sentAttIds.length) setVlmAtts((current) => [...vlmAtts.filter((a) => !current.some((b) => b.id === a.id)), ...current]);
 			setVlmMsgs((prev) => [...prev, {
 				id: `e-${Date.now()}`,
 				role: "system",
@@ -15736,11 +15784,15 @@ function AiWorkspace({ subTab, onSubTabChange, datasetParent, backendOnline, not
 			setBusy(false);
 		}
 	}
+	const watchAction = useActionJobs(notify);
+	const acting = import_react.useRef(new Set());
 	async function handleAction(msgId, action, approve) {
 		const convId = ensureUuid("copilot.workspaceConvId");
 		const tok = action.token || action.id || "";
+		if (!tok || acting.current.has(tok)) return;
+		acting.current.add(tok);
 		try {
-			await post(approve ? "/api/v1/train/ai/actions/execute" : "/api/v1/train/ai/actions/decline", approve ? {
+			const response = await post(approve ? "/api/v1/train/ai/actions/execute" : "/api/v1/train/ai/actions/decline", approve ? {
 				action_token: tok,
 				conversation_id: convId,
 				confirmed: true
@@ -15748,6 +15800,7 @@ function AiWorkspace({ subTab, onSubTabChange, datasetParent, backendOnline, not
 				action_token: tok,
 				conversation_id: convId
 			});
+			watchAction(response);
 			setMessages((prev) => prev.map((m) => m.id === msgId && Array.isArray(m.pendingActions) ? {
 				...m,
 				pendingActions: m.pendingActions.map((pa) => (pa.token || pa.id) === tok ? {
@@ -15758,6 +15811,8 @@ function AiWorkspace({ subTab, onSubTabChange, datasetParent, backendOnline, not
 			notify(approve ? "Action approved and executed." : "Action declined.", approve ? "ok" : "info");
 		} catch (err) {
 			notify(err instanceof Error ? err.message : "Action request failed.", "err");
+		} finally {
+			acting.current.delete(tok);
 		}
 	}
 	const [recId, setRecId] = import_react.useState("");
@@ -20186,6 +20241,7 @@ function ReviewPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 	const [filterStatus, setFilterStatus] = import_react.useState("");
 	const [filterSource, setFilterSource] = import_react.useState("");
 	const [filterSort, setFilterSort] = import_react.useState("id");
+	const [filterMinDelta, setFilterMinDelta] = import_react.useState("");
 	const [filterMinConf, setFilterMinConf] = import_react.useState("");
 	const [showExcluded, setShowExcluded] = import_react.useState(false);
 	const [page, setPage] = import_react.useState(0);
@@ -20592,6 +20648,7 @@ function ReviewPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 	const filteredDetections = import_react.useMemo(() => {
 		const q = search.trim().toLowerCase();
 		const minC = filterMinConf ? Number(filterMinConf) : null;
+		const minDelta = filterMinDelta.trim() === "" ? null : Number(filterMinDelta);
 		return detections.filter((d) => {
 			if (!showExcluded && d.excluded) return false;
 			if (!showRejected && d.review_status === "rejected") return false;
@@ -20599,6 +20656,7 @@ function ReviewPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 			if (filterStatus && (d.review_status || "needs_review") !== filterStatus) return false;
 			if (filterSource === "manual" && !d.manual && d.source !== "manual" && d.source !== "geojson") return false;
 			if (filterSource === "model" && (d.manual || d.source === "manual" || d.source === "geojson")) return false;
+			if (!meetsDeltaThreshold(d.delta_t, minDelta)) return false;
 			if (minC !== null && Number.isFinite(minC) && (d.confidence ?? 0) < minC) return false;
 			if (q && !d.id.toLowerCase().includes(q) && !d.class_name.toLowerCase().includes(q) && !(d.module_id || "").toLowerCase().includes(q)) return false;
 			return true;
@@ -20611,6 +20669,7 @@ function ReviewPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 		filterStatus,
 		filterSource,
 		filterMinConf,
+		filterMinDelta,
 		search,
 		filterSort
 	]);
@@ -21842,6 +21901,17 @@ null
 											setPage(0);
 										},
 										placeholder: "Min conf",
+										className: "h-8 w-24 font-mono text-xs"
+									}),
+									/* @__PURE__ */ import_jsx_runtime.jsx(Input, {
+										type: "number",
+										step: "0.1", "aria-label": "Minimum temperature difference in Celsius",
+										value: filterMinDelta,
+										onChange: (e) => {
+											setFilterMinDelta(e.target.value);
+											setPage(0);
+										},
+										placeholder: "Min ΔT °C",
 										className: "h-8 w-24 font-mono text-xs"
 									}),
 									/* @__PURE__ */ import_jsx_runtime.jsx(SwitchRow, {

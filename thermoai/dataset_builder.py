@@ -1406,6 +1406,34 @@ def _normalised_pair_stem(path: Path) -> str:
     return re.sub(r"[^a-z0-9]+", "", stem)
 
 
+def _block_stem(path: Path) -> str:
+    # Survey exports may name a block M25-B25.tif and its labels M25-actual issues.json.
+    stem = path.stem.casefold()
+    match = re.fullmatch(r"m(\d+)(?:[-_ .]+(?:b\1|actual[-_ .]+issues?))?", stem)
+    return "m" + match[1] if match else _normalised_pair_stem(path)
+
+
+def _match_issue_files(tifs: list[Path], labels: list[Path]) -> dict[Path, Path]:
+    """Pair only unique candidates in both directions, strongest key first."""
+    matched: dict[Path, Path] = {}
+    used: set[Path] = set()
+    for key in (lambda p: p.stem.casefold(), _normalised_pair_stem, _block_stem):
+        images: dict[str, list[Path]] = {}
+        refs: dict[str, list[Path]] = {}
+        for p in tifs:
+            if p not in matched:
+                images.setdefault(key(p), []).append(p)
+        for p in labels:
+            if p not in used:
+                refs.setdefault(key(p), []).append(p)
+        for name, group in images.items():
+            candidates = refs.get(name, [])
+            if name and len(group) == len(candidates) == 1:
+                matched[group[0]] = candidates[0]
+                used.add(candidates[0])
+    return matched
+
+
 def _is_issue_geojson(path: Path) -> bool:
     """Return True only for regular FeatureCollection JSON/GeoJSON files accepted by _load_geojson."""
     if not is_regular_nonsymlink_file(path):
@@ -1549,30 +1577,10 @@ def discover_orthomosaic_geojson_pairs(source_root: str | Path, *,
             folder_pairs = [(tif_files[0], geojson_files[0])]
             used_json.add(geojson_files[0])
         elif tif_files and geojson_files:
-            # First pass: exact case-insensitive stem match (e.g. 11A101.tif <-> 11A101.json).
-            exact_matched_tifs: set[Path] = set()
-            for tif in tif_files:
-                exact_hits = [
-                    item for item in geojson_files
-                    if item.stem.casefold() == tif.stem.casefold() and item not in used_json
-                ]
-                if len(exact_hits) == 1:
-                    folder_pairs.append((tif, exact_hits[0]))
-                    used_json.add(exact_hits[0])
-                    exact_matched_tifs.add(tif)
-            # Second pass: normalised stem match for remaining files.
-            for tif in tif_files:
-                if tif in exact_matched_tifs:
-                    continue
-                norm_hits = [
-                    item for item in geojson_files
-                    if _normalised_pair_stem(item) == _normalised_pair_stem(tif) and item not in used_json
-                ]
-                if len(norm_hits) == 1:
-                    folder_pairs.append((tif, norm_hits[0]))
-                    used_json.add(norm_hits[0])
-                else:
-                    unmatched_tifs.append(tif)
+            matched = _match_issue_files(tif_files, geojson_files)
+            folder_pairs = [(tif, matched[tif]) for tif in tif_files if tif in matched]
+            used_json.update(matched.values())
+            unmatched_tifs = [tif for tif in tif_files if tif not in matched]
             if allow_folder_master_geojson and len(geojson_files) == 1 and (not folder_pairs or unmatched_tifs):
                 # Single folder-level Master GeoJSON applies to all GeoTIFF blocks in this folder.
                 folder_pairs = [(tif, geojson_files[0]) for tif in tif_files]

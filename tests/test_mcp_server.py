@@ -112,7 +112,6 @@ def test_inference_requires_a_source_and_confirmation(tmp_path):
     assert len(opener.requests) == 1
 
 
-
 def test_pause_and_resume_require_confirmation_and_use_validated_job_ids(tmp_path):
     opener = _Opener([
         {"job_id": "train-1", "status": "pause_requested", "message": "Pause requested."},
@@ -170,8 +169,6 @@ def test_api_response_size_is_bounded(tmp_path):
     service, _ = _service(tmp_path, opener=HugeOpener())
     with pytest.raises(MCPServiceError, match="size limit"):
         service.health()
-
-
 
 
 def test_copilot_chat_uses_conversation_bound_api_actions_and_never_returns_tokens(tmp_path):

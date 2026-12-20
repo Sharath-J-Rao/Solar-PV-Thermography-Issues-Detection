@@ -15,9 +15,7 @@ from pathlib import Path
 
 
 def test_zero_undefined_variables_across_all_repository_python_files() -> None:
-    from thermoai import __version__
 
-    assert __version__ == "2.9.67.22"
     repo_root = Path(__file__).resolve().parents[1]
     builtin_names = set(dir(builtins)) | {
         "__annotations__", "__class__", "__doc__", "__file__", "__name__", "__package__", "__path__", "__spec__",

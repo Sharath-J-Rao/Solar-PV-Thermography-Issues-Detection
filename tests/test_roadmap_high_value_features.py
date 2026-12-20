@@ -7,7 +7,6 @@ from PIL import Image
 
 from thermoai.api import create_app
 from thermoai.geo_nms import GeoNMSConfig, geospatial_nms
-from thermoai.ui import render_ui_html
 
 
 def test_geospatial_nms_suppresses_ground_duplicates() -> None:
@@ -38,14 +37,6 @@ def test_geospatial_nms_suppresses_ground_duplicates() -> None:
 
     kept_agnostic = geospatial_nms(detections, config=GeoNMSConfig(iou_threshold=0.4, class_agnostic=True))
     assert [item["id"] for item in kept_agnostic] == ["d1"]
-
-
-def test_vlm_detection_ui_is_linked_to_selected_issue() -> None:
-    html = render_ui_html()
-    assert "vlmFocusedCrop" in html
-    assert "updateVlmFocusedIssue" in html
-    assert "analyzeFocusedDetectionWithVLM" in html
-    assert "/detections/' + encodeURIComponent(d.id) + '/crop" in html
 
 
 def test_detection_crop_project_report_and_page_filters(tmp_path: Path) -> None:
@@ -215,17 +206,14 @@ def test_vlm_connection_test_and_maintenance_cleanup_and_ui_wiring(tmp_path: Pat
 
     # UI wiring assertions
     html = client.get("/").text
-    for symbol in (
-        "testVLMConnection",
-        "saveEmailConfig",
-        "generateGmailAuthUrl",
-        "exchangeGmailCode",
-        "runMaintenanceCleanup",
-        "/api/v1/train/ai/test",
-        "/api/v1/system/email/config",
-        "/api/v1/system/maintenance/cleanup",
-    ):
-        assert symbol in html
+    assert 'testAiOrVlm' in html
+    assert 'saveEmailConfig' in html
+    assert '/api/v1/vlm/test' in html
+    assert '/api/v1/train/ai/test' in html
+    assert '/api/v1/system/email/config' in html
+    assert '/api/v1/system/email/gmail/auth-url' in html
+    assert '/api/v1/system/email/gmail/exchange' in html
+    assert '/api/v1/system/maintenance/cleanup' in html
 
 
 def test_folder_supervision_snapshot_and_restore_handle_none_optimizer() -> None:
@@ -306,8 +294,11 @@ def test_dedicated_vlm_config_and_sidebar_ui(tmp_path: Path, monkeypatch) -> Non
     assert copilot_test["source"] == "copilot"
 
     html = client.get("/").text
-    for token in ("toggleVLMSidebar", "btnVlmSidebarToggle", "workspaceShell", "settingsDedicatedVlmTestStatus"):
-        assert token in html
+    assert 'function AiVlmSidebar' in html
+    assert 'setSidebarOpen' in html
+    assert 'setMode("vlm")' in html
+    assert '/api/v1/vlm/test' in html
+    assert 'testAiOrVlm' in html
 
 
 def test_endpoints_catalog_and_mcp_verify_and_auto_configure(tmp_path: Path, monkeypatch) -> None:
@@ -348,22 +339,18 @@ def test_endpoints_catalog_and_mcp_verify_and_auto_configure(tmp_path: Path, mon
     assert "solarpv" in updated["mcpServers"]
 
     html = client.get("/").text
-    for token in (
-        "setSidebarMode",
-        "sendSideAIChat",
-        "showSettingsSubtab",
-        "loadApiEndpoints",
-        "verifyMcpServer",
-        "autoConfigureMcpHosts",
-        "sideCopilotPane",
-        "settingsEndpointsPane",
-        "zoomNegativeCrop",
-        "handleNegativeGeojsonImport",
-        "projectWgs84ToNegativePreview",
-        "suggestLabelFixWithVLM",
-        "VLM_SCOPED_TABS",
-    ):
-        assert token in html
+    assert 'sendCopilot' in html
+    assert 'setMode("copilot")' in html
+    assert 'EndpointsCatalogView' in html
+    assert 'loadEndpoints' in html
+    assert 'verifyMcp' in html
+    assert 'autoConfigureMcp' in html
+    assert '/api/v1/system/mcp/verify' in html
+    assert '/api/v1/system/mcp/auto-configure' in html
+    assert '/api/v1/train/negative-samples/import-geojson' in html
+    assert 'toSrcPx' in html
+    assert 'NegativeSamplesView' in html
+    assert 'LabelInspectorView' in html
 
 
 def test_negative_sample_preview_georef_crop_and_ui_controls(tmp_path):
@@ -477,42 +464,31 @@ def test_ui_setup_components_and_docker_host_endpoints(tmp_path, monkeypatch):
     assert bad_cfg.status_code == 422
 
     html = client.get("/").text
-    for token in (
-        "setupComponentsCard",
-        "dockerHostCard",
-        "loadSetupComponents",
-        "installSetupComponent",
-        "startHostedDocker",
-        "stopHostedDocker",
-        "saveHostedDockerConfig",
-        "runHostedDockerPreflight",
-        "viewHostedDockerLogs",
-        "startQuickTunnel",
-        "stopQuickTunnel",
-        "installCloudflared",
-        "rotateDockerHostToken",
-        "copyDockerConnectionInfo",
-        "addLanIpToAllowedHosts",
-        "dockerDiskBadge",
-        "dockerLanHelper",
-        "viewWorkerLog",
-        "trainWorkerLogBox",
-        "detectWorkerLogBox",
-        "runONNXParityCheck",
-        "checkForAppUpdates",
-        "applyAppUpdates",
-        "saveCloudStorageEnv",
-        "toggleWindowsStartup",
-        "cloudStorageBadge",
-        "chkWindowsStartup",
-        "dockerTorchChannelSelect",
-        "dockerComposeProfileSelect",
-        "dockerPortInput",
-        "dockerBindSelect",
-        "dockerAllowedHostsInput",
-        "dockerDomainInput",
-    ):
-        assert token in html
+    assert 'RuntimeDockerView' in html
+    assert 'refreshRuntimeStatus' in html
+    assert '/api/v1/system/setup/components' in html
+    assert '/api/v1/system/onnx-providers' in html
+    assert '/api/v1/system/startup' in html
+    assert '/api/v1/system/preflight' in html
+    assert '/api/v1/system/torch-status' in html
+    assert 'setAllowedHosts' in html
+    assert 'setDockerPort' in html
+    assert 'setDockerBind' in html
+    assert 'setDomain' in html
+    assert 'setComposeProfile' in html
+    assert 'setTorchChannel' in html
+    assert 'dockerAction' in html
+    assert '/api/v1/system/docker-host/start' in html
+    assert '/api/v1/system/docker-host/stop' in html
+    assert '/api/v1/system/docker-host/update' in html
+    assert '/api/v1/system/docker-host/config' in html
+    assert '/api/v1/system/docker-host/logs' in html
+    assert '/api/v1/system/docker-host/preflight' in html
+    assert '/api/v1/system/docker-host/tunnel/install' in html
+    assert '/api/v1/system/docker-host/tunnel/start' in html
+    assert '/api/v1/system/docker-host/tunnel/stop' in html
+    assert '/api/v1/system/docker-host/rotate-token' in html
+    assert '/api/v1/system/docker-host/cloud-storage' in html
 
 
 def test_sqlite_store_busy_timeout_and_lock_retry(tmp_path):

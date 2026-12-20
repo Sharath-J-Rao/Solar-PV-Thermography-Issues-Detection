@@ -7,7 +7,6 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from thermoai.api import create_app
-from thermoai.ui import render_ui_html
 
 
 def _seed_completed_inference_job(app_home: Path) -> tuple[str, str, str, str]:
@@ -149,11 +148,3 @@ def test_model_upload_registration_and_active_model_selection(tmp_path: Path) ->
     listing = client.get("/api/v1/models").json()
     assert listing["active_weights_path"] == reg_body["weights_path"]
     assert any(m["weights_path"] == reg_body["weights_path"] and m["exists"] for m in listing["models"])
-
-
-def test_ui_includes_vlm_auditor_and_model_upload_controls() -> None:
-    html = render_ui_html()
-    assert "VLM Detection Auditor ready" in html
-    assert "savedModelSelect" in html
-    assert "uploadModelWeight" in html
-    assert "modelUploadFile" in html

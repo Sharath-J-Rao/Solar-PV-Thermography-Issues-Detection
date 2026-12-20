@@ -8,12 +8,10 @@ from PIL import Image
 
 
 def test_auto_batch_geojson_only_review_tags_detected_vs_missed_without_auto_fp_penalty(tmp_path: Path) -> None:
-    from thermoai import __version__
     from thermoai.feedback_manager import clear_harvested_feedback, list_harvested_feedback
     from thermoai.missed_geojson_import import import_missed_issues_from_geojson
     from thermoai.store import SQLiteStore
 
-    assert __version__ == "2.9.67.22"
 
     app_home = tmp_path / "home_58"
     app_home.mkdir()

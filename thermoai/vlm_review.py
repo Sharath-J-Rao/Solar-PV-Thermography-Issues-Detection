@@ -80,13 +80,24 @@ def resize_pil_dynamic_qwen_vl(
         scale = math.sqrt(eff_max / float(area))
     elif area < min_pixels and max(w, h) < 256:
         scale = min(2.0, math.sqrt(min_pixels / float(max(1, area))))
-    new_w = max(patch_multiple, int(round((w * scale) / patch_multiple)) * patch_multiple) if (w * scale) >= patch_multiple * 2 else max(1, int(round(w * scale)))
-    new_h = max(patch_multiple, int(round((h * scale) / patch_multiple)) * patch_multiple) if (h * scale) >= patch_multiple * 2 else max(1, int(round(h * scale)))
-    if new_w * new_h > eff_max and scale < 1.0:
-        shrink = math.sqrt(eff_max / float(new_w * new_h))
-        new_w = max(1, int(new_w * shrink))
-        new_h = max(1, int(new_h * shrink))
-    return image if (new_w, new_h) == (w, h) else image.resize((new_w, new_h), Image.Resampling.LANCZOS)
+    # Keep native pixels when the crop already fits. Align the canvas, never
+    # stretch the two axes independently (especially harmful for hairline defects).
+    grid = max(1, int(patch_multiple))
+    new_w = max(1, int(round(w * scale)))
+    new_h = max(1, int(round(h * scale)))
+    def aligned(size: int) -> int:
+        return ((size + grid - 1) // grid) * grid if size >= 2 * grid else size
+
+    while aligned(new_w) * aligned(new_h) > eff_max:
+        shrink = min(0.99, math.sqrt(eff_max / (aligned(new_w) * aligned(new_h))))
+        new_w, new_h = max(1, int(new_w * shrink)), max(1, int(new_h * shrink))
+    work = image if (new_w, new_h) == (w, h) else image.resize((new_w, new_h), Image.Resampling.LANCZOS)
+    canvas_size = (aligned(new_w), aligned(new_h))
+    if canvas_size == work.size:
+        return work
+    canvas = Image.new(work.mode, canvas_size)
+    canvas.paste(work, ((canvas.width - new_w) // 2, (canvas.height - new_h) // 2))
+    return canvas
 
 
 def parse_qwen_bbox_2d(raw_val: Any) -> list[int] | None:

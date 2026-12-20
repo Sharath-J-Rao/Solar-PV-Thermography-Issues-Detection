@@ -1878,7 +1878,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         return labels.get(name, "Approve SolarPV action") + suffix + ": " + json.dumps(arguments, ensure_ascii=False)[:1200]
 
     def execute_copilot_action(name: str, arguments: dict[str, Any], *, conversation_id: str | None = None) -> Any:
-        if inference_only_mode and name in {"start_training", "train_from_make_data_job", "start_make_data", "start_make_data_folder"}:
+        if inference_only_mode and name in {"start_training", "train_from_make_data_job", "start_make_data", "start_batch_make_data", "start_make_data_folder"}:
             raise ValueError("Training disabled in inference-only deployment.")
         from .ai_copilot import resolve_setting_key, resolve_setting_section, sanitize_settings_section_values
         if name == "change_setting":

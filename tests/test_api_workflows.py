@@ -10,8 +10,11 @@ def test_ui_and_review_endpoint(tmp_path: Path) -> None:
 
     ui = client.get("/")
     assert ui.status_code == 200
-    assert "Solar PV Thermography AI" in ui.text
-    assert "Severity" not in ui.text
+    assert f"<title>{app.title}</title>" in ui.text
+    assert app.title == "HelioRise — Solar PV Thermography Workstation"
+    # A VLM rule category is distinct from a per-detection severity field.
+    assert 'label: "Severity"' not in ui.text
+    assert 'name="severity"' not in ui.text
 
     # Create a real persisted detection so the review endpoint exercises the database path.
     store = app.state.store
@@ -34,7 +37,6 @@ def test_ui_and_review_endpoint(tmp_path: Path) -> None:
     assert data["notes"] == "Verified hotspot"
     assert data["status"] == "confirmed"
     assert store.list_detections(run_id)[0]["notes"] == "Verified hotspot"
-
 
 
 def test_inference_model_registration_preserves_training_gsd_metadata(tmp_path: Path) -> None:

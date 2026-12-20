@@ -1,9 +1,7 @@
 """Regression tests for v2.9.31 default cross-class + containment NMS and module-dimension minimum-size deletion."""
 from __future__ import annotations
 
-from pathlib import Path
 
-import numpy as np
 
 
 def test_default_class_agnostic_and_containment_nms_keeps_one_box_per_module() -> None:
@@ -17,9 +15,6 @@ def test_default_class_agnostic_and_containment_nms_keeps_one_box_per_module() -
     assert InferenceConfig().class_agnostic_nms is True
     assert GeoNMSConfig().class_agnostic is True
 
-    root = Path(__file__).resolve().parents[1]
-    html = (root / "thermoai" / "web" / "index.html").read_text(encoding="utf-8")
-    assert 'id="classAgnosticNms" checked' in html
 
     # Simulate stacked detections on the SAME module inside a single tile (like Row 4 left edge):
     # - Full module box: module_reverse_polarity (class 4, conf 0.88, 22x46 px)

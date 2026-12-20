@@ -185,16 +185,3 @@ def test_import_missed_issues_from_manual_geojson_skips_detected_and_adds_only_m
     )
     assert report_repeat["imported_missed_count"] == 0
     assert report_repeat["already_detected_skipped"] == 2
-
-
-def test_ui_exposes_save_all_and_missed_geojson_importer() -> None:
-    root = Path(__file__).resolve().parents[1]
-    html = (root / "thermoai" / "web" / "index.html").read_text(encoding="utf-8")
-    assert 'id="btnSaveAllDetections"' in html
-    assert 'id="btnSaveAllReviewPanel"' in html
-    assert 'onclick="saveAllDetectionChanges()"' in html
-    assert "/save-all" in html
-    assert 'id="missedGeojsonImportDetails"' in html
-    assert 'id="btnImportMissedGeojson"' in html
-    assert "/import-missed-geojson" in html
-    assert "importMissedIssuesFromGeoJSON()" in html

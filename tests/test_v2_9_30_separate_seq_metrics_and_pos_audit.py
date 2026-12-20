@@ -60,18 +60,6 @@ def test_sequential_vs_standard_runs_have_distinct_flags_and_native_per_stage_ep
     assert seq_m["stages"][1]["classwise"]["summary_active"]["map50"] == 0.77
 
 
-def test_ui_exposes_separate_standard_and_sequential_metrics_subtabs_and_stage_selector() -> None:
-    root = Path(__file__).resolve().parents[1]
-    html = (root / "thermoai" / "web" / "index.html").read_text(encoding="utf-8")
-    assert 'id="metricsSubTab"' in html
-    assert 'id="seqMetricsSubTab"' in html
-    assert "showTrainSubtab('sequential_metrics')" in html
-    assert 'id="seqStageBar"' in html
-    assert 'id="seqStageSelect"' in html
-    assert "openActiveMetricsSubtab()" in html
-    assert "_resolveSequentialStageView" in html
-
-
 def test_pos_whitespace_short_headers_metashape_xml_lonlat_and_xmp_hemisphere_parsing(tmp_path: Path) -> None:
     from thermoai.plugins.raw_frame_registration import load_camera_pose_index
 

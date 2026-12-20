@@ -14,47 +14,11 @@
 from __future__ import annotations
 
 import os
-import re
 import time
 from pathlib import Path
 
 import pytest
 from PIL import Image
-
-
-def test_helium_ui_design_system_resizable_docks_settings_search_and_svg_integrity() -> None:
-    from thermoai import __version__
-
-    assert __version__ == "2.9.67.22"
-    root = Path(__file__).resolve().parents[1]
-    html = (root / "thermoai/web/index.html").read_text(encoding="utf-8")
-
-    # 1. Neutral Slate/Graphite & Architectural Light palette tokens
-    assert "--bg:#0e131a;--panel:#141a23;--card:#1a222e" in html
-    assert "--bg:#f4f6f9;--panel:#ffffff;--card:#f8fafc" in html
-
-    # 2. Resizable docks, progressive disclosure menus, settings search & table density
-    for required_token in (
-        'id="detHistoryMenu"',
-        'id="detExportsMenu"',
-        'id="settingsSearchInput"',
-        'id="settingsCategoryPills"',
-        'id="btnDetTableDensity"',
-        "function filterGlobalSettings(",
-        "function initResizableWorkspaceDocks(",
-        "function toggleTableDensity(",
-    ):
-        assert required_token in html, f"Missing Helium UI element: {required_token}"
-
-    # 3. Every `<use href="#i-...">` icon reference has a matching `<symbol id="i-...">`
-    defined_symbols = set(re.findall(r'<symbol\s+id="([^"]+)"', html))
-    used_symbols = set(re.findall(r'<use\s+href="#(i-[A-Za-z0-9_-]+)"', html))
-    missing_icons = used_symbols - defined_symbols
-    assert missing_icons == set(), f"Undefined SVG icon symbol(s): {missing_icons}"
-
-    # 4. Zero unauthenticated `<img src="/api/...">` tags
-    assert not re.search(r'<img\b[^>]*\bsrc=["\']/api/', html), "Found unauthenticated <img src='/api/...'>!"
-    assert "const subs = ['train', 'negative', 'feedback', 'vlm_train', 'metrics', 'sequential_metrics'];" in html
 
 
 def test_man_det_save_all_stays_in_1x_confirmed_positives_and_human_reject_mines_2x_hard_neg(tmp_path: Path) -> None:

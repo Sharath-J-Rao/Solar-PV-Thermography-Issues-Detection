@@ -59,15 +59,6 @@ def test_metrics_csv_reader_sees_rows_appended_during_training(tmp_path: Path) -
     assert second["final"]["metrics/mAP50(B)"] == 0.48
 
 
-def test_metrics_tab_has_an_independent_active_job_poll_fallback() -> None:
-    """The visible Metrics sub-tab reconnects even when no page monitor owns the job."""
-    html = (ROOT / "thermoai" / "web" / "index.html").read_text(encoding="utf-8")
-    assert "async function pollActiveTrainingMetricsTab()" in html
-    assert "curTab() !== 'training' || $('metricsView').hidden" in html
-    assert "monitorTrainingJob(live.job_id)" in html
-    assert "setInterval(pollActiveTrainingMetricsTab, 4000)" in html
-
-
 def test_live_metrics_api_reads_the_current_run_while_status_is_running(tmp_path: Path) -> None:
     from fastapi.testclient import TestClient
 

@@ -261,6 +261,92 @@ def _first_sample_coord(features: list[Any]) -> tuple[float, float] | None:
     return None
 
 
+def _exterior_pixels(cand_bg: np.ndarray) -> np.ndarray:
+    """Return just the four-connected border component, retaining interior extremes."""
+    try:
+        import cv2
+    except ImportError:
+        return _exterior_pixels_python(cand_bg)
+    # Join all edge seeds with a temporary one-pixel ring. Flood in native code.
+    padded = np.pad(cand_bg.astype(np.uint8), 1, constant_values=1)
+    cv2.floodFill(padded, None, (0, 0), 2, flags=4)
+    return padded[1:-1, 1:-1] == 2
+
+
+def _exterior_pixels_python(cand_bg: np.ndarray) -> np.ndarray:
+    """Fallback for installations without the optional image extra."""
+    from collections import deque as _deque
+    mh, mw = cand_bg.shape
+    visited = np.zeros((mh, mw), dtype=bool)
+    q: _deque[tuple[int, int]] = _deque()
+    for bx in range(mw):
+        if cand_bg[0, bx] and not visited[0, bx]:
+            visited[0, bx] = True
+            q.append((0, bx))
+        if cand_bg[mh - 1, bx] and not visited[mh - 1, bx]:
+            visited[mh - 1, bx] = True
+            q.append((mh - 1, bx))
+    for by in range(mh):
+        if cand_bg[by, 0] and not visited[by, 0]:
+            visited[by, 0] = True
+            q.append((by, 0))
+        if cand_bg[by, mw - 1] and not visited[by, mw - 1]:
+            visited[by, mw - 1] = True
+            q.append((by, mw - 1))
+    while q:
+        cy, cx = q.popleft()
+        if cy > 0 and cand_bg[cy - 1, cx] and not visited[cy - 1, cx]:
+            visited[cy - 1, cx] = True
+            q.append((cy - 1, cx))
+        if cy + 1 < mh and cand_bg[cy + 1, cx] and not visited[cy + 1, cx]:
+            visited[cy + 1, cx] = True
+            q.append((cy + 1, cx))
+        if cx > 0 and cand_bg[cy, cx - 1] and not visited[cy, cx - 1]:
+            visited[cy, cx - 1] = True
+            q.append((cy, cx - 1))
+        if cx + 1 < mw and cand_bg[cy, cx + 1] and not visited[cy, cx + 1]:
+            visited[cy, cx + 1] = True
+            q.append((cy, cx + 1))
+    return visited
+
+
+def _export_penalties(store: SQLiteStore, run_id: str, job_id: str, ids: list[str],
+                      app_home: Path, module_type: str) -> int:
+    """Collect explicit exclusions in bounded queries and count only registered crops."""
+    from .module_types import module_type_folder_name
+    from .negative_samples import NegativeSampleStore, export_excluded_detection_crops
+
+    records = []
+    for offset in range(0, len(ids), 250):
+        records.extend(store.list_detections_by_ids(run_id, ids[offset:offset + 250]))
+    if len(records) != len(ids):
+        raise MissedGeoJSONImportError("The selection changed during hard-negative export.")
+    tech = module_type if module_type in {"crystalline_silicon", "thin_film", "other"} else "other"
+    digest = hashlib.sha256(json.dumps([job_id, sorted(ids)]).encode()).hexdigest()[:16]
+    root = app_home / "negative_samples"
+    folder = root / "hard_negatives" / module_type_folder_name(tech) / f"fp_{run_id[:12]}_{digest}"
+    manifest = folder / "hard_negative_manifest.json"
+    if is_link_or_reparse_point(folder) or is_link_or_reparse_point(manifest):
+        raise MissedGeoJSONImportError("Invalid hard-negative folder or manifest.")
+    if folder.exists():
+        saved = json.loads(manifest.read_text(encoding="utf-8"))
+        exported = saved["images"]
+        if saved["run_id"] != run_id:
+            raise MissedGeoJSONImportError("Hard-negative manifest belongs to another run.")
+    else:
+        exported = export_excluded_detection_crops(
+            records, folder, run_id=run_id, module_type=tech
+        )["exported"]
+    if {row["detection_id"] for row in exported} != set(ids):
+        raise MissedGeoJSONImportError(f"Only {len(exported)} of {len(ids)} hard-negative crops were exported.")
+    for row in exported:
+        crop = folder / row["crop"]
+        if crop.parent != folder / "images" or not is_regular_nonsymlink_file(crop):
+            raise MissedGeoJSONImportError("Missing or invalid hard-negative crop.")
+    NegativeSampleStore(root / "negative_samples.json").add_folder(str(folder / "images"), "normal_pv")
+    return len(exported)
+
+
 def import_missed_issues_from_geojson(
     *,
     store: SQLiteStore,
@@ -280,6 +366,7 @@ def import_missed_issues_from_geojson(
     reward_matched_positives: bool = True,
     penalize_unmatched_false_positives: bool = False,
     exclude_hotspots_from_2x_weight: bool = True,
+    _batch_in_progress: bool = False,
     overlap_iou_threshold: float = 0.20,
     containment_threshold: float = 0.45,
     min_area_px: float = 4.0,
@@ -289,7 +376,11 @@ def import_missed_issues_from_geojson(
     from .geo import coerce_affine as _coerce_affine
 
     job = store.get_job_summary(job_id)
-    if job is None or job.get("kind") != "inference" or job.get("status") != "completed" or not job.get("run_id"):
+    comparing = bool(_batch_in_progress and job and job.get("status") == "running"
+                     and job.get("phase") == "geojson_compare")
+    if not job or job.get("kind") != "inference" or not job.get("run_id") or (
+        job.get("status") != "completed" and not comparing
+    ):
         raise MissedGeoJSONImportError("Select a completed orthomosaic inference run before importing missed issues.")
     run_id = str(job["run_id"])
     result = job.get("result") or {}
@@ -305,7 +396,9 @@ def import_missed_issues_from_geojson(
                     break
             except (OSError, RuntimeError):
                 continue
-    if source_asset is None:
+        if source_asset is None:
+            raise MissedGeoJSONImportError("The selected orthomosaic does not belong to this inference run.")
+    else:
         source_asset = next((item for item in assets if item.get("coordinate_space") == "georeferenced"), None)
     if source_asset is None:
         raise MissedGeoJSONImportError("This inference run has no georeferenced orthomosaic asset to align GeoJSON coordinates against.")
@@ -466,7 +559,6 @@ def import_missed_issues_from_geojson(
     ortho_mask_sy = 1.0
     if ortho_path.suffix.casefold() in {".tif", ".tiff", ".btf"}:
         try:
-            from collections import deque as _deque
             import rasterio
             from rasterio.enums import Resampling
             with rasterio.open(ortho_path) as _mds:
@@ -486,36 +578,7 @@ def import_missed_issues_from_geojson(
                                     + int(cand_bg[:, 0].sum()) + int(cand_bg[:, -1].sum())
                                 )
                                 if border_hits >= max(16, (mw + mh) // 5):
-                                    visited = np.zeros((mh, mw), dtype=bool)
-                                    q: _deque[tuple[int, int]] = _deque()
-                                    for bx in range(mw):
-                                        if cand_bg[0, bx] and not visited[0, bx]:
-                                            visited[0, bx] = True
-                                            q.append((0, bx))
-                                        if cand_bg[mh - 1, bx] and not visited[mh - 1, bx]:
-                                            visited[mh - 1, bx] = True
-                                            q.append((mh - 1, bx))
-                                    for by in range(mh):
-                                        if cand_bg[by, 0] and not visited[by, 0]:
-                                            visited[by, 0] = True
-                                            q.append((by, 0))
-                                        if cand_bg[by, mw - 1] and not visited[by, mw - 1]:
-                                            visited[by, mw - 1] = True
-                                            q.append((by, mw - 1))
-                                    while q:
-                                        cy, cx = q.popleft()
-                                        if cy > 0 and cand_bg[cy - 1, cx] and not visited[cy - 1, cx]:
-                                            visited[cy - 1, cx] = True
-                                            q.append((cy - 1, cx))
-                                        if cy + 1 < mh and cand_bg[cy + 1, cx] and not visited[cy + 1, cx]:
-                                            visited[cy + 1, cx] = True
-                                            q.append((cy + 1, cx))
-                                        if cx > 0 and cand_bg[cy, cx - 1] and not visited[cy, cx - 1]:
-                                            visited[cy, cx - 1] = True
-                                            q.append((cy, cx - 1))
-                                        if cx + 1 < mw and cand_bg[cy, cx + 1] and not visited[cy, cx + 1]:
-                                            visited[cy, cx + 1] = True
-                                            q.append((cy, cx + 1))
+                                    visited = _exterior_pixels(cand_bg)
                                     if int(visited.sum()) < int(0.95 * mh * mw):
                                         mask_2d = mask_2d & (~visited)
                     ortho_nodata_mask_2d = mask_2d
@@ -772,7 +835,7 @@ def import_missed_issues_from_geojson(
                     "consolidated_for_thermal": was_consolidated_for_thermal,
                 })
 
-    context = store.get_review_asset_context(job_id, ortho_path)
+    context = store.get_review_asset_context(job_id, ortho_path, _batch_in_progress=comparing)
     output_root = app_home / "reviewed_missed_issues" / context["project_id"]
     taxonomy = canonical_class_taxonomy()
 
@@ -1002,6 +1065,7 @@ def import_missed_issues_from_geojson(
                 pass
 
             store.record_reviewed_missed_issue(
+                _batch_in_progress=comparing,
                 job_id=job_id,
                 asset_id=context["asset_id"],
                 dataset_id=(dataset_id_1x if (exclude_hotspots_from_2x_weight and str(cls_entry["name"]) == "hotspot" and dataset_id_1x) else dataset_id),
@@ -1111,6 +1175,7 @@ def import_missed_issues_from_geojson(
                     except Exception:
                         pass
                 store.record_reviewed_missed_issue(
+                    _batch_in_progress=comparing,
                     job_id=job_id,
                     asset_id=context["asset_id"],
                     dataset_id=tp_ds_id,
@@ -1134,11 +1199,8 @@ def import_missed_issues_from_geojson(
         for ex_row in existing_rows:
             ex_id = str(ex_row.get("id") or "")
             if ex_id and not ex_id.startswith("man-"):
-                try:
-                    store.retire_detection(job_id, ex_id)
-                    retired_raw_model_count += 1
-                except Exception:
-                    pass
+                store.retire_detection(job_id, ex_id, _batch_in_progress=comparing)
+                retired_raw_model_count += 1
 
     # 3. Auto-grade matched True Positives (1.0x positive feedback) & unmatched False Positives (2.0x hard negatives)
     confirmed_true_positive_count = 0
@@ -1230,50 +1292,23 @@ def import_missed_issues_from_geojson(
             e_id = str(e_row.get("id") or "")
             if not e_id or e_id.startswith("man-") or bool(e_row.get("manual")):
                 continue
-            try:
-                store.review_detection(
-                    e_id,
-                    {"status": "rejected", "notes": f"[Unmatched false positive vs {source_label} — 2.0x hard negative]"},
-                )
-                store.set_detection_excluded(e_id, True)
-                fp_ids_to_export.append(e_id)
-            except Exception:
-                pass
+            store.review_detection(
+                e_id,
+                {"status": "rejected", "notes": f"[Unmatched false positive vs {source_label} — 2.0x hard negative]"},
+            )
+            store.set_detection_excluded(e_id, True)
+            fp_ids_to_export.append(e_id)
         if fp_ids_to_export:
-            try:
-                from .module_types import module_type_folder_name
-                from .negative_samples import NegativeSampleStore, export_excluded_detection_crops
+            penalized_false_positive_count = _export_penalties(
+                store, run_id, job_id, fp_ids_to_export, app_home, norm_mod_type
+            )
 
-                eff_tech = norm_mod_type if norm_mod_type in {"crystalline_silicon", "thin_film", "other"} else "other"
-                folder_slug = module_type_folder_name(eff_tech)
-                hn_dir = (
-                    app_home / "negative_samples" / "hard_negatives" / folder_slug
-                    / f"fp_{run_id[:12]}_{hashlib.sha256((job_id + str(len(fp_ids_to_export))).encode('utf-8')).hexdigest()[:8]}"
-                )
-                fp_records = store.list_detections_by_ids(run_id, fp_ids_to_export)
-                if not hn_dir.exists() and fp_records:
-                    hn_res = export_excluded_detection_crops(
-                        fp_records, hn_dir, run_id=run_id, module_type=eff_tech
-                    )
-                    if int(hn_res.get("exported_count") or 0) > 0:
-                        neg_store = NegativeSampleStore(app_home / "negative_samples" / "negative_samples.json")
-                        neg_store.add_folder(str(hn_dir / "images"), "normal_pv")
-                        penalized_false_positive_count = int(hn_res["exported_count"])
-                if penalized_false_positive_count == 0:
-                    penalized_false_positive_count = len(fp_ids_to_export)
-            except Exception:
-                penalized_false_positive_count = len(fp_ids_to_export)
-
-    try:
-        raw_j = store.get_raw_job_result(job_id) if hasattr(store, "get_raw_job_result") else store.get_job(job_id)
+    if not comparing:
+        raw_j = store.get_raw_job_result(job_id)
         if isinstance(raw_j, dict) and isinstance(raw_j.get("result"), dict):
-            act_rows = store.list_detections(run_id, limit=200000, include_retired=False, include_excluded=False)
             upd_res = dict(raw_j["result"])
-            upd_res["detection_count"] = len(act_rows)
-            upd_res["persisted_detection_count"] = len(act_rows)
+            upd_res["detection_count"] = upd_res["persisted_detection_count"] = store.active_detection_count(run_id)
             store.update_job(job_id, result=upd_res)
-    except Exception:
-        pass
     return {
         "status": "completed",
         "job_id": job_id,

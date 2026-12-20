@@ -2712,12 +2712,19 @@ class SQLiteStore:
             )
         return saved
 
-    def get_review_asset_context(self, job_id: str, asset_path: str | Path) -> dict[str, Any]:
+    @staticmethod
+    def _review_ready(job: Any, batch: bool) -> bool:
+        """Only the automatic comparison step may write before terminal success."""
+        if batch:
+            return job["status"] == "running" and job["phase"] == "geojson_compare"
+        return job["status"] == "completed"
+
+    def get_review_asset_context(self, job_id: str, asset_path: str | Path, *, _batch_in_progress: bool = False) -> dict[str, Any]:
         """Verify that a source image belongs to a completed inference job."""
         job = self.get_job(job_id)
         if not job or job.get("kind") != "inference":
             raise StoreError("The supplied job is not an inference job")
-        if job.get("status") != "completed" or not job.get("run_id"):
+        if not self._review_ready(job, _batch_in_progress) or not job.get("run_id"):
             raise StoreError("Missed-issue annotations can only be saved after inference has completed")
         target = Path(asset_path).expanduser().resolve(strict=True)
         with closing(self.connect()) as conn, conn:
@@ -2783,6 +2790,7 @@ class SQLiteStore:
         sample_image_path: str | Path, sample_label_path: str | Path, notes: str = "",
         review_status: str = "confirmed",
         extra_measurement: dict[str, Any] | None = None,
+        _batch_in_progress: bool = False,
     ) -> dict[str, Any]:
         """Persist one reviewer-created missed issue and expose it in the inference result."""
         if not 0 <= int(model_index) <= 40:
@@ -2804,7 +2812,7 @@ class SQLiteStore:
         record_id = str(uuid.uuid4())
         with self.transaction() as conn:
             job = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
-            if job is None or job["kind"] != "inference" or job["status"] != "completed" or not job["run_id"]:
+            if job is None or job["kind"] != "inference" or not self._review_ready(job, _batch_in_progress) or not job["run_id"]:
                 raise StoreError("The inference job is not complete or is no longer available")
             run_id, project_id = job["run_id"], job["project_id"]
             linked = conn.execute(
@@ -3118,14 +3126,14 @@ class SQLiteStore:
                 conn.execute("UPDATE jobs SET result_json=?,updated_at=? WHERE id=?", (_json(result), now, job_id))
         return {"job_id": job_id, "run_id": run_id, "updated_count": updated_count, "reflectance_map_path": reflectance_map_path}
 
-    def retire_detection(self, job_id: str, detection_id: str) -> dict[str, Any]:
+    def retire_detection(self, job_id: str, detection_id: str, *, _batch_in_progress: bool = False) -> dict[str, Any]:
         """Permanently retire a reviewer-deleted detection (manual or model) from an inference job."""
         now = _now()
         with self.transaction() as conn:
             job = conn.execute(
-                "SELECT id,project_id,run_id,kind,status,result_json FROM jobs WHERE id=?", (job_id,)
+                "SELECT id,project_id,run_id,kind,status,phase,result_json FROM jobs WHERE id=?", (job_id,)
             ).fetchone()
-            if job is None or job["kind"] != "inference" or job["status"] != "completed" or not job["run_id"]:
+            if job is None or job["kind"] != "inference" or not self._review_ready(job, _batch_in_progress) or not job["run_id"]:
                 raise StoreError("Detection deletion requires a completed inference job")
             run_id = str(job["run_id"])
             project_id = str(job["project_id"])
@@ -4013,6 +4021,14 @@ class SQLiteStore:
             return None
         return {"asset_id": row["id"], "asset_path": row["path"], "kind": row["kind"],
                 "metadata": _load(row["metadata_json"], {})}
+
+    def active_detection_count(self, run_id: str) -> int:
+        """Count active rows without materializing geometry or imposing a page limit."""
+        with closing(self.connect()) as conn:
+            return int(conn.execute(
+                "SELECT COUNT(*) FROM detections WHERE run_id=? AND retired_at IS NULL AND excluded_at IS NULL",
+                (run_id,),
+            ).fetchone()[0])
 
     def list_detections(
         self, run_id: str, *, limit: int = 50000, include_retired: bool = False,

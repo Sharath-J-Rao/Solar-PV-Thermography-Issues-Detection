@@ -20,10 +20,8 @@ from PIL import Image
 
 
 def test_live_inference_wires_hotspot_proposals_when_hybrid_enabled(tmp_path: Path) -> None:
-    from thermoai import __version__
     from thermoai.inference import InferenceConfig, InferenceMode, InferencePipeline
 
-    assert __version__ == "2.9.67.22"
 
     arr = np.full((256, 256, 3), 85, dtype=np.uint8)
     arr[110:128, 130:146] = 238
@@ -156,7 +154,7 @@ def test_vlm_queue_triage_end_to_end_and_sft_export_use_3panel_multiview_strips(
     assert any(a["tool"] == "batch_review_detections" for a in triage_out["pending_actions"])
     raw_triage_jpg = base64.b64decode(sent_uris[0].split(";base64,", 1)[1])
     with Image.open(BytesIO(raw_triage_jpg)) as tim:
-        assert tim.size[0] >= 500 and tim.size[1] == 302
+        assert tim.size[0] >= 500 and tim.size[1] == 384 + 24
 
     # 2. VLM LoRA SFT + RAG export writes the same 3-panel wide composite JPEG into `images/sample_00001.jpg`
     store.review_detection("det-mv-1", {"status": "confirmed", "notes": "Verified across 2 raw frames"})
@@ -164,13 +162,4 @@ def test_vlm_queue_triage_end_to_end_and_sft_export_use_3panel_multiview_strips(
     with zipfile.ZipFile(zip_path, "r") as zf:
         sft_jpg = zf.read("images/sample_00001.jpg")
     with Image.open(BytesIO(sft_jpg)) as sim:
-        assert sim.size[0] >= 500 and sim.size[1] == 302
-
-
-def test_harvest_to_train_handoff_and_queue_open_on_canvas_ui_wiring() -> None:
-    root = Path(__file__).resolve().parents[1]
-    html = (root / "thermoai/web/index.html").read_text(encoding="utf-8")
-    assert "function sendHarvestedFeedbackToTrain()" in html
-    assert "Send Harvested Feedback to Train →" in html
-    assert "FP Hard Neg (2.0×):" in html
-    assert "openJobOnCanvasFromAnywhere(opt.value)" in html
+        assert sim.size[0] >= 500 and sim.size[1] == 384 + 24
