@@ -11,7 +11,8 @@ from fastapi.testclient import TestClient
 from thermoai import __version__
 from thermoai.api import create_app
 from thermoai.batch_detect_compare import (
-    _filter_geojson_to_raster_bounds, discover_batch_detect_pairs,
+    _filter_geojson_to_raster_bounds,
+    discover_batch_detect_pairs,
     run_batch_folder_detect_and_compare,
 )
 from thermoai.dataset_builder import discover_orthomosaic_geojson_pairs
@@ -120,6 +121,7 @@ def test_batch_archive_includes_imported_rows(tmp_path):
     from io import StringIO
     from xml.etree import ElementTree
     from zipfile import ZipFile
+
     from test_batch_dataset_creation import _write_source_pair
 
     root = tmp_path / "incoming"
@@ -147,3 +149,50 @@ def test_batch_archive_includes_imported_rows(tmp_path):
         assert len(ElementTree.fromstring(read(".kml")).findall(".//{*}Placemark")) == 1
         assert len(list(csv.DictReader(StringIO(read(".csv"))))) == 1
         assert json.loads(read("manifest.json"))["detection_count"] == 1
+
+
+def test_nested_local_and_shared_geojson(tmp_path):
+    from rasterio.transform import from_origin
+    from shapely.geometry import box, mapping
+
+    from thermoai.dataset_builder import build_dataset_from_geojson
+
+    root = tmp_path / "parent"
+    local = root / "poly" / "site"
+    shared = root / "thin_film" / "group"
+    crs = "EPSG:32632"
+    labels = []
+    expected = {}
+    for i, folder in enumerate([local, shared / "a", shared / "b"]):
+        folder.mkdir(parents=True)
+        tif = folder / f"block{i}.tif"
+        x = 500000 + 128 * i
+        with rasterio.open(tif, "w", driver="GTiff", width=128, height=128,
+                           count=3, dtype="uint8", crs=crs,
+                           transform=from_origin(x, 5000000, 1, 1)) as dst:
+            dst.write(np.full((3, 128, 128), 120, dtype=np.uint8))
+        labels.append({"type": "Feature", "id": str(i), "properties": {"class_name": "dirt"},
+                       "geometry": mapping(box(x + 40, 4999920, x + 80, 4999960))})
+        expected[tif] = (local / "issues.geojson" if i == 0 else shared / "master.geojson")
+    for path, features in [(local / "issues.geojson", labels[:1]), (shared / "master.geojson", labels)]:
+        path.write_text(json.dumps({"type": "FeatureCollection", "features": features}), encoding="utf8")
+
+    for result in (discover_orthomosaic_geojson_pairs(root, allow_folder_master_geojson=True),
+                   discover_batch_detect_pairs(root)):
+        assert len(result["pairs"]) == 3
+        assert {Path(p["tif_path"]): Path(p["geojson_path"]) for p in result["pairs"]} == expected
+
+    for i, (tif, geo) in enumerate(expected.items()):
+        filtered = _filter_geojson_to_raster_bounds(geo, tif, tmp_path, geojson_crs=crs)
+        assert [f["id"] for f in json.loads(filtered.read_text())["features"]] == [str(i)]
+        built = build_dataset_from_geojson(tif, geo, tmp_path / f"data{i}", geojson_crs=crs)
+        assert built["label_instances_written"] == 1
+
+    report = run_batch_folder_detect_and_compare(
+        store=SQLiteStore(tmp_path / "hr.db"), app_home=tmp_path, source_root=root,
+        detector_fn=lambda tile: [], geojson_crs=crs,
+    )
+    assert report["status"] == "completed", report["failed_sites"]
+    assert len(report["sites"]) == 3
+    for site in report["sites"]:
+        assert site["missed_issues_added"] == site["final_total_issues"] == 1

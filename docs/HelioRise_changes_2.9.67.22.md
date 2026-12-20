@@ -258,3 +258,36 @@ Added lines, removed lines and path include inherited local upgrades. Historical
 1046	490	thermoai/web/index.html
 41	13	thermoai/yolo26_obb.py
 ~~~
+
+## Field verification supplement · 20 December 2026
+
+This verification package retains application version 2.9.67.22. Only tests and documentation changed after 816c654. No user imagery, coordinates, project databases or model files were added.
+
+### Original drone imagery
+
+Sampled 12 evenly spaced frames out of 1,100. The registrar accepted eight and rejected four. On accepted frames, a 16 by 16 pixel test box near the matched points was mapped to the orthomosaic, then projected back using the same frame transform. The table reports the maximum distance of a returned corner to the nearest original corner in raw pixels.
+
+| Sample index | Inliers | Median reprojection error (px) | Return error (px) |
+|---|---:|---:|---:|
+| 99 | 31 | 0.939 | 0.243 |
+| 199 | 39 | 1.186 | 0.083 |
+| 299 | 239 | 1.185 | 0.216 |
+| 399 | 14 | 0.769 | 0.355 |
+| 499 | 16 | 0.457 | 0.073 |
+| 599 | 14 | 1.206 | 0.776 |
+| 699 | 16 | 0.752 | 0.510 |
+| 999 | 132 | 1.163 | 0.067 |
+
+Indices 0, 799, 899 and 1099 lacked enough reciprocal SIFT matches and exhausted the available fallbacks. Leave these unmapped. Inspect overlap and independently identifiable landmarks before accepting a location. A reversible transformation can still map to the wrong panel. Multi-frame selection, absolute alignment and full-flight coverage remain unverified.
+
+### Batch and Make Data regression
+
+Added test_nested_local_and_shared_geojson to tests/test_heliorise.py and sorted imports. A common parent contains a local pair and two adjacent blocks in separate subdirectories sharing a master. The master also includes a third feature outside both blocks. Both discovery paths resolved all three pairs. The filter retained the expected feature ID on each block. Make Data received the original GeoJSON and wrote one label per block. Batch used an empty detector to isolate missing-defect import and reported one final issue per site. The existing archive test checks persisted results and exported rows. Detector quality and boundary-straddling labels need separate evaluation.
+
+Nine focused tests passed on Windows CPU with 107 warnings. Ruff sorted imports and cleared its three findings. The earlier full-suite and GitHub results cover the application code before this supplemental test. The Windows Rasterio diagnostic remains open.
+
+### Training, masks and the web app
+
+The GPU fresh preset uses AdamW, 150 epochs, patience 30, initial learning rate 0.002 and five warmup epochs. Fine-tuning uses 25 epochs, patience 8, rate 0.0005 and 1.5 warmup epochs. Both have resume disabled. Retained these distinct defaults pending controlled GPU comparisons on held-out sites. Compare live metrics to worker records through pause and resume. Verify high zoom and rapid review site changes manually.
+
+The web app connects VLM review and AI Advisor to backend instructions. Measure provider latency, usage and answer quality on a fixed task set before changing prompts. The exterior-background test checks implementation agreement only. Measure per-mask precision, recall and intersection over union against independently annotated pixels, including the optional mask. No field accuracy percentage is available.
