@@ -6,7 +6,7 @@ if "%SOLARPV_INSTALL_LOCK_HELD%"=="1" goto :installer_locked
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0Run_Installer_Locked.ps1" -Installer "%~f0"
 set "LAUNCH_EXIT=%errorlevel%"
 if not "%LAUNCH_EXIT%"=="0" (
-    echo ERROR: SolarPV entrypoint failed with exit code %LAUNCH_EXIT%.
+    echo ERROR: HelioRise entrypoint failed with exit code %LAUNCH_EXIT%.
 )
 pause
 exit /b %LAUNCH_EXIT%
@@ -52,7 +52,7 @@ if not defined APP_DIR goto :pathfail
 if not exist "%APP_DIR%\pyproject.toml" goto :pathfail
 set "PYTHONPATH=%APP_DIR%"
 cd /d "%APP_DIR%"
-echo Installing the official MCP SDK into the permanent SolarPV environment:
+echo Installing the official MCP SDK into the permanent HelioRise environment:
 echo %INSTALL_DIR%\venv
 echo Pip download cache:
 echo %PIP_CACHE_DIR%
@@ -71,7 +71,7 @@ if errorlevel 1 goto :installfail
 "%PYTHON%" -c "import mcp; from importlib.metadata import version; from packaging.version import Version; assert Version('1.28') <= Version(version('mcp')) < Version('2'); from mcp.server.fastmcp import FastMCP; print('MCP SDK verified:',version('mcp'))"
 if errorlevel 1 goto :installfail
 echo.
-echo MCP SDK is installed in the same permanent venv used by SolarPV.
+echo MCP SDK is installed in the same permanent venv used by HelioRise.
 echo Configure your MCP host using the client configuration shown in the AI AI Advisor tab.
 echo Restart the external MCP host after saving its configuration.
 echo Log: %INSTALL_DIR%\logs\mcp_dependencies_install.log

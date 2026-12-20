@@ -47,6 +47,14 @@ class ExportResult:
     payload: dict[str, Any]
 
 
+def _safe_csv_cell(value: Any) -> Any:
+    """Neutralize spreadsheet formula execution on untrusted string fields while keeping typed numbers intact."""
+    if not isinstance(value, str):
+        return value
+    if value.startswith(("\t", "\r", "\n")) or value.lstrip().startswith(("=", "+", "-", "@")):
+        return "'" + value
+    return value
+
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     from .filesystem import is_link_or_reparse_point
 
@@ -104,13 +112,16 @@ def build_inference_kml(
     *,
     class_map: ClassMap | None = None,
     metadata: dict[str, Any] | None = None,
-    document_name: str = "SolarPV Reviewed Detections",
+    document_name: str = "HelioRise Reviewed Detections",
 ) -> str:
     """Build an OGC KML 2.2 document in WGS84 (`EPSG:4326`) from georeferenced orthomosaic detections."""
-    import xml.etree.ElementTree as _ET
-
     cmap = class_map or load_class_map(DEFAULT_CLASSES_PATH)
     geojson_fc = build_inference_geojson(assets, class_map=cmap, metadata=metadata)
+    return _kml_from_geojson(geojson_fc, document_name, cmap)
+
+
+def _kml_from_geojson(geojson_fc: dict[str, Any], document_name: str, cmap: ClassMap) -> str:
+    import xml.etree.ElementTree as _ET
     features = list(geojson_fc.get("features") or [])
     meta = dict(geojson_fc.get("metadata") or {})
 
@@ -118,9 +129,9 @@ def build_inference_kml(
     _ET.register_namespace("", kml_ns)
     root = _ET.Element(f"{{{kml_ns}}}kml")
     doc = _ET.SubElement(root, f"{{{kml_ns}}}Document")
-    _ET.SubElement(doc, f"{{{kml_ns}}}name").text = str(document_name or "SolarPV Reviewed Detections")
+    _ET.SubElement(doc, f"{{{kml_ns}}}name").text = str(document_name or "HelioRise Reviewed Detections")
     _ET.SubElement(doc, f"{{{kml_ns}}}description").text = (
-        f"SolarPV WGS84 KML export (profile={meta.get('profile')}, "
+        f"HelioRise WGS84 KML export (profile={meta.get('profile')}, "
         f"orthomosaic_crs={meta.get('orthomosaic_crs')}, features={len(features)})."
     )
 
@@ -1842,6 +1853,8 @@ def create_orthomosaic_detection_zip(
     tmp_zip = archive_path.with_name(f".{archive_path.name}.{uuid.uuid4().hex[:8]}.tmp")
     total_dets = 0
     crops_written = 0
+    omitted_crops = 0
+    omitted_overviews = 0
     overviews_written = 0
 
     csv_buf = StringIO()
@@ -1869,7 +1882,9 @@ def create_orthomosaic_detection_zip(
                         zf.writestr(f"{safe_root}/overviews/{ap.stem}_overview.png", ov_png)
                         overviews_written += 1
                     except Exception:
-                        pass
+                        omitted_overviews += 1
+                else:
+                    omitted_overviews += 1
 
                 dets = [d for d in (asset.get("detections") or []) if isinstance(d, dict) and not d.get("excluded")]
                 for d_idx, det in enumerate(dets):
@@ -1882,7 +1897,7 @@ def create_orthomosaic_detection_zip(
                     meas = det.get("extra_measurement") if isinstance(det.get("extra_measurement"), dict) else {}
                     md = det.get("missed_diagnosis") or meas.get("missed_diagnosis") or {}
                     rc = det.get("raw_image_check") or meas.get("raw_image_check") or {}
-                    writer.writerow([
+                    writer.writerow([_safe_csv_cell(value) for value in (
                         asset_label,
                         did,
                         c_idx,
@@ -1898,7 +1913,7 @@ def create_orthomosaic_detection_zip(
                         md.get("reason_summary") or md.get("summary") or "",
                         rc.get("present_in_raw_images", ""),
                         str(det.get("notes") or ""),
-                    ])
+                    )])
                     eff_max_crops = max(16, min(2000, int(max_crops if max_crops is not None else (os.environ.get("SOLARPV_MAX_ZIP_CROPS", "250") or "250"))))
                     if crops_written < eff_max_crops and ap is not None and ap.is_file() and not ap.is_symlink():
                         geom = det.get("geometry") if isinstance(det.get("geometry"), dict) else {}
@@ -1911,7 +1926,11 @@ def create_orthomosaic_detection_zip(
                                 zf.writestr(f"{safe_root}/crops/{crops_written + 1:03d}_{safe_did}_{c_name}.jpg", jpg_bytes)
                                 crops_written += 1
                             except Exception:
-                                pass
+                                omitted_crops += 1
+                        else:
+                            omitted_crops += 1
+                    else:
+                        omitted_crops += 1
 
                 # Include georeferenced WGS84 GeoJSON & KML when CRS + affine transform exist
                 if asset.get("crs") and asset.get("transform") and dets:
@@ -1935,19 +1954,18 @@ def create_orthomosaic_detection_zip(
                             if (((d.get("geometry") or {}).get("polygon") if isinstance(d.get("geometry"), dict) else None) or d.get("polygon"))
                         ],
                     }
-                    try:
-                        gj_doc = build_inference_geojson([geo_asset_in], class_map=cmap)
-                        zf.writestr(f"{safe_root}/{Path(asset_label).stem}_detections_wgs84.geojson", json.dumps(gj_doc, indent=2, ensure_ascii=False))
-                    except Exception:
-                        pass
-                    try:
-                        kml_bytes = build_inference_kml([geo_asset_in], class_map=cmap)
-                        zf.writestr(f"{safe_root}/{Path(asset_label).stem}_detections.kml", kml_bytes)
-                    except Exception:
-                        pass
+                    gj_doc = build_inference_geojson([geo_asset_in], class_map=cmap)
+                    if len(gj_doc["features"]) != len(dets):
+                        raise ExportError(f"Incomplete geospatial output for {asset_label}")
+                    kml = _kml_from_geojson(gj_doc, "HelioRise Reviewed Detections", cmap)
+                    stem = Path(asset_label).stem
+                    zf.writestr(f"{safe_root}/{stem}_detections_wgs84.geojson", json.dumps(gj_doc, ensure_ascii=False, allow_nan=False))
+                    zf.writestr(f"{safe_root}/{stem}_detections.kml", kml)
 
             zf.writestr(f"{safe_root}/detections_summary.csv", csv_buf.getvalue())
             manifest_payload = {
+                "omitted_overviews": omitted_overviews,
+                "omitted_crops": omitted_crops,
                 "schema_version": "1.0.0",
                 "archive_kind": "orthomosaic_detection_package",
                 "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -1973,7 +1991,7 @@ def create_orthomosaic_detection_zip(
         "annotated_image_count": crops_written,
         "metadata_inventory_count": len(assets),
         "detection_count": total_dets,
-        "omitted_image_count": 0,
+        "omitted_image_count": omitted_overviews + omitted_crops,
         "sha256": digest,
         "file_size_bytes": fsize,
     }

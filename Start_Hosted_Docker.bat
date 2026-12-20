@@ -79,7 +79,7 @@ if not errorlevel 1 (
 )
 
 echo.
-echo Building and starting SolarPV hosted container...
+echo Building and starting HelioRise hosted container...
 echo (First build may take several minutes; subsequent starts are fast.)
 echo.
 docker compose %COMPOSE_ARGS% up -d --build

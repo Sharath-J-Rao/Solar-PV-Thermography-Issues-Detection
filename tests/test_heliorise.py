@@ -113,3 +113,37 @@ def test_failed_batch_stage_is_persistent(tmp_path, monkeypatch, stage):
     failed = store.get_job_summary(report["failed_sites"][0]["job_id"])
     assert failed["status"] == "failed" and failed["phase"] == stage
     assert "output unavailable" in failed["error"]["message"]
+
+
+def test_batch_archive_includes_imported_rows(tmp_path):
+    import csv
+    from io import StringIO
+    from xml.etree import ElementTree
+    from zipfile import ZipFile
+    from test_batch_dataset_creation import _write_source_pair
+
+    root = tmp_path / "incoming"
+    _write_source_pair(root / "poly", "new")
+    store = SQLiteStore(tmp_path / "hr.db")
+    report = run_batch_folder_detect_and_compare(
+        store=store, app_home=tmp_path, source_root=root,
+        detector_fn=lambda tile: [], geojson_crs="EPSG:32632",
+    )
+    assert report["status"] == "completed", report["failed_sites"]
+    site = report["sites"][0]
+    assert site["model_detected_count"] == 0
+    assert site["missed_issues_added"] == site["final_total_issues"] == 1
+    saved = store.get_job_summary(site["job_id"])
+    assert saved["status"] == "completed"
+    assert saved["result"]["image_detection_zip"]["detection_count"] == 1
+    path = next((tmp_path / "projects").rglob(site["export_zip"]["storage_name"]))
+    with ZipFile(path) as z:
+        assert z.testzip() is None
+
+        def read(suffix):
+            return z.read(next(p for p in z.namelist() if p.endswith(suffix))).decode("utf8")
+
+        assert len(json.loads(read(".geojson"))["features"]) == 1
+        assert len(ElementTree.fromstring(read(".kml")).findall(".//{*}Placemark")) == 1
+        assert len(list(csv.DictReader(StringIO(read(".csv"))))) == 1
+        assert json.loads(read("manifest.json"))["detection_count"] == 1

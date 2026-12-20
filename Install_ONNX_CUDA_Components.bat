@@ -6,7 +6,7 @@ if "%SOLARPV_INSTALL_LOCK_HELD%"=="1" goto :installer_locked
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0Run_Installer_Locked.ps1" -Installer "%~f0"
 set "LAUNCH_EXIT=%errorlevel%"
 if not "%LAUNCH_EXIT%"=="0" (
-    echo ERROR: SolarPV entrypoint failed with exit code %LAUNCH_EXIT%.
+    echo ERROR: HelioRise entrypoint failed with exit code %LAUNCH_EXIT%.
 )
 pause
 exit /b %LAUNCH_EXIT%

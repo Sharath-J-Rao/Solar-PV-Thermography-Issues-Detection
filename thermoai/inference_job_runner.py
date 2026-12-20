@@ -704,6 +704,14 @@ class InferenceJobRunner:
                                     "hybrid_triangulation": fallback.get("hybrid_triangulation") if mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK and 'fallback' in locals() else None,
                                     "stage_telemetry": stage_telemetry,
                                     "error": "; ".join(errors) if errors else None}
+                raw_req_dict = existing_job.get("request") if isinstance(existing_job.get("request"), dict) else {}
+                batch_geo_cfg = raw_req_dict.get("batch_geojson_compare")
+                compare_requested = bool(
+                    isinstance(batch_geo_cfg, dict)
+                    and bool(batch_geo_cfg.get("auto_add_missed"))
+                    and batch_geo_cfg.get("geojson_path")
+                    and request.asset_path
+                )
                 image_zip_descriptor = None
                 image_zip_error = None
                 image_zip_metadata = {}
@@ -772,7 +780,7 @@ class InferenceJobRunner:
                     except Exception as archive_exc:
                         image_zip_error = f"Image-detection ZIP could not be prepared: {type(archive_exc).__name__}: {archive_exc}"
                         logging.exception("Could not create image-detection ZIP for inference job %s", job_id)
-                elif assets:
+                elif assets and not compare_requested:
                     try:
                         from .export import create_orthomosaic_detection_zip
                         from .config import load_class_map
@@ -820,7 +828,7 @@ class InferenceJobRunner:
                             "annotated_image_count": ortho_zip_res["annotated_image_count"],
                             "metadata_inventory_count": ortho_zip_res["metadata_inventory_count"],
                             "detection_count": ortho_zip_res["detection_count"],
-                            "omitted_image_count": 0,
+                            "omitted_image_count": ortho_zip_res["omitted_image_count"],
                             "sha256": ortho_zip_res["sha256"],
                             "file_size_bytes": ortho_zip_res["file_size_bytes"],
                         }
@@ -868,18 +876,17 @@ class InferenceJobRunner:
                                 message="Review required: incomplete inference coverage.", result=completed_result)
                     cancel_path.unlink(missing_ok=True)
                     return
-                raw_req_dict = existing_job.get("request") if isinstance(existing_job.get("request"), dict) else {}
-                batch_geo_cfg = raw_req_dict.get("batch_geojson_compare")
-                if (
-                    isinstance(batch_geo_cfg, dict)
-                    and bool(batch_geo_cfg.get("auto_add_missed"))
-                    and batch_geo_cfg.get("geojson_path")
-                    and request.asset_path
-                ):
+                if image_zip_error:
+                    _job_update(job_id, status="failed", phase="export", message=image_zip_error,
+                                error={"type": "ExportError", "message": image_zip_error}, result=completed_result)
+                    cancel_path.unlink(missing_ok=True)
+                    return
+                if compare_requested:
+                    phase = "geojson_compare"
                     try:
                         _job_update(job_id, status="running", phase="geojson_compare",
                                     message="Comparing GeoJSON annotations.", result=completed_result)
-                        from .batch_detect_compare import _filter_geojson_to_raster_bounds
+                        from .batch_detect_compare import _filter_geojson_to_raster_bounds, export_batch_site
                         from .missed_geojson_import import import_missed_issues_from_geojson
 
                         raw_geo_p = Path(str(batch_geo_cfg["geojson_path"]))
@@ -911,7 +918,15 @@ class InferenceJobRunner:
                             penalize_unmatched_false_positives=bool(batch_geo_cfg.get("penalize_unmatched_false_positives", False)),
                             exclude_hotspots_from_2x_weight=bool(batch_geo_cfg.get("exclude_hotspots_from_2x_weight", True)),
                         )
-                        active_count = store.active_detection_count(str(run_id))
+                        phase = "export"
+                        _job_update(job_id, status="running", phase=phase, message="Exporting reviewed detections.")
+                        site_asset = completed_result["assets"][0]
+                        archive = export_batch_site(
+                            store, app_home, project_id, str(run_id), job_id, site_asset, tif_p.name
+                        )
+                        completed_result["image_detection_zip"] = archive
+                        active_count = archive["detection_count"]
+                        site_asset["detection_count"] = active_count
                         missed_n = int(cmp_rep.get("imported_missed_count") or 0)
                         matched_n = int(cmp_rep.get("matched_geojson_imported_count") or cmp_rep.get("already_detected_skipped") or 0)
                         completed_result["detection_count"] = completed_result["persisted_detection_count"] = active_count
@@ -935,10 +950,11 @@ class InferenceJobRunner:
                             result=completed_result,
                         )
                     except Exception as geo_exc:
-                        logging.exception("Post-inference GeoJSON compare failed for batch job %s", job_id)
-                        completed_result["batch_geojson_compare_error"] = f"{type(geo_exc).__name__}: {geo_exc}"
-                        _job_update(job_id, status="failed", phase="geojson_compare",
-                                    message="Inference finished but GeoJSON comparison failed.",
+                        logging.exception("Batch %s failed for job %s", phase, job_id)
+                        error_key = "batch_geojson_compare_error" if phase == "geojson_compare" else "image_detection_zip_error"
+                        completed_result[error_key] = f"{type(geo_exc).__name__}: {geo_exc}"
+                        _job_update(job_id, status="failed", phase=phase,
+                                    message=f"Inference finished but {phase} failed.",
                                     error={"type": type(geo_exc).__name__, "message": str(geo_exc)},
                                     result=completed_result)
                         cancel_path.unlink(missing_ok=True)

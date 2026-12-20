@@ -59,5 +59,26 @@ assert.equal(stopped, 1);
 cleanup();
 assert.equal(stopped, 1);
 """
+    # Exercise the sidebar's failed-send recovery with a new attachment added mid-flight.
+    send = bundle.split("async function sendVlm(", 1)[1].split("\n\t}", 1)[0]
+    js += "\nasync function sendVlm(" + send + "\n}\n"
+    js += r"""
+const vlmInput = "inspect", vlmBusy = false, vlmAtts = [{ id: "one" }];
+const selectedBox = null, activeJobId = null, ensureUuid = () => "session";
+let input = vlmInput, attachments = vlmAtts, body;
+const setVlmInput = value => { input = typeof value === "function" ? value(input) : value; };
+const setVlmAtts = value => { attachments = typeof value === "function" ? value(attachments) : value; };
+const setVlmBusy = () => {}, setVlmMsgs = () => {};
+const post = async (url, data) => {
+    body = {url, data};
+    attachments = [{id: "two"}];
+    throw new Error("connection lost");
+};
+await sendVlm();
+assert.equal(body.url, "/api/v1/vlm/chat");
+assert.deepEqual(body.data.attachment_ids, ["one"]);
+assert.equal(input, "inspect");
+assert.deepEqual(attachments.map(x => x.id), ["one","two"]);
+"""
     script.write_text(js, encoding="utf8")
     subprocess.run([node, str(script)], check=True, timeout=30)

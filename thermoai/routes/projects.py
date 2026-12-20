@@ -21,14 +21,7 @@ except ImportError:  # pragma: no cover - headless test fallback
             self.detail = detail
 
 
-def _safe_csv_cell(value: Any) -> Any:
-    """Neutralize spreadsheet formula execution on untrusted string fields while keeping typed numbers intact."""
-    if not isinstance(value, str):
-        return value
-    if value.startswith(("\t", "\r", "\n")) or value.lstrip().startswith(("=", "+", "-", "@")):
-        return "'" + value
-    return value
-
+from ..export import _safe_csv_cell
 from ..schemas import CreateProjectRequest, CreateRunRequest
 from ..store import StoreError
 

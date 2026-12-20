@@ -85,6 +85,8 @@ def test_worker_marks_nonterminal_executor_return_as_failed(monkeypatch, tmp_pat
     assert store.updates[0][1]["phase"] == "worker_incomplete"
 
 
+
+
 def test_persistent_worker_releases_adapter_resources_on_stop(monkeypatch):
     class Adapter:
         def __init__(self):

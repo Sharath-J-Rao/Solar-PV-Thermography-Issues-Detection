@@ -3,7 +3,7 @@ setlocal
 cd /d "%~dp0"
 title HelioRise Hosted Docker - Stop
 
-echo Stopping SolarPV hosted Docker containers...
+echo Stopping HelioRise hosted Docker containers...
 if exist "docker-compose.multi.yml" (
     docker compose -f docker-compose.multi.yml down --remove-orphans
 )

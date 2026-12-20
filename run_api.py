@@ -284,7 +284,7 @@ def main() -> None:
         port = int(os.environ.get("PORT", str(DEFAULT_PORT)))
         if not 1 <= port <= 65535:
             raise RuntimeError("PORT must be between 1 and 65535 in hosted mode.")
-        print(f"[startup] Preparing SolarPV hosted API v{__version__} on 0.0.0.0:{port}...", flush=True)
+        print(f"[startup] Preparing HelioRise hosted API v{__version__} on 0.0.0.0:{port}...", flush=True)
         print(f"[startup] Application data directory: {data_root}", flush=True)
         # Full hosted profiles must pass dependency, storage and accelerator checks.
         if os.environ.get("SOLARPV_TORCH_CHANNEL", "").strip():
@@ -331,7 +331,7 @@ def main() -> None:
         server_socket.close()
         existing_url = _probe_existing_instance(DEFAULT_PORT, timeout=1.0)
         if existing_url:
-            print(f"[startup] A healthy SolarPV instance is already running at {existing_url}; reusing it.", flush=True)
+            print(f"[startup] A healthy HelioRise instance is already running at {existing_url}; reusing it.", flush=True)
             webbrowser.open(existing_url, new=2, autoraise=True)
             return
         server_socket, port = _bind_loopback_socket(0)

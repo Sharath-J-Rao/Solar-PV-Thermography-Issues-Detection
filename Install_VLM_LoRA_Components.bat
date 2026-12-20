@@ -6,7 +6,7 @@ if "%SOLARPV_INSTALL_LOCK_HELD%"=="1" goto :installer_locked
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0Run_Installer_Locked.ps1" -Installer "%~f0"
 set "LAUNCH_EXIT=%errorlevel%"
 if not "%LAUNCH_EXIT%"=="0" (
-    echo ERROR: SolarPV entrypoint failed with exit code %LAUNCH_EXIT%.
+    echo ERROR: HelioRise entrypoint failed with exit code %LAUNCH_EXIT%.
 )
 pause
 exit /b %LAUNCH_EXIT%
@@ -61,7 +61,7 @@ if errorlevel 1 goto :installfail
 "%PYTHON%" -c "import qwen_vl_utils, peft, accelerate; print('Qwen3-VL LoRA core libraries verified.')"
 if errorlevel 1 goto :installfail
 echo.
-echo Qwen3-VL LoRA Fine-Tuning components are installed in the permanent SolarPV venv.
+echo Qwen3-VL LoRA Fine-Tuning components are installed in the permanent HelioRise venv.
 echo Optional high-speed Unsloth engine: "%PYTHON%" -m pip install --upgrade unsloth
 echo Log: %INSTALL_DIR%\logs\vlm_lora_dependencies_install.log
 exit /b 0

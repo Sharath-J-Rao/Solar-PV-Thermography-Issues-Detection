@@ -345,6 +345,32 @@ def _filter_geojson_to_raster_bounds(
         raise BatchDetectCompareError(f"Cannot filter master GeoJSON for {tif_path.name}: {exc}") from exc
 
 
+def export_batch_site(
+    store: SQLiteStore, app_home: Path, project_id: str, run_id: str, job_id: str,
+    asset: dict[str, Any], site_label: str,
+) -> dict[str, Any]:
+    """Export the persisted, post-comparison rows for one orthomosaic site."""
+    from .export import create_orthomosaic_detection_zip
+
+    stem = Path(asset["asset_path"]).stem
+    base = re.sub(r"[^A-Za-z0-9._ -]+", "_", stem).strip(" ._-")[:80] or "site_detections"
+    if re.fullmatch(r"CON|PRN|AUX|NUL|(?:COM|LPT)[1-9]", base, re.I):
+        base = "_" + base
+    archive = app_home / "projects" / project_id / "exports" / f"{base}_{job_id}_batch_detections.zip"
+    rows = store.list_detections(run_id, limit=-1, include_retired=False, include_excluded=False)
+    metadata = {"job_id": job_id, "run_id": run_id, "project_id": project_id, "site_label": site_label}
+    output = create_orthomosaic_detection_zip(
+        [{**asset, "detections": rows}], output_path=archive, archive_root_name=base, metadata=metadata,
+    )
+    export_id = store.register_export(
+        project_id, "image_detection_zip", archive, run_id=run_id, job_id=job_id, sha256=output["sha256"],
+        metadata={**metadata, "file_name": output["file_name"], "detection_count": output["detection_count"]},
+    )
+    output.pop("output_path", None)
+    return {**output, "export_id": export_id, "storage_name": archive.name,
+            "download_url": f"/api/v1/detect/{job_id}/export-image-zip"}
+
+
 def run_batch_folder_detect_and_compare(
     *,
     store: SQLiteStore,
@@ -579,41 +605,13 @@ def run_batch_folder_detect_and_compare(
 
         site_zip_descriptor: dict[str, Any] | None = None
         try:
-            from .export import create_orthomosaic_detection_zip
-            safe_s_base = re.sub(r"[^A-Za-z0-9._ -]+", "_", tif_path.stem).strip(" ._-")[:80] or "site_detections"
-            exp_dir_b = app_home / "projects" / project_id / "exports"
-            exp_dir_b.mkdir(parents=True, exist_ok=True)
-            storage_name_b = f"{safe_s_base}_{job_id[:8]}_batch_detections.zip"
-            arc_path_b = exp_dir_b / storage_name_b
-            live_dets_b = store.list_detections(run_id, limit=-1, include_retired=False, include_excluded=False)
-            zip_res_b = create_orthomosaic_detection_zip(
-                [{**compacted_asset, "detections": live_dets_b}],
-                output_path=arc_path_b,
-                archive_root_name=safe_s_base,
-                metadata={"job_id": job_id, "run_id": run_id, "project_id": project_id, "site_label": pair["site_label"]},
-                class_map=cmap,
+            site_zip_descriptor = export_batch_site(
+                store, app_home, project_id, run_id, job_id, compacted_asset, pair["site_label"]
             )
-            exp_id_b = store.register_export(
-                project_id, "image_detection_zip", arc_path_b, run_id=run_id, job_id=job_id,
-                sha256=zip_res_b["sha256"],
-                metadata={"file_name": f"{safe_s_base}.zip", "detection_count": zip_res_b["detection_count"]},
-            )
-            site_zip_descriptor = {
-                "export_id": exp_id_b,
-                "file_name": f"{safe_s_base}.zip",
-                "storage_name": storage_name_b,
-                "download_url": f"/api/v1/detect/{job_id}/export-image-zip",
-                "image_count": zip_res_b["image_count"],
-                "annotated_image_count": zip_res_b["annotated_image_count"],
-                "metadata_inventory_count": 1,
-                "detection_count": zip_res_b["detection_count"],
-                "omitted_image_count": 0,
-                "sha256": zip_res_b["sha256"],
-                "file_size_bytes": zip_res_b["file_size_bytes"],
-            }
-            compacted_asset["detection_count"] = len(live_dets_b)
+            active_count = site_zip_descriptor["detection_count"]
+            compacted_asset["detection_count"] = active_count
             final_result["image_detection_zip"] = site_zip_descriptor
-            final_result["detection_count"] = final_result["persisted_detection_count"] = len(live_dets_b)
+            final_result["detection_count"] = final_result["persisted_detection_count"] = active_count
             final_result["batch_geojson_compare_summary"] = {
                 "matched_count": already_matched, "imported_missed_count": missed_added,
             }
@@ -639,7 +637,7 @@ def run_batch_folder_detect_and_compare(
             "model_detected_count": det_count,
             "already_detected_in_geojson": already_matched,
             "missed_issues_added": missed_added,
-            "final_total_issues": len(live_dets_b),
+            "final_total_issues": active_count,
             "compare_report": compare_report,
             "export_zip": site_zip_descriptor,
         })

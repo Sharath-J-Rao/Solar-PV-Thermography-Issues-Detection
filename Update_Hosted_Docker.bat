@@ -21,7 +21,7 @@ if not errorlevel 1 (
         if exist "docker-compose.gpu.yml" set "COMPOSE_ARGS=-f docker-compose.yml -f docker-compose.gpu.yml"
     )
 )
-echo [1/2] Pre-building updated SolarPV image while current server stays online...
+echo [1/2] Pre-building updated HelioRise image while current server stays online...
 docker compose %COMPOSE_ARGS% build
 if errorlevel 1 (
     echo [ERROR] Image build failed. Running container was left untouched.

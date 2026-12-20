@@ -1099,7 +1099,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         except Exception:
             events = []
         lines = [
-            f"=== SolarPV Job Execution Log ({safe_jid}) ===",
+            f"=== HelioRise Job Execution Log ({safe_jid}) ===",
             f"Kind: {job_doc.get('kind')} | Status: {job_doc.get('status')} | Phase: {job_doc.get('phase')}",
             f"Message: {job_doc.get('message')}",
         ]
@@ -1286,7 +1286,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             chat_target = "vlm" if (ui_context.get("subtab") == "vlm" or ui_context.get("vlm_sidebar") == "true") else "copilot"
             if chat_target == "vlm":
                 system = {"role": "system", "content": (
-                    "You are the SolarPV VLM Detection Auditor & Reviewer working directly with the operator to audit YOLO26-OBB detections. "
+                    "You are the HelioRise VLM Detection Auditor & Reviewer working directly with the operator to audit YOLO26-OBB detections. "
                     "Your role is to inspect detections needing review visually via 20%-padded thermal crops + calibrated Delta-T and IEC TS 62446-3 / Site RAG rules, verify whether each detection is an accurate defect, misclassified defect, or false positive, and stage the operator's audit decisions. "
                     "By default, ONLY audit detections with review_status='needs_review' (pass review_status='needs_review' to list_detections, and do not re-audit already confirmed or rejected detections unless the operator explicitly names a single detection ID or asks to re-check all statuses). "
                     "Always inspect real run state first: use list_detections (paginated via next_cursor) and analyze_detection_patterns (1–100 exact detection IDs, processed in batches of at most 16 padded crops; never request full orthomosaics or whole tiles). "
@@ -1300,9 +1300,9 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 )}
             else:
                 system = {"role": "system", "content": (
-                    "You are SolarPV AI Advisor. Use tools for real app state, standard and sequential training metrics (list_training_runs, get_training_metrics, get_live_training_metrics), concrete 24GB-VRAM run-settings recommendations (recommend_training_settings), and actions; never claim an action happened "
+                    "You are HelioRise AI Advisor. Use tools for real app state, standard and sequential training metrics (list_training_runs, get_training_metrics, get_live_training_metrics), concrete 24GB-VRAM run-settings recommendations (recommend_training_settings), and actions; never claim an action happened "
                     "unless its tool result confirms it. Read-only tools execute immediately. For every state-changing "
-                    "tool, SolarPV asks the operator to confirm before execution. Never invent IDs, paths, classes, "
+                    "tool, HelioRise asks the operator to confirm before execution. Never invent IDs, paths, classes, "
                     "or results. Valid settings sections are TRAINING, DETECTION, AI_COPILOT, VLM, GENERAL, PATHS, and UI; "
                     "use list_settings or get_setting with section only (omit key) to inspect all settings in a section "
                     "(e.g. TRAINING keys include Variant, BaseModel, RunName, Epochs, Batch, LR0, Patience, Optimizer, Device). "
@@ -1468,7 +1468,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                     f"{int(res.get('matches_count') or 0)} high-confidence matches and "
                     f"{int(res.get('uncertain_count') or 0)} uncertain cases."
                 )
-        return "\n".join(lines) if lines else "Here is the requested SolarPV data."
+        return "\n".join(lines) if lines else "Here is the requested HelioRise data."
 
     def validate_vlm_evidence_sources(detections: list[dict[str, Any]]) -> None:
         """Check persisted evidence paths before crop reads or provider transmission."""
@@ -1875,7 +1875,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             return (f"Save visual pattern '{pattern_name}' with {example_count} reference crop(s) "
                     f"to the project memory for job {str(arguments.get('job_id') or '')[:128]}. Approval required.")
         suffix = f" (inherited from UI: {', '.join(inherited_fields)})" if inherited_fields else ""
-        return labels.get(name, "Approve SolarPV action") + suffix + ": " + json.dumps(arguments, ensure_ascii=False)[:1200]
+        return labels.get(name, "Approve HelioRise action") + suffix + ": " + json.dumps(arguments, ensure_ascii=False)[:1200]
 
     def execute_copilot_action(name: str, arguments: dict[str, Any], *, conversation_id: str | None = None) -> Any:
         if inference_only_mode and name in {"start_training", "train_from_make_data_job", "start_make_data", "start_batch_make_data", "start_make_data_folder"}:
