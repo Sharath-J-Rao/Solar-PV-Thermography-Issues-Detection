@@ -1,3 +1,86 @@
+# HelioRise 2.9.67.22 · Cycle 41
+
+Audit in progress on codex/solar-pv-2.9.67.22. Local 2.9.67.21 superseded GitHub 8198e6a. Sync commit 1ba6c92 preserved the repository README structure and GitHub-only checks. Corrections 1496543 and 8e91d57. [CI](https://github.com/Sharath-J-Rao/Solar-PV-Thermography-Issues-Detection/actions/runs/50568946645) and [security](https://github.com/Sharath-J-Rao/Solar-PV-Thermography-Issues-Detection/actions/runs/50568946692) passed.
+
+Windows Python 3.10 CPU suite passed 728 with 24 skipped, zero failed, 406 warnings. Rasterio emitted a Windows native diagnostic during initialization although raster checks and pytest finished successfully. Investigate that environment before deployment. Ruff and scoped mypy passed. Review displayed actual raster pixels in headless Chrome. High zoom and rapid site switching need separate verification.
+
+Two real surveys produced 58 valid polygons, 63 tiles and 105 overlapping OBB labels. Training preparation split 50/13 with no shared file hashes. This does not measure spatial independence or accuracy. Known crops from three mosaics registered with SIFT within 0.012 px forward and rounded to zero reverse error. Independent drone frames require separate confirmation.
+
+Local median timings on equal outputs were 884.4 to 2.526 ms for a 1024-square collar mask (five runs), 300.28 to 2.46 ms for 600 exact pairs (three runs, sequential lookup comparison). No GPU benchmark.
+
+Next inspect thermoai/plugins/raw_frame_registration.py and the Review tile lifecycle in thermoai/web/index.html. Verify camera-frame registration, manual edits, zoom and reload on matching surveys. CUDA training, real inference, external delivery and two clean whole-application passes remain pending. Automated checks do not establish line-by-line coverage.
+
+### HR-01 · Identity
+
+Old titles and versions differed across the app, API, scripts and README. Aligned visible branding with HelioRise. Kept package, executable, storage and endpoint identifiers compatible. Verified the served title and version.
+
+### HR-02 · UI config
+
+The server depended on an exact version string. Replace the contents of the runtime script by ID. A missing tag now raises an explicit error. Tested hosted and desktop flags.
+
+### HR-03 · FastAPI
+
+An optional Request union made FastAPI treat the MCP request as a body. Use injected Request. Verified startup, OpenAPI and GET status.
+
+### HR-04 · Pairing
+
+Batch selected the first JSON when stems differed. Make Data and batch now share one-to-one exact, normalized and matching numbered block rules. Skip ambiguities and ignore metadata JSON. Real pairs and collision fixtures passed.
+
+### HR-05 · GIS
+
+Use the transformed four-corner footprint for rotated rasters. Include both source paths and CRS in the cache key. Publish atomically and report filtering errors. Tested separate masters and rotation.
+
+### HR-06 · Feedback
+
+Reject an explicitly mismatched asset. Use native four-connected flood fill with a tested Python fallback. Fetch exclusion rows in groups of 250. Validate crop manifests and registration before reporting hard negatives. Count active rows in SQL.
+
+### HR-07 · Job state
+
+Keep comparison in progress through persistence. Limit pre-completion edits to the internal comparison phase. Return failed status for comparison or archive errors and avoid success email on failure. Direct batch failure tests passed. GPU worker path pending.
+
+### HR-08 · Editing
+
+Serialize backup, save and clear through the same reentrant lock. Concurrent backup regression passed on Windows.
+
+### HR-09 · Review
+
+Remove silent 25-page truncation, reject stalled cursors, avoid overlapping polls and add the minimum temperature difference filter. Node exercised long pagination, failure and threshold boundaries.
+
+### HR-10 · Advisor
+
+Track approved training, dataset and detection jobs. Deduplicate pending clicks, clean up subscriptions and restore failed VLM attachments. Enforce inference-only mode for batch dataset actions. Node exercised retry and watcher cleanup.
+
+### HR-11 · Thermal
+
+An identity transform on an unreferenced companion was interpreted as world coordinates. Use the aligned proportional path for this case. Synthetic 59 C hotspot recovered. Alignment still requires co-registered input.
+
+### HR-12 · VLM
+
+Center native detail on a padded patch grid instead of stretching axes independently. Verified pixels and corrected the three-panel fixture to 384 plus 24 header pixels.
+
+### HR-13 · Training
+
+Synthetic sites reused identical image bytes. Made fixtures distinct while retaining leakage checks. No change to 41 classes, protected masks or CUDA requirements.
+
+### HR-14 · Tests
+
+Removed obsolete pre-React tests and inline DOM assumptions. Consolidated release checks, kept mixed backend assertions and added executable UI checks. Symlink creation skips only on Windows error 1314.
+
+### HR-15 · Batch ZIP
+
+Generate both batch archives from active persisted rows after comparison. Reopened an archive with a missed issue and verified CSV, GeoJSON, KML and manifest counts.
+
+### HR-16 · Export
+
+Reuse projected geometry for KML. Fail on missing spatial records. Count omitted optional images and share CSV formula neutralization. Restored GitHub-only CSV coverage with an arithmetic fixture.
+
+### HR-17 · Distribution
+
+Corrected stale builder labels and remaining console messages. Verified versioned source ZIP with clean runtime preflight. Windows EXE build pending.
+
+### HR-18 · CI
+
+Enable CI and security checks on the test branch. Code commit 8e91d57 passed both, including Docker, Windows, Linux, static gates and pinned runtime contracts. No release tag or main merge.
 # SolarPV — Master implementation and acceptance register
 Baseline: main, v2.1.10.73. This is the single execution queue; historical reports and logs are evidence, not competing queues.
 ## Rules

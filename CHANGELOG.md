@@ -1,3 +1,7 @@
+## 2.9.67.22 · HelioRise
+
+Startup, batch pairing, review, temperature projection, feedback and output fixes. [Detailed engineering record](docs/HelioRise_changes_2.9.67.22.md).
+
 ## V2.9.67.21 — Sidebar VLM/Advisor Action & Attachment Fix, MCP Connector Status Contract, `mcp>=1.30.0` Security Floor & Full AI Advisor Polish
 
 - **Sidebar VLM `sentAttIds` Fix, Image Upload & Approval Cards (`thermoai/web/index.html`):** Fixed an unbound `sentAttIds` reference in `AiVlmSidebar.sendVlm()`, added file-picker + pasted-image attachment chips in the VLM sidebar composer, rendered **Approve** / **Decline** cards inside both `AI Advisor` and `VLM Review` sidebar modes (with automatic run reload on approved VLM edits), and wired `AiWorkspace.addFiles()` to upload image/GeoTIFF attachments via `/api/v1/train/ai/attachments`.
