@@ -6,7 +6,7 @@
   "excluded": [
     "FILE_MANIFEST.json"
   ],
-  "file_count": 793,
+  "file_count": 795,
   "files": [
     {
       "path": ".dockerignore",
@@ -92,6 +92,11 @@
       "path": "HOSTED_DEPLOYMENT.md",
       "bytes": 7055,
       "sha256": "64f36cb07eb6221de43fcd3ead993321bef7b0b16a8d1a5abf46fe7a638415ee"
+    },
+    {
+      "path": "HOTSPOT_MINING.md",
+      "bytes": 4052,
+      "sha256": "9c3fe8acf0bba7be4306aeea03e4c46472deb98a0bd695bab133a0b307ebb47c"
     },
     {
       "path": "Install_Advanced_Localization_Components.bat",
@@ -2494,6 +2499,11 @@
       "sha256": "749fd8166fec38a35a84191e811119492924a3c235a103b3ec4c7e25e6326da7"
     },
     {
+      "path": "tests/test_hotspot_mining.py",
+      "bytes": 5536,
+      "sha256": "d831290159ddd7082c67abc8f025b21fc3d0af993cab795cba86eeb1fa9cd5b6"
+    },
+    {
       "path": "tests/test_inference.py",
       "bytes": 14447,
       "sha256": "f4665e7e35eda72e5de29795f9bcbe0495ddf9d2dd75d34d4ee12e1bb1d31b5a"
@@ -2955,8 +2965,8 @@
     },
     {
       "path": "tests/test_v2_9_58_final_e2e_audit_batch_feedback_vlm_and_grayscale.py",
-      "bytes": 10213,
-      "sha256": "4e46ad8f20d7e9006ccb5bd88ac30a20749263453ca33edfb2564c9d1aac0b27"
+      "bytes": 10185,
+      "sha256": "75ac4b8a35500ff6e8cc872872b1247b1cd896d036df155fec673e0a03e61dec"
     },
     {
       "path": "tests/test_v2_9_59_helium_ui_mandet_isolation_feedback_jail_and_retention.py",
@@ -3485,8 +3495,8 @@
     },
     {
       "path": "thermoai/folder_supervision.py",
-      "bytes": 88465,
-      "sha256": "1d367ed98af55d7df7c708c84ecf05a4abc41b40f8c104e6ba9ea1a3247dbc6c"
+      "bytes": 91203,
+      "sha256": "98f19dda8095a80400cd2a0e1122c96019b34300741b571591dc448abe25939a"
     },
     {
       "path": "thermoai/geo.py",
@@ -3610,8 +3620,8 @@
     },
     {
       "path": "thermoai/negative_samples.py",
-      "bytes": 57993,
-      "sha256": "70d432af3b99c1f6ab7901369fbda694ac845005bd8f568de02df271f3bc4b93"
+      "bytes": 59868,
+      "sha256": "ec987b3c684f2096035bd5d9b91e45bddd57389e5eff7f4df5f100812c0b2782"
     },
     {
       "path": "thermoai/obb.py",
@@ -3870,8 +3880,8 @@
     },
     {
       "path": "thermoai/training.py",
-      "bytes": 156818,
-      "sha256": "deecd7da37f62afd17947b6bba071fa76998b0ebdc81dc797b765b94b0d2353b"
+      "bytes": 157961,
+      "sha256": "e2b235e2c04ffb7bf1c06c12c20a1f16cb73da50843128d149a378c9ce175d6f"
     },
     {
       "path": "thermoai/training_control.py",
@@ -3880,8 +3890,8 @@
     },
     {
       "path": "thermoai/training_job_runner.py",
-      "bytes": 124753,
-      "sha256": "27ce6f84b30a7e057fb0da4da398fc776e073c17e99e6a7baf56edd906aa5bda"
+      "bytes": 124951,
+      "sha256": "25173b8b046a49fcf5109356fc2592f9bbb4a1db8cb52c6aa8f86846be7bc463"
     },
     {
       "path": "thermoai/training_live_metrics.py",
@@ -3890,8 +3900,8 @@
     },
     {
       "path": "thermoai/training_models.py",
-      "bytes": 2572,
-      "sha256": "999dde0d937544c5ed9f62d3f3c6540312324bd89af9be564710d69d39d074f8"
+      "bytes": 2604,
+      "sha256": "a1eaad49f56466a40a62b9efb744f44bb53abd3efde8d72bf56cba6ffb8f636b"
     },
     {
       "path": "thermoai/training_performance.py",
@@ -3945,8 +3955,8 @@
     },
     {
       "path": "thermoai/web/index.html",
-      "bytes": 1588391,
-      "sha256": "e0574c36d32270446f3d0a951cee52f273e222e0b2e7c8ba19ce7e6f8a1846ab"
+      "bytes": 1589597,
+      "sha256": "759e6899d0c8d7de26ab789d218b4c8fe21fdf32174cc19fc2f2fcc93e3f24e7"
     },
     {
       "path": "thermoai/worker_control.py",
@@ -3970,9 +3980,9 @@
     },
     {
       "path": "thermoai/yolo26_obb.py",
-      "bytes": 65665,
-      "sha256": "5df0954454786aaeb6356f87f6f264bca1c06b6aa8af0239cfe781049d65c8bd"
+      "bytes": 66298,
+      "sha256": "13509ff1fd9a78e5355f7f9fe3b8acf97d1ab5a25e2471989d722cffa3455637"
     }
   ],
-  "revision": "field-fix-1"
+  "revision": "hotspot-mining-1"
 }

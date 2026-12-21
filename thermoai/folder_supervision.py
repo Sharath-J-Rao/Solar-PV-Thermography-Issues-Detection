@@ -21,6 +21,7 @@ def active_training_model_options(
     *,
     se_attention: bool = False,
     nwd_loss: bool = False,
+    hotspot_mining: bool = True,
     incomplete_label_ignore: bool = False,
     incomplete_label_warmup_epochs: int | None = None,
     freeze_bn_stats: bool = False,
@@ -35,6 +36,7 @@ def active_training_model_options(
     bound = {
         "se_attention": bool(se_attention),
         "nwd_loss": bool(nwd_loss),
+        "hotspot_mining": bool(hotspot_mining),
         "incomplete_label_ignore": bool(incomplete_label_ignore),
         "incomplete_label_warmup_epochs": (None if incomplete_label_warmup_epochs is None else max(0, int(incomplete_label_warmup_epochs))),
         "freeze_bn_stats": bool(freeze_bn_stats),
@@ -248,6 +250,31 @@ class _MaskAwareBCE:
         raw = F.binary_cross_entropy_with_logits(safe_pred, safe_target, reduction="none")
         if weight_scale is not None:
             raw = raw * weight_scale
+        # Rank on detached scores separately per image and head. Inference,
+        # validation and unknown classes never contribute mining gradients.
+        ref = getattr(self.criterion, "_model_ref", None)
+        model = ref() if callable(ref) else None
+        idx = getattr(model, "_hotspot_index", None)
+        absent = getattr(self.criterion, "_active_absent_classes", None)
+        if (idx is not None and 0 <= idx < prediction.shape[2] and model.training
+                and torch.is_grad_enabled() and prediction.requires_grad
+                and absent is not None and absent.shape == known.shape):
+            with torch.no_grad():
+                logits = prediction.detach()[..., idx]
+                eligible = absent[:, idx:idx+1].to(logits.device).bool() & active_bool[..., idx]
+                allowed = getattr(self.criterion, "_mining_allowed", None)
+                if allowed is not None:
+                    eligible = eligible & allowed.to(logits.device).bool().view(-1, 1)
+                eligible = eligible & (target_aligned[..., idx] == 0).all(dim=1, keepdim=True)
+                eligible = eligible & (target_aligned == 0).all(dim=2) & torch.isfinite(logits)
+                scores = logits.masked_fill(~eligible, -torch.inf)
+                top, positions = scores.topk(min(16, scores.shape[1]), dim=1, sorted=False)
+                chosen = torch.zeros_like(eligible).scatter_(1, positions, top.sigmoid() >= 0.25)
+                base = weight_scale[..., idx] if weight_scale is not None else torch.ones_like(logits)
+                extra = torch.minimum(base, (4.0 - base).clamp_min(0))
+                factor = torch.where(chosen, 1.0 + extra / base.clamp_min(1e-6), 1.0)
+                model._hotspot_mined = getattr(model, "_hotspot_mined", 0) + (chosen & (extra > 0)).sum()
+            raw[..., idx] = raw[..., idx] * factor
         return torch.where(active_bool, raw, zeros)
 
 
@@ -523,6 +550,7 @@ class FolderMaskedOBBLoss(v8OBBLoss):
             has_nonunit_neg = bool(getattr(live_model, "_batch_has_nonunit_neg", False))
         else:
             _, has_nonunit_neg = _validate_batch_supervision_on_cpu(batch)
+        self._mining_allowed = batch.get("mining_allowed")
         self._active_known_classes = (
             known if (known.device == self.device and known.dtype == torch.bool)
             else known.to(device=self.device, dtype=torch.bool, non_blocking=True)
@@ -552,6 +580,7 @@ class FolderMaskedOBBLoss(v8OBBLoss):
                     loss_items = torch.nan_to_num(loss_items.detach(), nan=0.0, posinf=0.0, neginf=0.0)
                 return loss_total, loss_items
         finally:
+            self._mining_allowed = None
             self._active_known_classes = None
             self._active_absent_classes = None
             self._active_negative_weights = None
@@ -829,7 +858,11 @@ class FolderMaskYOLODataset(YOLODataset):
         """Set the primary sample's group while its transforms request compatible partners."""
         self._current_group_id = self.labels[index].get("supervision_group")
         try:
-            return self.transforms(self.get_image_and_label(index))
+            sample = self.transforms(self.get_image_and_label(index))
+            # Unscoped legacy penalties may come from an incomplete issue file.
+            # Keep their original loss but never amplify them by online mining.
+            sample["mining_allowed"] = torch.tensor(self._current_group_id != "hard_negative_2x")
+            return sample
         finally:
             self._current_group_id = None
 
@@ -900,7 +933,7 @@ class FolderMaskYOLODataset(YOLODataset):
     @staticmethod
     def collate_fn(batch: list[dict]) -> dict:
         packed = YOLODataset.collate_fn(batch)
-        for mask_key in ("known_classes", "confirmed_absent_classes", "negative_bce_weight"):
+        for mask_key in ("known_classes", "confirmed_absent_classes", "negative_bce_weight", "mining_allowed"):
             masks = packed.get(mask_key)
             if masks is not None and not isinstance(masks, torch.Tensor):
                 packed[mask_key] = torch.stack(list(masks), dim=0)
@@ -1319,6 +1352,11 @@ class FolderMaskOBBTrainer(OBBTrainer):
             from .yolo26_obb import attach_se_attention_to_nn_model
             attach_se_attention_to_nn_model(model)
         model._nwd_loss_weight = 0.25 if opts.get("nwd_loss", False) else 0.0
+        names = self.data.get("names", {})
+        entries = names.items() if isinstance(names, dict) else enumerate(names)
+        model._hotspot_index = next(
+            (int(i) for i, name in entries if str(name).strip().casefold() == "hotspot"), None
+        ) if opts.get("hotspot_mining", False) else None
         model._incomplete_label_ignore = bool(opts.get("incomplete_label_ignore", False))
         model._freeze_bn_stats = bool(opts.get("freeze_bn_stats", False))
         model._one_cycle_lr = bool(opts.get("one_cycle_lr", False))
@@ -1327,6 +1365,7 @@ class FolderMaskOBBTrainer(OBBTrainer):
             model.yaml["heliorise_train_options"] = {
                 "se_attention": bool(se_enabled),
                 "nwd_loss": bool(opts.get("nwd_loss", False)),
+                "hotspot_mining": bool(opts.get("hotspot_mining", False)),
                 "incomplete_label_ignore": bool(opts.get("incomplete_label_ignore", False)),
                 "incomplete_label_warmup_epochs": opts.get("incomplete_label_warmup_epochs", None),
                 "freeze_bn_stats": bool(opts.get("freeze_bn_stats", False)),

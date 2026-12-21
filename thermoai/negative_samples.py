@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from .training import IMAGE_EXTENSIONS, EXCLUDED_DIRS
+from .training import IMAGE_EXTENSIONS, EXCLUDED_DIRS, validate_negative_scope
 
 NEGATIVE_SOURCE_EXTENSIONS = IMAGE_EXTENSIONS | {".btf", ".mbtiles"}
 
@@ -308,6 +308,7 @@ class NegativeSampleStore:
         hard_negative: bool = False,
         negative_weight: float | None = None,
         negative_class_indices: list[int] | None = None,
+        asset_path: str | None = None,
     ) -> dict[str, Any]:
         if category not in NEGATIVE_CATEGORIES:
             raise ValueError(f"Unsupported negative-sample category: {category}")
@@ -322,13 +323,14 @@ class NegativeSampleStore:
             raise ValueError(f"No supported images were found in: {folder}")
         clean_cls_indices: list[int] | None = None
         if negative_class_indices is not None:
-            clean_cls_indices = sorted({int(c) for c in negative_class_indices if not isinstance(c, bool) and int(c) >= 0})
-            if not clean_cls_indices:
-                clean_cls_indices = None
+            from .config import load_class_map
+            clean_cls_indices = validate_negative_scope(negative_class_indices, len(load_class_map().model_by_index))
         normalized = str(folder).casefold()
         sources = self._read()
         for item in sources:
             if str(item.get("path", "")).casefold() == normalized:
+                if asset_path:
+                    item["asset_path"] = asset_path
                 item["category"] = category
                 item["id"] = hashlib.sha256((normalized + "|" + category).encode("utf-8")).hexdigest()[:16]
                 item["image_count"] = image_count
@@ -351,6 +353,8 @@ class NegativeSampleStore:
             "added_utc": scanned_at, "image_count": image_count,
             "count_scanned_utc": scanned_at,
         }
+        if asset_path:
+            entry["asset_path"] = asset_path
         if hard_negative:
             entry["hard_negative"] = True
         if negative_weight is not None:
@@ -484,6 +488,8 @@ class NegativeSampleStore:
         """Return a deduplicated list of source image paths and their background category / class-scoped mask."""
         output: list[dict[str, Any]] = []
         seen: set[str] = set()
+        from .config import load_class_map
+        class_count = len(load_class_map().model_by_index)
         for item in self._read():
             folder = Path(str(item.get("path", ""))).expanduser()
             if not folder.is_dir():
@@ -491,18 +497,26 @@ class NegativeSampleStore:
             category = str(item.get("category", "other"))
             is_hard = bool(item.get("hard_negative")) or ("hard_negatives" in {p.casefold() for p in folder.parts})
             raw_cls_idx = item.get("negative_class_indices")
-            cls_idx_list = (
-                sorted({int(c) for c in raw_cls_idx if not isinstance(c, bool) and int(c) >= 0})
-                if isinstance(raw_cls_idx, list) and raw_cls_idx
-                else None
-            )
+            cls_idx_list = validate_negative_scope(raw_cls_idx, class_count)
+            if "reviewer_verified_fp" in folder.parts and not cls_idx_list:
+                logging.warning("Skipping legacy reviewer crops with no class scope. Re-review these examples in %s", folder)
+                continue
+            meta_path = folder.parent / "class_only_negative_manifest.json"
+            meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
+            allowed = {Path(p).name for p in meta.get("images", [])}
+            if meta and (not cls_idx_list or cls_idx_list != meta.get("negative_class_indices")):
+                raise ValueError(f"Conflicting negative class scope in {meta_path}")
             neg_w = item.get("negative_weight")
             for image_path in _iter_images(folder):
+                if meta and image_path.name not in allowed:
+                    continue
                 key = str(image_path).casefold()
                 if key in seen:
                     continue
                 seen.add(key)
                 rec_out: dict[str, Any] = {"path": str(image_path), "category": category, "source": str(folder)}
+                if item.get("asset_path") or meta.get("asset_path"):
+                    rec_out["asset_path"] = item.get("asset_path") or meta["asset_path"]
                 if is_hard:
                     rec_out["hard_negative"] = "1"
                 if cls_idx_list:
@@ -703,6 +717,15 @@ def sync_reviewer_hard_negative_crop(
     folder_slug = module_type_folder_name(eff_tech)
 
     pool_dir = Path(app_home) / "negative_samples" / "hard_negatives" / folder_slug / "reviewer_verified_fp"
+    from .config import load_class_map
+    idx = rec.get("model_index", rec.get("class_index"))
+    if type(idx) is not int or idx not in load_class_map().model_by_index:
+        return False
+    if not rec.get("asset_path"):
+        return False
+    source_path = str(Path(str(rec["asset_path"])).resolve())
+    source_key = hashlib.sha256(source_path.casefold().encode("utf-8")).hexdigest()[:16]
+    pool_dir = pool_dir / f"c{idx}_{source_key}"
     images_dir = pool_dir / "images"
     images_dir.mkdir(parents=True, exist_ok=True)
 
@@ -723,7 +746,8 @@ def sync_reviewer_hard_negative_crop(
             shutil.rmtree(tmp_stage, ignore_errors=True)
 
     neg_store = NegativeSampleStore(Path(app_home) / "negative_samples" / "negative_samples.json")
-    neg_store.add_folder(str(images_dir), "normal_pv")
+    neg_store.add_folder(str(images_dir), "normal_pv", hard_negative=True, negative_weight=2.0,
+                         negative_class_indices=[idx], asset_path=source_path)
     return True
 
 
@@ -1010,6 +1034,8 @@ def export_class_only_negative_tiles(
     for row in all_rows:
         c_idx = int(row.get("model_index", row.get("class_index", -1)))
         if c_idx in valid_set:
+            if row.get("review_status") in {"approved", "confirmed"} or row.get("manual"):
+                raise ValueError("Selected class has confirmed or manual detections. Reject individual false boxes instead.")
             matching_rows.append(row)
             rid = str(row.get("id") or "").strip()
             if rid:
@@ -1040,7 +1066,7 @@ def export_class_only_negative_tiles(
     cap_tiles = max(1, min(128, int(max_tiles or 32)))
     ranked_tile_indices = [idx for idx, _ in sorted(tile_hits.items(), key=lambda kv: (-kv[1], kv[0]))[:cap_tiles]]
     if not ranked_tile_indices:
-        ranked_tile_indices = [0]
+        raise ValueError("No selected false detections could be located on this image.")
 
     cls_sig = "_".join(str(c) for c in valid_indices)
     cls_hash = hashlib.sha256(f"{source.resolve()}|{cls_sig}".encode("utf-8")).hexdigest()[:10]
@@ -1086,7 +1112,7 @@ def export_class_only_negative_tiles(
         json.dumps(manifest_doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
 
-    neg_store = NegativeSampleStore(home / "negative_samples" / "sources.json")
+    neg_store = NegativeSampleStore(home / "negative_samples" / "negative_samples.json")
     reg_info = neg_store.add_folder(
         str(out_images),
         "other",

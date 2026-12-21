@@ -38,6 +38,7 @@ class TrainRequest(BaseModel):
     se_attention: bool = False
     nwd_loss: bool = False
     thermal_aug: bool = False
+    hotspot_mining: bool = True
     incomplete_label_ignore: bool = False
     incomplete_label_warmup_epochs: int | None = Field(default=None, ge=0, le=200)
     include_reviewed_missed_issues: bool = False

@@ -828,8 +828,8 @@ def execute_training_job(
                                 and _got_val_dir == _want_val_dir
                                 and bool(_mf_doc.get("include_grayscale_mirrors", False)) == bool(getattr(request, "include_grayscale_mirrors", False))
                                 and _mf_rev_included == bool(review_yamls)
-                                and int(_mf_doc.get("negative_images", 0) or 0) <= len(neg_images_now)
-                                and (bool(_mf_doc.get("negative_images", 0)) == bool(neg_images_now))
+                                # A count cannot detect a replaced crop, undo or changed class scope.
+                                and not neg_images_now and not _mf_doc.get("negative_images")
                             ):
                                 prepared = {
                                     "source_parent": str(Path(str(dataset_parent_value)).expanduser().resolve()),
@@ -1180,6 +1180,7 @@ def execute_training_job(
                 resumed_meta = {}
         eff_se = bool(getattr(request, "se_attention", False)) or bool(resumed_meta.get("se_attention", False))
         eff_nwd = bool(getattr(request, "nwd_loss", False)) or bool(resumed_meta.get("nwd_loss", False))
+        mine_hotspot = bool(getattr(request, "hotspot_mining", True))
         eff_inc = bool(getattr(request, "incomplete_label_ignore", False)) or bool(
             resumed_meta.get("incomplete_label_ignore", False)
         )
@@ -1218,6 +1219,7 @@ def execute_training_job(
             seed=configured_seed,
             se_attention=eff_se,
             nwd_loss=eff_nwd,
+            hotspot_mining=mine_hotspot,
             incomplete_label_ignore=eff_inc,
             incomplete_label_warmup_epochs=eff_warmup,
             freeze_bn_stats=eff_freeze_bn,
@@ -1344,6 +1346,7 @@ def execute_training_job(
             "technology_filter": str(getattr(request, "technology_filter", "all") or "all"),
             "se_attention": eff_se,
             "nwd_loss": eff_nwd,
+            "hotspot_mining": mine_hotspot,
             "incomplete_label_ignore": eff_inc,
             "incomplete_label_warmup_epochs": eff_warmup,
             "freeze_bn_stats": eff_freeze_bn,
@@ -1425,6 +1428,7 @@ def execute_training_job(
                     "workers_effective": int(effective_workers),
                     "se_attention": bool(eff_se),
                     "nwd_loss": bool(eff_nwd),
+                    "hotspot_mining": mine_hotspot,
                     "incomplete_label_ignore": bool(eff_inc),
                     "incomplete_label_warmup_epochs": (None if eff_warmup is None else int(eff_warmup)),
                     "freeze_bn_stats": bool(eff_freeze_bn),

@@ -21827,7 +21827,7 @@ function ReviewPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 	const detectedClassSummary = import_react.useMemo(() => {
 		const map = new Map();
 		for (const d of detections) {
-			const cid = Number(d.class_id);
+			const cid = Number(d.model_index ?? d.class_index ?? d.class_id);
 			if (!Number.isInteger(cid)) continue;
 			const prev = map.get(cid);
 			if (prev) {
@@ -21853,6 +21853,7 @@ function ReviewPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 			notify("Select at least one false class first.", "warn");
 			return;
 		}
+		if (!window.confirm("Confirm the selected classes are absent throughout this image. This marks whole tiles as negative for those classes. If genuine examples exist, cancel and reject individual false detections instead.")) return;
 		setClassNegBusy(true);
 		try {
 			const res = await post(`/api/v1/detect/${encodeURIComponent(activeJobId)}/class-only-negative-feedback`, {
@@ -27918,6 +27919,7 @@ function TrainSetupView({ isActiveTab = true, classes, notify, confirmAction, da
 	const [seAttention, setSeAttention] = usePersistedState("train.seAttention", false);
 	const [nwdLoss, setNwdLoss] = usePersistedState("train.nwdLoss", false);
 	const [thermalAug, setThermalAug] = usePersistedState("train.thermalAug", false);
+	const [hotspotMining, setHotspotMining] = usePersistedState("train.hotspotMining", true);
 	const [ignoreMask, setIgnoreMask] = usePersistedState("train.ignoreMask", false);
 	const [ignoreWarmupEpochs, setIgnoreWarmupEpochs] = usePersistedState("train.ignoreWarmupEpochs", "");
 	const [freezeBn, setFreezeBn] = usePersistedState("train.freezeBn", false);
@@ -28039,7 +28041,8 @@ function TrainSetupView({ isActiveTab = true, classes, notify, confirmAction, da
 		const [w, hPx] = tileProfile.split("x").map(Number);
 		setConsoleLog("Running Production Training Preflight & PyTorch Math Oracle…");
 		try {
-			const res = await post("/api/v1/train/preflight", { data_yaml: scanData?.data_yaml || void 0, dataset_parent: scanData?.data_yaml ? void 0 : datasetParent.trim(), validation_fraction: Number(valFraction), split_strategy: splitStrategy, validation_dataset_dir: valDatasetDir.trim() || void 0, technology_filter: techFilter, include_reviewed_missed_issues: includeMissed, include_grayscale_mirrors: includeGrayscale, sequential_class_finetuning: sequential, se_attention: seAttention, nwd_loss: nwdLoss, incomplete_label_ignore: ignoreMask, incomplete_label_warmup_epochs: (ignoreMask && ignoreWarmupEpochs.trim() !== "") ? Math.max(0, Number(ignoreWarmupEpochs)) : null, freeze_bn_stats: freezeBn, imgsz_w: w || 1024, imgsz_h: hPx || 1024 });
+			const res = await post("/api/v1/train/preflight", { data_yaml: scanData?.data_yaml || void 0, dataset_parent: scanData?.data_yaml ? void 0 : datasetParent.trim(), validation_fraction: Number(valFraction), split_strategy: splitStrategy, validation_dataset_dir: valDatasetDir.trim() || void 0, technology_filter: techFilter, include_reviewed_missed_issues: includeMissed, include_grayscale_mirrors: includeGrayscale, sequential_class_finetuning: sequential, se_attention: seAttention, nwd_loss: nwdLoss, hotspot_mining: hotspotMining,
+				incomplete_label_ignore: ignoreMask, incomplete_label_warmup_epochs: (ignoreMask && ignoreWarmupEpochs.trim() !== "") ? Math.max(0, Number(ignoreWarmupEpochs)) : null, freeze_bn_stats: freezeBn, imgsz_w: w || 1024, imgsz_h: hPx || 1024 });
 			setConsoleLog([`PREFLIGHT: ${res.overall_status} · Receipt: ${String(res.receipt_sha256 || "").slice(0, 16)}`, ...asArray(res?.gates).map((g) => `[${g.status}] ${g.gate}: ${toText(g.detail)}`)].join("\n"));
 			notify(`Training Preflight: ${res.overall_status}`, res.overall_status === "FAIL" ? "err" : "ok");
 		} catch (e) { notify(e?.message || "Preflight failed.", "err"); }
@@ -28136,6 +28139,7 @@ function TrainSetupView({ isActiveTab = true, classes, notify, confirmAction, da
 				se_attention: seAttention,
 				nwd_loss: nwdLoss,
 				thermal_aug: thermalAug,
+				hotspot_mining: hotspotMining,
 				incomplete_label_ignore: ignoreMask,
 				incomplete_label_warmup_epochs: (ignoreMask && ignoreWarmupEpochs.trim() !== "") ? Math.max(0, Number(ignoreWarmupEpochs)) : null,
 				freeze_bn_stats: freezeBn,
@@ -28243,6 +28247,12 @@ function TrainSetupView({ isActiveTab = true, classes, notify, confirmAction, da
 					`TP Feedback (1.0×): ${scanData.confirmed_positive_feedback_images ?? 0}`,
 					`Missed Feedback (2.0×): ${scanData.reviewed_missed_issue_images ?? 0}`,
 					`Hard Negatives (2.0× BCE): ${scanData.hard_negative_2x_samples_staged ?? 0}`,
+					hotspotMining && scanData.hotspot_mining_eligible_images != null
+						? (scanData.hotspot_mining_eligible_images > 0
+							? `Hotspot mining eligible · ${scanData.hotspot_mining_eligible_images} training images`
+							: "Hotspot mining idle · add verified clean PV images or reject false hotspots")
+						: null,
+					scanData.held_out_negatives_skipped > 0 ? `Held-out negatives skipped · ${scanData.held_out_negatives_skipped}` : null,
 					scanData.training_gsd?.median_m_per_px ? `Median GSD: ${(Number(scanData.training_gsd.median_m_per_px) * 100).toFixed(2)} cm/px` : null
 				].filter(Boolean).map((chip) => h("span", { key: chip, className: "rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] px-2.5 py-1 text-[var(--text-primary)]", children: chip }))
 			}),
@@ -28525,6 +28535,8 @@ function TrainSetupView({ isActiveTab = true, classes, notify, confirmAction, da
 											children: [
 												h(SwitchRow, { label: "Sequential per-class fine-tuning", checked: sequential, onChange: setSequential }),
 												h(SwitchRow, { label: "SE channel attention", checked: seAttention, onChange: setSeAttention }),
+												h(SwitchRow, { label: "Automatic hotspot hard-negative mining", checked: hotspotMining, onChange: setHotspotMining,
+													hint: "On verified hotspot-free training examples, boost up to 16 high-scoring anchors per head. Add clean PV samples or reject false detections first. Total weight is capped at 4×." }),
 												h(SwitchRow, { label: "NWD + ProbIoU loss", checked: nwdLoss, onChange: setNwdLoss }),
 												h(SwitchRow, { label: "Thermal-safe augmentation", checked: thermalAug, onChange: setThermalAug }),
 												h(SwitchRow, {

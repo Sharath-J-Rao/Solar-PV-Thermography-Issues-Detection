@@ -262,6 +262,7 @@ class YOLO26OBBConfig:
     device: str | int = "cpu"
     se_attention: bool = False
     nwd_loss: bool = False
+    hotspot_mining: bool = True
     incomplete_label_ignore: bool = False
     incomplete_label_warmup_epochs: int | None = None
     freeze_bn_stats: bool = False
@@ -666,6 +667,7 @@ class YOLO26OBBAdapter:
             cfg["heliorise_train_options"] = {
                 "se_attention": bool(self.config.se_attention),
                 "nwd_loss": bool(self.config.nwd_loss),
+                "hotspot_mining": self.config.hotspot_mining,
                 "incomplete_label_ignore": bool(self.config.incomplete_label_ignore),
                 "incomplete_label_warmup_epochs": (
                     None
@@ -1057,6 +1059,15 @@ class YOLO26OBBAdapter:
                     args_obj.val = bool(val_schedule_state["orig_val"])
 
         def publish_epoch_metrics(trainer: Any) -> None:
+            live = getattr(trainer, "model", None)
+            live = getattr(live, "module", live)
+            if getattr(live, "_hotspot_index", None) is not None:
+                import logging
+                count = int(getattr(live, "_hotspot_mined", 0))
+                live._hotspot_mined = 0
+                logging.getLogger(__name__).info(
+                    "Hotspot mining boosted %d background anchors across training heads this epoch", count
+                )
             _write_telemetry_snapshot(trainer, force=True)
 
         def publish_classwise_validation_metrics(cb_source: Any) -> None:
@@ -1167,6 +1178,7 @@ class YOLO26OBBAdapter:
                 active_training_model_options(
                     se_attention=self.config.se_attention,
                     nwd_loss=self.config.nwd_loss,
+                    hotspot_mining=self.config.hotspot_mining,
                     incomplete_label_ignore=self.config.incomplete_label_ignore,
                     incomplete_label_warmup_epochs=self.config.incomplete_label_warmup_epochs,
                     freeze_bn_stats=bool(getattr(self.config, "freeze_bn_stats", False)),

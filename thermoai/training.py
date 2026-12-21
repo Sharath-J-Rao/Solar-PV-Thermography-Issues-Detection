@@ -1091,6 +1091,17 @@ def _select_validation_source_folders(
     }
 
 
+def validate_negative_scope(indices: Any, class_count: int) -> list[int] | None:
+    """Only an omitted scope means all-class background. Never widen malformed feedback."""
+    if indices is None:
+        return None
+    if not isinstance(indices, list) or not indices or any(
+        type(i) is not int or not 0 <= i < class_count for i in indices
+    ):
+        raise TrainingDataError("Invalid negative_class_indices. Select valid model class indices.")
+    return sorted(set(indices))
+
+
 def _split_negative_records_by_source_folder(
     negative_records: list[dict[str, Any]],
     validation_fraction: float,
@@ -1347,6 +1358,7 @@ def prepare_virtual_dataset(
             sources, unique_source_images, validation_fraction, int(seed)
         )
 
+    held_out_assets: set[str] = set()
     for source_index, source in enumerate(sources):
         active_classes = list(source["folder_known_classes"])
         # Equal masks share an augmentation group; dissimilar masks never share Mosaic/MixUp sources.
@@ -1435,6 +1447,12 @@ def prepare_virtual_dataset(
             training = [] if source_index in validation_source_indices else images
             split_label = "validation" if validation else "train"
 
+        if validation and not training and negative_samples:
+            export = source["dataset_dir"] / "export_manifest.json"
+            if export.is_file():
+                doc = json.loads(export.read_text(encoding="utf-8"))
+                if doc.get("orthomosaic_path"):
+                    held_out_assets.add(_path_key(doc["orthomosaic_path"]))
         train_images.extend(training)
         if training and bool(source.get("reviewed_missed_issues", False)):
             train_images.extend(training)
@@ -1514,7 +1532,11 @@ def prepare_virtual_dataset(
 
     resolved_negative_candidates: list[tuple[dict[str, str], Path, int]] = []
     negative_candidate_sizes: set[int] = set()
+    holdout_skips = 0
     for sample in negative_samples or []:
+        if sample.get("asset_path") and _path_key(sample["asset_path"]) in held_out_assets:
+            holdout_skips += 1
+            continue
         if _negative_conflicts_technology(sample, technology_filter):
             continue
         try:
@@ -1571,16 +1593,13 @@ def prepare_virtual_dataset(
             duplicate_negative_images_skipped += 1
             continue
         negative_seen_hashes.add(digest)
-        raw_neg_cls = sample.get("negative_class_indices")
-        clean_neg_cls = (
-            sorted({int(c) for c in raw_neg_cls if not isinstance(c, bool) and 0 <= int(c) < len(canonical_names)})
-            if isinstance(raw_neg_cls, list) and raw_neg_cls
-            else None
-        )
+        clean_neg_cls = validate_negative_scope(sample.get("negative_class_indices"), len(canonical_names))
         negative_records.append({
             "source_path": source_image,
             "category": str(sample.get("category", "other")),
-            "hard_negative": bool(sample.get("hard_negative")),
+            "hard_negative": bool(sample.get("hard_negative")) or "hard_negatives" in {
+                p.casefold() for p in Path(str(sample.get("source", source_image.parent))).parts
+            },
             "negative_class_indices": clean_neg_cls,
             "negative_weight": float(sample.get("negative_weight")) if sample.get("negative_weight") is not None else None,
             "source": str(sample.get("source", source_image.parent)),
@@ -1627,40 +1646,35 @@ def prepare_virtual_dataset(
         negative_training: list[dict[str, Any]] = []
         negative_validation: list[dict[str, Any]] = []
         class_only_neg_weights: dict[str, float] = {}
+        # Reviewer feedback is supplemental training data. Split only ordinary background.
+        ordinary = []
+        for record in negative_records:
+            if record["hard_negative"] or record["negative_class_indices"]:
+                negative_training.append(record)
+            else:
+                ordinary.append(record)
         if split_strategy == "testing_dataset":
-            negative_training = list(negative_records)
-            negative_validation = []
-            for category in sorted({str(record["category"]) for record in negative_records}):
-                negative_category_splits[category] = {
-                    "train": sum(1 for record in negative_training if str(record["category"]) == category),
-                    "validation": 0,
-                }
-        elif split_strategy == "source_folder":
-            # Keep crops from the same registered negative source folder together.
-            negative_training, negative_validation, negative_split_warnings = _split_negative_records_by_source_folder(
-                negative_records, validation_fraction, int(seed)
+            negative_training.extend(ordinary)
+        elif split_strategy == "source_folder" and ordinary:
+            train_bg, negative_validation, negative_split_warnings = _split_negative_records_by_source_folder(
+                ordinary, validation_fraction, int(seed)
             )
-            for category in sorted({str(record["category"]) for record in negative_records}):
-                negative_category_splits[category] = {
-                    "train": sum(1 for record in negative_training if str(record["category"]) == category),
-                    "validation": sum(1 for record in negative_validation if str(record["category"]) == category),
-                }
+            negative_training.extend(train_bg)
         else:
-            # Preserve the existing category-stratified image-level split for curated negatives.
             negative_groups: dict[str, list[dict[str, Any]]] = {}
-            for record in negative_records:
+            for record in ordinary:
                 negative_groups.setdefault(record["category"], []).append(record)
             for category, category_records in sorted(negative_groups.items()):
                 category_seed = int(seed) + int(hashlib.sha256(category.encode("utf-8")).hexdigest()[:8], 16)
                 random.Random(category_seed).shuffle(category_records)
-                val_count = (min(len(category_records) - 1,
-                                 max(1, int(round(len(category_records) * validation_fraction))))
-                             if len(category_records) >= 2 else 0)
-                category_validation = category_records[:val_count]
-                category_training = category_records[val_count:]
-                negative_training.extend(category_training)
-                negative_validation.extend(category_validation)
-                negative_category_splits[category] = {"train": len(category_training), "validation": len(category_validation)}
+                val_count = min(len(category_records) - 1, max(1, int(round(len(category_records) * validation_fraction))))
+                negative_training.extend(category_records[val_count:])
+                negative_validation.extend(category_records[:val_count])
+        for category in sorted({r["category"] for r in negative_records}):
+            negative_category_splits[category] = {
+                "train": sum(r["category"] == category for r in negative_training),
+                "validation": sum(r["category"] == category for r in negative_validation),
+            }
         for split_items, split_paths in ((negative_training, negative_train_images),
                                          (negative_validation, negative_val_images)):
             for record in split_items:
@@ -1680,13 +1694,16 @@ def prepare_virtual_dataset(
                 scoped_cls = record.get("negative_class_indices")
                 if isinstance(scoped_cls, list) and scoped_cls:
                     scoped_gid = "class_only_neg_2x_" + "_".join(str(c) for c in scoped_cls)
+                    weight = max(0.1, min(4.0, float(record.get("negative_weight") or 2.0)))
+                    if weight != 2.0:
+                        scoped_gid += f"_w{weight}"
                     image_groups[_path_key(target_image)] = scoped_gid
                     if scoped_gid not in group_masks:
                         group_masks[scoped_gid] = list(scoped_cls)
                         group_absent_masks[scoped_gid] = list(scoped_cls)
                         group_labels[scoped_gid] = [canonical_names[c] for c in scoped_cls]
                         group_module_types[scoped_gid] = "all"
-                        class_only_neg_weights[scoped_gid] = max(0.1, min(10.0, float(record.get("negative_weight") or 2.0)))
+                        class_only_neg_weights[scoped_gid] = weight
                 else:
                     is_hard_neg_rec = bool(record.get("hard_negative")) or ("hard_negatives" in {p.casefold() for p in Path(str(record.get("source", ""))).parts})
                     image_groups[_path_key(target_image)] = "hard_negative_2x" if is_hard_neg_rec else "all_classes_negative"
@@ -1695,21 +1712,14 @@ def prepare_virtual_dataset(
         train_images.extend(negative_train_images)
         val_images.extend(negative_val_images)
 
-    # Explicitly registered negative samples are verified background for every configured class.
-    # Reviewer-excluded / GeoJSON-unmatched false positives receive a 2.0x negative BCE penalty weight.
+    if holdout_skips:
+        negative_split_warnings.append(f"Skipped {holdout_skips} negatives from held-out orthomosaics.")
     group_negative_weights: dict[str, float] = {}
+    scoped_count = sum(bool(r["negative_class_indices"]) for r in negative_records)
     hard_negative_count = sum(
-        1 for r in negative_records
-        if (not r.get("negative_class_indices")) and (
-            bool(r.get("hard_negative")) or ("hard_negatives" in {p.casefold() for p in Path(str(r.get("source", ""))).parts})
-        )
+        1 for r in negative_records if r["hard_negative"] and not r["negative_class_indices"]
     )
-    all_class_neg_count = sum(
-        1 for r in negative_records
-        if (not r.get("negative_class_indices")) and not (
-            bool(r.get("hard_negative")) or ("hard_negatives" in {p.casefold() for p in Path(str(r.get("source", ""))).parts})
-        )
-    )
+    all_class_neg_count = len(negative_records) - scoped_count - hard_negative_count
     if negative_records:
         if all_class_neg_count > 0:
             group_masks["all_classes_negative"] = list(range(len(canonical_names)))
@@ -1768,6 +1778,14 @@ def prepare_virtual_dataset(
             if ts in val_shas:
                 _hint = " (One file appears to be a grayscale mirror copy; select either the normal datasets or the 'gray scale' folder, not both.)" if ("gray" in str(tp).lower() or "gray" in str(val_shas[ts]).lower()) else ""
                 raise TrainingDataError(f"Train/validation SHA-256 duplicate content leakage detected: '{tp}' matches '{val_shas[ts]}'.{_hint}")
+    hotspot_groups = {
+        group for group, indices in group_absent_masks.items()
+        if group != "hard_negative_2x" and any(canonical_names[i] == "hotspot" for i in indices)
+    }
+    eligible_hotspot_images = sum(
+        source["train_images"] for source in source_summaries if source["supervision_group"] in hotspot_groups
+    ) + sum(image_groups[_path_key(p)] in hotspot_groups for p in negative_train_images)
+
     # Deterministically interleave/shuffle train_images before writing train.txt so multi-class tiles,
     # single-class reviewed feedback tiles, and negative-sample tiles mix evenly even when Rect=True disables DataLoader shuffle (TRN-03).
     rng.shuffle(train_images)
@@ -1793,7 +1811,7 @@ def prepare_virtual_dataset(
         "group_module_types": group_module_types,
         "image_groups": image_groups,
         "source_folders": source_group_records,
-        "negative_group": "all_classes_negative" if negative_records else None,
+        "negative_group": "all_classes_negative" if all_class_neg_count else None,
         "split_strategy": split_strategy,
         "source_folder_split": source_split_details if split_strategy == "source_folder" else None,
         "policy": (
@@ -1801,7 +1819,7 @@ def prepare_virtual_dataset(
             "dataset folder plus data.yaml known_absent_classes and module-technology exclusions. All images and tiles "
             "from a folder share that mask. Module technology is included in the augmentation group identity, so "
             "poly and thin-film sources never share Mosaic/MixUp/CutMix partners even when their masks match. "
-            "Registered Negative Samples activate every class. Unlisted classes remain unknown."
+            "Class-specific negatives activate only the selected classes. Unlisted classes remain unknown."
         ),
     }
     supervision_manifest_path.write_text(json.dumps(supervision_manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -1821,7 +1839,6 @@ def prepare_virtual_dataset(
         "positive_source_images_copied": False,
         "training_gsd": training_gsd,
         "negative_samples_staged_to_cache": len(negative_records),
-        "hard_negative_2x_samples_staged": hard_negative_count,
         "disk_space_preflight": {
             "path": disk_report.path, "free_bytes": disk_report.free_bytes,
             "estimated_required_bytes": disk_report.required_bytes,
@@ -1866,7 +1883,7 @@ def prepare_virtual_dataset(
             "group_count": len(group_masks),
             "source_folders": source_group_records,
             "unknown_classes_are_masked": True,
-            "registered_negative_samples_activate_all_classes": True,
+            "registered_negative_samples_activate_all_classes": scoped_count == 0,
         },
         "boundary_cleanup": {
             "rows_removed": sum(int(source.get("boundary_rows_removed", 0)) for source in sources),
@@ -1882,6 +1899,10 @@ def prepare_virtual_dataset(
         "negative_train_images": len(negative_train_images),
         "negative_val_images": len(negative_val_images),
         "negative_images": len(negative_records),
+        "hard_negative_2x_samples_staged": hard_negative_count + scoped_count,
+        "hotspot_mining_eligible_images": eligible_hotspot_images,
+        "class_scoped_negative_images": scoped_count,
+        "held_out_negatives_skipped": holdout_skips,
         "negative_category_splits": negative_category_splits if negative_records else {},
         "negative_duplicate_images_skipped": duplicate_negative_images_skipped,
         "negative_sources": [
@@ -1952,7 +1973,7 @@ def prepare_virtual_dataset(
             "group_count": len(group_masks),
             "source_folders": source_group_records,
             "unknown_classes_are_masked": True,
-            "registered_negative_samples_activate_all_classes": True,
+            "registered_negative_samples_activate_all_classes": scoped_count == 0,
         },
         "boundary_cleanup": {
             "rows_removed": sum(int(source.get("boundary_rows_removed", 0)) for source in sources),
@@ -1966,6 +1987,10 @@ def prepare_virtual_dataset(
         "positive_train_images": len(train_images) - len(negative_train_images),
         "positive_val_images": len(val_images) - len(negative_val_images),
         "negative_images": len(negative_records),
+        "hard_negative_2x_samples_staged": hard_negative_count + scoped_count,
+        "hotspot_mining_eligible_images": eligible_hotspot_images,
+        "class_scoped_negative_images": scoped_count,
+        "held_out_negatives_skipped": holdout_skips,
         "negative_category_splits": negative_category_splits if negative_records else {},
         "negative_train_images": len(negative_train_images),
         "negative_val_images": len(negative_val_images),
