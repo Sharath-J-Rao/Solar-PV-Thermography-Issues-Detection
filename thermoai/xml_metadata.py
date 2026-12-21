@@ -1,13 +1,12 @@
-"""Read raster and registration metadata without allowing DTDs or custom entities."""
+"""Parse raster and registration metadata with DTDs and entities forbidden."""
 from xml.etree import ElementTree
 
-
-class _MetadataBuilder(ElementTree.TreeBuilder):
-    def doctype(self, name, pubid, system):
-        raise ElementTree.ParseError("Document type declarations are not supported in metadata")
+from defusedxml.common import DefusedXmlException
+from defusedxml.ElementTree import fromstring
 
 
 def parse_metadata_xml(text: str) -> ElementTree.Element:
-    parser = ElementTree.XMLParser(target=_MetadataBuilder())
-    parser.feed(text)
-    return parser.close()
+    try:
+        return fromstring(text, forbid_dtd=True, forbid_entities=True, forbid_external=True)
+    except DefusedXmlException as exc:
+        raise ElementTree.ParseError("Unsupported XML metadata declaration") from exc

@@ -58,7 +58,8 @@ def _windows_available_memory_bytes() -> int | None:
     try:
         status = _MemoryStatusEx()
         status.dwLength = ctypes.sizeof(_MemoryStatusEx)
-        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+        windll = getattr(ctypes, "windll", None)
+        if windll is not None and windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
             avail_phys = int(status.ullAvailPhys)
             avail_page = int(status.ullAvailPageFile)
             return min(avail_phys, avail_page) if avail_page > 0 else avail_phys

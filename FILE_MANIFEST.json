@@ -2260,8 +2260,8 @@
     },
     {
       "path": "pyproject.toml",
-      "bytes": 3206,
-      "sha256": "b496b1c46b1c78c169974fe055f03ec133435604aa6805fcdbbcc43a6c540eb8"
+      "bytes": 3232,
+      "sha256": "5ed6a9da19017ff1a318064557a551602ec366adfd87785568d28f7763b55486"
     },
     {
       "path": "reference/README.md",
@@ -3830,8 +3830,8 @@
     },
     {
       "path": "thermoai/settings.py",
-      "bytes": 37141,
-      "sha256": "49fbcde458cd16ba906f467829aa3ad3aee73d32cfcc501ead0f6e2fda4b7acf"
+      "bytes": 37127,
+      "sha256": "8a21d6474a5210d9c958096b35d0f576d9239a45bb9ef5c31d545e5cfa2ce96f"
     },
     {
       "path": "thermoai/sharpness.py",
@@ -3895,8 +3895,8 @@
     },
     {
       "path": "thermoai/training_performance.py",
-      "bytes": 7978,
-      "sha256": "6cd3b82f25fe7066ae9d0f888ef255ee6cdf882a180340680aa54878a4fc9ff2"
+      "bytes": 7851,
+      "sha256": "33753114450469203c4adc4b25af8d8b8ba123c3835b3f98d98f159db6be1b03"
     },
     {
       "path": "thermoai/training_preflight.py",
@@ -3965,8 +3965,8 @@
     },
     {
       "path": "thermoai/xml_metadata.py",
-      "bytes": 482,
-      "sha256": "c40f60defe22bf273d3d5aaa0baec907732fc28c39709b7af8b11a72b2356edd"
+      "bytes": 497,
+      "sha256": "bb3ab8ce734d6c0905deeb77df977cffc9b040b42cb6363c7e2adc4498062550"
     },
     {
       "path": "thermoai/yolo26_obb.py",

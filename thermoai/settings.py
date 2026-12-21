@@ -294,7 +294,7 @@ for _profile, _base in (("ir_recovery", "ir_gpu_finetune"), ("ir_baseline", "ir_
         "TimeLimit": 1.75, "ValPeriod": 1, "Batch": 8, "Patience": 10,
         "Seed": 42, "Fraction": 1.0, "Rect": False, "Multi_Scale": False,
         "MixUp": 0.0, "CutMix": 0.0, "CopyPaste": 0.0, "Scale": 0.2,
-        "Mosaic": 0.0, "Close_Mosaic": 0, "HSV_V": 0.1,
+        "Mosaic": 0.0, "Close_Mosaic": 0,
     }
 
 
