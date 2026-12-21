@@ -290,7 +290,10 @@ def test_detection_summary_endpoint_returns_database_side_facets(tmp_path: Path)
     assert payload["excluded_count"] == 1
     assert payload["status_counts"] == {"confirmed": 1, "needs_review": 1}
     assert payload["class_counts"] == [
-        {"model_index": 0, "class_id": 100, "count": 2},
+        {"model_index": 0, "class_id": 100, "count": 2,
+         "confirmed_count": 1, "needs_review_count": 1, "rejected_count": 0,
+         "min_confidence": 0.9, "avg_confidence": 0.9, "max_confidence": 0.9,
+         "confidence_buckets": {"lt_15": 0, "15_25": 0, "25_50": 0, "ge_50": 2}},
     ]
     assert payload["asset_counts"][0]["asset_path"] == str(source_path)
     assert payload["asset_counts"][0]["count"] == 2

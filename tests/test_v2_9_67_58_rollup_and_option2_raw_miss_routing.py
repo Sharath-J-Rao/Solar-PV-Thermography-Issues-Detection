@@ -11,8 +11,8 @@ from thermoai.settings import FIELDS
 
 def test_cumulative_fixes_present() -> None:
     root = Path(__file__).resolve().parents[1]
-    assert FIELDS["DETECTION"]["TileBatchSize"]["default"] == 32
-    assert InferenceConfig().tile_batch_size == 32
+    assert FIELDS["DETECTION"]["TileBatchSize"]["default"] == 24
+    assert InferenceConfig().tile_batch_size == 24
     html = (root / "thermoai/web/index.html").read_text(encoding="utf-8")
     assert "setZoomItem" in html
     assert 'usePersistedState("det.batchSameClassOnly", true)' in html

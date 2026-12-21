@@ -585,7 +585,8 @@ class FolderMaskedE2ELoss(E2ELoss):
             return super().__call__(preds, batch)
         loss_o2m, items_o2m = self.one2many.loss(raw_preds["one2many"], batch)
         loss_o2o, items_o2o = self.one2one.loss(raw_preds["one2one"], batch)
-        self._telemetry_call_count += 1
+        self._telemetry_call_count = getattr(self, "_telemetry_call_count", 0) + 1
+        self._telemetry_sample_interval = getattr(self, "_telemetry_sample_interval", 25)
         base = self._base_model_ref() if callable(self._base_model_ref) else None
         should_sample = (
             self._telemetry_call_count == 1
@@ -593,8 +594,15 @@ class FolderMaskedE2ELoss(E2ELoss):
         )
         if base is not None and should_sample:
             try:
-                o2m_ok = bool(torch.isfinite(items_o2m).all().item()) if isinstance(items_o2m, torch.Tensor) else True
-                o2o_ok = bool(torch.isfinite(items_o2o).all().item()) if isinstance(items_o2o, torch.Tensor) else True
+                # Copy the sampled loss vectors once and check finiteness on the host.
+                # Avoid two extra device synchronizations for scalar status flags.
+                if isinstance(items_o2m, torch.Tensor) and isinstance(items_o2o, torch.Tensor):
+                    many, one = torch.stack((items_o2m.detach(), items_o2o.detach())).reshape(2, -1).tolist()
+                else:
+                    many = items_o2m.detach().flatten().tolist() if isinstance(items_o2m, torch.Tensor) else []
+                    one = items_o2o.detach().flatten().tolist() if isinstance(items_o2o, torch.Tensor) else []
+                o2m_ok = all(map(math.isfinite, many))
+                o2o_ok = all(map(math.isfinite, one))
                 if not o2m_ok:
                     self._o2m_nonfinite_count += 1
                 if not o2o_ok:
@@ -604,8 +612,8 @@ class FolderMaskedE2ELoss(E2ELoss):
                     "sample_interval": int(self._telemetry_sample_interval),
                     "o2m_weight": float(self.o2m),
                     "o2o_weight": float(self.o2o),
-                    "one2many": [float(x) for x in torch.nan_to_num(items_o2m.detach(), nan=0.0, posinf=0.0, neginf=0.0).tolist()] if isinstance(items_o2m, torch.Tensor) else [],
-                    "one2one": [float(x) for x in torch.nan_to_num(items_o2o.detach(), nan=0.0, posinf=0.0, neginf=0.0).tolist()] if isinstance(items_o2o, torch.Tensor) else [],
+                    "one2many": [v if math.isfinite(v) else 0.0 for v in many],
+                    "one2one": [v if math.isfinite(v) else 0.0 for v in one],
                     "one2many_nonfinite_batches": int(self._o2m_nonfinite_count),
                     "one2one_nonfinite_batches": int(self._o2o_nonfinite_count),
                 }
@@ -1463,7 +1471,7 @@ class FolderMaskOBBTrainer(OBBTrainer):
         )
 
     def preprocess_batch(self, batch):
-        if self._one_cycle_ctrl is not None and not self._one_cycle_resume_synced:
+        if getattr(self, "_one_cycle_ctrl", None) is not None and not self._one_cycle_resume_synced:
             self._one_cycle_resume_synced = True
             start_ep = max(0, int(getattr(self, "start_epoch", 0) or 0))
             if start_ep > 0 and self._one_cycle_ctrl.step_count == 0:
@@ -1618,7 +1626,7 @@ class FolderMaskOBBTrainer(OBBTrainer):
                 self.optimizer.step()
             if step_applied:
                 self._restore_inactive_rows(snapshots, self.optimizer)
-                if self._one_cycle_ctrl is not None:
+                if getattr(self, "_one_cycle_ctrl", None) is not None:
                     self._one_cycle_ctrl.step()
             self.optimizer.zero_grad(set_to_none=True)
             if has_ema and step_applied:

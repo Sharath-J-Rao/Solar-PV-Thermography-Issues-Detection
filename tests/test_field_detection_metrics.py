@@ -79,3 +79,35 @@ def test_mask_summary_survives_metrics_api(tmp_path):
                                 class_result=lambda i: (.5, .5, .5, .5), _last_val_mask_filter_summary=audit)
     write_classwise_metrics(validator, run_dir=tmp_path, epoch=3)
     assert _read_classwise_json_file(tmp_path / "classwise_metrics.json")["validation_mask"] == audit
+
+
+def test_batch_reuse_requires_matching_checkpoint_settings_and_raster(tmp_path):
+    from thermoai.routes.detection_actions import _batch_reuse_key
+    from thermoai.schemas import DetectRequest
+
+    asset = tmp_path / "image.tif"
+    asset.write_bytes(b"sample")
+
+    def key(digest="model-a", compare=True, **kwargs):
+        req = DetectRequest(asset_path=str(asset), **kwargs)
+        return _batch_reuse_key(digest, req, {"match_same_class_only": compare}, "taxonomy")
+
+    old = key()
+    assert old and old == key()
+    assert key(digest=None) is None
+    assert old != key(digest="model-b")
+    assert old != key(conf=.8)
+    assert old != key(compare=False)
+    assert old != key(model_classes=[1, 2])
+    assert key(model_classes=[1, 2]) == key(model_classes=[2, 1])
+    asset.write_bytes(b"replacement")
+    assert old != key()
+
+
+def test_metadata_parser():
+    from xml.etree.ElementTree import ParseError
+    from thermoai.xml_metadata import parse_metadata_xml
+
+    assert parse_metadata_xml("<root><x>12</x></root>").findtext("x") == "12"
+    with pytest.raises(ParseError):
+        parse_metadata_xml('<!DOCTYPE root><root/>')

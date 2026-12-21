@@ -70,9 +70,12 @@ def test_live_metrics_api_reads_the_current_run_while_status_is_running(tmp_path
     (run_dir / "results.csv").write_text(
         "epoch,train/box_loss,metrics/mAP50(B)\n1,1.2,0.4\n", encoding="utf-8"
     )
-    app.state.training_snapshot.update(
-        status="running", run_name="active-run", run_dir=str(run_dir), started_utc="2026-12-12T00:00:00Z"
-    )
+    # The live endpoint requires a persisted active job, not a stale memory snapshot.
+    store = app.state.store
+    project = store.ensure_default_project()
+    store.create_job("live-training", project["id"], None, "training", {})
+    store.update_job("live-training", status="running", phase="training",
+                     progress={"run_name": "active-run", "run_dir": str(run_dir)})
 
     response = TestClient(app).get("/api/v1/train/live-metrics")
 

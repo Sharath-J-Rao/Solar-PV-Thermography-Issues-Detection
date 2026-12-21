@@ -98,6 +98,12 @@ def test_train_propagates_nms_flag_for_head_parity(tmp_path: Path, monkeypatch) 
     adapter.train(data_yaml, epochs=2, batch=2)
     assert captured[-1]["nms"] is False
 
+    adapter._checkpoint_validated_with_nms = True
+    monkeypatch.delenv("SOLARPV_FORCE_NMS_FREE", raising=False)
+    adapter.train(data_yaml, epochs=2, batch=2)
+    assert captured[-1]["nms"] is True
+    adapter._checkpoint_validated_with_nms = None
+
     adapter.config = YOLO26OBBConfig(nms_free=False, imgsz=(640, 640))
     adapter.train(data_yaml, epochs=2, batch=2)
     assert captured[-1]["nms"] is True

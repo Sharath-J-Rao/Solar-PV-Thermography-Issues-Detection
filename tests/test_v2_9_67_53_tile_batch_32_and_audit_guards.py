@@ -7,9 +7,9 @@ from thermoai.inference import InferenceConfig
 from thermoai.settings import FIELDS
 
 
-def test_tile_batch_size_defaults_to_32() -> None:
-    assert FIELDS["DETECTION"]["TileBatchSize"]["default"] == 32
-    assert InferenceConfig().tile_batch_size == 32
+def test_tile_batch_size_defaults_to_24() -> None:
+    assert FIELDS["DETECTION"]["TileBatchSize"]["default"] == 24
+    assert InferenceConfig().tile_batch_size == 24
 
 
 def test_dtype_norm_and_512_strip_guards_present() -> None:

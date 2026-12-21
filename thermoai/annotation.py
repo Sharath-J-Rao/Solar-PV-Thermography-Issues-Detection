@@ -1057,6 +1057,8 @@ def remove_confirmed_positive_feedback_bulk(
         if r["issues_sha256"] and str(r["issues_sha256"]).strip()
     }
     scopes = [str(job_id), "asset_latest", *sorted(issue_scopes)]
+    # cp0054 writes job|scope|path|detection, earlier exporters used scope|path|detection.
+    scopes += [f"{job_id}|{scope}" for scope in scopes]
     ortho_cands: list[str] = []
     if asset_path and str(asset_path).strip():
         ortho_cands = list(dict.fromkeys([
@@ -1554,6 +1556,7 @@ def remove_confirmed_positive_feedback_for_detection(
             scopes = [str(job_id), "asset_latest"]
             if doc_issues:
                 scopes.append(f"issues_{doc_issues[:16]}")
+            scopes += [f"{job_id}|{scope}" for scope in scopes]
             # Check fast in-memory candidates first when asset_path was supplied
             matched_fast = False
             if asset_path:

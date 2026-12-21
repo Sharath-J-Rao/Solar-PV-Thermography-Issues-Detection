@@ -167,4 +167,5 @@ def test_label_inspector_bowtie_guard_and_retention_dedup_walker(tmp_path: Path)
     render_ui_html.cache_clear()
     html = render_ui_html()
     assert "self-intersecting polygon corners" in html
-    assert 'appVersion": "2.9.67.65"' in html
+    from thermoai import __version__
+    assert f'appVersion": "{__version__}"' in html

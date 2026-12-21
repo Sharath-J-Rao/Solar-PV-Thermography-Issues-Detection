@@ -25,6 +25,28 @@ from ..store import SQLiteStore, StoreError
 from ..schemas import ReviewDecisionRequest, DetectionEditRequest, ReviewedMissedIssueRequest, DetectionSaveAllRequest, ImportMissedGeoJSONRequest, CheckIssueInRawImagesRequest, BatchDetectDiscoverRequest, ClearAllDetectionsRequest, OpenManualWorkspaceRequest, AttachReflectanceMapRequest
 
 
+def _batch_reuse_key(model_digest, request, comparison, taxonomy):
+    """Never reuse a result from a different model, output selection or comparison."""
+    if not model_digest:
+        return None
+    data = request.model_dump()
+    if data.get("model_classes"):
+        data["model_classes"] = sorted(set(data["model_classes"]))
+    files = []
+    for field in ("asset_path", "reflectance_map_path"):
+        if data.get(field):
+            try:
+                stat = Path(data[field]).stat()
+            except OSError:
+                return None
+            files.append((field, stat.st_size, stat.st_mtime_ns))
+    payload = [
+        "field-v1", model_digest, taxonomy, files, data, comparison,
+        os.environ.get("SOLARPV_FORCE_NMS_FREE", ""),
+    ]
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+
+
 def _constrain_hosted_input_path(
     raw_value: str | None,
     *,
@@ -1825,6 +1847,51 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
                 allow_mixed=True,
             )
             norm_pair_tif = str(Path(str(pair["tif_path"])).expanduser().resolve(strict=False)).replace("\\", "/").casefold()
+            det_req = DetectRequest(
+                mode="orthomosaic_only",
+                module_type=site_mod,
+                asset_path=str(pair["tif_path"]),
+                reflectance_map_path=pair.get("reflectance_map_path") or None,
+                weights_path=str(wp_resolved),
+                conf=float(body.get("conf") if body.get("conf") is not None else 0.25),
+                iou=float(body.get("iou") if body.get("iou") is not None else 0.45),
+                class_agnostic_nms=bool(body.get("class_agnostic_nms", True)),
+                consolidate_technology_classes=bool(body.get("consolidate_technology_classes", True)),
+                filter_untrained_classes=bool(body.get("filter_untrained_classes", True)),
+                model_classes=body.get("model_classes"),
+                force_grayscale=bool(body.get("force_grayscale", False)),
+                thermal_contrast_method=str(body.get("thermal_contrast_method") or "none"),
+                thermal_contrast_tables_only=bool(body.get("thermal_contrast_tables_only", False)),
+                thermal_contrast_normalization=str(body.get("thermal_contrast_method") or "none") != "none",
+                tile_profile=body.get("tile_profile") or None,
+                overlap_pct=float(body["overlap_pct"]) if body.get("overlap_pct") not in (None, "") else None,
+                hybrid_missed_defect_pipeline=bool(body.get("hybrid_missed_defect_pipeline", False)),
+                pass2_conf_floor=float(body.get("pass2_conf_floor") or 0.12),
+                pass2_min_delta_t_c=float(body.get("pass2_min_delta_t_c") or 2.5),
+                hybrid_in_memory_loader=(
+                    bool(body["hybrid_in_memory_loader"]) if body.get("hybrid_in_memory_loader") is not None else None
+                ),
+                hybrid_max_ram_mb=(
+                    int(body["hybrid_max_ram_mb"]) if body.get("hybrid_max_ram_mb") not in (None, "") else None
+                ),
+                fast_batch_export=(
+                    bool(body["fast_batch_export"]) if body.get("fast_batch_export") is not None else None
+                ),
+            )
+            comparison = {
+                "auto_add_missed": bool(auto_add_missed and pair.get("geojson_path")),
+                "geojson_path": pair.get("geojson_path"),
+                "master_geojson": bool(pair.get("master_geojson")),
+                "geojson_crs": req_geojson_crs,
+                # HR-60-SAME-CLS: Default strict same-class GeoJSON comparison to True across batch queue submissions.
+                "match_same_class_only": bool(body.get("match_same_class_only", True)),
+                "include_layout_features": bool(body.get("include_layout_features", False)),
+                "review_geojson_only": bool(body.get("review_geojson_only", True)),
+                "reward_matched_positives": bool(body.get("reward_matched_positives", True)),
+                "penalize_unmatched_false_positives": bool(body.get("penalize_unmatched_false_positives", False)),
+                "exclude_hotspots_from_2x_weight": bool(body.get("exclude_hotspots_from_2x_weight", True)),
+            }
+            reuse_key = _batch_reuse_key(stored_model.get("sha256"), det_req, comparison, cmap.hash)
             cur_issues_sha: str | None = None
             matched_prior: dict[str, Any] | None = None
             if skip_completed_same_issues and norm_pair_tif in completed_by_asset:
@@ -1857,6 +1924,8 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
                     else hashlib.sha256(norm_pair_tif.encode("utf-8")).hexdigest()[:10]
                 )
                 for cand in completed_by_asset.get(norm_pair_tif) or []:
+                    if not reuse_key or cand.get("batch_reuse_key") != reuse_key:
+                        continue
                     cand_sha = str(cand.get("issues_sha256") or "").strip().lower()
                     cand_zip = str(cand.get("storage_name") or "")
                     if want_compare:
@@ -1885,37 +1954,6 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
                     "skipped_already_done": True,
                 })
                 continue
-            det_req = DetectRequest(
-                mode="orthomosaic_only",
-                module_type=site_mod,
-                asset_path=str(pair["tif_path"]),
-                reflectance_map_path=pair.get("reflectance_map_path") or None,
-                weights_path=str(wp_resolved),
-                conf=float(body.get("conf") if body.get("conf") is not None else 0.25),
-                iou=float(body.get("iou") if body.get("iou") is not None else 0.45),
-                class_agnostic_nms=bool(body.get("class_agnostic_nms", True)),
-                consolidate_technology_classes=bool(body.get("consolidate_technology_classes", True)),
-                filter_untrained_classes=bool(body.get("filter_untrained_classes", True)),
-                model_classes=body.get("model_classes"),
-                force_grayscale=bool(body.get("force_grayscale", False)),
-                thermal_contrast_method=str(body.get("thermal_contrast_method") or "none"),
-                thermal_contrast_tables_only=bool(body.get("thermal_contrast_tables_only", False)),
-                thermal_contrast_normalization=str(body.get("thermal_contrast_method") or "none") != "none",
-                tile_profile=body.get("tile_profile") or None,
-                overlap_pct=float(body["overlap_pct"]) if body.get("overlap_pct") not in (None, "") else None,
-                hybrid_missed_defect_pipeline=bool(body.get("hybrid_missed_defect_pipeline", False)),
-                pass2_conf_floor=float(body.get("pass2_conf_floor") or 0.12),
-                pass2_min_delta_t_c=float(body.get("pass2_min_delta_t_c") or 2.5),
-                hybrid_in_memory_loader=(
-                    bool(body["hybrid_in_memory_loader"]) if body.get("hybrid_in_memory_loader") is not None else None
-                ),
-                hybrid_max_ram_mb=(
-                    int(body["hybrid_max_ram_mb"]) if body.get("hybrid_max_ram_mb") not in (None, "") else None
-                ),
-                fast_batch_export=(
-                    bool(body["fast_batch_export"]) if body.get("fast_batch_export") is not None else None
-                ),
-            )
             # HR-63-BATCH-PERF: Avoid opening 100 GeoTIFF headers synchronously on the HTTP thread when training_gsd is unset.
             input_gsd = estimate_raster_gsd(det_req.asset_path) if (det_req.asset_path and training_gsd is not None) else None
             gsd_cmp = compare_gsd(input_gsd, training_gsd, threshold_factor=2.0)
@@ -1932,20 +1970,8 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
                 "batch_site_index": idx + 1,
                 "batch_total_sites": len(pairs),
                 "batch_site_label": pair.get("site_label") or pair.get("tif_name") or f"Site {idx + 1}",
-                "batch_geojson_compare": {
-                    "auto_add_missed": bool(auto_add_missed and pair.get("geojson_path")),
-                    "geojson_path": pair.get("geojson_path"),
-                    "master_geojson": bool(pair.get("master_geojson")),
-                    "issues_sha256": cur_issues_sha,
-                    "geojson_crs": req_geojson_crs,
-                    # HR-60-SAME-CLS: Default strict same-class GeoJSON comparison to True across batch queue submissions.
-                    "match_same_class_only": bool(body.get("match_same_class_only", True)),
-                    "include_layout_features": bool(body.get("include_layout_features", False)),
-                    "review_geojson_only": bool(body.get("review_geojson_only", True)),
-                    "reward_matched_positives": bool(body.get("reward_matched_positives", True)),
-                    "penalize_unmatched_false_positives": bool(body.get("penalize_unmatched_false_positives", False)),
-                    "exclude_hotspots_from_2x_weight": bool(body.get("exclude_hotspots_from_2x_weight", True)),
-                },
+                "batch_geojson_compare": {**comparison, "issues_sha256": cur_issues_sha},
+                "batch_reuse_key": reuse_key,
             }
             candidate_jid = uuid.uuid4().hex
             enq_jid, enq_rid, _dup = store.enqueue_hosted_inference_job(

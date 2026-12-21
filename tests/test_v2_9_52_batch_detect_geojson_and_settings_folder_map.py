@@ -146,6 +146,9 @@ def test_batch_folder_detect_and_compare_auto_adds_only_missed_geojson_issues(tm
     assert batch_res["status"] == "completed"
     assert batch_res["sites_processed"] == 2
     assert batch_res["total_model_detected"] == 2
+    for site in batch_res["sites"]:
+        score = site["compare_report"]["strict_detection_metrics"]
+        assert (score["tp"], score["fp"], score["fn"]) == (1, 0, 1)
     assert batch_res["total_matched_in_geojson"] == 2
     assert batch_res["total_missed_issues_added"] == 2
 

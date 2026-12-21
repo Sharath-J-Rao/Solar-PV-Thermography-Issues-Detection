@@ -137,8 +137,7 @@ def _prune_backups(backup_dir: Path) -> None:
         except OSError:
             continue
     candidates.sort(key=lambda item: item[0], reverse=True)
-    candidates = [item[1] for item in candidates]
-    for obsolete in candidates[MAX_RETAINED_BACKUPS:]:
+    for _, obsolete in candidates[MAX_RETAINED_BACKUPS:]:
         try:
             obsolete.unlink()
         except OSError:

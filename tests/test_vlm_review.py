@@ -207,7 +207,10 @@ def test_georeferenced_orthomosaic_vlm_crop_uses_source_image_pixel_geometry(tmp
     crop_bytes = base64.b64decode(data_uri.split(",", 1)[1], validate=True)
     import io
     with Image.open(io.BytesIO(crop_bytes)) as image:
-        assert image.size == (140, 112)
+        # Reported source bounds stay native, while the model input is padded
+        # symmetrically to a multiple of the 32-pixel Qwen patch size.
+        assert (bounds.width, bounds.height) == (140, 112)
+        assert image.size == (160, 128)
 
 
 def test_non_tiff_georeferenced_flag_does_not_reinterpret_pixel_geometry(tmp_path):

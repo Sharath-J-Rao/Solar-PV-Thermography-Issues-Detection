@@ -1053,23 +1053,6 @@ def _build_dataset_from_geojson_impl(
             completed_tiles = 0
             total_prepared = max(1, len(prepared_tiles))
             crs_value = info.crs_wkt or info.crs
-            main_thread_ident = threading.get_ident()
-            tls_reader = threading.local()
-            extra_reader_contexts: list[Any] = []
-            extra_reader_lock = threading.Lock()
-
-            def _get_thread_reader():
-                if threading.get_ident() == main_thread_ident:
-                    return read_window
-                fn = getattr(tls_reader, "fn", None)
-                if fn is None:
-                    ctx = _open_asset_window_reader(tif_path, info)
-                    fn, _vr = ctx.__enter__()
-                    tls_reader.fn = fn
-                    with extra_reader_lock:
-                        extra_reader_contexts.append(ctx)
-                return fn
-
             def _save_tile_png_fast(rgb_arr: Any, out_p: Path) -> None:
                 if _cv2_fast is not None:
                     bgr = _cv2_fast.cvtColor(rgb_arr, _cv2_fast.COLOR_RGB2BGR)
@@ -1079,7 +1062,7 @@ def _build_dataset_from_geojson_impl(
                         return
                 Image.fromarray(rgb_arr).save(out_p, format="PNG", compress_level=1)
 
-            def _write_single_tile(item: dict[str, Any]) -> dict[str, Any]:
+            def _write_single_tile(item: dict[str, Any], local_read=read_window) -> dict[str, Any]:
                 nonlocal completed_tiles
                 if cancel_check is not None:
                     cancel_check()
@@ -1090,7 +1073,6 @@ def _build_dataset_from_geojson_impl(
                         win.x_off : win.x_off + win.width,
                     ].copy()
                 else:
-                    local_read = _get_thread_reader()
                     raw, valid = local_read(win.x_off, win.y_off, win.width, win.height)
                     tile_rgb = _to_rgb_uint8(raw, valid, value_range=value_range, channel_first=(info.kind == "raster"))
                     if effective_contrast_method != "none":
@@ -1131,18 +1113,23 @@ def _build_dataset_from_geojson_impl(
                     "georeference": georef,
                 }
 
-            try:
-                if len(prepared_tiles) <= 1 or tile_workers <= 1:
-                    tile_records = [_write_single_tile(item) for item in prepared_tiles]
-                else:
-                    with ThreadPoolExecutor(max_workers=min(tile_workers, len(prepared_tiles))) as pool:
-                        tile_records = list(pool.map(_write_single_tile, prepared_tiles))
-            finally:
-                for extra_ctx in extra_reader_contexts:
-                    try:
-                        extra_ctx.__exit__(None, None, None)
-                    except Exception:
-                        logging.getLogger(__name__).debug("Non-fatal fallback at line 1169", exc_info=True)
+            if len(prepared_tiles) <= 1 or tile_workers <= 1:
+                tile_records = [_write_single_tile(item) for item in prepared_tiles]
+            else:
+                # Rasterio environments are thread-local. Each worker must leave its
+                # own context, even on cancellation or a failed tile write.
+                workers = min(tile_workers, len(prepared_tiles))
+
+                def write_partition(start):
+                    indices = range(start, len(prepared_tiles), workers)
+                    if normalized_orthomosaic_rgb is not None:
+                        return [(i, _write_single_tile(prepared_tiles[i])) for i in indices]
+                    with _open_asset_window_reader(tif_path, info) as (reader, _):
+                        return [(i, _write_single_tile(prepared_tiles[i], reader)) for i in indices]
+
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    ordered = [pair for part in pool.map(write_partition, range(workers)) for pair in part]
+                tile_records = [record for _, record in sorted(ordered)]
 
             for item in prepared_tiles:
                 saved_tiles += 1

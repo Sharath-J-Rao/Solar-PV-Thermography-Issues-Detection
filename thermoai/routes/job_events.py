@@ -45,15 +45,16 @@ def build_router(store: Any) -> APIRouter:
         job_id: str, request: Request,
         after_id: str | None = Query(default=None, max_length=128),
     ) -> StreamingResponse:
-        initial = await run_in_threadpool(store.get_job_status, job_id)
-        if initial is None:
-            raise HTTPException(status_code=404, detail="Job not found.")
         cursor = request.headers.get("last-event-id") or after_id
         if not cursor:
             try:
                 cursor = await run_in_threadpool(store.get_latest_job_event_id, job_id)
             except Exception as exc:
                 raise HTTPException(status_code=404, detail="Job not found.") from exc
+
+        initial = await run_in_threadpool(store.get_job_status, job_id)
+        if initial is None:
+            raise HTTPException(status_code=404, detail="Job not found.")
 
         async def event_stream():
             nonlocal cursor
@@ -79,7 +80,13 @@ def build_router(store: Any) -> APIRouter:
                         if event.get("status") in terminal:
                             return
                     current = await run_in_threadpool(store.get_job_status, job_id)
-                    if current is None or current.get("status") in terminal:
+                    if current is None:
+                        return
+                    if current.get("status") in terminal:
+                        # Completion can arrive between the event query and status read.
+                        latest = await run_in_threadpool(store.get_latest_job_event_id, job_id)
+                        if latest and latest != cursor:
+                            continue
                         return
                 except Exception:
                     await asyncio.sleep(1.0)

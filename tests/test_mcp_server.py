@@ -344,6 +344,7 @@ async def test_official_mcp_protocol_lists_and_calls_allowlisted_tools(tmp_path)
         tools = await session.list_tools()
         names = {tool.name for tool in tools.tools}
         assert names == {
+            "solarpv_get_mcp_policy", "solarpv_get_saved_workspace_status",
             "solarpv_health", "solarpv_list_projects", "solarpv_get_project_summary",
             "solarpv_get_accelerator_queue", "solarpv_head_object",
             "solarpv_list_datasets", "solarpv_list_jobs",

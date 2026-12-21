@@ -72,7 +72,7 @@ def estimate_raster_gsd(path: str | Path) -> dict[str, Any]:
             return estimate_gsd_from_transform(source.transform, source.crs, source.width, source.height)
     except Exception as exc:
         try:
-            from xml.etree import ElementTree as _ET
+            from .xml_metadata import parse_metadata_xml
             from PIL import Image as _Image
             target_p = Path(path).expanduser().resolve(strict=True)
             with _Image.open(target_p) as _im:
@@ -81,7 +81,7 @@ def estimate_raster_gsd(path: str | Path) -> dict[str, Any]:
             aff_6 = None
             aux_p = target_p.with_name(target_p.name + ".aux.xml")
             if not aux_p.is_symlink() and aux_p.is_file():
-                root_el = _ET.fromstring(aux_p.read_text(encoding="utf-8", errors="ignore"))
+                root_el = parse_metadata_xml(aux_p.read_text(encoding="utf-8", errors="ignore"))
                 crs_txt = (root_el.findtext("SRS") or "").strip() or None
                 gt_txt = (root_el.findtext("GeoTransform") or "").strip()
                 if gt_txt:

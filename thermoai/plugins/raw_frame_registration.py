@@ -17,8 +17,10 @@ import threading
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 from xml.etree import ElementTree as ET
+
+from ..xml_metadata import parse_metadata_xml
 
 import numpy as np
 
@@ -288,7 +290,7 @@ def _parse_xmp_gps_coord(raw_value: Any, ref_value: Any = None) -> float | None:
 def _xml_poses(path: Path, default_crs: str, override_crs: str | None) -> list[CameraPose]:
     """Read position references from Metashape-style camera XML or XMP sidecars."""
     try:
-        root = ET.fromstring(_read_text(path))
+        root = parse_metadata_xml(_read_text(path))
     except (ET.ParseError, OSError):
         return []
     root_attrs = {_norm(k): v for k, v in root.attrib.items()}
@@ -513,7 +515,7 @@ def _parse_xmp_packet_fields(xml_text: str) -> dict[str, str]:
         if end_idx > start_idx:
             xml_text = xml_text[start_idx:end_idx + len("</x:xmpmeta>")]
     try:
-        root = ET.fromstring(xml_text.strip())
+        root = parse_metadata_xml(xml_text.strip())
     except ET.ParseError:
         return flat
     for element in root.iter():

@@ -1,7 +1,7 @@
 """Three-mode Solar PV thermal inference pipeline (WP-07)."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from enum import Enum
@@ -996,7 +996,7 @@ def _fast_gdal_env(rasterio_mod: Any, *, cache_mb: int = 512, num_threads: str =
     """Suppress slow GDAL sibling-directory scans and keep GDAL threads safe inside ThreadPoolExecutors."""
     env_cls = getattr(rasterio_mod, "Env", None)
     if callable(env_cls):
-        with env_cls(GDAL_DISABLE_READDIR_ON_OPEN="TRUE", GDAL_CACHEMAX=int(cache_mb), GDAL_NUM_THREADS=str(num_threads)):
+        with env_cls(GDAL_DISABLE_READDIR_ON_OPEN="TRUE", GDAL_CACHEMAX=int(cache_mb) * 1024 * 1024, GDAL_NUM_THREADS=str(num_threads)):
             yield
     else:
         yield
@@ -1925,18 +1925,18 @@ class InferencePipeline:
                 return False
 
             reader_local = threading.local()
-            reader_contexts = []
-            reader_contexts_lock = threading.Lock()
+            def read_partition(chunk):
+                if preloaded_ram_rgb is None and not hasattr(reader_local, "reader"):
+                    context = (_open_asset_window_reader(asset, info) if self.multiband_profile is None
+                               else _open_asset_window_reader(asset, info, model_profile=self.multiband_profile))
+                    reader_local.reader = context.__enter__()
+                    reader_local.context = context
+                return _read_tile_chunk(chunk)
 
-            def initialize_reader() -> None:
-                """Open one independent dataset handle for each persistent pool thread."""
-                context = (_open_asset_window_reader(asset, info) if self.multiband_profile is None
-                           else _open_asset_window_reader(asset, info, model_profile=self.multiband_profile))
-                reader = context.__enter__()
-                reader_local.context = context
-                reader_local.reader = reader
-                with reader_contexts_lock:
-                    reader_contexts.append(context)
+            def close_reader():
+                context = getattr(reader_local, "context", None)
+                if context is not None:
+                    context.__exit__(None, None, None)
 
             from .thermal_contrast import apply_thermal_contrast_normalization, resolve_contrast_method
 
@@ -2067,9 +2067,16 @@ class InferencePipeline:
                 try:
                     offset = 0
                     reader_count = min(int(self.config.tile_reader_workers), 4)
-                    pool_init = None if preloaded_ram_rgb is not None else initialize_reader
-                    with ThreadPoolExecutor(max_workers=reader_count, thread_name_prefix="solar-tile-reader",
-                                            initializer=pool_init) as readers:
+                    # Keep one executor per handle so cleanup runs on the same
+                    # GDAL thread. ExitStack submits cleanup before each shutdown.
+                    with ExitStack() as stack:
+                        readers = []
+                        for index in range(reader_count):
+                            executor = stack.enter_context(ThreadPoolExecutor(
+                                max_workers=1, thread_name_prefix=f"solar-tile-reader-{index}",
+                            ))
+                            readers.append(executor)
+                            stack.callback(lambda pool=executor: pool.submit(close_reader).result())
                         while offset < len(windows) and not producer_stop.is_set():
                             batch_size = max(1, min(effective_batch_size, self._adaptive_tile_batch_size))
                             batch_windows = windows[offset:offset + batch_size]
@@ -2077,7 +2084,8 @@ class InferencePipeline:
                             # when the chunk results are merged for inference.
                             chunks = [batch_windows[index::reader_count] for index in range(reader_count)]
                             chunks = [chunk for chunk in chunks if chunk]
-                            chunk_results = list(readers.map(_read_tile_chunk, chunks))
+                            pending = [pool.submit(read_partition, chunk) for pool, chunk in zip(readers, chunks)]
+                            chunk_results = [future.result() for future in pending]
                             by_tile: dict[str, tuple[TileWindow, np.ndarray | None, str | None, bool]] = {}
                             for chunk_result in chunk_results:
                                 for result in chunk_result:
@@ -2106,14 +2114,6 @@ class InferencePipeline:
                     logging.exception("Orthomosaic tile producer failed for %s", asset)
                     publish(("producer_error", producer_exc))
                 finally:
-                    # ThreadPoolExecutor.__exit__ has joined every reader thread.
-                    # Close thread-owned GDAL handles only after no worker can still
-                    # be inside ds.read() or ds.dataset_mask(), even on exceptions.
-                    for context in reader_contexts:
-                        try:
-                            context.__exit__(None, None, None)
-                        except Exception:
-                            logging.debug("Could not close a tile reader cleanly", exc_info=True)
                     publish(producer_done)
             producer = threading.Thread(
                 target=produce_tile_batches, daemon=True,

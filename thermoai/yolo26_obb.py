@@ -247,7 +247,6 @@ def _resolve_or_download_pretrained_obb_weights(
         if resolved_pt.is_file() and resolved_pt.stat().st_size > 1024:
             return resolved_pt
     except Exception:
-        import logging
         logging.getLogger(__name__).debug("Pretrained OBB asset download skipped/unavailable for %s", variant, exc_info=True)
     return None
 
@@ -923,7 +922,8 @@ class YOLO26OBBAdapter:
             batch=batch,
             imgsz=list(self.config.imgsz),
             rect=self.config.rect,
-            nms=not bool(self.config.nms_free),
+            # Fine-tuning a legacy checkpoint should also validate its working head.
+            nms=self._effective_predict_nms(),
             seed=self.config.seed,
             device=self.config.device,
             project=str(project),

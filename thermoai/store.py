@@ -16,7 +16,7 @@ import errno
 import logging
 import threading
 from datetime import datetime, timedelta, timezone
-from typing import Iterator, Any
+from typing import Iterator, Any, Sequence
 
 
 SCHEMA_VERSION = 13
@@ -1472,6 +1472,7 @@ class SQLiteStore:
             by_asset.setdefault(norm_ap, []).append({
                 "job_id": jid,
                 "run_id": rid,
+                "batch_reuse_key": doc.get("batch_reuse_key") or cfg_doc.get("batch_reuse_key"),
                 "issues_sha256": iss_sha,
                 "has_geojson": has_geo,
                 "storage_name": storage_name,

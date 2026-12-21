@@ -19021,7 +19021,7 @@ function DetectPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 			import_jsx_runtime.jsx("summary", { className: "cursor-pointer", children: modelClasses.length
 				? "Model outputs limited to " + classes.filter(c => modelClasses.includes(c.id)).map(c => c.name).join(", ")
 				: "Model outputs · All eligible classes" }),
-			import_jsx_runtime.jsx("p", { className: "my-2", children: "Choose raw classes before technology mapping. Leave empty for all. A limited run can miss other defects. GeoJSON comparison still includes all eligible reference issues." }),
+			import_jsx_runtime.jsx("p", { className: "py-2", children: "Choose raw classes before technology mapping. Leave empty for all. A limited run can miss other defects. GeoJSON comparison still includes all eligible reference issues." }),
 			import_jsx_runtime.jsx("button", {type: "button", className: "text-cyan-400", onClick: () => setModelClasses([]), children: "Clear selection"}),
 			import_jsx_runtime.jsx("div", {className: "max-h-44 overflow-y-auto", children: classes.map(c =>
 				import_jsx_runtime.jsxs("label", {className: "flex gap-2 py-1", children: [
@@ -20299,7 +20299,7 @@ function DetectPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 										classPicker,
 										import_jsx_runtime.jsx(SwitchRow, {
 											label: "Skip already-completed orthomosaics (same issues)",
-											description: "Checks prior completed runs by orthomosaic + GeoJSON issues hash. Already-done sites are skipped; new orthos or changed issues run through detection. Untick to force re-running all sites.",
+											description: "Reuses matching weights, input files, settings and issues. Turn off to rerun every site.",
 											checked: batchSkipDone,
 											onChange: (v) => { setBatchSkipDone(v); saveLocal("det.batchSkipDone", v); }
 										}),
@@ -30767,7 +30767,7 @@ function TrainingParamsView({ notify, backendOnline }) {
 				children: h("div", {
 					className: "flex flex-wrap gap-2",
 					children: [
-						{ id: "ir_gpu_fast_2h", label: "IR · 24GB Fast (<2.5h · 60ep · B16)" },
+						{ id: "ir_gpu_fast_2h", label: "IR · 24GB Fast (60ep · B16)" },
 						{ id: "ir_gpu_fresh", label: "IR · GPU (Fresh Run 150ep)" },
 						{ id: "ir_gpu_finetune", label: "IR · GPU (Fine-Tune 25ep)" },
 						{ id: "ir_gpu", label: "IR · GPU (Classic)" },

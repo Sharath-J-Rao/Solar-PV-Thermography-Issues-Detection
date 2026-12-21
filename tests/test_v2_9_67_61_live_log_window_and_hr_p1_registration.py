@@ -155,7 +155,8 @@ def test_nodata_cutline_mask_prevents_perimeter_sift_starvation() -> None:
     assert float(np.linalg.norm(mapped - expected, axis=1).max()) < 1.2
 
 
-def test_structural_gradient_ncc_rejects_invertible_aliased_homography() -> None:
+def test_structural_gradient_ncc_rejects_invertible_aliased_homography(monkeypatch) -> None:
+    monkeypatch.setenv("SOLARPV_STRICT_GRADIENT_NCC", "1")
     mosaic = _synthetic_pv_array_mosaic(560, 560, seed=42)
     raw_crop = mosaic[80:280, 80:320].copy()
 

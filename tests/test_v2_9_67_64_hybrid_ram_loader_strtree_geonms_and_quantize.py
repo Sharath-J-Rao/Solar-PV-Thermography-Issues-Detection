@@ -35,7 +35,7 @@ from thermoai.yolo26_obb import YOLO26OBBAdapter, YOLO26OBBConfig
 
 def test_optional_settings_and_schema_toggles_wired() -> None:
     det_defs = settings_defaults()["DETECTION"]
-    assert det_defs["HybridInMemoryLoader"] is True
+    assert det_defs["HybridInMemoryLoader"] is False
     assert det_defs["HybridMaxRamMB"] == 2048
     assert det_defs["FastBatchLightweightZip"] is True
 

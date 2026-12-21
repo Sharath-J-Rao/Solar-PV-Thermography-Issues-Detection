@@ -65,7 +65,10 @@ def test_annotation_single_and_folder_exports_remap_labels_and_align_supervision
     cell_failure_idx = int(cmap.model_index_by_name["cell_failure"])
 
     img_p = tmp_path / "src_panel.png"
-    Image.new("RGB", (1024, 512), (90, 60, 40)).save(img_p)
+    # Distinct left and right tiles keep the train/validation leakage guard active.
+    image = Image.new("RGB", (1024, 512), (90, 60, 40))
+    image.paste((95, 65, 45), (512, 0, 1024, 512))
+    image.save(img_p)
 
     out_single = tmp_path / "single_out" / "poly"
     res_s = export_dataset(

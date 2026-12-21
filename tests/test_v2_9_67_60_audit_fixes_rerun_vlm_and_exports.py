@@ -91,10 +91,10 @@ def test_frontend_jsx_bindings_and_ortho_strip_wiring() -> None:
 
 def test_vram_aware_batch_scaling_tiers() -> None:
     gib = 1024 ** 3
-    assert resolve_vram_aware_batch_size(32, "cuda:0", total_vram_bytes=24 * gib) == 32
+    assert resolve_vram_aware_batch_size(32, "cuda:0", total_vram_bytes=24 * gib) == 24
     assert resolve_vram_aware_batch_size(32, "cuda:0", total_vram_bytes=12 * gib) == 16
     assert resolve_vram_aware_batch_size(32, "cuda:0", total_vram_bytes=8 * gib) == 8
-    assert resolve_vram_aware_batch_size(8, "cuda:0", total_vram_bytes=24 * gib) == 32
+    assert resolve_vram_aware_batch_size(8, "cuda:0", total_vram_bytes=24 * gib) == 24
     assert resolve_vram_aware_batch_size(8, "cuda:0", total_vram_bytes=16 * gib) == 16
     assert resolve_vram_aware_batch_size(8, "cuda:0", total_vram_bytes=6 * gib) == 8
     assert resolve_vram_aware_batch_size(12, "cuda:0", total_vram_bytes=24 * gib) == 12
