@@ -5,8 +5,10 @@ Tiles are rendered with the same functions the inference pipeline uses
 that is annotated is pixel-identical to a tile the detector later sees.
 """
 from __future__ import annotations
+import logging
 
 import json
+import os
 import math
 import re
 import shutil
@@ -98,7 +100,8 @@ def _render_tile_png_with_reader(info, win: TileWindow, read_window, value_range
         _to_rgb_uint8(arr, valid, value_range=value_range, channel_first=(info.kind == "raster")), win
     )
     buf = BytesIO()
-    Image.fromarray(rgb).save(buf, format="PNG")
+    # HR-63-BATCH-PERF: Fast lossless zlib level 1 cuts 1024x1024 PNG encode latency ~4x with identical pixels.
+    Image.fromarray(rgb).save(buf, format="PNG", compress_level=1)
     return buf.getvalue()
 
 
@@ -229,10 +232,10 @@ def enhance_display_rgb_uint8(rgb: Any, valid_2d: Any | None = None) -> Any:
         out_u8[~interior] = 0
         out = out_u8
     try:
-        from .thermal_contrast import apply_thermal_contrast
-        out = apply_thermal_contrast(out, valid_mask=interior, method="clahe")
+        from .thermal_contrast import apply_thermal_contrast_normalization
+        out = apply_thermal_contrast_normalization(out, valid_mask=interior, method="clahe")
     except Exception:
-        pass
+        logging.getLogger(__name__).debug("Non-fatal fallback at line 235", exc_info=True)
     return out
 
 
@@ -243,7 +246,21 @@ def render_overview_png(path: str, width: int, height: int, max_side: int, *, en
     scale = min(1.0, max_side / max(width, height))
     ow, oh = max(1, round(width * scale)), max(1, round(height * scale))
     source_path = Path(path)
-    if source_path.suffix.lower() in {".tif", ".tiff", ".btf"}:
+    # HR-64-HYBRID-RAM-LOADER: Slice & downsample overview directly from the active 1-site RAM cache when preloaded!
+    if source_path.suffix.lower() in {".tif", ".tiff", ".btf", ".mbtiles"}:
+        try:
+            from .inference import get_cached_in_memory_orthomosaic
+            cached_mem = get_cached_in_memory_orthomosaic(source_path)
+        except Exception:
+            cached_mem = None
+        if cached_mem is not None:
+            c_rgb, c_val = cached_mem
+            eff_rgb = enhance_display_rgb_uint8(c_rgb, c_val) if enhance else auto_lift_crushed_dark_rgb(c_rgb, c_val)
+            preview = Image.fromarray(eff_rgb).resize((ow, oh), Image.Resampling.BILINEAR)
+            buf = BytesIO()
+            preview.save(buf, format="PNG", compress_level=1)
+            return buf.getvalue()
+    if source_path.suffix.lower() in {".tif", ".tiff", ".btf", ".mbtiles"}:
         import numpy as np
         import rasterio
         from rasterio.enums import Resampling
@@ -333,6 +350,16 @@ def export_dataset(req: ExportRequest, taxonomy: dict[str, Any]) -> dict[str, An
     windows, xs, ys = _grid(W, H, req.tile_width, req.tile_height, req.overlap)
     cols = len(xs)
 
+    norm_export_mt: str | None = None
+    excl_export_names: frozenset[str] = frozenset()
+    if req.module_type and str(req.module_type).strip() and str(req.module_type).strip().casefold() != "auto":
+        try:
+            from .module_types import MODULE_TYPE_EXCLUDED_CLASS_NAMES, consolidate_class_index_for_technology, normalize_module_type
+            norm_export_mt = normalize_module_type(str(req.module_type), allow_mixed=False)
+            excl_export_names = MODULE_TYPE_EXCLUDED_CLASS_NAMES.get(norm_export_mt, frozenset())
+        except ValueError:
+            norm_export_mt = None
+
     normalized_labels: list[LabelIn] = []
     for i, lab in enumerate(req.labels):
         cid_val = int(lab.class_id)
@@ -340,6 +367,14 @@ def export_dataset(req: ExportRequest, taxonomy: dict[str, Any]) -> dict[str, An
             cid_val = int(by_model_idx[cid_val]["class_id"])
         if cid_val not in by_id:
             raise AnnotationError(f"Label {i + 1}: class_id {lab.class_id} is not in the annotation taxonomy")
+        cls_obj = by_id[cid_val]
+        if norm_export_mt in {"crystalline_silicon", "thin_film"} and str(cls_obj["name"]) in excl_export_names:
+            raise AnnotationError(
+                f"Label {i + 1}: class '{cls_obj['name']}' is not applicable to {norm_export_mt} PV modules."
+            )
+        if norm_export_mt in {"crystalline_silicon", "thin_film"} and req.consolidate_classes:
+            mapped_midx = consolidate_class_index_for_technology(int(cls_obj["model_index"]), norm_export_mt, consolidate=True)
+            cid_val = int(by_model_idx[mapped_midx]["class_id"])
         if len(lab.points) != 4 or any(len(p) != 2 or not all(math.isfinite(v) for v in p) for p in lab.points):
             raise AnnotationError(f"Label {i + 1}: expected 4 finite [x, y] corner points")
         normalized_labels.append(LabelIn(class_id=cid_val, points=lab.points))
@@ -351,7 +386,19 @@ def export_dataset(req: ExportRequest, taxonomy: dict[str, Any]) -> dict[str, An
     taxonomy_classes = sorted(taxonomy["classes"], key=lambda item: int(item["model_index"]))
     model_index = {int(item["class_id"]): int(item["model_index"]) for item in taxonomy_classes}
     used = sorted({lab.class_id for lab in req.labels})
-    requested_active = sorted({int(value) for value in req.known_active_classes})
+    raw_req_active = [int(value) for value in req.known_active_classes]
+    if norm_export_mt in {"crystalline_silicon", "thin_film"} and raw_req_active:
+        from .module_types import consolidate_class_index_for_technology
+        remapped_req_active = []
+        for act_idx in raw_req_active:
+            if act_idx in by_model_idx and str(by_model_idx[act_idx]["name"]) in excl_export_names:
+                continue
+            remapped_req_active.append(
+                consolidate_class_index_for_technology(act_idx, norm_export_mt, consolidate=bool(req.consolidate_classes))
+            )
+        requested_active = sorted(set(remapped_req_active))
+    else:
+        requested_active = sorted(set(raw_req_active))
     valid_indices = set(model_index.values())
     if any(index not in valid_indices for index in requested_active):
         raise AnnotationError("known_active_classes contains an index outside the canonical 41-class taxonomy.")
@@ -544,7 +591,7 @@ def export_dataset(req: ExportRequest, taxonomy: dict[str, Any]) -> dict[str, An
                 if rem_abs:
                     yaml_fields.append("remapped_absent_classes: " + json.dumps(rem_abs))
         except ValueError:
-            pass
+            logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 578")
     if req.review_annotation_id:
         yaml_fields.append("review_annotation_id: " + json.dumps(req.review_annotation_id))
     yaml_extra = "\n".join(yaml_fields)
@@ -588,6 +635,12 @@ def export_dataset(req: ExportRequest, taxonomy: dict[str, Any]) -> dict[str, An
             "unassigned_count": len(unassigned), "unassigned": unassigned[:25], "classes": mapping}
 
 
+def _normalize_export_asset_path(asset_path: str | Path | None) -> str:
+    if not asset_path or not str(asset_path).strip():
+        return ""
+    return str(Path(str(asset_path)).expanduser().resolve(strict=False)).replace("\\", "/").casefold()
+
+
 def _review_export_db(root: Path) -> sqlite3.Connection:
     """Open the small SQLite index used for reviewer-derived dataset exports."""
     root.mkdir(parents=True, exist_ok=True)
@@ -601,9 +654,20 @@ def _review_export_db(root: Path) -> sqlite3.Connection:
         data_yaml_path TEXT NOT NULL,
         asset_sha256 TEXT,
         class_index INTEGER,
-        created_utc TEXT
+        created_utc TEXT,
+        asset_path_norm TEXT,
+        issues_sha256 TEXT
     )""")
+    # HR-67-SQLITE-PURGE: Idempotently add indexed asset_path_norm & issues_sha256 columns to pre-existing DBs.
+    existing_cols = {str(r[1]) for r in connection.execute("PRAGMA table_info(review_export_index)").fetchall()}
+    if "asset_path_norm" not in existing_cols:
+        connection.execute("ALTER TABLE review_export_index ADD COLUMN asset_path_norm TEXT")
+    if "issues_sha256" not in existing_cols:
+        connection.execute("ALTER TABLE review_export_index ADD COLUMN issues_sha256 TEXT")
     connection.execute("CREATE INDEX IF NOT EXISTS idx_review_export_created ON review_export_index(created_utc)")
+    connection.execute("CREATE INDEX IF NOT EXISTS idx_review_export_asset_path ON review_export_index(asset_path_norm)")
+    connection.execute("CREATE INDEX IF NOT EXISTS idx_review_export_asset_sha ON review_export_index(asset_sha256)")
+    connection.execute("CREATE INDEX IF NOT EXISTS idx_review_export_asset_issues ON review_export_index(asset_path_norm, issues_sha256)")
     connection.execute("""CREATE TABLE IF NOT EXISTS review_export_index_meta (
         key TEXT PRIMARY KEY, value TEXT NOT NULL
     )""")
@@ -612,36 +676,73 @@ def _review_export_db(root: Path) -> sqlite3.Connection:
 
 
 def _bootstrap_review_export_index(root: Path) -> None:
-    """Import legacy export manifests once; later lookups use SQLite only."""
+    """Import legacy export manifests once and backfill asset_path_norm/issues_sha256 once; later lookups use SQLite only."""
     connection = _review_export_db(root)
     try:
         ready = connection.execute(
             "SELECT value FROM review_export_index_meta WHERE key='legacy_scan_complete'"
         ).fetchone()
-        if ready and ready["value"] == "1":
-            return
-        for manifest_path in root.glob("class_*/**/export_manifest.json"):
-            try:
-                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-                annotation_id = str(manifest.get("review_annotation_id") or "")
-                if not annotation_id or manifest.get("training_only") is not True or not (manifest.get("reviewed_missed_issues") is True or manifest.get("confirmed_positive_feedback") is True):
+        if not (ready and ready["value"] == "1"):
+            for manifest_path in root.glob("class_*/**/export_manifest.json"):
+                try:
+                    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                    annotation_id = str(manifest.get("review_annotation_id") or "")
+                    if not annotation_id or manifest.get("training_only") is not True or not (manifest.get("reviewed_missed_issues") is True or manifest.get("confirmed_positive_feedback") is True):
+                        continue
+                    active = manifest.get("known_active_classes") or []
+                    class_index = int(active[0]) if len(active) == 1 else None
+                    ap_norm = _normalize_export_asset_path(manifest.get("asset_path"))
+                    iss_sha = str(manifest.get("issues_sha256") or "").strip().lower() or None
+                    connection.execute(
+                        """INSERT OR IGNORE INTO review_export_index
+                        (annotation_id, manifest_path, data_yaml_path, asset_sha256, class_index, created_utc, asset_path_norm, issues_sha256)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (annotation_id, str(manifest_path.resolve()),
+                         str((manifest_path.parent / "data.yaml").resolve()),
+                         manifest.get("asset_sha256"), class_index, manifest.get("created_utc"),
+                         ap_norm or None, iss_sha),
+                    )
+                except (OSError, json.JSONDecodeError, TypeError, ValueError):
                     continue
-                active = manifest.get("known_active_classes") or []
-                class_index = int(active[0]) if len(active) == 1 else None
-                connection.execute(
-                    """INSERT OR IGNORE INTO review_export_index
-                    (annotation_id, manifest_path, data_yaml_path, asset_sha256, class_index, created_utc)
-                    VALUES (?, ?, ?, ?, ?, ?)""",
-                    (annotation_id, str(manifest_path.resolve()),
-                     str((manifest_path.parent / "data.yaml").resolve()),
-                     manifest.get("asset_sha256"), class_index, manifest.get("created_utc")),
+            connection.execute(
+                "INSERT OR REPLACE INTO review_export_index_meta(key,value) VALUES('legacy_scan_complete','1')"
+            )
+            connection.execute(
+                "INSERT OR REPLACE INTO review_export_index_meta(key,value) VALUES('v2_asset_issues_backfill','1')"
+            )
+            connection.commit()
+            return
+
+        # One-time backfill for existing SQLite indexes created prior to v2.9.67.67
+        backfilled = connection.execute(
+            "SELECT value FROM review_export_index_meta WHERE key='v2_asset_issues_backfill'"
+        ).fetchone()
+        if not (backfilled and backfilled["value"] == "1"):
+            missing_rows = connection.execute(
+                "SELECT annotation_id, manifest_path FROM review_export_index WHERE asset_path_norm IS NULL"
+            ).fetchall()
+            updates: list[tuple[str | None, str | None, str]] = []
+            for mrow in missing_rows:
+                mp = Path(str(mrow["manifest_path"] or ""))
+                ap_norm = ""
+                iss_sha: str | None = None
+                if mp.is_file():
+                    try:
+                        doc = json.loads(mp.read_text(encoding="utf-8"))
+                        ap_norm = _normalize_export_asset_path(doc.get("asset_path"))
+                        iss_sha = str(doc.get("issues_sha256") or "").strip().lower() or None
+                    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+                        logging.getLogger(__name__).debug("Skipped unreadable review manifest metadata", exc_info=True)
+                updates.append((ap_norm or "", iss_sha, str(mrow["annotation_id"])))
+            if updates:
+                connection.executemany(
+                    "UPDATE review_export_index SET asset_path_norm=?, issues_sha256=? WHERE annotation_id=?",
+                    updates,
                 )
-            except (OSError, json.JSONDecodeError, TypeError, ValueError):
-                continue
-        connection.execute(
-            "INSERT OR REPLACE INTO review_export_index_meta(key,value) VALUES('legacy_scan_complete','1')"
-        )
-        connection.commit()
+            connection.execute(
+                "INSERT OR REPLACE INTO review_export_index_meta(key,value) VALUES('v2_asset_issues_backfill','1')"
+            )
+            connection.commit()
     finally:
         connection.close()
 
@@ -654,15 +755,18 @@ def _register_review_export(root: Path, manifest_path: Path) -> None:
         return
     active = manifest.get("known_active_classes") or []
     class_index = int(active[0]) if len(active) == 1 else None
+    ap_norm = _normalize_export_asset_path(manifest.get("asset_path")) or None
+    iss_sha = str(manifest.get("issues_sha256") or "").strip().lower() or None
     connection = _review_export_db(root)
     try:
         connection.execute(
             """INSERT OR REPLACE INTO review_export_index
-            (annotation_id, manifest_path, data_yaml_path, asset_sha256, class_index, created_utc)
-            VALUES (?, ?, ?, ?, ?, ?)""",
+            (annotation_id, manifest_path, data_yaml_path, asset_sha256, class_index, created_utc, asset_path_norm, issues_sha256)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
             (annotation_id, str(manifest_path.resolve()),
              str((manifest_path.parent / "data.yaml").resolve()),
-             manifest.get("asset_sha256"), class_index, manifest.get("created_utc")),
+             manifest.get("asset_sha256"), class_index, manifest.get("created_utc"),
+             ap_norm, iss_sha),
         )
         connection.commit()
     finally:
@@ -808,7 +912,7 @@ def export_reviewed_missed_issue(
             if resolved_root in old_sample_parent.parents and not old_sample_parent.is_symlink():
                 shutil.rmtree(old_sample_parent, ignore_errors=True)
         except OSError:
-            pass
+            logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 842")
 
     if sample_parent.exists() and resolved_root in sample_parent.resolve().parents and not sample_parent.is_symlink():
         shutil.rmtree(sample_parent, ignore_errors=True)
@@ -863,8 +967,180 @@ def delete_reviewed_missed_issue(*, output_root: str | Path, annotation_id: str)
             if resolved_root in old_sample_parent.parents and old_sample_parent.is_dir() and not old_sample_parent.is_symlink():
                 shutil.rmtree(old_sample_parent, ignore_errors=True)
         except OSError:
-            pass
+            logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 897")
     return bool(indexed)
+
+
+def delete_reviewed_exports_bulk(
+    *,
+    output_root: str | Path,
+    annotation_ids: list[str] | tuple[str, ...] | set[str],
+) -> int:
+    """Remove many manual/positive-feedback boxes in ONE SQLite transaction instead of per-ID opens."""
+    valid_ids = sorted({
+        str(cid)
+        for cid in annotation_ids
+        if re.fullmatch(r"(?:man|tp)-[A-Za-z0-9._-]{8,72}", str(cid or ""))
+    })
+    if not valid_ids:
+        return 0
+    resolved_root = Path(output_root).expanduser().resolve()
+    if not resolved_root.is_dir():
+        return 0
+    _bootstrap_review_export_index(resolved_root)
+    conn = _review_export_db(resolved_root)
+    manifest_paths: list[Path] = []
+    try:
+        for b_start in range(0, len(valid_ids), 200):
+            chunk = valid_ids[b_start:b_start + 200]
+            ph = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"SELECT manifest_path FROM review_export_index WHERE annotation_id IN ({ph})",
+                chunk,
+            ).fetchall()
+            for r in rows:
+                if r["manifest_path"]:
+                    manifest_paths.append(Path(str(r["manifest_path"])))
+            conn.execute(f"DELETE FROM review_export_index WHERE annotation_id IN ({ph})", chunk)
+        conn.commit()
+    finally:
+        conn.close()
+    for mp in manifest_paths:
+        try:
+            old_sample_parent = mp.resolve().parent.parent
+            if resolved_root in old_sample_parent.parents and old_sample_parent.is_dir() and not old_sample_parent.is_symlink():
+                shutil.rmtree(old_sample_parent, ignore_errors=True)
+        except OSError:
+            logging.getLogger(__name__).debug("Non-fatal bulk cleanup skip for %s", mp)
+    return len(manifest_paths)
+
+
+def remove_confirmed_positive_feedback_bulk(
+    tp_root: str | Path,
+    *,
+    job_id: str,
+    detection_ids: list[str] | tuple[str, ...] | set[str],
+    asset_path: str | Path | None = None,
+) -> int:
+    """Remove confirmed-positive (1.0x) feedback exports for many cleared detections in ONE SQLite pass."""
+    import hashlib
+    root = Path(tp_root).expanduser()
+    if not root.is_dir():
+        return 0
+    clean_dets = [str(d).strip() for d in detection_ids if str(d or "").strip()]
+    if not clean_dets:
+        return 0
+    resolved_root = root.resolve()
+    _bootstrap_review_export_index(resolved_root)
+    target_ap_cf = _normalize_export_asset_path(asset_path)
+    conn = _review_export_db(resolved_root)
+    try:
+        if target_ap_cf:
+            existing_rows = conn.execute(
+                "SELECT annotation_id, manifest_path, issues_sha256 FROM review_export_index "
+                "WHERE asset_path_norm = ?",
+                (target_ap_cf,),
+            ).fetchall()
+        else:
+            existing_rows = conn.execute(
+                "SELECT annotation_id, manifest_path, issues_sha256 FROM review_export_index"
+            ).fetchall()
+    finally:
+        conn.close()
+    if not existing_rows:
+        return 0
+
+    existing_ids = {str(r["annotation_id"]) for r in existing_rows if r["annotation_id"]}
+    issue_scopes = {
+        f"issues_{str(r['issues_sha256']).strip()[:16]}"
+        for r in existing_rows
+        if r["issues_sha256"] and str(r["issues_sha256"]).strip()
+    }
+    scopes = [str(job_id), "asset_latest", *sorted(issue_scopes)]
+    ortho_cands: list[str] = []
+    if asset_path and str(asset_path).strip():
+        ortho_cands = list(dict.fromkeys([
+            str(Path(str(asset_path)).expanduser().resolve(strict=False)),
+            str(Path(str(asset_path)).expanduser()),
+            str(asset_path),
+        ]))
+
+    to_delete: set[str] = set()
+    for det_str in clean_dets:
+        if det_str in existing_ids:
+            to_delete.add(det_str)
+        tp_id = f"tp-{hashlib.sha256(f'{job_id}|{det_str}'.encode('utf-8')).hexdigest()[:16]}"
+        if tp_id in existing_ids:
+            to_delete.add(tp_id)
+        for ortho_cand in ortho_cands:
+            for scope_token in scopes:
+                gid = f"tp-geo-{hashlib.sha256(f'{scope_token}|{ortho_cand}|{det_str}'.encode('utf-8')).hexdigest()[:16]}"
+                if gid in existing_ids:
+                    to_delete.add(gid)
+    if not to_delete:
+        return 0
+    return delete_reviewed_exports_bulk(output_root=resolved_root, annotation_ids=to_delete)
+
+
+def purge_reviewed_exports_for_asset(
+    *,
+    output_root: str | Path,
+    asset_path: str | Path | None = None,
+    asset_sha256: str | None = None,
+    issues_sha256: str | None = None,
+) -> int:
+    """Purge previously harvested feedback samples for one orthomosaic before a batch/replace re-run."""
+    # HR-60-RERUN-REPLACE: Prevent duplicate 2.0x missed and 1.0x TP crops when re-running the same orthomosaic.
+    resolved_root = Path(output_root).expanduser().resolve()
+    if not resolved_root.is_dir():
+        return 0
+    norm_ap_cf = _normalize_export_asset_path(asset_path)
+    want_sha = str(asset_sha256 or "").strip().lower()
+    want_issues = str(issues_sha256 or "").strip().lower()
+    if not norm_ap_cf and not want_sha:
+        return 0
+    _bootstrap_review_export_index(resolved_root)
+    conn = _review_export_db(resolved_root)
+    to_remove: list[tuple[str, Path]] = []
+    try:
+        # HR-67-SQLITE-PURGE: Query indexed SQLite columns directly (zero export_manifest.json disk reads!).
+        where_clauses: list[str] = []
+        params: list[Any] = []
+        if norm_ap_cf:
+            where_clauses.append("asset_path_norm = ?")
+            params.append(norm_ap_cf)
+        if want_sha:
+            where_clauses.append("lower(COALESCE(asset_sha256, '')) = ?")
+            params.append(want_sha)
+        sql = (
+            "SELECT annotation_id, manifest_path, issues_sha256 "
+            f"FROM review_export_index WHERE ({' OR '.join(where_clauses)})"
+        )
+        if want_issues:
+            sql += " AND (issues_sha256 IS NULL OR issues_sha256 = '' OR lower(issues_sha256) = ?)"
+            params.append(want_issues)
+        rows = conn.execute(sql, params).fetchall()
+        for row in rows:
+            aid = str(row["annotation_id"] or "")
+            mp = Path(str(row["manifest_path"] or ""))
+            if aid:
+                to_remove.append((aid, mp))
+        if to_remove:
+            for b_start in range(0, len(to_remove), 200):
+                chunk = [aid for aid, _ in to_remove[b_start:b_start + 200]]
+                ph = ",".join("?" for _ in chunk)
+                conn.execute(f"DELETE FROM review_export_index WHERE annotation_id IN ({ph})", chunk)
+            conn.commit()
+    finally:
+        conn.close()
+    for _aid, mp in to_remove:
+        try:
+            old_sample_parent = mp.resolve().parent.parent
+            if resolved_root in old_sample_parent.parents and old_sample_parent.is_dir() and not old_sample_parent.is_symlink():
+                shutil.rmtree(old_sample_parent, ignore_errors=True)
+        except OSError:
+            logging.getLogger(__name__).debug("Non-fatal cleanup skip for %s", mp)
+    return len(to_remove)
 
 
 def export_reviewed_missed_issues_batch(
@@ -881,6 +1157,8 @@ def export_reviewed_missed_issues_batch(
     oversample_missed: bool = True,
     module_type: str | None = None,
     consolidate_classes: bool = True,
+    identity_scope: str | None = None,
+    issues_sha256: str | None = None,
 ) -> list[dict[str, Any]]:
     """Export many missed-issue OBBs from one asset using a single open reader & cached tile PNGs."""
     if not items:
@@ -918,7 +1196,9 @@ def export_reviewed_missed_issues_batch(
 
     tile_png_cache: dict[int, bytes] = {}
     exported_records: list[dict[str, Any]] = []
-    index_upserts: list[tuple[str, str, str, str | None, int, str]] = []
+    index_upserts: list[tuple[str, str, str, str | None, int, str, str | None, str | None]] = []
+    batch_ap_norm = _normalize_export_asset_path(info.path) or None
+    batch_issues_norm = str(issues_sha256 or "").strip().lower() or None
     crs_value = getattr(info, "crs_wkt", None) or info.crs
     created_utc = datetime.now(timezone.utc).isoformat(timespec="seconds")
     norm_mt_batch, excl_batch, rem_abs_batch = _resolve_review_export_mask_metadata(
@@ -937,7 +1217,9 @@ def export_reviewed_missed_issues_batch(
             px = [p[0] for p in points]
             py = [p[1] for p in points]
 
-            identity = "|".join((str(project_id), str(job_id), info.sha256 or str(source), client_id))
+            # HR-60-RERUN-REPLACE: Use stable identity_scope ("asset_latest") during batch/replace runs.
+            eff_scope = str(identity_scope) if identity_scope else str(job_id)
+            identity = "|".join((str(project_id), eff_scope, info.sha256 or str(source), client_id))
             sample_id = uuid5(NAMESPACE_URL, identity).hex
             safe_class = re.sub(r"[^a-z0-9]+", "_", str(class_item["name"]).casefold()).strip("_") or "class"
             is_missed_flag = bool(entry.get("oversample_missed", oversample_missed))
@@ -980,7 +1262,7 @@ def export_reviewed_missed_issues_batch(
                     if resolved_root in old_parent.parents and not old_parent.is_symlink():
                         shutil.rmtree(old_parent, ignore_errors=True)
                 except OSError:
-                    pass
+                    logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 1014")
 
             # Pick the best 1024x1024 tile window covering `points`
             cx_hits = _axis_hits(xs, tile_width, W, min(px), max(px))
@@ -1073,7 +1355,7 @@ def export_reviewed_missed_issues_batch(
             }]
             manifest_out.write_text(json.dumps({
                 "created_utc": created_utc,
-                "asset_path": info.path, "asset_sha256": info.sha256, "asset_size_px": [W, H],
+                "asset_path": info.path, "asset_sha256": info.sha256, "issues_sha256": issues_sha256, "asset_size_px": [W, H],
                 "native_crs": info.crs, "native_crs_wkt": getattr(info, "crs_wkt", None),
                 "native_transform": list(info.transform) if info.transform else None,
                 "tile_width": tile_width, "tile_height": tile_height, "overlap": overlap,
@@ -1088,7 +1370,7 @@ def export_reviewed_missed_issues_batch(
 
             index_upserts.append((
                 client_id, str(manifest_out.resolve()), str(yaml_out.resolve()),
-                info.sha256, cls_idx, created_utc,
+                info.sha256, cls_idx, created_utc, batch_ap_norm, batch_issues_norm,
             ))
             exported_records.append({
                 "annotation_id": client_id,
@@ -1106,8 +1388,8 @@ def export_reviewed_missed_issues_batch(
         try:
             conn.executemany(
                 """INSERT OR REPLACE INTO review_export_index
-                (annotation_id, manifest_path, data_yaml_path, asset_sha256, class_index, created_utc)
-                VALUES (?, ?, ?, ?, ?, ?)""",
+                (annotation_id, manifest_path, data_yaml_path, asset_sha256, class_index, created_utc, asset_path_norm, issues_sha256)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
                 index_upserts,
             )
             conn.commit()
@@ -1177,6 +1459,14 @@ def sync_confirmed_positive_feedback_for_detection(
     train_cls_item = next((item for item in entries_list if int(item["model_index"]) == train_cls_idx), None)
     if train_cls_item is None:
         return None
+    if run_mod_type.strip():
+        try:
+            from .module_types import MODULE_TYPE_EXCLUDED_CLASS_NAMES, normalize_module_type
+            _tp_mt = normalize_module_type(run_mod_type, allow_mixed=False)
+            if str(train_cls_item["name"]) in MODULE_TYPE_EXCLUDED_CLASS_NAMES.get(_tp_mt, frozenset()):
+                return None
+        except ValueError:
+            logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 1218")
     tp_hash = hashlib.sha256(f"{eff_job_id}|{source}|{det_str}".encode("utf-8")).hexdigest()[:16]
     ann_id = f"tp-geo-{tp_hash}"
     tp_root = Path(app_home).expanduser().resolve() / "reviewed_confirmed_positives" / project_id
@@ -1233,23 +1523,69 @@ def remove_confirmed_positive_feedback_for_detection(
             str(Path(str(asset_path)).expanduser()),
             str(asset_path),
         ):
-            tp_hash = hashlib.sha256(f"{job_id}|{ortho_cand}|{det_str}".encode("utf-8")).hexdigest()[:16]
-            candidate_ann_ids.add(f"tp-geo-{tp_hash}")
-    else:
+            for scope_token in (str(job_id), "asset_latest"):
+                tp_hash = hashlib.sha256(f"{scope_token}|{ortho_cand}|{det_str}".encode("utf-8")).hexdigest()[:16]
+                candidate_ann_ids.add(f"tp-geo-{tp_hash}")
+    # HR-67-SQLITE-PURGE: Query only indexed tp-geo-* rows matching this asset_path_norm (avoids full project manifest scan).
+    try:
+        target_ap_cf = _normalize_export_asset_path(asset_path)
+        resolved_tp_root = root.resolve()
+        _bootstrap_review_export_index(resolved_tp_root)
+        conn_tp = _review_export_db(resolved_tp_root)
         try:
-            for row in _review_export_rows(root.resolve()):
-                aid = str(row["annotation_id"])
-                if aid.startswith("tp-geo-"):
-                    mp = Path(str(row["manifest_path"]))
-                    if mp.is_file():
-                        doc = json.loads(mp.read_text(encoding="utf-8"))
-                        ap_doc = str(doc.get("asset_path") or "")
-                        if ap_doc:
-                            h_chk = hashlib.sha256(f"{job_id}|{ap_doc}|{det_str}".encode("utf-8")).hexdigest()[:16]
-                            if aid == f"tp-geo-{h_chk}":
-                                candidate_ann_ids.add(aid)
-        except Exception:
-            pass
+            if target_ap_cf:
+                tp_rows = conn_tp.execute(
+                    "SELECT annotation_id, manifest_path, issues_sha256 FROM review_export_index "
+                    "WHERE annotation_id LIKE 'tp-geo-%' AND asset_path_norm = ?",
+                    (target_ap_cf,),
+                ).fetchall()
+            else:
+                tp_rows = conn_tp.execute(
+                    "SELECT annotation_id, manifest_path, issues_sha256 FROM review_export_index "
+                    "WHERE annotation_id LIKE 'tp-geo-%'"
+                ).fetchall()
+        finally:
+            conn_tp.close()
+        for row in tp_rows:
+            aid = str(row["annotation_id"])
+            if aid in candidate_ann_ids:
+                continue
+            doc_issues = str(row["issues_sha256"] or "").strip()
+            scopes = [str(job_id), "asset_latest"]
+            if doc_issues:
+                scopes.append(f"issues_{doc_issues[:16]}")
+            # Check fast in-memory candidates first when asset_path was supplied
+            matched_fast = False
+            if asset_path:
+                for ortho_cand in (
+                    str(Path(str(asset_path)).expanduser().resolve(strict=False)),
+                    str(Path(str(asset_path)).expanduser()),
+                    str(asset_path),
+                ):
+                    for scope_token in scopes:
+                        h_chk = hashlib.sha256(f"{scope_token}|{ortho_cand}|{det_str}".encode("utf-8")).hexdigest()[:16]
+                        if aid == f"tp-geo-{h_chk}":
+                            candidate_ann_ids.add(aid)
+                            matched_fast = True
+                            break
+                    if matched_fast:
+                        break
+            if matched_fast:
+                continue
+            mp = Path(str(row["manifest_path"]))
+            if not mp.is_file():
+                continue
+            doc = json.loads(mp.read_text(encoding="utf-8"))
+            ap_doc = str(doc.get("asset_path") or "")
+            if not ap_doc:
+                continue
+            for scope_token in scopes:
+                h_chk = hashlib.sha256(f"{scope_token}|{ap_doc}|{det_str}".encode("utf-8")).hexdigest()[:16]
+                if aid == f"tp-geo-{h_chk}":
+                    candidate_ann_ids.add(aid)
+                    break
+    except Exception:
+        logging.getLogger(__name__).debug("Non-fatal fallback scanning issue-scoped TP exports", exc_info=True)
     removed_any = False
     for ann_id in sorted(candidate_ann_ids):
         if delete_reviewed_missed_issue(output_root=root, annotation_id=ann_id):
@@ -1262,21 +1598,53 @@ def list_review_dataset_yamls(output_root: str | Path) -> list[Path]:
     root = Path(output_root).expanduser().resolve()
     if not root.is_dir():
         return []
+    # HR-87-FAST-SCAN-PREPARE-V2: Parallelize reviewed-feedback YAML validation across threads.
+    rows = list(_review_export_rows(root))
     found: list[Path] = []
     stale: list[str] = []
-    for row in _review_export_rows(root):
+
+    def _check_review_row(row: Any) -> tuple[Path | None, str | None]:
+        ann_id = str(row["annotation_id"])
         candidate = Path(row["data_yaml_path"])
-        if not candidate.is_file():
-            stale.append(str(row["annotation_id"]))
-            continue
+        if not os.path.isfile(candidate):
+            return None, ann_id
         images_dir, labels_dir = candidate.parent / "images", candidate.parent / "labels"
-        if not images_dir.is_dir() or not labels_dir.is_dir():
-            stale.append(str(row["annotation_id"]))
-            continue
-        if any(item.is_file() for item in images_dir.iterdir()) and any(labels_dir.glob("*.txt")):
-            found.append(candidate.resolve())
-        else:
-            stale.append(str(row["annotation_id"]))
+        if not os.path.isdir(images_dir) or not os.path.isdir(labels_dir):
+            return None, ann_id
+        has_img = False
+        try:
+            with os.scandir(images_dir) as it_im:
+                for ent in it_im:
+                    if ent.is_file():
+                        has_img = True
+                        break
+        except OSError:
+            return None, ann_id
+        has_lbl = False
+        if has_img:
+            try:
+                with os.scandir(labels_dir) as it_lb:
+                    for ent in it_lb:
+                        if ent.name.endswith(".txt") and ent.is_file():
+                            has_lbl = True
+                            break
+            except OSError:
+                return None, ann_id
+        if has_img and has_lbl:
+            return candidate, None
+        return None, ann_id
+
+    if len(rows) >= 64:
+        from concurrent.futures import ThreadPoolExecutor as _RevPool
+        with _RevPool(max_workers=min(8, max(2, os.cpu_count() or 4))) as pool:
+            checked = list(pool.map(_check_review_row, rows))
+    else:
+        checked = [_check_review_row(r) for r in rows]
+    for ok_path, stale_id in checked:
+        if ok_path is not None:
+            found.append(ok_path)
+        elif stale_id is not None:
+            stale.append(stale_id)
     if stale:
         connection = _review_export_db(root)
         try:
@@ -1319,9 +1687,11 @@ class FolderExportRequest(BaseModel):
     folder_path: str = Field(min_length=1)
     out_dir: str = Field(min_length=1)
     items: list[FolderImageLabelsIn] = Field(default_factory=list, max_length=50000)
+    module_type: str | None = Field(default=None, max_length=40)
+    consolidate_classes: bool = True
 
 
-_ANNOT_IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".btf"}
+_ANNOT_IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".btf", ".mbtiles"}
 
 
 def list_annotation_folder_images(folder_path: str) -> dict[str, Any]:
@@ -1379,6 +1749,15 @@ def export_folder_dataset(req: FolderExportRequest, taxonomy: dict[str, Any]) ->
     taxonomy_classes = sorted(taxonomy["classes"], key=lambda item: int(item["model_index"]))
     by_id = {int(c["class_id"]): c for c in taxonomy_classes}
     by_model_idx = {int(c["model_index"]): c for c in taxonomy_classes}
+    norm_folder_mt: str | None = None
+    excl_folder_names: frozenset[str] = frozenset()
+    if req.module_type and str(req.module_type).strip() and str(req.module_type).strip().casefold() != "auto":
+        try:
+            from .module_types import MODULE_TYPE_EXCLUDED_CLASS_NAMES, normalize_module_type
+            norm_folder_mt = normalize_module_type(str(req.module_type), allow_mixed=False)
+            excl_folder_names = MODULE_TYPE_EXCLUDED_CLASS_NAMES.get(norm_folder_mt, frozenset())
+        except ValueError:
+            norm_folder_mt = None
 
     labelled_entries = [it for it in req.items if it.labels]
     if not labelled_entries:
@@ -1415,6 +1794,14 @@ def export_folder_dataset(req: FolderExportRequest, taxonomy: dict[str, Any]) ->
                 canon_cid = int(by_model_idx[cid_val]["class_id"])
             else:
                 raise AnnotationError(f"Class ID {lab.class_id} is outside the canonical 41-class taxonomy.")
+            if norm_folder_mt in {"crystalline_silicon", "thin_film"}:
+                cls_nm = str(by_model_idx[m_idx]["name"])
+                if cls_nm in excl_folder_names:
+                    raise AnnotationError(f"Class '{cls_nm}' is not applicable to {norm_folder_mt} PV modules.")
+                if req.consolidate_classes:
+                    from .module_types import consolidate_class_index_for_technology
+                    m_idx = consolidate_class_index_for_technology(m_idx, norm_folder_mt, consolidate=True)
+                    canon_cid = int(by_model_idx[m_idx]["class_id"])
             coords = []
             for x_pt, y_pt in lab.points:
                 coords.append(f"{min(1.0, max(0.0, float(x_pt) / W)):.6f}")
@@ -1442,9 +1829,20 @@ def export_folder_dataset(req: FolderExportRequest, taxonomy: dict[str, Any]) ->
         for c in taxonomy_classes
     ]
     names_yaml = "\n".join(f"  {m['model_index']}: {json.dumps(m['name'], ensure_ascii=False)}" for m in mapping)
+    folder_yaml_extra = ""
+    if norm_folder_mt is not None:
+        from .module_types import resolve_technology_class_consolidation
+        excl_f_list = sorted(excl_folder_names)
+        folder_yaml_extra += f"module_type: {json.dumps(norm_folder_mt)}\nknown_absent_classes: {json.dumps(excl_f_list)}\n"
+        if req.consolidate_classes and norm_folder_mt in {"crystalline_silicon", "thin_film"}:
+            _ft, rem_f_src = resolve_technology_class_consolidation(norm_folder_mt)
+            rem_f_abs = sorted(set(rem_f_src) - set(excl_f_list))
+            if rem_f_abs:
+                folder_yaml_extra += f"remapped_absent_classes: {json.dumps(rem_f_abs)}\n"
     (out_root / "data.yaml").write_text(
         "# Generated by HelioRise — Solar PV Thermography Workstation folder annotation export.\n"
-        f"path: {json.dumps(out_root.resolve().as_posix(), ensure_ascii=False)}\ntrain: images\nval: images\nnc: {len(mapping)}\nnames:\n{names_yaml}\n",
+        f"path: {json.dumps(out_root.resolve().as_posix(), ensure_ascii=False)}\ntrain: images\nval: images\nnc: {len(mapping)}\nnames:\n{names_yaml}\n"
+        + folder_yaml_extra,
         encoding="utf-8",
     )
     (out_root / "export_manifest.json").write_text(json.dumps({

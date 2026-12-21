@@ -1,5 +1,6 @@
 """Selective VLM review for solar-PV detection crops and approval-bound proposals."""
 from __future__ import annotations
+import logging
 
 import base64
 import json
@@ -56,6 +57,60 @@ def strip_vlm_thinking_blocks(raw_text: str) -> str:
     return cleaned.strip()
 
 
+def resolve_qwen_patch_multiple(model_name: str | None = None) -> int:
+    """Return 28 for Qwen2/Qwen2.5-VL (14x2 ViT merge) and 32 for Qwen3-VL / default (16x2 ViT merge)."""
+    # HR-60-VLM: Match active VLM vision patch stride while keeping default 32-px grid parity.
+    low = str(model_name or "").strip().casefold()
+    if any(tok in low for tok in ("qwen2.5", "qwen2_5", "qwen2-vl", "qwen2vl", "qwen2.5vl")):
+        return 28
+    return 32
+
+
+def compute_qwen_canvas_padding(
+    crop_w: int,
+    crop_h: int,
+    *,
+    dynamic_resolution: bool = True,
+    max_pixels: int = DEFAULT_VLM_MAX_PIXELS,
+    min_pixels: int = 32 * 32 * 4,
+    patch_multiple: int = 32,
+) -> dict[str, int]:
+    """Compute exact resized content size and centered alignment padding applied by `resize_pil_dynamic_qwen_vl`."""
+    w, h = max(1, int(crop_w)), max(1, int(crop_h))
+    if not dynamic_resolution:
+        scale = min(1.0, 768.0 / float(max(w, h)))
+        nw, nh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
+        return {"content_w": nw, "content_h": nh, "canvas_w": nw, "canvas_h": nh, "pad_x": 0, "pad_y": 0}
+    eff_max = max(65536, min(4_194_304, int(max_pixels or DEFAULT_VLM_MAX_PIXELS)))
+    area = w * h
+    scale = 1.0
+    if area > eff_max:
+        scale = math.sqrt(eff_max / float(area))
+    elif area < min_pixels and max(w, h) < 256:
+        scale = min(2.0, math.sqrt(min_pixels / float(max(1, area))))
+    grid = max(1, int(patch_multiple))
+    new_w = max(1, int(round(w * scale)))
+    new_h = max(1, int(round(h * scale)))
+
+    def aligned(size: int) -> int:
+        return ((size + grid - 1) // grid) * grid if size >= 2 * grid else size
+
+    while aligned(new_w) * aligned(new_h) > eff_max:
+        shrink = min(0.99, math.sqrt(eff_max / float(aligned(new_w) * aligned(new_h))))
+        new_w, new_h = max(1, int(new_w * shrink)), max(1, int(new_h * shrink))
+    canvas_w, canvas_h = aligned(new_w), aligned(new_h)
+    pad_x = (canvas_w - new_w) // 2
+    pad_y = (canvas_h - new_h) // 2
+    return {
+        "content_w": new_w,
+        "content_h": new_h,
+        "canvas_w": canvas_w,
+        "canvas_h": canvas_h,
+        "pad_x": pad_x,
+        "pad_y": pad_y,
+    }
+
+
 def resize_pil_dynamic_qwen_vl(
     image: Any,
     *,
@@ -64,7 +119,7 @@ def resize_pil_dynamic_qwen_vl(
     min_pixels: int = 32 * 32 * 4,
     patch_multiple: int = 32,
 ) -> Any:
-    """Resize preserving native aspect ratio on Qwen3-VL's 32px grid without squashing thin hairlines."""
+    """Resize preserving native aspect ratio on Qwen-VL's patch grid without squashing thin hairlines."""
     from PIL import Image
     w, h = int(image.width), int(image.height)
     if w < 1 or h < 1:
@@ -73,30 +128,20 @@ def resize_pil_dynamic_qwen_vl(
         work = image.copy()
         work.thumbnail((768, 768), Image.Resampling.LANCZOS)
         return work
-    eff_max = max(65536, min(4_194_304, int(max_pixels or DEFAULT_VLM_MAX_PIXELS)))
-    area = w * h
-    scale = 1.0
-    if area > eff_max:
-        scale = math.sqrt(eff_max / float(area))
-    elif area < min_pixels and max(w, h) < 256:
-        scale = min(2.0, math.sqrt(min_pixels / float(max(1, area))))
-    # Keep native pixels when the crop already fits. Align the canvas, never
-    # stretch the two axes independently (especially harmful for hairline defects).
-    grid = max(1, int(patch_multiple))
-    new_w = max(1, int(round(w * scale)))
-    new_h = max(1, int(round(h * scale)))
-    def aligned(size: int) -> int:
-        return ((size + grid - 1) // grid) * grid if size >= 2 * grid else size
-
-    while aligned(new_w) * aligned(new_h) > eff_max:
-        shrink = min(0.99, math.sqrt(eff_max / (aligned(new_w) * aligned(new_h))))
-        new_w, new_h = max(1, int(new_w * shrink)), max(1, int(new_h * shrink))
+    layout = compute_qwen_canvas_padding(
+        w, h,
+        dynamic_resolution=dynamic_resolution,
+        max_pixels=max_pixels,
+        min_pixels=min_pixels,
+        patch_multiple=patch_multiple,
+    )
+    new_w, new_h = layout["content_w"], layout["content_h"]
+    canvas_size = (layout["canvas_w"], layout["canvas_h"])
     work = image if (new_w, new_h) == (w, h) else image.resize((new_w, new_h), Image.Resampling.LANCZOS)
-    canvas_size = (aligned(new_w), aligned(new_h))
     if canvas_size == work.size:
         return work
     canvas = Image.new(work.mode, canvas_size)
-    canvas.paste(work, ((canvas.width - new_w) // 2, (canvas.height - new_h) // 2))
+    canvas.paste(work, (layout["pad_x"], layout["pad_y"]))
     return canvas
 
 
@@ -127,11 +172,79 @@ def parse_qwen_bbox_2d(raw_val: Any) -> list[int] | None:
     return [x1, y1, x2, y2]
 
 
+def _project_box_along_reference_obb(
+    ax1: float,
+    ay1: float,
+    ax2: float,
+    ay2: float,
+    reference_polygon: list[list[float]] | None,
+) -> list[list[float]]:
+    """Preserve module tilt angle when refining a rotated 4-corner OBB via axis-aligned VLM `bbox_2d`."""
+    default_poly = [[ax1, ay1], [ax2, ay1], [ax2, ay2], [ax1, ay2]]
+    if not isinstance(reference_polygon, (list, tuple)) or len(reference_polygon) < 4:
+        return default_poly
+    try:
+        pts = [(float(p[0]), float(p[1])) for p in reference_polygon[:4] if isinstance(p, (list, tuple)) and len(p) >= 2]
+    except (TypeError, ValueError):
+        return default_poly
+    if len(pts) != 4 or not all(math.isfinite(x) and math.isfinite(y) for x, y in pts):
+        return default_poly
+    e0 = (pts[1][0] - pts[0][0], pts[1][1] - pts[0][1])
+    e1 = (pts[2][0] - pts[1][0], pts[2][1] - pts[1][1])
+    len0 = math.hypot(e0[0], e0[1])
+    len1 = math.hypot(e1[0], e1[1])
+    if len0 < 1e-3 or len1 < 1e-3:
+        return default_poly
+    ux, uy = (e0[0] / len0, e0[1] / len0) if len0 >= len1 else (e1[0] / len1, e1[1] / len1)
+    ang_deg = abs(math.degrees(math.atan2(uy, ux))) % 90.0
+    tilt_from_axis = min(ang_deg, 90.0 - ang_deg)
+    if tilt_from_axis <= 1.5:
+        return default_poly
+    vx, vy = -uy, ux
+    cx = 0.5 * (ax1 + ax2)
+    cy = 0.5 * (ay1 + ay2)
+    bw = max(1.0, ax2 - ax1)
+    bh = max(1.0, ay2 - ay1)
+    c_abs = abs(ux)
+    s_abs = abs(uy)
+    det = c_abs * c_abs - s_abs * s_abs
+    ref_u_vals = [px * ux + py * uy for px, py in pts]
+    ref_v_vals = [px * vx + py * vy for px, py in pts]
+    ref_wu = max(1.0, max(ref_u_vals) - min(ref_u_vals))
+    ref_wv = max(1.0, max(ref_v_vals) - min(ref_v_vals))
+    if abs(det) > 0.12:
+        cand_wu = (c_abs * bw - s_abs * bh) / det
+        cand_wv = (c_abs * bh - s_abs * bw) / det
+        if cand_wu >= 2.0 and cand_wv >= 2.0:
+            wu, wv = cand_wu, cand_wv
+        else:
+            scale = math.sqrt((bw * bh) / max(1.0, (c_abs * ref_wu + s_abs * ref_wv) * (s_abs * ref_wu + c_abs * ref_wv)))
+            wu, wv = max(2.0, ref_wu * scale), max(2.0, ref_wv * scale)
+    else:
+        denom = max(1.0, c_abs * (ref_wu + ref_wv))
+        scale = 0.5 * (bw + bh) / denom
+        wu, wv = max(2.0, ref_wu * scale), max(2.0, ref_wv * scale)
+    hu, hv = 0.5 * wu, 0.5 * wv
+    corners = [
+        (cx - hu * ux - hv * vx, cy - hu * uy - hv * vy),
+        (cx + hu * ux - hv * vx, cy + hu * uy - hv * vy),
+        (cx + hu * ux + hv * vx, cy + hu * uy + hv * vy),
+        (cx - hu * ux + hv * vx, cy - hu * uy + hv * vy),
+    ]
+    return [[round(px, 2), round(py, 2)] for px, py in corners]
+
+
 def qwen_bbox_2d_to_asset_geometry(
     bbox_2d: list[int] | tuple[int, int, int, int],
     crop_bounds: CropBounds | list[int] | tuple[int, int, int, int],
+    *,
+    dynamic_resolution: bool = True,
+    max_pixels: int = DEFAULT_VLM_MAX_PIXELS,
+    patch_multiple: int = 32,
+    apply_canvas_padding: bool = True,
+    reference_polygon: list[list[float]] | None = None,
 ) -> dict[str, Any]:
-    """Map Qwen3-VL `[x1, y1, x2, y2]` (`0..1000` in crop space) directly to asset pixel OBB polygon."""
+    """Map Qwen-VL `[x1, y1, x2, y2]` (`0..1000` in padded canvas space) back to asset pixel OBB polygon."""
     parsed = parse_qwen_bbox_2d(list(bbox_2d))
     if parsed is None:
         raise VLMReviewError("Invalid Qwen3-VL bbox_2d coordinates.")
@@ -141,22 +254,48 @@ def qwen_bbox_2d_to_asset_geometry(
         left, top, right, bottom = (int(crop_bounds[0]), int(crop_bounds[1]), int(crop_bounds[2]), int(crop_bounds[3]))
     cw = max(1.0, float(right - left))
     ch = max(1.0, float(bottom - top))
-    ax1 = round(left + (parsed[0] / 1000.0) * cw, 2)
-    ay1 = round(top + (parsed[1] / 1000.0) * ch, 2)
-    ax2 = round(left + (parsed[2] / 1000.0) * cw, 2)
-    ay2 = round(top + (parsed[3] / 1000.0) * ch, 2)
+    if apply_canvas_padding:
+        layout = compute_qwen_canvas_padding(
+            int(round(cw)),
+            int(round(ch)),
+            dynamic_resolution=dynamic_resolution,
+            max_pixels=max_pixels,
+            patch_multiple=patch_multiple,
+        )
+        can_w = max(1.0, float(layout["canvas_w"]))
+        can_h = max(1.0, float(layout["canvas_h"]))
+        cnt_w = max(1.0, float(layout["content_w"]))
+        cnt_h = max(1.0, float(layout["content_h"]))
+        pad_x = float(layout["pad_x"])
+        pad_y = float(layout["pad_y"])
+        u1 = max(0.0, min(1.0, ((parsed[0] / 1000.0) * can_w - pad_x) / cnt_w))
+        v1 = max(0.0, min(1.0, ((parsed[1] / 1000.0) * can_h - pad_y) / cnt_h))
+        u2 = max(0.0, min(1.0, ((parsed[2] / 1000.0) * can_w - pad_x) / cnt_w))
+        v2 = max(0.0, min(1.0, ((parsed[3] / 1000.0) * can_h - pad_y) / cnt_h))
+    else:
+        u1, v1, u2, v2 = parsed[0] / 1000.0, parsed[1] / 1000.0, parsed[2] / 1000.0, parsed[3] / 1000.0
+    ax1 = round(left + u1 * cw, 2)
+    ay1 = round(top + v1 * ch, 2)
+    ax2 = round(left + max(u1 + 1e-3, u2) * cw, 2)
+    ay2 = round(top + max(v1 + 1e-3, v2) * ch, 2)
+    poly_out = _project_box_along_reference_obb(ax1, ay1, ax2, ay2, reference_polygon)
     return {
         "bbox_2d": parsed,
         "box_xyxy_px": [ax1, ay1, ax2, ay2],
-        "polygon": [[ax1, ay1], [ax2, ay1], [ax2, ay2], [ax1, ay2]],
+        "polygon": poly_out,
     }
 
 
 def asset_polygon_to_qwen_bbox_2d(
     polygon: list[list[float]],
     crop_bounds: CropBounds | list[int] | tuple[int, int, int, int],
+    *,
+    dynamic_resolution: bool = True,
+    max_pixels: int = DEFAULT_VLM_MAX_PIXELS,
+    patch_multiple: int = 32,
+    apply_canvas_padding: bool = True,
 ) -> list[int]:
-    """Convert an asset-space OBB polygon into Qwen3-VL `[x1, y1, x2, y2]` (`0..1000`) within `crop_bounds`."""
+    """Convert an asset-space OBB polygon into Qwen-VL `[x1, y1, x2, y2]` (`0..1000`) within padded `crop_bounds`."""
     if isinstance(crop_bounds, CropBounds):
         left, top, right, bottom = crop_bounds.left, crop_bounds.top, crop_bounds.right, crop_bounds.bottom
     else:
@@ -167,10 +306,33 @@ def asset_polygon_to_qwen_bbox_2d(
     ys = [float(pt[1]) for pt in polygon if isinstance(pt, (list, tuple)) and len(pt) >= 2]
     if not xs or not ys:
         return [167, 167, 833, 833]
-    x1 = max(0, min(1000, int(round(((min(xs) - left) / cw) * 1000.0))))
-    y1 = max(0, min(1000, int(round(((min(ys) - top) / ch) * 1000.0))))
-    x2 = max(x1 + 8, min(1000, int(round(((max(xs) - left) / cw) * 1000.0))))
-    y2 = max(y1 + 8, min(1000, int(round(((max(ys) - top) / ch) * 1000.0))))
+    u1 = max(0.0, min(1.0, (min(xs) - left) / cw))
+    v1 = max(0.0, min(1.0, (min(ys) - top) / ch))
+    u2 = max(0.0, min(1.0, (max(xs) - left) / cw))
+    v2 = max(0.0, min(1.0, (max(ys) - top) / ch))
+    if apply_canvas_padding:
+        layout = compute_qwen_canvas_padding(
+            int(round(cw)),
+            int(round(ch)),
+            dynamic_resolution=dynamic_resolution,
+            max_pixels=max_pixels,
+            patch_multiple=patch_multiple,
+        )
+        can_w = max(1.0, float(layout["canvas_w"]))
+        can_h = max(1.0, float(layout["canvas_h"]))
+        cnt_w = float(layout["content_w"])
+        cnt_h = float(layout["content_h"])
+        pad_x = float(layout["pad_x"])
+        pad_y = float(layout["pad_y"])
+        x1 = max(0, min(1000, int(round(((pad_x + u1 * cnt_w) / can_w) * 1000.0))))
+        y1 = max(0, min(1000, int(round(((pad_y + v1 * cnt_h) / can_h) * 1000.0))))
+        x2 = max(x1 + 8, min(1000, int(round(((pad_x + u2 * cnt_w) / can_w) * 1000.0))))
+        y2 = max(y1 + 8, min(1000, int(round(((pad_y + v2 * cnt_h) / can_h) * 1000.0))))
+    else:
+        x1 = max(0, min(1000, int(round(u1 * 1000.0))))
+        y1 = max(0, min(1000, int(round(v1 * 1000.0))))
+        x2 = max(x1 + 8, min(1000, int(round(u2 * 1000.0))))
+        y2 = max(y1 + 8, min(1000, int(round(v2 * 1000.0))))
     return [min(x1, 992), min(y1, 992), min(1000, x2), min(1000, y2)]
 
 
@@ -227,7 +389,7 @@ def _scale_channel(channel: Any) -> Any:
     return out
 
 
-def _read_tiff_crop(path: Path, polygon: list[list[float]], *, dynamic_resolution: bool = True, max_pixels: int = DEFAULT_VLM_MAX_PIXELS) -> tuple[Any, CropBounds]:
+def _read_tiff_crop(path: Path, polygon: list[list[float]], *, dynamic_resolution: bool = True, max_pixels: int = DEFAULT_VLM_MAX_PIXELS, patch_multiple: int = 32) -> tuple[Any, CropBounds]:
     try:
         import numpy as np
         import rasterio
@@ -258,7 +420,7 @@ def _read_tiff_crop(path: Path, polygon: list[list[float]], *, dynamic_resolutio
                     chs = [_scale_channel(sub[:, :, idx]) for idx in range(min(3, sub.shape[2]))]
                     rgb = np.stack(chs[:3], axis=2) if len(chs) >= 3 else np.repeat(chs[0][:, :, None], 3, axis=2)
                     im = Image.fromarray(rgb, mode="RGB")
-            im = resize_pil_dynamic_qwen_vl(im, dynamic_resolution=dynamic_resolution, max_pixels=max_pixels)
+            im = resize_pil_dynamic_qwen_vl(im, dynamic_resolution=dynamic_resolution, max_pixels=max_pixels, patch_multiple=patch_multiple)
             return im, bounds
         except Exception as exc:
             raise VLMReviewError("GeoTIFF VLM crops require rasterio or tifffile + Pillow.") from exc
@@ -311,10 +473,16 @@ def _read_tiff_crop(path: Path, polygon: list[list[float]], *, dynamic_resolutio
                 else:
                     channels = [_scale_channel(bands[idx]) for idx in range(bands.shape[0])]
                     rgb = np.stack([channels[0], channels[1], channels[2]], axis=2) if len(channels) >= 3 else np.repeat(channels[0][:, :, None], 3, axis=2)
-        return Image.fromarray(rgb, mode="RGB"), bounds
+        aligned_im = resize_pil_dynamic_qwen_vl(
+            Image.fromarray(rgb, mode="RGB"),
+            dynamic_resolution=dynamic_resolution,
+            max_pixels=max_pixels,
+            patch_multiple=patch_multiple,
+        )
+        return aligned_im, bounds
 
 
-def encode_crop_jpeg_bytes(path: str | Path, geometry: dict[str, Any], *, dynamic_resolution: bool = True, max_pixels: int = DEFAULT_VLM_MAX_PIXELS) -> tuple[bytes, CropBounds]:
+def encode_crop_jpeg_bytes(path: str | Path, geometry: dict[str, Any], *, dynamic_resolution: bool = True, max_pixels: int = DEFAULT_VLM_MAX_PIXELS, patch_multiple: int = 32) -> tuple[bytes, CropBounds]:
     """Read and encode a 20%-padded detection crop as bounded JPEG bytes."""
     try:
         from PIL import Image
@@ -327,7 +495,7 @@ def encode_crop_jpeg_bytes(path: str | Path, geometry: dict[str, Any], *, dynami
     if not isinstance(polygon, list):
         raise VLMReviewError("Detection source geometry does not contain a polygon.")
     if source.suffix.casefold() in {".tif", ".tiff", ".btf"}:
-        image, bounds = _read_tiff_crop(source, polygon, dynamic_resolution=dynamic_resolution, max_pixels=max_pixels)
+        image, bounds = _read_tiff_crop(source, polygon, dynamic_resolution=dynamic_resolution, max_pixels=max_pixels, patch_multiple=patch_multiple)
     elif source.suffix.casefold() in {".fff", ".seq"}:
         from .flir_radiometry import render_flir_raw_visual_uint8
         gray_u8 = render_flir_raw_visual_uint8(source)
@@ -335,7 +503,7 @@ def encode_crop_jpeg_bytes(path: str | Path, geometry: dict[str, Any], *, dynami
             raise VLMReviewError(f"Could not decode FLIR raw frame crop: {source.name}")
         bounds = padded_crop_bounds(polygon, int(gray_u8.shape[1]), int(gray_u8.shape[0]))
         cropped_u8 = gray_u8[bounds.top:bounds.bottom, bounds.left:bounds.right]
-        image = resize_pil_dynamic_qwen_vl(Image.fromarray(cropped_u8, mode="L").convert("RGB"), dynamic_resolution=dynamic_resolution, max_pixels=max_pixels)
+        image = resize_pil_dynamic_qwen_vl(Image.fromarray(cropped_u8, mode="L").convert("RGB"), dynamic_resolution=dynamic_resolution, max_pixels=max_pixels, patch_multiple=patch_multiple)
     else:
         try:
             with Image.open(source) as original:
@@ -344,9 +512,9 @@ def encode_crop_jpeg_bytes(path: str | Path, geometry: dict[str, Any], *, dynami
                 if image.mode in {"I", "F"} or image.mode.startswith("I;16"):
                     import numpy as np
                     scaled = _scale_channel(np.asarray(image, dtype=np.float32))
-                    image = resize_pil_dynamic_qwen_vl(Image.fromarray(scaled, mode="L").convert("RGB"), dynamic_resolution=dynamic_resolution, max_pixels=max_pixels)
+                    image = resize_pil_dynamic_qwen_vl(Image.fromarray(scaled, mode="L").convert("RGB"), dynamic_resolution=dynamic_resolution, max_pixels=max_pixels, patch_multiple=patch_multiple)
                 else:
-                    image = resize_pil_dynamic_qwen_vl(image.convert("RGB"), dynamic_resolution=dynamic_resolution, max_pixels=max_pixels)
+                    image = resize_pil_dynamic_qwen_vl(image.convert("RGB"), dynamic_resolution=dynamic_resolution, max_pixels=max_pixels, patch_multiple=patch_multiple)
         except (OSError, ValueError, Image.DecompressionBombError) as exc:
             raise VLMReviewError(f"Could not read a selected detection crop: {exc}") from exc
     output = BytesIO()
@@ -433,6 +601,7 @@ def analyze_detection_patterns(
     reference_examples = [item for item in reference_examples if isinstance(item, dict) and item.get("image_url")]
     crop_metadata: dict[str, dict[str, Any]] = {}
     prepared: list[tuple[str, str]] = []
+    any_multiview_composite = False
     for item in detections:
         detection_id = str(item.get("id") or "").strip()
         if not detection_id or detection_id in crop_metadata:
@@ -445,10 +614,11 @@ def analyze_detection_patterns(
             try:
                 from .vlm_service import build_multiview_vlm_composite_jpeg
                 merged_jpg = build_multiview_vlm_composite_jpeg(jpg_bytes, raw_markers)
-                if merged_jpg:
+                if merged_jpg and merged_jpg is not jpg_bytes:
                     jpg_bytes = merged_jpg
+                    any_multiview_composite = True
             except Exception:
-                pass
+                logging.getLogger(__name__).debug("Non-fatal fallback at line 451", exc_info=True)
             data_uri = "data:image/jpeg;base64," + _b64.b64encode(jpg_bytes).decode("ascii")
         else:
             data_uri, bounds = _encode_crop(item.get("asset_path") or "", geometry)
@@ -500,8 +670,14 @@ def analyze_detection_patterns(
                 "Compare these solar-PV thermal detection crops against the operator's visual pattern description. "
                 "Each crop has an exact detection ID. Distinguish evidence from inference. Do not invent IDs, "
                 "measurements or classes. A suggested class must exactly match a canonical class name or display name. "
-                "Mark uncertain when evidence is weak. Each crop has 20% padding on every side of the original "
-                "detection box, clipped at image edges. Return ONLY JSON shaped as "
+                "Mark uncertain when evidence is weak. "
+                + (
+                    "Images may be either a single 20%-padded orthomosaic crop OR a 3-panel multi-view composite "
+                    "[ORTHOMOSAIC CROP | RAW THERMAL VIEW #1 | RAW THERMAL VIEW #2] showing multi-angle glare verification. "
+                    if any_multiview_composite
+                    else "Each crop has 20% padding on every side of the original detection box, clipped at image edges. "
+                )
+                + "Return ONLY JSON shaped as "
                 "{\"items\":[{\"detection_id\":string,\"matches_pattern\":boolean,"
                 "\"pattern\":string,\"suggested_class\":string|null,\"confidence\":number,"
                 "\"uncertain\":boolean,\"explanation\":string}]}. Return exactly one result per crop. "
@@ -675,7 +851,7 @@ class VLMReviewLedger:
             try:
                 os.chmod(self.path, 0o600)
             except OSError:
-                pass
+                logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 679")
 
     @staticmethod
     def _canonical_conversation_id(conversation_id: str) -> str:

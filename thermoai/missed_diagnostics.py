@@ -1,9 +1,11 @@
 """Root-cause diagnostics and raw-image presence verification for missed detections."""
 from __future__ import annotations
+import logging
 
 from datetime import datetime, timezone
 import json
 import math
+import re
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +23,41 @@ MISSED_DIAGNOSTICS_JSONL_NAME = "missed_detections_diagnostics.jsonl"
 def missed_diagnostics_log_paths(app_home: Path) -> tuple[Path, Path]:
     log_dir = Path(app_home) / "logs"
     return log_dir / MISSED_DIAGNOSTICS_LOG_NAME, log_dir / MISSED_DIAGNOSTICS_JSONL_NAME
+
+
+def append_missed_diagnostic_logs_batch(app_home: Path, entries: list[dict[str, Any]]) -> str:
+    """Durably append a batch of missed-issue diagnostic records in a single file open."""
+    if not entries:
+        txt_p, _ = missed_diagnostics_log_paths(Path(app_home).expanduser().resolve())
+        return str(txt_p)
+    home = Path(app_home).expanduser().resolve()
+    txt_path, jsonl_path = missed_diagnostics_log_paths(home)
+    txt_path.parent.mkdir(parents=True, exist_ok=True)
+    if is_link_or_reparse_point(txt_path.parent) or is_link_or_reparse_point(txt_path) or is_link_or_reparse_point(jsonl_path):
+        return ""
+    jsonl_chunks: list[str] = []
+    txt_chunks: list[str] = []
+    for entry in entries:
+        jsonl_chunks.append(json.dumps(entry, ensure_ascii=False) + "\n")
+        ts = entry.get("diagnosed_at_utc") or datetime.now(timezone.utc).isoformat(timespec="seconds")
+        det_id = entry.get("detection_id") or "manual"
+        cls_disp = entry.get("class_display_name") or entry.get("class_name") or f"class_{entry.get('class_index')}"
+        origin = entry.get("origin") or "manual_added"
+        reason_code = entry.get("reason_code") or "undetermined"
+        summary = entry.get("summary") or ""
+        asset_name = Path(str(entry.get("asset_path") or "")).name or "unknown_asset"
+        txt_chunks.append(
+            f"[{ts}] job={entry.get('job_id')} | asset={asset_name} | id={det_id} | "
+            f"origin={origin} | class={cls_disp} | reason={reason_code} | {summary}\n"
+        )
+    try:
+        with jsonl_path.open("a", encoding="utf-8") as jf:
+            jf.writelines(jsonl_chunks)
+        with txt_path.open("a", encoding="utf-8") as tf:
+            tf.writelines(txt_chunks)
+    except OSError:
+        logging.getLogger(__name__).debug("Non-fatal diagnostic batch log write skip", exc_info=True)
+    return str(txt_path)
 
 
 def append_missed_diagnostic_log(app_home: Path, entry: dict[str, Any]) -> str:
@@ -63,7 +100,12 @@ def append_missed_diagnostic_log(app_home: Path, entry: dict[str, Any]) -> str:
     return str(txt_path)
 
 
-def _local_window_contrast(asset_path: Path, poly_pts: list[list[float]]) -> dict[str, Any]:
+def _local_window_contrast(
+    asset_path: Path,
+    poly_pts: list[list[float]],
+    *,
+    preopened_reader: tuple[Any, Any, Any] | None = None,
+) -> dict[str, Any]:
     """Measure local valid-pixel coverage and luminance/thermal contrast around a polygon."""
     pts = np.asarray(poly_pts, dtype=np.float64)
     if pts.ndim != 2 or pts.shape[1] != 2 or len(pts) < 3 or not np.isfinite(pts).all():
@@ -82,18 +124,31 @@ def _local_window_contrast(asset_path: Path, poly_pts: list[list[float]]) -> dic
         from .ingest import inspect_asset
         from .inference import _open_asset_window_reader, _to_rgb_uint8
 
-        info = inspect_asset(asset_path, calculate_hash=False)
-        img_w, img_h = int(info.width or 0), int(info.height or 0)
-        if img_w > 0 and img_h > 0:
-            wx0 = max(0, min(img_w - 1, wx0))
-            wy0 = max(0, min(img_h - 1, wy0))
-            ww = max(1, min(img_w - wx0, ww))
-            wh = max(1, min(img_h - wy0, wh))
-            with _open_asset_window_reader(asset_path, info) as (read_window, value_range):
+        if preopened_reader is not None:
+            info, read_window, value_range = preopened_reader
+            img_w, img_h = int(info.width or 0), int(info.height or 0)
+            if img_w > 0 and img_h > 0:
+                wx0 = max(0, min(img_w - 1, wx0))
+                wy0 = max(0, min(img_h - 1, wy0))
+                ww = max(1, min(img_w - wx0, ww))
+                wh = max(1, min(img_h - wy0, wh))
                 arr, valid = read_window(wx0, wy0, ww, wh)
                 valid_arr = np.asarray(valid, dtype=bool)
                 valid_fraction = float(np.mean(valid_arr)) if valid_arr.size > 0 else 1.0
                 rgb_patch = _to_rgb_uint8(arr, valid, value_range=value_range, channel_first=(info.kind == "raster"))
+        else:
+            info = inspect_asset(asset_path, calculate_hash=False)
+            img_w, img_h = int(info.width or 0), int(info.height or 0)
+            if img_w > 0 and img_h > 0:
+                wx0 = max(0, min(img_w - 1, wx0))
+                wy0 = max(0, min(img_h - 1, wy0))
+                ww = max(1, min(img_w - wx0, ww))
+                wh = max(1, min(img_h - wy0, wh))
+                with _open_asset_window_reader(asset_path, info) as (read_window, value_range):
+                    arr, valid = read_window(wx0, wy0, ww, wh)
+                    valid_arr = np.asarray(valid, dtype=bool)
+                    valid_fraction = float(np.mean(valid_arr)) if valid_arr.size > 0 else 1.0
+                    rgb_patch = _to_rgb_uint8(arr, valid, value_range=value_range, channel_first=(info.kind == "raster"))
     except Exception:
         try:
             from PIL import Image
@@ -230,15 +285,16 @@ def diagnose_missed_issue(
     near_markers: list[dict[str, Any]] | None = None,
     raw_image_check: dict[str, Any] | None = None,
     probe_model: bool = False,
+    _batch_ctx: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Determine and log why a user-added or GeoJSON-imported defect was missed during inference."""
     now_utc = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    cmap = load_class_map()
+    cmap = (_batch_ctx.get("cmap") if isinstance(_batch_ctx, dict) else None) or load_class_map()
     cls_entry = cmap.model_by_index.get(int(class_index), {})
     resolved_cls_name = str(class_name or cls_entry.get("name") or f"class_{class_index}")
     resolved_disp_name = inference_display_name(cls_entry) if cls_entry else resolved_cls_name
 
-    job = store.get_job_summary(job_id) or {}
+    job = (_batch_ctx.get("job") if isinstance(_batch_ctx, dict) and _batch_ctx.get("job") is not None else None) or (store.get_job_summary(job_id) or {})
     req = job.get("request") if isinstance(job.get("request"), dict) else {}
     res = job.get("result") if isinstance(job.get("result"), dict) else {}
     run_id = str(job.get("run_id") or "")
@@ -290,7 +346,11 @@ def diagnose_missed_issue(
     intersecting_tiles: list[str] = []
     if width > tw or height > th:
         try:
-            windows = make_tile_windows(width, height, overlap_fraction=overlap, tile_width=tw, tile_height=th)
+            windows = (
+                _batch_ctx["windows"]
+                if (isinstance(_batch_ctx, dict) and _batch_ctx.get("windows") is not None)
+                else make_tile_windows(width, height, overlap_fraction=overlap, tile_width=tw, tile_height=th)
+            )
             bx0, by0, bx1, by1 = poly_obj.bounds
             for w in windows:
                 if w.x_off > bx1 or (w.x_off + w.width) < bx0 or w.y_off > by1 or (w.y_off + w.height) < by0:
@@ -306,7 +366,7 @@ def diagnose_missed_issue(
             factors["fully_containing_tiles"] = containing_tiles[:4]
             factors["crosses_tile_seam"] = crosses_tile_seam
         except Exception:
-            pass
+            logging.getLogger(__name__).debug("Non-fatal fallback at line 309", exc_info=True)
 
     filtered_by_dims = False
     dims_detail = ""
@@ -352,10 +412,47 @@ def diagnose_missed_issue(
                                     f"{min_ratio:.0%} of configured module size ({s0[0]:.2f}m × {s0[1]:.2f}m)."
                                 )
         except Exception:
-            pass
+            logging.getLogger(__name__).debug("Non-fatal fallback at line 355", exc_info=True)
 
     nms_suppressed_by: dict[str, Any] | None = None
-    if run_id and hasattr(store, "list_detections"):
+    if isinstance(_batch_ctx, dict) and _batch_ctx.get("model_det_entries") is not None:
+        entries = _batch_ctx["model_det_entries"]
+        if entries:
+            # HR-67-DIAG-STRTREE: Use STRtree spatial index (built once per batch) so each missed issue checks O(log N) boxes.
+            from .obb import _spatial_candidates, _spatial_index
+            spatial = _batch_ctx.get("model_det_spatial")
+            if spatial is None:
+                spatial = _spatial_index([e[2] for e in entries])
+                _batch_ctx["model_det_spatial"] = spatial
+            s_tree, s_id_map, s_wkb_map, s_tree_idx = spatial
+            cand_positions = (
+                sorted(_spatial_candidates(s_tree, s_id_map, s_wkb_map, s_tree_idx, poly_obj, len(entries)))
+                if s_tree is not None or (isinstance(s_wkb_map, dict) and "__grid_fallback__" in s_wkb_map)
+                else range(len(entries))
+            )
+            bx0, by0, bx1, by1 = poly_obj.bounds
+            for pos_e in cand_positions:
+                rid, row, rp, r_bounds, r_area = entries[pos_e]
+                if rid == str(detection_id):
+                    continue
+                if r_bounds[2] < bx0 or r_bounds[0] > bx1 or r_bounds[3] < by0 or r_bounds[1] > by1:
+                    continue
+                if not rp.intersects(poly_obj):
+                    continue
+                inter = float(rp.intersection(poly_obj).area)
+                iou = inter / max(1e-9, float(r_area + poly_obj.area - inter))
+                cont = inter / max(1e-9, min(float(r_area), float(poly_obj.area)))
+                if iou >= 0.22 or cont >= 0.50:
+                    nms_suppressed_by = {
+                        "overlapping_detection_id": rid,
+                        "overlapping_class": row.get("class_display_name") or row.get("class_name"),
+                        "overlapping_status": "excluded" if row.get("excluded") else row.get("review_status"),
+                        "iou": round(iou, 3),
+                        "containment": round(cont, 3),
+                    }
+                    factors["overlapping_model_detection"] = nms_suppressed_by
+                    break
+    elif run_id and hasattr(store, "list_detections"):
         try:
             all_rows = store.list_detections(run_id, include_retired=True, include_excluded=True)
             for row in all_rows:
@@ -382,9 +479,10 @@ def diagnose_missed_issue(
                     factors["overlapping_model_detection"] = nms_suppressed_by
                     break
         except Exception:
-            pass
+            logging.getLogger(__name__).debug("Non-fatal fallback at line 385", exc_info=True)
 
-    contrast_info = _local_window_contrast(source_p, polygon) if source_p.is_file() else {}
+    _pre_reader = _batch_ctx.get("preopened_reader") if isinstance(_batch_ctx, dict) else None
+    contrast_info = _local_window_contrast(source_p, polygon, preopened_reader=_pre_reader) if (_pre_reader is not None or source_p.is_file()) else {}
     patch_rgb = contrast_info.pop("patch_rgb", None)
     patch_origin = contrast_info.pop("patch_origin", (0, 0))
     factors.update(contrast_info)
@@ -486,7 +584,11 @@ def diagnose_missed_issue(
         "summary": summary,
         "factors": factors,
     }
-    log_file = append_missed_diagnostic_log(app_home, log_entry)
+    if isinstance(_batch_ctx, dict) and isinstance(_batch_ctx.get("deferred_logs"), list):
+        _batch_ctx["deferred_logs"].append(log_entry)
+        log_file = MISSED_DIAGNOSTICS_LOG_NAME
+    else:
+        log_file = append_missed_diagnostic_log(app_home, log_entry)
     return {
         "reason_code": reason_code,
         "reason_label": reason_label,
@@ -566,7 +668,9 @@ def check_issue_in_raw_images(
         raw_files = discover_raw_image_paths(eff_raw_folder)
         candidate_raw_total = len(raw_files)
         if raw_files:
-            from .plugins.raw_frame_registration import RawFrameRegistrar, embedded_photo_pose
+            # HR-61-OPT2-REG-IMPORT: Use OrthomosaicRegistrar with required target_crs and context-manager cleanup
+            # to prevent GeoTIFF file-handle leaks on Windows NTFS during on-demand raw-frame checks.
+            from .plugins.raw_frame_registration import OrthomosaicRegistrar, embedded_photo_pose
             pts_np = np.asarray(polygon, dtype=np.float64)
             cx_px, cy_px = float(np.mean(pts_np[:, 0])), float(np.mean(pts_np[:, 1]))
             a, b, c, d_t, e, f = (float(v) for v in ortho_asset["transform"][:6])
@@ -574,45 +678,52 @@ def check_issue_in_raw_images(
             target_my = d_t * cx_px + e * cy_px + f
             ortho_crs = str(ortho_asset.get("crs_wkt") or ortho_asset.get("crs") or "")
 
-            registrar = RawFrameRegistrar(
-                ortho_p,
-                calibration_path=eff_cal_path,
-                calibration_crs=eff_cal_crs,
-            )
-            ranked_files: list[tuple[float, Path]] = []
-            unposed_files: list[Path] = []
-            for rf in raw_files:
-                pose = registrar.camera_pose_for(rf) or (embedded_photo_pose(rf, ortho_crs) if ortho_crs else None)
-                if pose is not None and math.isfinite(float(pose.x)) and math.isfinite(float(pose.y)):
-                    ranked_files.append((math.hypot(float(pose.x) - target_mx, float(pose.y) - target_my), rf))
-                else:
-                    unposed_files.append(rf)
-            ranked_files.sort(key=lambda item: item[0])
-            shortlist = [rf for _, rf in ranked_files[:12]] + unposed_files[: max(0, 12 - len(ranked_files[:12]))]
-
             dynamic_regs: list[dict[str, Any]] = []
-            for rf in shortlist:
-                reg = registrar.register(rf)
-                if reg.status == "registered" and reg.homography:
-                    iw, ih = 640, 512
-                    try:
-                        from PIL import Image
-                        with Image.open(rf) as im_r:
-                            iw, ih = im_r.size
-                    except Exception:
-                        pass
-                    dynamic_regs.append({
-                        "image": str(rf),
-                        "image_path": str(rf),
-                        "image_name": rf.name,
-                        "status": "registered",
-                        "method": reg.method,
-                        "homography": [list(r_row) for r_row in reg.homography],
-                        "width": iw,
-                        "height": ih,
-                        "inliers": reg.inliers,
-                    })
-                    newly_registered_count += 1
+            if ortho_crs:
+                with OrthomosaicRegistrar(
+                    ortho_p,
+                    target_crs=ortho_crs,
+                    calibration_path=eff_cal_path,
+                    calibration_crs=eff_cal_crs,
+                    support_image_paths=raw_files[:24],
+                ) as registrar:
+                    ranked_files: list[tuple[float, Path]] = []
+                    unposed_files: list[Path] = []
+                    for rf in raw_files:
+                        pose = registrar.camera_pose_for(rf) or embedded_photo_pose(rf, ortho_crs)
+                        if pose is not None and math.isfinite(float(pose.x)) and math.isfinite(float(pose.y)):
+                            ranked_files.append((math.hypot(float(pose.x) - target_mx, float(pose.y) - target_my), rf))
+                        else:
+                            unposed_files.append(rf)
+                    ranked_files.sort(key=lambda item: item[0])
+                    shortlist = [rf for _, rf in ranked_files[:12]] + unposed_files[: max(0, 12 - len(ranked_files[:12]))]
+
+                    for rf in shortlist:
+                        reg = registrar.register(rf)
+                        if reg.status == "registered" and reg.homography and reg.absolute_anchor_verified:
+                            iw, ih = 640, 512
+                            try:
+                                from PIL import Image
+                                with Image.open(rf) as im_r:
+                                    iw, ih = im_r.size
+                            except Exception:
+                                logging.getLogger(__name__).debug("Non-fatal fallback reading raw size", exc_info=True)
+                            dynamic_regs.append({
+                                "image": str(rf),
+                                "image_path": str(rf),
+                                "image_name": rf.name,
+                                "status": "registered",
+                                "method": reg.method,
+                                "homography": [list(r_row) for r_row in reg.homography],
+                                "support_polygon": [list(pt) for pt in reg.support_polygon] if reg.support_polygon else None,
+                                "absolute_anchor_verified": bool(reg.absolute_anchor_verified),
+                                "width": iw,
+                                "height": ih,
+                                "inliers": reg.inliers,
+                                "inlier_ratio": float(reg.inlier_ratio),
+                                "median_reprojection_error_px": reg.median_reprojection_error,
+                            })
+                            newly_registered_count += 1
             if dynamic_regs:
                 registered_frames = registered_frames + dynamic_regs
                 near_paths, near_markers = project_ortho_box_to_nearest_raw_frames(polygon, registered_frames, top_k=4)
@@ -669,7 +780,7 @@ def check_issue_in_raw_images(
                         dt_v = float(tm_one["delta_t_c"])
                         max_dt = dt_v if max_dt is None else max(max_dt, dt_v)
             except Exception:
-                pass
+                logging.getLogger(__name__).debug("Non-fatal fallback at line 672", exc_info=True)
 
         raw_contrast = _local_window_contrast(r_path, poly_px)
         r_patch = raw_contrast.pop("patch_rgb", None)
@@ -755,6 +866,54 @@ def check_issue_in_raw_images(
         origin="raw_image_verification", near_markers=top2_markers,
         raw_image_check=raw_summary, probe_model=probe_model,
     )
+
+    # HR-60-OPT2-WIRE: Record explicit raw-frame miss provenance & marked raw crop whenever covering raw frames
+    # fail to detect the verified defect at operational confidence.
+    op_conf_thresh = float(req.get("conf") or 0.25)
+    if frame_checks and (max_det_conf is None or max_det_conf < op_conf_thresh):
+        try:
+            from .config import load_class_map as _load_cm_opt2
+            from .export import render_single_issue_marked_jpeg as _render_opt2_raw
+            from .feedback_manager import record_option2_raw_miss_routing
+
+            chosen_fc = present_frames[0] if present_frames else frame_checks[0]
+            raw_src_p = Path(str(chosen_fc["image_path"]))
+            cmap_opt2 = _load_cm_opt2()
+            cls_info_opt2 = cmap_opt2.model_by_index.get(int(class_index), {})
+            cls_name_opt2 = str(cls_info_opt2.get("name") or f"class_{int(class_index)}")
+            proj_id_opt2 = str((job or {}).get("project_id") or (store.ensure_default_project() or {}).get("id") or "default")
+            det_id_opt2 = str(detection_id or "adhoc-check")
+            safe_det_opt2 = re.sub(r"[^A-Za-z0-9._-]+", "_", det_id_opt2)[:64] or "det"
+            crop_out_p: Path | None = None
+            if raw_src_p.is_file():
+                crop_dir = Path(app_home).expanduser().resolve() / "logs" / "option2_raw_miss_crops" / proj_id_opt2
+                crop_out_p = crop_dir / f"{safe_det_opt2}__{raw_src_p.stem}_marked_crop.jpg"
+                _render_opt2_raw(
+                    raw_src_p,
+                    {
+                        "detection_id": det_id_opt2,
+                        "class_index": int(class_index),
+                        "polygon_px": chosen_fc.get("polygon_px"),
+                        "marker_px": chosen_fc.get("marker_px"),
+                        "t_max_c": chosen_fc.get("t_max_c"),
+                        "delta_t_c": chosen_fc.get("delta_t_c"),
+                    },
+                    cmap_opt2,
+                    output_path=crop_out_p,
+                    crop_to_strip=True,
+                    strip_size=512,
+                )
+            routing_rec = record_option2_raw_miss_routing(
+                app_home=Path(app_home),
+                project_id=proj_id_opt2,
+                detection_id=det_id_opt2,
+                raw_image_path=str(raw_src_p),
+                class_name=cls_name_opt2,
+                crop_path=str(crop_out_p) if crop_out_p is not None else None,
+            )
+            raw_summary["option2_raw_miss_routing"] = routing_rec
+        except Exception:
+            logging.getLogger(__name__).debug("Non-fatal Option 2 raw-miss routing skip", exc_info=True)
 
     if detection_id and hasattr(store, "update_detection_diagnostics"):
         persist_payload: dict[str, Any] = {

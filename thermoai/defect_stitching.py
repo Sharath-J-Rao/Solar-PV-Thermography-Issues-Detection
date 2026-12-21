@@ -11,7 +11,7 @@ import hashlib
 import json
 import logging
 import math
-from typing import Any, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 import numpy as np
 from shapely.geometry import Polygon
@@ -108,6 +108,9 @@ def stitch_tile_spanning_detections(
     detections: Iterable[OBBDetection],
     *,
     class_names_by_index: Mapping[int, str] | None = None,
+    source_width: int | None = None,
+    source_height: int | None = None,
+    cancel_check: Callable[[], None] | None = None,
 ) -> list[OBBDetection]:
     """Consolidate eligible same-class seam fragments into one logical OBB.
 
@@ -198,6 +201,8 @@ def stitch_tile_spanning_detections(
         tree, identity_map, wkb_map, tree_indices = _spatial_index(local_polys)
         rule = LOGICAL_DEFECT_STITCH_RULES[class_name]
         for local_i, global_i in enumerate(indexes):
+            if cancel_check is not None and (local_i & 63) == 0:
+                cancel_check()
             poly_a = polygons[global_i]
             if poly_a is None:
                 continue
@@ -245,6 +250,14 @@ def stitch_tile_spanning_detections(
             if len(coords) != 4 or not np.isfinite(np.asarray(coords, dtype=float)).all():
                 output.extend(items[index] for index in members)
                 continue
+            # HR-78-STITCH-BOUNDS-CLAMP: Minimum rotated rectangles around multi-tile hulls can protrude
+            # slightly beyond [0..W, 0..H] near orthomosaic edges; clamp strictly inside raster bounds.
+            if source_width is not None and source_height is not None and source_width > 0 and source_height > 0:
+                fw, fh = float(source_width), float(source_height)
+                coords = tuple((min(fw, max(0.0, cx)), min(fh, max(0.0, cy))) for cx, cy in coords)
+                if _valid_polygon(coords) is None:
+                    output.extend(items[index] for index in members)
+                    continue
             canonical_index = max(members, key=lambda index: (items[index].confidence, -index))
             canonical = items[canonical_index]
             source_ids = sorted({str(items[index].source_id) for index in members if items[index].source_id})

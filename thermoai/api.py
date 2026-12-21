@@ -339,6 +339,11 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 live_app.state.inference_worker_process = None
 
     app = FastAPI(title="HelioRise — Solar PV Thermography Workstation", version=__version__, lifespan=app_lifespan)
+    try:
+        from starlette.middleware.gzip import GZipMiddleware
+        app.add_middleware(GZipMiddleware, minimum_size=2048, compresslevel=4)
+    except Exception:
+        logging.getLogger(__name__).debug("Non-fatal fallback at line 346", exc_info=True)
     from .auth import (
         AuthError,
         SlidingWindowRateLimiter,
@@ -619,7 +624,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         @app.middleware("http")
         async def enforce_inference_only_boundary(request: Request, call_next):
             p = request.url.path.rstrip("/")
-            if any(p == pref or p.startswith(pref + "/") or p.startswith("/api/v1/annotation/export") for pref in ("/api/v1/train", "/api/v1/dataset", "/api/v1/labels")) and not (p.startswith("/api/v1/train/jobs/") and p.endswith("/detect")):
+            if (any(p == pref or p.startswith(pref + "/") or p.startswith("/api/v1/annotation/export") for pref in ("/api/v1/train", "/api/v1/dataset", "/api/v1/labels", "/api/v1/model/export-onnx", "/api/v1/vlm/export-sft-rag", "/api/v1/vlm/sft-packages")) or p == "/api/v1/model/export-onnx-zip") and not (p.startswith("/api/v1/train/jobs/") and p.endswith("/detect")):
                 return JSONResponse(status_code=403, content={"detail": "Training and dataset-authoring endpoints are disabled in standalone inference-only deployment (SOLARPV_INFERENCE_ONLY=1)."})
             if (p == "/api/v1/system/logs" or p.startswith("/api/v1/system/logs/")) and os.environ.get("SOLARPV_ALLOW_INFERENCE_ONLY_LOGS", "0").strip() != "1":
                 return JSONResponse(status_code=403, content={"detail": "System log endpoints are disabled in standalone inference-only deployment unless SOLARPV_ALLOW_INFERENCE_ONLY_LOGS=1."})
@@ -718,6 +723,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             snapshot = dict(app.state.training_snapshot)
         job_id = getattr(app.state, "active_training_job_id", None)
         job = store.get_job_status(job_id) if job_id else None
+        terminal_transition = False
         if job is None or job.get("kind") != "training" or job.get("status") not in {"queued", "running", "cancelling"}:
             latest = store.get_latest_active_job_status("training")
             if latest:
@@ -726,6 +732,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 job = store.get_job_status(job_id)
             elif job_id and job is not None and job.get("status") in {"completed", "failed", "cancelled", "interrupted"}:
                 app.state.active_training_job_id = None
+                terminal_transition = True
         if job and job.get("kind") == "training":
             progress = job.get("progress") or {}
             raw_phase = str(job.get("phase") or "")
@@ -748,6 +755,18 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 "run_id": job.get("run_id"),
                 "error": job.get("error"),
             }
+            if terminal_transition:
+                with app.state.training_snapshot_lock:
+                    app.state.training_snapshot.update(snapshot)
+        elif str(snapshot.get("status") or "").strip().lower() in {"queued", "preparing", "running", "paused", "cancelling"}:
+            # HR-77-04: Never return a stale active in-memory snapshot when SQLite reports no active training job.
+            snapshot["status"] = "idle"
+            snapshot["phase"] = None
+            snapshot["job_id"] = None
+            with app.state.training_snapshot_lock:
+                app.state.training_snapshot["status"] = "idle"
+                app.state.training_snapshot["phase"] = None
+                app.state.training_snapshot["job_id"] = None
         return snapshot
 
     def installation_path_state_files() -> tuple[Path, Path]:
@@ -960,7 +979,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                             fallback["multiple_module_dimensions"] = "true" if multiple else "false"
                             fallback["module_dimensions_json"] = json.dumps(rows)
                 except (ValueError, TypeError, json.JSONDecodeError):
-                    pass
+                    logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 968")
         merged = sanitize_ui_context(fallback)
         merged.update(live)
         if "conf" not in merged and det_settings.get("Conf") is not None:
@@ -998,6 +1017,24 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             raise HTTPException(status_code=422, detail="Invalid AI conversation identifier.") from exc
         return {"conversation_id": normalized_id, "messages": store.get_ai_chat_messages(normalized_id, limit=48),
                 "retention": {"max_messages": 100, "max_age_days": 90}}
+
+    @app.post("/api/v1/train/ai/conversation/{conversation_id}/clear")
+    def clear_ai_training_conversation(conversation_id: str) -> dict[str, Any]:
+        """Clear persisted AI Advisor conversation messages and any pending actions for that session."""
+        from .ai_copilot import clear_pending_actions_for_conversation
+        try:
+            normalized_id = str(uuid.UUID(conversation_id))
+        except (TypeError, ValueError, AttributeError) as exc:
+            raise HTTPException(status_code=422, detail="Invalid AI conversation identifier.") from exc
+        deleted_messages = store.clear_ai_chat_messages(normalized_id)
+        discarded_actions = clear_pending_actions_for_conversation(normalized_id, ledger=ai_action_ledger)
+        sweep_copilot_attachments(force=True)
+        return {
+            "cleared": True,
+            "conversation_id": normalized_id,
+            "deleted_messages": deleted_messages,
+            "discarded_actions": discarded_actions,
+        }
 
 
     @app.get("/api/v1/vlm/status")
@@ -1254,7 +1291,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                     meta = json.loads(stream.read(8192).decode("utf-8"))
                 extension = str(meta.get("suffix", ""))
                 image_path = attachment_root / f"{attachment_id}{extension}"
-                if extension not in {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".btf"}:
+                if extension not in {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".btf", ".mbtiles"}:
                     raise ValueError("Unsupported attachment type")
                 reject_linked_path_components(app_home, image_path, label="Co-Pilot attachment")
                 attachment_descriptions.append(f"{attachment_id}: {str(meta.get('name', 'image'))[:160]} ({int(meta.get('size', 0))} bytes)")
@@ -1272,7 +1309,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                             "url": "data:image/jpeg;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")}})
                     except Exception:
                         # Large/unsupported raster formats remain usable for detection tools; omit vision preview.
-                        pass
+                        logging.getLogger(__name__).debug("Non-fatal fallback at line 1280", exc_info=True)
             except (OSError, ValueError, TypeError, json.JSONDecodeError, UnicodeDecodeError) as exc:
                 raise HTTPException(status_code=404, detail=f"AI Advisor attachment is missing or invalid: {exc}") from exc
         if attachment_ids:
@@ -1770,7 +1807,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                     vram_gib = round(float(props.total_memory) / (1024 ** 3), 1)
                     gpu_name = str(props.name)
             except Exception:
-                pass
+                logging.getLogger(__name__).debug("Non-fatal fallback at line 1778", exc_info=True)
             train_imgs = int(ds_summary.get("train_image_count") or 0)
             val_imgs = int(ds_summary.get("validation_image_count") or 0)
             total_imgs = train_imgs + val_imgs
@@ -1937,13 +1974,13 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                         with open_regular_file_verified(meta_path) as stream:
                             metadata = json.loads(stream.read(8192).decode("utf-8"))
                         suffix = str(metadata.get("suffix", "")).casefold()
-                        if suffix not in {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".btf"}:
+                        if suffix not in {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".btf", ".mbtiles"}:
                             raise ValueError("Unsupported image attachment for detection.")
                         source = app_home / "cache" / "ai_attachments" / f"{attachment_id}{suffix}"
                         target = staged_root / (str(attachment_id) + suffix)
                         copy_regular_file_verified(source, target, max_bytes=512 * 1024 * 1024)
                         paths.append(target)
-                    if len(paths) == 1 and paths[0].suffix.casefold() in {".tif", ".tiff", ".btf"}:
+                    if len(paths) == 1 and paths[0].suffix.casefold() in {".tif", ".tiff", ".btf", ".mbtiles"}:
                         mode, asset_path, raw_folder_path = "orthomosaic_only", str(paths[0]), None
                     else:
                         mode, asset_path, raw_folder_path = "standalone_thermal_batch", None, str(staged_root)
@@ -2120,7 +2157,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                         detection_id=det_id_val,
                     )
                 except Exception:
-                    pass
+                    logging.getLogger(__name__).debug("Non-fatal fallback at line 2128", exc_info=True)
 
         if name == "remove_detection":
             job_id_rm = str(arguments.get("job_id", ""))
@@ -2775,10 +2812,35 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         saved_tr = (settings.get() or {}).get("TRAINING") or {}
         ds_parent, d_yaml, val_dir = request.dataset_parent, request.data_yaml, request.validation_dataset_dir
         if hosted_data_root is not None:
-            if ds_parent: ds_parent = str(resolve_within_root(hosted_data_root, Path(ds_parent).expanduser(), label="Preflight dataset", must_exist=True))
-            if d_yaml: d_yaml = str(resolve_within_root(hosted_data_root, Path(d_yaml).expanduser(), label="Preflight yaml", must_exist=True))
-            if val_dir: val_dir = str(resolve_within_root(hosted_data_root, Path(val_dir).expanduser(), label="Preflight val", must_exist=True))
-        return run_production_training_preflight(app_home=app_home, dataset_parent=ds_parent, data_yaml=d_yaml, variant=str(request.variant or saved_tr.get("Variant") or "yolo26m-obb"), requested_device=str(saved_tr.get("Device") or "auto"), split_strategy=str(request.split_strategy or "image"), validation_fraction=float(request.validation_fraction or 0.2), technology_filter=str(request.technology_filter or "all"), validation_dataset_dir=val_dir, base_weights=(str(saved_tr.get("BaseModel") or "").strip() if saved_tr.get("FineTune") else None), finetune_mode=bool(saved_tr.get("FineTune")))
+            try:
+                if ds_parent:
+                    reject_linked_path_components(hosted_data_root, Path(ds_parent).expanduser(), label="Preflight dataset")
+                    ds_parent = str(resolve_within_root(hosted_data_root, Path(ds_parent).expanduser(), label="Preflight dataset", must_exist=True))
+                if d_yaml:
+                    reject_linked_path_components(hosted_data_root, Path(d_yaml).expanduser(), label="Preflight yaml")
+                    d_yaml = str(resolve_within_root(hosted_data_root, Path(d_yaml).expanduser(), label="Preflight yaml", must_exist=True))
+                if val_dir:
+                    reject_linked_path_components(hosted_data_root, Path(val_dir).expanduser(), label="Preflight val")
+                    val_dir = str(resolve_within_root(hosted_data_root, Path(val_dir).expanduser(), label="Preflight val", must_exist=True))
+            except (PathBoundaryError, OSError, RuntimeError, ValueError) as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+        pf_neg_samples = None
+        pf_review_yamls: list[Path] | None = None
+        try:
+            pf_neg_samples = negative_sample_store().collect_images()
+            if getattr(request, "include_reviewed_missed_issues", False):
+                from .annotation import list_review_dataset_yamls
+                proj = store.ensure_default_project()
+                pf_review_yamls = (
+                    list_review_dataset_yamls(app_home / "reviewed_missed_issues" / proj["id"])
+                    + list_review_dataset_yamls(app_home / "reviewed_confirmed_positives" / proj["id"])
+                )
+        except Exception:
+            logging.getLogger(__name__).debug("Preflight optional feedback/negatives probe warning", exc_info=True)
+        eff_preflight_dev = str(saved_tr.get("TrainDevice") or "").strip()
+        if not eff_preflight_dev or eff_preflight_dev.lower() == "auto":
+            eff_preflight_dev = str(saved_tr.get("Device") or "auto")
+        return run_production_training_preflight(app_home=app_home, dataset_parent=ds_parent, data_yaml=d_yaml, variant=str(request.variant or saved_tr.get("Variant") or "yolo26m-obb"), requested_device=eff_preflight_dev, split_strategy=str(request.split_strategy or "image"), validation_fraction=float(request.validation_fraction or 0.2), technology_filter=str(request.technology_filter or "all"), validation_dataset_dir=val_dir, base_weights=(str(saved_tr.get("BaseModel") or "").strip() if saved_tr.get("FineTune") else None), finetune_mode=bool(saved_tr.get("FineTune")), negative_samples=pf_neg_samples, training_only_yamls=pf_review_yamls, include_grayscale_mirrors=bool(getattr(request, "include_grayscale_mirrors", False)))
 
     @app.post("/api/v1/train/prepare")
     def prepare_training_dataset(request: PrepareDatasetRequest) -> dict[str, Any]:
@@ -2808,6 +2870,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 validation_dataset_dir=request.validation_dataset_dir,
                 negative_samples=negative_images,
                 training_only_yamls=review_yamls,
+                include_grayscale_mirrors=bool(request.include_grayscale_mirrors),
             )
             result["reviewed_missed_issues_included"] = bool(review_yamls)
             result["reviewed_missed_issue_dataset_yamls"] = [str(path) for path in review_yamls]
@@ -2866,6 +2929,29 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 if k in {"source_parent", "reviewed_missed_issues_included", "ai_experiment_context", "split_strategy"}
             }
             request = request.model_copy(update={"prepared_dataset_summary": slim_summary})
+        training_dispatch_mode = os.environ.get("SOLARPV_TRAINING_DISPATCH_MODE", "local").strip().casefold()
+        if training_dispatch_mode == "external":
+            ext_job_id = uuid.uuid4().hex
+            ext_proj = store.ensure_default_project()
+            try:
+                with accelerator_dispatch_guard():
+                    ext_run_id = store.create_training_run_job_if_idle(ext_job_id, ext_proj["id"], request.model_dump())
+            except StoreError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            app.state.active_training_job_id = ext_job_id
+            with app.state.training_snapshot_lock:
+                app.state.training_snapshot.update({
+                    "status": "queued", "job_id": ext_job_id, "run_id": ext_run_id,
+                    "message": "Queued for external training-worker service.",
+                })
+            return {
+                "status": "queued",
+                "job_id": ext_job_id,
+                "run_id": ext_run_id,
+                "project_id": ext_proj["id"],
+                "dispatch_mode": "external",
+                "message": "Training job queued for external training-worker container.",
+            }
         if not app.state.training_run_lock.acquire(blocking=False):
             raise HTTPException(status_code=409, detail="A training run is already active. Wait for it to finish before starting another.")
         job_id = uuid.uuid4().hex
@@ -2883,6 +2969,24 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             except StoreError as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
             app.state.active_training_job_id = job_id
+            # HR-82-DETECTOR-VRAM-RELEASE: Free idle local inference worker VRAM before spawning training.
+            # Hosted external workers are never touched; next Detect request auto-respawns the local worker cleanly.
+            if inference_dispatch_mode != "external":
+                _inf_ch = getattr(app.state, "inference_worker_channel", None)
+                _inf_proc = getattr(_inf_ch, "process", None) if _inf_ch is not None else None
+                if _inf_ch is not None and _inf_proc is not None and _inf_proc.poll() is None:
+                    try:
+                        _active_inf = store.get_latest_active_job_status("inference") if hasattr(store, "get_latest_active_job_status") else None
+                        if _active_inf is None:
+                            _inf_ch.stop(grace_seconds=3.0)
+                            app.state.inference_worker_process = None
+                            logging.getLogger(__name__).info(
+                                "Stopped idle local inference worker before training to reclaim GPU VRAM."
+                            )
+                    except Exception:
+                        logging.getLogger(__name__).debug(
+                            "Could not stop idle local inference worker before training", exc_info=True
+                        )
             worker_dir = app_home / "cache" / "training_workers"
             if (is_link_or_reparse_point(app_home / "cache")
                     or is_link_or_reparse_point(worker_dir)):
@@ -2914,7 +3018,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             logs_dir = app_home / "logs"
             if is_link_or_reparse_point(logs_dir):
                 raise OSError("Training worker log directory cannot be a link or Windows reparse point.")
-            if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", str(job_id)):
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", str(job_id)):
                 raise ValueError("Invalid training job identifier.")
             logs_dir.mkdir(parents=True, exist_ok=True)
             reject_linked_path_components(app_home, logs_dir, label="Training worker log directory")
@@ -3020,7 +3124,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                     try:
                         app.state.training_run_lock.release()
                     except RuntimeError:
-                        pass
+                        logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 3077")
 
             threading.Thread(
                 target=supervise_training_worker, daemon=True,
@@ -3071,8 +3175,6 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
 
     @app.post("/api/v1/train", status_code=202)
     def start_training(request: TrainRequest) -> dict[str, Any]:
-        if store.get_latest_active_job_status("dataset") is not None:
-            raise HTTPException(status_code=409, detail="Make Data is currently running. Wait for Make Data to finish or cancel it before starting training (parallel Make Data is permitted during inference only).")
         # Validate a directly selected dataset YAML before creating a persistent job
         # or spawning a worker. Without this preflight, malformed class taxonomies
         # were accepted with HTTP 202 and only failed asynchronously in the child,
@@ -3327,7 +3429,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                             "exists": True,
                         })
         except Exception:
-            pass
+            logging.getLogger(__name__).debug("Non-fatal fallback at line 3359", exc_info=True)
         return {"models": items, "active_weights_path": active_path}
 
     @app.post("/api/v1/models/register-uploaded", status_code=201)
@@ -3539,7 +3641,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                     if not is_link_or_reparse_point(candidate) and candidate.is_file() and candidate.suffix.lower() in {".pt", ".onnx"}:
                         return str(candidate)
             except Exception:
-                pass
+                logging.getLogger(__name__).debug("Non-fatal fallback at line 3571", exc_info=True)
             try:
                 wf_raw = str(((settings.get() or {}).get("PATHS") or {}).get("WeightsFolder") or "").strip()
                 if wf_raw:
@@ -3555,7 +3657,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                         if cands:
                             return str(cands[0].resolve())
             except Exception:
-                pass
+                logging.getLogger(__name__).debug("Non-fatal fallback at line 3587", exc_info=True)
             return None
 
         resolved_weights_input = str(request.weights_path or "").strip() or _resolve_active_model_path()

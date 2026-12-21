@@ -1,0 +1,6 @@
+{
+  "version": "2.9.67.88",
+  "checkpoint": "cp0054",
+  "display_name": "HelioRise — Solar PV Thermography Workstation",
+  "package_scope": "Cycle 107 (cp0054). YOLO26-OBB Train/Val/Infer Head Parity, Consolidation BN & Ignore-Mask Warmup Fixes, Resolved Config None-Safety, and Validation Mask Audit: (1) HR-88-HEAD-PARITY: Pass nms=not config.nms_free in YOLO26OBBAdapter.train() so validation and best.pt selection use the same head as deployment, and auto-align predict_batch() (nms=True) and export_onnx() (nms=None / raw one2many) on pre-cp0054 checkpoints validated on one2many+NMS (train_args.nms=None/True, head.end2end/head._end2end=False) unless SOLARPV_FORCE_NMS_FREE=1; (2) HR-88-CONSOLIDATION-BN & HR-88-CONSOLIDATION-WARMUP: Disable freeze_bn_stats and set incomplete_label_warmup_epochs=0 on unfrozen stage_final_consolidation (freeze=0), and clamp explicit incomplete_label_warmup_epochs >= stage epochs to 0 on same-taxonomy fine-tunes in FolderMaskOBBTrainer.get_model(); (3) HR-88-RESOLVED-CFG-NONE: Fix TypeError on int(eff_warmup) when eff_warmup is None in training_job_runner.py; (4) HR-88-VAL-MASK-AUDIT: Track and log excluded unknown-folder-class predictions in FolderMaskOBBValidator."
+}

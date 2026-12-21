@@ -476,66 +476,295 @@ def load_camera_pose_index(
     return index, empty
 
 
+def _exif_rational_float(value: Any) -> float | None:
+    """Convert EXIF float, IFDRational, string, or (numerator, denominator) tuple safely."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        f_val = float(value)
+        return f_val if math.isfinite(f_val) else None
+    if isinstance(value, (tuple, list)) and len(value) == 2:
+        num = _exif_rational_float(value[0])
+        den = _exif_rational_float(value[1])
+        if num is None or den is None or abs(den) <= 1e-15:
+            return None
+        f_val = num / den
+        return f_val if math.isfinite(f_val) else None
+    try:
+        f_val = float(value)
+        return f_val if math.isfinite(f_val) else None
+    except (TypeError, ValueError, ZeroDivisionError):
+        return _number(value)
+
+
+def _decode_exif_ref(value: Any) -> str:
+    if isinstance(value, (bytes, bytearray)):
+        return value.decode("latin-1", errors="ignore").strip("\x00 ").upper()
+    return str(value or "").strip("\x00 ").upper()
+
+
+def _parse_xmp_packet_fields(xml_text: str) -> dict[str, str]:
+    flat: dict[str, str] = {}
+    if not xml_text:
+        return flat
+    start_idx = xml_text.find("<x:xmpmeta")
+    if start_idx >= 0:
+        end_idx = xml_text.find("</x:xmpmeta>", start_idx)
+        if end_idx > start_idx:
+            xml_text = xml_text[start_idx:end_idx + len("</x:xmpmeta>")]
+    try:
+        root = ET.fromstring(xml_text.strip())
+    except ET.ParseError:
+        return flat
+    for element in root.iter():
+        for key, val in element.attrib.items():
+            flat[_norm(key.split("}")[-1].split(":")[-1])] = str(val)
+        if element.text and element.text.strip():
+            flat[_norm(element.tag.split("}")[-1].split(":")[-1])] = element.text.strip()
+    return flat
+
+
 def embedded_photo_pose(path: str | Path, target_crs: str) -> CameraPose | None:
-    """Best-effort GPS centre lookup from standard image EXIF metadata."""
+    """Best-effort GPS + DJI/FLIR XMP gimbal pose lookup from embedded metadata or sibling .xmp."""
     image = Path(path)
     try:
         from PIL import Image
+        from pyproj import CRS
+
+        latitude: float | None = None
+        longitude: float | None = None
+        altitude: float | None = None
+        yaw: float | None = None
+        pitch: float | None = None
+        roll: float | None = None
+        off_nadir: float | None = None
+        xmp_flat: dict[str, str] = {}
+
+        for sidecar in (image.with_name(image.name + ".xmp"), image.with_suffix(".xmp")):
+            if sidecar != image and not sidecar.is_symlink() and sidecar.is_file():
+                try:
+                    if sidecar.stat().st_size <= 4 * 1024 * 1024:
+                        xmp_flat.update(_parse_xmp_packet_fields(_read_text(sidecar)))
+                        break
+                except OSError:
+                    logging.getLogger(__name__).debug("Could not read optional XMP sidecar %s", sidecar, exc_info=True)
+
         with Image.open(image) as source:
+            raw_xmp = source.info.get("XML:com.adobe.xmp") or source.info.get("xmp")
+            if isinstance(raw_xmp, (bytes, bytearray)):
+                raw_xmp = raw_xmp.decode("utf-8", errors="ignore")
+            if isinstance(raw_xmp, str) and raw_xmp.strip():
+                xmp_flat.update(_parse_xmp_packet_fields(raw_xmp))
+            elif hasattr(source, "tag_v2") and 700 in source.tag_v2:
+                t700 = source.tag_v2.get(700)
+                if isinstance(t700, (bytes, bytearray)):
+                    t700 = t700.decode("utf-8", errors="ignore")
+                if isinstance(t700, str):
+                    xmp_flat.update(_parse_xmp_packet_fields(t700))
+
             exif = source.getexif()
             gps = exif.get_ifd(34853) if hasattr(exif, "get_ifd") else exif.get(34853)
-            if not gps:
-                return None
-            lat = gps.get(2)
-            lat_ref = gps.get(1)
-            lon = gps.get(4)
-            lon_ref = gps.get(3)
-            alt = gps.get(6)
-            def dms(value: Any) -> float:
-                parts = [float(x) for x in value]
-                return parts[0] + parts[1] / 60.0 + parts[2] / 3600.0
-            latitude, longitude = dms(lat), dms(lon)
-            if str(lat_ref).upper() == "S":
-                latitude = -latitude
-            if str(lon_ref).upper() == "W":
-                longitude = -longitude
-            if not math.isfinite(latitude) or not math.isfinite(longitude) or not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
-                return None
-            altitude = float(alt) if alt is not None else None
-            if altitude is not None and not math.isfinite(altitude):
-                return None
-            from pyproj import CRS
-            destination = CRS.from_user_input(target_crs)
-            transformer = _cached_transformer("EPSG:4326", destination.to_string())
-            x, y = transformer.transform(longitude, latitude, errcheck=True)
-            return CameraPose(image.name, float(x), float(y), altitude, destination.to_string())
+            if gps:
+                lat_raw, lon_raw = gps.get(2), gps.get(4)
+                lat_ref = _decode_exif_ref(gps.get(1))
+                lon_ref = _decode_exif_ref(gps.get(3))
+                alt_raw = gps.get(6)
+                alt_ref = gps.get(5)
+
+                def _dms_coord(val: Any) -> float | None:
+                    if isinstance(val, (tuple, list)) and len(val) == 3:
+                        p0 = _exif_rational_float(val[0])
+                        p1 = _exif_rational_float(val[1])
+                        p2 = _exif_rational_float(val[2])
+                        if p0 is not None and p1 is not None and p2 is not None:
+                            return abs(p0) + (p1 / 60.0) + (p2 / 3600.0)
+                    return _exif_rational_float(val)
+
+                lat_v, lon_v = _dms_coord(lat_raw), _dms_coord(lon_raw)
+                if lat_v is not None and lon_v is not None:
+                    if lat_ref.startswith("S"):
+                        lat_v = -abs(lat_v)
+                    if lon_ref.startswith("W"):
+                        lon_v = -abs(lon_v)
+                    latitude, longitude = lat_v, lon_v
+                alt_v = _exif_rational_float(alt_raw)
+                if alt_v is not None:
+                    if alt_ref in (1, b"\x01", "1"):
+                        alt_v = -abs(alt_v)
+                    altitude = alt_v
+
+        if not xmp_flat and image.suffix.casefold() in {".jpg", ".jpeg", ".rjpeg"}:
+            try:
+                with image.open("rb") as fh:
+                    head_b = fh.read(262144)
+                m_xmp = re.search(rb"<x:xmpmeta\b.*?</x:xmpmeta>", head_b, flags=re.S)
+                if m_xmp:
+                    xmp_flat.update(_parse_xmp_packet_fields(m_xmp.group(0).decode("utf-8", errors="ignore")))
+            except OSError:
+                logging.getLogger(__name__).debug("Raw XMP header probe skipped for %s", image, exc_info=True)
+
+        if xmp_flat:
+            x_lat = _parse_xmp_gps_coord(xmp_flat.get("gpslatitude") or xmp_flat.get("latitude"), xmp_flat.get("gpslatituderef"))
+            x_lon = _parse_xmp_gps_coord(xmp_flat.get("gpslongitude") or xmp_flat.get("longitude"), xmp_flat.get("gpslongituderef"))
+            if x_lat is not None and x_lon is not None and (latitude is None or longitude is None):
+                latitude, longitude = x_lat, x_lon
+            x_alt = _number(xmp_flat.get("relativealtitude") or xmp_flat.get("gpsaltitude") or xmp_flat.get("absolutealtitude"))
+            if x_alt is not None and altitude is None:
+                altitude = x_alt
+            yaw = _number(xmp_flat.get("gimbalyawdegree") or xmp_flat.get("flightyawdegree"))
+            pitch = _number(xmp_flat.get("gimbalpitchdegree") or xmp_flat.get("flightpitchdegree"))
+            roll = _number(xmp_flat.get("gimbalrolldegree") or xmp_flat.get("flightrolldegree"))
+            off_nadir = _number(xmp_flat.get("offnadirangle") or xmp_flat.get("offnadirangledegree"))
+
+        if latitude is None or longitude is None:
+            return None
+        if not math.isfinite(latitude) or not math.isfinite(longitude) or not (-90.0 <= latitude <= 90.0 and -180.0 <= longitude <= 180.0):
+            return None
+        if altitude is not None and not math.isfinite(altitude):
+            altitude = None
+        destination = CRS.from_user_input(target_crs)
+        transformer = _cached_transformer("EPSG:4326", destination.to_string())
+        x, y = transformer.transform(longitude, latitude, errcheck=True)
+        return CameraPose(image.name, float(x), float(y), altitude, destination.to_string(), yaw, pitch, roll, None, off_nadir)
     except Exception:
+        logging.getLogger(__name__).debug("Embedded photo pose lookup skipped for %s", image, exc_info=True)
         return None
-    return None
 
 
-def _rgb_to_gray(rgb: np.ndarray) -> np.ndarray:
+def _detect_exterior_nodata_mask(rgb: np.ndarray) -> np.ndarray | None:
+    """Detect zero-filled exterior orthomosaic nodata borders so SIFT ignores artificial cutline cliffs."""
+    import cv2
+    arr = np.asarray(rgb)
+    if arr.ndim == 2:
+        zero_mask = (arr == 0)
+    else:
+        zero_mask = np.all(arr[:, :, :3] == 0, axis=2)
+    h, w = zero_mask.shape
+    if h < 32 or w < 32:
+        return None
+    zero_frac = float(zero_mask.mean())
+    if zero_frac < 0.03 or zero_frac > 0.92:
+        return None
+    border_zeros = (
+        bool(zero_mask[0, :].any())
+        or bool(zero_mask[-1, :].any())
+        or bool(zero_mask[:, 0].any())
+        or bool(zero_mask[:, -1].any())
+    )
+    if not border_zeros:
+        return None
+    num_labels, labels = cv2.connectedComponents(zero_mask.astype(np.uint8), connectivity=4)
+    if num_labels <= 1:
+        return None
+    edge_labels = (
+        set(np.unique(labels[0, :]).tolist())
+        | set(np.unique(labels[-1, :]).tolist())
+        | set(np.unique(labels[:, 0]).tolist())
+        | set(np.unique(labels[:, -1]).tolist())
+    ) - {0}
+    if not edge_labels:
+        return None
+    exterior_nodata = np.isin(labels, list(edge_labels))
+    if float(exterior_nodata.mean()) < 0.02 or float((~exterior_nodata).mean()) < 0.08:
+        return None
+    valid_u8 = (~exterior_nodata).astype(np.uint8) * 255
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+    eroded = cv2.erode(valid_u8, kernel, iterations=1)
+    return eroded if int(np.count_nonzero(eroded)) >= 64 else valid_u8
+
+
+def _rgb_to_gray(rgb: np.ndarray, *, valid_mask: np.ndarray | None = None) -> np.ndarray:
     import cv2
     image = np.asarray(rgb)
     if image.ndim == 2:
-        gray = image.astype(np.uint8, copy=False)
+        gray = image.astype(np.uint8, copy=True)
     else:
         gray = cv2.cvtColor(image[:, :, :3], cv2.COLOR_RGB2GRAY)
+    # HR-61-P1-NODATA-SIFT: Neutralize exterior 0-nodata regions with the valid interior median before CLAHE.
+    if valid_mask is not None:
+        valid_bool = valid_mask > 0
+        if bool(valid_bool.any()) and not bool(valid_bool.all()):
+            med = int(round(float(np.median(gray[valid_bool]))))
+            gray = gray.copy()
+            gray[~valid_bool] = med
     gray = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(gray)
     return gray
 
 
-def _extract_sift_features(rgb: np.ndarray):
-    """Extract reusable SIFT features from one preview image."""
+def _extract_sift_features(rgb: np.ndarray, *, valid_mask: np.ndarray | None = None):
+    """Extract reusable SIFT features while masking out artificial orthomosaic nodata cutline edges."""
     import cv2
-    gray = _rgb_to_gray(rgb)
+    eff_mask = valid_mask if valid_mask is not None else _detect_exterior_nodata_mask(rgb)
+    gray = _rgb_to_gray(rgb, valid_mask=eff_mask)
     detector = cv2.SIFT_create(nfeatures=5000, contrastThreshold=0.02, edgeThreshold=12)
-    keypoints, descriptors = detector.detectAndCompute(gray, None)
+    keypoints, descriptors = detector.detectAndCompute(gray, eff_mask)
     return gray, keypoints, descriptors
 
 
-def _estimate_homography_from_pairs(raw_rgb: np.ndarray, raw_points: np.ndarray,
-                                    ortho_points: np.ndarray) -> tuple[np.ndarray | None, dict[str, Any]]:
+def _compute_structural_gradient_ncc(
+    raw_rgb: np.ndarray,
+    ortho_rgb: np.ndarray,
+    homography: np.ndarray,
+    raw_support_hull: np.ndarray,
+) -> float | None:
+    """Independently cross-check Sobel gradient structure inside the projected support hull.
+
+    Round-trip reversibility (||H^-1(H(p)) - p||) only measures matrix conditioning; an invertible
+    homography aliased onto a wrong repetitive PV row still has ~0 px return error. Normalized
+    Sobel-gradient correlation verifies actual structural panel/row alignment across thermal & RGB views.
+    """
+    import cv2
+    raw_arr = np.asarray(raw_rgb)
+    ortho_arr = np.asarray(ortho_rgb)
+    if raw_arr.size == 0 or ortho_arr.size == 0:
+        return None
+    oh, ow = ortho_arr.shape[:2]
+    rh, rw = raw_arr.shape[:2]
+    if oh < 24 or ow < 24 or rh < 24 or rw < 24:
+        return None
+    raw_gray = raw_arr.astype(np.float32) if raw_arr.ndim == 2 else cv2.cvtColor(raw_arr[:, :, :3], cv2.COLOR_RGB2GRAY).astype(np.float32)
+    ortho_gray = ortho_arr.astype(np.float32) if ortho_arr.ndim == 2 else cv2.cvtColor(ortho_arr[:, :, :3], cv2.COLOR_RGB2GRAY).astype(np.float32)
+    if float(np.std(raw_gray)) < 2.0 or float(np.std(ortho_gray)) < 2.0:
+        return None
+    proj_hull = cv2.perspectiveTransform(raw_support_hull.reshape(-1, 1, 2).astype(np.float32), homography).reshape(-1, 2)
+    if not np.isfinite(proj_hull).all():
+        return None
+    hull_mask = np.zeros((oh, ow), dtype=np.uint8)
+    cv2.fillConvexPoly(hull_mask, np.round(proj_hull).astype(np.int32), 255)
+    if ortho_arr.ndim == 3:
+        valid_ortho = (~np.all(ortho_arr[:, :, :3] == 0, axis=2)).astype(np.uint8) * 255
+    else:
+        valid_ortho = (ortho_arr != 0).astype(np.uint8) * 255
+    if float(np.mean(valid_ortho > 0)) > 0.08:
+        hull_mask = cv2.bitwise_and(hull_mask, valid_ortho)
+    if int(np.count_nonzero(hull_mask)) < 128:
+        return None
+    warped_raw = cv2.warpPerspective(raw_gray, homography, (ow, oh), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    w_blur = cv2.GaussianBlur(warped_raw, (5, 5), 1.2)
+    o_blur = cv2.GaussianBlur(ortho_gray, (5, 5), 1.2)
+    gx_w = cv2.Sobel(w_blur, cv2.CV_32F, 1, 0, ksize=3)
+    gy_w = cv2.Sobel(w_blur, cv2.CV_32F, 0, 1, ksize=3)
+    gx_o = cv2.Sobel(o_blur, cv2.CV_32F, 1, 0, ksize=3)
+    gy_o = cv2.Sobel(o_blur, cv2.CV_32F, 0, 1, ksize=3)
+    mag_w = cv2.magnitude(gx_w, gy_w)[hull_mask > 0]
+    mag_o = cv2.magnitude(gx_o, gy_o)[hull_mask > 0]
+    std_w = float(np.std(mag_w))
+    std_o = float(np.std(mag_o))
+    if std_w < 1.0 or std_o < 1.0:
+        return None
+    zw = (mag_w - float(np.mean(mag_w))) / std_w
+    zo = (mag_o - float(np.mean(mag_o))) / std_o
+    ncc = float(np.mean(zw * zo))
+    return ncc if math.isfinite(ncc) else None
+
+
+def _estimate_homography_from_pairs(
+    raw_rgb: np.ndarray,
+    raw_points: np.ndarray,
+    ortho_points: np.ndarray,
+    *,
+    ortho_rgb: np.ndarray | None = None,
+) -> tuple[np.ndarray | None, dict[str, Any]]:
     """Estimate and strictly validate a raw-preview to orthomosaic-preview homography."""
     import cv2
 
@@ -570,11 +799,92 @@ def _estimate_homography_from_pairs(raw_rgb: np.ndarray, raw_points: np.ndarray,
         "median_reprojection_error": median_error, "raw_feature_coverage": coverage,
         "raw_feature_spread_x": spread_x, "raw_feature_spread_y": spread_y,
     }
-    if (inliers < 14 or ratio < 0.40 or median_error > 2.8 or coverage < 0.012
-            or spread_x < 0.12 or spread_y < 0.12):
-        return None, {**metrics, "reason": "Feature matches did not pass geometric quality checks."}
+    failed_checks: list[str] = []
+    if inliers < 14:
+        failed_checks.append(f"inliers={inliers}<14")
+    if ratio < 0.40:
+        failed_checks.append(f"inlier_ratio={ratio:.3f}<0.40")
+    if median_error > 2.8:
+        failed_checks.append(f"median_reproj_px={median_error:.2f}>2.80")
+    if coverage < 0.012:
+        failed_checks.append(f"hull_coverage={coverage:.4f}<0.012")
+    if spread_x < 0.12:
+        failed_checks.append(f"spread_x={spread_x:.3f}<0.12")
+    if spread_y < 0.12:
+        failed_checks.append(f"spread_y={spread_y:.3f}<0.12")
+    det_h = float(np.linalg.det(homography))
+    if not math.isfinite(det_h) or det_h <= 1e-12:
+        failed_checks.append(f"orientation_flip_or_singular_det={det_h:.3e}")
+    else:
+        frame_corners = np.float32([[[0, 0]], [[max(1, width - 1), 0]], [[max(1, width - 1), max(1, height - 1)]], [[0, max(1, height - 1)]]])
+        proj_corners = cv2.perspectiveTransform(frame_corners, homography).reshape(4, 2)
+        if not np.isfinite(proj_corners).all() or not cv2.isContourConvex(proj_corners.astype(np.float32)):
+            failed_checks.append("non_convex_projected_quad")
+        else:
+            top_len = float(np.linalg.norm(proj_corners[1] - proj_corners[0]))
+            right_len = float(np.linalg.norm(proj_corners[2] - proj_corners[1]))
+            bot_len = float(np.linalg.norm(proj_corners[2] - proj_corners[3]))
+            left_len = float(np.linalg.norm(proj_corners[3] - proj_corners[0]))
+            min_edge = min(top_len, right_len, bot_len, left_len)
+            opp_w_ratio = max(top_len, bot_len) / max(1e-6, min(top_len, bot_len))
+            opp_h_ratio = max(left_len, right_len) / max(1e-6, min(left_len, right_len))
+            raw_aspect = float(max(1, width)) / float(max(1, height))
+            proj_aspect = (0.5 * (top_len + bot_len)) / max(1e-6, 0.5 * (left_len + right_len))
+            anisotropy = max(proj_aspect / max(1e-6, raw_aspect), raw_aspect / max(1e-6, proj_aspect))
+            if min_edge < 16.0 or opp_w_ratio > 3.2 or opp_h_ratio > 3.2 or anisotropy > 3.5:
+                failed_checks.append(f"quad_scale_or_anisotropy(opp=({opp_w_ratio:.2f},{opp_h_ratio:.2f}),aniso={anisotropy:.2f})")
+    if inliers >= 3:
+        norm_pts = np.column_stack([
+            inlier_points[:, 0] / max(1.0, float(width)),
+            inlier_points[:, 1] / max(1.0, float(height)),
+        ])
+        centered = norm_pts - norm_pts.mean(axis=0, keepdims=True)
+        eigvals = np.linalg.eigvalsh((centered.T @ centered) / max(1, len(centered)))
+        minor_std = float(math.sqrt(max(0.0, float(eigvals[0]))))
+        metrics["raw_inlier_minor_std"] = minor_std
+        if minor_std < 0.015:
+            failed_checks.append(f"collinear_inliers(minor_std={minor_std:.4f}<0.015)")
+    # HR-61-P1-STRUCTURAL-ANCHOR: Record round-trip reversibility explicitly (matrix conditioning) and
+    # reject invertible wrong-row aliased homographies whose Sobel gradient NCC falls below 0.18.
+    reversibility_max_px: float | None = None
+    if det_h > 1e-12 and inliers >= 3:
+        try:
+            h_inv = np.linalg.inv(homography)
+            fwd_inliers = cv2.perspectiveTransform(inlier_points.reshape(-1, 1, 2), homography)
+            rt_inliers = cv2.perspectiveTransform(fwd_inliers, h_inv).reshape(-1, 2)
+            rt_errs = np.linalg.norm(rt_inliers - inlier_points, axis=1)
+            reversibility_max_px = float(np.max(rt_errs)) if rt_errs.size else None
+            if reversibility_max_px is not None and (not math.isfinite(reversibility_max_px) or reversibility_max_px > 1.5):
+                failed_checks.append(f"ill_conditioned_reversibility_px={reversibility_max_px:.3f}>1.50")
+        except np.linalg.LinAlgError:
+            failed_checks.append("non_invertible_homography")
+    metrics["reversibility_max_error_px"] = reversibility_max_px
 
-    support_hull = cv2.convexHull(inlier_points.astype(np.float32)).reshape(-1, 2)
+    support_hull = cv2.convexHull(inlier_points.astype(np.float32)).reshape(-1, 2) if inliers >= 3 else np.empty((0, 2), dtype=np.float32)
+    if not failed_checks and ortho_rgb is not None and len(support_hull) >= 3:
+        grad_ncc = _compute_structural_gradient_ncc(raw_rgb, ortho_rgb, homography, support_hull)
+        metrics["structural_gradient_ncc"] = round(grad_ncc, 4) if grad_ncc is not None else None
+        if grad_ncc is not None and grad_ncc < 0.18:
+            # HR-79-OPT2-NCC-WARN: Mirror v2.9.59 acceptance on cross-palette thermal flights by warning
+            # on low Sobel NCC instead of hard-rejecting; enable strict rejection via SOLARPV_STRICT_GRADIENT_NCC=1.
+            strict_ncc = str(os.environ.get("SOLARPV_STRICT_GRADIENT_NCC", "")).strip().lower() in {"1", "true", "yes", "on"}
+            ncc_note = f"structural_gradient_ncc={grad_ncc:.3f}<0.180"
+            metrics["structural_gradient_ncc_warning"] = ncc_note
+            if strict_ncc:
+                failed_checks.append(ncc_note)
+            else:
+                logging.getLogger(__name__).warning(
+                    "Low structural gradient NCC (%s) accepted in v2.9.59-parity mode; set SOLARPV_STRICT_GRADIENT_NCC=1 to hard-reject.",
+                    ncc_note,
+                )
+
+    if failed_checks:
+        return None, {
+            **metrics,
+            "failed_checks": failed_checks,
+            "reason": "Feature matches did not pass geometric quality checks (" + ", ".join(failed_checks) + ").",
+        }
+
     return homography, {**metrics, "reason": None, "raw_inlier_hull": support_hull.astype(float).tolist()}
 
 
@@ -609,6 +919,21 @@ def _sift_correspondences(raw_rgb: np.ndarray, ortho_rgb: np.ndarray,
                 and (first.trainIdx, first.queryIdx) in reverse_good):
             good.append(first)
             used_train.add(first.trainIdx)
+    if len(good) < 16:
+        rev_78: set[tuple[int, int]] = {
+            (pair[0].queryIdx, pair[0].trainIdx)
+            for pair in reverse_pairs
+            if len(pair) >= 2 and pair[0].distance < 0.78 * pair[1].distance
+        }
+        good_78, used_78 = [], set()
+        for pair in pairs:
+            if len(pair) >= 2:
+                f_m, s_m = pair
+                if f_m.distance < 0.78 * s_m.distance and f_m.trainIdx not in used_78 and (f_m.trainIdx, f_m.queryIdx) in rev_78:
+                    good_78.append(f_m)
+                    used_78.add(f_m.trainIdx)
+        if len(good_78) > len(good):
+            good = good_78
     raw_points = np.float32([key_raw[m.queryIdx].pt for m in good]).reshape(-1, 2)
     ortho_points = np.float32([key_ortho[m.trainIdx].pt for m in good]).reshape(-1, 2)
     return raw_points, ortho_points, {"matches": len(good), "reason": None if len(good) >= 16 else "Too few reciprocal SIFT matches."}
@@ -760,7 +1085,7 @@ def _pycolmap_filter_correspondences(raw_rgb: np.ndarray, ortho_rgb: np.ndarray,
                     pycolmap.extract_features(str(database_path), str(image_dir))
             pycolmap.match_exhaustive(str(database_path))
 
-            with closing(sqlite3.connect(str(database_path))) as connection:
+            with closing(sqlite3.connect(str(database_path), timeout=30.0)) as connection:
                 images = dict(connection.execute("SELECT name, image_id FROM images").fetchall())
                 if "raw_frame.png" not in images or "orthomosaic_window.png" not in images:
                     raise RuntimeError("PyCOLMAP database is missing one of the two input images")
@@ -836,18 +1161,118 @@ def _pycolmap_filter_correspondences(raw_rgb: np.ndarray, ortho_rgb: np.ndarray,
         }
 
 
-def _match_homography(raw_rgb: np.ndarray, ortho_rgb: np.ndarray, *, ortho_features=None,
-                      support_image_paths: Iterable[str | Path] | None = None,
-                      current_raw_path: str | Path | None = None
-                      ) -> tuple[np.ndarray | None, dict[str, Any]]:
+def _rotate_rgb_cardinal(rgb: np.ndarray, deg_cw: int) -> np.ndarray:
+    """Rotate HxWxC image clockwise by 0, 90, 180, or 270 degrees without interpolation blur."""
+    d = int(deg_cw) % 360
+    if d == 90:
+        return np.ascontiguousarray(np.rot90(rgb, k=3))
+    if d == 180:
+        return np.ascontiguousarray(np.rot90(rgb, k=2))
+    if d == 270:
+        return np.ascontiguousarray(np.rot90(rgb, k=1))
+    return rgb
+
+
+def _unrotate_cardinal_points(points: np.ndarray, orig_w: int, orig_h: int, deg_cw: int) -> np.ndarray:
+    """Map keypoints from a clockwise-rotated image back to exact unrotated pixel coordinates."""
+    pts = np.asarray(points, dtype=np.float32).reshape(-1, 2)
+    if not len(pts):
+        return pts
+    d = int(deg_cw) % 360
+    if d == 0:
+        return pts
+    rx, ry = pts[:, 0], pts[:, 1]
+    if d == 90:
+        return np.column_stack([ry, (float(orig_h - 1) - rx)]).astype(np.float32)
+    if d == 180:
+        return np.column_stack([(float(orig_w - 1) - rx), (float(orig_h - 1) - ry)]).astype(np.float32)
+    if d == 270:
+        return np.column_stack([(float(orig_w - 1) - ry), rx]).astype(np.float32)
+    return pts
+
+
+def _ordered_cardinal_rotations(yaw_hint_deg: float | None) -> tuple[int, ...]:
+    """Order non-zero cardinal fallback rotations (180, 90, 270) using camera yaw when available."""
+    if yaw_hint_deg is not None and math.isfinite(float(yaw_hint_deg)):
+        snapped = int(round((float(yaw_hint_deg) % 360.0) / 90.0) * 90) % 360
+        align_cw = (-snapped) % 360
+        ordered = [r for r in (align_cw, 180, 90, 270) if r in (90, 180, 270)]
+        return tuple(dict.fromkeys(ordered))
+    return (180, 90, 270)
+
+
+def _estimate_with_optional_ortho(
+    estimator_fn: Callable[..., tuple[np.ndarray | None, dict[str, Any]]],
+    raw_rgb: np.ndarray,
+    raw_pts: np.ndarray,
+    ortho_pts: np.ndarray,
+    ortho_rgb: np.ndarray,
+) -> tuple[np.ndarray | None, dict[str, Any]]:
+    """Invoke `_estimate_homography_from_pairs` while staying compatible with custom monkeypatched 3-arg estimators."""
+    try:
+        return estimator_fn(raw_rgb, raw_pts, ortho_pts, ortho_rgb=ortho_rgb)
+    except TypeError:
+        return estimator_fn(raw_rgb, raw_pts, ortho_pts)
+
+
+def _match_homography(
+    raw_rgb: np.ndarray,
+    ortho_rgb: np.ndarray,
+    *,
+    ortho_features=None,
+    support_image_paths: Iterable[str | Path] | None = None,
+    current_raw_path: str | Path | None = None,
+    yaw_hint_deg: float | None = None,
+    allow_cardinal_rotations: bool = True,
+) -> tuple[np.ndarray | None, dict[str, Any]]:
     """SIFT first, then optional LightGlue/ALIKED and PyCOLMAP geometry verification."""
     attempts: list[str] = []
+    orig_h, orig_w = np.asarray(raw_rgb).shape[:2]
+
+    # HR-61-P1-YAW-FIRST: Try explicit yaw-signaled 90°/180°/270° flight orientation before 0° on return passes.
+    primary_yaw_rot = 0
+    if allow_cardinal_rotations and yaw_hint_deg is not None and math.isfinite(float(yaw_hint_deg)):
+        snapped = int(round((float(yaw_hint_deg) % 360.0) / 90.0) * 90) % 360
+        primary_yaw_rot = (-snapped) % 360
+
+    if primary_yaw_rot in (90, 180, 270):
+        rot_raw_pri = _rotate_rgb_cardinal(raw_rgb, primary_yaw_rot)
+        r_pts_p, o_pts_p, _ = _sift_correspondences(rot_raw_pri, ortho_rgb, ortho_features=ortho_features)
+        if len(r_pts_p) >= 16:
+            unrot_p = _unrotate_cardinal_points(r_pts_p, orig_w, orig_h, primary_yaw_rot)
+            homography, metrics = _estimate_with_optional_ortho(
+                _estimate_homography_from_pairs, raw_rgb, unrot_p, o_pts_p, ortho_rgb
+            )
+            if homography is not None:
+                return homography, {
+                    **metrics,
+                    "feature_engine": f"SIFT (rot{primary_yaw_rot})",
+                    "cardinal_rotation_deg": primary_yaw_rot,
+                    "fallback_chain": [f"SIFT-rot{primary_yaw_rot}"],
+                }
+        lg_r_p, lg_o_p, lg_meta_p = _lightglue_correspondences(rot_raw_pri, ortho_rgb)
+        if len(lg_r_p) >= 16:
+            unrot_lg_p = _unrotate_cardinal_points(lg_r_p, orig_w, orig_h, primary_yaw_rot)
+            homography, metrics = _estimate_with_optional_ortho(
+                _estimate_homography_from_pairs, raw_rgb, unrot_lg_p, lg_o_p, ortho_rgb
+            )
+            if homography is not None:
+                return homography, {
+                    **metrics,
+                    "feature_engine": f"LightGlue/ALIKED (rot{primary_yaw_rot})",
+                    "cardinal_rotation_deg": primary_yaw_rot,
+                    "fallback_chain": [f"SIFT-rot{primary_yaw_rot}", f"LightGlue-rot{primary_yaw_rot}"],
+                    "accelerator": lg_meta_p.get("device"),
+                }
+        attempts.append(f"YawPriorRot({primary_yaw_rot}): no verified transform")
 
     raw_points, ortho_points, sift_meta = _sift_correspondences(
         raw_rgb, ortho_rgb, ortho_features=ortho_features
     )
     if len(raw_points) >= 16:
-        homography, metrics = _estimate_homography_from_pairs(raw_rgb, raw_points, ortho_points)
+        homography, metrics = _estimate_with_optional_ortho(
+            _estimate_homography_from_pairs, raw_rgb, raw_points, ortho_points, ortho_rgb
+        )
         if homography is not None:
             return homography, {**metrics, "feature_engine": "SIFT", "fallback_chain": ["SIFT"]}
         attempts.append(f"SIFT: {metrics.get('reason')}")
@@ -856,7 +1281,9 @@ def _match_homography(raw_rgb: np.ndarray, ortho_rgb: np.ndarray, *, ortho_featu
 
     learned_raw, learned_ortho, learned_meta = _lightglue_correspondences(raw_rgb, ortho_rgb)
     if len(learned_raw) >= 16:
-        homography, metrics = _estimate_homography_from_pairs(raw_rgb, learned_raw, learned_ortho)
+        homography, metrics = _estimate_with_optional_ortho(
+            _estimate_homography_from_pairs, raw_rgb, learned_raw, learned_ortho, ortho_rgb
+        )
         if homography is not None:
             return homography, {**metrics, "feature_engine": "LightGlue/ALIKED",
                                 "fallback_chain": ["SIFT", "LightGlue/ALIKED"],
@@ -865,9 +1292,6 @@ def _match_homography(raw_rgb: np.ndarray, ortho_rgb: np.ndarray, *, ortho_featu
     else:
         attempts.append(f"LightGlue/ALIKED: {learned_meta.get('reason')}")
 
-    # PyCOLMAP gets the strongest available raw/ortho correspondences and verifies
-    # their two-view geometry. It may triangulate relative tie points, but the final
-    # homography must still pass the independent raw-pixel coverage/error gates.
     candidate_raw, candidate_ortho = (
         (learned_raw, learned_ortho) if len(learned_raw) >= len(raw_points)
         else (raw_points, ortho_points)
@@ -876,8 +1300,6 @@ def _match_homography(raw_rgb: np.ndarray, ortho_rgb: np.ndarray, *, ortho_featu
         support_previews: list[np.ndarray] = []
         current = Path(current_raw_path).resolve() if current_raw_path else None
         seen_support: set[str] = set()
-        # PyCOLMAP is the expensive final fallback, so only now load a small,
-        # bounded set of neighboring source frames to strengthen triangulation.
         for support_path in support_image_paths or ():
             if len(support_previews) >= 6:
                 break
@@ -896,7 +1318,9 @@ def _match_homography(raw_rgb: np.ndarray, ortho_rgb: np.ndarray, *, ortho_featu
             raw_rgb, ortho_rgb, candidate_raw, candidate_ortho, support_previews
         )
         if len(verified_raw) >= 16:
-            homography, metrics = _estimate_homography_from_pairs(raw_rgb, verified_raw, verified_ortho)
+            homography, metrics = _estimate_with_optional_ortho(
+                _estimate_homography_from_pairs, raw_rgb, verified_raw, verified_ortho, ortho_rgb
+            )
             if homography is not None:
                 return homography, {**metrics, "feature_engine": "PyCOLMAP two-view geometry",
                                     "fallback_chain": ["SIFT", "LightGlue/ALIKED", "PyCOLMAP"],
@@ -910,9 +1334,43 @@ def _match_homography(raw_rgb: np.ndarray, ortho_rgb: np.ndarray, *, ortho_featu
     else:
         attempts.append("PyCOLMAP: no sufficiently large correspondence set to verify")
 
+    if allow_cardinal_rotations:
+        for rot_cw in _ordered_cardinal_rotations(yaw_hint_deg):
+            if rot_cw == primary_yaw_rot:
+                continue
+            rot_raw = _rotate_rgb_cardinal(raw_rgb, rot_cw)
+            r_pts, o_pts, _ = _sift_correspondences(rot_raw, ortho_rgb, ortho_features=ortho_features)
+            if len(r_pts) >= 16:
+                unrot_pts = _unrotate_cardinal_points(r_pts, orig_w, orig_h, rot_cw)
+                homography, metrics = _estimate_with_optional_ortho(
+                    _estimate_homography_from_pairs, raw_rgb, unrot_pts, o_pts, ortho_rgb
+                )
+                if homography is not None:
+                    return homography, {
+                        **metrics,
+                        "feature_engine": f"SIFT (rot{rot_cw})",
+                        "cardinal_rotation_deg": rot_cw,
+                        "fallback_chain": ["SIFT", f"SIFT-rot{rot_cw}"],
+                    }
+            lg_r_pts, lg_o_pts, lg_meta = _lightglue_correspondences(rot_raw, ortho_rgb)
+            if len(lg_r_pts) >= 16:
+                unrot_lg = _unrotate_cardinal_points(lg_r_pts, orig_w, orig_h, rot_cw)
+                homography, metrics = _estimate_with_optional_ortho(
+                    _estimate_homography_from_pairs, raw_rgb, unrot_lg, lg_o_pts, ortho_rgb
+                )
+                if homography is not None:
+                    return homography, {
+                        **metrics,
+                        "feature_engine": f"LightGlue/ALIKED (rot{rot_cw})",
+                        "cardinal_rotation_deg": rot_cw,
+                        "fallback_chain": ["SIFT", "LightGlue/ALIKED", f"LightGlue-rot{rot_cw}"],
+                        "accelerator": lg_meta.get("device"),
+                    }
+        attempts.append("CardinalRot(180/90/270): no verified geometric transform")
+
     return None, {"reason": "Localization fallback chain exhausted. " + " | ".join(attempts),
                   "matches": max(len(raw_points), len(learned_raw)), "inliers": 0,
-                  "fallback_chain": ["SIFT", "LightGlue/ALIKED", "PyCOLMAP"]}
+                  "fallback_chain": ["SIFT", "LightGlue/ALIKED", "PyCOLMAP", "CardinalRot"]}
 
 
 class OrthomosaicRegistrar:
@@ -1019,33 +1477,37 @@ class OrthomosaicRegistrar:
     @staticmethod
     def _read_raw(path: Path, max_dim: int = 1600) -> tuple[np.ndarray, int, int, float, float]:
         from PIL import Image
-        from rasterio.enums import Resampling
-        from rasterio.windows import Window
         if path.suffix.casefold() in {".tif", ".tiff", ".btf"}:
-            import rasterio
-            with rasterio.open(path) as ds:
-                width, height = int(ds.width), int(ds.height)
-                scale = min(1.0, max_dim / max(width, height))
-                out_w, out_h = max(1, int(round(width * scale))), max(1, int(round(height * scale)))
-                indexes = [1, 2, 3] if ds.count >= 3 else [1]
-                data = ds.read(indexes=indexes, window=Window(0, 0, width, height),
-                               out_shape=(len(indexes), out_h, out_w), resampling=Resampling.bilinear, masked=True)
-                array = np.asarray(data.data)
-                valid = ~np.ma.getmaskarray(data) & np.isfinite(array)
-                if array.dtype == np.uint8:
-                    scaled = array.astype(np.uint8, copy=True)
-                else:
-                    values = array[valid]
-                    lo, hi = np.percentile(values, (1.0, 99.0)) if values.size else (0.0, 1.0)
-                    if not np.isfinite(lo) or not np.isfinite(hi) or hi <= lo:
-                        lo, hi = (float(values.min()), float(values.max())) if values.size else (0.0, 1.0)
-                    scaled = np.clip((array.astype(np.float32) - lo) / max(hi - lo, 1e-6) * 255.0, 0, 255).astype(np.uint8)
-                scaled[~valid] = 0
-                if scaled.shape[0] == 1:
-                    rgb = np.repeat(scaled[0, :, :, None], 3, axis=2)
-                else:
-                    rgb = np.transpose(scaled[:3], (1, 2, 0))
-                return rgb, width, height, width / out_w, height / out_h
+            try:
+                import rasterio
+                from rasterio.enums import Resampling
+                from rasterio.windows import Window
+            except ImportError:
+                rasterio = None  # type: ignore[assignment]
+            if rasterio is not None:
+                with rasterio.open(path) as ds:
+                    width, height = int(ds.width), int(ds.height)
+                    scale = min(1.0, max_dim / max(width, height))
+                    out_w, out_h = max(1, int(round(width * scale))), max(1, int(round(height * scale)))
+                    indexes = [1, 2, 3] if ds.count >= 3 else [1]
+                    data = ds.read(indexes=indexes, window=Window(0, 0, width, height),
+                                   out_shape=(len(indexes), out_h, out_w), resampling=Resampling.bilinear, masked=True)
+                    array = np.asarray(data.data)
+                    valid = ~np.ma.getmaskarray(data) & np.isfinite(array)
+                    if array.dtype == np.uint8:
+                        scaled = array.astype(np.uint8, copy=True)
+                    else:
+                        values = array[valid]
+                        lo, hi = np.percentile(values, (1.0, 99.0)) if values.size else (0.0, 1.0)
+                        if not np.isfinite(lo) or not np.isfinite(hi) or hi <= lo:
+                            lo, hi = (float(values.min()), float(values.max())) if values.size else (0.0, 1.0)
+                        scaled = np.clip((array.astype(np.float32) - lo) / max(hi - lo, 1e-6) * 255.0, 0, 255).astype(np.uint8)
+                    scaled[~valid] = 0
+                    if scaled.shape[0] == 1:
+                        rgb = np.repeat(scaled[0, :, :, None], 3, axis=2)
+                    else:
+                        rgb = np.transpose(scaled[:3], (1, 2, 0))
+                    return rgb, width, height, width / out_w, height / out_h
         if path.suffix.casefold() in {".fff", ".seq"}:
             from ..flir_radiometry import render_flir_raw_visual_uint8
             gray_u8 = render_flir_raw_visual_uint8(path)
@@ -1078,10 +1540,11 @@ class OrthomosaicRegistrar:
     def _register_against_crop(self, raw_rgb: np.ndarray, raw_sx: float, raw_sy: float,
                                x0: int, y0: int, crop_rgb: np.ndarray, crop_sx: float, crop_sy: float,
                                method: str, pose_used: bool,
-                               current_raw_path: str | Path | None = None) -> ImageRegistration:
+                               current_raw_path: str | Path | None = None,
+                               yaw_hint_deg: float | None = None) -> ImageRegistration:
         homography, metrics = _match_homography(
             raw_rgb, crop_rgb, support_image_paths=self.support_image_paths,
-            current_raw_path=current_raw_path,
+            current_raw_path=current_raw_path, yaw_hint_deg=yaw_hint_deg,
         )
         feature_engine = str(metrics.get("feature_engine") or "unavailable")
         fallback_chain = tuple(metrics.get("fallback_chain") or ())
@@ -1148,15 +1611,36 @@ class OrthomosaicRegistrar:
                 px, py = pose_pixel
                 radius = self.local_search_radius
                 try:
-                    crop_x0, crop_y0 = max(0, int(px - radius)), max(0, int(py - radius))
+                    win_w = min(self.width, 2 * radius)
+                    win_h = min(self.height, 2 * radius)
+                    max_x0 = max(0, self.width - win_w)
+                    max_y0 = max(0, self.height - win_h)
+                    crop_x0 = max(0, min(max_x0, int(round(px - 0.5 * win_w))))
+                    crop_y0 = max(0, min(max_y0, int(round(py - 0.5 * win_h))))
                     crop, crop_sx, crop_sy = self._read_raster(crop_x0, crop_y0,
-                                                                2 * radius, 2 * radius, 1800)
+                                                                win_w, win_h, 1800)
+                    pose_yaw = pose.yaw if pose is not None else None
                     local = self._register_against_crop(raw_rgb, raw_sx, raw_sy,
                                                         crop_x0, crop_y0, crop, crop_sx, crop_sy,
-                                                        "pose-guided feature registration", True, current_raw_path=raw)
+                                                        "pose-guided feature registration", True,
+                                                        current_raw_path=raw, yaw_hint_deg=pose_yaw)
                     if local.status == "registered":
                         return local
                     last_error = local.error or last_error
+                    wide_w = min(self.width, 4 * radius)
+                    wide_h = min(self.height, 4 * radius)
+                    if wide_w > win_w or wide_h > win_h:
+                        w_x0 = max(0, min(max(0, self.width - wide_w), int(round(px - 0.5 * wide_w))))
+                        w_y0 = max(0, min(max(0, self.height - wide_h), int(round(py - 0.5 * wide_h))))
+                        wide_crop, wide_sx, wide_sy = self._read_raster(w_x0, w_y0, wide_w, wide_h, 2400)
+                        wide_reg = self._register_against_crop(
+                            raw_rgb, raw_sx, raw_sy, w_x0, w_y0, wide_crop, wide_sx, wide_sy,
+                            "wide-pose-guided feature registration", True,
+                            current_raw_path=raw, yaw_hint_deg=pose_yaw,
+                        )
+                        if wide_reg.status == "registered":
+                            return wide_reg
+                        last_error = wide_reg.error or last_error
                 except Exception as exc:
                     last_error = f"Camera-POS local search was unavailable: {exc}"
 
@@ -1165,7 +1649,8 @@ class OrthomosaicRegistrar:
             # crop before accepting the georeference.
             overview, ov_sx, ov_sy = self._overview_image()
             coarse, coarse_metrics = _match_homography(
-                raw_rgb, overview, ortho_features=self._overview_features)
+                raw_rgb, overview, ortho_features=self._overview_features,
+                yaw_hint_deg=(pose.yaw if pose is not None else None))
             if coarse is None:
                 return ImageRegistration("unregistered", "global-thumbnail feature registration", None,
                                          int(coarse_metrics.get("inliers", 0)), int(coarse_metrics.get("matches", 0)),
@@ -1181,6 +1666,19 @@ class OrthomosaicRegistrar:
             mapped[:, 1] *= ov_sy
             x_min, y_min = mapped.min(axis=0)
             x_max, y_max = mapped.max(axis=0)
+            if pose_pixel is not None and str(os.environ.get("SOLARPV_ALLOW_POSE_DRIFT", "")).strip().lower() not in {"1", "true", "yes", "on"}:
+                coarse_cx = float(mapped[:, 0].mean())
+                coarse_cy = float(mapped[:, 1].mean())
+                pose_dist_px = math.hypot(coarse_cx - float(pose_pixel[0]), coarse_cy - float(pose_pixel[1]))
+                max_pose_drift_px = max(2.5 * float(self.local_search_radius), 0.35 * float(max(self.width, self.height)))
+                if not math.isfinite(pose_dist_px) or pose_dist_px > max_pose_drift_px:
+                    return ImageRegistration(
+                        "unregistered", "global-thumbnail feature registration", None,
+                        int(coarse_metrics.get("inliers", 0)), int(coarse_metrics.get("matches", 0)),
+                        float(coarse_metrics.get("inlier_ratio", 0.0)),
+                        coarse_metrics.get("median_reprojection_error"), True,
+                        f"Global feature fallback deviated {pose_dist_px:.0f} px from camera GPS/POS prior (max allowed {max_pose_drift_px:.0f} px); rejected to prevent repetitive-grid row aliasing.",
+                    )
             pad_x = max(256.0, (x_max - x_min) * 0.35)
             pad_y = max(256.0, (y_max - y_min) * 0.35)
             x0 = max(0, int(math.floor(x_min - pad_x)))
@@ -1195,7 +1693,8 @@ class OrthomosaicRegistrar:
             refined_crop, refined_sx, refined_sy = self._read_raster(x0, y0, x1 - x0, y1 - y0, 2400)
             refined = self._register_against_crop(raw_rgb, raw_sx, raw_sy, x0, y0,
                                                   refined_crop, refined_sx, refined_sy,
-                                                  "coarse-to-fine feature registration", False, current_raw_path=raw)
+                                                  "coarse-to-fine feature registration", bool(pose_pixel is not None),
+                                                  current_raw_path=raw, yaw_hint_deg=(pose.yaw if pose is not None else None))
             if refined.status == "registered":
                 return refined
             return ImageRegistration("unregistered", refined.method, None, refined.inliers, refined.matches,

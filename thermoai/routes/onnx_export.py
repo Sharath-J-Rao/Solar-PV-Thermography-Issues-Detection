@@ -68,6 +68,7 @@ def build_router(*, state: Any, store: Any, settings: Any, app_home: Path,
                  hosted_data_root: Path | None = None) -> APIRouter:
     """Reuse the application's existing locks and training state."""
     router = APIRouter()
+    exported_onnx_zips: set[Path] = set()
 
     @router.post("/api/v1/model/export-onnx")
     def export_model_onnx(request: ExportONNXRequest) -> dict[str, Any]:
@@ -196,6 +197,7 @@ def build_router(*, state: Any, store: Any, settings: Any, app_home: Path,
                     zf.write(metadata_path, metadata_path.name)
                 os.replace(tmp_ox_zip, zip_target)
                 zip_sha = sha256_file(zip_target)
+                exported_onnx_zips.add(zip_target.resolve())
             except Exception:
                 tmp_ox_zip.unlink(missing_ok=True)
             return {"status": "completed", "onnx_path": str(target),
@@ -238,6 +240,27 @@ def build_router(*, state: Any, store: Any, settings: Any, app_home: Path,
                 raw_z = resolve_within_root(data_root, raw_z, label="ONNX package ZIP", must_exist=True)
             except (PathBoundaryError, OSError, ValueError) as exc:
                 raise HTTPException(status_code=403, detail=str(exc)) from exc
+        else:
+            try:
+                resolved_desktop_z = raw_z.resolve(strict=False)
+            except OSError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+            in_app_home = False
+            try:
+                resolved_desktop_z.relative_to(app_home.resolve())
+                in_app_home = True
+            except ValueError:
+                in_app_home = False
+            in_configured_runs = False
+            try:
+                runs_cfg = str((settings.get() or {}).get("TRAINING", {}).get("RunsDir") or "").strip()
+                if runs_cfg:
+                    resolved_desktop_z.relative_to(Path(runs_cfg).expanduser().resolve())
+                    in_configured_runs = True
+            except (OSError, ValueError):
+                in_configured_runs = False
+            if not in_app_home and not in_configured_runs and resolved_desktop_z not in exported_onnx_zips:
+                raise HTTPException(status_code=403, detail="ONNX package ZIP path is outside allowed export locations.")
         if is_link_or_reparse_point(raw_z) or not is_regular_nonsymlink_file(raw_z) or raw_z.suffix.lower() != ".zip":
             raise HTTPException(status_code=404, detail="ONNX package ZIP not found.")
         return FileResponse(

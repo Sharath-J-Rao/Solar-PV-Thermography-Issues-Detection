@@ -92,7 +92,7 @@ def configure_app_logging(app_home: str | Path) -> Path:
             try:
                 existing.close()
             except Exception:
-                pass
+                logging.getLogger(__name__).debug("Non-fatal fallback at line 95", exc_info=True)
     if already_attached:
         return log_path
     handler = logging.handlers.RotatingFileHandler(

@@ -59,8 +59,8 @@ class TrainingWorkerServices:
             return
         status_value = str(values.get("status", snapshot.get("status", "running")))
         status_map = {
-            "preparing": "running", "running": "running", "completed": "completed",
-            "failed": "failed", "cancelled": "cancelled",
+            "preparing": "running", "running": "running", "paused": "running",
+            "completed": "completed", "failed": "failed", "cancelled": "cancelled",
         }
         mapped_status = status_map.get(status_value)
         if not mapped_status:

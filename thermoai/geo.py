@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from typing import Iterable, Any
+import logging
 import math
+import os
 from functools import lru_cache
 import numpy as np
 from pyproj import CRS, Transformer
@@ -84,10 +86,52 @@ def _cached_crs(crs_input: str) -> CRS:
     return CRS.from_user_input(crs_input)
 
 
+_PROJ_NETWORK_CONFIGURED = False
+
+
+def ensure_proj_datum_grids() -> bool:
+    """Enable PROJ CDN datum-shift grids once (opt-out via SOLARPV_PROJ_NETWORK=0/false/off)."""
+    global _PROJ_NETWORK_CONFIGURED
+    if _PROJ_NETWORK_CONFIGURED:
+        return True
+    _PROJ_NETWORK_CONFIGURED = True
+    raw_flag = str(os.environ.get("SOLARPV_PROJ_NETWORK", "1")).strip().lower()
+    if raw_flag in {"0", "false", "off", "no"}:
+        return False
+    try:
+        import pyproj.network as _proj_net
+        if not _proj_net.is_network_enabled():
+            _proj_net.set_network_enabled(True)
+        return bool(_proj_net.is_network_enabled())
+    except Exception:
+        return False
+
+
+def create_accurate_transformer(source_crs: Any, target_crs: Any) -> Transformer:
+    """Build an axis-order-safe Transformer with PROJ datum grids enabled and ballpark-fallback logging."""
+    ensure_proj_datum_grids()
+    src = source_crs if isinstance(source_crs, CRS) else _cached_crs(str(source_crs))
+    dst = target_crs if isinstance(target_crs, CRS) else _cached_crs(str(target_crs))
+    try:
+        from pyproj.transformer import TransformerGroup
+        tg = TransformerGroup(src, dst, always_xy=True)
+        if not getattr(tg, "best_available", True):
+            logging.getLogger(__name__).warning(
+                "PROJ datum-shift grid unavailable for %s -> %s; falling back to lower-accuracy transform (%s). "
+                "Re-exporting GeoJSON in the raster's native CRS avoids datum offset.",
+                src.to_string(),
+                dst.to_string(),
+                tg.transformers[0].description if getattr(tg, "transformers", None) else "ballpark",
+            )
+    except Exception:
+        logging.getLogger(__name__).debug("PROJ TransformerGroup diagnostic probe skipped", exc_info=True)
+    return Transformer.from_crs(src, dst, always_xy=True)
+
+
 @lru_cache(maxsize=64)
 def _cached_transformer(source_crs: str, target_crs: str) -> Transformer:
     """Cache axis-order-safe transforms shared by repeated feature exports."""
-    return Transformer.from_crs(_cached_crs(source_crs), _cached_crs(target_crs), always_xy=True)
+    return create_accurate_transformer(_cached_crs(source_crs), _cached_crs(target_crs))
 
 
 def transform_points(points: Iterable[Iterable[float]], source_crs: str, target_crs: str) -> np.ndarray:

@@ -1,4 +1,5 @@
 """AI Advisor attachment upload and deletion routes."""
+import logging
 from pathlib import Path
 import json
 import os
@@ -24,8 +25,8 @@ def build_router(*, app_home: Path,
         filename = unquote(request.headers.get("x-filename", "")).strip()
         safe_name = Path(filename).name
         suffix = Path(safe_name).suffix.casefold()
-        if not safe_name or safe_name != filename or suffix not in {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".btf"}:
-            raise HTTPException(status_code=415, detail="Choose supported image files: JPG, PNG, BMP, WebP or GeoTIFF.")
+        if not safe_name or safe_name != filename or suffix not in {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".btf", ".mbtiles"}:
+            raise HTTPException(status_code=415, detail="Choose supported image files: JPG, PNG, BMP, WebP, GeoTIFF, or raster MBTiles.")
         upload_root = app_home / "cache" / "ai_attachments"
         if is_link_or_reparse_point(app_home / "cache") or is_link_or_reparse_point(upload_root):
             raise HTTPException(status_code=409, detail="AI Advisor attachment folder is unsafe.")
@@ -69,7 +70,7 @@ def build_router(*, app_home: Path,
                     try:
                         partial.unlink(missing_ok=True)
                     except OSError:
-                        pass
+                        logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 72")
 
     def _remove_chat_attachment(attachment_id: str, *, label: str = "AI Advisor") -> dict[str, Any]:
         from ..ai_attachments import delete_attachment

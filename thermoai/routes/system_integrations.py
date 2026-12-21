@@ -1,4 +1,5 @@
 """System provider and external integration status endpoints."""
+import logging
 import json
 import os
 import re
@@ -109,8 +110,25 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
             result["mcp"]["reason"] = "MCP setup details are available only in local desktop mode."
         return result
 
+    def _normalize_mcp_auto_approve_mode(raw: Any) -> str:
+        val = str(raw or "off").strip().casefold()
+        return val if val in {"off", "scoped", "full"} else "off"
+
+    def _build_mcp_env(mcp_api_url: str, auto_approve_mode: str) -> dict[str, str]:
+        env_map: dict[str, str] = {
+            "DRONETHERMO_DATA": str(app_home),
+            "SOLARPV_MCP_API_URL": mcp_api_url,
+        }
+        mode = _normalize_mcp_auto_approve_mode(auto_approve_mode)
+        is_local = any(h in mcp_api_url for h in ("127.0.0.1", "localhost", "[::1]"))
+        if is_local and mode == "scoped":
+            env_map["SOLARPV_MCP_AUTO_APPROVE_TOOLS"] = "scoped"
+        elif is_local and mode == "full":
+            env_map["SOLARPV_MCP_AUTO_APPROVE"] = "1"
+        return env_map
+
     @router.get("/api/v1/system/mcp/status")
-    def mcp_connection_status(request: Request) -> dict[str, Any]:
+    def mcp_connection_status(request: Request, auto_approve_mode: str = "off") -> dict[str, Any]:
         """Report live MCP stdio server processes, SDK readiness, install command, and host client JSON."""
         import importlib.util
         from ..bundle_paths import is_frozen_exe
@@ -133,15 +151,13 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
             if os.name == "nt" and mcp_installer.is_file()
             else f'"{sys.executable}" -m pip install -e "{package_root}[mcp]" --cache-dir "{pip_cache_dir}"'
         )
+        norm_auto_mode = _normalize_mcp_auto_approve_mode(auto_approve_mode)
         client_config = {
             "mcpServers": {
                 "solarpv": {
                     "command": sys.executable,
                     "args": ["--internal-mcp-server"] if is_frozen_exe() else ["-m", "thermoai.mcp_server"],
-                    "env": {
-                        "DRONETHERMO_DATA": str(app_home),
-                        "SOLARPV_MCP_API_URL": mcp_api_url,
-                    },
+                    "env": _build_mcp_env(mcp_api_url, norm_auto_mode),
                 }
             }
         }
@@ -181,6 +197,7 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
             "message": msg,
             "detail": msg,
             "install_command": install_command,
+            "auto_approve_mode": norm_auto_mode,
             "client_config": client_config,
         }
 
@@ -430,6 +447,158 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
             raise HTTPException(409, "Delivery cannot be retried.")
         return {"status": "queued"}
 
+    def _safe_dir_usage(root_dir: Path, *, max_entries: int = 120000) -> dict[str, Any]:
+        """Measure non-symlink byte size and file count inside an application-owned directory."""
+        total_bytes = 0
+        file_count = 0
+        truncated = False
+        if not root_dir.exists() or is_link_or_reparse_point(root_dir) or not is_real_directory(root_dir):
+            return {"path": str(root_dir), "exists": False, "bytes": 0, "files": 0, "truncated": False}
+        stack = [root_dir]
+        scanned = 0
+        while stack:
+            cur = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        scanned += 1
+                        if scanned > max_entries:
+                            truncated = True
+                            stack.clear()
+                            break
+                        try:
+                            if entry.is_symlink():
+                                continue
+                            if entry.is_dir(follow_symlinks=False):
+                                p_ent = Path(entry.path)
+                                if not is_link_or_reparse_point(p_ent):
+                                    stack.append(p_ent)
+                            elif entry.is_file(follow_symlinks=False):
+                                total_bytes += int(entry.stat(follow_symlinks=False).st_size)
+                                file_count += 1
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+        return {
+            "path": str(root_dir),
+            "exists": True,
+            "bytes": total_bytes,
+            "files": file_count,
+            "truncated": truncated,
+        }
+
+    def _safe_sqlite_aux_stats(db_path: Path) -> dict[str, Any]:
+        def _fsize(p: Path) -> int:
+            try:
+                return int(p.stat().st_size) if p.is_file() and not p.is_symlink() else 0
+            except OSError:
+                return 0
+
+        if not db_path.exists() or is_link_or_reparse_point(db_path) or not db_path.is_file():
+            return {"exists": False, "path": str(db_path), "main_bytes": 0, "wal_bytes": 0, "shm_bytes": 0, "total_bytes": 0, "reclaimable_bytes": 0}
+        main_b = _fsize(db_path)
+        wal_b = _fsize(Path(str(db_path) + "-wal"))
+        shm_b = _fsize(Path(str(db_path) + "-shm"))
+        reclaim_b = 0
+        try:
+            import sqlite3 as _sq
+            c = _sq.connect(db_path, timeout=5.0)
+            try:
+                ps = int(c.execute("PRAGMA page_size").fetchone()[0] or 0)
+                fc = int(c.execute("PRAGMA freelist_count").fetchone()[0] or 0)
+                reclaim_b = max(0, ps * fc)
+            finally:
+                c.close()
+        except Exception:
+            logging.getLogger(__name__).debug("Aux SQLite pragma probe skipped for %s", db_path, exc_info=True)
+        return {
+            "exists": True,
+            "path": str(db_path),
+            "main_bytes": main_b,
+            "wal_bytes": wal_b,
+            "shm_bytes": shm_b,
+            "total_bytes": main_b + wal_b + shm_b,
+            "reclaimable_bytes": reclaim_b,
+        }
+
+    def _collect_storage_snapshot() -> dict[str, Any]:
+        import shutil as _shutil
+        from ..backup import VLM_DB_NAME
+
+        db_stats = store.get_database_storage_stats()
+        vlm_db_path = app_home / VLM_DB_NAME
+        vlm_db_stats = _safe_sqlite_aux_stats(vlm_db_path)
+
+        # Measure projects/*/exports cleanly without double-counting non-export project folders
+        exports_bytes = 0
+        exports_files = 0
+        projects_root = app_home / "projects"
+        if projects_root.is_dir() and not is_link_or_reparse_point(projects_root):
+            try:
+                for pdir in projects_root.iterdir():
+                    exp_sub = pdir / "exports"
+                    if exp_sub.is_dir() and not is_link_or_reparse_point(exp_sub):
+                        eu = _safe_dir_usage(exp_sub)
+                        exports_bytes += eu["bytes"]
+                        exports_files += eu["files"]
+            except OSError:
+                logging.getLogger(__name__).debug("Projects export storage scan interrupted", exc_info=True)
+
+        # Feedback pools (1x TP + 2x Missed + 2x Hard Negatives)
+        fb_bytes = 0
+        fb_files = 0
+        for fb_sub in (app_home / "reviewed_missed_issues", app_home / "reviewed_confirmed_positives", app_home / "negative_samples" / "hard_negatives"):
+            fu = _safe_dir_usage(fb_sub)
+            fb_bytes += fu["bytes"]
+            fb_files += fu["files"]
+
+        cache_u = _safe_dir_usage(app_home / "cache")
+        logs_u = _safe_dir_usage(app_home / "logs")
+        models_u = _safe_dir_usage(app_home / "models")
+        try:
+            raw_runs_dir = str((settings.get().get("TRAINING") or {}).get("RunsDir") or "runs/obb").strip() or "runs/obb"
+            runs_dir_p = Path(raw_runs_dir).expanduser()
+            if not runs_dir_p.is_absolute():
+                runs_dir_p = app_home / runs_dir_p
+            runs_u = _safe_dir_usage(runs_dir_p)
+        except Exception:
+            runs_u = {"path": "", "exists": False, "bytes": 0, "files": 0, "truncated": False}
+
+        try:
+            du = _shutil.disk_usage(app_home)
+            disk_info = {
+                "total_bytes": int(du.total),
+                "used_bytes": int(du.used),
+                "free_bytes": int(du.free),
+                "used_pct": round((du.used / max(1, du.total)) * 100.0, 1),
+            }
+        except OSError:
+            disk_info = {"total_bytes": 0, "used_bytes": 0, "free_bytes": 0, "used_pct": 0.0}
+
+        active_train = store.get_latest_active_job_status("training") is not None
+        active_infer = store.get_latest_active_job_status("inference") is not None
+        return {
+            "app_home": str(app_home),
+            "database": db_stats,
+            "vlm_database": vlm_db_stats,
+            "buckets": {
+                "cache": cache_u,
+                "exports": {"path": str(projects_root), "exists": projects_root.is_dir(), "bytes": exports_bytes, "files": exports_files, "truncated": False},
+                "logs": logs_u,
+                "feedback": {"path": str(app_home), "exists": fb_files > 0, "bytes": fb_bytes, "files": fb_files, "truncated": False},
+                "models": models_u,
+                "runs": runs_u,
+            },
+            "disk": disk_info,
+            "active_jobs": {"training": active_train, "inference": active_infer, "any": bool(active_train or active_infer)},
+        }
+
+    @router.get("/api/v1/system/maintenance/storage")
+    def get_maintenance_storage() -> dict[str, Any]:
+        """Return live SQLite, cache, exports, models, runs, feedback, and disk space metrics."""
+        return _collect_storage_snapshot()
+
     @router.post("/api/v1/system/maintenance/cleanup")
     def run_maintenance_cleanup(request: Request) -> dict[str, Any]:
         runner = getattr(request.app.state, "run_retention_sweep", None)
@@ -437,6 +606,116 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
             return runner()
         from ..retention import cleanup_managed_artifacts
         return cleanup_managed_artifacts(app_home, store, hosted_data_root=os.environ.get("SOLARPV_DATA_ROOT") or None)
+
+    @router.post("/api/v1/system/maintenance/vacuum")
+    def run_storage_and_sqlite_vacuum(request: Request, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """One-click safe maintenance: clean expired caches/clipped GeoJSONs, WAL-checkpoint & VACUUM SQLite."""
+        import gc
+        import sqlite3 as _sq
+        from ..backup import VLM_DB_NAME
+        from ..retention import cleanup_managed_artifacts
+
+        body = payload if isinstance(payload, dict) else {}
+        include_artifacts = bool(body.get("include_artifact_cleanup", True))
+        clear_clipped_cache = bool(body.get("clear_clipped_geojson_cache", True))
+        vacuum_vlm = bool(body.get("vacuum_vlm_db", True))
+
+        active_train = store.get_latest_active_job_status("training")
+        active_infer = store.get_latest_active_job_status("inference")
+        if active_train or active_infer:
+            active_kind = "training" if active_train else "inference"
+            raise HTTPException(
+                status_code=409,
+                detail=f"Wait for the active {active_kind} job to finish before running Storage & SQLite Vacuum cleanup.",
+            )
+
+        before_cache = _safe_dir_usage(app_home / "cache")
+        artifact_report: dict[str, Any] = {"status": "skipped", "removed_count": 0}
+        if include_artifacts:
+            runner = getattr(request.app.state, "run_retention_sweep", None)
+            if callable(runner):
+                artifact_report = runner()
+            else:
+                artifact_report = cleanup_managed_artifacts(
+                    app_home, store, hosted_data_root=os.environ.get("SOLARPV_DATA_ROOT") or None
+                )
+
+        clipped_removed = 0
+        clipped_reclaimed = 0
+        if clear_clipped_cache:
+            clipped_dir = app_home / "cache" / "batch_detect" / ".clipped_master_geojson"
+            if clipped_dir.is_dir() and not is_link_or_reparse_point(clipped_dir):
+                for item in list(clipped_dir.iterdir()):
+                    try:
+                        if item.is_symlink() or not item.is_file():
+                            continue
+                        sz = int(item.stat().st_size)
+                        item.unlink(missing_ok=True)
+                        clipped_removed += 1
+                        clipped_reclaimed += sz
+                    except OSError:
+                        continue
+
+        # Release idle in-memory orthomosaic cache if loaded
+        try:
+            from ..inference import clear_cached_in_memory_orthomosaic
+            clear_cached_in_memory_orthomosaic()
+        except Exception:
+            logging.getLogger(__name__).debug("In-memory orthomosaic flush skipped during vacuum", exc_info=True)
+
+        db_vacuum = store.vacuum_and_checkpoint()
+
+        vlm_reclaimed = 0
+        vlm_vacuum_status = "skipped"
+        if vacuum_vlm:
+            vlm_db_path = app_home / VLM_DB_NAME
+            if vlm_db_path.is_file() and not is_link_or_reparse_point(vlm_db_path):
+                vlm_before = _safe_sqlite_aux_stats(vlm_db_path)
+                try:
+                    vc = _sq.connect(vlm_db_path, timeout=30.0, isolation_level=None)
+                    try:
+                        vc.execute("PRAGMA busy_timeout=30000")
+                        vc.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                        vc.execute("PRAGMA optimize")
+                        vc.execute("VACUUM")
+                        vc.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    finally:
+                        vc.close()
+                    vlm_after = _safe_sqlite_aux_stats(vlm_db_path)
+                    vlm_reclaimed = max(0, int(vlm_before["total_bytes"]) - int(vlm_after["total_bytes"]))
+                    vlm_vacuum_status = "ok"
+                except Exception as exc:
+                    vlm_vacuum_status = f"skipped: {exc}"
+
+        gc.collect()
+        try:
+            import torch as _t_vac
+            if _t_vac.cuda.is_available():
+                _t_vac.cuda.empty_cache()
+        except Exception:
+            logging.getLogger(__name__).debug("CUDA empty_cache skipped during vacuum", exc_info=True)
+
+        after_snapshot = _collect_storage_snapshot()
+        cache_reclaimed = max(clipped_reclaimed, max(0, int(before_cache["bytes"]) - int(after_snapshot["buckets"]["cache"]["bytes"])))
+        total_reclaimed = int(db_vacuum["reclaimed_bytes"]) + int(vlm_reclaimed) + int(cache_reclaimed)
+        removed_total = int(artifact_report.get("removed_count") or 0) + clipped_removed
+        reclaimed_mb = total_reclaimed / (1024 * 1024)
+        msg = (
+            f"Storage & SQLite vacuum complete · Reclaimed {reclaimed_mb:.2f} MB "
+            f"(SQLite {(db_vacuum['reclaimed_bytes'] + vlm_reclaimed) / (1024 * 1024):.2f} MB · "
+            f"Removed {removed_total} temp file(s))."
+        )
+        return {
+            "ok": True,
+            "message": msg,
+            "database_vacuum": db_vacuum,
+            "vlm_database_vacuum": {"status": vlm_vacuum_status, "reclaimed_bytes": vlm_reclaimed},
+            "artifact_cleanup": artifact_report,
+            "clipped_geojson_removed": clipped_removed,
+            "reclaimed_bytes": total_reclaimed,
+            "removed_files": removed_total,
+            "storage": after_snapshot,
+        }
 
     @router.get("/api/v1/system/endpoints")
     def list_api_endpoints(request: Request) -> dict[str, Any]:
@@ -597,17 +876,16 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         mcp_api_url = base_url if any(h in base_url for h in ("127.0.0.1", "localhost", "[::1]", "https://")) else "http://127.0.0.1:8765"
         from ..bundle_paths import is_frozen_exe
 
+        norm_auto_mode = _normalize_mcp_auto_approve_mode((payload or {}).get("auto_approve_mode"))
         server_entry = {
             "command": sys.executable,
             "args": ["--internal-mcp-server"] if is_frozen_exe() else ["-m", "thermoai.mcp_server"],
-            "env": {
-                "DRONETHERMO_DATA": str(app_home),
-                "SOLARPV_MCP_API_URL": mcp_api_url,
-            },
+            "env": _build_mcp_env(mcp_api_url, norm_auto_mode),
         }
         home_dir = Path.home()
         candidates: list[tuple[str, Path]] = [
-            ("antigravity", home_dir / ".gemini" / "antigravity" / "mcp_config.json"),
+            ("antigravity", home_dir / ".gemini" / "config" / "mcp_config.json"),
+            ("antigravity_legacy", home_dir / ".gemini" / "antigravity" / "mcp_config.json"),
             ("cursor", home_dir / ".cursor" / "mcp.json"),
         ]
         if os.name == "nt":
@@ -628,7 +906,7 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
             if requested_targets and host_name not in requested_targets:
                 continue
             if not cfg_path.parent.is_dir():
-                if create_missing and requested_targets:
+                if (create_missing and requested_targets) or (host_name == "antigravity" and cfg_path.parent.parent.is_dir()):
                     cfg_path.parent.mkdir(parents=True, exist_ok=True)
                 else:
                     skipped_hosts.append({"host": host_name, "path": str(cfg_path), "reason": "host directory not found"})
@@ -649,10 +927,17 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
             except Exception as exc:
                 skipped_hosts.append({"host": host_name, "path": str(cfg_path), "reason": str(exc)})
 
+        hosts_summary = ", ".join(f"{c['host']} ({c['path']})" for c in configured_hosts)
         return {
             "ok": bool(configured_hosts),
+            "auto_approve_mode": norm_auto_mode,
             "configured": configured_hosts,
             "skipped": skipped_hosts,
+            "message": (
+                f"Configured MCP ({norm_auto_mode} permissions): {hosts_summary}."
+                if configured_hosts else
+                "No local MCP host folder detected; copy the MCP JSON into ~/.gemini/config/mcp_config.json manually."
+            ),
             "server_entry": {"mcpServers": {"solarpv": server_entry}},
         }
 
@@ -745,7 +1030,7 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
                     if info.returncode == 0 and "nvidia" in (info.stdout or "").lower():
                         files.extend(["-f", "docker-compose.gpu.yml"])
                 except Exception:
-                    pass
+                    logging.getLogger(__name__).debug("Non-fatal fallback path at line 748", exc_info=True)
         if domain and https_compose.is_file():
             files.extend(["-f", "docker-compose.https.yml"])
         return files
@@ -770,7 +1055,7 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
             if ip and not ip.startswith("127."):
                 return str(ip)
         except OSError:
-            pass
+            logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 774")
         finally:
             sock.close()
         return ""
@@ -1315,7 +1600,7 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
                 try:
                     tmp_dest.unlink(missing_ok=True)
                 except OSError:
-                    pass
+                    logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 1319")
                 tunnel_state.update({"installing": False, "error": f"cloudflared download failed: {exc}"})
 
         threading.Thread(target=_dl, name="solarpv-cloudflared-dl", daemon=True).start()
@@ -1333,7 +1618,7 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         cf_bin = _find_cloudflared()
         if not cf_bin:
             raise HTTPException(status_code=503, detail="cloudflared CLI was not found. Click Install cloudflared first.")
-        if tunnel_state["proc"] is not None and tunnel_state["proc"].poll() is None and tunnel_state["url"]:
+        if tunnel_state["proc"] is not None and tunnel_state["proc"].poll() is None:
             return {"ok": True, "active": True, "url": tunnel_state["url"]}
         _, parsed = _ensure_hosted_docker_env()
         port = parsed.get("PORT") or "8000"
@@ -1347,20 +1632,26 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
             pattern = re.compile(r"https://[a-zA-Z0-9.-]+\.trycloudflare\.com")
             if proc.stdout is None:
                 return
-            for line in proc.stdout:
-                m = pattern.search(line)
-                if m:
-                    public_url = m.group(0)
-                    tunnel_state["url"] = public_url
-                    host = urllib.parse.urlsplit(public_url).hostname or ""
-                    if host:
-                        cur = _parse_env_file(repo_root / ".env").get("SOLARPV_ALLOWED_HOSTS", "localhost,127.0.0.1")
-                        hosts = [h.strip() for h in cur.split(",") if h.strip()]
-                        if host not in hosts:
-                            hosts.append(host)
-                            _write_env_updates({"SOLARPV_ALLOWED_HOSTS": ",".join(hosts)})
-                if proc.poll() is not None:
-                    break
+            try:
+                for line in proc.stdout:
+                    m = pattern.search(line)
+                    if m:
+                        public_url = m.group(0)
+                        tunnel_state["url"] = public_url
+                        host = urllib.parse.urlsplit(public_url).hostname or ""
+                        if host:
+                            cur = _parse_env_file(repo_root / ".env").get("SOLARPV_ALLOWED_HOSTS", "localhost,127.0.0.1")
+                            hosts = [h.strip() for h in cur.split(",") if h.strip()]
+                            if host not in hosts:
+                                hosts.append(host)
+                                _write_env_updates({"SOLARPV_ALLOWED_HOSTS": ",".join(hosts)})
+                    if proc.poll() is not None:
+                        break
+            finally:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    logging.getLogger(__name__).debug("cloudflared stdout pipe already closed")
             if proc.poll() is not None and not tunnel_state["url"]:
                 tunnel_state.update({"active": False, "error": "cloudflared exited before producing a tunnel URL."})
 
@@ -1373,12 +1664,18 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         if deploy_mode != "desktop":
             raise HTTPException(status_code=403, detail="Quick tunnel is only available in local desktop mode.")
         proc = tunnel_state.get("proc")
-        if proc is not None and proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except Exception:
-                proc.kill()
+        if proc is not None:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    proc.kill()
+            if getattr(proc, "stdout", None) is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    logging.getLogger(__name__).debug("cloudflared stdout pipe close skipped")
         tunnel_state.update({"active": False, "url": "", "error": "", "proc": None})
         return {"ok": True, "active": False}
 
@@ -1539,7 +1836,7 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
                 if is_regular_nonsymlink_file(active_cand) and active_cand.suffix.lower() == ".onnx":
                     return active_cand.resolve()
         except Exception:
-            pass
+            logging.getLogger(__name__).debug("Non-fatal fallback path at line 1542", exc_info=True)
         try:
             proj = store.ensure_default_project()
             rows = store.list_project_records(proj["id"], "models")
@@ -1550,7 +1847,7 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
                     if is_regular_nonsymlink_file(reg_cand) and reg_cand.suffix.lower() == ".onnx":
                         return reg_cand.resolve()
         except Exception:
-            pass
+            logging.getLogger(__name__).debug("Non-fatal fallback path at line 1553", exc_info=True)
         weights_cfg = str(settings.get().get("PATHS", {}).get("WeightsFolder", "") or "").strip()
         search_dirs: list[Path] = ([Path(weights_cfg).expanduser()] if weights_cfg else []) + [
             app_home / "models", app_home / "weights", app_home / "runs", repo_root / "models",
@@ -1698,7 +1995,7 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
             if info["cuda_available"]:
                 info["gpu_name"] = str(torch.cuda.get_device_name(0))
         except Exception:
-            pass
+            logging.getLogger(__name__).debug("Non-fatal fallback path at line 1701", exc_info=True)
         try:
             import install_torch as _it
             drv = _it.detect_driver()
@@ -1706,7 +2003,7 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
             info["nvidia_smi_summary"] = (drv or "").splitlines()[0] if drv else None
             info["recommended_channel"] = ch
         except Exception:
-            pass
+            logging.getLogger(__name__).debug("Non-fatal fallback path at line 1709", exc_info=True)
         return info
 
     @router.post("/api/v1/system/install-torch")

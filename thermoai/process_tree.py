@@ -1,5 +1,6 @@
 """Best-effort termination for isolated worker process trees."""
 from __future__ import annotations
+import logging
 
 import os
 import signal
@@ -97,7 +98,7 @@ def terminate_process_tree(
                     process.terminate()
                     graceful_sent = True
                 except OSError:
-                    pass
+                    logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 100")
         _wait_process_and_grace(process, grace)
         if _posix_group_exists(pid):
             # Do not escalate against a process group after its original leader
@@ -114,7 +115,7 @@ def terminate_process_tree(
                             process.kill()
                             force_sent = True
                         except OSError:
-                            pass
+                            logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 117")
                 _wait_process_and_grace(process, kill_grace)
             else:
                 identity_changed_during_termination = True
@@ -149,7 +150,7 @@ def _wait_process_and_grace(process: Any | None, seconds: float) -> None:
                 try:
                     process.wait(timeout=min(0.05, max(0.001, deadline - time.monotonic())))
                 except subprocess.TimeoutExpired:
-                    pass
+                    logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 152")
             else:
                 time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
 

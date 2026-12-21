@@ -1,5 +1,6 @@
 """Complete, untruncated inventory of every directory and database path used by SolarPV."""
 from __future__ import annotations
+import logging
 
 import shutil
 from pathlib import Path
@@ -62,11 +63,11 @@ def _inspect_target(target: Path | None, *, kind: str = "dir") -> dict[str, Any]
                     try:
                         immediate_bytes += int(entry.stat().st_size)
                     except OSError:
-                        pass
+                        logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 65")
                 if idx >= 4999:
                     break
         except OSError:
-            pass
+            logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 69")
         return {
             "path": full_str,
             "configured": True,

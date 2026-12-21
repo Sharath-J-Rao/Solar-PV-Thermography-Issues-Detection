@@ -5,7 +5,7 @@
         Referrer-Policy "no-referrer"
     }
     # Stream uploads and job events; do not buffer entire orthomosaics.
-    reverse_proxy solarpv:8000 {
+    reverse_proxy {$SOLARPV_UPSTREAM:solarpv:8000} {
         flush_interval -1
     }
 }

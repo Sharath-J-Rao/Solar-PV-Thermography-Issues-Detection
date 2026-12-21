@@ -4,6 +4,7 @@ Label lines are ``class x1 y1 x2 y2 x3 y3 x4 y4`` with every coordinate normalis
 Opening a dataset is read-only. Explicit label edits retain the existing backup policy.
 """
 from __future__ import annotations
+import logging
 
 import json
 import re
@@ -403,7 +404,7 @@ def audit_dataset_labels_for_ground(
                         })
                         continue
                 except Exception:
-                    pass
+                    logging.getLogger(__name__).debug("Non-fatal fallback at line 406", exc_info=True)
 
             if heuristic_suspect:
                 flagged.append({

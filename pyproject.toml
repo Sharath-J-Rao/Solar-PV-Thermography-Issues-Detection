@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "drone-thermoai-engine"
-version = "2.9.67.22"
+version = "2.9.67.88"
 description = "HelioRise — Solar PV Thermography Workstation with full QC taxonomy"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -13,10 +13,11 @@ dependencies = [
   "shapely>=2.0,<3",
   "pyproj>=3.6,<4",
   "fastapi>=0.110,<1",
-  "pydantic>=2.6,<3",
+  "pydantic>=2.11.0,<3",
+  "anyio>=4.5,<5",
   "uvicorn[standard]>=0.27,<1",
   "PyYAML>=6.0,<7",
-  "PyJWT>=2.8,<3",
+  "PyJWT>=2.15.0,<3",
   "cryptography>=50,<51",  # encrypts the AI Advisor API key at rest (thermoai/secret_store.py)
   "tomli>=2; python_version < '3.11'",  # Python 3.10 TOML parser
   "packaging>=23",  # launcher dependency validation
@@ -39,8 +40,8 @@ directml = ["onnxruntime-directml>=1.17"]
 cuda = ["onnxruntime-gpu>=1.17"]
 mcp = ["mcp>=1.30.0,<2"]  # Official MCP SDK v1 security-patched maintenance line (Python 3.10+ & FastMCP).
 cloud = ["boto3>=1.34,<2", "google-cloud-storage>=2.16,<4"]
-test = ["pytest>=8", "httpx>=0.27", "jsonschema>=4.21"]
-runtime = ["httpx>=0.27"]  # Enables live ASGI and hosted-upload smoke acceptance without pytest.
+test = ["pytest>=8", "httpx>=0.27.1,<1", "jsonschema>=4.21"]
+runtime = ["httpx>=0.27.1,<1"]  # Enables live ASGI and hosted-upload smoke acceptance without pytest.
 quality = ["ruff>=0.11,<1", "mypy>=1.15,<2"]
 
 [tool.setuptools.packages.find]
@@ -65,4 +66,4 @@ follow_imports = "silent"
 check_untyped_defs = true
 warn_unused_ignores = true
 no_implicit_optional = true
-files = ["thermoai/inference_service.py", "thermoai/module_types.py", "thermoai/thermal_contrast.py"]
+files = ["thermoai/auth.py", "thermoai/backup.py", "thermoai/bundle_paths.py", "thermoai/config.py", "thermoai/filesystem.py", "thermoai/inference_service.py", "thermoai/job_lifecycle.py", "thermoai/module_types.py", "thermoai/object_storage.py", "thermoai/secret_store.py", "thermoai/settings.py", "thermoai/storage_guard.py", "thermoai/supervision.py", "thermoai/thermal_contrast.py", "thermoai/training_performance.py", "thermoai/ui_state.py", "thermoai/worker_control.py"]

@@ -180,15 +180,28 @@ class S3ObjectStorage:
             raise ObjectStorageError(f"S3 head_object failed for {location.raw_uri}: {exc}") from exc
 
     def download_file(self, location: ObjectLocation, destination: Path) -> Path:
+        import tempfile as _tf
         dest = Path(destination)
-        if is_link_or_reparse_point(dest):
-            raise ObjectStorageError("Destination path cannot be a link or reparse point.")
+        if is_link_or_reparse_point(dest) or any(is_link_or_reparse_point(p) for p in (dest.parent, *dest.parent.parents) if p.exists()):
+            raise ObjectStorageError("Destination path or parent directory cannot be a link or reparse point.")
         dest.parent.mkdir(parents=True, exist_ok=True)
+        if is_link_or_reparse_point(dest.parent):
+            raise ObjectStorageError("Destination parent directory cannot be a link or reparse point.")
+        fd, tmp_name = _tf.mkstemp(prefix=f".{dest.name}.", suffix=".part", dir=str(dest.parent))
+        os.close(fd)
+        tmp_path = Path(tmp_name)
         try:
-            self._s3().download_file(location.bucket, location.key, str(dest))
+            self._s3().download_file(location.bucket, location.key, str(tmp_path))
+            if is_link_or_reparse_point(dest) or is_link_or_reparse_point(tmp_path):
+                raise ObjectStorageError("Destination became a link during S3 download.")
+            os.replace(tmp_path, dest)
             return dest
+        except ObjectStorageError:
+            raise
         except Exception as exc:
             raise ObjectStorageError(f"S3 download failed for {location.raw_uri}: {exc}") from exc
+        finally:
+            tmp_path.unlink(missing_ok=True)
 
     def upload_file(self, source: Path, location: ObjectLocation) -> str:
         src = Path(source)
@@ -201,7 +214,11 @@ class S3ObjectStorage:
             raise ObjectStorageError(f"S3 upload failed for {location.raw_uri}: {exc}") from exc
 
     def presign_url(self, location: ObjectLocation, *, method: str = "GET", expires_seconds: int = 3600) -> str:
-        op = "get_object" if method.upper() == "GET" else "put_object"
+        verb = str(method or "GET").strip().upper()
+        op_map = {"GET": "get_object", "HEAD": "head_object", "PUT": "put_object"}
+        if verb not in op_map:
+            raise ObjectStorageError(f"Unsupported S3 presign HTTP method: {method!r}; allowed: GET, HEAD, PUT.")
+        op = op_map[verb]
         ttl = max(60, min(604800, int(expires_seconds)))
         try:
             return str(self._s3().generate_presigned_url(
@@ -262,15 +279,28 @@ class GCSObjectStorage:
             raise ObjectStorageError(f"GCS metadata lookup failed for {location.raw_uri}: {exc}") from exc
 
     def download_file(self, location: ObjectLocation, destination: Path) -> Path:
+        import tempfile as _tf
         dest = Path(destination)
-        if is_link_or_reparse_point(dest):
-            raise ObjectStorageError("Destination path cannot be a link or reparse point.")
+        if is_link_or_reparse_point(dest) or any(is_link_or_reparse_point(p) for p in (dest.parent, *dest.parent.parents) if p.exists()):
+            raise ObjectStorageError("Destination path or parent directory cannot be a link or reparse point.")
         dest.parent.mkdir(parents=True, exist_ok=True)
+        if is_link_or_reparse_point(dest.parent):
+            raise ObjectStorageError("Destination parent directory cannot be a link or reparse point.")
+        fd, tmp_name = _tf.mkstemp(prefix=f".{dest.name}.", suffix=".part", dir=str(dest.parent))
+        os.close(fd)
+        tmp_path = Path(tmp_name)
         try:
-            self._blob(location).download_to_filename(str(dest))
+            self._blob(location).download_to_filename(str(tmp_path))
+            if is_link_or_reparse_point(dest) or is_link_or_reparse_point(tmp_path):
+                raise ObjectStorageError("Destination became a link during GCS download.")
+            os.replace(tmp_path, dest)
             return dest
+        except ObjectStorageError:
+            raise
         except Exception as exc:
             raise ObjectStorageError(f"GCS download failed for {location.raw_uri}: {exc}") from exc
+        finally:
+            tmp_path.unlink(missing_ok=True)
 
     def upload_file(self, source: Path, location: ObjectLocation) -> str:
         src = Path(source)
@@ -285,6 +315,10 @@ class GCSObjectStorage:
     def presign_url(self, location: ObjectLocation, *, method: str = "GET", expires_seconds: int = 3600) -> str:
         from datetime import timedelta
 
+        verb = str(method or "GET").strip().upper()
+        if verb not in {"GET", "HEAD", "PUT"}:
+            raise ObjectStorageError(f"Unsupported GCS presign HTTP method: {method!r}; allowed: GET, HEAD, PUT.")
+        method = verb
         ttl = max(60, min(604800, int(expires_seconds)))
         try:
             return str(self._blob(location).generate_signed_url(

@@ -8,7 +8,9 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse
 
 from ..feedback_manager import (
+    clear_all_reviewed_data,
     clear_harvested_feedback,
+    delete_feedback_by_class,
     delete_single_feedback_item,
     list_harvested_feedback,
     resolve_feedback_item_image,
@@ -60,12 +62,39 @@ def build_feedback_router(*, store: Any, app_home: Path) -> APIRouter:
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    @router.post("/api/v1/train/feedback/delete-class")
+    def delete_harvested_feedback_by_class_endpoint(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        body = payload if isinstance(payload, dict) else {}
+        pid = _pid(body.get("project_id"))
+        cls_name = str(body.get("class_name") or "").strip()
+        if not cls_name:
+            raise HTTPException(status_code=422, detail="class_name is required.")
+        try:
+            return delete_feedback_by_class(
+                app_home=app_home,
+                project_id=pid,
+                class_name=cls_name,
+                bucket=body.get("bucket"),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @router.post("/api/v1/train/feedback/clear")
     def clear_harvested_feedback_endpoint(payload: dict[str, Any] | None = None) -> dict[str, Any]:
         body = payload or {}
         pid = _pid(body.get("project_id"))
         try:
             return clear_harvested_feedback(app_home=app_home, project_id=pid, target=str(body.get("target") or "all"))
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.post("/api/v1/train/feedback/purge-all")
+    def purge_all_reviewed_feedback_endpoint(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        body = payload if isinstance(payload, dict) else {}
+        pid = _pid(body.get("project_id"))
+        dry_run = bool(body.get("dry_run", False))
+        try:
+            return clear_all_reviewed_data(app_home=app_home, project_id=pid, dry_run=dry_run)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 

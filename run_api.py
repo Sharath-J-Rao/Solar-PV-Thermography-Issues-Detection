@@ -1,5 +1,6 @@
 """Start the local API on a safe loopback port and open the UI after readiness."""
 from __future__ import annotations
+import logging
 
 import json
 import multiprocessing
@@ -14,7 +15,10 @@ import urllib.request
 import webbrowser
 from pathlib import Path
 
-import uvicorn
+try:
+    import uvicorn
+except ImportError:  # pragma: no cover
+    uvicorn = None  # type: ignore[assignment]
 
 from thermoai import __version__
 
@@ -80,9 +84,17 @@ def _probe_existing_instance(port: int = DEFAULT_PORT, timeout: float = 1.5) -> 
                 and str(payload.get("profile") or "").startswith("solar_pv_qc_full_taxonomy_v")
                 and payload.get("class_count") == 41 and payload.get("storage") == "sqlite"):
             return None
+        reported_ver = payload.get("version")
+        if reported_ver not in (None, "") and str(reported_ver).strip() != str(__version__):
+            print(f"[startup] Existing HelioRise instance on port {port} is v{reported_ver} (current is v{__version__}); starting new server on a fresh port.", flush=True)
+            return None
         with opener.open(urllib.request.Request(url, headers={"Cache-Control": "no-cache"}),
                          timeout=timeout) as response:
             if response.status != 200 or "text/html" not in response.headers.get("Content-Type", "").lower():
+                return None
+            html_head = response.read(262144).decode("utf-8", errors="ignore")
+            if '"appVersion":' in html_head and f'"appVersion": "{__version__}"' not in html_head:
+                print(f"[startup] Existing HelioRise UI on port {port} belongs to an older version; starting v{__version__} on a fresh port.", flush=True)
                 return None
         return url
     except (OSError, ValueError, urllib.error.URLError, TimeoutError):
@@ -129,29 +141,42 @@ def _bind_hosted_socket(port: int) -> socket.socket:
         server_socket.close()
         raise RuntimeError(f"Hosted port {port} is unavailable; refusing to start on a different port: {exc}") from exc
 
+def _resolve_probe_host_header(port: int) -> str:
+    allowed = [h.strip() for h in os.environ.get("SOLARPV_ALLOWED_HOSTS", "").split(",") if h.strip()]
+    for candidate in allowed:
+        if not candidate.startswith("*.") and candidate != "*":
+            return candidate if ":" in candidate else f"{candidate}:{int(port)}"
+    return f"{HOST}:{int(port)}"
+
+
 def _open_browser_after_health(port: int, timeout_seconds: int = 120) -> None:
     """Wait for Uvicorn liveness (/api/v1/healthz), then open the browser immediately."""
     url, _ = _urls(port)
     fast_health_url = _healthz_url(port)
+    probe_host = _resolve_probe_host_header(port)
     deadline = time.monotonic() + timeout_seconds
     last_error = "The server did not become ready before the startup timeout."
     local_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     while time.monotonic() < deadline:
         try:
-            health_request = urllib.request.Request(fast_health_url, headers={"Cache-Control": "no-cache"})
+            health_request = urllib.request.Request(
+                fast_health_url,
+                headers={"Cache-Control": "no-cache", "Host": probe_host},
+            )
             with local_opener.open(health_request, timeout=1.5) as health_response:
                 if health_response.status != 200:
                     raise OSError(f"Health endpoint returned HTTP {health_response.status}")
+            launch_url = f"{url}?v={__version__}"
             print("[startup] API server reported healthy (/api/v1/healthz HTTP 200); opening the browser.", flush=True)
-            opened = webbrowser.open(url, new=2, autoraise=True)
+            opened = webbrowser.open(launch_url, new=2, autoraise=True)
             if not opened and os.name == "nt":
                 try:
-                    os.startfile(url)  # type: ignore[attr-defined]
+                    os.startfile(launch_url)  # type: ignore[attr-defined]
                     opened = True
                 except OSError as exc:
                     last_error = f"Windows could not start the default browser: {exc}"
             if opened:
-                print(f"[startup] Browser launch requested: {url}", flush=True)
+                print(f"[startup] Browser launch requested: {launch_url}", flush=True)
             else:
                 print(f"[startup] Browser did not confirm launch. Open this URL manually: {url}", flush=True)
             return
@@ -199,7 +224,7 @@ def _run_tk_dialog_inline(kind: str, title: str, initial: str = "") -> int:
     try:
         root.attributes("-topmost", True)
     except Exception:
-        pass
+        logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 226")
     root.update()
     opts: dict[str, str] = {"title": title}
     if initial:
@@ -260,6 +285,8 @@ def main() -> None:
     if sub_rc is not None:
         raise SystemExit(sub_rc)
     _ensure_standard_streams()
+    if uvicorn is None:
+        raise RuntimeError("uvicorn is required to start the HelioRise API server. Run the application launcher or install runtime extras.")
     if getattr(sys, "frozen", False) and not os.environ.get("SOLARPV_HOME") and not os.environ.get("DRONETHERMO_DATA"):
         default_exe_home = (
             Path(os.environ["LOCALAPPDATA"]) / "SolarPV_Thermography_AI"
@@ -281,7 +308,11 @@ def main() -> None:
         data_root = Path(os.environ.get("DRONETHERMO_DATA") or os.environ.get("SOLARPV_HOME") or
                          Path.home() / "DroneThermoAI" / "data").expanduser()
         data_root.mkdir(parents=True, exist_ok=True)
-        port = int(os.environ.get("PORT", str(DEFAULT_PORT)))
+        raw_port = os.environ.get("PORT", "").strip()
+        try:
+            port = int(raw_port) if raw_port else int(DEFAULT_PORT)
+        except ValueError as exc:
+            raise RuntimeError(f"PORT must be a valid integer between 1 and 65535 in hosted mode (got {raw_port!r}).") from exc
         if not 1 <= port <= 65535:
             raise RuntimeError("PORT must be between 1 and 65535 in hosted mode.")
         print(f"[startup] Preparing HelioRise hosted API v{__version__} on 0.0.0.0:{port}...", flush=True)
@@ -331,8 +362,9 @@ def main() -> None:
         server_socket.close()
         existing_url = _probe_existing_instance(DEFAULT_PORT, timeout=1.0)
         if existing_url:
-            print(f"[startup] A healthy HelioRise instance is already running at {existing_url}; reusing it.", flush=True)
-            webbrowser.open(existing_url, new=2, autoraise=True)
+            reuse_url = f"{existing_url}?v={__version__}"
+            print(f"[startup] A healthy HelioRise v{__version__} instance is already running at {existing_url}; reusing it.", flush=True)
+            webbrowser.open(reuse_url, new=2, autoraise=True)
             return
         server_socket, port = _bind_loopback_socket(0)
 

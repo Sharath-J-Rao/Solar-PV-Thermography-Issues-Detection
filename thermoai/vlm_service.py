@@ -7,6 +7,7 @@ Completely independent from AI Co-Pilot:
   directly to multimodal vision models (including local Ollama `qwen2.5vl:7b`) without requiring OpenAI function calling.
 """
 from __future__ import annotations
+import logging
 
 import base64
 from datetime import datetime, timedelta, timezone
@@ -23,7 +24,7 @@ from .filesystem import is_link_or_reparse_point, is_regular_nonsymlink_file
 from .hybrid_pipeline import HybridRAGStore
 from .module_types import resolve_technology_class_consolidation
 from .schemas import DetectionEditRequest
-from .vlm_review import DEFAULT_VLM_MAX_PIXELS, VLMReviewError, VLMReviewLedger, analyze_detection_patterns, encode_crop_jpeg_bytes, parse_qwen_bbox_2d, qwen_bbox_2d_to_asset_geometry, resize_pil_dynamic_qwen_vl, strip_vlm_thinking_blocks
+from .vlm_review import DEFAULT_VLM_MAX_PIXELS, VLMReviewError, VLMReviewLedger, analyze_detection_patterns, encode_crop_jpeg_bytes, parse_qwen_bbox_2d, qwen_bbox_2d_to_asset_geometry, resize_pil_dynamic_qwen_vl, resolve_qwen_patch_multiple, strip_vlm_thinking_blocks
 
 
 def _ensure_vlm_tables(db_path: Path) -> None:
@@ -320,18 +321,50 @@ def _active_vlm_vision_prefs() -> tuple[bool, int, bool, str]:
         return True, DEFAULT_VLM_MAX_PIXELS, True, ""
 
 
+def _extract_balanced_json_dict(candidate: str) -> dict[str, Any] | None:
+    """Parse a JSON dict even when nested braces or trailing text appear inside a fenced block."""
+    start = candidate.find("{")
+    if start == -1:
+        return None
+    depth = 0
+    in_str = False
+    esc = False
+    for idx in range(start, len(candidate)):
+        ch = candidate[idx]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                try:
+                    parsed = json.loads(candidate[start:idx + 1])
+                    if isinstance(parsed, dict):
+                        return parsed
+                except json.JSONDecodeError:
+                    return None
+    return None
+
+
 def _parse_optional_vlm_json_block(raw_text: str) -> tuple[str, dict[str, Any]]:
     """Extract optional trailing ```json ... ``` audit block while stripping Qwen3-VL <think> blocks."""
+    # HR-60-VLM: Match full fenced block and use balanced-brace extraction so nested JSON dicts/arrays never truncate.
     text = strip_vlm_thinking_blocks(raw_text)
-    fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL | re.IGNORECASE)
-    if fenced:
-        try:
-            obj = json.loads(fenced.group(1))
+    fenced_matches = list(re.finditer(r"```(?:json)?\s*([\s\S]*?)\s*```", text, flags=re.IGNORECASE))
+    for fenced in reversed(fenced_matches):
+        obj = _extract_balanced_json_dict(fenced.group(1))
+        if isinstance(obj, dict):
             clean_prose = (text[:fenced.start()] + text[fenced.end():]).strip()
-            if isinstance(obj, dict):
-                return clean_prose or str(obj.get("analysis") or obj.get("explanation") or text), obj
-        except Exception:
-            pass
+            return clean_prose or str(obj.get("analysis") or obj.get("explanation") or text), obj
     if text.startswith("{") and text.endswith("}"):
         try:
             obj = json.loads(text)
@@ -339,7 +372,7 @@ def _parse_optional_vlm_json_block(raw_text: str) -> tuple[str, dict[str, Any]]:
                 prose = str(obj.get("analysis") or obj.get("reply") or obj.get("explanation") or "").strip()
                 return prose or text, obj
         except Exception:
-            pass
+            logging.getLogger(__name__).debug("Non-fatal fallback path at line 342", exc_info=True)
     return text, {}
 
 
@@ -451,7 +484,7 @@ def execute_vlm_approved_action(
                         detection_id=detection_id,
                     )
             except Exception:
-                pass
+                logging.getLogger(__name__).debug("Non-fatal fallback path at line 454", exc_info=True)
         return {**res, "job_id": job_id, "status": status, "excluded": exclude}
 
     if name == "batch_review_detections":
@@ -480,7 +513,7 @@ def execute_vlm_approved_action(
                             detection_id=did,
                         )
                 except Exception:
-                    pass
+                    logging.getLogger(__name__).debug("Non-fatal fallback path at line 483", exc_info=True)
             if st == "confirmed":
                 confirmed += 1
             elif st == "rejected":
@@ -509,9 +542,11 @@ def execute_vlm_approved_action(
                     "detection_id": str(ch["detection_id"]),
                     "class_index": ci,
                     "class_id": int(entry["class_id"]),
+                    "class_name": str(entry["name"]),
+                    "class_display_name": inference_display_name(entry),
                     "expected_class_index": int(ch["expected_class_index"]),
                 })
-            return store.batch_reclassify_detections(job_id, enriched, notes=rationale)
+            return store.batch_reclassify_detections(job_id, enriched, rationale=rationale)
         except Exception:
             vlm_review_ledger.release_consumed(proposal_id, conversation_id=conversation_id, job_id=job_id)
             raise
@@ -554,7 +589,7 @@ def execute_vlm_approved_action(
                     standard="VLM Memory",
                 )
             except Exception:
-                pass
+                logging.getLogger(__name__).debug("Non-fatal fallback path at line 557", exc_info=True)
         return saved_pat
 
     raise VLMReviewError(f"Unsupported VLM action: {name}")
@@ -574,7 +609,7 @@ def build_multiview_vlm_composite_jpeg(
             with Image.open(BytesIO(ortho_crop_bytes)) as im_o:
                 panels.append(("ORTHO CROP", im_o.convert("RGB")))
         except Exception:
-            pass
+            logging.getLogger(__name__).debug("Non-fatal fallback path at line 577", exc_info=True)
 
     for idx_m, m in enumerate(list(raw_markers or [])[:2], start=1):
         if not isinstance(m, dict):
@@ -900,8 +935,10 @@ def handle_standalone_vlm_chat(
     taught_class_entry = resolve_mentioned_class(user_msg, module_type=module_type or None) if (is_teaching_assertion or wants_save_memory) else None
 
     dyn_res_pref, max_px_pref, enable_bbox2d_pref, _cmp_pref = _active_vlm_vision_prefs()
+    active_patch_mult = resolve_qwen_patch_multiple(providers[0].model if providers else None)
     crop_data_uri: str | None = None
     focused_crop_bounds = None
+    focused_poly_ref: list[list[float]] | None = None
     is_multiview_composite = False
     crop_meta_line = "No single detection is currently focused on the canvas."
     cur_cls_idx = -1
@@ -917,8 +954,15 @@ def handle_standalone_vlm_chat(
         ap = str(focused_row.get("asset_path") or "").strip()
         raw_markers_focus = focused_row.get("raw_image_markers") if isinstance(focused_row.get("raw_image_markers"), list) else []
         if ap and Path(ap).is_file() and len(poly) >= 3:
+            focused_poly_ref = [[float(p[0]), float(p[1])] for p in poly if isinstance(p, (list, tuple)) and len(p) >= 2]
             try:
-                jpg_bytes, focused_crop_bounds = encode_crop_jpeg_bytes(Path(ap), {"polygon": poly}, dynamic_resolution=dyn_res_pref, max_pixels=max_px_pref)
+                jpg_bytes, focused_crop_bounds = encode_crop_jpeg_bytes(
+                    Path(ap),
+                    {"polygon": poly},
+                    dynamic_resolution=dyn_res_pref,
+                    max_pixels=max_px_pref,
+                    patch_multiple=active_patch_mult,
+                )
                 if norm_mode == "refine_bbox":
                     merged_jpg = jpg_bytes
                     is_multiview_composite = False
@@ -1019,7 +1063,14 @@ def handle_standalone_vlm_chat(
         audit_json["bbox_2d_coordinate_space"] = "multiview_3panel_composite" if is_multiview_composite else "single_crop_0_1000"
         if focused_crop_bounds is not None and not is_multiview_composite:
             try:
-                bbox2d_grounding = qwen_bbox_2d_to_asset_geometry(parsed_bbox2d, focused_crop_bounds)
+                bbox2d_grounding = qwen_bbox_2d_to_asset_geometry(
+                    parsed_bbox2d,
+                    focused_crop_bounds,
+                    dynamic_resolution=dyn_res_pref,
+                    max_pixels=max_px_pref,
+                    patch_multiple=active_patch_mult,
+                    reference_polygon=focused_poly_ref,
+                )
                 audit_json["asset_polygon"] = bbox2d_grounding["polygon"]
             except Exception:
                 bbox2d_grounding = None
@@ -1129,6 +1180,8 @@ def handle_standalone_vlm_chat(
         "provider": llm_res.get("provider"),
         "model": llm_res.get("model"),
         "fallback_used": bool(llm_res.get("fallback")),
+        "latency_ms": llm_res.get("latency_ms"),
+        "usage": llm_res.get("usage") or {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
         "pending_actions": pending_actions,
         "tool_results": [],
     }
@@ -1218,8 +1271,8 @@ def compare_vlm_models_on_target(
         })
 
     totals: dict[str, dict[str, Any]] = {
-        eff_a: {"latency_ms_sum": 0, "calls": 0, "errors": 0, "human_agreements": 0, "human_labeled": 0, "bbox_emitted": 0},
-        eff_b: {"latency_ms_sum": 0, "calls": 0, "errors": 0, "human_agreements": 0, "human_labeled": 0, "bbox_emitted": 0},
+        eff_a: {"latency_ms_sum": 0, "calls": 0, "errors": 0, "human_agreements": 0, "human_labeled": 0, "bbox_emitted": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+        eff_b: {"latency_ms_sum": 0, "calls": 0, "errors": 0, "human_agreements": 0, "human_labeled": 0, "bbox_emitted": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
     }
 
     # Model-first outer loop: evaluate ALL crops on Model A, then ALL crops on Model B (at most 1 VRAM swap!)
@@ -1238,8 +1291,15 @@ def compare_vlm_models_on_target(
                 sug_cls = str(aj.get("suggested_class") or item["cur_name"]).strip()
                 resolved_sug = resolve_mentioned_class(sug_cls, module_type=module_type)
                 canon_sug = str(resolved_sug["name"]) if resolved_sug else (item["cur_name"] if verdict == "accurate" else sug_cls)
+                u_doc = res.get("usage") if isinstance(res.get("usage"), dict) else {}
+                p_tok = int(u_doc.get("prompt_tokens") or 0)
+                c_tok = int(u_doc.get("completion_tokens") or 0)
+                t_tok = int(u_doc.get("total_tokens") or (p_tok + c_tok))
                 totals[m_tag]["latency_ms_sum"] += lat_ms
                 totals[m_tag]["calls"] += 1
+                totals[m_tag]["prompt_tokens"] += p_tok
+                totals[m_tag]["completion_tokens"] += c_tok
+                totals[m_tag]["total_tokens"] += t_tok
                 if bb is not None:
                     totals[m_tag]["bbox_emitted"] += 1
                 if item["is_human_fp"] or item["is_human_tp"]:
@@ -1249,6 +1309,7 @@ def compare_vlm_models_on_target(
                 item["results"][m_tag] = {
                     "ok": True, "latency_ms": lat_ms, "verdict": verdict, "suggested_class": canon_sug,
                     "confidence": aj.get("confidence"), "bbox_2d": bb,
+                    "usage": {"prompt_tokens": p_tok, "completion_tokens": c_tok, "total_tokens": t_tok},
                     "summary": str(aj.get("pattern_summary") or prose)[:260],
                 }
             except Exception as exc:
@@ -1280,6 +1341,10 @@ def compare_vlm_models_on_target(
         return {
             "model": tag, "completed_crops": int(t["calls"]), "errors": int(t["errors"]),
             "avg_latency_ms": round(t["latency_ms_sum"] / calls) if t["calls"] else None,
+            "prompt_tokens": int(t["prompt_tokens"]),
+            "completion_tokens": int(t["completion_tokens"]),
+            "total_tokens": int(t["total_tokens"]),
+            "avg_tokens_per_crop": round(t["total_tokens"] / calls, 1) if t["calls"] else 0.0,
             "bbox_2d_emission_rate": round(t["bbox_emitted"] / calls, 3) if t["calls"] else 0.0,
             "human_qa_agreement": (f"{t['human_agreements']}/{hl} ({round(100.0 * t['human_agreements'] / hl, 1)}%)" if hl > 0 else "Unreviewed sample"),
         }

@@ -4,6 +4,7 @@ The MCP process is intentionally separate from the API app; it never calls
 create_app(). Mutating tools are confirmation-gated and logged before dispatch.
 """
 from __future__ import annotations
+import logging
 
 import json
 import os
@@ -46,6 +47,93 @@ def _default_app_home() -> Path:
     if local:
         return Path(local) / "SolarPV_Thermography_AI"
     return Path.home() / ".local" / "share" / "SolarPV_Thermography_AI"
+
+
+DEFAULT_SCOPED_AUTO_APPROVE_TOOLS: frozenset[str] = frozenset({
+    "start_training",
+    "train_from_make_data_job",
+    "start_inference",
+    "detect_from_training_job",
+    "start_batch_folder_detection",
+    "pause_job",
+    "resume_job",
+    "compare_ai_experiments",
+    "ai_training_recommendation",
+    "start_ai_recommended_training",
+    "start_make_data",
+    "start_batch_make_data",
+})
+
+
+def _is_loopback_api_url(api_url: str | None) -> bool:
+    """Return True strictly when api_url targets localhost / 127.0.0.1 / ::1."""
+    raw = str(api_url or "").strip()
+    if not raw:
+        return False
+    try:
+        parsed = urllib.parse.urlparse(raw)
+    except ValueError:
+        return False
+    return (parsed.hostname or "").casefold() in {"127.0.0.1", "localhost", "::1"}
+
+
+def resolve_mcp_auto_approve_policy(api_url: str | None) -> dict[str, Any]:
+    """Resolve optional loopback-only MCP auto-approval policy (always OFF for remote/hosted URLs)."""
+    loopback = _is_loopback_api_url(api_url)
+    if not loopback:
+        return {
+            "enabled": False,
+            "mode": "off",
+            "allow_all": False,
+            "allowed_tools": frozenset(),
+            "loopback": False,
+            "reason": "non_loopback_blocked",
+        }
+    raw_full = os.environ.get("SOLARPV_MCP_AUTO_APPROVE", "").strip().casefold()
+    if raw_full in {"1", "true", "yes", "on", "full", "all"}:
+        return {
+            "enabled": True,
+            "mode": "full",
+            "allow_all": True,
+            "allowed_tools": frozenset(),
+            "loopback": True,
+            "reason": "env_full",
+        }
+    raw_tools = os.environ.get("SOLARPV_MCP_AUTO_APPROVE_TOOLS", "").strip()
+    if raw_tools:
+        tokens = [t.strip().casefold() for t in raw_tools.split(",") if t.strip()]
+        expanded: set[str] = set()
+        for tok in tokens:
+            if tok in {"scoped", "default"}:
+                expanded.update(DEFAULT_SCOPED_AUTO_APPROVE_TOOLS)
+            elif tok in {"*", "all"}:
+                return {
+                    "enabled": True,
+                    "mode": "full",
+                    "allow_all": True,
+                    "allowed_tools": frozenset(),
+                    "loopback": True,
+                    "reason": "env_tools_all",
+                }
+            elif re.fullmatch(r"[a-z0-9_]{1,80}", tok):
+                expanded.add(tok)
+        if expanded:
+            return {
+                "enabled": True,
+                "mode": "scoped",
+                "allow_all": False,
+                "allowed_tools": frozenset(expanded),
+                "loopback": True,
+                "reason": "env_scoped",
+            }
+    return {
+        "enabled": False,
+        "mode": "off",
+        "allow_all": False,
+        "allowed_tools": frozenset(),
+        "loopback": True,
+        "reason": "default_off",
+    }
 
 
 def _validated_api_url(value: str, token: str | None) -> str:
@@ -544,6 +632,33 @@ class SolarPVMCPService:
         payload = self.client.request("GET", "/api/v1/healthz", tool="health")
         return _select(payload, ("status", "version", "profile", "class_count", "storage"))
 
+    def _fetch_saved_paths(self) -> dict[str, str]:
+        """Read saved desktop folder settings from the local API without exposing raw paths to MCP outputs."""
+        payload = self.client.request("GET", "/api/v1/settings", tool="read_saved_paths")
+        if not isinstance(payload, dict):
+            return {}
+        paths_sec = payload.get("PATHS") if isinstance(payload.get("PATHS"), dict) else {}
+        train_sec = payload.get("TRAINING") if isinstance(payload.get("TRAINING"), dict) else {}
+        return {
+            "training_input": str(paths_sec.get("TrainingInputFolder") or "").strip(),
+            "testing_data": str(paths_sec.get("TestingDataFolder") or "").strip(),
+            "detect_input": str(paths_sec.get("DetectInputFolder") or "").strip(),
+            "weights_folder": str(paths_sec.get("WeightsFolder") or "").strip(),
+            "export_dataset": str(paths_sec.get("ExportDatasetFolder") or "").strip(),
+            "base_model": str(train_sec.get("BaseModel") or "").strip(),
+        }
+
+    def get_saved_workspace_status(self) -> dict[str, Any]:
+        """Report which web-app workspace folders are configured (booleans + basenames only; never raw paths)."""
+        saved = self._fetch_saved_paths()
+        return {
+            key: {
+                "configured": bool(val),
+                "label": _display_basename(val, fallback="not set") if val else "not set",
+            }
+            for key, val in saved.items()
+        }
+
     def list_training_runs(self, mode: str = "all") -> list[dict[str, Any]]:
         norm_mode = str(mode or "all").strip().casefold()
         if norm_mode not in {"all", "standard", "normal", "sequential"}:
@@ -978,11 +1093,38 @@ class SolarPVMCPService:
                        split_strategy: str = "image", validation_dataset_dir: str | None = None,
                        include_reviewed_missed_issues: bool = False,
                        technology_filter: str = "all",
-                       sequential_class_finetuning: bool = False) -> dict[str, Any]:
+                       sequential_class_finetuning: bool = False,
+                       use_saved_folders: bool = False,
+                       one_cycle_lr: bool = False,
+                       one_cycle_pct_start: float | None = None,
+                       val_period: int | None = None,
+                       cuda_fast_kernels: bool = False,
+                       nwd_loss: bool = False,
+                       freeze_bn_stats: bool = False,
+                       focus_classes: list[int] | None = None,
+                       focus_replay_fraction: float | None = None,
+                       sequential_tech_order: str = "none",
+                       sequential_stage_epochs: int | None = None,
+                       sequential_consolidation_epochs: int | None = None,
+                       sequential_stage_lr0: float | None = None,
+                       sequential_consolidation_lr0: float | None = None,
+                       sequential_stage_freeze: int | None = None,
+                       imgsz_h: int | None = None,
+                       imgsz_w: int | None = None) -> dict[str, Any]:
         if confirmed is not True:
             raise PermissionError("Training requires an explicit confirmed=true approval from the MCP host user.")
+        if use_saved_folders and not data_yaml and not dataset_parent:
+            saved_paths = self._fetch_saved_paths()
+            if saved_paths.get("training_input"):
+                dataset_parent = saved_paths["training_input"]
+            if split_strategy == "testing_dataset" and not validation_dataset_dir and saved_paths.get("testing_data"):
+                validation_dataset_dir = saved_paths["testing_data"]
+        elif use_saved_folders and split_strategy == "testing_dataset" and not validation_dataset_dir:
+            saved_paths = self._fetch_saved_paths()
+            if saved_paths.get("testing_data"):
+                validation_dataset_dir = saved_paths["testing_data"]
         if bool(data_yaml) == bool(dataset_parent):
-            raise ValueError("Provide exactly one of data_yaml or dataset_parent.")
+            raise ValueError("Provide exactly one of data_yaml or dataset_parent (or set TrainingInputFolder in Settings -> Folder Paths).")
         request: dict[str, Any] = {
             "data_yaml": _bounded_text(data_yaml, "data_yaml") if data_yaml else None,
             "dataset_parent": _bounded_text(dataset_parent, "dataset_parent") if dataset_parent else None,
@@ -996,6 +1138,22 @@ class SolarPVMCPService:
             "include_reviewed_missed_issues": bool(include_reviewed_missed_issues),
             "technology_filter": _bounded_text(technology_filter, "technology_filter", 40) if technology_filter else "all",
             **({"sequential_class_finetuning": True} if sequential_class_finetuning else {}),
+            **({"one_cycle_lr": True} if one_cycle_lr else {}),
+            **({"one_cycle_pct_start": max(0.05, min(0.50, float(one_cycle_pct_start)))} if one_cycle_pct_start is not None else {}),
+            **({"val_period": max(1, min(50, int(val_period)))} if val_period is not None else {}),
+            **({"cuda_fast_kernels": True} if cuda_fast_kernels else {}),
+            **({"nwd_loss": True} if nwd_loss else {}),
+            **({"freeze_bn_stats": True} if freeze_bn_stats else {}),
+            **({"focus_classes": [int(c) for c in focus_classes]} if focus_classes else {}),
+            **({"focus_replay_fraction": max(0.0, min(0.50, float(focus_replay_fraction)))} if focus_replay_fraction is not None else {}),
+            **({"sequential_tech_order": str(sequential_tech_order)} if sequential_tech_order in {"poly_then_thinfilm", "thinfilm_then_poly"} else {}),
+            **({"sequential_stage_epochs": max(1, min(500, int(sequential_stage_epochs)))} if sequential_stage_epochs is not None else {}),
+            **({"sequential_consolidation_epochs": max(0, min(500, int(sequential_consolidation_epochs)))} if sequential_consolidation_epochs is not None else {}),
+            **({"sequential_stage_lr0": float(sequential_stage_lr0)} if sequential_stage_lr0 is not None else {}),
+            **({"sequential_consolidation_lr0": float(sequential_consolidation_lr0)} if sequential_consolidation_lr0 is not None else {}),
+            **({"sequential_stage_freeze": max(0, min(500, int(sequential_stage_freeze)))} if sequential_stage_freeze is not None else {}),
+            **({"imgsz_h": int(imgsz_h)} if imgsz_h is not None else {}),
+            **({"imgsz_w": int(imgsz_w)} if imgsz_w is not None else {}),
         }
         # The API owns full Pydantic, path, dataset and worker-side validation.
         payload = self.client.request("POST", "/api/v1/train", payload=request,
@@ -1006,7 +1164,8 @@ class SolarPVMCPService:
                         asset_path: str | None = None, raw_folder_path: str | None = None,
                         weights_path: str | None = None,
                         reflectance_map_path: str | None = None,
-                        hybrid_missed_defect_pipeline: bool = True) -> dict[str, Any]:
+                        hybrid_missed_defect_pipeline: bool = True,
+                        filter_untrained_classes: bool = True) -> dict[str, Any]:
         if confirmed is not True:
             raise PermissionError("Inference requires an explicit confirmed=true approval from the MCP host user.")
         mode = _bounded_text(mode, "mode", 64)
@@ -1019,6 +1178,7 @@ class SolarPVMCPService:
             "raw_folder_path": _bounded_text(raw_folder_path, "raw_folder_path") if raw_folder_path else None,
             "weights_path": _bounded_text(weights_path, "weights_path") if weights_path else None,
             "hybrid_missed_defect_pipeline": bool(hybrid_missed_defect_pipeline),
+            "filter_untrained_classes": bool(filter_untrained_classes),
         }
         if not request["asset_path"] and not request["raw_folder_path"]:
             raise ValueError("Inference needs asset_path or raw_folder_path.")
@@ -1074,12 +1234,20 @@ class SolarPVMCPService:
         return _sanitize_mcp_value(payload) if isinstance(payload, dict) else {}
 
     def start_batch_folder_detection(
-        self, *, confirmed: bool, source_root: str, module_type: str | None = None,
+        self, *, confirmed: bool, source_root: str | None = None, module_type: str | None = None,
         master_geojson_path: str | None = None, weights_path: str | None = None,
         auto_add_missed: bool = True, consolidate_technology_classes: bool = True,
+        filter_untrained_classes: bool = True, use_saved_folders: bool = False,
+        skip_completed_same_issues: bool = True,
     ) -> dict[str, Any]:
         if confirmed is not True:
             raise PermissionError("Batch Folder detection requires explicit host-user approval.")
+        if use_saved_folders and not source_root:
+            saved_paths = self._fetch_saved_paths()
+            if saved_paths.get("detect_input"):
+                source_root = saved_paths["detect_input"]
+        if not source_root:
+            raise ValueError("Provide source_root (or set DetectInputFolder in Settings -> Folder Paths).")
         req_body = {
             "source_root": _bounded_text(source_root, "source_root"),
             "module_type": _bounded_text(module_type, "module_type", 40) if module_type else None,
@@ -1087,6 +1255,8 @@ class SolarPVMCPService:
             "weights_path": _bounded_text(weights_path, "weights_path") if weights_path else None,
             "auto_add_missed": bool(auto_add_missed),
             "consolidate_technology_classes": bool(consolidate_technology_classes),
+            "filter_untrained_classes": bool(filter_untrained_classes),
+            "skip_completed_same_issues": bool(skip_completed_same_issues),
         }
         payload = self.client.request("POST", "/api/v1/detect/batch-folder-job", payload=req_body,
                                       tool="start_batch_folder_detection", sensitive=True)
@@ -1153,6 +1323,12 @@ def _job_summary(value: Any) -> dict[str, Any]:
     progress = value.get("progress") if isinstance(value, dict) else None
     if isinstance(progress, dict):
         summary["progress"] = _select(progress, ("percent", "current", "total", "stage", "completed", "processed", "skipped", "pause_state"))
+    phase_low = str(summary.get("phase") or "").strip().lower()
+    pause_low = str((progress or {}).get("pause_state") or "").strip().lower() if isinstance(progress, dict) else ""
+    if str(summary.get("status") or "").strip().lower() == "running" and (phase_low in {"paused", "pause_requested"} or pause_low == "paused"):
+        summary["effective_status"] = "paused"
+    else:
+        summary["effective_status"] = summary.get("status")
     return summary
 
 
@@ -1177,7 +1353,7 @@ async def run_copilot_chat(
             try:
                 service.decline_copilot_action(token, conversation, action_name="unsupported_action")
             except (MCPServiceError, ValueError, PermissionError):
-                pass
+                logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 1186")
             action_results.append({"tool": name[:80], "status": "rejected",
                                    "message": "This MCP version does not support the proposed action; it was declined."})
             continue
@@ -1221,9 +1397,18 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
     class _UserApproval(BaseModel):
         approve: bool = Field(description="Approve this SolarPV operation")
 
-    async def _approved(ctx: Context, message: str) -> bool:
-        # MCP elicitation is an explicit host-to-user request. A model cannot
-        # approve by setting a tool argument; unsupported clients fail closed.
+    async def _approved(ctx: Context, message: str, *, tool: str | None = None, resource_id: str | None = None) -> bool:
+        # HR-84-MCP-AUTO-APPROVE: Optional loopback-only unattended mode via SOLARPV_MCP_AUTO_APPROVE
+        # or SOLARPV_MCP_AUTO_APPROVE_TOOLS (default OFF; always blocked on remote/hosted URLs).
+        api_url = getattr(getattr(service, "client", None), "api_url", "")
+        policy = resolve_mcp_auto_approve_policy(api_url)
+        norm_tool = str(tool or "").strip().casefold()
+        if policy["enabled"] and (policy["allow_all"] or (norm_tool and norm_tool in policy["allowed_tools"])):
+            audit = getattr(getattr(service, "client", None), "audit", None)
+            if audit is not None:
+                audit.write(norm_tool or "mcp_action", "auto_approved", resource_id=resource_id, outcome=policy["mode"])
+            return True
+        # Default fail-closed host-to-user elicitation.
         result = await ctx.elicit(message=message, schema=_UserApproval)
         return result.action == "accept" and bool(result.data and result.data.approve)
 
@@ -1236,6 +1421,23 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
     def solarpv_health() -> dict[str, Any]:
         """Read the health/version contract of the configured SolarPV API."""
         return service.health()
+
+    @server.tool()
+    def solarpv_get_mcp_policy() -> dict[str, Any]:
+        """Read whether optional loopback-only MCP auto-approval is off, scoped, or full."""
+        pol = resolve_mcp_auto_approve_policy(getattr(getattr(service, "client", None), "api_url", ""))
+        return {
+            "enabled": bool(pol["enabled"]),
+            "mode": pol["mode"],
+            "allow_all": bool(pol["allow_all"]),
+            "allowed_tools": sorted(pol["allowed_tools"]),
+            "loopback": bool(pol["loopback"]),
+        }
+
+    @server.tool()
+    def solarpv_get_saved_workspace_status() -> dict[str, Any]:
+        """Check whether TrainingInputFolder, TestingDataFolder, DetectInputFolder, WeightsFolder, and BaseModel are saved in web-app settings (returns booleans and folder names only)."""
+        return service.get_saved_workspace_status()
 
     @server.tool()
     def solarpv_list_training_runs(mode: str = "all") -> list[dict[str, Any]]:
@@ -1303,7 +1505,7 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
         """Delete a saved visual reference pattern from the project's pattern memory after approval."""
         safe_job = _safe_id(job_id, "job_id")
         safe_pat = _safe_id(pattern_id, "pattern_id")
-        if not await _approved(ctx, f"Delete saved visual pattern {safe_pat} from the project for job {safe_job}?"):
+        if not await _approved(ctx, f"Delete saved visual pattern {safe_pat} from the project for job {safe_job}?", tool="delete_visual_pattern", resource_id=safe_pat):
             _record_declined("delete_visual_pattern", safe_pat)
             return {"status": "cancelled"}
         return service.delete_visual_pattern(safe_job, safe_pat, confirmed=True)
@@ -1322,7 +1524,7 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
         description = _bounded_text(description, "description", 2000)
         if target_class_index is not None and (type(target_class_index) is not int or not 0 <= target_class_index <= 40):
             raise ValueError("Invalid target class.")
-        if not await _approved(ctx, f"Save project visual pattern {name!r} from job {job_id}, references {', '.join(detection_ids)}, target model class {target_class_index}? Description: {description}"):
+        if not await _approved(ctx, f"Save project visual pattern {name!r} from job {job_id}, references {', '.join(detection_ids)}, target model class {target_class_index}? Description: {description}", tool="save_visual_pattern", resource_id=job_id):
             _record_declined("save_visual_pattern", job_id)
             return {"status": "cancelled"}
         return service.save_visual_pattern(job_id, detection_ids, name, description,
@@ -1341,7 +1543,7 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
             raise ValueError("Provide four finite source-image coordinate pairs.")
         if len(notes) > 2000:
             raise ValueError("Review notes exceed 2000 characters.")
-        if not await _approved(ctx, f"Add missed issue to job {job_id}, image {_display_basename(asset_path)}, model class {class_index}, polygon {polygon}? This also saves reviewed training feedback."):
+        if not await _approved(ctx, f"Add missed issue to job {job_id}, image {_display_basename(asset_path)}, model class {class_index}, polygon {polygon}? This also saves reviewed training feedback.", tool="add_detection", resource_id=job_id):
             _record_declined("add_detection", job_id)
             return {"status": "cancelled"}
         return service.add_review_detection(job_id, asset_path, class_index, polygon, confirmed=True, notes=notes)
@@ -1369,7 +1571,7 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
                 raise ValueError("Invalid canonical class index.")
             counts[(source, target)] = counts.get((source, target), 0) + 1
         summary = "; ".join(f"{source} to {target}: {count}" for (source, target), count in sorted(counts.items()))
-        if not await _approved(ctx, f"Apply {len(changes)} VLM-proposed corrections to job {job_id}, proposal {proposal_id}? Model class transitions: {summary}"):
+        if not await _approved(ctx, f"Apply {len(changes)} VLM-proposed corrections to job {job_id}, proposal {proposal_id}? Model class transitions: {summary}", tool="batch_reclassify_detections", resource_id=job_id):
             _record_declined("batch_reclassify_detections", job_id)
             return {"status": "cancelled"}
         return service.batch_review_detections(job_id, conversation_id, proposal_id, changes, confirmed=True)
@@ -1382,7 +1584,7 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
         detection_id = _safe_id(detection_id, "detection_id")
         if type(class_index) is not int or not 0 <= class_index <= 40:
             raise ValueError("class_index must be between 0 and 40.")
-        if not await _approved(ctx, f"Reclassify detection {detection_id} in job {job_id} to model class {class_index}?"):
+        if not await _approved(ctx, f"Reclassify detection {detection_id} in job {job_id} to model class {class_index}?", tool="reclassify_detection", resource_id=job_id):
             _record_declined("reclassify_detection", job_id)
             return {"status": "cancelled"}
         return service.mutate_review_detection(job_id, detection_id, confirmed=True, class_index=class_index)
@@ -1392,7 +1594,7 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
         """Exclude one detection while retaining review audit history, after approval."""
         job_id = _safe_id(job_id, "job_id")
         detection_id = _safe_id(detection_id, "detection_id")
-        if not await _approved(ctx, f"Exclude detection {detection_id} from job {job_id} and its downstream results?"):
+        if not await _approved(ctx, f"Exclude detection {detection_id} from job {job_id} and its downstream results?", tool="remove_detection", resource_id=job_id):
             _record_declined("remove_detection", job_id)
             return {"status": "cancelled"}
         return service.mutate_review_detection(job_id, detection_id, confirmed=True)
@@ -1407,7 +1609,7 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
         for item in detection_ids:
             _safe_id(item, "detection_id")
         _bounded_text(instruction, "instruction", 2000)
-        if not await _approved(ctx, f"Send {len(detection_ids)} selected detection crops from job {safe_job} to the configured VLM provider for analysis? No detections will be changed."):
+        if not await _approved(ctx, f"Send {len(detection_ids)} selected detection crops from job {safe_job} to the configured VLM provider for analysis? No detections will be changed.", tool="analyze_review_crops", resource_id=safe_job):
             _record_declined("analyze_review_crops", safe_job)
             return {"status": "cancelled", "message": "Crop sharing was not approved."}
         return service.analyze_review_crops(safe_job, detection_ids, instruction,
@@ -1429,7 +1631,7 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
     ) -> dict[str, Any]:
         """Approve one asynchronous Make Data job; preserve the source orthomosaic CRS."""
         name = _display_basename(_bounded_text(tif_path, "tif_path"), fallback="orthomosaic")
-        if not await _approved(ctx, f"Create a training dataset from {name} and its GeoJSON? This writes training tiles to the configured API data folder."):
+        if not await _approved(ctx, f"Create a training dataset from {name} and its GeoJSON? This writes training tiles to the configured API data folder.", tool="start_make_data"):
             _record_declined("start_make_data")
             return {"status": "cancelled", "message": "User did not approve Make Data."}
         return service.start_make_data(
@@ -1450,7 +1652,7 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
     ) -> dict[str, Any]:
         """Approve asynchronous per-site Make Data (supporting 1-to-1, per-folder Master GeoJSON, or portfolio Master GeoJSON)."""
         source = _display_basename(_bounded_text(source_root, "source_root"), fallback="selected source folder")
-        if not await _approved(ctx, f"Build independently georeferenced training datasets from {source}?"):
+        if not await _approved(ctx, f"Build independently georeferenced training datasets from {source}?", tool="start_batch_make_data"):
             _record_declined("start_batch_make_data")
             return {"status": "cancelled", "message": "User did not approve batch Make Data."}
         return service.start_batch_make_data(
@@ -1469,7 +1671,7 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
     ) -> dict[str, Any]:
         """Start the existing training worker on a completed Make Data job after approval."""
         safe_id = _safe_id(job_id, "job_id")
-        if not await _approved(ctx, f"Start SolarPV training using completed Make Data job {safe_id}? The dataset stays on the configured SolarPV API."):
+        if not await _approved(ctx, f"Start SolarPV training using completed Make Data job {safe_id}? The dataset stays on the configured SolarPV API.", tool="train_from_make_data_job", resource_id=safe_id):
             _record_declined("train_from_make_data_job", safe_id)
             return {"status": "cancelled", "message": "User did not approve training from Make Data."}
         return service.train_from_make_data_job(
@@ -1484,19 +1686,58 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
                                validation_dataset_dir: str | None = None,
                                include_reviewed_missed_issues: bool = False,
                                technology_filter: str = "all",
-                               sequential_class_finetuning: bool = False) -> dict[str, Any]:
-        """Request user confirmation, then start standard or sequential YOLO26-OBB training."""
-        if not await _approved(ctx, f"Start SolarPV {'sequential ' if sequential_class_finetuning else ''}training (variant={variant or 'default'}, epochs={epochs or 'default'})? Dataset paths are sent to the configured SolarPV API."):
+                               sequential_class_finetuning: bool = False,
+                               one_cycle_lr: bool = False,
+                               one_cycle_pct_start: float | None = None,
+                               val_period: int | None = None,
+                               cuda_fast_kernels: bool = False,
+                               nwd_loss: bool = False,
+                               freeze_bn_stats: bool = False,
+                               focus_classes: list[int] | None = None,
+                               focus_replay_fraction: float | None = None,
+                               sequential_tech_order: str = "none",
+                               sequential_stage_epochs: int | None = None,
+                               sequential_consolidation_epochs: int | None = None,
+                               sequential_stage_lr0: float | None = None,
+                               sequential_consolidation_lr0: float | None = None,
+                               sequential_stage_freeze: int | None = None,
+                               imgsz_h: int | None = None,
+                               imgsz_w: int | None = None) -> dict[str, Any]:
+        """Start standard or sequential YOLO26-OBB training (omit dataset_parent/validation_dataset_dir to reuse saved Settings -> Folder Paths)."""
+        if not await _approved(
+            ctx,
+            f"Start SolarPV {'sequential ' if sequential_class_finetuning else ''}training (variant={variant or 'default'}, epochs={epochs or 'default'})? Dataset paths are sent to the configured SolarPV API.",
+            tool="start_training",
+        ):
             _record_declined("start_training")
             return {"status": "cancelled", "message": "User did not approve training."}
-        return service.start_training(confirmed=True, data_yaml=data_yaml, dataset_parent=dataset_parent,
-                                     variant=variant, epochs=epochs, batch=batch,
-                                     validation_fraction=validation_fraction, split_seed=split_seed,
-                                     split_strategy=split_strategy,
-                                     validation_dataset_dir=validation_dataset_dir,
-                                     include_reviewed_missed_issues=include_reviewed_missed_issues,
-                                     technology_filter=technology_filter,
-                                     sequential_class_finetuning=sequential_class_finetuning)
+        return service.start_training(
+            confirmed=True, data_yaml=data_yaml, dataset_parent=dataset_parent,
+            variant=variant, epochs=epochs, batch=batch,
+            validation_fraction=validation_fraction, split_seed=split_seed,
+            split_strategy=split_strategy,
+            validation_dataset_dir=validation_dataset_dir,
+            include_reviewed_missed_issues=include_reviewed_missed_issues,
+            technology_filter=technology_filter,
+            sequential_class_finetuning=sequential_class_finetuning,
+            use_saved_folders=(not data_yaml and not dataset_parent) or (split_strategy == "testing_dataset" and not validation_dataset_dir),
+            one_cycle_lr=one_cycle_lr,
+            one_cycle_pct_start=one_cycle_pct_start,
+            val_period=val_period,
+            cuda_fast_kernels=cuda_fast_kernels,
+            nwd_loss=nwd_loss,
+            freeze_bn_stats=freeze_bn_stats,
+            focus_classes=focus_classes,
+            focus_replay_fraction=focus_replay_fraction,
+            sequential_tech_order=sequential_tech_order,
+            sequential_stage_epochs=sequential_stage_epochs,
+            sequential_consolidation_epochs=sequential_consolidation_epochs,
+            sequential_stage_lr0=sequential_stage_lr0,
+            sequential_consolidation_lr0=sequential_consolidation_lr0,
+            sequential_stage_freeze=sequential_stage_freeze,
+            imgsz_h=imgsz_h,
+            imgsz_w=imgsz_w,
+        )
 
     @server.tool()
     async def solarpv_detect_from_training_job(ctx: Context, job_id: str, mode: str, module_type: str,
@@ -1512,7 +1753,7 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
         for value in (asset_path, raw_folder_path, reflectance_map_path):
             if value:
                 _bounded_text(value, "source")
-        if not await _approved(ctx, f"Run detection using training job {job_id}, mode {mode}, module {module_type}, asset {_display_basename(asset_path)}, raw folder {_display_basename(raw_folder_path)}?"):
+        if not await _approved(ctx, f"Run detection using training job {job_id}, mode {mode}, module {module_type}, asset {_display_basename(asset_path)}, raw folder {_display_basename(raw_folder_path)}?", tool="detect_from_training_job", resource_id=job_id):
             _record_declined("detect_from_training_job", job_id)
             return {"status": "cancelled"}
         return service.detect_from_training_job(job_id, confirmed=True, mode=mode, module_type=module_type,
@@ -1523,22 +1764,30 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
     async def solarpv_start_inference(ctx: Context, mode: str, module_type: str, asset_path: str | None = None,
                                 raw_folder_path: str | None = None, weights_path: str | None = None,
                                 reflectance_map_path: str | None = None,
-                                hybrid_missed_defect_pipeline: bool = True) -> dict[str, Any]:
-        """Request user confirmation, then start inference on the supplied source (with optional Thermal Reflectance Map)."""
+                                hybrid_missed_defect_pipeline: bool = True,
+                                filter_untrained_classes: bool = True) -> dict[str, Any]:
+        """Start inference on the supplied source (with optional Thermal Reflectance Map and untrained-class suppression)."""
         source_kind = "asset" if asset_path else "folder"
-        if not await _approved(ctx, f"Start SolarPV inference (mode={mode}, module={module_type}, source={source_kind})? Paths are sent to the configured SolarPV API."):
+        if not await _approved(
+            ctx,
+            f"Start SolarPV inference (mode={mode}, module={module_type}, source={source_kind})? Paths are sent to the configured SolarPV API.",
+            tool="start_inference",
+        ):
             _record_declined("start_inference")
             return {"status": "cancelled", "message": "User did not approve inference."}
-        return service.start_inference(confirmed=True, mode=mode, module_type=module_type,
-                                       asset_path=asset_path, raw_folder_path=raw_folder_path,
-                                       weights_path=weights_path, reflectance_map_path=reflectance_map_path,
-                                       hybrid_missed_defect_pipeline=hybrid_missed_defect_pipeline)
+        return service.start_inference(
+            confirmed=True, mode=mode, module_type=module_type,
+            asset_path=asset_path, raw_folder_path=raw_folder_path,
+            weights_path=weights_path, reflectance_map_path=reflectance_map_path,
+            hybrid_missed_defect_pipeline=hybrid_missed_defect_pipeline,
+            filter_untrained_classes=filter_untrained_classes,
+        )
 
     @server.tool()
     async def solarpv_cancel_job(ctx: Context, job_id: str) -> dict[str, Any]:
         """Request user confirmation, then cancel a queued/running job."""
         safe_job_id = _safe_id(job_id, "job_id")
-        if not await _approved(ctx, f"Cancel SolarPV job {safe_job_id}?"):
+        if not await _approved(ctx, f"Cancel SolarPV job {safe_job_id}?", tool="cancel_job", resource_id=safe_job_id):
             _record_declined("cancel_job", safe_job_id)
             return {"status": "cancelled", "message": "User did not approve job cancellation."}
         return service.cancel_job(safe_job_id, confirmed=True)
@@ -1547,7 +1796,7 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
     async def solarpv_pause_job(ctx: Context, job_id: str) -> dict[str, Any]:
         """Request user confirmation, then pause training at the next safe batch boundary."""
         safe_job_id = _safe_id(job_id, "job_id")
-        if not await _approved(ctx, f"Pause SolarPV training job {safe_job_id} at the next safe batch boundary?"):
+        if not await _approved(ctx, f"Pause SolarPV training job {safe_job_id} at the next safe batch boundary?", tool="pause_job", resource_id=safe_job_id):
             _record_declined("pause_job", safe_job_id)
             return {"status": "cancelled", "message": "User did not approve training pause."}
         return service.pause_job(safe_job_id, confirmed=True)
@@ -1556,7 +1805,7 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
     async def solarpv_resume_job(ctx: Context, job_id: str) -> dict[str, Any]:
         """Request user confirmation, then resume a cooperatively paused training job."""
         safe_job_id = _safe_id(job_id, "job_id")
-        if not await _approved(ctx, f"Resume SolarPV training job {safe_job_id}?"):
+        if not await _approved(ctx, f"Resume SolarPV training job {safe_job_id}?", tool="resume_job", resource_id=safe_job_id):
             _record_declined("resume_job", safe_job_id)
             return {"status": "cancelled", "message": "User did not approve training resume."}
         return service.resume_job(safe_job_id, confirmed=True)
@@ -1565,7 +1814,7 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
     async def solarpv_copilot_chat(ctx: Context, message: str, conversation_id: str | None = None) -> dict[str, Any]:
         """Chat with SolarPV AI Advisor. Read tools run immediately; every proposed mutation is individually approved by the host user."""
         return await run_copilot_chat(service, message, conversation_id,
-                                      lambda prompt: _approved(ctx, prompt))
+                                      lambda prompt: _approved(ctx, prompt, tool="copilot_chat"))
 
     @server.tool()
     async def solarpv_ai_training_recommendation(
@@ -1579,7 +1828,7 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
         if not raw_src:
             raise ValueError("Provide either data_yaml or dataset_parent.")
         dataset_name = _display_basename(_bounded_text(raw_src, "dataset_source"), fallback="selected dataset")[:120]
-        if not await _approved(ctx, f"Inspect {dataset_name} locally on the SolarPV API and send aggregate image/class/label statistics to the configured AI Advisor? Raw imagery and labels are not sent."):
+        if not await _approved(ctx, f"Inspect {dataset_name} locally on the SolarPV API and send aggregate image/class/label statistics to the configured AI Advisor? Raw imagery and labels are not sent.", tool="ai_training_recommendation", resource_id=safe_project_id):
             _record_declined("ai_training_recommendation", safe_project_id)
             return {"status": "cancelled", "message": "User did not approve sending aggregate dataset statistics to the AI provider."}
         config = {key: value for key, value in {"epochs": epochs, "batch": batch,
@@ -1592,7 +1841,7 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
     @server.tool()
     async def solarpv_compare_ai_experiments(ctx: Context, job_ids: list[str]) -> dict[str, Any]:
         """Compare approved completed training runs; never deploy a model."""
-        if not await _approved(ctx, "Compare validation metrics and verified model artifacts for the selected training jobs?"):
+        if not await _approved(ctx, "Compare validation metrics and verified model artifacts for the selected training jobs?", tool="compare_ai_experiments"):
             _record_declined("compare_ai_experiments")
             return {"status": "declined"}
         return service.compare_ai_experiments(job_ids)
@@ -1601,7 +1850,7 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
     async def solarpv_start_ai_recommended_training(ctx: Context, recommendation_id: str) -> dict[str, Any]:
         """Start a previously reviewed AI training recommendation only after explicit host-user approval."""
         safe_recommendation_id = _safe_id(recommendation_id, "recommendation_id")
-        if not await _approved(ctx, f"Start SolarPV training using saved AI recommendation {safe_recommendation_id}? The API will re-check dataset fingerprint and single-use status."):
+        if not await _approved(ctx, f"Start SolarPV training using saved AI recommendation {safe_recommendation_id}? The API will re-check dataset fingerprint and single-use status.", tool="start_ai_recommended_training", resource_id=safe_recommendation_id):
             _record_declined("start_ai_recommended_training", safe_recommendation_id)
             return {"status": "cancelled", "message": "User did not approve AI-recommended training."}
         return service.start_ai_recommended_training(safe_recommendation_id, confirmed=True)
@@ -1618,13 +1867,18 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
 
     @server.tool()
     async def solarpv_start_batch_folder_detection(
-        ctx: Context, source_root: str, module_type: str | None = None,
+        ctx: Context, source_root: str | None = None, module_type: str | None = None,
         master_geojson_path: str | None = None, weights_path: str | None = None,
         auto_add_missed: bool = True, consolidate_technology_classes: bool = True,
+        filter_untrained_classes: bool = True, skip_completed_same_issues: bool = True,
     ) -> dict[str, Any]:
-        """Enqueue a persistent multi-site Batch Folder detection & GeoJSON grading job on thermoai.inference_worker after approval."""
-        src_name = _display_basename(_bounded_text(source_root, "source_root"), fallback="batch folder")
-        if not await _approved(ctx, f"Queue persistent Batch Folder detection on {src_name} (auto_add_missed={auto_add_missed})?"):
+        """Enqueue a persistent multi-site Batch Folder detection & GeoJSON grading job (omit source_root to reuse saved Settings -> DetectInputFolder)."""
+        src_name = _display_basename(_bounded_text(source_root, "source_root"), fallback="batch folder") if source_root else "saved DetectInputFolder"
+        if not await _approved(
+            ctx,
+            f"Queue persistent Batch Folder detection on {src_name} (auto_add_missed={auto_add_missed})?",
+            tool="start_batch_folder_detection",
+        ):
             _record_declined("start_batch_folder_detection")
             return {"status": "cancelled"}
         return service.start_batch_folder_detection(
@@ -1632,6 +1886,9 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
             master_geojson_path=master_geojson_path, weights_path=weights_path,
             auto_add_missed=auto_add_missed,
             consolidate_technology_classes=consolidate_technology_classes,
+            filter_untrained_classes=filter_untrained_classes,
+            use_saved_folders=(not source_root),
+            skip_completed_same_issues=skip_completed_same_issues,
         )
 
     @server.tool()
@@ -1640,7 +1897,7 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
     ) -> dict[str, Any]:
         """Cancel remaining queued batch sites ('after_current') or also stop the active site ('immediate') after approval."""
         safe_bid = _safe_id(batch_id, "batch_id")
-        if not await _approved(ctx, f"Cancel Batch Folder job {safe_bid} (mode={mode})?"):
+        if not await _approved(ctx, f"Cancel Batch Folder job {safe_bid} (mode={mode})?", tool="cancel_batch_folder_job", resource_id=safe_bid):
             _record_declined("cancel_batch_folder_job", safe_bid)
             return {"status": "cancelled"}
         return service.cancel_batch_folder_job(safe_bid, confirmed=True, mode=mode)
@@ -1652,7 +1909,7 @@ def create_mcp_server(service: SolarPVMCPService | None = None):
     ) -> dict[str, Any]:
         """Bulk confirm, reject, or reset review status across up to 5,000 detections after approval."""
         safe_jid = _safe_id(job_id, "job_id")
-        if not await _approved(ctx, f"Bulk update {len(detection_ids)} detection(s) in job {safe_jid} to status={status!r}?"):
+        if not await _approved(ctx, f"Bulk update {len(detection_ids)} detection(s) in job {safe_jid} to status={status!r}?", tool="bulk_review_detections", resource_id=safe_jid):
             _record_declined("bulk_review_detections", safe_jid)
             return {"status": "cancelled"}
         return service.bulk_review_detections(

@@ -17,6 +17,7 @@ Supports:
      - FLIR 16-bit TLinear 0.04 K (`DN * 0.04 - 273.15`), 0.01 K (`DN * 0.01 - 273.15`), and FFF-in-TIFF.
 """
 from __future__ import annotations
+import logging
 
 import io
 import json
@@ -209,7 +210,7 @@ def _decode_flir_raw_payload(
                 rough_sw = _spatial_roughness(arr_swapped)
                 return arr_swapped if rough_sw < rough_be else arr_be
         except Exception:
-            pass
+            logging.getLogger(__name__).debug("Non-fatal fallback at line 212", exc_info=True)
 
     # 2. Embedded TIFF (`II*\x00` or `MM\x00*`)
     for sig in (b"II*\x00", b"MM\x00*"):
@@ -223,7 +224,7 @@ def _decode_flir_raw_payload(
                 if arr_t.ndim == 2 and arr_t.size >= 16:
                     return arr_t.astype(np.uint16, copy=False)
             except Exception:
-                pass
+                logging.getLogger(__name__).debug("Non-fatal fallback at line 226", exc_info=True)
 
     # 3. Uncompressed 16-bit Raw Counts
     if width > 0 and height > 0:
@@ -452,7 +453,7 @@ def _extract_exif_or_xmp_planck_celsius(raw_bytes: bytes, raw_counts_override: n
                     if math.isfinite(fv):
                         return fv
                 except ValueError:
-                    pass
+                    logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 456")
         return None
 
     r1 = _find_tag_float(("PlanckR1", "R1"))
@@ -651,7 +652,7 @@ def extract_flir_celsius_from_file(image_path: str | Path) -> np.ndarray | None:
         if rad.ndim == 2 and rad.size >= 16 and np.isfinite(rad).any():
             return rad
     except Exception:
-        pass
+        logging.getLogger(__name__).debug("Non-fatal fallback at line 654", exc_info=True)
     return None
 
 
@@ -667,7 +668,7 @@ def _inspect_tiff_text_headers(path: Path) -> str:
                 fh.seek(max(0, size - 128 * 1024))
                 chunks.append(fh.read(128 * 1024).decode("latin-1", errors="ignore"))
     except OSError:
-        pass
+        logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 671")
     return "\n".join(chunks)
 
 
@@ -683,7 +684,7 @@ def extract_tiff_or_sentera_celsius(path: Path) -> np.ndarray | None:
             if fff_c is not None:
                 return fff_c
         except Exception:
-            pass
+            logging.getLogger(__name__).debug("Non-fatal fallback at line 686", exc_info=True)
 
     is_sentera = any(tok in header_low for tok in ("sentera", "6x thermal", "fieldagent", "centikelvin"))
     is_flir_tiff = any(tok in header_low for tok in ("flir", "boson", "tau", "vue pro", "duo pro", "hadron", "zenmuse xt", "tlinear", "researchir"))
@@ -836,7 +837,7 @@ def extract_tiff_or_sentera_celsius(path: Path) -> np.ndarray | None:
             if planck_tiff_c is not None:
                 return planck_tiff_c
         except Exception:
-            pass
+            logging.getLogger(__name__).debug("Non-fatal fallback at line 839", exc_info=True)
         et_tiff_c = _extract_flir_via_exiftool_cli(path)
         if et_tiff_c is not None:
             return et_tiff_c

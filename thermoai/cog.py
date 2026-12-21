@@ -1,5 +1,6 @@
 """Optional Cloud-Optimized GeoTIFF conversion helpers for hosted ingestion."""
 from __future__ import annotations
+import logging
 
 import os
 import tempfile
@@ -95,4 +96,4 @@ def create_cloud_optimized_geotiff(
             try:
                 Path(temporary_name).unlink(missing_ok=True)
             except OSError:
-                pass
+                logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 98")

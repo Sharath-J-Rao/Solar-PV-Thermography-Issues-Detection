@@ -5,6 +5,7 @@ labels itself, and its output is constrained to a small training-parameter
 allowlist before it can be persisted or used to start a human-approved run.
 """
 from __future__ import annotations
+import logging
 
 import hashlib
 import json
@@ -169,7 +170,7 @@ def _extract_ai_json_object(raw_text: str) -> Any:
             try:
                 return json.loads(fenced.group(1).strip())
             except json.JSONDecodeError:
-                pass
+                logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 172")
         brace_pos = value.find("{")
         if brace_pos >= 0:
             parsed, _ = json.JSONDecoder().raw_decode(value[brace_pos:])

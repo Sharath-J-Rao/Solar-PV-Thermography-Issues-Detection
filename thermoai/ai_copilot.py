@@ -1,5 +1,6 @@
 """Allowlisted AI Co-Pilot tools and short-lived, user-confirmed actions."""
 from __future__ import annotations
+import logging
 
 import hashlib
 import json
@@ -341,7 +342,7 @@ class PendingActionLedger:
             try:
                 os.chmod(self.path, 0o600)
             except OSError:
-                pass
+                logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 344")
 
     @contextmanager
     def _connect(self):
@@ -433,6 +434,18 @@ class PendingActionLedger:
             )
             return cursor.rowcount > 0
 
+    def clear_conversation(self, *, conversation_id: str) -> int:
+        conversation_key = _normalized_conversation_id(conversation_id)
+        if conversation_key is None:
+            return 0
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            cursor = conn.execute(
+                "DELETE FROM pending_actions WHERE conversation_id=?",
+                (conversation_key,),
+            )
+            return int(cursor.rowcount or 0)
+
     def protected_attachment_ids(self) -> set[str]:
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         found: set[str] = set()
@@ -504,6 +517,18 @@ def discard_pending_action(token: str, *, ledger: PendingActionLedger | None = N
             return False
     with _PENDING_LOCK:
         return _PENDING.pop(str(token), None) is not None
+
+
+def clear_pending_actions_for_conversation(
+    conversation_id: str | None, *, ledger: PendingActionLedger | None = None
+) -> int:
+    """Drop all staged pending actions belonging to a cleared AI Advisor conversation."""
+    if ledger is not None:
+        try:
+            return ledger.clear_conversation(conversation_id=str(conversation_id or ""))
+        except (UnicodeEncodeError, ValueError):
+            return 0
+    return 0
 
 
 def consume_pending_action(token: str, *, ledger: PendingActionLedger | None = None,

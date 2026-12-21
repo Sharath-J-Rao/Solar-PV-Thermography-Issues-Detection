@@ -10,9 +10,16 @@ def build_router(*, ai_copilot_enabled: bool) -> APIRouter:
     router = APIRouter()
 
     @router.get("/", response_class=HTMLResponse)
-    def index() -> str:
+    def index() -> HTMLResponse:
         from ..ui import render_ui_html
 
-        return render_ui_html(ai_copilot_enabled=ai_copilot_enabled)
+        return HTMLResponse(
+            content=render_ui_html(ai_copilot_enabled=ai_copilot_enabled),
+            headers={
+                "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+                "Pragma": "no-cache",
+                "Expires": "0",
+            },
+        )
 
     return router

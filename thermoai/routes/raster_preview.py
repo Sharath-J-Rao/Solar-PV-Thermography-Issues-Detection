@@ -149,15 +149,22 @@ def build_router(*, store: Any, raster_cache: RasterCacheLifecycle | None = None
     @router.get("/api/v1/runs/{run_id}/tiles/{asset_id}/coordinates")
     def get_native_pixel_coordinates(
         run_id: str, asset_id: str,
-        pixel_x: float = Query(...), pixel_y: float = Query(...),
+        pixel_x: float | None = Query(default=None),
+        pixel_y: float | None = Query(default=None),
+        x: float | None = Query(default=None),
+        y: float | None = Query(default=None),
     ) -> dict[str, Any]:
         """Resolve a clicked source pixel to its native CRS and WGS84 coordinates.
 
+        Accepts canonical `pixel_x`/`pixel_y` as well as `x`/`y` query aliases.
         Reuse the run/asset authorization boundary of the tile endpoint. A
         non-georeferenced image has native pixel coordinates but no lon/lat.
         """
-        if not all(math.isfinite(value) for value in (pixel_x, pixel_y)):
-            raise HTTPException(status_code=422, detail="Pixel coordinates must be finite.")
+        eff_px = pixel_x if pixel_x is not None else x
+        eff_py = pixel_y if pixel_y is not None else y
+        if eff_px is None or eff_py is None or not all(math.isfinite(float(value)) for value in (eff_px, eff_py)):
+            raise HTTPException(status_code=422, detail="Pixel coordinates (pixel_x, pixel_y) are required and must be finite.")
+        pixel_x, pixel_y = float(eff_px), float(eff_py)
         asset_record = store.get_run_asset(run_id, asset_id)
         if asset_record is None:
             raise HTTPException(status_code=404, detail="The raster is not linked to this inference run.")
@@ -179,7 +186,7 @@ def build_router(*, store: Any, raster_cache: RasterCacheLifecycle | None = None
                     from rasterio.warp import transform as transform_coords
                     lons, lats = transform_coords(dataset.crs, "EPSG:4326", [native_x], [native_y])
                     lon, lat = float(lons[0]), float(lats[0])
-                    if not (math.isfinite(lon) and math.isfinite(lat) and -90 <= lat <= 90):
+                    if not (math.isfinite(lon) and math.isfinite(lat) and -180.0 <= lon <= 180.0 and -90.0 <= lat <= 90.0):
                         raise ValueError("Raster CRS transformation returned invalid geographic coordinates.")
                     result["longitude"], result["latitude"] = lon, lat
                 return result

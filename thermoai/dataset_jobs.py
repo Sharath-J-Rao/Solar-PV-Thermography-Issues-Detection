@@ -91,12 +91,6 @@ class DatasetJobService:
                 raise DatasetJobBusy("Make Data worker is stopping.")
             if self._active_id is not None:
                 raise DatasetJobBusy("Another Make Data job is active; inspect its status first.")
-            active_train = self.store.get_latest_active_job_status("training")
-            if active_train is not None:
-                raise DatasetJobBusy(
-                    f"Make Data cannot run while training job {active_train.get('job_id') or active_train.get('id')} is active; "
-                    "parallel Make Data is permitted during inference only."
-                )
             job_id = uuid.uuid4().hex
             project = self.store.ensure_default_project()
             try:
@@ -178,8 +172,11 @@ class DatasetJobService:
                                   message="Validating Make Data inputs.",
                                   progress={**owner_metadata, "stage": "preparing", "percent": 0,
                                             "cancel_file": str(cancel_file)})
-            infer_active = self.store.get_latest_active_job_status("inference") is not None
-            parallel_worker_cap = max(1, min(3, (os.cpu_count() or 4) // 2)) if infer_active else None
+            accel_active = (
+                self.store.get_latest_active_job_status("inference") is not None
+                or self.store.get_latest_active_job_status("training") is not None
+            )
+            parallel_worker_cap = max(1, min(4, (os.cpu_count() or 4) // 2)) if accel_active else None
             if folder:
                 request = MakeDatasetFolderRequest.model_validate(payload)
                 result = build_datasets_from_folder(
@@ -224,10 +221,13 @@ class DatasetJobService:
             # Report partial batches accurately; never treat failed/skipped pairs as complete.
             outcome = result.get("status", "completed")
             status = "completed" if outcome in {"completed", "partial"} else "failed"
-            if status == "completed":
+            # Local desktop sessions write dataset folders directly to the user's disk; skip
+            # redundant multi-minute post-build .zip compression (hosted clients use on-demand
+            # /api/v1/dataset/export-zip/start when downloading, or pre-package single-site hosted runs).
+            if status == "completed" and self.allowed_root is not None and result.get("dataset_dir"):
                 try:
                     from .dataset_package import create_dataset_package_zip
-                    ds_target_dir = Path(str(result.get("dataset_dir") or result.get("out_dir") or "")).expanduser()
+                    ds_target_dir = Path(str(result["dataset_dir"])).expanduser()
                     if ds_target_dir.is_dir() and not is_link_or_reparse_point(ds_target_dir):
                         exports_dir = self.app_home / "cache" / "dataset_exports"
                         exports_dir.mkdir(parents=True, exist_ok=True)

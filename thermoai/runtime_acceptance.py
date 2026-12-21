@@ -341,9 +341,9 @@ def _docker_acceptance(app_root: Path) -> dict[str, Any]:
     except Exception as exc:
         return {"status": "failed", "detail": f"{type(exc).__name__}: {exc}"}
     finally:
-        subprocess.run([docker, "rm", "-f", container], capture_output=True, text=True, check=False)
-        subprocess.run([docker, "volume", "rm", "-f", volume], capture_output=True, text=True, check=False)
-        subprocess.run([docker, "image", "rm", "-f", image], capture_output=True, text=True, check=False)
+        subprocess.run([docker, "rm", "-f", container], capture_output=True, text=True, check=False, timeout=60)
+        subprocess.run([docker, "volume", "rm", "-f", volume], capture_output=True, text=True, check=False, timeout=60)
+        subprocess.run([docker, "image", "rm", "-f", image], capture_output=True, text=True, check=False, timeout=60)
 
 
 def run_runtime_acceptance(app_root: str | Path, app_home: str | Path, *, docker: bool = False) -> dict[str, Any]:

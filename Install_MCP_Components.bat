@@ -12,11 +12,11 @@ pause
 exit /b %LAUNCH_EXIT%
 :installer_locked
 set "SOLARPV_INSTALL_LOCK_HELD="
-title Install HelioRise MCP AI Advisor Components v2.9.67.22
+title Install HelioRise MCP AI Advisor Components v2.9.67.88
 for %%I in ("%~dp0.") do set "APP_ROOT=%%~fI"
 cd /d "%APP_ROOT%"
 set "STATE_DIR=%LOCALAPPDATA%\SolarPV_Thermography_AI"
-set "APP_VERSION=2.9.67.22"
+set "APP_VERSION=2.9.67.88"
 set "VERSION_STATE_DIR=%STATE_DIR%\versions\%APP_VERSION%"
 set "STATE_FILE=%VERSION_STATE_DIR%\installation_path.txt"
 set "LEGACY_STATE_FILE=%STATE_DIR%\installation_path.txt"
@@ -56,23 +56,23 @@ echo Installing the official MCP SDK into the permanent HelioRise environment:
 echo %INSTALL_DIR%\venv
 echo Pip download cache:
 echo %PIP_CACHE_DIR%
-"%PYTHON%" -c "import mcp; from importlib.metadata import version; from packaging.version import Version; assert Version('1.28') <= Version(version('mcp')) < Version('2'); from mcp.server.fastmcp import FastMCP" >nul 2>nul
+"%PYTHON%" -c "import mcp; from importlib.metadata import requires, version; from packaging.requirements import Requirement; from packaging.version import Version; assert Version('1.30.0') <= Version(version('mcp')) < Version('2'); from mcp.server.fastmcp import FastMCP; rs=[Requirement(r) for r in (requires('mcp') or [])]; assert all(r.specifier.contains(version(r.name),prereleases=True) for r in rs if not r.marker or r.marker.evaluate({'extra':''}))" >nul 2>nul
 if not errorlevel 1 goto :verify_mcp
 "%PYTHON%" -m pip install --upgrade "%APP_DIR%[mcp]" --disable-pip-version-check --no-input --progress-bar on --cache-dir "%PIP_CACHE_DIR%" --log "%INSTALL_DIR%\logs\mcp_dependencies_install.log"
 if errorlevel 1 goto :installfail
 rem Repair damaged SDK files only when ordinary dependency resolution did not fix imports.
 "%PYTHON%" -c "from mcp.server.fastmcp import FastMCP" >nul 2>nul
 if not errorlevel 1 goto :verify_mcp
-"%PYTHON%" -m pip install --force-reinstall --no-deps "mcp>=1.28,<2" --disable-pip-version-check --no-input --cache-dir "%PIP_CACHE_DIR%" --log "%INSTALL_DIR%\logs\mcp_dependencies_install.log"
+"%PYTHON%" -m pip install --upgrade --force-reinstall "%APP_DIR%[mcp]" --disable-pip-version-check --no-input --cache-dir "%PIP_CACHE_DIR%" --log "%INSTALL_DIR%\logs\mcp_dependencies_install.log"
 if errorlevel 1 goto :installfail
 :verify_mcp
-"%PYTHON%" -m pip check
+"%PYTHON%" "%APP_DIR%\deployment_preflight.py" --app-root "%APP_DIR%" --pip-check-only --extras "raster,image,mcp" --heal
 if errorlevel 1 goto :installfail
-"%PYTHON%" -c "import mcp; from importlib.metadata import version; from packaging.version import Version; assert Version('1.28') <= Version(version('mcp')) < Version('2'); from mcp.server.fastmcp import FastMCP; print('MCP SDK verified:',version('mcp'))"
+"%PYTHON%" -c "import mcp; from importlib.metadata import version; from packaging.version import Version; assert Version('1.30.0') <= Version(version('mcp')) < Version('2'); from mcp.server.fastmcp import FastMCP; print('MCP SDK verified:',version('mcp'))"
 if errorlevel 1 goto :installfail
 echo.
 echo MCP SDK is installed in the same permanent venv used by HelioRise.
-echo Configure your MCP host using the client configuration shown in the AI AI Advisor tab.
+echo Configure your MCP host using the client configuration shown in the AI Advisor tab.
 echo Restart the external MCP host after saving its configuration.
 echo Log: %INSTALL_DIR%\logs\mcp_dependencies_install.log
 rem Pause is handled by the outer entrypoint after mutex release.

@@ -1,12 +1,12 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
 chcp 65001 >nul
-title Build HelioRise Windows EXE v2.9.67.22
+title Build HelioRise Windows EXE v2.9.67.88
 for %%I in ("%~dp0.") do set "APP_ROOT=%%~fI"
 cd /d "%APP_ROOT%"
 
 echo ============================================================
-echo   HelioRise Detection App v2.9.67.22 - EXE Builder
+echo   HelioRise Detection App v2.9.67.88 - EXE Builder
 echo ============================================================
 echo.
 
@@ -57,7 +57,7 @@ if errorlevel 1 (
 
 set "BUILT_EXE=%APP_ROOT%\dist\SolarPV_Thermography_App\SolarPV_Thermography_App.exe"
 if not exist "%BUILT_EXE%" (
-    echo [ERROR] Expected executable was not produced: %BUILT_EXE%
+    echo [ERROR] Expected executable was not produced: "%BUILT_EXE%"
     pause
     exit /b 1
 )

@@ -1,5 +1,6 @@
 """In-app VLM Fine-Tuning (LLaMA-Factory LoRA / QLoRA) & Local Ollama Domain-Model Studio."""
 from __future__ import annotations
+import logging
 
 from collections import deque
 from datetime import datetime, timezone
@@ -15,40 +16,154 @@ import uuid
 import zipfile
 from typing import Any
 
-from .filesystem import is_link_or_reparse_point, resolve_within_root
+from .filesystem import is_link_or_reparse_point, reject_linked_path_components, resolve_within_root
 from .hybrid_pipeline import HybridRAGStore, export_vlm_sft_and_rag_package
 
 
 import sys
 
 
-def resolve_lora_trainer_command(workspace_dir: Path | None = None, *, preferred_backend: str = "auto") -> dict[str, Any]:
-    py_exe_u = Path(sys.executable)
-    if str(preferred_backend or "auto").strip().lower() == "unsloth" and importlib.util.find_spec("unsloth") is not None:
-        sp = str(workspace_dir / "train_unsloth_qwen3vl_lora.py") if workspace_dir is not None else "train_unsloth_qwen3vl_lora.py"
-        return {"available": True, "engine": "unsloth-fastvision", "path": str(py_exe_u), "cmd_prefix": [str(py_exe_u), sp]}
-    """Detect LLaMA-Factory CLI across active venv Scripts/bin, PATH, `python -m llamafactory.cli`, or built-in PEFT fallback."""
-    py_exe = Path(sys.executable)
-    exe_names = ("llamafactory-cli.exe", "llamafactory-cli") if os.name == "nt" else ("llamafactory-cli",)
-    search_dirs = [py_exe.parent, py_exe.parent / "Scripts", py_exe.parent / "bin"]
-    for d in search_dirs:
-        for ename in exe_names:
-            cand = d / ename
+def _candidate_vlm_lora_venv_dirs(app_home: Path | None = None) -> list[Path]:
+    roots: list[Path] = []
+    if app_home is not None:
+        roots.extend([Path(app_home), Path(app_home).parent])
+    for env_key in ("SOLARPV_HOME", "DRONETHERMO_DATA"):
+        raw = os.environ.get(env_key, "").strip()
+        if raw:
+            p = Path(raw).expanduser()
+            roots.extend([p, p.parent])
+    py_parent = Path(sys.executable).resolve().parent
+    roots.extend([py_parent.parent.parent, py_parent.parent])
+    seen: set[Path] = set()
+    vlm_dirs: list[Path] = []
+    for r in roots:
+        cand = r / "venv_vlm_lora"
+        if cand not in seen and cand.is_dir() and not is_link_or_reparse_point(cand):
+            seen.add(cand)
+            vlm_dirs.append(cand)
+    return vlm_dirs
+
+
+def _venv_site_packages_dirs(venv_or_py: Path) -> list[Path]:
+    """Return site-packages directories for either a venv root or a python executable inside it."""
+    p = Path(venv_or_py)
+    roots = [p]
+    if p.is_file():
+        roots.extend([p.parent.parent, p.parent])
+    found: list[Path] = []
+    for r in roots:
+        win_sp = r / "Lib" / "site-packages"
+        if win_sp.is_dir():
+            found.append(win_sp)
+        lib_dir = r / "lib"
+        if lib_dir.is_dir():
+            for sub in lib_dir.glob("python*/site-packages"):
+                if sub.is_dir():
+                    found.append(sub)
+    return found
+
+
+def _vlm_env_has_package(module_name: str, *, app_home: Path | None = None, python_exe: str | Path | None = None) -> bool:
+    """Fast zero-subprocess check for a Python package across isolated venv_vlm_lora and active interpreter."""
+    if python_exe is not None:
+        py_p = Path(python_exe)
+        try:
+            if py_p.resolve() == Path(sys.executable).resolve() and importlib.util.find_spec(module_name) is not None:
+                return True
+        except OSError:
+            logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 74")
+        for sp in _venv_site_packages_dirs(py_p):
+            if (sp / module_name).is_dir() or (sp / f"{module_name}.py").is_file():
+                return True
+    for vdir in _candidate_vlm_lora_venv_dirs(app_home):
+        for sp in _venv_site_packages_dirs(vdir):
+            if (sp / module_name).is_dir() or (sp / f"{module_name}.py").is_file():
+                return True
+    return importlib.util.find_spec(module_name) is not None
+
+
+def _resolve_supported_llamafactory_template(template: str, *, app_home: Path | None = None, python_exe: str | Path | None = None) -> str:
+    """Fallback `qwen3_vl` -> `qwen2_vl` only when an older installed LLaMA-Factory lacks `qwen3_vl` in template.py."""
+    if template != "qwen3_vl":
+        return template
+    sp_dirs: list[Path] = []
+    if python_exe:
+        sp_dirs.extend(_venv_site_packages_dirs(Path(python_exe)))
+    for vdir in _candidate_vlm_lora_venv_dirs(app_home):
+        sp_dirs.extend(_venv_site_packages_dirs(vdir))
+    sp_dirs.extend(_venv_site_packages_dirs(Path(sys.executable)))
+    for sp in sp_dirs:
+        tpl_py = sp / "llamafactory" / "data" / "template.py"
+        if tpl_py.is_file():
+            try:
+                txt = tpl_py.read_text(encoding="utf-8", errors="ignore")
+                return "qwen3_vl" if "qwen3_vl" in txt else "qwen2_vl"
+            except OSError:
+                return template
+    return template
+
+
+def _candidate_vlm_pythons(app_home: Path | None = None) -> list[Path]:
+    out: list[Path] = []
+    rel_names = ("Scripts/python.exe", "bin/python", "bin/python3") if os.name == "nt" else ("bin/python", "bin/python3", "Scripts/python.exe")
+    for vdir in _candidate_vlm_lora_venv_dirs(app_home):
+        for rel in rel_names:
+            cand = vdir / rel
             if cand.is_file():
-                return {"available": True, "engine": "llamafactory-cli", "path": str(cand), "cmd_prefix": [str(cand)]}
-    which_bin = shutil.which("llamafactory-cli")
-    if which_bin:
-        return {"available": True, "engine": "llamafactory-cli", "path": which_bin, "cmd_prefix": [str(which_bin)]}
-    if importlib.util.find_spec("llamafactory") is not None:
-        return {"available": True, "engine": "python -m llamafactory.cli", "path": str(py_exe), "cmd_prefix": [str(py_exe), "-m", "llamafactory.cli"]}
-    has_peft = importlib.util.find_spec("peft") is not None and importlib.util.find_spec("transformers") is not None
-    if has_peft:
-        script_p = str(workspace_dir / "train_vlm_lora.py") if workspace_dir is not None else "train_vlm_lora.py"
-        return {"available": True, "engine": "peft-transformers-builtin", "path": str(py_exe), "cmd_prefix": [str(py_exe), script_p]}
-    if importlib.util.find_spec("unsloth") is not None:
-        sp = str(workspace_dir / "train_unsloth_qwen3vl_lora.py") if workspace_dir is not None else "train_unsloth_qwen3vl_lora.py"
-        return {"available": True, "engine": "unsloth-fastvision", "path": str(py_exe), "cmd_prefix": [str(py_exe), sp]}
-    return {"available": False, "engine": None, "path": None, "cmd_prefix": None}
+                out.append(cand)
+                break
+    cur_py = Path(sys.executable)
+    if cur_py not in out:
+        out.append(cur_py)
+    return out
+
+
+def resolve_lora_trainer_command(
+    workspace_dir: Path | None = None,
+    *,
+    preferred_backend: str = "auto",
+    app_home: Path | None = None,
+) -> dict[str, Any]:
+    """Detect LLaMA-Factory CLI or Unsloth across isolated venv_vlm_lora, active venv, and PATH."""
+    pref = str(preferred_backend or "auto").strip().lower()
+    py_candidates = _candidate_vlm_pythons(app_home)
+    unsloth_script = str(workspace_dir / "train_unsloth_qwen3vl_lora.py") if workspace_dir is not None else "train_unsloth_qwen3vl_lora.py"
+
+    if pref == "unsloth":
+        for py_c in py_candidates:
+            if _vlm_env_has_package("unsloth", python_exe=py_c):
+                return {"available": True, "engine": "unsloth-fastvision", "path": str(py_c), "python_path": str(py_c), "cmd_prefix": [str(py_c), unsloth_script]}
+
+    if pref in {"auto", "llamafactory"}:
+        py_exe = Path(sys.executable)
+        exe_names = ("llamafactory-cli.exe", "llamafactory-cli") if os.name == "nt" else ("llamafactory-cli", "llamafactory-cli.exe")
+        search_dirs: list[Path] = []
+        for vdir in _candidate_vlm_lora_venv_dirs(app_home):
+            search_dirs.extend([vdir / "Scripts", vdir / "bin", vdir])
+        search_dirs.extend([py_exe.parent, py_exe.parent / "Scripts", py_exe.parent / "bin"])
+        for d in search_dirs:
+            for ename in exe_names:
+                cand = d / ename
+                if cand.is_file():
+                    sib_py = next((d / pn for pn in ("python.exe", "python", "python3") if (d / pn).is_file()), None)
+                    eff_py = str(sib_py) if sib_py is not None else str(py_candidates[0])
+                    return {"available": True, "engine": "llamafactory-cli", "path": str(cand), "python_path": eff_py, "cmd_prefix": [str(cand)]}
+        which_bin = shutil.which("llamafactory-cli")
+        if which_bin:
+            wb_p = Path(which_bin).resolve()
+            sib_py = next((wb_p.parent / pn for pn in ("python.exe", "python", "python3") if (wb_p.parent / pn).is_file()), None)
+            eff_py = str(sib_py) if sib_py is not None else str(py_candidates[0])
+            return {"available": True, "engine": "llamafactory-cli", "path": which_bin, "python_path": eff_py, "cmd_prefix": [str(which_bin)]}
+        for py_c in py_candidates:
+            if _vlm_env_has_package("llamafactory", python_exe=py_c):
+                return {"available": True, "engine": "python -m llamafactory.cli", "path": str(py_c), "python_path": str(py_c), "cmd_prefix": [str(py_c), "-m", "llamafactory.cli"]}
+
+    if pref in {"auto", "unsloth"}:
+        for py_c in py_candidates:
+            if _vlm_env_has_package("unsloth", python_exe=py_c):
+                return {"available": True, "engine": "unsloth-fastvision", "path": str(py_c), "python_path": str(py_c), "cmd_prefix": [str(py_c), unsloth_script]}
+
+    return {"available": False, "engine": None, "path": None, "python_path": None, "cmd_prefix": None}
 
 
 class VLMTrainerError(ValueError):
@@ -154,10 +269,11 @@ def inspect_vlm_training_dataset_and_env(
     rag_rules = HybridRAGStore(app_home).list_rules(pid)
     custom_rag = sum(1 for r in rag_rules if not r.get("builtin"))
 
-    lora_res = resolve_lora_trainer_command()
+    lora_res = resolve_lora_trainer_command(app_home=app_home)
     lf_bin = lora_res["path"] if lora_res["available"] else None
     ollama_bin = shutil.which("ollama")
-    has_qwen_utils = importlib.util.find_spec("qwen_vl_utils") is not None or lora_res["engine"] == "peft-transformers-builtin"
+    has_qwen_utils = _vlm_env_has_package("qwen_vl_utils", app_home=app_home, python_exe=lora_res.get("python_path"))
+    has_unsloth = _vlm_env_has_package("unsloth", app_home=app_home, python_exe=lora_res.get("python_path"))
     cuda_available = False
     gpu_name = None
     try:
@@ -166,7 +282,7 @@ def inspect_vlm_training_dataset_and_env(
         if cuda_available:
             gpu_name = str(torch.cuda.get_device_name(0))
     except Exception:
-        pass
+        logging.getLogger(__name__).debug("Non-fatal fallback path at line 284", exc_info=True)
 
     vlm_runs_root = app_home / "models" / "vlm_lora"
     saved_runs: list[dict[str, Any]] = []
@@ -199,7 +315,7 @@ def inspect_vlm_training_dataset_and_env(
             else "24GB GPU Co-Resident: qwen3-vl:8b-instruct (~8-12GB VRAM) + IEC RAG, or qwen3-vl:32b-instruct (4-bit sequential teacher)"
         ),
         "environment": {
-            "unsloth_installed": importlib.util.find_spec("unsloth") is not None,
+            "unsloth_installed": has_unsloth,
             "llamafactory_cli_available": bool(lora_res["available"]),
             "llamafactory_cli_path": lf_bin,
             "lora_engine": lora_res["engine"],
@@ -261,7 +377,7 @@ class VLMTrainingManager:
                     if k in saved:
                         self._state[k] = saved[k]
         except Exception:
-            pass
+            logging.getLogger(__name__).debug("Non-fatal fallback path at line 379", exc_info=True)
 
     def _persist_state(self) -> None:
         """Atomically save VLMTrainingManager state to disk so restarts preserve run history."""
@@ -273,7 +389,7 @@ class VLMTrainingManager:
             tmp_f.write_text(json.dumps(snap, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
             os.replace(tmp_f, self._state_file)
         except OSError:
-            pass
+            logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 392")
 
     def _append_log(self, line: str, log_file: Path | None = None) -> None:
         clean = str(line).rstrip("\r\n")
@@ -286,7 +402,7 @@ class VLMTrainingManager:
                 with log_file.open("a", encoding="utf-8") as fh:
                     fh.write(clean + "\n")
             except OSError:
-                pass
+                logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 405")
 
     def get_status(self, *, project_id: str | None = None, scope_job_id: str | None = None) -> dict[str, Any]:
         readiness = inspect_vlm_training_dataset_and_env(
@@ -321,7 +437,9 @@ class VLMTrainingManager:
         active_ws_str = None
 
         for ws in ws_candidates:
-            sft_file = ws / "qwen2_5_vl_sharegpt_sft.jsonl"
+            if active_ws_str is not None and str(ws) != active_ws_str:
+                continue
+            sft_file = (ws / "qwen3_vl_sharegpt_sft.jsonl") if (ws / "qwen3_vl_sharegpt_sft.jsonl").is_file() else (ws / "qwen2_5_vl_sharegpt_sft.jsonl")
             if sft_file.is_file() and not sample_lessons:
                 active_ws_str = str(ws)
                 for idx, raw_ln in enumerate(sft_file.read_text(encoding="utf-8", errors="replace").splitlines()):
@@ -348,7 +466,7 @@ class VLMTrainingManager:
                         if m_j:
                             aj = json.loads(m_j.group(0))
                             verdict = str(aj.get("verdict") or verdict).lower()
-                            cls_label = str(aj.get("suggested_class") or aj.get("predicted_class") or aj.get("class_name") or cls_label)
+                            cls_label = str(aj.get("suggested_class") or aj.get("predicted_class") or aj.get("class_name") or aj.get("source_class") or cls_label)
                     except Exception:
                         if "false_positive" in a_txt.lower() or "reject" in a_txt.lower():
                             verdict = "false_positive"
@@ -388,7 +506,7 @@ class VLMTrainingManager:
                                     "learning_rate": entry.get("learning_rate"),
                                 })
                     except Exception:
-                        pass
+                        logging.getLogger(__name__).debug("Non-fatal fallback path at line 508", exc_info=True)
                 elif tl_file.is_file():
                     for ln in tl_file.read_text(encoding="utf-8", errors="replace").splitlines():
                         try:
@@ -402,7 +520,7 @@ class VLMTrainingManager:
                                     "learning_rate": entry.get("lr") or entry.get("learning_rate"),
                                 })
                         except Exception:
-                            pass
+                            logging.getLogger(__name__).debug("Non-fatal fallback path at line 522", exc_info=True)
 
             mf_p = ws / "Modelfile.ollama"
             if mf_p.is_file() and not modelfile_preview:
@@ -424,7 +542,7 @@ class VLMTrainingManager:
                                 "learning_rate": obj.get("learning_rate"),
                             })
                     except Exception:
-                        pass
+                        logging.getLogger(__name__).debug("Non-fatal fallback path at line 544", exc_info=True)
 
         breakdown_rows = [
             {"class_name": k, **v}
@@ -480,6 +598,9 @@ class VLMTrainingManager:
         if raw_out:
             cand_out = Path(raw_out).expanduser()
             if self.hosted_data_root is not None:
+                if not cand_out.is_absolute():
+                    cand_out = self.hosted_data_root / cand_out
+                reject_linked_path_components(self.hosted_data_root, cand_out, label="VLM output folder")
                 cand_out = resolve_within_root(self.hosted_data_root, cand_out, label="VLM output folder", must_exist=False)
             if is_link_or_reparse_point(cand_out):
                 raise VLMTrainerError("VLM output folder cannot be a symbolic link or reparse point.")
@@ -498,8 +619,31 @@ class VLMTrainingManager:
             include_needs_review=bool(config.get("include_needs_review", False)),
             vlm_train_params=normalized_cfg,
         )
+        _max_vlm_unpacked = 4 * 1024 * 1024 * 1024
+        _unpacked_total = 0
         with zipfile.ZipFile(zip_path, "r") as zf:
-            zf.extractall(workspace_dir)
+            for info in zf.infolist():
+                m_name = info.filename.replace("\\", "/")
+                if not m_name or m_name.startswith("/") or ".." in m_name.split("/"):
+                    raise VLMTrainerError(f"Unsafe archive entry path in VLM SFT package: {info.filename!r}")
+                if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                    raise VLMTrainerError(f"Symlink archive entry is forbidden in VLM SFT package: {info.filename!r}")
+                dest_entry = resolve_within_root(workspace_dir, m_name, label="VLM SFT workspace entry", must_exist=False)
+                if info.is_dir() or m_name.endswith("/"):
+                    dest_entry.mkdir(parents=True, exist_ok=True)
+                    continue
+                _unpacked_total += max(0, int(info.file_size))
+                if _unpacked_total > _max_vlm_unpacked:
+                    raise VLMTrainerError("VLM SFT package exceeds the 4 GiB uncompressed safety limit.")
+                dest_entry.parent.mkdir(parents=True, exist_ok=True)
+                if is_link_or_reparse_point(dest_entry) or is_link_or_reparse_point(dest_entry.parent):
+                    raise VLMTrainerError("VLM SFT workspace target cannot be a link or reparse point.")
+                with zf.open(info, "r") as src_s, dest_entry.open("wb") as dst_s:
+                    while True:
+                        buf = src_s.read(65536)
+                        if not buf:
+                            break
+                        dst_s.write(buf)
 
         sft_jsonl = workspace_dir / "qwen2_5_vl_sharegpt_sft.jsonl"
         sample_lines = [ln for ln in sft_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()] if sft_jsonl.is_file() else []
@@ -510,16 +654,27 @@ class VLMTrainingManager:
         eff_val = float(config.get("val_size", 0.10) or 0.0) if sample_count >= 10 else 0.0
         qbit_raw = str(config.get("quantization_bit") or "none").strip().lower()
         prec_raw = str(config.get("precision") or "bf16").strip().lower()
+        if prec_raw == "bf16":
+            try:
+                import torch as _vlm_torch
+                if _vlm_torch.cuda.is_available() and hasattr(_vlm_torch.cuda, "is_bf16_supported") and not _vlm_torch.cuda.is_bf16_supported():
+                    prec_raw = "fp16"
+            except Exception:
+                logging.getLogger(__name__).debug("Non-fatal fallback path at line 636", exc_info=True)
 
+        ft_type = str(config.get("finetuning_type") or "lora").strip().lower()
         train_yaml_dict: dict[str, Any] = {
             "model_name_or_path": base_model,
             "stage": "sft",
             "do_train": True,
-            "finetuning_type": str(config.get("finetuning_type") or "lora"),
-            "lora_rank": int(config.get("lora_rank") or 16),
-            "lora_alpha": int(config.get("lora_alpha") or 32),
-            "lora_dropout": float(config.get("lora_dropout") if config.get("lora_dropout") is not None else 0.05),
-            "lora_target": lora_target,
+            "finetuning_type": ft_type,
+        }
+        if ft_type == "lora":
+            train_yaml_dict["lora_rank"] = int(config.get("lora_rank") or 16)
+            train_yaml_dict["lora_alpha"] = int(config.get("lora_alpha") or 32)
+            train_yaml_dict["lora_dropout"] = float(config.get("lora_dropout") if config.get("lora_dropout") is not None else 0.05)
+            train_yaml_dict["lora_target"] = lora_target
+        train_yaml_dict.update({
             "freeze_vision_tower": bool(config.get("freeze_vision_tower", True)),
             "freeze_multi_modal_projector": bool(config.get("freeze_multi_modal_projector", False)),
             "image_max_pixels": int(config.get("image_max_pixels") or 1048576),
@@ -529,6 +684,8 @@ class VLMTrainingManager:
             "template": template,
             "cutoff_len": int(config.get("cutoff_len") or 2048),
             "overwrite_cache": True,
+            "dataloader_num_workers": 0 if os.name == "nt" else 2,
+            "ddp_timeout": 180000000,
             "output_dir": adapter_dir.as_posix(),
             "logging_steps": 5,
             "save_steps": 50,
@@ -541,8 +698,8 @@ class VLMTrainingManager:
             "warmup_ratio": float(config.get("warmup_ratio") if config.get("warmup_ratio") is not None else 0.10),
             "bf16": prec_raw == "bf16",
             "fp16": prec_raw == "fp16",
-        }
-        if qbit_raw in {"4", "8"}:
+        })
+        if ft_type == "lora" and qbit_raw in {"4", "8"}:
             train_yaml_dict["quantization_bit"] = int(qbit_raw)
         if eff_val > 0.0:
             train_yaml_dict["val_size"] = round(eff_val, 3)
@@ -550,21 +707,26 @@ class VLMTrainingManager:
             train_yaml_dict["eval_steps"] = 50
             train_yaml_dict["per_device_eval_batch_size"] = 1
 
+        rendered_train_yaml = _render_simple_yaml(train_yaml_dict)
         train_yaml_path = workspace_dir / "train_qwen25vl_lora.yaml"
-        train_yaml_path.write_text(_render_simple_yaml(train_yaml_dict), encoding="utf-8")
+        train_yaml_path.write_text(rendered_train_yaml, encoding="utf-8")
+        (workspace_dir / "train_qwen3vl_lora.yaml").write_text(rendered_train_yaml, encoding="utf-8")
 
         merge_yaml_dict: dict[str, Any] = {
             "model_name_or_path": base_model,
             "adapter_name_or_path": adapter_dir.as_posix(),
             "template": template,
             "finetuning_type": "lora",
+            "trust_remote_code": True,
             "export_dir": merged_dir.as_posix(),
             "export_size": 5,
             "export_device": "cpu",
             "export_legacy_format": False,
         }
+        rendered_merge_yaml = _render_simple_yaml(merge_yaml_dict)
         merge_yaml_path = workspace_dir / "merge_qwen25vl_lora.yaml"
-        merge_yaml_path.write_text(_render_simple_yaml(merge_yaml_dict), encoding="utf-8")
+        merge_yaml_path.write_text(rendered_merge_yaml, encoding="utf-8")
+        (workspace_dir / "merge_qwen3vl_lora.yaml").write_text(rendered_merge_yaml, encoding="utf-8")
 
         (workspace_dir / "vlm_studio_config.json").write_text(
             json.dumps({**normalized_cfg, "sample_count": sample_count, "sft_zip_path": str(zip_path)}, indent=2) + "\n",
@@ -607,20 +769,34 @@ class VLMTrainingManager:
             )
 
         ws_dir_check = Path(prepared["workspace_dir"])
-        lora_res = resolve_lora_trainer_command(ws_dir_check, preferred_backend=str(config.get("lora_backend") or "auto"))
-        lf_bin = lora_res["path"]
-        has_qwen_utils = importlib.util.find_spec("qwen_vl_utils") is not None or lora_res["engine"] == "peft-transformers-builtin"
-        if not lora_res["available"] or (lora_res["engine"] != "peft-transformers-builtin" and not has_qwen_utils):
+        lora_res = resolve_lora_trainer_command(ws_dir_check, preferred_backend=str(config.get("lora_backend") or "auto"), app_home=self.app_home)
+        has_qwen_utils = (
+            lora_res["engine"] == "unsloth-fastvision"
+            or _vlm_env_has_package("qwen_vl_utils", app_home=self.app_home, python_exe=lora_res.get("python_path"))
+        )
+        if not lora_res["available"] or not has_qwen_utils:
             missing_parts = []
             if not lora_res["available"]:
-                missing_parts.append("llamafactory / peft")
+                missing_parts.append("llamafactory / unsloth")
             if not has_qwen_utils:
                 missing_parts.append("qwen-vl-utils")
             raise VLMTrainerError(
                 f"Prepared VLM SFT workspace ({prepared['sample_count']} sample(s)) at {prepared['workspace_dir']}, "
-                f"but {', '.join(missing_parts)} is not installed in this Python environment. "
-                f"Click 'Install LoRA Engine (1-Click)' in Train VLM or use 'Build Ollama Domain VLM'."
+                f"but {', '.join(missing_parts)} is not installed in the VLM environment. "
+                f"Click 'Install LoRA Engine (1-Click)' in Train VLM or run Install_VLM_LoRA_Components.bat."
             )
+
+        eff_runtime_tpl = _resolve_supported_llamafactory_template(
+            str(prepared["template"]), app_home=self.app_home, python_exe=lora_res.get("python_path")
+        )
+        if eff_runtime_tpl != prepared["template"] and lora_res["engine"] != "unsloth-fastvision":
+            for yf_p in (Path(prepared["train_yaml_path"]), Path(prepared["merge_yaml_path"]), ws_dir_check / "train_qwen3vl_lora.yaml", ws_dir_check / "merge_qwen3vl_lora.yaml"):
+                if yf_p.is_file():
+                    yf_p.write_text(
+                        yf_p.read_text(encoding="utf-8").replace(f'template: "{prepared["template"]}"', f'template: "{eff_runtime_tpl}"'),
+                        encoding="utf-8",
+                    )
+            prepared["template"] = eff_runtime_tpl
 
         job_id = f"vlm-lora-{uuid.uuid4().hex[:10]}"
         ws_dir = Path(prepared["workspace_dir"])
@@ -634,7 +810,7 @@ class VLMTrainingManager:
                 "job_id": job_id,
                 "kind": "vlm_lora_sft",
                 "status": "running",
-                "message": f"Running LLaMA-Factory Qwen2.5-VL LoRA on {prepared['sample_count']} reviewed crop(s)…",
+                "message": f"Running {lora_res['engine']} ({prepared['template']}) on {prepared['sample_count']} reviewed crop(s)…",
                 "workspace_dir": prepared["workspace_dir"],
                 "adapter_output_dir": prepared["adapter_output_dir"],
                 "merged_output_dir": prepared["merged_output_dir"] if auto_merge else None,
@@ -652,7 +828,11 @@ class VLMTrainingManager:
             self._append_log(f"$ {' '.join(cmd_train)}", log_file)
             rc = -1
             try:
-                child_env = {**os.environ, "DISABLE_VERSION_CHECK": "1"}
+                child_env = {**os.environ, "DISABLE_VERSION_CHECK": "1", "PYTHONIOENCODING": "utf-8"}
+                win_flags = (
+                    int(getattr(subprocess, "CREATE_NO_WINDOW", 0)) | int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+                    if os.name == "nt" else 0
+                )
                 proc = subprocess.Popen(
                     cmd_train,
                     cwd=str(ws_dir),
@@ -662,12 +842,17 @@ class VLMTrainingManager:
                     text=True,
                     encoding="utf-8",
                     errors="replace",
+                    creationflags=win_flags,
+                    start_new_session=(os.name != "nt"),
                 )
                 with self._lock:
                     self._proc = proc
                 assert proc.stdout is not None
-                for line in proc.stdout:
-                    self._append_log(line, log_file)
+                try:
+                    for line in proc.stdout:
+                        self._append_log(line, log_file)
+                finally:
+                    proc.stdout.close()
                 rc = proc.wait()
 
                 if rc == 0 and auto_merge and not self._cancel_requested and not is_direct_py:
@@ -678,17 +863,23 @@ class VLMTrainingManager:
                     m_proc = subprocess.Popen(
                         cmd_merge,
                         cwd=str(ws_dir),
+                        env=child_env,
                         stdout=subprocess.PIPE,
                         stderr=subprocess.STDOUT,
                         text=True,
                         encoding="utf-8",
                         errors="replace",
+                        creationflags=win_flags,
+                        start_new_session=(os.name != "nt"),
                     )
                     with self._lock:
                         self._proc = m_proc
                     assert m_proc.stdout is not None
-                    for line in m_proc.stdout:
-                        self._append_log(line, log_file)
+                    try:
+                        for line in m_proc.stdout:
+                            self._append_log(line, log_file)
+                    finally:
+                        m_proc.stdout.close()
                     rc = m_proc.wait()
 
                 with self._lock:
@@ -829,6 +1020,7 @@ class VLMTrainingManager:
                     "finished_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                     "message": f"`ollama create {target_name}` failed (exit {res.returncode}). Ensure Ollama is running and `{base_tag}` is pulled (`ollama pull {base_tag}`).",
                 })
+            self._persist_state()
             raise VLMTrainerError(self._state["message"])
 
         activated = False
@@ -881,13 +1073,43 @@ class VLMTrainingManager:
         pip_cache.mkdir(parents=True, exist_ok=True)
 
         def _install_runner() -> None:
-            cmd = [
-                sys.executable, "-m", "pip", "install", "--upgrade",
-                "--cache-dir", str(pip_cache),
-                "llamafactory", "qwen-vl-utils>=0.0.14", "peft", "accelerate",
-            ]
-            self._append_log(f"$ {' '.join(cmd)}", log_file)
+            from .bundle_paths import bundle_root
+            vlm_venv = self.app_home / "venv_vlm_lora"
+            vlm_py = vlm_venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+            win_flags = (
+                int(getattr(subprocess, "CREATE_NO_WINDOW", 0)) | int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+                if os.name == "nt" else 0
+            )
             try:
+                if not vlm_py.is_file():
+                    mk_cmd = [sys.executable, "-m", "venv", str(vlm_venv)]
+                    self._append_log(f"$ {' '.join(mk_cmd)}", log_file)
+                    subprocess.run(mk_cmd, check=True, capture_output=True, text=True, timeout=120, creationflags=win_flags)
+                torch_installer = bundle_root() / "install_torch.py"
+                if torch_installer.is_file() and shutil.which("nvidia-smi"):
+                    t_cmd = [str(vlm_py), str(torch_installer), "--log", str(log_file)]
+                    self._append_log(f"$ {' '.join(t_cmd)}", log_file)
+                    t_proc = subprocess.Popen(
+                        t_cmd,
+                        env={**os.environ, "PIP_CACHE_DIR": str(pip_cache)},
+                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                        text=True, encoding="utf-8", errors="replace", creationflags=win_flags,
+                    )
+                    with self._lock:
+                        self._proc = t_proc
+                    assert t_proc.stdout is not None
+                    try:
+                        for line in t_proc.stdout:
+                            self._append_log(line, log_file)
+                    finally:
+                        t_proc.stdout.close()
+                    t_proc.wait()
+                cmd = [
+                    str(vlm_py), "-m", "pip", "install", "--upgrade",
+                    "--cache-dir", str(pip_cache),
+                    "llamafactory", "qwen-vl-utils>=0.0.14", "peft", "accelerate",
+                ]
+                self._append_log(f"$ {' '.join(cmd)}", log_file)
                 proc = subprocess.Popen(
                     cmd,
                     stdout=subprocess.PIPE,
@@ -895,21 +1117,29 @@ class VLMTrainingManager:
                     text=True,
                     encoding="utf-8",
                     errors="replace",
+                    creationflags=win_flags,
                 )
                 with self._lock:
                     self._proc = proc
                 assert proc.stdout is not None
-                for line in proc.stdout:
-                    self._append_log(line, log_file)
+                try:
+                    for line in proc.stdout:
+                        self._append_log(line, log_file)
+                finally:
+                    proc.stdout.close()
                 rc = proc.wait()
-                det = resolve_lora_trainer_command()
+                if rc == 0 and not self._cancel_requested:
+                    bnb_cmd = [str(vlm_py), "-m", "pip", "install", "--upgrade", "--cache-dir", str(pip_cache), "bitsandbytes"]
+                    self._append_log(f"$ {' '.join(bnb_cmd)} (optional 4/8-bit QLoRA)", log_file)
+                    subprocess.run(bnb_cmd, capture_output=True, text=True, timeout=300, check=False, creationflags=win_flags)
+                det = resolve_lora_trainer_command(app_home=self.app_home)
                 with self._lock:
                     self._proc = None
                     self._state["return_code"] = rc
                     self._state["finished_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
                     if rc == 0 and det["available"]:
                         self._state["status"] = "completed"
-                        self._state["message"] = f"LoRA CLI Ready ({det['engine']})!"
+                        self._state["message"] = f"LoRA CLI Ready ({det['engine']}) in isolated venv_vlm_lora!"
                     else:
                         self._state["status"] = "failed"
                         self._state["message"] = f"pip exited with code {rc}. Inspect console log for details."
@@ -920,24 +1150,34 @@ class VLMTrainingManager:
                     self._state["status"] = "failed"
                     self._state["finished_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
                     self._state["message"] = f"LoRA dependency installation failed: {exc}"
+            self._persist_state()
 
+        self._persist_state()
         threading.Thread(target=_install_runner, name="solarpv-vlm-deps", daemon=True).start()
         return self.get_status()
 
     def cancel(self) -> dict[str, Any]:
-        """Safely terminate an active VLM LoRA subprocess."""
+        """Safely terminate an active VLM LoRA subprocess tree and release GPU VRAM."""
+        from .process_tree import terminate_process_tree
         with self._lock:
             proc = self._proc
             if proc is None or proc.poll() is not None:
                 return {**dict(self._state), "cancelled": False, "message": "No active VLM training job is running."}
             self._cancel_requested = True
-            self._state["message"] = "Stopping VLM LoRA subprocess…"
+            self._state["message"] = "Stopping VLM LoRA subprocess tree…"
+            pid = proc.pid
         try:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5.0)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+            terminate_process_tree(pid, grace_seconds=3.0)
+        except Exception:
+            logging.getLogger(__name__).debug("Non-fatal fallback path at line 1133", exc_info=True)
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
         except OSError:
-            pass
+            logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 1155")
+        self._persist_state()
         return {**self.get_status(), "cancelled": True}

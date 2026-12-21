@@ -122,4 +122,4 @@ class SecretStore:
                 try:
                     tmp.unlink(missing_ok=True)
                 except OSError:
-                    pass
+                    logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 125")

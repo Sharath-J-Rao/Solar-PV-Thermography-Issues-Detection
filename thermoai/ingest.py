@@ -6,6 +6,8 @@ until a tested, licensed sensor adapter is installed.
 """
 from __future__ import annotations
 
+import logging
+
 from dataclasses import dataclass, asdict
 from pathlib import Path
 from typing import Protocol, Any
@@ -71,7 +73,80 @@ class AdapterRegistry:
 
 
 DEFAULT_MAX_IMAGE_PIXELS = 250_000_000
-_RASTER_EXTENSIONS = {".tif", ".tiff", ".btf"}
+_RASTER_EXTENSIONS = {".tif", ".tiff", ".btf", ".mbtiles"}
+_VECTOR_MBTILES_FORMATS = {"pbf", "mvt", "protobuf", "application/vnd.mapbox-vector-tile"}
+_RASTER_MBTILES_FORMATS = {"png", "png8", "jpg", "jpeg", "webp"}
+
+
+def validate_raster_mbtiles(path: str | Path) -> dict[str, Any]:
+    """Verify a .mbtiles file is a readable raster SQLite tileset and reject vector .pbf/.mvt MBTiles."""
+    import sqlite3
+    import urllib.parse
+
+    src = Path(path).expanduser().resolve(strict=True)
+    if not src.is_file():
+        raise IngestError(f"MBTiles file not found: {src}")
+    try:
+        with src.open("rb") as fh:
+            header = fh.read(16)
+    except OSError as exc:
+        raise IngestError(f"Could not read MBTiles header: {exc}") from exc
+    if header != b"SQLite format 3\x00":
+        raise IngestError("File with .mbtiles extension is not a valid SQLite MBTiles archive.")
+
+    uri = f"file:{urllib.parse.quote(src.as_posix())}?mode=ro"
+    conn = None
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+        tables = {
+            str(r[0]).casefold()
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type IN ('table','view')").fetchall()
+        }
+        if "tiles" not in tables:
+            raise IngestError("MBTiles archive is missing the required 'tiles' table.")
+        meta: dict[str, str] = {}
+        if "metadata" in tables:
+            for k, v in conn.execute("SELECT name, value FROM metadata").fetchall():
+                if k is not None:
+                    meta[str(k).strip().casefold()] = str(v or "").strip()
+        fmt = meta.get("format", "").casefold()
+        if fmt in _VECTOR_MBTILES_FORMATS:
+            raise IngestError(
+                "Vector MBTiles (.pbf/.mvt) are not supported for YOLO orthomosaic detection; "
+                "export raster PNG/JPEG/WEBP MBTiles or GeoTIFF."
+            )
+        sample_row = conn.execute(
+            "SELECT zoom_level, tile_data FROM tiles WHERE tile_data IS NOT NULL ORDER BY zoom_level DESC LIMIT 1"
+        ).fetchone()
+        if sample_row is None or not sample_row[1]:
+            raise IngestError("MBTiles archive contains no readable raster tiles.")
+        blob = bytes(sample_row[1][:16])
+        is_png = blob.startswith(b"\x89PNG\r\n\x1a\n")
+        is_jpg = blob.startswith(b"\xff\xd8\xff")
+        is_webp = len(blob) >= 12 and blob[:4] == b"RIFF" and blob[8:12] == b"WEBP"
+        if blob.startswith(b"\x1f\x8b") and not (is_png or is_jpg or is_webp):
+            raise IngestError(
+                "Vector/gzipped MBTiles tiles (.pbf) are not supported; export raster PNG/JPEG/WEBP MBTiles or GeoTIFF."
+            )
+        if fmt and fmt not in _RASTER_MBTILES_FORMATS and not (is_png or is_jpg or is_webp):
+            raise IngestError(f"Unsupported MBTiles tile format {fmt!r}; expected PNG, JPEG, or WEBP raster tiles.")
+        if not fmt and not (is_png or is_jpg or is_webp):
+            raise IngestError("MBTiles tiles are not PNG, JPEG, or WEBP raster images.")
+        return {
+            "format": fmt or ("png" if is_png else "jpg" if is_jpg else "webp"),
+            "max_zoom": int(sample_row[0]),
+            "bounds": meta.get("bounds"),
+        }
+    except IngestError:
+        raise
+    except sqlite3.Error as exc:
+        raise IngestError(f"Could not read MBTiles SQLite archive: {exc}") from exc
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                logging.getLogger(__name__).debug("MBTiles SQLite connection close failed", exc_info=True)
 _IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 _FLIR_RAW_EXTENSIONS = {".fff", ".seq"}
 
@@ -116,10 +191,12 @@ def inspect_asset(
     media_type = mimetypes.guess_type(asset_path.name)[0]
 
     if suffix in _RASTER_EXTENSIONS:
+        if suffix == ".mbtiles":
+            validate_raster_mbtiles(asset_path)
         try:
             import rasterio
         except ImportError as exc:
-            raise IngestError("rasterio is required to inspect TIFF/GeoTIFF assets") from exc
+            raise IngestError("rasterio is required to inspect GeoTIFF/MBTiles raster assets") from exc
         try:
             with rasterio.open(asset_path) as ds:
                 if ds.width <= 0 or ds.height <= 0 or ds.count <= 0:
@@ -155,6 +232,10 @@ def inspect_asset(
                 if crs is None:
                     warnings.append("Raster has no CRS; map export is disabled until georeferencing is provided.")
                 colorinterp = tuple(str(getattr(value, "name", value)).split(".")[-1].casefold() for value in ds.colorinterp)
+                if str(getattr(ds, "driver", "") or "").casefold() == "mbtiles":
+                    warnings.append(
+                        "Raster MBTiles uses 8-bit RGBA display tiles in EPSG:3857 (visual detection supported; raw radiometric Celsius is unavailable)."
+                    )
                 if "palette" in colorinterp:
                     warnings.append(
                         "Palette-indexed raster detected; exact LUT and temperature range must be verified before temperature conversion."

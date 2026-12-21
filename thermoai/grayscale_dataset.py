@@ -6,6 +6,7 @@ suffix so mirrored images cannot collide with or be de-duplicated against the
 source dataset. Already-grayscale images are copied byte-for-byte.
 """
 from __future__ import annotations
+import logging
 
 import hashlib
 import json
@@ -133,7 +134,14 @@ def _collect_files(source_dir: Path) -> list[Path]:
     return files
 
 
-def _rewrite_yaml(source: Path, destination: Path, target_dir: Path) -> None:
+def _rewrite_yaml(
+    source: Path,
+    destination: Path,
+    target_dir: Path,
+    *,
+    source_dir: Path | None = None,
+    consolidate_module_type: str | None = None,
+) -> None:
     try:
         content = source.read_text(encoding="utf-8-sig")
     except OSError as exc:
@@ -144,6 +152,55 @@ def _rewrite_yaml(source: Path, destination: Path, target_dir: Path) -> None:
         content = path_line.sub(lambda match: f"{match.group(1)}{target}", content, count=1)
     else:
         content = f"path: {target}\n{content}"
+    content = re.sub(r"^\s*(?:is_grayscale_mirror|mirror_source_dataset)\s*:.*\r?\n?", "", content, flags=re.IGNORECASE | re.MULTILINE)
+    extra_consolidate_lines = ""
+    if consolidate_module_type and str(consolidate_module_type).strip():
+        try:
+            from .config import load_class_map
+            from .module_types import (
+                MODULE_TYPE_EXCLUDED_CLASS_NAMES,
+                consolidate_class_index_for_technology,
+                normalize_module_type,
+                resolve_technology_class_consolidation,
+            )
+            norm_cmt = normalize_module_type(str(consolidate_module_type), allow_mixed=False)
+            if norm_cmt in {"crystalline_silicon", "thin_film"}:
+                excl_c = sorted(MODULE_TYPE_EXCLUDED_CLASS_NAMES.get(norm_cmt, frozenset()))
+                _tc, rem_src_c = resolve_technology_class_consolidation(norm_cmt)
+                rem_abs_c = sorted(set(rem_src_c) - set(excl_c))
+                content = re.sub(
+                    r"^\s*(?:module_type|known_absent_classes|remapped_absent_classes)\s*:.*\r?\n?",
+                    "",
+                    content,
+                    flags=re.IGNORECASE | re.MULTILINE,
+                )
+                ka_match = re.search(r"^\s*known_active_classes\s*:\s*\[([^\]]*)\]", content, flags=re.IGNORECASE | re.MULTILINE)
+                if ka_match:
+                    cmap_g = load_class_map()
+                    raw_ints = [int(tok.strip()) for tok in ka_match.group(1).split(",") if tok.strip().isdigit()]
+                    mapped_ints = sorted({
+                        consolidate_class_index_for_technology(iv, norm_cmt, consolidate=True, class_map=cmap_g)
+                        for iv in raw_ints
+                        if iv in cmap_g.model_by_index and str(cmap_g.model_by_index[iv]["name"]) not in excl_c
+                    })
+                    content = re.sub(
+                        r"^\s*known_active_classes\s*:\s*\[[^\]]*\]",
+                        f"known_active_classes: {json.dumps(mapped_ints)}",
+                        content,
+                        count=1,
+                        flags=re.IGNORECASE | re.MULTILINE,
+                    )
+                extra_consolidate_lines = (
+                    f"module_type: {json.dumps(norm_cmt)}\n"
+                    f"known_absent_classes: {json.dumps(excl_c)}\n"
+                    f"remapped_absent_classes: {json.dumps(rem_abs_c)}\n"
+                )
+        except ValueError:
+            logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 198")
+    mirror_lines = extra_consolidate_lines + "is_grayscale_mirror: true\n"
+    if source_dir is not None:
+        mirror_lines += f"mirror_source_dataset: {json.dumps(source_dir.resolve().as_posix(), ensure_ascii=False)}\n"
+    content = content.rstrip("\n") + "\n" + mirror_lines
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text(content, encoding="utf-8")
 
@@ -217,6 +274,10 @@ def _rewrite_manifest(
         return value
 
     rewritten = visit(data)
+    if isinstance(rewritten, dict):
+        rewritten["is_grayscale_mirror"] = True
+        if src_root is not None:
+            rewritten["mirror_source_dataset"] = str(src_root)
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text(json.dumps(rewritten, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
@@ -265,7 +326,7 @@ def create_grayscale_dataset_mirror(
     try:
         mirror_root.relative_to(source_dir)
     except ValueError:
-        pass
+        logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 328")
     else:
         raise GrayscaleDatasetError("Grayscale mirror output cannot be inside the source dataset")
     suffix = normalize_suffix(suffix)
@@ -323,7 +384,10 @@ def create_grayscale_dataset_mirror(
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 image_tasks.append((source_file, destination))
             elif lower_name in {"data.yaml", "dataset.yaml"}:
-                _rewrite_yaml(source_file, destination, target_dir)
+                _rewrite_yaml(
+                    source_file, destination, target_dir,
+                    source_dir=source_dir, consolidate_module_type=consolidate_module_type,
+                )
             elif lower_name in IMAGE_LIST_FILENAMES:
                 _rewrite_image_list(source_file, destination, source_dir, target_dir, suffix)
             elif lower_name == "export_manifest.json":
@@ -396,7 +460,7 @@ def create_grayscale_dataset_mirror(
             try:
                 backup.replace(target_dir)
             except OSError:
-                pass
+                logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 462")
         raise
 
 

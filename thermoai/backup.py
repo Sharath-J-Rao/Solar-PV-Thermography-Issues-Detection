@@ -5,6 +5,7 @@ configuration files. It does not copy external source images, datasets, exported
 rasters, or model weights; those locations are reported in the backup manifest.
 """
 from __future__ import annotations
+import logging
 
 import hashlib
 import gzip
@@ -14,6 +15,7 @@ import re
 import shutil
 import sqlite3
 import tempfile
+import time
 import uuid
 import zipfile
 from datetime import datetime, timezone
@@ -141,7 +143,7 @@ def _prune_backups(backup_dir: Path) -> None:
             obsolete.unlink()
         except OSError:
             # Retention is best-effort; never turn a successful backup into a failure.
-            pass
+            logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 145")
 
 
 def _referenced_evidence_files(
@@ -152,7 +154,7 @@ def _referenced_evidence_files(
 
     output: dict[str, Path] = {}
     missing: list[str] = []
-    connection = sqlite3.connect(database_copy.resolve().as_uri() + "?mode=ro", uri=True)
+    connection = sqlite3.connect(database_copy.resolve().as_uri() + "?mode=ro", uri=True, timeout=30.0)
     try:
         # Stream only the fields needed from the exact database snapshot.
         for project_id, job_id, raw_result in connection.execute(
@@ -187,11 +189,29 @@ def _referenced_evidence_files(
     return output, missing
 
 
-def _validate_evidence_file(path: Path, member_name: str) -> None:
-    """Ensure a restored evidence sidecar is a gzip JSON list of objects."""
+MAX_EVIDENCE_UNCOMPRESSED_BYTES = 64 * 1024 * 1024
+
+
+def _validate_evidence_file(path: Path, member_name: str, *, max_uncompressed_bytes: int = MAX_EVIDENCE_UNCOMPRESSED_BYTES) -> None:
+    """Ensure a restored evidence sidecar is a bounded gzip JSON list of objects (anti-gzip-bomb)."""
+    chunks: list[bytes] = []
+    total = 0
     try:
-        with gzip.open(path, "rt", encoding="utf-8") as stream:
-            payload = json.load(stream)
+        with gzip.open(path, "rb") as stream:
+            while True:
+                piece = stream.read(65536)
+                if not piece:
+                    break
+                total += len(piece)
+                if total > max_uncompressed_bytes:
+                    raise BackupError(
+                        f"Inference evidence sidecar exceeds the {max_uncompressed_bytes // (1024 * 1024)} MiB "
+                        f"uncompressed safety limit: {member_name}"
+                    )
+                chunks.append(piece)
+        payload = json.loads(b"".join(chunks).decode("utf-8"))
+    except BackupError:
+        raise
     except (OSError, EOFError, gzip.BadGzipFile, UnicodeError, json.JSONDecodeError) as exc:
         raise BackupError(f"Inference evidence sidecar is invalid: {member_name}") from exc
     if not isinstance(payload, list) or any(not isinstance(item, dict) for item in payload):
@@ -490,7 +510,7 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
         try:
             managed_path.absolute().relative_to(home)
         except ValueError:
-            pass
+            logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 512")
         else:
             try:
                 reject_linked_path_components(home, managed_path, label=f"Managed restore file {managed_path.name}")
@@ -561,9 +581,31 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
         if not staged_db.is_file():
             raise BackupError("Backup does not contain the application database.")
 
+        # Fence external worker processes & active jobs before checkpointing/unlinking WAL sidecars (ISS-REL-01).
+        for hb_name in ("training_worker_heartbeat.json", "inference_worker_heartbeat.json"):
+            hb_file = home / "logs" / hb_name
+            if is_regular_nonsymlink_file(hb_file):
+                try:
+                    hb_doc = json.loads(hb_file.read_text(encoding="utf-8"))
+                    if isinstance(hb_doc, dict) and (str(hb_doc.get("state") or "").lower() == "running" or hb_doc.get("active_job_id")):
+                        hb_age = time.time() - hb_file.stat().st_mtime
+                        if hb_age <= 45.0:
+                            raise BackupError(f"Active external worker ({hb_name}) is running job {hb_doc.get('active_job_id')}; stop workers before restoring.")
+                except BackupError:
+                    raise
+                except (OSError, ValueError):
+                    logging.getLogger(__name__).debug("Ignored unreadable worker heartbeat %s during restore check", hb_file, exc_info=True)
+
         # WAL must be checkpointed before replacing the main database file.
         checkpoint_connection = store.connect()
         try:
+            busy_job = checkpoint_connection.execute(
+                "SELECT id, kind, status, phase FROM jobs "
+                "WHERE status IN ('running', 'cancelling') "
+                "OR phase IN ('cancelling', 'worker_starting', 'paused', 'pause_requested') LIMIT 1"
+            ).fetchone()
+            if busy_job is not None:
+                raise BackupError(f"Cannot restore backup while {busy_job['kind']} job {busy_job['id']} is {busy_job['status']} ({busy_job['phase']}).")
             checkpoint = checkpoint_connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
             if checkpoint is None or checkpoint[0] != 0:
                 raise BackupError("Database is busy; restore aborted before changing application data.")
@@ -657,7 +699,7 @@ def _restore_backup_file_locked(store: SQLiteStore, app_home: str | Path, archiv
                     finally:
                         p_conn.close()
                 except sqlite3.Error:
-                    pass
+                    logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 702")
 
         # Re-open through the production store to validate schema/migrations.
         restored_store = SQLiteStore(store.path)

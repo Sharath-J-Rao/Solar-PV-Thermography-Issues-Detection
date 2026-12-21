@@ -125,7 +125,10 @@ def build_vlm_training_router(manager: VLMTrainingManager) -> APIRouter:
         else:
             st = manager.get_status()
             if st.get("workspace_dir") and Path(str(st["workspace_dir"])).is_dir():
-                ws_dir = Path(str(st["workspace_dir"])).resolve()
+                cand_ws = Path(str(st["workspace_dir"])).resolve()
+                if manager.hosted_data_root is not None:
+                    cand_ws = resolve_within_root(manager.hosted_data_root.resolve(), cand_ws, label="VLM workspace", must_exist=True)
+                ws_dir = cand_ws
             elif vlm_root.is_dir():
                 dirs = sorted((d for d in vlm_root.iterdir() if d.is_dir() and not is_link_or_reparse_point(d)), key=lambda p: p.stat().st_mtime, reverse=True)
                 if dirs:
@@ -149,8 +152,8 @@ def build_vlm_training_router(manager: VLMTrainingManager) -> APIRouter:
         file_map = {
             "sft_jsonl": ("qwen3_vl_sharegpt_sft.jsonl", "qwen2_5_vl_sharegpt_sft.jsonl"),
             "openai_jsonl": ("openai_vision_finetune.jsonl",),
-            "train_yaml": ("train_qwen25vl_lora.yaml",),
-            "merge_yaml": ("merge_qwen25vl_lora.yaml",),
+            "train_yaml": ("train_qwen3vl_lora.yaml", "train_qwen25vl_lora.yaml"),
+            "merge_yaml": ("merge_qwen3vl_lora.yaml", "merge_qwen25vl_lora.yaml"),
             "unsloth_py": ("train_unsloth_qwen3vl_lora.py",),
             "llamafactory_py": ("train_vlm_lora.py",),
             "modelfile": ("Modelfile.ollama",),

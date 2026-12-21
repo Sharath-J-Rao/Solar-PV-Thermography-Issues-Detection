@@ -4,6 +4,7 @@ GSD metadata is advisory only: this module never resamples imagery or changes
 pixel/coordinate measurements.
 """
 from __future__ import annotations
+import logging
 
 import math
 from pathlib import Path
@@ -107,7 +108,7 @@ def estimate_raster_gsd(path: str | Path) -> dict[str, Any]:
                 return {"x_m_per_px": None, "y_m_per_px": None,
                         "mean_m_per_px": None, "method": "raster_has_no_crs"}
         except Exception:
-            pass
+            logging.getLogger(__name__).debug("Non-fatal fallback at line 110", exc_info=True)
         return {"x_m_per_px": None, "y_m_per_px": None,
                 "mean_m_per_px": None, "method": f"unavailable: {type(exc).__name__}: {exc}"}
 

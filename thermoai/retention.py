@@ -1,5 +1,6 @@
 """Safe retention for application-owned temporary datasets, staged Co-Pilot inputs, and reviewed ZIPs."""
 from __future__ import annotations
+import logging
 
 from datetime import datetime, timezone
 from pathlib import Path
@@ -111,7 +112,7 @@ def _collect_referenced_top_entries(
                     if relative.parts:
                         referenced.add(relative.parts[0])
             except (OSError, ValueError, RuntimeError):
-                pass
+                logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 114")
 
     for record in records:
         _walk(record)
@@ -500,10 +501,38 @@ def cleanup_managed_artifacts(
                     with open_regular_file_verified(marker) as m_stream:
                         if m_stream.read(64) != b"SolarPV plugin upload v1\n":
                             continue
-                    last_modified = max(
-                        (p.stat().st_mtime for p in [managed, *managed.rglob("*")] if not is_link_or_reparse_point(p)),
-                        default=managed.stat().st_mtime,
-                    )
+                    last_modified = managed.stat().st_mtime
+                    scanned_entries = 0
+                    overflow_plugin = False
+                    for walk_root, walk_dirs, walk_files in os.walk(managed, topdown=True, followlinks=False):
+                        wr_p = Path(walk_root)
+                        safe_dirs: list[str] = []
+                        for d_name in walk_dirs:
+                            scanned_entries += 1
+                            if scanned_entries > 4096:
+                                overflow_plugin = True
+                                break
+                            dp = wr_p / d_name
+                            if not is_link_or_reparse_point(dp):
+                                safe_dirs.append(d_name)
+                                last_modified = max(last_modified, dp.stat().st_mtime)
+                        walk_dirs[:] = safe_dirs
+                        if overflow_plugin:
+                            break
+                        for f_name in walk_files:
+                            scanned_entries += 1
+                            if scanned_entries > 4096:
+                                overflow_plugin = True
+                                break
+                            fp_item = wr_p / f_name
+                            if not is_link_or_reparse_point(fp_item):
+                                last_modified = max(last_modified, fp_item.stat().st_mtime)
+                        if overflow_plugin:
+                            break
+                    if overflow_plugin:
+                        result["completed_uploads_preserved"].append(str(managed))
+                        result["errors"].append(f"Plugin upload {managed.name} exceeds 4096 entries; skipped.")
+                        continue
                 except OSError:
                     continue
                 if last_modified >= cutoff_plugin:

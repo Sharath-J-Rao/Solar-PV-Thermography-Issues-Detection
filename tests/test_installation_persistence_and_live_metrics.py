@@ -115,7 +115,7 @@ def test_pytorch_installer_passes_the_persistent_cache_to_pip(tmp_path: Path, mo
     monkeypatch.setenv("PIP_CACHE_DIR", str(cache_dir))
     captured: list[str] = []
 
-    def fake_run(command, check=False):
+    def fake_run(command, check=False, **_kwargs):
         captured.extend(str(item) for item in command)
 
         class Result:

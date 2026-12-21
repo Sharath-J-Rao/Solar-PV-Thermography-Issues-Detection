@@ -34,24 +34,9 @@ def _write_run_metadata(path: Path, metadata: dict[str, Any]) -> None:
 
 
 def _is_cuda_training_device(device: Any, cuda_available: bool) -> bool:
-    """Return whether the resolved training device selects CUDA."""
-    if not cuda_available or isinstance(device, bool):
-        return False
-    if isinstance(device, int):
-        return device >= 0
-    if not isinstance(device, str):
-        return False
-    value = device.strip().casefold()
-    if value in {"", "auto", "cuda"}:
-        return True
-    if value in {"cpu", "mps", "npu"}:
-        return False
-    if value.isdigit():
-        return True
-    if value.startswith("cuda:"):
-        return value[5:].isdigit()
-    parts = value.split(",")
-    return len(parts) > 1 and all(part.strip().isdigit() for part in parts)
+    """Return whether the resolved training device selects CUDA (shared with inference)."""
+    from .yolo26_obb import resolve_is_cuda_device
+    return resolve_is_cuda_device(device, cuda_available)
 
 
 def _cuda_device_index(device: Any, current_index: int) -> int:
@@ -102,6 +87,102 @@ def _effective_ignore_warmup(requested: int | None, metadata: dict[str, Any]) ->
         raise ValueError("Saved ignore-mask warmup must be an integer from 0 to 200 or null")
     return value
 
+from contextlib import contextmanager as _tjr_contextmanager
+
+
+@_tjr_contextmanager
+def prevent_windows_sleep_during_training():
+    """Keep Windows awake (system-required; display may still turn off) while an overnight training job is active."""
+    activated = False
+    if os.name == "nt":
+        try:
+            import ctypes
+            _ES_CONTINUOUS = 0x80000000
+            _ES_SYSTEM_REQUIRED = 0x00000001
+            ctypes.windll.kernel32.SetThreadExecutionState(_ES_CONTINUOUS | _ES_SYSTEM_REQUIRED)
+            activated = True
+        except Exception:
+            logging.getLogger(__name__).debug("Could not assert Windows SetThreadExecutionState awake lock", exc_info=True)
+    try:
+        yield activated
+    finally:
+        if activated and os.name == "nt":
+            try:
+                import ctypes
+                ctypes.windll.kernel32.SetThreadExecutionState(0x80000000)
+            except Exception:
+                logging.getLogger(__name__).debug("Could not release Windows SetThreadExecutionState lock", exc_info=True)
+
+
+def _is_recoverable_cuda_oom(exc: BaseException) -> bool:
+    """Detect CUDA out-of-memory or cuDNN engine allocation failures that can recover with a smaller batch."""
+    msg = f"{type(exc).__name__}: {exc}".lower()
+    return any(tok in msg for tok in (
+        "outofmemoryerror",
+        "cuda out of memory",
+        "cublas_status_alloc_failed",
+        "cudnn_status_alloc_failed",
+        "cudnn_status_internal_error",
+        "unable to find an engine to execute",
+        "cuda error: out of memory",
+    ))
+
+
+def _is_recoverable_worker_crash(exc: BaseException) -> bool:
+    """Detect Windows DataLoader spawn/pipe/pagefile crashes that recover cleanly with workers=0."""
+    if isinstance(exc, (BrokenPipeError, EOFError, ConnectionResetError, MemoryError)):
+        return True
+    msg = f"{type(exc).__name__}: {exc}".lower()
+    return any(tok in msg for tok in (
+        "dataloader worker",
+        "paging file is too small",
+        "winerror 1455",
+        "broken pipe",
+        "ran out of input",
+        "shared memory",
+    ))
+
+
+def _release_trainer_memory(adapter: Any) -> None:
+    """Explicitly drop trainer/model/optimizer references and flush CUDA cache between stages or retries."""
+    try:
+        model_obj = getattr(adapter, "model", None)
+        if model_obj is not None:
+            tr = getattr(model_obj, "trainer", None)
+            if tr is not None:
+                for attr in ("train_loader", "test_loader", "optimizer", "scheduler", "scaler", "ema", "validator"):
+                    try:
+                        setattr(tr, attr, None)
+                    except Exception:
+                        logging.getLogger(__name__).debug("Skipped clearing trainer attr %s", attr, exc_info=True)
+            adapter.model = None
+    except Exception:
+        logging.getLogger(__name__).debug("Non-fatal trainer cleanup error", exc_info=True)
+    try:
+        import gc
+        gc.collect()
+    except Exception:
+        logging.getLogger(__name__).debug("Non-fatal gc.collect error", exc_info=True)
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        logging.getLogger(__name__).debug("Non-fatal CUDA cache clear error", exc_info=True)
+
+
+def _safe_copy2_retry(src: Path, dst: Path, *, retries: int = 5) -> None:
+    import time as _t_cp
+    for attempt in range(retries):
+        try:
+            shutil.copy2(src, dst)
+            return
+        except OSError:
+            if attempt >= retries - 1:
+                raise
+            _t_cp.sleep(0.08 * (attempt + 1))
+
+
 def execute_training_job(
     request: Any,
     *,
@@ -119,7 +200,12 @@ def execute_training_job(
     HTTPException = http_exception_cls  # API-compatible error contract without importing FastAPI
 
     request = normalize_legacy_virtual_dataset_request(request)
-    from .yolo26_obb import YOLO26OBBAdapter, YOLO26OBBConfig, YOLO26OBBError
+    from .yolo26_obb import (
+        YOLO26OBBAdapter,
+        YOLO26OBBConfig,
+        YOLO26OBBError,
+        resolve_trained_classes_for_checkpoint,
+    )
     from .training import (TrainingDataError, read_run_metrics, prepare_virtual_dataset,
                            _safe_yaml_load, _class_names)
     from .config import class_map_from_names, validate_class_names
@@ -248,13 +334,35 @@ def execute_training_job(
         linked_negatives = 0
         source_metadata: list[dict[str, Any]] = []
         review_root = (app_home / "reviewed_missed_issues" / training_project["id"]).resolve()
+        tp_root = (app_home / "reviewed_confirmed_positives" / training_project["id"]).resolve()
         replay_cache_root = (app_home / "cache" / "datasets").resolve()
         for source_record in lineage_source_records:
             source_dir = Path(str(source_record.get("dataset") or "")).expanduser().resolve()
             source_yaml = Path(str(source_record.get("yaml") or "")).expanduser().resolve()
             if replay_cache_root in source_dir.parents and source_dir.name.startswith(("replay_", "mix_")):
                 continue
-            if source_record.get("reviewed_missed_issues"):
+            in_tp_root = source_dir == tp_root or tp_root in source_dir.parents
+            in_review_root = source_dir == review_root or review_root in source_dir.parents
+            if source_record.get("confirmed_positive_feedback") or in_tp_root:
+                # Aggregate all confirmed-positive feedback samples under one project-level dataset record (BUG-01).
+                existing_tp = next((item for item in store.list_project_records(training_project["id"], "datasets", connection=connection)
+                                    if Path(str(item.get("path") or "")).resolve() == tp_root), None)
+                tp_dataset_id = (str(existing_tp["id"]) if existing_tp else store.register_dataset(
+                    training_project["id"], "Reviewed Confirmed Positives", tp_root,
+                    connection=connection,
+                    taxonomy_profile=dataset_class_map.profile,
+                    summary={"kind": "reviewed_confirmed_positives", "training_only": True},
+                ))
+                store.link_run_dataset(
+                    training_run_id, tp_dataset_id, role="reviewed_confirmed_positives",
+                    connection=connection,
+                    metadata={"training_only": True, "source_dataset": str(source_dir),
+                              "source_yaml": str(source_yaml),
+                              "image_count": int(source_record.get("images", 0) or 0),
+                              "active_classes": list(source_record.get("active_classes") or [])},
+                )
+                linked_reviewed += 1
+            elif source_record.get("reviewed_missed_issues") or in_review_root:
                 # Reuse the existing project-level Reviewed Missed Issues record.
                 existing = next((item for item in store.list_project_records(training_project["id"], "datasets", connection=connection)
                                  if Path(str(item.get("path") or "")).resolve() == review_root), None)
@@ -347,7 +455,8 @@ def execute_training_job(
                     "standalone YAML path."
                 )
 
-        all_saved_settings = settings.get()
+        import copy as _copy
+        all_saved_settings = _copy.deepcopy(settings.get())
         saved = all_saved_settings["TRAINING"]
         # Resolve omitted dimensions from the same width×height profile as inference.
         if request.imgsz_h is None or request.imgsz_w is None:
@@ -382,7 +491,7 @@ def execute_training_job(
                 selected_parent.relative_to(cache_parent)
                 is_cache_path = True
             except ValueError:
-                pass
+                logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 393")
             if is_cache_path or selected_parent.name.casefold().startswith("virtual_merge_"):
                 raise TrainingDataError(
                     "A temporary virtual_merge cache folder was selected as the dataset source. "
@@ -427,7 +536,15 @@ def execute_training_job(
             replay_bank_stage = app_home / "cache" / "datasets" / f"replay_{training_job_id}"
             active_hashes: set[str] = set()
             src_count_est = 0
-            tech_filter = str(getattr(request, "technology_filter", "all") or "all")
+            raw_tech_filter = str(getattr(request, "technology_filter", "all") or "all").strip()
+            if raw_tech_filter.casefold() in {"", "all", "any"}:
+                tech_filter = "all"
+            else:
+                try:
+                    from .module_types import normalize_module_type as _norm_mod_type
+                    tech_filter = _norm_mod_type(raw_tech_filter, allow_mixed=True)
+                except ValueError:
+                    tech_filter = "all"
             replay_mix_frac = max(0.0, min(0.30, float(getattr(request, "replay_mix_fraction", 0.0) or 0.0)))
             needs_replay_scan = bool(
                 (replay_mix_frac > 0.0 and str(getattr(request, "replay_source_dir", None) or "").strip())
@@ -435,41 +552,106 @@ def execute_training_job(
             replay_bank_dir = app_home / "replay_bank"
             has_replay_bank = replay_bank_dir.is_dir() and any(replay_bank_dir.glob("class_*/images/*"))
             candidate_imgs: list[Path] = []
+            val_excluded_base_stems: set[str] = set()
             if has_replay_bank or needs_replay_scan:
-                try:
-                    from .training import _read_split_image_paths as _scan_split_paths
-                    seen_cand_p: set[Path] = set()
-                    scan_roots = [Path(dataset_parent_value)]
-                    if request.validation_dataset_dir and str(request.validation_dataset_dir).strip():
-                        val_r = Path(str(request.validation_dataset_dir)).expanduser()
-                        if val_r.is_dir():
-                            scan_roots.append(val_r)
-                    for s_root in scan_roots:
-                        for y_cand in discover_dataset_yamls(s_root):
-                            for sp_k in ("train", "val"):
-                                for sp_im in _scan_split_paths(y_cand, sp_k):
-                                    if sp_im.is_file() and sp_im.suffix.lower() in IMAGE_EXTENSIONS and sp_im not in seen_cand_p:
+                from .training import (
+                    _discover_grayscale_mirror_yamls,
+                    _grayscale_mirror_source_dir,
+                    _normalize_replay_base_stem,
+                    _read_split_image_paths as _scan_split_paths,
+                )
+                seen_cand_p: set[Path] = set()
+                primary_cand_count = 0
+                scan_roots: list[tuple[Path, bool]] = [(Path(dataset_parent_value), False)]
+                if request.validation_dataset_dir and str(request.validation_dataset_dir).strip():
+                    val_r = Path(str(request.validation_dataset_dir)).expanduser()
+                    if not val_r.is_dir():
+                        raise TrainingDataError(f"Validation dataset folder is missing or unreadable for replay leak prevention: {val_r}")
+                    scan_roots.append((val_r, True))
+                for s_root, is_val_root in scan_roots:
+                    try:
+                        primary_y_list = discover_dataset_yamls(s_root)
+                        mirror_y_list = _discover_grayscale_mirror_yamls(s_root)
+                        if is_val_root and s_root.resolve().parent != s_root.resolve():
+                            val_res = s_root.resolve()
+                            for sib_gm in _discover_grayscale_mirror_yamls(val_res.parent):
+                                gm_src = _grayscale_mirror_source_dir(sib_gm)
+                                if gm_src is not None and (gm_src == val_res or val_res in gm_src.parents):
+                                    mirror_y_list.append(sib_gm)
+                        seen_y_cf: set[str] = set()
+                        y_entries: list[tuple[Path, bool]] = []
+                        for yp in primary_y_list:
+                            yk = str(yp.resolve()).casefold()
+                            if yk not in seen_y_cf:
+                                seen_y_cf.add(yk)
+                                y_entries.append((yp, False))
+                        for yp in mirror_y_list:
+                            yk = str(yp.resolve()).casefold()
+                            if yk not in seen_y_cf:
+                                seen_y_cf.add(yk)
+                                y_entries.append((yp, True))
+                    except Exception as scan_exc:
+                        if is_val_root:
+                            raise TrainingDataError(f"Cannot scan validation dataset for replay leak prevention: {scan_exc}") from scan_exc
+                        logging.warning("Replay scan skipped unreadable dataset root %s: %s", s_root, scan_exc)
+                        continue
+                    for y_cand, is_mirror_yaml in y_entries:
+                        for sp_k in ("train", "val"):
+                            try:
+                                sp_paths = _scan_split_paths(y_cand, sp_k)
+                            except Exception as sp_exc:
+                                if is_val_root and not is_mirror_yaml:
+                                    raise TrainingDataError(f"Cannot read validation split {y_cand} for replay leak prevention: {sp_exc}") from sp_exc
+                                logging.warning("Replay scan skipped unreadable split %s in %s: %s", sp_k, y_cand, sp_exc)
+                                continue
+                            for sp_im in sp_paths:
+                                if sp_im.is_file() and sp_im.suffix.lower() in IMAGE_EXTENSIONS:
+                                    if is_val_root or sp_k == "val":
+                                        norm_st = _normalize_replay_base_stem(sp_im.stem)
+                                        if norm_st:
+                                            val_excluded_base_stems.add(norm_st)
+                                    if sp_im not in seen_cand_p:
                                         seen_cand_p.add(sp_im)
                                         candidate_imgs.append(sp_im)
-                            img_folder = y_cand.parent / "images"
-                            if img_folder.is_dir():
-                                for img_p in img_folder.rglob("*"):
-                                    if img_p.is_file() and img_p.suffix.lower() in IMAGE_EXTENSIONS and img_p not in seen_cand_p:
+                                        if not is_val_root and not is_mirror_yaml:
+                                            primary_cand_count += 1
+                        img_folder = y_cand.parent / "images"
+                        if img_folder.is_dir():
+                            for img_p in img_folder.rglob("*"):
+                                if img_p.is_file() and img_p.suffix.lower() in IMAGE_EXTENSIONS:
+                                    if is_val_root:
+                                        norm_st = _normalize_replay_base_stem(img_p.stem)
+                                        if norm_st:
+                                            val_excluded_base_stems.add(norm_st)
+                                    if img_p not in seen_cand_p:
                                         seen_cand_p.add(img_p)
                                         candidate_imgs.append(img_p)
-                    src_count_est = len(candidate_imgs)
-                    if (has_replay_bank or needs_replay_scan) and candidate_imgs:
-                        from concurrent.futures import ThreadPoolExecutor as _HashPool
-                        def _short_sha(ip: Path) -> str:
+                                        if not is_val_root and not is_mirror_yaml:
+                                            primary_cand_count += 1
+                src_count_est = primary_cand_count or len(candidate_imgs)
+                if candidate_imgs:
+                    from concurrent.futures import ThreadPoolExecutor as _HashPool
+                    val_root_resolved = (
+                        Path(str(request.validation_dataset_dir)).expanduser().resolve()
+                        if request.validation_dataset_dir and str(request.validation_dataset_dir).strip()
+                        else None
+                    )
+                    def _short_sha(ip: Path) -> str | None:
+                        try:
                             h_obj = __import__("hashlib").sha256()
                             with ip.open("rb") as fh:
                                 for chk in iter(lambda: fh.read(1024 * 1024), b""):
                                     h_obj.update(chk)
                             return h_obj.hexdigest()[:16]
-                        with _HashPool(max_workers=min(8, max(1, os.cpu_count() or 4))) as _hp:
-                            active_hashes.update(_hp.map(_short_sha, candidate_imgs))
-                except Exception:
-                    pass
+                        except OSError as hash_exc:
+                            if val_root_resolved is not None and (ip.resolve() == val_root_resolved or val_root_resolved in ip.resolve().parents):
+                                raise TrainingDataError(f"Cannot hash validation image for replay leak prevention ({ip}): {hash_exc}") from hash_exc
+                            logging.warning("Replay leak-hash skipped unreadable image %s: %s", ip, hash_exc)
+                            return None
+                    with _HashPool(max_workers=min(8, max(1, os.cpu_count() or 4))) as _hp:
+                        for digest_item in _hp.map(_short_sha, candidate_imgs):
+                            if digest_item:
+                                active_hashes.add(digest_item)
             replay_yamls: list[Path] = []
             mix_yamls: list[Path] = []
             mix_stage_dir = app_home / "cache" / "datasets" / f"mix_{training_job_id}"
@@ -481,6 +663,7 @@ def execute_training_job(
                     replay_bank_stage,
                     canonical_names,
                     exclude_sha256=active_hashes,
+                    exclude_base_stems=val_excluded_base_stems,
                     current_train_count=src_count_est,
                     technology_filter=tech_filter,
                     max_total_ratio=bank_ratio,
@@ -531,7 +714,7 @@ def execute_training_job(
                                 try:
                                     active_hashes.add(_img_short_sha(c_img))
                                 except OSError:
-                                    pass
+                                    logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 575")
 
                         mix_stage_dir.mkdir(parents=True, exist_ok=True)
                         cand_yamls = [
@@ -556,6 +739,8 @@ def execute_training_job(
                                 except OSError:
                                     continue
                                 if im_sha in active_hashes:
+                                    continue
+                                if val_excluded_base_stems and _normalize_replay_base_stem(resolved_im.stem) in val_excluded_base_stems:
                                     continue
                                 imgs_pool.append(resolved_im)
                             if not imgs_pool:
@@ -598,18 +783,91 @@ def execute_training_job(
                             sub_yaml.write_text(_mix_yaml.safe_dump(sub_cfg, sort_keys=False), encoding="utf-8")
                             mix_yamls.append(sub_yaml)
 
-                prepared = prepare_virtual_dataset(
-                    dataset_parent_value,
-                    app_home / "cache" / "datasets",
-                    expected_dataset_yamls=request.expected_dataset_yamls,
-                    validation_fraction=request.validation_fraction,
-                    seed=request.split_seed,
-                    split_strategy=request.split_strategy,
-                    technology_filter=tech_filter,
-                    validation_dataset_dir=request.validation_dataset_dir,
-                    negative_samples=negative_sample_store().collect_images(),
-                    training_only_yamls=[*review_yamls, *replay_yamls, *mix_yamls],
-                )
+                neg_images_now = negative_sample_store().collect_images()
+                prepared = None
+                # HR-87-FAST-SCAN-PREPARE-V2: Reuse a freshly scanned virtual_merge_* folder (<10 min old)
+                # when every split/filter/source parameter matches exactly and no replay bank/mix was added.
+                if (
+                    request.prepared_dataset_dir
+                    and not replay_yamls
+                    and not mix_yamls
+                    and not request.expected_dataset_yamls
+                ):
+                    try:
+                        _reuse_root = (app_home / "cache" / "datasets").resolve()
+                        _cand_dir = resolve_within_root(
+                            _reuse_root, request.prepared_dataset_dir, label="Prepared dataset reuse", must_exist=True
+                        )
+                        _cand_yaml = _cand_dir / "data.yaml"
+                        _cand_mf = _cand_dir / "dataset_manifest.json"
+                        if (
+                            _cand_dir.parent == _reuse_root
+                            and _cand_dir.name.startswith("virtual_merge_")
+                            and _cand_yaml.is_file()
+                            and _cand_mf.is_file()
+                            and (datetime.now(timezone.utc).timestamp() - _cand_mf.stat().st_mtime) <= 600.0
+                        ):
+                            _mf_doc = json.loads(_cand_mf.read_text(encoding="utf-8"))
+                            _want_parent = str(Path(str(dataset_parent_value)).expanduser().resolve()).casefold()
+                            _want_val_dir = (
+                                str(Path(str(request.validation_dataset_dir)).expanduser().resolve()).casefold()
+                                if (request.split_strategy == "testing_dataset" and request.validation_dataset_dir)
+                                else ""
+                            )
+                            _got_val_dir = str(_mf_doc.get("validation_dataset_dir") or "").strip().casefold()
+                            _mf_rev_included = any(
+                                bool(s.get("reviewed_missed_issues") or s.get("confirmed_positive_feedback"))
+                                for s in (_mf_doc.get("sources") or []) if isinstance(s, dict)
+                            )
+                            if (
+                                str(_mf_doc.get("source_parent") or "").strip().casefold() == _want_parent
+                                and str(_mf_doc.get("technology_filter") or "all").strip().casefold() == str(tech_filter).casefold()
+                                and str(_mf_doc.get("split_strategy") or "image") == str(request.split_strategy)
+                                and abs(float(_mf_doc.get("validation_fraction", -1)) - float(request.validation_fraction)) < 1e-6
+                                and int(_mf_doc.get("seed", -1)) == int(request.split_seed)
+                                and _got_val_dir == _want_val_dir
+                                and bool(_mf_doc.get("include_grayscale_mirrors", False)) == bool(getattr(request, "include_grayscale_mirrors", False))
+                                and _mf_rev_included == bool(review_yamls)
+                                and int(_mf_doc.get("negative_images", 0) or 0) <= len(neg_images_now)
+                                and (bool(_mf_doc.get("negative_images", 0)) == bool(neg_images_now))
+                            ):
+                                prepared = {
+                                    "source_parent": str(Path(str(dataset_parent_value)).expanduser().resolve()),
+                                    "dataset_dir": str(_cand_dir),
+                                    "data_yaml": str(_cand_yaml.resolve()),
+                                    "train_list": str((_cand_dir / "train.txt").resolve()),
+                                    "val_list": str((_cand_dir / "val.txt").resolve()),
+                                    "total_images": int(_mf_doc.get("total_images", 0) or 0),
+                                    "technology_filter": tech_filter,
+                                    "class_counts": dict(_mf_doc.get("class_counts") or {}),
+                                    "val_class_counts": dict(_mf_doc.get("val_class_counts") or {}),
+                                    "split_strategy": str(_mf_doc.get("split_strategy") or request.split_strategy),
+                                    "virtual_merge": True,
+                                    "positive_source_images_copied": False,
+                                    "reused_fresh_scan_cache": True,
+                                }
+                                logging.getLogger(__name__).info(
+                                    "Reusing freshly scanned virtual dataset %s (<10 min old, exact parameter match).",
+                                    _cand_dir.name,
+                                )
+                    except Exception:
+                        logging.getLogger(__name__).debug("Fresh scan cache reuse skipped; preparing fresh virtual dataset", exc_info=True)
+                        prepared = None
+
+                if prepared is None:
+                    prepared = prepare_virtual_dataset(
+                        dataset_parent_value,
+                        app_home / "cache" / "datasets",
+                        expected_dataset_yamls=request.expected_dataset_yamls,
+                        validation_fraction=request.validation_fraction,
+                        seed=request.split_seed,
+                        split_strategy=request.split_strategy,
+                        technology_filter=tech_filter,
+                        validation_dataset_dir=request.validation_dataset_dir,
+                        negative_samples=neg_images_now,
+                        training_only_yamls=[*review_yamls, *replay_yamls, *mix_yamls],
+                        include_grayscale_mirrors=bool(getattr(request, "include_grayscale_mirrors", False)),
+                    )
             finally:
                 shutil.rmtree(mix_stage_dir, ignore_errors=True)
                 shutil.rmtree(replay_bank_stage, ignore_errors=True)
@@ -619,10 +877,6 @@ def execute_training_job(
             prepared["replay_mix_included"] = bool(mix_yamls)
             prepared["replay_mix_fraction"] = replay_mix_frac
             data_yaml = Path(prepared["data_yaml"]).resolve()
-            try:
-                update_replay_bank(app_home / "replay_bank", data_yaml, seed=request.split_seed)
-            except Exception:
-                logging.exception("Could not update persistent replay bank for %s", training_job_id)
             virtual_dataset_dir = Path(prepared["dataset_dir"]).resolve()
             dataset_summary = prepared
             # Persist the durable source parent and the job-owned cache path so
@@ -733,6 +987,7 @@ def execute_training_job(
                 raise TrainingDataError("Prepared virtual dataset manifest has no valid source lineage list.")
             lineage_source_records = [item for item in virtual_dataset_manifest["sources"] if isinstance(item, dict)]
             review_root = (app_home / "reviewed_missed_issues" / training_project["id"]).resolve()
+            tp_root = (app_home / "reviewed_confirmed_positives" / training_project["id"]).resolve()
             replay_cache_root = (app_home / "cache" / "datasets").resolve()
             for source_record in lineage_source_records:
                 source_dir = Path(str(source_record.get("dataset") or "")).expanduser().resolve()
@@ -748,18 +1003,26 @@ def execute_training_job(
                     source_yaml.relative_to(source_dir)
                 except ValueError as exc:
                     raise TrainingDataError("A source dataset YAML points outside its source dataset folder.") from exc
-                if source_record.get("reviewed_missed_issues"):
+                if source_record.get("confirmed_positive_feedback"):
+                    if not source_record.get("training_only"):
+                        raise TrainingDataError("Reviewed Confirmed Positives must remain training-only and cannot enter validation.")
+                    if not (source_dir == tp_root or tp_root in source_dir.parents):
+                        raise TrainingDataError("Reviewed Confirmed Positives source path is outside this project's reviewed confirmed-positives folder.")
+                elif source_record.get("reviewed_missed_issues"):
                     if not source_record.get("training_only"):
                         raise TrainingDataError("Reviewed Missed Issues must remain training-only and cannot enter validation.")
-                    try:
-                        source_dir.relative_to(review_root)
-                    except ValueError as exc:
-                        raise TrainingDataError("Reviewed Missed Issues source path is outside this project's reviewed dataset folder.") from exc
+                    if not (
+                        source_dir == review_root or review_root in source_dir.parents
+                        or source_dir == tp_root or tp_root in source_dir.parents
+                    ):
+                        raise TrainingDataError("Reviewed Missed Issues source path is outside this project's reviewed dataset folder.")
             dataset_summary = {
                 **dataset_summary,
                 "sources": lineage_source_records,
                 "reviewed_missed_issues_included": any(bool(item.get("reviewed_missed_issues")) for item in lineage_source_records),
+                "confirmed_positive_feedback_included": any(bool(item.get("confirmed_positive_feedback")) for item in lineage_source_records),
                 "reviewed_missed_issues_images": int(virtual_dataset_manifest.get("reviewed_missed_issues_images", 0) or 0),
+                "confirmed_positive_feedback_images": int(virtual_dataset_manifest.get("confirmed_positive_feedback_images", 0) or 0),
                 "negative_sources": list(virtual_dataset_manifest.get("negative_sources") or []),
             }
 
@@ -781,13 +1044,25 @@ def execute_training_job(
         # Preserve the resolved device even when Resume replaces the ordinary
         # Ultralytics overrides with its checkpoint-resume argument.
         training_device = over.get("device", "cpu")
+        _cuda_available = False
+        try:
+            import torch as _probe_torch
+            _cuda_available = bool(_probe_torch.cuda.is_available())
+        except Exception:
+            _cuda_available = False
+        if isinstance(training_device, str) and training_device.strip().casefold() in {"", "auto"} and not _cuda_available:
+            training_device = "cpu"
+            over["device"] = "cpu"
+        elif not _cuda_available and _is_cuda_training_device(training_device, True):
+            raise YOLO26OBBError(
+                f"CUDA training device {training_device!r} was requested, but CUDA is unavailable on this host. "
+                "Switch Device to 'auto' or 'cpu', or install CUDA PyTorch via Install_Training_Components.bat."
+            )
         # Fail before training begins if the selected CUDA backend lacks native NMS.
-        if _is_cuda_training_device(training_device, True):
+        if _is_cuda_training_device(training_device, _cuda_available):
             try:
                 import torch
                 import torchvision
-                if not torch.cuda.is_available():
-                    raise RuntimeError("CUDA is unavailable")
                 index = _cuda_device_index(training_device, torch.cuda.current_device())
                 device = torch.device(f"cuda:{index}")
                 boxes = torch.tensor([[0., 0., 2., 2.]], device=device)
@@ -810,15 +1085,22 @@ def execute_training_job(
         batch = request.batch or int(over.get("batch", saved["Batch"]))
         # Auto workers must fit at least one queued batch per worker in host RAM.
         # Reserve half the input budget for validation and other loader buffers.
+        available_ram: int | None = None
         if saved.get("AutoWorkers", True) and effective_workers > 0:
             from .training_performance import available_host_memory_bytes
             available_ram = available_host_memory_bytes()
             if available_ram is not None:
-                queue_budget = min(1024**3, max(0, available_ram // 20))
+                queue_budget = min(4 * 1024**3, max(0, available_ram // 8))
                 batch_bytes = max(1, batch * request.imgsz_h * request.imgsz_w * 6)
-                effective_workers = min(effective_workers, queue_budget // batch_bytes)
+                effective_workers = max(1, min(effective_workers, queue_budget // batch_bytes))
         if os.name == "nt" and max(int(request.imgsz_h or 640), int(request.imgsz_w or 640)) >= 960:
-            effective_workers = min(int(effective_workers), 2)
+            win_cap = 4 if (available_ram is None or available_ram >= 12 * 1024**3) else 2
+            effective_workers = min(int(effective_workers), win_cap)
+        if str(over.get("cache", "")).strip().lower() == "disk" and max(int(request.imgsz_h or 640), int(request.imgsz_w or 640)) >= 960:
+            logging.getLogger(__name__).warning(
+                "Cache='disk' writes uncompressed .npy tiles (~3.15 MB/tile at 1024x1024, 20x larger than PNG/JPEG) "
+                "and can bottleneck NTFS/USB disk throughput; set Cache='False' or 'ram' for faster GPU epochs."
+            )
         over.pop("epochs", None)
         over.pop("batch", None)
 
@@ -868,11 +1150,27 @@ def execute_training_job(
                 raise YOLO26OBBError("Fine-tune is on but no Base model weights file is set")
             weights = saved["BaseModel"]
 
-        if resume_dir is None and bool(getattr(request, "thermal_aug", False)):
-            over.setdefault("hsv_h", 0.0)
-            over.setdefault("hsv_s", 0.15)
-            over.setdefault("degrees", 0.0)
-            over.setdefault("flipud", 0.0)
+        if resume_dir is None:
+            if bool(getattr(request, "thermal_aug", False)):
+                over["hsv_h"] = 0.0
+                over["hsv_s"] = 0.0
+                over["degrees"] = 0.0
+                over["flipud"] = 0.0
+            # Match Ultralytics build_optimizer() rule (`self.args.warmup_bias_lr = 0.0 # no higher than 0.01 for Adam`)
+            _opt_low = str(over.get("optimizer", saved.get("Optimizer", "auto")) or "auto").strip().lower()
+            if _opt_low in {"adam", "adamw", "nadam", "radam", "auto"}:
+                _cur_wb = float(over.get("warmup_bias_lr", saved.get("Warmup_Bias_LR", 0.1)) or 0.0)
+                if _cur_wb > 0.01:
+                    logging.getLogger(__name__).info(
+                        "Clamping warmup_bias_lr from %s to 0.0 for %s optimizer stability (Ultralytics AdamW rule).",
+                        _cur_wb,
+                        _opt_low,
+                    )
+                    over["warmup_bias_lr"] = 0.0
+            # Keep close_mosaic strictly below total epochs so Mosaic is not disabled before Epoch 1
+            _cur_cm = int(over.get("close_mosaic", saved.get("Close_Mosaic", 10)) or 0)
+            if _cur_cm > 0 and _cur_cm >= int(epochs):
+                over["close_mosaic"] = max(0, int(epochs) - 2)
 
         resumed_meta: dict[str, Any] = {}
         if resume_dir is not None and (resume_dir / "run_metadata.json").is_file():
@@ -889,6 +1187,29 @@ def execute_training_job(
         eff_freeze_bn = bool(getattr(request, "freeze_bn_stats", False)) or bool(
             resumed_meta.get("freeze_bn_stats", False)
         )
+        raw_vp = getattr(request, "val_period", None)
+        if raw_vp is None:
+            raw_vp = saved.get("ValPeriod", 1)
+        effective_val_period = max(1, min(50, int(raw_vp or 1)))
+        eff_cuda_fast_kernels = bool(getattr(request, "cuda_fast_kernels", False)) and (not effective_deterministic)
+        eff_one_cycle_lr = (
+            bool(getattr(request, "one_cycle_lr", False))
+            or bool(saved.get("OneCycleLR", False))
+            or bool(resumed_meta.get("one_cycle_lr", False))
+        )
+        eff_one_cycle_pct = max(
+            0.05,
+            min(
+                0.50,
+                float(
+                    getattr(request, "one_cycle_pct_start", None)
+                    or resumed_meta.get("one_cycle_pct_start", 0.25)
+                    or 0.25
+                ),
+            ),
+        )
+        if eff_one_cycle_lr and resume_dir is None:
+            over["warmup_epochs"] = 0.0
         cfg = YOLO26OBBConfig(
             device=training_device,
             variant=variant,
@@ -900,6 +1221,10 @@ def execute_training_job(
             incomplete_label_ignore=eff_inc,
             incomplete_label_warmup_epochs=eff_warmup,
             freeze_bn_stats=eff_freeze_bn,
+            one_cycle_lr=eff_one_cycle_lr,
+            one_cycle_pct_start=eff_one_cycle_pct,
+            technology_filter=tech_filter if dataset_parent_value else str(getattr(request, "technology_filter", "all") or "all"),
+            pretrained_backbone=True,
         )
         adapter = YOLO26OBBAdapter(
             cfg,
@@ -934,18 +1259,51 @@ def execute_training_job(
         over.pop("seed", None)
         over.pop("amp", None)
         over.pop("workers", None)
+        effective_amp = bool(saved.get("AMP", True)) and _is_cuda_training_device(training_device, _cuda_available)
 
         root_logger = logging.getLogger()
         file_handler = logging.FileHandler(log_path, encoding="utf-8")
         file_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
         root_logger.addHandler(file_handler)
         started_utc = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        # HR-87-OVERNIGHT-STABILITY: Guard against Windows host RAM exhaustion when cache='ram' on low-RAM hosts,
+        # and ensure PyTorch CUDA allocator fragmentation guard is set.
+        if str(over.get("cache", "")).strip().lower() == "ram":
+            try:
+                from .training_performance import available_host_memory_bytes
+                avail_ram = available_host_memory_bytes()
+                if avail_ram is not None and avail_ram < 4 * 1024**3:
+                    over["cache"] = "disk"
+                    logging.getLogger(__name__).warning(
+                        "Available host RAM is low (%.2f GiB < 4 GiB); switched cache='ram' to cache='disk' for overnight stability.",
+                        avail_ram / (1024**3),
+                    )
+            except Exception:
+                logging.getLogger(__name__).debug("RAM check for cache='ram' skipped", exc_info=True)
+        if not os.environ.get("PYTORCH_ALLOC_CONF") and not os.environ.get("PYTORCH_CUDA_ALLOC_CONF"):
+            _alloc_conf = "max_split_size_mb:128" if os.name == "nt" else "expandable_segments:True"
+            os.environ["PYTORCH_ALLOC_CONF"] = _alloc_conf
+            os.environ["PYTORCH_CUDA_ALLOC_CONF"] = _alloc_conf
+
         hardware_metadata: dict[str, Any] = {}
         try:
             import torch
+            if eff_cuda_fast_kernels and _is_cuda_training_device(training_device, bool(torch.cuda.is_available())):
+                if getattr(getattr(torch.backends, "cuda", None), "matmul", None) is not None:
+                    torch.backends.cuda.matmul.allow_tf32 = True
+                if getattr(torch.backends, "cudnn", None) is not None:
+                    torch.backends.cudnn.allow_tf32 = True
+                    torch.backends.cudnn.benchmark = True
+                logging.getLogger(__name__).info(
+                    "Enabled opt-in Fast CUDA kernels (cuDNN benchmark + TF32) for fixed-tile training."
+                )
             hardware_metadata["torch_version"] = str(torch.__version__)
             hardware_metadata["cuda_runtime_version"] = str(torch.version.cuda or "")
             hardware_metadata["cuda_available"] = bool(torch.cuda.is_available())
+            hardware_metadata["cuda_matmul_allow_tf32"] = bool(getattr(getattr(torch.backends, "cuda", None), "matmul", None) and torch.backends.cuda.matmul.allow_tf32)
+            hardware_metadata["cudnn_allow_tf32"] = bool(getattr(torch.backends, "cudnn", None) and torch.backends.cudnn.allow_tf32)
+            hardware_metadata["cudnn_benchmark"] = bool(getattr(torch.backends, "cudnn", None) and torch.backends.cudnn.benchmark)
+            hardware_metadata["cudnn_deterministic"] = bool(getattr(torch.backends, "cudnn", None) and torch.backends.cudnn.deterministic)
             if _is_cuda_training_device(training_device, bool(torch.cuda.is_available())):
                 device_index = _cuda_device_index(training_device, torch.cuda.current_device())
                 properties = torch.cuda.get_device_properties(device_index)
@@ -966,7 +1324,14 @@ def execute_training_job(
             "epochs_requested": epochs, "batch": batch,
             "optimizer_requested": str(over.get("optimizer", saved.get("Optimizer", "auto"))),
             "training_device": str(training_device),
-            "amp_enabled": bool(saved.get("AMP", False)),
+            "amp_enabled": effective_amp,
+            "weights_init_mode": (
+                "resume_checkpoint" if resume_dir is not None
+                else "finetune_checkpoint" if weights is not None
+                else "pretrained_backbone_transfer" if getattr(adapter, "_pretrained_backbone_path", None)
+                else "scratch_yaml"
+            ),
+            "pretrained_backbone_path": getattr(adapter, "_pretrained_backbone_path", None),
             "workers_effective": int(effective_workers),
             "workers_auto": bool(saved.get("AutoWorkers", True)),
             "workers_manual_setting": int(saved.get("Workers", 0) or 0),
@@ -982,6 +1347,16 @@ def execute_training_job(
             "incomplete_label_ignore": eff_inc,
             "incomplete_label_warmup_epochs": eff_warmup,
             "freeze_bn_stats": eff_freeze_bn,
+            "val_period": int(effective_val_period),
+            "cuda_fast_kernels": bool(eff_cuda_fast_kernels),
+            "one_cycle_lr": bool(eff_one_cycle_lr),
+            "one_cycle_pct_start": float(eff_one_cycle_pct),
+            "sequential_tech_order": str(getattr(request, "sequential_tech_order", "none") or "none"),
+            "sequential_stage_epochs": getattr(request, "sequential_stage_epochs", None),
+            "sequential_consolidation_epochs": getattr(request, "sequential_consolidation_epochs", None),
+            "sequential_stage_lr0": getattr(request, "sequential_stage_lr0", None),
+            "sequential_consolidation_lr0": getattr(request, "sequential_consolidation_lr0", None),
+            "sequential_stage_freeze": getattr(request, "sequential_stage_freeze", None),
             "replay_mix_fraction": max(0.0, min(0.30, float(getattr(request, "replay_mix_fraction", 0.0) or 0.0))),
             "thermal_aug": bool(getattr(request, "thermal_aug", False)),
             "sequential_class_finetuning": bool(getattr(request, "sequential_class_finetuning", False)),
@@ -993,7 +1368,20 @@ def execute_training_job(
             "class_map_profile": dataset_class_map.profile,
             "num_classes": len(dataset_class_map.model_by_index),
             "run_dir": str(run_dir.resolve()),
-            "install_folder": str(app_home), "status": "running",
+            "install_folder": str(app_home),
+            "app_version": str(__import__("thermoai").__version__),
+            "trained_classes": sorted({
+                int(c)
+                for src in (dataset_summary.get("sources") or [])
+                if isinstance(src, dict)
+                for key in ("classes_present_indices", "classes_present")
+                for c in (src.get(key) or [])
+                if not isinstance(c, bool) and isinstance(c, (int, float)) and int(c) >= 0
+            } | set(
+                (resolve_trained_classes_for_checkpoint(weights) or ())
+                if weights is not None else ()
+            )) or None,
+            "status": "running",
         }
         cuda_training = _is_cuda_training_device(
             training_device, bool(hardware_metadata.get("cuda_available", False))
@@ -1014,6 +1402,47 @@ def execute_training_job(
             initial_metadata["deterministic_cuda_performance_note"] = performance_note
             logging.getLogger(__name__).warning(performance_note)
         run_dir.mkdir(parents=True, exist_ok=True)
+        # HR-60-TRAIN-CFG: Write resolved_run_config.json after seed, thermal_aug, warmup_bias_lr,
+        # close_mosaic, AMP, workers, and architecture variant are finalized.
+        try:
+            from . import __version__ as _app_version
+            _write_run_metadata(
+                run_dir / "resolved_run_config.json",
+                {
+                    "version": _app_version,
+                    "app_version": _app_version,
+                    "run_name": run_name,
+                    "resumed": resume_dir is not None,
+                    "variant": variant,
+                    "device": str(training_device),
+                    "epochs": int(epochs),
+                    "batch": int(batch),
+                    "imgsz": [int(request.imgsz_h), int(request.imgsz_w)],
+                    "seed": int(configured_seed),
+                    "deterministic": bool(effective_deterministic),
+                    "deterministic_source": deterministic_source,
+                    "amp_enabled": bool(effective_amp),
+                    "workers_effective": int(effective_workers),
+                    "se_attention": bool(eff_se),
+                    "nwd_loss": bool(eff_nwd),
+                    "incomplete_label_ignore": bool(eff_inc),
+                    "incomplete_label_warmup_epochs": (None if eff_warmup is None else int(eff_warmup)),
+                    "freeze_bn_stats": bool(eff_freeze_bn),
+                    "val_period": int(effective_val_period),
+                    "cuda_fast_kernels": bool(eff_cuda_fast_kernels),
+                    "one_cycle_lr": bool(eff_one_cycle_lr),
+                    "one_cycle_pct_start": float(eff_one_cycle_pct),
+                    "sequential_tech_order": str(getattr(request, "sequential_tech_order", "none") or "none"),
+                    "sequential_stage_epochs": getattr(request, "sequential_stage_epochs", None),
+                    "sequential_consolidation_epochs": getattr(request, "sequential_consolidation_epochs", None),
+                    "sequential_stage_lr0": getattr(request, "sequential_stage_lr0", None),
+                    "sequential_consolidation_lr0": getattr(request, "sequential_consolidation_lr0", None),
+                    "sequential_stage_freeze": getattr(request, "sequential_stage_freeze", None),
+                    "overrides": dict(over),
+                },
+            )
+        except Exception as _cfg_exc:
+            logging.getLogger(__name__).warning("Could not write resolved_run_config.json: %s", _cfg_exc)
         from .training_preflight import run_production_training_preflight
         pf_rec = run_production_training_preflight(app_home=app_home, data_yaml=data_yaml, variant=variant, requested_device=str(training_device), split_strategy=split_strategy_used, technology_filter=str(getattr(request, "technology_filter", "all") or "all"), base_weights=weights)
         _write_run_metadata(run_dir / "preflight_receipt.json", pf_rec)
@@ -1091,144 +1520,317 @@ def execute_training_job(
                     "project_id": training_project["id"], "started_utc": started_utc,
                     "ended_utc": ended_utc}
 
-        try:
-            with log_path.open("a", encoding="utf-8") as log_handle, redirect_stdout(log_handle), redirect_stderr(log_handle):
-                if getattr(request, "sequential_class_finetuning", False) and resume_dir is None:
-                    from .training import discover_present_classes_in_dataset, stage_class_virtual_dataset
+        def _run_stage_with_overnight_recovery(
+            *,
+            stage_yaml: Path,
+            stage_epochs: int,
+            stage_name: str,
+            stage_dir_path: Path,
+            stage_weights: Path | None,
+            stage_overrides: dict[str, Any],
+            allow_legacy: bool,
+            stage_info_dict: dict[str, Any] | None = None,
+            rebuild_before_first: bool = True,
+        ) -> None:
+            """Execute one training stage with automatic overnight recovery from CUDA OOM and Windows DataLoader crashes."""
+            cur_batch = max(1, int(batch))
+            cur_workers = int(effective_workers)
+            cur_over = dict(stage_overrides)
+            cur_weights = stage_weights
+            max_retries = 2
 
+            for attempt in range(max_retries + 1):
+                resuming_stage = False
+                if attempt > 0:
+                    last_ckpt = stage_dir_path / "weights" / "last.pt"
+                    if last_ckpt.is_file() and last_ckpt.stat().st_size > 0:
+                        cur_weights = last_ckpt
+                        cur_over["resume"] = True
+                        resuming_stage = True
+                    else:
+                        cur_over.pop("resume", None)
+                if rebuild_before_first or attempt > 0:
+                    adapter.build_model(
+                        weights=cur_weights,
+                        allow_legacy_finetune=(allow_legacy and attempt == 0),
+                        strict_variant=bool(request.variant),
+                    )
+                try:
+                    adapter.train(
+                        stage_yaml,
+                        epochs=stage_epochs,
+                        batch=cur_batch,
+                        project=str(runs_dir),
+                        name=stage_name,
+                        exist_ok=True,
+                        **cur_over,
+                        amp=effective_amp,
+                        workers=cur_workers,
+                        cancel_file=worker_context.get("cancel_file"),
+                        pause_file=worker_context.get("pause_file"),
+                        on_pause_state=publish_training_pause_state,
+                        mirror_metrics_dir=run_dir,
+                        val_period=effective_val_period,
+                        stage_info=stage_info_dict,
+                    )
+                    return
+                except Exception as stage_exc:
+                    if attempt >= max_retries:
+                        raise
+                    if _is_recoverable_cuda_oom(stage_exc) and cur_batch > 1:
+                        next_batch = max(1, int(cur_batch * 2 // 3))
+                        if next_batch >= cur_batch:
+                            next_batch = max(1, cur_batch - 1)
+                        logging.getLogger(__name__).warning(
+                            "Overnight OOM recovery (%s): reducing batch %d -> %d and %s (attempt %d/%d).",
+                            type(stage_exc).__name__,
+                            cur_batch,
+                            next_batch,
+                            "resuming from last.pt" if (stage_dir_path / "weights" / "last.pt").is_file() else "restarting stage",
+                            attempt + 1,
+                            max_retries,
+                        )
+                        cur_batch = next_batch
+                        _release_trainer_memory(adapter)
+                        continue
+                    if _is_recoverable_worker_crash(stage_exc) and (cur_workers > 0 or str(cur_over.get("cache", "")).lower() == "ram"):
+                        logging.getLogger(__name__).warning(
+                            "Overnight worker/RAM recovery (%s): setting workers=0, cache=False and retrying (attempt %d/%d).",
+                            type(stage_exc).__name__,
+                            attempt + 1,
+                            max_retries,
+                        )
+                        cur_workers = 0
+                        if isinstance(stage_exc, MemoryError) or "paging file" in str(stage_exc).lower():
+                            cur_over["cache"] = False
+                        _release_trainer_memory(adapter)
+                        continue
+                    if resuming_stage:
+                        cur_over.pop("resume", None)
+                        _release_trainer_memory(adapter)
+                        continue
+                    raise
+
+        seq_class_enabled = bool(getattr(request, "sequential_class_finetuning", False))
+        seq_tech_order = str(getattr(request, "sequential_tech_order", "none") or "none").strip().casefold()
+        if seq_tech_order not in {"none", "poly_then_thinfilm", "thinfilm_then_poly"}:
+            seq_tech_order = "none"
+        use_sequential = (seq_class_enabled or seq_tech_order != "none") and resume_dir is None
+
+        try:
+            with prevent_windows_sleep_during_training(), log_path.open("a", encoding="utf-8") as log_handle, redirect_stdout(log_handle), redirect_stderr(log_handle):
+                if use_sequential:
+                    from .training import (
+                        discover_present_classes_in_dataset,
+                        stage_class_virtual_dataset,
+                        stage_technology_virtual_dataset,
+                    )
                     from .module_types import ALL_STAGE1_REMAPPED_SOURCE_CLASSES, MODULE_TYPE_EXCLUDED_CLASS_NAMES
-                    raw_present = discover_present_classes_in_dataset(data_yaml)
-                    t_excl = MODULE_TYPE_EXCLUDED_CLASS_NAMES.get(tech_filter, frozenset()) if tech_filter in {"crystalline_silicon", "thin_film"} else frozenset()
-                    present_classes = [
-                        c for c in raw_present
-                        if 0 <= int(c) < len(dataset_class_names)
-                        and dataset_class_names[int(c)] not in ALL_STAGE1_REMAPPED_SOURCE_CLASSES
-                        and dataset_class_names[int(c)] not in t_excl
-                    ] or raw_present
-                    if getattr(request, "focus_classes", None):
-                        from .module_types import consolidate_focus_class_indices
-                        norm_focus = consolidate_focus_class_indices(
-                            [int(c) for c in request.focus_classes],
-                            str(getattr(request, "technology_filter", "all") or "all"),
-                            consolidate=True,
-                        ) or []
-                        focus_set = {int(c) for c in norm_focus if 0 <= int(c) < len(dataset_class_names)}
-                        present_classes = [c for c in present_classes if c in focus_set]
-                    if not present_classes:
-                        raise TrainingDataError("Sequential per-class fine-tuning found no labelled classes in the training dataset.")
+
                     replay_frac = max(0.15, float(getattr(request, "focus_replay_fraction", 0.15) or 0.15))
-                    current_weights = weights
-                    total_stages = len(present_classes) + 1  # +1 for mandatory all-class consolidation pass
+                    stage_epochs = max(1, int(getattr(request, "sequential_stage_epochs", None) or epochs))
+                    raw_cons_ep = getattr(request, "sequential_consolidation_epochs", None)
+                    consolidation_epochs = (
+                        max(0, int(raw_cons_ep))
+                        if raw_cons_ep is not None
+                        else max(1, min(stage_epochs, max(1, stage_epochs // 3)))
+                    )
+                    stage_lr0_override = getattr(request, "sequential_stage_lr0", None)
+                    cons_lr0_override = getattr(request, "sequential_consolidation_lr0", None)
+                    stage_freeze_override = getattr(request, "sequential_stage_freeze", None)
+
+                    tech_sequence: list[str | None] = (
+                        ["crystalline_silicon", "thin_film"]
+                        if seq_tech_order == "poly_then_thinfilm"
+                        else (["thin_film", "crystalline_silicon"] if seq_tech_order == "thinfilm_then_poly" else [None])
+                    )
+
                     stage_cache_root = app_home / "cache" / "datasets" / f"seq_{training_job_id}"
+                    planned_stages: list[dict[str, Any]] = []
+                    if seq_class_enabled:
+                        raw_present = discover_present_classes_in_dataset(data_yaml)
+                        t_excl_global = (
+                            MODULE_TYPE_EXCLUDED_CLASS_NAMES.get(tech_filter, frozenset())
+                            if tech_filter in {"crystalline_silicon", "thin_film"}
+                            else frozenset()
+                        )
+                        present_classes = [
+                            c for c in raw_present
+                            if 0 <= int(c) < len(dataset_class_names)
+                            and dataset_class_names[int(c)] not in ALL_STAGE1_REMAPPED_SOURCE_CLASSES
+                            and dataset_class_names[int(c)] not in t_excl_global
+                        ] or raw_present
+                        if getattr(request, "focus_classes", None):
+                            from .module_types import consolidate_focus_class_indices
+                            norm_focus = consolidate_focus_class_indices(
+                                [int(c) for c in request.focus_classes],
+                                str(getattr(request, "technology_filter", "all") or "all"),
+                                consolidate=True,
+                            ) or []
+                            focus_set = {int(c) for c in norm_focus if 0 <= int(c) < len(dataset_class_names)}
+                            present_classes = [c for c in present_classes if c in focus_set]
+                        if not present_classes:
+                            raise TrainingDataError("Sequential per-class fine-tuning found no labelled classes in the training dataset.")
+                        for tech_step in tech_sequence:
+                            t_excl_step = (
+                                MODULE_TYPE_EXCLUDED_CLASS_NAMES.get(tech_step, frozenset())
+                                if tech_step in {"crystalline_silicon", "thin_film"}
+                                else frozenset()
+                            )
+                            for cls_idx in present_classes:
+                                if dataset_class_names[int(cls_idx)] in t_excl_step:
+                                    continue
+                                planned_stages.append({"tech": tech_step, "cls_idx": int(cls_idx)})
+                    else:
+                        for tech_step in tech_sequence:
+                            if tech_step is not None:
+                                planned_stages.append({"tech": tech_step, "cls_idx": None})
+
+                    materialized_stages: list[dict[str, Any]] = []
+                    for s_num, spec in enumerate(planned_stages, start=1):
+                        if spec["tech"] is not None:
+                            slug = f"stage_{s_num:02d}_{'poly' if spec['tech'] == 'crystalline_silicon' else 'thinfilm'}"
+                            if spec["cls_idx"] is not None:
+                                slug += f"_cls_{spec['cls_idx']}"
+                            s_info = stage_technology_virtual_dataset(
+                                data_yaml,
+                                spec["tech"],
+                                stage_cache_root / slug,
+                                replay_fraction=replay_frac,
+                                seed=configured_seed + s_num,
+                                class_index=spec["cls_idx"],
+                            )
+                            if s_info.get("empty"):
+                                logging.getLogger(__name__).info(
+                                    "Skipping empty sequential stage %s (0 matching training images).", slug
+                                )
+                                continue
+                            s_info["slug"] = slug
+                            materialized_stages.append(s_info)
+                        else:
+                            slug = f"stage_{s_num:02d}_cls_{spec['cls_idx']}"
+                            s_info = stage_class_virtual_dataset(
+                                data_yaml,
+                                int(spec["cls_idx"]),
+                                stage_cache_root / slug,
+                                replay_fraction=replay_frac,
+                                seed=configured_seed + s_num,
+                            )
+                            s_info["slug"] = slug
+                            materialized_stages.append(s_info)
+
+                    if not materialized_stages:
+                        raise TrainingDataError("Sequential fine-tuning found no non-empty stages in the dataset.")
+
+                    current_weights = weights
+                    total_stages = len(materialized_stages) + (1 if consolidation_epochs > 0 else 0)
                     last_stage_dir: Path | None = None
                     try:
-                        for stage_idx, cls_idx in enumerate(present_classes, start=1):
+                        for stage_idx, stage_info in enumerate(materialized_stages, start=1):
                             cancel_file_value = worker_context.get("cancel_file")
                             if cancel_file_value and Path(cancel_file_value).is_file():
                                 break
-                            stage_info = stage_class_virtual_dataset(
-                                data_yaml,
-                                cls_idx,
-                                stage_cache_root / f"stage_{stage_idx:02d}_cls_{cls_idx}",
-                                replay_fraction=replay_frac,
-                                seed=configured_seed + stage_idx,
+                            tech_prefix = f"{stage_info['target_technology_label']} · " if stage_info.get("target_technology_label") else ""
+                            cls_suffix = f" (class {stage_info['target_class_index']})" if stage_info.get("target_class_index") is not None else ""
+                            stage_label = f"{tech_prefix}{stage_info['target_class_name']}".strip()
+                            stage_msg = (
+                                f"Stage {stage_idx}/{total_stages}: {stage_label}{cls_suffix} "
+                                f"({stage_info['focus_train_count']} focus + {stage_info['replay_train_count']} replay · {stage_epochs} ep)"
                             )
-                            stage_msg = f"Stage {stage_idx}/{total_stages}: {stage_info['target_class_name']} (class {cls_idx}, {stage_info['focus_train_count']} focus + {stage_info['replay_train_count']} replay)"
-                            store.update_job(
-                                training_job_id,
-                                phase="training",
-                                message=stage_msg,
-                            )
+                            store.update_job(training_job_id, phase="training", message=stage_msg)
                             update_training_snapshot(
-                                status="running",
-                                phase="training",
-                                message=stage_msg,
-                                run_name=run_name,
-                                run_dir=str(run_dir.resolve()),
+                                status="running", phase="training", message=stage_msg,
+                                run_name=run_name, run_dir=str(run_dir.resolve()),
                             )
-                            stage_name = f"{run_name}/stage_{stage_idx:02d}_cls_{cls_idx}"
+                            stage_name = f"{run_name}/{stage_info['slug']}"
                             stage_dir = runs_dir / stage_name
                             stage_dir.mkdir(parents=True, exist_ok=True)
-                            adapter.build_model(
-                                weights=current_weights,
-                                allow_legacy_finetune=bool(saved["FineTune"]) and stage_idx == 1,
-                                strict_variant=bool(request.variant),
-                            )
-                            adapter.train(
-                                Path(stage_info["data_yaml"]),
-                                epochs=epochs,
-                                batch=batch,
-                                project=str(runs_dir),
-                                name=stage_name,
-                                exist_ok=True,
-                                **over,
-                                amp=bool(saved.get("AMP", False)),
-                                workers=effective_workers,
-                                cancel_file=worker_context.get("cancel_file"),
-                                pause_file=worker_context.get("pause_file"),
-                                on_pause_state=publish_training_pause_state,
-                                mirror_metrics_dir=run_dir,
-                                stage_info={
+                            stage_over = dict(over)
+                            if stage_lr0_override is not None:
+                                stage_over["lr0"] = float(stage_lr0_override)
+                            if stage_freeze_override is not None:
+                                stage_over["freeze"] = int(stage_freeze_override)
+
+                            _run_stage_with_overnight_recovery(
+                                stage_yaml=Path(stage_info["data_yaml"]),
+                                stage_epochs=stage_epochs,
+                                stage_name=stage_name,
+                                stage_dir_path=stage_dir,
+                                stage_weights=current_weights,
+                                stage_overrides=stage_over,
+                                allow_legacy=(bool(saved["FineTune"]) and stage_idx == 1),
+                                stage_info_dict={
                                     "index": stage_idx,
                                     "total": total_stages,
-                                    "class_index": int(cls_idx),
-                                    "label": str(stage_info["target_class_name"]),
+                                    "class_index": int(stage_info["target_class_index"]) if stage_info.get("target_class_index") is not None else -1,
+                                    "label": stage_label,
                                 },
+                                rebuild_before_first=True,
                             )
                             best_candidate = stage_dir / "weights" / "best.pt"
                             last_candidate = stage_dir / "weights" / "last.pt"
-                            if best_candidate.is_file():
+                            if best_candidate.is_file() and best_candidate.stat().st_size > 0:
                                 current_weights = best_candidate
-                            elif last_candidate.is_file():
+                            elif last_candidate.is_file() and last_candidate.stat().st_size > 0:
                                 current_weights = last_candidate
                             last_stage_dir = stage_dir
+                            if current_weights is not None and Path(current_weights).is_file():
+                                (run_dir / "weights").mkdir(parents=True, exist_ok=True)
+                                _safe_copy2_retry(Path(current_weights), run_dir / "weights" / "last.pt")
+                            _release_trainer_memory(adapter)
 
                         cancel_file_value = worker_context.get("cancel_file")
-                        if not (cancel_file_value and Path(cancel_file_value).is_file()):
-                            # Mandatory all-class consolidation pass so earlier classes stay sharp.
-                            consolidation_epochs = max(1, min(epochs, max(1, epochs // 3)))
-                            consolidation_msg = f"Stage {total_stages}/{total_stages}: All-class consolidation pass ({consolidation_epochs} epoch(s))"
-                            store.update_job(
-                                training_job_id,
-                                phase="training",
-                                message=consolidation_msg,
-                            )
+                        if consolidation_epochs > 0 and not (cancel_file_value and Path(cancel_file_value).is_file()):
+                            consolidation_msg = f"Stage {total_stages}/{total_stages}: All-class & all-tech consolidation pass ({consolidation_epochs} epoch(s))"
+                            store.update_job(training_job_id, phase="training", message=consolidation_msg)
                             update_training_snapshot(
-                                status="running",
-                                phase="training",
-                                message=consolidation_msg,
-                                run_name=run_name,
-                                run_dir=str(run_dir.resolve()),
+                                status="running", phase="training", message=consolidation_msg,
+                                run_name=run_name, run_dir=str(run_dir.resolve()),
                             )
                             final_name = f"{run_name}/stage_final_consolidation"
                             final_dir = runs_dir / final_name
                             final_dir.mkdir(parents=True, exist_ok=True)
-                            adapter.build_model(
-                                weights=current_weights,
-                                allow_legacy_finetune=False,
-                                strict_variant=bool(request.variant),
-                            )
-                            adapter.train(
-                                data_yaml,
-                                epochs=consolidation_epochs,
-                                batch=batch,
-                                project=str(runs_dir),
-                                name=final_name,
-                                exist_ok=True,
-                                **over,
-                                amp=bool(saved.get("AMP", False)),
-                                workers=effective_workers,
-                                cancel_file=worker_context.get("cancel_file"),
-                                pause_file=worker_context.get("pause_file"),
-                                on_pause_state=publish_training_pause_state,
-                                mirror_metrics_dir=run_dir,
-                                stage_info={
-                                    "index": total_stages,
-                                    "total": total_stages,
-                                    "class_index": -1,
-                                    "label": "All-class consolidation",
-                                },
-                            )
+                            cons_over = dict(over)
+                            cons_over["freeze"] = 0
+                            if cons_lr0_override is not None:
+                                cons_over["lr0"] = float(cons_lr0_override)
+                            elif stage_lr0_override is not None:
+                                cons_over["lr0"] = max(1e-5, float(stage_lr0_override) * 0.6)
+                            from dataclasses import replace as _dc_replace
+                            prev_cons_cfg = adapter.config
+                            cons_updates: dict[str, Any] = {}
+                            if bool(getattr(adapter.config, "freeze_bn_stats", False)):
+                                cons_updates["freeze_bn_stats"] = False
+                                logging.getLogger(__name__).info(
+                                    "HR-88-CONSOLIDATION-BN: Disabling freeze_bn_stats on unfrozen stage_final_consolidation "
+                                    "(freeze=0) so BatchNorm running stats adapt across all classes/technologies."
+                                )
+                            if bool(getattr(adapter.config, "incomplete_label_ignore", False)) and getattr(adapter.config, "incomplete_label_warmup_epochs", None) != 0:
+                                cons_updates["incomplete_label_warmup_epochs"] = 0
+                                logging.getLogger(__name__).info(
+                                    "HR-88-CONSOLIDATION-WARMUP: Setting incomplete_label_warmup_epochs=0 on stage_final_consolidation."
+                                )
+                            if cons_updates:
+                                adapter.config = _dc_replace(adapter.config, **cons_updates)
+                            try:
+                                _run_stage_with_overnight_recovery(
+                                    stage_yaml=data_yaml,
+                                    stage_epochs=consolidation_epochs,
+                                    stage_name=final_name,
+                                    stage_dir_path=final_dir,
+                                    stage_weights=current_weights,
+                                    stage_overrides=cons_over,
+                                    allow_legacy=False,
+                                    stage_info_dict={
+                                        "index": total_stages,
+                                        "total": total_stages,
+                                        "class_index": -1,
+                                        "label": "All-class consolidation",
+                                    },
+                                    rebuild_before_first=True,
+                                )
+                            finally:
+                                adapter.config = prev_cons_cfg
                             last_stage_dir = final_dir
 
                         if last_stage_dir is not None and (last_stage_dir / "weights").is_dir():
@@ -1236,7 +1838,7 @@ def execute_training_job(
                             for wf in ("best.pt", "last.pt"):
                                 src_w = last_stage_dir / "weights" / wf
                                 if src_w.is_file():
-                                    shutil.copy2(src_w, run_dir / "weights" / wf)
+                                    _safe_copy2_retry(src_w, run_dir / "weights" / wf)
                             for artifact_item in last_stage_dir.iterdir():
                                 if (
                                     artifact_item.is_file()
@@ -1244,35 +1846,37 @@ def execute_training_job(
                                     and artifact_item.name != "run_metadata.json"
                                     and artifact_item.suffix.lower() in {".csv", ".json", ".yaml", ".png", ".jpg"}
                                 ):
-                                    shutil.copy2(artifact_item, run_dir / artifact_item.name)
+                                    _safe_copy2_retry(artifact_item, run_dir / artifact_item.name)
                     finally:
                         shutil.rmtree(stage_cache_root, ignore_errors=True)
                 else:
-                    adapter.train(
-                        data_yaml,
-                        epochs=epochs,
-                        batch=batch,
-                        project=str(runs_dir),
-                        name=run_name,
-                        # run_name contains microseconds and run_dir is pre-created for live metadata.
-                        # exist_ok=True keeps Ultralytics writing to the exact directory polled by the API.
-                        exist_ok=True,
-                        **over,
-                        amp=bool(saved.get("AMP", False)),
-                        workers=effective_workers,
-                        cancel_file=worker_context.get("cancel_file"),
-                        pause_file=worker_context.get("pause_file"),
-                        on_pause_state=publish_training_pause_state,
-                        mirror_metrics_dir=run_dir,
+                    _run_stage_with_overnight_recovery(
+                        stage_yaml=data_yaml,
+                        stage_epochs=epochs,
+                        stage_name=run_name,
+                        stage_dir_path=run_dir,
+                        stage_weights=weights,
+                        stage_overrides=dict(over),
+                        allow_legacy=bool(saved["FineTune"]),
+                        stage_info_dict=None,
+                        rebuild_before_first=False,
                     )
+                if dataset_parent_value and data_yaml is not None and data_yaml.is_file():
+                    try:
+                        update_replay_bank(app_home / "replay_bank", data_yaml, seed=request.split_seed)
+                    except Exception:
+                        logging.exception("Could not update persistent replay bank after training for %s", training_job_id)
         finally:
             try:
                 root_logger.removeHandler(file_handler)
                 file_handler.close()
             except Exception:
-                pass
-        if log_path.is_file():
-            shutil.copy2(log_path, run_dir / "training.log")
+                logging.getLogger(__name__).debug("Non-fatal fallback at line 1339", exc_info=True)
+            try:
+                if log_path is not None and log_path.is_file() and run_dir is not None and run_dir.is_dir():
+                    shutil.copy2(log_path, run_dir / "training.log")
+            except OSError:
+                logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 1346")
         cancel_file_value = worker_context.get("cancel_file")
         cancellation_requested = bool(cancel_file_value and Path(cancel_file_value).is_file())
         if cancellation_requested:
@@ -1316,7 +1920,6 @@ def execute_training_job(
             "model_copy": model_copy,
         }
         metrics = read_run_metrics(run_dir)
-        cache_cleanup = cleanup_virtual_dataset_cache()
         run_bundle_zip: dict[str, Any] | None = None
         try:
             from .training_preflight import create_training_run_bundle_zip
@@ -1370,6 +1973,16 @@ def execute_training_job(
                                "dataset_lineage": dataset_lineage}
             store.update_job(training_job_id, status="completed", phase="completed",
                              message="Training completed.", result=training_result, connection=connection)
+        # HR-65-VAL-SPEEDUP-AND-CLEANUP: Clean virtual dataset cache + RAM/VRAM strictly AFTER all reads & DB commits!
+        cache_cleanup = cleanup_virtual_dataset_cache()
+        try:
+            import gc
+            gc.collect()
+            import torch as _t_clean
+            if _t_clean.cuda.is_available():
+                _t_clean.cuda.empty_cache()
+        except Exception:
+            logging.getLogger(__name__).debug("Training worker CUDA empty_cache skipped", exc_info=True)
         update_training_snapshot(
             status="completed", run_name=run_name, run_dir=str(run_dir.resolve()),
             ended_utc=ended_utc, metrics=metrics, cache_cleanup=cache_cleanup, error=None,

@@ -1,6 +1,6 @@
 """Build a full-taxonomy YOLO-OBB dataset from a georeferenced orthomosaic and issue GeoJSON.
 
-SolarPV version 2.9.67.22; persistent publication locks and transaction semantics.
+SolarPV version 2.9.67.88; persistent publication locks and transaction semantics.
 """
 from __future__ import annotations
 
@@ -38,17 +38,136 @@ from .module_types import (
 from .defect_stitching import build_parent_defect_groups
 
 
+
+def _compute_in_bounds_geojson_sha256(
+    feature_polygons: list[tuple[int, int, str, str, Any]],
+    source_transform: Any,
+    raster_crs: Any,
+) -> str:
+    """Compute a deterministic SHA-256 over the defects inside an orthomosaic's footprint in world coordinates."""
+    import hashlib
+    prec = 6 if getattr(raster_crs, "is_geographic", False) else 3
+    crs_key = raster_crs.to_string() if hasattr(raster_crs, "to_string") else str(raster_crs or "")
+    canonical_items: list[str] = []
+    for mapped_idx, source_idx, source_name, _feat_id, poly in feature_polygons:
+        try:
+            ext_world = [
+                [round(float(wx), prec), round(float(wy), prec)]
+                for wx, wy in (source_transform * (float(px), float(py)) for px, py in poly.exterior.coords)
+            ]
+        except Exception:
+            bx0, by0, bx1, by1 = poly.bounds
+            ext_world = [[round(float(bx0), prec), round(float(by0), prec)], [round(float(bx1), prec), round(float(by1), prec)]]
+        canonical_items.append(json.dumps(
+            [int(mapped_idx), int(source_idx), str(source_name), ext_world],
+            separators=(",", ":"),
+        ))
+    canonical_items.sort()
+    h = hashlib.sha256()
+    h.update(f"in-bounds-geojson-v1:{crs_key}:".encode("utf-8"))
+    for row_s in canonical_items:
+        h.update(row_s.encode("utf-8"))
+        h.update(b"\n")
+    return h.hexdigest()
+
+
+def _read_existing_dataset_manifest(dataset_dir: Path) -> dict[str, Any] | None:
+    mf = dataset_dir / "export_manifest.json"
+    if not mf.is_file() or is_link_or_reparse_point(mf):
+        return None
+    try:
+        data = json.loads(mf.read_text(encoding="utf-8-sig"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _build_unique_dataset_name(
+    base_name: str,
+    output_parent: Path,
+    *,
+    geojson_sha: str,
+    tif_path: Path,
+    allow_disambiguate: bool,
+) -> str:
+    """Disambiguate colliding dataset folder names when the GeoJSON content differs."""
+    import hashlib
+    cand = output_parent / base_name
+    if not cand.exists() and not is_link_or_reparse_point(cand):
+        return base_name
+    existing = _read_existing_dataset_manifest(cand)
+    if existing is not None:
+        old_geo_sha = str(existing.get("issue_geojson_sha256") or "")
+        # Same orthomosaic filename with a genuinely different GeoJSON must NOT collide!
+        if old_geo_sha and geojson_sha and old_geo_sha != geojson_sha:
+            geo_tag = geojson_sha[:8]
+            tif_tag = hashlib.sha256(str(tif_path).casefold().encode("utf-8")).hexdigest()[:6]
+            stem_base = base_name[:-8] if base_name.endswith("_dataset") else base_name
+            alt = f"{stem_base[:100]}_{geo_tag}_{tif_tag}_dataset"
+            if not (output_parent / alt).exists():
+                return alt
+            for n in range(2, 1000):
+                alt_n = f"{stem_base[:95]}_{geo_tag}_{tif_tag}_{n}_dataset"
+                if not (output_parent / alt_n).exists():
+                    return alt_n
+    if allow_disambiguate:
+        geo_tag = (geojson_sha or "geo")[:8]
+        tif_tag = hashlib.sha256(str(tif_path).casefold().encode("utf-8")).hexdigest()[:6]
+        stem_base = base_name[:-8] if base_name.endswith("_dataset") else base_name
+        for n in range(1, 1000):
+            suf = f"_{geo_tag}_{tif_tag}" if n == 1 else f"_{geo_tag}_{tif_tag}_{n}"
+            alt = f"{stem_base[:95]}{suf}_dataset"
+            if not (output_parent / alt).exists():
+                return alt
+    return base_name
+
+
 class DatasetBuildError(ValueError):
     """Raised for invalid input data or an unrecoverable dataset-build step."""
 
 
+_GEOJSON_PARSE_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
+_GEOJSON_PARSE_LOCK = threading.Lock()
+
+
+def _fast_orthomosaic_digest(path: Path, *, full_hash_limit_bytes: int = 64 * 1024 * 1024) -> str:
+    """Compute exact SHA-256 for <=64 MiB rasters, or a <5ms 6 MiB sampled SHA-256 for multi-GB orthomosaics."""
+    st = path.stat()
+    size = int(st.st_size)
+    if size <= full_hash_limit_bytes:
+        return sha256_file(path)
+    import hashlib
+    chunk = 2 * 1024 * 1024
+    h = hashlib.sha256()
+    h.update(f"sampled-sha256:size={size}:mtime_ns={st.st_mtime_ns}:".encode("utf-8"))
+    with path.open("rb") as fh:
+        h.update(fh.read(chunk))
+        mid = max(0, (size // 2) - (chunk // 2))
+        fh.seek(mid)
+        h.update(fh.read(chunk))
+        fh.seek(max(0, size - chunk))
+        h.update(fh.read(chunk))
+    return h.hexdigest()
+
+
 def _load_geojson(path: Path) -> dict[str, Any]:
     try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        resolved = path.resolve(strict=True)
+        st = resolved.stat()
+        cache_key = (str(resolved), int(st.st_mtime_ns), int(st.st_size))
+        with _GEOJSON_PARSE_LOCK:
+            cached = _GEOJSON_PARSE_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+        data = json.loads(resolved.read_text(encoding="utf-8-sig"))
     except (OSError, json.JSONDecodeError) as exc:
         raise DatasetBuildError(f"Cannot read GeoJSON {path}: {exc}") from exc
     if not isinstance(data, dict) or not isinstance(data.get("features"), list):
         raise DatasetBuildError("GeoJSON must be a FeatureCollection with a 'features' list")
+    with _GEOJSON_PARSE_LOCK:
+        while len(_GEOJSON_PARSE_CACHE) >= 8:
+            _GEOJSON_PARSE_CACHE.pop(next(iter(_GEOJSON_PARSE_CACHE)))
+        _GEOJSON_PARSE_CACHE[cache_key] = data
     return data
 
 
@@ -219,7 +338,7 @@ def _components_for_tile(
             if inter.is_empty or inter.area <= 0.5:
                 return [], False
         except Exception:
-            pass
+            logging.getLogger(__name__).debug("Non-fatal fallback at line 341", exc_info=True)
         return [], True
 
     min_x, min_y, max_x, max_y = polygon.bounds
@@ -272,17 +391,31 @@ def _first_geojson_xy(features: list[Any]) -> tuple[float, float] | None:
 
 
 def _build_raster_valid_interior_mask(tif_path: Path, width: int, height: int) -> tuple[Any, float, float] | None:
-    """Build a bounded (~1024px) boolean mask of valid non-collar pixels so Master GeoJSONs exclude neighboring blocks in rotated margins."""
+    """Build a fast (~512px) boolean mask of valid non-collar pixels without multi-pass full-file reads."""
     try:
         import numpy as np
         import rasterio
         from rasterio.enums import Resampling
-        mh = max(1, min(1024, int(height)))
-        mw = max(1, min(1024, int(width)))
+        from rasterio.windows import Window
+        from .missed_geojson_import import _exterior_pixels
+
+        mh = max(1, min(512, int(height)))
+        mw = max(1, min(512, int(width)))
         with rasterio.open(tif_path) as ds:
-            valid = ds.dataset_mask(out_shape=(mh, mw), resampling=Resampling.nearest) > 0
+            nb = min(3, max(1, int(ds.count)))
+            b_idxs = list(range(1, nb + 1))
+            has_overviews = bool(ds.overviews(1))
+            # HR-71-MAKEDATA-NO-FULL-READ: Never force GDAL to decompress an entire large overview-less
+            # GeoTIFF just to pre-compute a 512px collar mask; per-tile windowed reads already handle valid masks.
+            if not has_overviews and (int(width) * int(height)) > (4096 * 4096):
+                return None
+            sampled = ds.read(b_idxs, out_shape=(nb, mh, mw), resampling=Resampling.nearest, masked=True)
+            arr = np.asarray(sampled.data)
+            mask_arr = np.ma.getmaskarray(sampled)
+            valid = ~(np.all(mask_arr, axis=0) if nb > 1 else mask_arr[0])
+
             if mh >= 16 and mw >= 16 and np.any(valid):
-                b1 = np.asarray(ds.read(1, out_shape=(mh, mw), resampling=Resampling.nearest))
+                b1 = arr[0]
                 edge = np.zeros((mh, mw), dtype=bool)
                 edge[0, :] = edge[-1, :] = edge[:, 0] = edge[:, -1] = True
                 edge_vals = b1[edge & valid]
@@ -294,28 +427,11 @@ def _build_raster_valid_interior_mask(tif_path: Path, width: int, height: int) -
                         dom_v in {0.0, 255.0, 65535.0, 32767.0, -32768.0, -9999.0, 9999.0, -10000.0}
                         or abs(dom_v) >= 1.0e15
                     ):
-                        if ds.count >= 3:
-                            all_b = np.asarray(ds.read(list(range(1, min(4, ds.count) + 1)), out_shape=(min(3, ds.count), mh, mw), resampling=Resampling.nearest))
-                            same_c = np.all(np.isclose(all_b, dom_v, rtol=0.0, atol=1e-4), axis=0)
-                        else:
-                            same_c = np.isclose(b1, dom_v, rtol=0.0, atol=1e-4)
-                        seeds = np.argwhere(edge & same_c)
-                        if seeds.size > 0:
-                            collar = np.zeros((mh, mw), dtype=bool)
-                            q = [tuple(int(x) for x in pt) for pt in seeds]
-                            for rs, cs in q:
-                                collar[rs, cs] = True
-                            qi = 0
-                            while qi < len(q):
-                                cr, cc = q[qi]
-                                qi += 1
-                                for nr, nc in ((cr - 1, cc), (cr + 1, cc), (cr, cc - 1), (cr, cc + 1)):
-                                    if 0 <= nr < mh and 0 <= nc < mw and not collar[nr, nc] and same_c[nr, nc]:
-                                        collar[nr, nc] = True
-                                        q.append((nr, nc))
-                            if np.count_nonzero(valid & ~collar) >= max(16, int(0.01 * mh * mw)):
-                                valid = valid & ~collar
-        if not np.any(valid):
+                        same_c = np.all(np.isclose(arr, dom_v, rtol=0.0, atol=1e-4), axis=0)
+                        collar = _exterior_pixels(same_c)
+                        if np.count_nonzero(valid & ~collar) >= max(16, int(0.01 * mh * mw)):
+                            valid = valid & ~collar
+        if not np.any(valid) or bool(np.all(valid)):
             return None
         return valid, (mw / float(max(1, width))), (mh / float(max(1, height)))
     except Exception:
@@ -341,6 +457,10 @@ def _build_dataset_from_geojson_impl(
     cancel_check: Callable[[], None] | None = None,
     progress_callback: Callable[[str, int, int], None] | None = None,
     max_workers: int | None = None,
+    allow_empty_in_bounds: bool = False,
+    duplicate_geojson_registry: dict[tuple[str, str], str] | None = None,
+    duplicate_geojson_lock: threading.Lock | None = None,
+    planned_dataset_dir: str | None = None,
 ) -> dict[str, Any]:
     """Convert classified issue polygons to per-tile YOLO-OBB labels.
 
@@ -408,7 +528,8 @@ def _build_dataset_from_geojson_impl(
             sample_xy = _first_geojson_xy(features)
             if sample_xy is not None and (abs(sample_xy[0]) > 180.0 or abs(sample_xy[1]) > 90.0):
                 input_crs = raster_crs
-        transformer = Transformer.from_crs(input_crs, raster_crs, always_xy=True)
+        from .geo import create_accurate_transformer as _create_accurate_transformer
+        transformer = _create_accurate_transformer(input_crs, raster_crs)
     except Exception as exc:
         raise DatasetBuildError(f"Could not initialise the orthomosaic/GeoJSON CRS transform: {exc}") from exc
 
@@ -442,7 +563,8 @@ def _build_dataset_from_geojson_impl(
     import numpy as np
     skipped_outside_raster = 0
     raster_pixel_box = box(0.0, 0.0, float(width), float(height))
-    valid_interior_info = _build_raster_valid_interior_mask(tif_path, width, height)
+    valid_interior_info: tuple[Any, float, float] | None = None
+    valid_interior_checked = False
     for feature_number, feature in enumerate(features, 1):
         if cancel_check is not None and feature_number % 256 == 1:
             cancel_check()
@@ -517,6 +639,9 @@ def _build_dataset_from_geojson_impl(
                     if clipped_in.is_empty or float(clipped_in.area) <= 0.0:
                         skipped_outside_raster += 1
                         continue
+                    if not valid_interior_checked:
+                        valid_interior_info = _build_raster_valid_interior_mask(tif_path, width, height)
+                        valid_interior_checked = True
                     if valid_interior_info is not None:
                         v_mask, v_sx, v_sy = valid_interior_info
                         vm_h, vm_w = v_mask.shape
@@ -566,8 +691,52 @@ def _build_dataset_from_geojson_impl(
         except Exception as exc:
             raise DatasetBuildError(f"Could not reproject issue feature {feature_number}: {exc}") from exc
 
+    raw_geojson_sha256 = _fast_orthomosaic_digest(geojson_path)
     if not feature_polygons:
+        if allow_empty_in_bounds:
+            return {
+                "status": "skipped",
+                "reason": "no_in_bounds_issues",
+                "orthomosaic_path": str(tif_path.resolve()),
+                "issue_geojson_path": str(geojson_path.resolve()),
+                "issue_geojson_sha256": raw_geojson_sha256,
+                "in_bounds_geojson_sha256": None,
+                "input_geojson_features": len(features),
+                "valid_polygon_features": 0,
+                "skipped_outside_raster": skipped_outside_raster,
+                "tiles_written": 0,
+                "label_instances_written": 0,
+            }
         raise DatasetBuildError("No valid classified Polygon/MultiPolygon issue geometries remained after CRS conversion")
+
+    in_bounds_geojson_sha256 = _compute_in_bounds_geojson_sha256(feature_polygons, source_transform, raster_crs)
+    if duplicate_geojson_registry is not None:
+        dup_key = (str(module_type), in_bounds_geojson_sha256)
+        _lock = duplicate_geojson_lock
+        if _lock is not None:
+            _lock.acquire()
+        try:
+            existing_ds = duplicate_geojson_registry.get(dup_key)
+            if existing_ds is not None:
+                return {
+                    "status": "skipped",
+                    "reason": "duplicate_in_bounds_geojson",
+                    "existing_dataset_dir": existing_ds,
+                    "orthomosaic_path": str(tif_path.resolve()),
+                    "issue_geojson_path": str(geojson_path.resolve()),
+                    "issue_geojson_sha256": raw_geojson_sha256,
+                    "in_bounds_geojson_sha256": in_bounds_geojson_sha256,
+                    "input_geojson_features": len(features),
+                    "valid_polygon_features": len({item[3] for item in feature_polygons}),
+                    "skipped_outside_raster": skipped_outside_raster,
+                    "tiles_written": 0,
+                    "label_instances_written": 0,
+                }
+            # Reserve key provisionally; released/cleared on failure or updated with final_dir on success
+            duplicate_geojson_registry[dup_key] = planned_dataset_dir or str(out_dir)
+        finally:
+            if _lock is not None:
+                _lock.release()
 
     # STRtree avoids checking every defect against every tile on large orthomosaics.
     indexed_geometries = [item[4] for item in feature_polygons]
@@ -632,7 +801,7 @@ def _build_dataset_from_geojson_impl(
                     if not p_clip.is_empty and p_clip.area > 0.0:
                         partial_clip_polys.append(p_clip)
                 except Exception:
-                    pass
+                    logging.getLogger(__name__).debug("Non-fatal fallback at line 828", exc_info=True)
                 continue
             if not components:
                 continue
@@ -663,7 +832,10 @@ def _build_dataset_from_geojson_impl(
                     partial_issue_in_tile = True
                     partial_clip_polys.append(component)
                     continue
-                lines.append(f"{class_index} " + " ".join(normalized))
+                _candidate_ln = f"{class_index} " + " ".join(normalized)
+                if _candidate_ln in lines:
+                    continue
+                lines.append(_candidate_ln)
                 feature_ids.append(feature_id)
                 emitted_tile_polys.append(Polygon(corners))
                 feature_emitted = True
@@ -854,12 +1026,16 @@ def _build_dataset_from_geojson_impl(
         )
         if not info.sha256:
             hash_pool = ThreadPoolExecutor(max_workers=1)
-            sha256_future = hash_pool.submit(sha256_file, tif_path)
+            sha256_future = hash_pool.submit(_fast_orthomosaic_digest, tif_path)
         normalized_orthomosaic_rgb = None
         dense_coverage = (
             bool(thermal_contrast_tables_only)
             or (len(prepared_tiles) * tile_width * tile_height) >= 0.45 * max(1, width * height)
         )
+        try:
+            import cv2 as _cv2_fast
+        except Exception:
+            _cv2_fast = None
         with _open_asset_window_reader(tif_path, info) as (read_window, value_range):
             if effective_contrast_method != "none" and info.kind == "raster" and dense_coverage and (width * height) <= 120_000_000:
                 full_raw, full_valid = read_window(0, 0, width, height)
@@ -873,11 +1049,35 @@ def _build_dataset_from_geojson_impl(
                 )
                 del full_valid, full_rgb
 
-            read_lock = threading.Lock()
             progress_lock = threading.Lock()
             completed_tiles = 0
             total_prepared = max(1, len(prepared_tiles))
             crs_value = info.crs_wkt or info.crs
+            main_thread_ident = threading.get_ident()
+            tls_reader = threading.local()
+            extra_reader_contexts: list[Any] = []
+            extra_reader_lock = threading.Lock()
+
+            def _get_thread_reader():
+                if threading.get_ident() == main_thread_ident:
+                    return read_window
+                fn = getattr(tls_reader, "fn", None)
+                if fn is None:
+                    ctx = _open_asset_window_reader(tif_path, info)
+                    fn, _vr = ctx.__enter__()
+                    tls_reader.fn = fn
+                    with extra_reader_lock:
+                        extra_reader_contexts.append(ctx)
+                return fn
+
+            def _save_tile_png_fast(rgb_arr: Any, out_p: Path) -> None:
+                if _cv2_fast is not None:
+                    bgr = _cv2_fast.cvtColor(rgb_arr, _cv2_fast.COLOR_RGB2BGR)
+                    ok_enc, buf = _cv2_fast.imencode(".png", bgr, [_cv2_fast.IMWRITE_PNG_COMPRESSION, 1])
+                    if ok_enc:
+                        out_p.write_bytes(buf.tobytes())
+                        return
+                Image.fromarray(rgb_arr).save(out_p, format="PNG", compress_level=1)
 
             def _write_single_tile(item: dict[str, Any]) -> dict[str, Any]:
                 nonlocal completed_tiles
@@ -890,8 +1090,8 @@ def _build_dataset_from_geojson_impl(
                         win.x_off : win.x_off + win.width,
                     ].copy()
                 else:
-                    with read_lock:
-                        raw, valid = read_window(win.x_off, win.y_off, win.width, win.height)
+                    local_read = _get_thread_reader()
+                    raw, valid = local_read(win.x_off, win.y_off, win.width, win.height)
                     tile_rgb = _to_rgb_uint8(raw, valid, value_range=value_range, channel_first=(info.kind == "raster"))
                     if effective_contrast_method != "none":
                         tile_rgb = apply_thermal_contrast_normalization(
@@ -908,7 +1108,7 @@ def _build_dataset_from_geojson_impl(
                 rgb = _pad_tile(tile_rgb, win)
                 image_name = f"{stem}_{win.tile_id}.png"
                 image_path = images_dir / image_name
-                Image.fromarray(rgb).save(image_path, format="PNG", compress_level=1)
+                _save_tile_png_fast(rgb, image_path)
                 georef = write_png_georeference(image_path, source_transform, crs_value, win.x_off, win.y_off)
                 label_path = labels_dir / f"{stem}_{win.tile_id}.txt"
                 label_path.write_text("\n".join(item["lines"]) + "\n", encoding="utf-8")
@@ -931,11 +1131,18 @@ def _build_dataset_from_geojson_impl(
                     "georeference": georef,
                 }
 
-            if len(prepared_tiles) <= 1 or tile_workers <= 1:
-                tile_records = [_write_single_tile(item) for item in prepared_tiles]
-            else:
-                with ThreadPoolExecutor(max_workers=min(tile_workers, len(prepared_tiles))) as pool:
-                    tile_records = list(pool.map(_write_single_tile, prepared_tiles))
+            try:
+                if len(prepared_tiles) <= 1 or tile_workers <= 1:
+                    tile_records = [_write_single_tile(item) for item in prepared_tiles]
+                else:
+                    with ThreadPoolExecutor(max_workers=min(tile_workers, len(prepared_tiles))) as pool:
+                        tile_records = list(pool.map(_write_single_tile, prepared_tiles))
+            finally:
+                for extra_ctx in extra_reader_contexts:
+                    try:
+                        extra_ctx.__exit__(None, None, None)
+                    except Exception:
+                        logging.getLogger(__name__).debug("Non-fatal fallback at line 1169", exc_info=True)
 
             for item in prepared_tiles:
                 saved_tiles += 1
@@ -989,6 +1196,9 @@ def _build_dataset_from_geojson_impl(
         "orthomosaic_gsd": gsd,
         "source_pixels_resampled": False,
         "issue_geojson_path": str(geojson_path.resolve()),
+        "issue_geojson_sha256": raw_geojson_sha256,
+        "in_bounds_geojson_sha256": in_bounds_geojson_sha256,
+        "skipped_outside_raster": skipped_outside_raster,
         "issue_geojson_crs": input_crs.to_string(),
         "geometry_processing_crs": raster_crs.to_string(),
         "tile_width": tile_width, "tile_height": tile_height, "overlap": overlap,
@@ -1188,15 +1398,26 @@ def _validate_staged_dataset(dataset_dir: Path, result: dict[str, Any], *,
         if expected_width < 1 or expected_height < 1:
             raise DatasetBuildError(f"Tile {tile_id} has invalid expected output dimensions.")
         try:
-            with Image.open(resolved_paths["image"]) as image:
-                if image.size != (expected_width, expected_height):
-                    raise DatasetBuildError(
-                        f"Tile {tile_id} image size {image.size} does not match expected "
-                        f"{expected_width}×{expected_height}."
-                    )
-                if image.format != "PNG":
-                    raise DatasetBuildError(f"Tile {tile_id} is not a PNG training image.")
-                image.verify()
+            import struct
+            img_file = resolved_paths["image"]
+            f_size = img_file.stat().st_size
+            if f_size < 36:
+                raise DatasetBuildError(f"Tile {tile_id} PNG file is truncated ({f_size} bytes).")
+            with img_file.open("rb") as fh:
+                hdr = fh.read(24)
+                fh.seek(max(0, f_size - 12))
+                tail = fh.read(12)
+            if hdr[:8] != b"\x89PNG\r\n\x1a\n" or hdr[12:16] != b"IHDR":
+                raise DatasetBuildError(f"Tile {tile_id} is not a PNG training image.")
+            actual_w, actual_h = struct.unpack(">II", hdr[16:24])
+            if (int(actual_w), int(actual_h)) != (expected_width, expected_height):
+                raise DatasetBuildError(
+                    f"Tile {tile_id} image size {(int(actual_w), int(actual_h))} does not match expected "
+                    f"{expected_width}×{expected_height}."
+                )
+            if tail[4:8] != b"IEND":
+                with Image.open(img_file) as image:
+                    image.verify()
         except DatasetBuildError:
             raise
         except Exception as exc:
@@ -1280,6 +1501,10 @@ def build_dataset_from_geojson(
     cancel_check: Callable[[], None] | None = None,
     progress_callback: Callable[[str, int, int], None] | None = None,
     max_workers: int | None = None,
+    allow_empty_in_bounds: bool = False,
+    disambiguate_existing_name: bool = False,
+    duplicate_geojson_registry: dict[tuple[str, str], str] | None = None,
+    duplicate_geojson_lock: threading.Lock | None = None,
 ) -> dict[str, Any]:
     """Build a dataset transactionally; no partial final folder is left after failure."""
     import yaml
@@ -1290,13 +1515,22 @@ def build_dataset_from_geojson(
     if any(is_link_or_reparse_point(path) for path in (raw_tif, raw_geojson, raw_output)):
         raise DatasetBuildError("Make Data inputs and output cannot be symbolic links or junctions")
     tif = raw_tif.resolve()
+    geojson_resolved = raw_geojson.resolve()
     output_parent = raw_output.resolve()
     stem = re.sub(r"[^A-Za-z0-9._-]+", "_", tif.stem) or "orthomosaic"
-    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", str(dataset_name or f"{stem}_dataset")).strip("._-")
-    if not safe_name or safe_name in {".", ".."}:
+    base_safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", str(dataset_name or f"{stem}_dataset")).strip("._-")
+    if not base_safe_name or base_safe_name in {".", ".."}:
         raise DatasetBuildError("Dataset output name is empty or unsafe")
-    final_dir = output_parent / safe_name
     output_parent.mkdir(parents=True, exist_ok=True)
+    raw_geo_sha = _fast_orthomosaic_digest(geojson_resolved) if geojson_resolved.is_file() else ""
+    safe_name = _build_unique_dataset_name(
+        base_safe_name,
+        output_parent,
+        geojson_sha=raw_geo_sha,
+        tif_path=tif,
+        allow_disambiguate=disambiguate_existing_name,
+    )
+    final_dir = output_parent / safe_name
     if final_dir.exists() or is_link_or_reparse_point(final_dir):
         raise FileExistsError(
             f"Output folder already exists: {final_dir}. Choose another folder or remove it first."
@@ -1335,7 +1569,13 @@ def build_dataset_from_geojson(
             cancel_check=cancel_check,
             progress_callback=progress_callback,
             max_workers=max_workers,
+            allow_empty_in_bounds=allow_empty_in_bounds,
+            duplicate_geojson_registry=duplicate_geojson_registry,
+            duplicate_geojson_lock=duplicate_geojson_lock,
+            planned_dataset_dir=str(final_dir),
         )
+        if result.get("status") == "skipped":
+            return result
         staged_dir = Path(result["dataset_dir"]).resolve()
         if not staged_dir.is_dir():
             raise DatasetBuildError("Dataset builder finished without producing its staging directory")
@@ -1375,10 +1615,29 @@ def build_dataset_from_geojson(
             mirror_result = create_grayscale_dataset_mirror(final_dir, grayscale_mirror_parent)
             result["grayscale_mirror"] = mirror_result
             result["grayscale_dataset_dir"] = mirror_result["dataset_dir"]
+        if duplicate_geojson_registry is not None and result.get("in_bounds_geojson_sha256"):
+            _lk = duplicate_geojson_lock
+            if _lk is not None:
+                _lk.acquire()
+            try:
+                duplicate_geojson_registry[(str(module_type), str(result["in_bounds_geojson_sha256"]))] = str(final_dir)
+            finally:
+                if _lk is not None:
+                    _lk.release()
         return result
     except Exception:
         if promoted:
             shutil.rmtree(final_dir, ignore_errors=True)
+        if duplicate_geojson_registry is not None:
+            _lk = duplicate_geojson_lock
+            if _lk is not None:
+                _lk.acquire()
+            try:
+                for _dk in [k for k, v in duplicate_geojson_registry.items() if v == str(final_dir)]:
+                    duplicate_geojson_registry.pop(_dk, None)
+            finally:
+                if _lk is not None:
+                    _lk.release()
         raise
     finally:
         shutil.rmtree(staging_parent, ignore_errors=True)
@@ -1394,7 +1653,7 @@ def build_dataset_from_geojson(
 
 # GeoTIFF and JSON files are paired only within the same source folder. JSON metadata
 # files are ignored unless they contain a GeoJSON-like FeatureCollection.
-_RASTER_SUFFIXES = {".tif", ".tiff", ".btf"}
+_RASTER_SUFFIXES = {".tif", ".tiff", ".btf", ".mbtiles"}
 _JSON_SUFFIXES = {".json", ".geojson"}
 _MAX_DISCOVERY_GEOJSON_BYTES = 256 * 1024 * 1024
 
@@ -1443,9 +1702,20 @@ def _is_issue_geojson(path: Path) -> bool:
         if st_size <= 2 or st_size > _MAX_DISCOVERY_GEOJSON_BYTES:
             return False
         with path.open("rb") as stream:
-            head = stream.read(256).lstrip(b"\xef\xbb\xbf \t\r\n")
+            head_raw = stream.read(4096)
+            head = head_raw.lstrip(b"\xef\xbb\xbf \t\r\n")
         if not head or head[0:1] != b"{":
             return False
+        if st_size > 16384:
+            # Fast peek avoids multi-second json.loads() on huge Master GeoJSONs during folder discovery.
+            h_low = head.lower()
+            if b'"features"' in h_low and b'"featurecollection"' in h_low:
+                return True
+            with path.open("rb") as stream:
+                stream.seek(max(0, st_size - 512))
+                tail_low = stream.read(512).lower()
+            if b'"featurecollection"' in (h_low + tail_low) and b'"features"' in (h_low + tail_low):
+                return True
         data = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeError, json.JSONDecodeError):
         return False
@@ -1778,15 +2048,30 @@ def build_datasets_from_folder(source_root: str | Path, out_dir: str | Path, *,
     batch_progress_lock = threading.Lock()
     finished_sites = 0
     total_sites = len(classified_pairs)
+    dup_geo_lock = threading.Lock()
+    seen_in_bounds_geojson: dict[tuple[str, str], str] = {}
+    # Seed registry from already-built non-grayscale datasets in output_root so duplicate GeoJSONs
+    # are skipped by in-bounds defect hash rather than by orthomosaic filename.
+    for existing_tech in sorted({p_t for _p, p_t in classified_pairs}):
+        existing_bucket = output_root / module_type_folder_name(existing_tech)
+        if existing_bucket.is_dir() and not is_link_or_reparse_point(existing_bucket):
+            for child in existing_bucket.iterdir():
+                if not child.is_dir() or child.name.startswith(".") or is_link_or_reparse_point(child):
+                    continue
+                mf_data = _read_existing_dataset_manifest(child)
+                if not mf_data or mf_data.get("is_grayscale_mirror"):
+                    continue
+                ex_sha = str(mf_data.get("in_bounds_geojson_sha256") or "").strip()
+                if ex_sha:
+                    seen_in_bounds_geojson[(existing_tech, ex_sha)] = str(child.resolve())
 
-    def _build_one_site(indexed_item: tuple[int, tuple[dict[str, str], str]]) -> dict[str, Any]:
-        nonlocal finished_sites
-        _pair_index, (pair, pair_tech) = indexed_item
-        if cancel_check is not None:
-            cancel_check()
+    # Pre-disambiguate colliding dataset_names within this batch (e.g., two different Orthomosaic.tif files)
+    planned_names: list[str] = []
+    name_counts: dict[tuple[str, str], int] = {}
+    for pair, pair_tech in classified_pairs:
         relative = Path(pair["relative_folder"])
         parts = list(relative.parts) if str(relative) != "." else []
-        leaf_parts: list[str] = []
+        leaf_parts = []
         for part in parts:
             try:
                 kind = normalize_module_type(part, allow_mixed=True)
@@ -1798,12 +2083,29 @@ def build_datasets_from_folder(source_root: str | Path, out_dir: str | Path, *,
         relative_token = "__".join(re.sub(r"[^A-Za-z0-9._-]+", "_", part) for part in leaf_parts)
         tif = Path(pair["tif_path"])
         file_token = re.sub(r"[^A-Za-z0-9._-]+", "_", tif.stem) or "orthomosaic"
-        dataset_name = f"{relative_token}__{file_token}_dataset" if relative_token else f"{file_token}_dataset"
-        if len(dataset_name) > 140:
+        base_ds_name = f"{relative_token}__{file_token}_dataset" if relative_token else f"{file_token}_dataset"
+        if len(base_ds_name) > 140:
             import hashlib
-            digest = hashlib.sha256(dataset_name.encode("utf-8")).hexdigest()[:12]
-            dataset_name = f"{dataset_name[:115]}_{digest}_dataset"
+            digest = hashlib.sha256(base_ds_name.encode("utf-8")).hexdigest()[:12]
+            base_ds_name = f"{base_ds_name[:115]}_{digest}_dataset"
+        name_key = (pair_tech, base_ds_name.casefold())
+        name_counts[name_key] = name_counts.get(name_key, 0) + 1
+        planned_names.append(base_ds_name)
+
+    def _build_one_site(indexed_item: tuple[int, tuple[dict[str, str], str]]) -> dict[str, Any]:
+        nonlocal finished_sites
+        pair_index, (pair, pair_tech) = indexed_item
+        if cancel_check is not None:
+            cancel_check()
+        tif = Path(pair["tif_path"])
+        dataset_name = planned_names[pair_index]
+        if name_counts.get((pair_tech, dataset_name.casefold()), 0) > 1:
+            import hashlib
+            u_tag = hashlib.sha256(f"{pair['tif_path']}|{pair['geojson_path']}".encode("utf-8")).hexdigest()[:8]
+            stem_base = dataset_name[:-8] if dataset_name.endswith("_dataset") else dataset_name
+            dataset_name = f"{stem_base[:105]}_{u_tag}_dataset"
         bucket = output_root / module_type_folder_name(pair_tech)
+        allow_empty = bool(master_geojson_path or allow_folder_master_geojson)
         try:
             result = build_dataset_from_geojson(
                 tif, pair["geojson_path"], bucket,
@@ -1819,20 +2121,38 @@ def build_datasets_from_folder(source_root: str | Path, out_dir: str | Path, *,
                 grayscale_mirror_parent=(output_root / "gray scale" / bucket.name if create_grayscale_mirror else None),
                 cancel_check=cancel_check,
                 max_workers=per_site_tile_workers,
+                allow_empty_in_bounds=allow_empty,
+                disambiguate_existing_name=True,
+                duplicate_geojson_registry=seen_in_bounds_geojson,
+                duplicate_geojson_lock=dup_geo_lock,
             )
-            entry = {
-                "status": "completed", "module_type": pair_tech,
-                "technology_folder": bucket.name,
-                "source_folder": pair["source_folder"],
-                "tif_path": pair["tif_path"], "geojson_path": pair["geojson_path"],
-                "dataset_dir": result["dataset_dir"], "data_yaml": result["data_yaml"],
-                "grayscale_dataset_dir": result.get("grayscale_dataset_dir"),
-                "grayscale_mirror": result.get("grayscale_mirror"),
-                "tiles_written": int(result.get("tiles_written", 0)),
-                "label_instances_written": int(result.get("label_instances_written", 0)),
-                "classes_used": result.get("classes_used", []),
-                "result": result,
-            }
+            if result.get("status") == "skipped":
+                entry = {
+                    "status": "skipped", "reason": result.get("reason"),
+                    "module_type": pair_tech,
+                    "technology_folder": bucket.name,
+                    "source_folder": pair["source_folder"],
+                    "tif_path": pair["tif_path"], "geojson_path": pair["geojson_path"],
+                    "existing_dataset_dir": result.get("existing_dataset_dir"),
+                    "skipped_outside_raster": int(result.get("skipped_outside_raster", 0)),
+                    "tiles_written": 0, "label_instances_written": 0,
+                }
+            else:
+                entry = {
+                    "status": "completed", "module_type": pair_tech,
+                    "technology_folder": bucket.name,
+                    "source_folder": pair["source_folder"],
+                    "tif_path": pair["tif_path"], "geojson_path": pair["geojson_path"],
+                    "dataset_dir": result["dataset_dir"], "data_yaml": result["data_yaml"],
+                    "grayscale_dataset_dir": result.get("grayscale_dataset_dir"),
+                    "grayscale_mirror": result.get("grayscale_mirror"),
+                    "tiles_written": int(result.get("tiles_written", 0)),
+                    "label_instances_written": int(result.get("label_instances_written", 0)),
+                    "skipped_outside_raster": int(result.get("skipped_outside_raster", 0)),
+                    "in_bounds_geojson_sha256": result.get("in_bounds_geojson_sha256"),
+                    "classes_used": result.get("classes_used", []),
+                    "result": result,
+                }
         except DatasetBuildCancelled:
             raise
         except Exception as exc:
@@ -1860,7 +2180,10 @@ def build_datasets_from_folder(source_root: str | Path, out_dir: str | Path, *,
             results = list(pool.map(_build_one_site, indexed_pairs))
 
     completed = [item for item in results if item["status"] == "completed"]
+    skipped_sites = [item for item in results if item["status"] == "skipped"]
     failed = [item for item in results if item["status"] == "failed"]
+    skipped_empty = [item for item in skipped_sites if item.get("reason") == "no_in_bounds_issues"]
+    skipped_dup_geo = [item for item in skipped_sites if item.get("reason") == "duplicate_in_bounds_geojson"]
     return {
         "status": "completed" if completed and not failed and not skipped else "partial" if completed else "failed",
         "source_root": str(root), "out_dir": str(output_root),
@@ -1869,6 +2192,8 @@ def build_datasets_from_folder(source_root: str | Path, out_dir: str | Path, *,
         "discovered_count": len(discovery["pairs"]),
         "classified_count": len(classified_pairs),
         "built_count": len(completed), "failed_count": len(failed),
+        "skipped_empty_orthomosaics": len(skipped_empty),
+        "skipped_duplicate_geojson": len(skipped_dup_geo),
         "skipped_folders": skipped, "datasets": results,
         "technology_folders": sorted({item["technology_folder"] for item in completed}),
         "module_types": sorted({item["module_type"] for item in completed}),

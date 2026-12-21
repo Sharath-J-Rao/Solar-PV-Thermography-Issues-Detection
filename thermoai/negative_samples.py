@@ -1,5 +1,6 @@
 """Persistent registry for background-only images shared by all training runs."""
 from __future__ import annotations
+import logging
 
 import hashlib
 import json
@@ -15,7 +16,7 @@ from typing import Any
 
 from .training import IMAGE_EXTENSIONS, EXCLUDED_DIRS
 
-NEGATIVE_SOURCE_EXTENSIONS = IMAGE_EXTENSIONS | {".btf"}
+NEGATIVE_SOURCE_EXTENSIONS = IMAGE_EXTENSIONS | {".btf", ".mbtiles"}
 
 NEGATIVE_COUNT_CACHE_TTL = timedelta(minutes=10)
 
@@ -112,7 +113,7 @@ def preview_negative_source(path_value: str) -> dict[str, Any]:
     source = Path(path_value).expanduser().resolve(strict=True)
     if not source.is_file() or source.suffix.lower() not in NEGATIVE_SOURCE_EXTENSIONS:
         raise ValueError(f"Unsupported or missing image: {source}")
-    if source.suffix.lower() in {".tif", ".tiff", ".btf"}:
+    if source.suffix.lower() in {".tif", ".tiff", ".btf", ".mbtiles"}:
         try:
             import math
             data_uri, width, height, is_georeferenced, geo_ref = _raster_preview(source)
@@ -121,7 +122,7 @@ def preview_negative_source(path_value: str) -> dict[str, Any]:
                     "is_orthomosaic": is_georeferenced, "preview_kind": "raster",
                     "geo_ref": geo_ref, "max_zoom": max_zoom, "tile_size": 256}
         except ImportError:
-            pass
+            logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 124")
     try:
         from PIL import Image
     except ImportError as exc:
@@ -163,7 +164,7 @@ def render_negative_raster_tile(path_value: str, z: int, x: int, y: int, *, allo
         source = resolve_within_root(boundary, raw_src, label="Negative-sample raster", must_exist=True)
     else:
         source = raw_src.resolve(strict=True)
-    if not is_regular_nonsymlink_file(source) or source.suffix.lower() not in {".tif", ".tiff", ".btf"}:
+    if not is_regular_nonsymlink_file(source) or source.suffix.lower() not in {".tif", ".tiff", ".btf", ".mbtiles"}:
         raise ValueError(f"Unsupported raster for tiled preview: {source}")
     if not 0 <= z <= 24:
         raise ValueError("Tile zoom is outside the supported range.")
@@ -258,7 +259,7 @@ class NegativeSampleStore:
             try:
                 temporary.unlink(missing_ok=True)
             except OSError:
-                pass
+                logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 261")
 
     def list_sources(self, *, refresh_counts: bool = False) -> list[dict[str, Any]]:
         """Return registered sources using manifest-cached counts for ordinary settings reads.
@@ -278,7 +279,7 @@ class NegativeSampleStore:
                 if cached_at.tzinfo is None:
                     cached_at = cached_at.replace(tzinfo=timezone.utc)
             except (TypeError, ValueError):
-                pass
+                logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 281")
             cached_count = item.get("image_count")
             fresh = (
                 not refresh_counts and isinstance(cached_count, int) and cached_count >= 0
@@ -299,7 +300,15 @@ class NegativeSampleStore:
             self._write(sources)
         return result
 
-    def add_folder(self, folder_value: str, category: str) -> dict[str, Any]:
+    def add_folder(
+        self,
+        folder_value: str,
+        category: str,
+        *,
+        hard_negative: bool = False,
+        negative_weight: float | None = None,
+        negative_class_indices: list[int] | None = None,
+    ) -> dict[str, Any]:
         if category not in NEGATIVE_CATEGORIES:
             raise ValueError(f"Unsupported negative-sample category: {category}")
         folder = Path(folder_value).expanduser().resolve()
@@ -311,6 +320,11 @@ class NegativeSampleStore:
         image_count = sum(1 for _ in _iter_images(folder))
         if image_count == 0:
             raise ValueError(f"No supported images were found in: {folder}")
+        clean_cls_indices: list[int] | None = None
+        if negative_class_indices is not None:
+            clean_cls_indices = sorted({int(c) for c in negative_class_indices if not isinstance(c, bool) and int(c) >= 0})
+            if not clean_cls_indices:
+                clean_cls_indices = None
         normalized = str(folder).casefold()
         sources = self._read()
         for item in sources:
@@ -319,18 +333,35 @@ class NegativeSampleStore:
                 item["id"] = hashlib.sha256((normalized + "|" + category).encode("utf-8")).hexdigest()[:16]
                 item["image_count"] = image_count
                 item["count_scanned_utc"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                if hard_negative:
+                    item["hard_negative"] = True
+                if negative_weight is not None:
+                    item["negative_weight"] = float(negative_weight)
+                if clean_cls_indices is not None:
+                    item["negative_class_indices"] = clean_cls_indices
                 self._write(sources)
                 return {"id": item["id"], "path": str(folder), "category": category,
                         "category_label": NEGATIVE_CATEGORIES[category], "image_count": image_count,
+                        "negative_class_indices": clean_cls_indices,
                         "already_registered": True}
         source_id = hashlib.sha256((normalized + "|" + category).encode("utf-8")).hexdigest()[:16]
         scanned_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        sources.append({"id": source_id, "path": str(folder), "category": category,
-                        "added_utc": scanned_at, "image_count": image_count,
-                        "count_scanned_utc": scanned_at})
+        entry: dict[str, Any] = {
+            "id": source_id, "path": str(folder), "category": category,
+            "added_utc": scanned_at, "image_count": image_count,
+            "count_scanned_utc": scanned_at,
+        }
+        if hard_negative:
+            entry["hard_negative"] = True
+        if negative_weight is not None:
+            entry["negative_weight"] = float(negative_weight)
+        if clean_cls_indices is not None:
+            entry["negative_class_indices"] = clean_cls_indices
+        sources.append(entry)
         self._write(sources)
         return {"id": source_id, "path": str(folder), "category": category,
                 "category_label": NEGATIVE_CATEGORIES[category], "image_count": image_count,
+                "negative_class_indices": clean_cls_indices,
                 "already_registered": False}
 
     def clip_region(
@@ -355,7 +386,7 @@ class NegativeSampleStore:
         saved: list[dict[str, Any]] = []
         georeferenced = False
 
-        if source.suffix.lower() in {".tif", ".tiff", ".btf"}:
+        if source.suffix.lower() in {".tif", ".tiff", ".btf", ".mbtiles"}:
             # Raster negatives must use the same global display normalization as
             # positive PNG tiles; raw uint16/float32 TIFFs create a training shortcut.
             from PIL import Image
@@ -421,7 +452,7 @@ class NegativeSampleStore:
             "tiled": len(saved) > 1 or bool(tile_orthomosaic or georeferenced),
             "tile_size": {"width": tile_width, "height": tile_height}, "overlap": float(overlap),
             "georeferenced_source": georeferenced, "saved_images": saved,
-            "source_normalization": "shared_asset_percentile_rgb_uint8" if source.suffix.lower() in {".tif", ".tiff", ".btf"} else "decoded_rgb_png",
+            "source_normalization": "shared_asset_percentile_rgb_uint8" if source.suffix.lower() in {".tif", ".tiff", ".btf", ".mbtiles"} else "decoded_rgb_png",
             "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
         manifest_path = self.path.parent / "clipped_samples.json"
@@ -434,7 +465,7 @@ class NegativeSampleStore:
             os.replace(temporary, manifest_path)
         except (OSError, json.JSONDecodeError, TypeError):
             # The images and registry are authoritative; metadata is supplementary.
-            pass
+            logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 437")
         return {"clip_id": clip_id, "source_image": str(source), "category": category,
                 "saved_count": len(saved), "saved_images": saved, "output_folder": str(output_dir),
                 "registered_source": registration, "tiled": record["tiled"],
@@ -449,9 +480,9 @@ class NegativeSampleStore:
         self._write(retained)
         return True
 
-    def collect_images(self) -> list[dict[str, str]]:
-        """Return a deduplicated list of source image paths and their background category."""
-        output: list[dict[str, str]] = []
+    def collect_images(self) -> list[dict[str, Any]]:
+        """Return a deduplicated list of source image paths and their background category / class-scoped mask."""
+        output: list[dict[str, Any]] = []
         seen: set[str] = set()
         for item in self._read():
             folder = Path(str(item.get("path", ""))).expanduser()
@@ -459,14 +490,25 @@ class NegativeSampleStore:
                 raise ValueError(f"Registered negative-sample folder is missing: {folder}")
             category = str(item.get("category", "other"))
             is_hard = bool(item.get("hard_negative")) or ("hard_negatives" in {p.casefold() for p in folder.parts})
+            raw_cls_idx = item.get("negative_class_indices")
+            cls_idx_list = (
+                sorted({int(c) for c in raw_cls_idx if not isinstance(c, bool) and int(c) >= 0})
+                if isinstance(raw_cls_idx, list) and raw_cls_idx
+                else None
+            )
+            neg_w = item.get("negative_weight")
             for image_path in _iter_images(folder):
                 key = str(image_path).casefold()
                 if key in seen:
                     continue
                 seen.add(key)
-                rec_out: dict[str, str] = {"path": str(image_path), "category": category, "source": str(folder)}
+                rec_out: dict[str, Any] = {"path": str(image_path), "category": category, "source": str(folder)}
                 if is_hard:
                     rec_out["hard_negative"] = "1"
+                if cls_idx_list:
+                    rec_out["negative_class_indices"] = cls_idx_list
+                if neg_w is not None:
+                    rec_out["negative_weight"] = float(neg_w)
                 output.append(rec_out)
         return output
 
@@ -521,7 +563,7 @@ def export_excluded_detection_crops(
             source_crs = None
             source_transform = None
             crop_window_px = None
-            if asset.suffix.lower() in {".tif", ".tiff", ".btf"}:
+            if asset.suffix.lower() in {".tif", ".tiff", ".btf", ".mbtiles"}:
                 from PIL import Image
                 if coordinate_space not in {"georeferenced", "image_pixels"}:
                     raise ValueError("Unsupported coordinate space; refusing to guess crop coordinates")
@@ -598,7 +640,7 @@ def export_excluded_detection_crops(
                 "review_status": record.get("review_status"), "notes": record.get("notes", ""),
                 "coordinate_space": coordinate_space, "crop_window_px": crop_window_px,
                 "source_crs": source_crs, "source_transform": source_transform,
-                "normalization": "shared_asset_percentile_rgb_uint8" if source_crs is not None or asset.suffix.lower() in {".tif", ".tiff", ".btf"} else "decoded_rgb_png",
+                "normalization": "shared_asset_percentile_rgb_uint8" if source_crs is not None or asset.suffix.lower() in {".tif", ".tiff", ".btf", ".mbtiles"} else "decoded_rgb_png",
             })
         except Exception as exc:
             skipped.append({"detection_id": detection_id, "reason": f"{type(exc).__name__}: {exc}"})
@@ -896,4 +938,182 @@ def import_negative_samples_from_geojson(
         "output_folder": str(out_dir),
         "registered_source": reg,
         "sources": neg_store.list_sources(refresh_counts=True),
+    }
+
+
+def export_class_only_negative_tiles(
+    *,
+    store: Any,
+    app_home: str | Path,
+    job_id: str,
+    class_indices: list[int],
+    asset_path: str | Path | None = None,
+    max_tiles: int = 32,
+    negative_weight: float = 2.0,
+    retire_from_review: bool = True,
+    tile_size: int = 1024,
+) -> dict[str, Any]:
+    """Export 1024x1024 tiles where selected false classes fired into a class-scoped 2.0x negative pool.
+
+    Only the selected `class_indices` are activated as absent (with `negative_weight` BCE penalty) in
+    `supervision_manifest.json`; all other defect classes inside the same tiles are masked as unknown
+    so genuine defects (e.g. Hotspots, Module Hot, String Hot) are never penalized.
+    """
+    import re
+    from .annotation import _render_tile_png_with_reader
+    from .config import load_class_map
+    from .ingest import inspect_asset
+    from .inference import _open_asset_window_reader
+    from .tiling import make_tile_windows
+
+    cmap = load_class_map()
+    valid_indices = sorted({
+        int(c) for c in (class_indices or [])
+        if not isinstance(c, bool) and int(c) in cmap.model_by_index
+    })
+    if not valid_indices:
+        raise ValueError("Select at least one valid class index to send as class-only 2.0x negative feedback.")
+
+    job = store.get_job_summary(job_id)
+    if job is None or job.get("kind") != "inference" or not job.get("run_id"):
+        raise ValueError("Class-only 2.0x negative feedback requires an inference job.")
+    run_id = str(job["run_id"])
+    req_doc = job.get("request") if isinstance(job.get("request"), dict) else {}
+    res_doc = job.get("result") if isinstance(job.get("result"), dict) else {}
+
+    resolved_asset_str = str(asset_path or "").strip()
+    if not resolved_asset_str:
+        assets_list = res_doc.get("assets") or []
+        if assets_list and isinstance(assets_list[0], dict):
+            resolved_asset_str = str(assets_list[0].get("asset_path") or assets_list[0].get("path") or "").strip()
+    if not resolved_asset_str:
+        resolved_asset_str = str(req_doc.get("asset_path") or "").strip()
+    if not resolved_asset_str:
+        raise ValueError("Could not resolve source orthomosaic/image path for this run.")
+
+    source = Path(resolved_asset_str).expanduser().resolve(strict=True)
+    info = inspect_asset(str(source), calculate_hash=False)
+    W, H = int(info.width), int(info.height)
+
+    valid_set = set(valid_indices)
+    norm_src_cf = str(source).replace("\\", "/").casefold()
+    raw_run_rows = store.list_detections(
+        run_id, limit=-1, include_retired=False, include_excluded=True
+    )
+    all_rows = [
+        r for r in raw_run_rows
+        if not r.get("asset_path")
+        or str(Path(str(r["asset_path"])).expanduser().resolve(strict=False)).replace("\\", "/").casefold() == norm_src_cf
+    ]
+    matching_rows: list[dict[str, Any]] = []
+    matching_ids: list[str] = []
+    for row in all_rows:
+        c_idx = int(row.get("model_index", row.get("class_index", -1)))
+        if c_idx in valid_set:
+            matching_rows.append(row)
+            rid = str(row.get("id") or "").strip()
+            if rid:
+                matching_ids.append(rid)
+
+    if not matching_rows:
+        raise ValueError("No active detections on this run match the selected false classes.")
+
+    tw = min(int(tile_size), max(64, W))
+    th = min(int(tile_size), max(64, H))
+    windows = make_tile_windows(W, H, overlap_fraction=0.10, tile_width=tw, tile_height=th)
+
+    tile_hits: dict[int, int] = {}
+    for row in matching_rows:
+        pts = ((row.get("geometry") or {}).get("polygon") if isinstance(row.get("geometry"), dict) else None) or row.get("polygon") or []
+        if not isinstance(pts, list) or len(pts) < 3:
+            continue
+        try:
+            cx = sum(float(p[0]) for p in pts) / len(pts)
+            cy = sum(float(p[1]) for p in pts) / len(pts)
+        except (TypeError, ValueError, IndexError):
+            continue
+        for w_idx, win in enumerate(windows):
+            if win.x_off <= cx <= (win.x_off + win.width) and win.y_off <= cy <= (win.y_off + win.height):
+                tile_hits[w_idx] = tile_hits.get(w_idx, 0) + 1
+                break
+
+    cap_tiles = max(1, min(128, int(max_tiles or 32)))
+    ranked_tile_indices = [idx for idx, _ in sorted(tile_hits.items(), key=lambda kv: (-kv[1], kv[0]))[:cap_tiles]]
+    if not ranked_tile_indices:
+        ranked_tile_indices = [0]
+
+    cls_sig = "_".join(str(c) for c in valid_indices)
+    cls_hash = hashlib.sha256(f"{source.resolve()}|{cls_sig}".encode("utf-8")).hexdigest()[:10]
+    safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", source.stem)[:24] or "site"
+    home = Path(app_home).expanduser().resolve()
+    out_parent = home / "negative_samples" / "class_only_2x" / f"{safe_stem}_{cls_hash}"
+    out_images = out_parent / "images"
+    out_images.mkdir(parents=True, exist_ok=True)
+
+    exported_files: list[str] = []
+    with _open_asset_window_reader(source, info) as (read_window, value_range):
+        for rank_i, w_idx in enumerate(ranked_tile_indices):
+            win = windows[w_idx]
+            png_bytes = _render_tile_png_with_reader(info, win, read_window, value_range)
+            if not png_bytes:
+                continue
+            out_png = out_images / f"clsneg2x_{rank_i:03d}_{win.tile_id}.png"
+            out_png.write_bytes(png_bytes)
+            exported_files.append(str(out_png.resolve()))
+
+    if not exported_files:
+        raise ValueError("Could not render any valid tiles for the selected false classes.")
+
+    class_names = [
+        str(cmap.model_by_index[c].get("display_name") or cmap.model_by_index[c].get("name"))
+        for c in valid_indices
+    ]
+    eff_weight = max(1.0, min(10.0, float(negative_weight or 2.0)))
+    manifest_doc = {
+        "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "purpose": "class_only_2x_negative_feedback",
+        "job_id": str(job_id),
+        "run_id": run_id,
+        "asset_path": str(source),
+        "negative_class_indices": valid_indices,
+        "negative_class_names": class_names,
+        "negative_weight": eff_weight,
+        "tile_count": len(exported_files),
+        "false_box_count": len(matching_rows),
+        "images": exported_files,
+    }
+    (out_parent / "class_only_negative_manifest.json").write_text(
+        json.dumps(manifest_doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+
+    neg_store = NegativeSampleStore(home / "negative_samples" / "sources.json")
+    reg_info = neg_store.add_folder(
+        str(out_images),
+        "other",
+        hard_negative=True,
+        negative_weight=eff_weight,
+        negative_class_indices=valid_indices,
+    )
+
+    retired_count = 0
+    if retire_from_review and matching_ids:
+        if hasattr(store, "retire_detections_bulk"):
+            retired_count = int(store.retire_detections_bulk(job_id, matching_ids))
+        else:
+            for mid in matching_ids:
+                store.retire_detection(job_id, mid)
+                retired_count += 1
+
+    return {
+        "status": "exported",
+        "job_id": str(job_id),
+        "run_id": run_id,
+        "class_indices": valid_indices,
+        "class_names": class_names,
+        "negative_weight": eff_weight,
+        "tiles_exported": len(exported_files),
+        "false_box_count": len(matching_rows),
+        "retired_count": retired_count,
+        "folder": str(out_images),
+        "source_id": reg_info.get("id"),
     }

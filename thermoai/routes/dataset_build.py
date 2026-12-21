@@ -20,11 +20,8 @@ def build_router(service: DatasetJobService | None = None) -> APIRouter:
     def make_dataset(request: MakeDatasetRequest) -> dict[str, Any]:
         from ..dataset_builder import build_dataset_from_geojson
 
-        if service is not None and service.store.get_latest_active_job_status("training") is not None:
-            raise HTTPException(
-                status_code=409,
-                detail="Make Data cannot run while a training job is active; parallel Make Data is permitted during inference only.",
-            )
+        # Make Data is CPU/disk-only and stages outputs atomically in .building directories,
+        # so it is permitted alongside active training and inference runs.
         try:
             if service is not None:
                 service._validate_paths(request.model_dump(), folder=False)
@@ -59,11 +56,7 @@ def build_router(service: DatasetJobService | None = None) -> APIRouter:
         """Build one independently validated training dataset per paired subfolder."""
         from ..dataset_builder import build_datasets_from_folder
 
-        if service is not None and service.store.get_latest_active_job_status("training") is not None:
-            raise HTTPException(
-                status_code=409,
-                detail="Make Data cannot run while a training job is active; parallel Make Data is permitted during inference only.",
-            )
+        # Folder Make Data runs safely in parallel with active training or inference.
         try:
             if service is not None:
                 service._validate_paths(request.model_dump(), folder=True)
@@ -183,8 +176,17 @@ def build_router(service: DatasetJobService | None = None) -> APIRouter:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
+    import time as _ds_time
     _ds_zip_lock = threading.Lock()
     _ds_zip_tasks: dict[str, dict[str, Any]] = {}
+
+    def _sweep_expired_ds_zips(now_mono: float) -> None:
+        for _tid, _trec in list(_ds_zip_tasks.items()):
+            if now_mono - float(_trec.get("created_mono", now_mono)) > 3600.0 and _trec.get("status") != "running":
+                _ds_zip_tasks.pop(_tid, None)
+                _tdir = _trec.get("tmp_dir")
+                if _tdir:
+                    shutil.rmtree(str(_tdir), ignore_errors=True)
 
     @router.post("/api/v1/dataset/export-zip/start", status_code=202)
     def start_async_dataset_zip_export(payload: dict[str, Any]) -> dict[str, Any]:
@@ -216,9 +218,11 @@ def build_router(service: DatasetJobService | None = None) -> APIRouter:
             "zip_path": None,
             "file_name": f"{cand.name}.zip",
             "tmp_dir": str(tmp_dir),
+            "created_mono": _ds_time.monotonic(),
             "error": None,
         }
         with _ds_zip_lock:
+            _sweep_expired_ds_zips(_ds_time.monotonic())
             _ds_zip_tasks[task_id] = rec
 
         def _bg_zip() -> None:
@@ -232,9 +236,11 @@ def build_router(service: DatasetJobService | None = None) -> APIRouter:
                     rec["sha256"] = pkg["sha256"]
             except Exception as exc:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
+                shutil.rmtree(str(tmp_dir), ignore_errors=True)
                 with _ds_zip_lock:
                     rec["status"] = "failed"
                     rec["error"] = str(exc)
+                    rec["tmp_dir"] = ""
 
         threading.Thread(target=_bg_zip, name=f"solarpv-{task_id}", daemon=True).start()
         return {
@@ -247,6 +253,7 @@ def build_router(service: DatasetJobService | None = None) -> APIRouter:
     @router.get("/api/v1/dataset/export-zip/status/{task_id}")
     def get_async_dataset_zip_status(task_id: str) -> dict[str, Any]:
         with _ds_zip_lock:
+            _sweep_expired_ds_zips(_ds_time.monotonic())
             rec = _ds_zip_tasks.get(task_id)
             if rec is None:
                 raise HTTPException(status_code=404, detail="Dataset ZIP task not found.")
@@ -255,14 +262,20 @@ def build_router(service: DatasetJobService | None = None) -> APIRouter:
     @router.get("/api/v1/dataset/export-zip/download/{task_id}", response_model=None)
     def download_async_dataset_zip(task_id: str):
         from fastapi.responses import FileResponse
+        from starlette.background import BackgroundTask
         with _ds_zip_lock:
             rec = _ds_zip_tasks.get(task_id)
             if rec is None or rec.get("status") != "completed" or not rec.get("zip_path"):
                 raise HTTPException(status_code=404, detail="Dataset ZIP is not ready yet.")
             z_file = Path(str(rec["zip_path"]))
             fname = str(rec.get("file_name") or z_file.name)
+            tdir_str = str(rec.get("tmp_dir") or "")
+            _ds_zip_tasks.pop(task_id, None)
         if not z_file.is_file():
+            if tdir_str:
+                shutil.rmtree(tdir_str, ignore_errors=True)
             raise HTTPException(status_code=404, detail="Dataset ZIP file expired.")
-        return FileResponse(z_file, media_type="application/zip", filename=fname, headers={"Cache-Control": "no-store"})
+        bg = BackgroundTask(lambda d=tdir_str: shutil.rmtree(d, ignore_errors=True)) if tdir_str else None
+        return FileResponse(z_file, media_type="application/zip", filename=fname, headers={"Cache-Control": "no-store"}, background=bg)
 
     return router

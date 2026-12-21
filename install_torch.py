@@ -51,9 +51,18 @@ def install(channel: str, log_path: Path, *, vision_only: bool = False) -> int:
         command.extend(["--cache-dir", cache_dir])
     print(f"Installing the {channel.upper()} PyTorch wheel from the official PyTorch wheel index.")
     # Resolve shared dependencies from PyPI, not the hardware wheel index.
-    dependencies = [sys.executable, "-m", "pip", "install", "filelock>=3.32.7,<4; python_version < '3.11'", "filelock>=4.3,<5; python_version >= '3.11'", "sympy>=1.13.3", "setuptools>=77.0.3", "fsspec>=0.8.5", "jinja2>=3.1.6", "networkx>=2.5.1", "typing-extensions>=4.10.0", "--index-url", "https://pypi.org/simple", "--no-input", "--log", str(log_path)]
-    code = 0 if vision_only else subprocess.run(dependencies, check=False).returncode
-    return code or subprocess.run(command, check=False).returncode
+    dependencies = [sys.executable, "-m", "pip", "install", "filelock>=3.32.7,<4; python_version < '3.11'", "filelock>=4.3,<5; python_version >= '3.11'", "sympy>=1.13.3", "setuptools>=77.0.3", "fsspec>=0.8.5", "jinja2>=3.1.6", "networkx>=2.5.1", "typing-extensions>=4.10.0", *(["--cache-dir", cache_dir] if cache_dir else []), "--index-url", "https://pypi.org/simple", "--no-input", "--log", str(log_path)]
+    raw_timeout = os.environ.get("SOLARPV_PIP_INSTALL_TIMEOUT_SECONDS", "3600").strip()
+    try:
+        pip_timeout = max(120, int(raw_timeout)) if raw_timeout else 3600
+    except ValueError:
+        pip_timeout = 3600
+    try:
+        code = 0 if vision_only else subprocess.run(dependencies, check=False, timeout=pip_timeout).returncode
+        return code or subprocess.run(command, check=False, timeout=pip_timeout).returncode
+    except subprocess.TimeoutExpired as exc:
+        print(f"PyTorch pip installation timed out after {pip_timeout}s: {exc}", file=sys.stderr)
+        return 124
 
 
 def verify(channel: str) -> bool:

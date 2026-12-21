@@ -62,6 +62,7 @@ function ConvertTo-AbsoluteWindowsPath([string]$Value) {
     catch { return $null }
 }
 
+if ($StateDir -and -not (Test-Path -LiteralPath $StateDir -PathType Container)) { New-Item -ItemType Directory -Path $StateDir -Force | Out-Null }
 $logPath = Join-Path $StateDir 'path_resolution.log'
 $selectedPath = $null
 $selectedFrom = 'user-configured fallback'

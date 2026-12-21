@@ -77,18 +77,49 @@ def _resolve_entry(entry: str, root: Path) -> Path:
     return (value if value.is_absolute() else root / value).resolve()
 
 
+def _fast_norm_path(candidate: Path, root: Path) -> Path:
+    """Fast lexical path normalization avoiding thousands of Windows GetFinalPathNameByHandle syscalls."""
+    if candidate.is_absolute():
+        return Path(os.path.normpath(str(candidate)))
+    return Path(os.path.normpath(os.path.join(str(root), str(candidate))))
+
+
+def _scan_dir_images_fast(directory: Path) -> list[Path]:
+    """Recursively collect supported images using os.scandir (reuses Windows FindNextFile metadata)."""
+    found: list[Path] = []
+    stack: list[str] = [str(directory)]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False):
+                            dot = entry.name.rfind(".")
+                            if dot != -1 and entry.name[dot:].lower() in IMAGE_EXTENSIONS:
+                                found.append(Path(entry.path))
+                    except OSError:
+                        logging.getLogger(__name__).debug("Skipped unreadable directory entry during image scan", exc_info=True)
+        except OSError:
+            logging.getLogger(__name__).debug("Skipped unreadable directory during image scan: %s", cur, exc_info=True)
+    return found
+
+
 def _read_image_list_file(path: Path, root: Path) -> list[Path]:
     try:
         lines = path.read_text(encoding="utf-8-sig").splitlines()
     except OSError as exc:
         raise TrainingDataError(f"Cannot read image-list file {path}: {exc}") from exc
     output: list[Path] = []
+    root_resolved = root.resolve()
     for line in lines:
         line = line.strip()
         if not line or line.startswith("#"):
             continue
         candidate = Path(line).expanduser()
-        output.append((candidate if candidate.is_absolute() else root / candidate).resolve())
+        output.append(_fast_norm_path(candidate, root_resolved))
     return output
 
 
@@ -104,10 +135,23 @@ def _expand_image_entry(entry: Any, root: Path) -> list[Path]:
         elif path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS:
             result.append(path)
         elif path.is_dir():
-            result.extend(p.resolve() for p in path.rglob("*") if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS)
+            result.extend(_scan_dir_images_fast(path))
         else:
             raise TrainingDataError(f"Training image path does not exist or is unsupported: {path}")
     return result
+
+
+@lru_cache(maxsize=4096)
+def _cached_casefold_dir_map(dir_path_str: str, dir_mtime_ns: int) -> dict[str, str]:
+    """Cache case-folded directory entries on POSIX so missing labels never trigger O(N^2) iterdir()."""
+    out: dict[str, str] = {}
+    try:
+        with os.scandir(dir_path_str) as it:
+            for entry in it:
+                out[entry.name.casefold()] = entry.path
+    except OSError:
+        logging.getLogger(__name__).debug("Could not cache directory listing for %s", dir_path_str, exc_info=True)
+    return out
 
 
 def _image_label_path(image_path: Path) -> Path:
@@ -117,11 +161,44 @@ def _image_label_path(image_path: Path) -> Path:
         raise TrainingDataError(
             f"Image path must be inside an 'images' directory so its paired YOLO label can be found: {image_path}"
         )
-    parts[indexes[-1]] = "labels"
-    return Path(*parts).with_suffix(".txt")
+    idx = indexes[-1]
+    parts[idx] = "labels"
+    default_label = Path(*parts).with_suffix(".txt")
+    if os.path.isfile(default_label):
+        return default_label
+    # Windows NTFS is already case-insensitive: skip expensive POSIX fallback directory scan.
+    if os.name == "nt":
+        return default_label
+    # POSIX case-insensitive fallback for `Labels/` directories or `.TXT` extensions (BUG-12), O(1) via dir cache.
+    try:
+        parent_of_images = Path(*parts[:idx]) if idx > 0 else Path(".")
+        p_st = parent_of_images.stat()
+        p_map = _cached_casefold_dir_map(str(parent_of_images), int(p_st.st_mtime_ns))
+        lbl_dir_str = p_map.get("labels")
+        if lbl_dir_str and os.path.isdir(lbl_dir_str):
+            cur_dir = Path(lbl_dir_str)
+            for sp in parts[idx + 1:-1]:
+                cand_sub = cur_dir / sp
+                if os.path.isdir(cand_sub):
+                    cur_dir = cand_sub
+                else:
+                    sub_st = cur_dir.stat()
+                    sub_map = _cached_casefold_dir_map(str(cur_dir), int(sub_st.st_mtime_ns))
+                    matched_sub = sub_map.get(sp.casefold())
+                    if not matched_sub or not os.path.isdir(matched_sub):
+                        return default_label
+                    cur_dir = Path(matched_sub)
+            c_st = cur_dir.stat()
+            file_map = _cached_casefold_dir_map(str(cur_dir), int(c_st.st_mtime_ns))
+            matched_file = file_map.get((image_path.stem + ".txt").casefold())
+            if matched_file and os.path.isfile(matched_file):
+                return Path(matched_file)
+    except OSError:
+        logging.getLogger(__name__).debug("POSIX case-insensitive label fallback skipped", exc_info=True)
+    return default_label
 
 
-@lru_cache(maxsize=16384)
+@lru_cache(maxsize=65536)
 def _validate_and_count_single_obb_label(
     label_path_str: str, mtime_ns: int, size_bytes: int, class_count: int
 ) -> tuple[tuple[int, int], ...]:
@@ -214,9 +291,9 @@ def _walk_dataset_branch_for_yamls(branch_root: Path) -> list[Path]:
     hits: list[Path] = []
     for cur, dirs, files in os.walk(branch_root, topdown=True, followlinks=False):
         cur_path = Path(cur)
-        has_yaml = any(fn.casefold() == "data.yaml" for fn in files)
-        if has_yaml:
-            cand = cur_path / "data.yaml"
+        matched_yaml = next((fn for fn in files if fn.casefold() == "data.yaml"), None)
+        if matched_yaml is not None:
+            cand = cur_path / matched_yaml
             if cand.is_file():
                 hits.append(cand.resolve())
         dirs[:] = [
@@ -238,6 +315,12 @@ def discover_dataset_yamls(parent_dir: str | Path) -> list[Path]:
     direct = parent / "data.yaml"
     if direct.is_file():
         return [direct.resolve()]
+    try:
+        direct_ci = next((p for p in parent.iterdir() if p.is_file() and p.name.casefold() == "data.yaml"), None)
+        if direct_ci is not None:
+            return [direct_ci.resolve()]
+    except OSError:
+        logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 279")
     top_subdirs: list[Path] = []
     try:
         for entry in sorted(parent.iterdir(), key=lambda p: p.name.casefold()):
@@ -259,6 +342,101 @@ def discover_dataset_yamls(parent_dir: str | Path) -> list[Path]:
         with ThreadPoolExecutor(max_workers=workers) as pool:
             for sub_hits in pool.map(_walk_dataset_branch_for_yamls, top_subdirs):
                 found.extend(sub_hits)
+    unique_found = sorted(set(found), key=lambda p: str(p).casefold())
+    parent_is_gray_root = parent.name.lower() in {"gray scale", "grayscale", "gray_scale"} or any(
+        anc.name.lower() in {"gray scale", "grayscale", "gray_scale"} for anc in parent.parents
+    )
+    if not parent_is_gray_root and len(unique_found) > 1:
+        found_dirs = {str(p.parent.resolve()).casefold() for p in unique_found}
+        filtered_out_mirrors: list[Path] = []
+        for yp in unique_found:
+            marker_p = yp.parent / ".grayscale_done.json"
+            src_ds: str | None = None
+            if marker_p.is_file():
+                try:
+                    m_obj = json.loads(marker_p.read_text(encoding="utf-8"))
+                    src_ds = str(m_obj.get("source_dataset") or "").strip() or None
+                except Exception:
+                    src_ds = None
+            else:
+                try:
+                    raw_y = yp.read_text(encoding="utf-8-sig")
+                    if "is_grayscale_mirror: true" in raw_y.lower():
+                        mm = re.search(r"^\s*mirror_source_dataset\s*:\s*(.+)$", raw_y, flags=re.IGNORECASE | re.MULTILINE)
+                        if mm:
+                            src_ds = mm.group(1).strip().strip('"').strip("'") or None
+                except Exception:
+                    logging.getLogger(__name__).debug("Non-fatal fallback at line 325", exc_info=True)
+            if src_ds:
+                try:
+                    src_key = str(Path(src_ds).expanduser().resolve()).casefold()
+                except Exception:
+                    src_key = src_ds.casefold()
+                if src_key in found_dirs and src_key != str(yp.parent.resolve()).casefold():
+                    continue  # Skip co-located grayscale mirror when its original color dataset is also discovered
+            filtered_out_mirrors.append(yp)
+        return filtered_out_mirrors
+    return unique_found
+
+
+
+
+def _grayscale_mirror_source_dir(yaml_path: Path) -> Path | None:
+    """Return the resolved original color dataset folder for a grayscale mirror, if recorded."""
+    ds_dir = yaml_path.parent
+    marker_p = ds_dir / ".grayscale_done.json"
+    src_ds: str | None = None
+    if marker_p.is_file():
+        try:
+            m_obj = json.loads(marker_p.read_text(encoding="utf-8"))
+            src_ds = str(m_obj.get("source_dataset") or "").strip() or None
+        except Exception:
+            src_ds = None
+    if not src_ds:
+        try:
+            raw_y = yaml_path.read_text(encoding="utf-8-sig")
+            if "is_grayscale_mirror: true" in raw_y.lower():
+                mm = re.search(r"^\s*mirror_source_dataset\s*:\s*(.+)$", raw_y, flags=re.IGNORECASE | re.MULTILINE)
+                if mm:
+                    src_ds = mm.group(1).strip().strip('"').strip("'") or None
+        except Exception:
+            logging.getLogger(__name__).debug("Non-fatal fallback at line 359", exc_info=True)
+    if not src_ds:
+        return None
+    try:
+        return Path(src_ds).expanduser().resolve()
+    except Exception:
+        return None
+
+
+def _discover_grayscale_mirror_yamls(parent_dir: Path) -> list[Path]:
+    """Find grayscale mirror data.yaml files under <parent>/gray scale (or co-located _gray mirrors)."""
+    parent = Path(parent_dir).expanduser().resolve()
+    if parent.name.lower() in {"gray scale", "grayscale", "gray_scale"} or any(
+        anc.name.lower() in {"gray scale", "grayscale", "gray_scale"} for anc in parent.parents
+    ):
+        return []
+    found: list[Path] = []
+    for gray_name in ("gray scale", "grayscale", "gray_scale"):
+        gray_dir = parent / gray_name
+        if gray_dir.is_dir() and not gray_dir.is_symlink():
+            try:
+                found.extend(discover_dataset_yamls(gray_dir))
+            except TrainingDataError:
+                logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 382")
+    # Also detect co-located `_gray` mirrors inside normal branches that were skipped by discover_dataset_yamls
+    for cur, dirs, files in os.walk(parent, topdown=True, followlinks=False):
+        cur_p = Path(cur)
+        dirs[:] = [
+            d for d in dirs
+            if not d.startswith(".")
+            and d.lower() not in EXCLUDED_DIRS
+            and d.lower() not in _LEAF_ASSET_DIRS
+        ]
+        if any(fn.casefold() == "data.yaml" for fn in files):
+            yp = (cur_p / "data.yaml").resolve()
+            if _grayscale_mirror_source_dir(yp) is not None:
+                found.append(yp)
     return sorted(set(found), key=lambda p: str(p).casefold())
 
 
@@ -482,12 +660,71 @@ def folder_supervision_group_id(module_type: str, active_classes: list[int] | tu
     return f"{normalized_type}_mask_{hashlib.sha256(material.encode('ascii')).hexdigest()[:12]}"
 
 
-@lru_cache(maxsize=16384)
+@lru_cache(maxsize=65536)
+def _cached_file_sha256(image_path_str: str, mtime_ns: int, size_bytes: int) -> str:
+    hasher = hashlib.sha256()
+    with open(image_path_str, "rb") as image_handle:
+        for chunk in iter(lambda: image_handle.read(1024 * 1024), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+@lru_cache(maxsize=65536)
 def _cached_image_mode_category(image_path_str: str, mtime_ns: int, size_bytes: int) -> str:
+    # HR-81-FAST-SCAN-PREPARE: O(1) PNG IHDR+IEND trailer validation & JPEG SOI/EOI check avoids
+    # decompressing gigabytes of IDAT payloads during Scan & Prepare while still rejecting truncated PNGs.
+    # Opt into full zlib CRC verification via SOLARPV_FULL_PNG_VERIFY=1.
+    full_verify = str(os.environ.get("SOLARPV_FULL_PNG_VERIFY", "")).strip().lower() in {"1", "true", "yes", "on"}
+    low_path = image_path_str.lower()
+    if not full_verify and low_path.endswith(".png"):
+        import struct
+        import zlib
+        if size_bytes < 45:
+            raise ValueError(f"Truncated PNG file ({size_bytes} bytes; missing IDAT/IEND)")
+        with open(image_path_str, "rb") as fh:
+            head = fh.read(33)
+            if len(head) < 33 or head[:8] != b"\x89PNG\r\n\x1a\n" or head[12:16] != b"IHDR":
+                raise ValueError("Invalid PNG signature or IHDR header")
+            ihdr_len = struct.unpack(">I", head[8:12])[0]
+            if ihdr_len != 13:
+                raise ValueError(f"Invalid PNG IHDR length: {ihdr_len}")
+            w_px, h_px, bit_depth, color_type = struct.unpack(">IIBB", head[16:26])
+            if w_px <= 0 or h_px <= 0:
+                raise ValueError(f"Invalid PNG dimensions: {w_px}x{h_px}")
+            expected_crc = zlib.crc32(head[12:29]) & 0xFFFFFFFF
+            actual_crc = struct.unpack(">I", head[29:33])[0]
+            if expected_crc != actual_crc:
+                raise ValueError("Corrupt PNG IHDR CRC")
+            fh.seek(-12, os.SEEK_END)
+            tail = fh.read(12)
+            if tail != b"\x00\x00\x00\x00IEND\xaeB`\x82":
+                raise ValueError("Truncated PNG file (missing valid IEND trailer)")
+        if color_type in (0, 4):
+            return "grayscale"
+        if color_type == 3:
+            return "paletted"
+        if color_type in (2, 6):
+            return "color"
+        return f"other:png_ct{color_type}_bd{bit_depth}"
+
     from PIL import Image
+
+    if not full_verify and (low_path.endswith(".jpg") or low_path.endswith(".jpeg")):
+        if size_bytes < 4:
+            raise ValueError("Truncated JPEG file")
+        with open(image_path_str, "rb") as fh:
+            soi = fh.read(2)
+            if soi != b"\xff\xd8":
+                raise ValueError("Invalid JPEG SOI marker")
+            fh.seek(max(0, size_bytes - 64))
+            tail_jpg = fh.read(64)
+            if b"\xff\xd9" not in tail_jpg:
+                raise ValueError("Truncated JPEG file (missing EOI marker)")
 
     with Image.open(image_path_str) as image:
         mode = str(image.mode or "unknown")
+        if full_verify:
+            image.verify()
     if mode in {"1", "L", "LA", "I", "I;16", "I;16L", "I;16B", "F"}:
         return "grayscale"
     if mode == "P":
@@ -498,19 +735,29 @@ def _cached_image_mode_category(image_path_str: str, mtime_ns: int, size_bytes: 
 
 
 def _inspect_training_image_modes(images: list[Path]) -> dict[str, int]:
-    """Count source image modes without changing pixels or file formats (stat-cached)."""
+    """Count source image modes without changing pixels or file formats (fast PNG header + parallel stat-cached)."""
     try:
         import PIL.Image  # noqa: F401
     except ImportError:
         return {"inspection_unavailable": len(images)}
-    counts: dict[str, int] = {}
-    for image_path in images:
+
+    def _one_mode(image_path: Path) -> str:
         try:
             st = image_path.stat()
-            category = _cached_image_mode_category(str(image_path), int(st.st_mtime_ns), int(st.st_size))
-            counts[category] = counts.get(category, 0) + 1
+            return _cached_image_mode_category(str(image_path), int(st.st_mtime_ns), int(st.st_size))
         except Exception as exc:
             raise TrainingDataError(f"Training image cannot be inspected ({image_path}): {exc}") from exc
+
+    counts: dict[str, int] = {}
+    if len(images) >= 128:
+        from concurrent.futures import ThreadPoolExecutor as _ModePool
+        workers = min(8, max(2, os.cpu_count() or 4))
+        with _ModePool(max_workers=workers) as pool:
+            categories = list(pool.map(_one_mode, images))
+    else:
+        categories = [_one_mode(p) for p in images]
+    for category in categories:
+        counts[category] = counts.get(category, 0) + 1
     return counts
 
 
@@ -528,26 +775,32 @@ def _load_source(yaml_path: Path) -> dict[str, Any]:
     paths = _expand_image_entry(config.get("train"), root) + _expand_image_entry(config.get("val"), root)
     if not paths and (root / "images").is_dir():
         paths = _expand_image_entry("images", root)
-    # Missing paths are genuine source-data errors; detect them before the boundary migration.
-    missing_files = [str(p) for p in paths if not p.is_file()]
-    if missing_files:
-        raise TrainingDataError(f"{len(missing_files)} image paths listed in {yaml_path} do not exist; first: {missing_files[0]}")
-    images = sorted({p.resolve() for p in paths if p.is_file()}, key=lambda p: str(p).casefold())
+    # HR-87-FAST-SCAN-PREPARE-V2: Single-pass existence check + deduplication (eliminates 3x redundant stat/resolve).
+    unique_by_key: dict[str, Path] = {}
+    missing_count = 0
+    first_missing = ""
+    for p in paths:
+        p_str = str(p)
+        key = p_str.casefold()
+        if key in unique_by_key:
+            continue
+        if not os.path.isfile(p_str):
+            missing_count += 1
+            if not first_missing:
+                first_missing = p_str
+            continue
+        unique_by_key[key] = p
+    if missing_count:
+        raise TrainingDataError(f"{missing_count} image paths listed in {yaml_path} do not exist; first: {first_missing}")
+    images = sorted(unique_by_key.values(), key=lambda p: str(p).casefold())
     if not images:
         raise TrainingDataError(f"No supported training images were found from train/val entries in {yaml_path}")
 
     # Scanning and preparing a dataset must never modify the user's source files.
-    # _validate_obb_labels below reports invalid/out-of-bounds normalized coordinates
-    # without deleting images, rewriting labels, or editing train/val image lists.
     cleanup = {
         "rows_removed": 0, "files_modified": 0, "images_removed": 0,
         "image_list_files_updated": 0, "backup_directory": None,
     }
-
-    # Ordinary source folders are positive datasets only. YOLO treats a missing or
-    # empty label file as a background image, so exclude those images here; background
-    # samples may enter training only through the explicitly registered Negative Samples pool.
-    images = [image for image in images if image.is_file()]
     if not images:
         raise TrainingDataError(
             f"No labelled positive images remain in {yaml_path}. Check the paired labels and image paths."
@@ -907,6 +1160,7 @@ def prepare_virtual_dataset(
     negative_samples: list[dict[str, str]] | None = None,
     training_only_yamls: list[str | Path] | None = None,
     expected_dataset_yamls: list[str] | None = None,
+    include_grayscale_mirrors: bool = False,
 ) -> dict[str, Any]:
     """Create path lists and a YOLO YAML while preserving positive source datasets.
 
@@ -963,7 +1217,38 @@ def prepare_virtual_dataset(
     else:
         all_yaml_files = list(yaml_files)
 
+    grayscale_mirror_yaml_set: set[Path] = set()
+    if include_grayscale_mirrors:
+        val_dir_names_cf = {vp.parent.name.casefold() for vp in validation_yaml_files}
+        val_dir_paths_cf = {str(vp.parent.resolve()).casefold() for vp in validation_yaml_files}
+        existing_yaml_set = set(all_yaml_files)
+        for gm_yaml in _discover_grayscale_mirror_yamls(parent):
+            if gm_yaml in existing_yaml_set:
+                continue
+            gm_src = _grayscale_mirror_source_dir(gm_yaml)
+            # Never pull a grayscale mirror whose original dataset belongs to the validation holdout folder!
+            if gm_src is not None and str(gm_src).casefold() in val_dir_paths_cf:
+                continue
+            gm_stem = gm_yaml.parent.name
+            gm_base_name = gm_stem[:-5] if gm_stem.casefold().endswith("_gray") else gm_stem
+            if split_strategy == "testing_dataset" and (
+                gm_stem.casefold() in val_dir_names_cf or gm_base_name.casefold() in val_dir_names_cf
+            ):
+                continue
+            grayscale_mirror_yaml_set.add(gm_yaml)
+            all_yaml_files.append(gm_yaml)
+
     from concurrent.futures import ThreadPoolExecutor
+
+    # Deduplicate all discovered + training-only YAMLs by canonical path so nested feedback folders never collide
+    _dedup_yamls: list[Path] = []
+    _seen_yaml_keys: set[str] = set()
+    for _yp in all_yaml_files:
+        _yk = _path_key(_yp)
+        if _yk not in _seen_yaml_keys:
+            _seen_yaml_keys.add(_yk)
+            _dedup_yamls.append(_yp)
+    all_yaml_files = _dedup_yamls
 
     extra_yaml_set = set(extra_yaml_files)
     candidate_yaml_files: list[Path] = []
@@ -996,6 +1281,17 @@ def prepare_virtual_dataset(
     else:
         with ThreadPoolExecutor(max_workers=load_workers) as pool:
             sources = list(pool.map(_load_source, candidate_yaml_files))
+    explicit_validation_source_indices = {
+        idx for idx, src in enumerate(sources)
+        if split_strategy == "testing_dataset" and src["yaml_path"] in set(validation_yaml_files)
+    }
+    for src in sources:
+        if src["yaml_path"] in grayscale_mirror_yaml_set:
+            src["is_grayscale_mirror_source"] = True
+            src["training_only"] = True
+            src["mirror_source_dir"] = _grayscale_mirror_source_dir(src["yaml_path"])
+    # Ensure primary colour/validation sources are processed before grayscale mirrors so image-level val splits are complete first
+    sources.sort(key=lambda s: 1 if s.get("is_grayscale_mirror_source", False) else 0)
     explicit_validation_source_indices = {
         idx for idx, src in enumerate(sources)
         if split_strategy == "testing_dataset" and src["yaml_path"] in set(validation_yaml_files)
@@ -1076,7 +1372,41 @@ def prepare_virtual_dataset(
                 f"Dataset '{source['dataset_dir']}' contributes no unique images after duplicate-path removal. "
                 "Remove duplicate dataset entries or consolidate the source folders."
             )
-        if source.get("training_only", False):
+        if source.get("is_grayscale_mirror_source", False):
+            # Keep grayscale mirrors strictly aligned with their color counterpart's training split
+            # so a tile and its grayscale copy can never land on opposite sides of train/val!
+            m_src = source.get("mirror_source_dir")
+            m_name = source["dataset_dir"].name
+            m_base_cf = (m_name[:-5] if m_name.casefold().endswith("_gray") else m_name).casefold()
+            if split_strategy == "source_folder":
+                val_dirs_cf = {str(sources[vi]["dataset_dir"].resolve()).casefold() for vi in validation_source_indices}
+                val_names_cf = {sources[vi]["dataset_dir"].name.casefold() for vi in validation_source_indices}
+                if (m_src is not None and str(m_src).casefold() in val_dirs_cf) or (m_base_cf in val_names_cf):
+                    training, validation = [], []
+                    split_label = "skipped (validation mirror)"
+                else:
+                    training, validation = list(images), []
+                    split_label = "train (grayscale mirror)"
+            elif split_strategy == "image":
+                # Keep only mirror images whose original color tile (scoped to mirror_source_dir when known) was NOT assigned to validation!
+                scoped_vals = [
+                    vp for vp in val_images
+                    if m_src is None or str(m_src).casefold() in str(vp.resolve()).casefold()
+                ] if m_src is not None else val_images
+                val_stems_by_dir: set[str] = {vp.stem.casefold() for vp in (scoped_vals or val_images)}
+                kept_gray = []
+                for g_img in images:
+                    gs = g_img.stem.casefold()
+                    orig_s = gs[:-5] if gs.endswith("_gray") else gs
+                    if gs in val_stems_by_dir or orig_s in val_stems_by_dir:
+                        continue
+                    kept_gray.append(g_img)
+                training, validation = kept_gray, []
+                split_label = "train (grayscale mirror)"
+            else:
+                training, validation = list(images), []
+                split_label = "train (grayscale mirror)"
+        elif source.get("training_only", False):
             # Reviewer-created missed-issue crops are always supplemental training data.
             # They can never leak into validation metrics under either split strategy.
             training, validation = list(images), []
@@ -1164,11 +1494,8 @@ def prepare_virtual_dataset(
     positive_hashes: set[str] = set()
     duplicate_negative_images_skipped = 0
     def _hash_image_file(img_p: Path) -> str:
-        hasher = hashlib.sha256()
-        with img_p.open("rb") as image_handle:
-            for chunk in iter(lambda: image_handle.read(1024 * 1024), b""):
-                hasher.update(chunk)
-        return hasher.hexdigest()
+        st = img_p.stat()
+        return _cached_file_sha256(str(img_p), int(st.st_mtime_ns), int(st.st_size))
 
     def _negative_conflicts_technology(sample_dict: dict[str, str], active_filter: str) -> bool:
         if active_filter not in {"crystalline_silicon", "thin_film"}:
@@ -1219,23 +1546,46 @@ def prepare_virtual_dataset(
             except OSError as exc:
                 raise TrainingDataError(f"Cannot read positive dataset image: {exc}") from exc
 
+    # HR-87-FAST-SCAN-PREPARE-V2: Parallel negative-sample SHA-256 hashing.
+    dedup_neg_candidates: list[tuple[dict[str, str], Path, str]] = []
     for sample, source_image, _st_size in resolved_negative_candidates:
         path_key = str(source_image).casefold()
         if path_key in positive_paths or path_key in negative_seen_paths:
             duplicate_negative_images_skipped += 1
             continue
+        negative_seen_paths.add(path_key)
+        dedup_neg_candidates.append((sample, source_image, path_key))
+    neg_digests: list[str] = []
+    if dedup_neg_candidates:
+        neg_workers = min(len(dedup_neg_candidates), min(8, max(1, os.cpu_count() or 4)))
         try:
-            digest = _hash_image_file(source_image)
+            if neg_workers <= 1:
+                neg_digests = [_hash_image_file(src_img) for _, src_img, _ in dedup_neg_candidates]
+            else:
+                with ThreadPoolExecutor(max_workers=neg_workers) as pool:
+                    neg_digests = list(pool.map(lambda row: _hash_image_file(row[1]), dedup_neg_candidates))
         except OSError as exc:
-            raise TrainingDataError(f"Cannot read negative-sample image {source_image}: {exc}") from exc
+            raise TrainingDataError(f"Cannot read negative-sample image: {exc}") from exc
+    for (sample, source_image, _neg_pkey), digest in zip(dedup_neg_candidates, neg_digests):
         if digest in negative_seen_hashes or digest in positive_hashes:
             duplicate_negative_images_skipped += 1
             continue
-        negative_seen_paths.add(path_key)
         negative_seen_hashes.add(digest)
-        negative_records.append({"source_path": source_image, "category": str(sample.get("category", "other")),
-                                 "hard_negative": bool(sample.get("hard_negative")),
-                                 "source": str(sample.get("source", source_image.parent)), "sha256": digest})
+        raw_neg_cls = sample.get("negative_class_indices")
+        clean_neg_cls = (
+            sorted({int(c) for c in raw_neg_cls if not isinstance(c, bool) and 0 <= int(c) < len(canonical_names)})
+            if isinstance(raw_neg_cls, list) and raw_neg_cls
+            else None
+        )
+        negative_records.append({
+            "source_path": source_image,
+            "category": str(sample.get("category", "other")),
+            "hard_negative": bool(sample.get("hard_negative")),
+            "negative_class_indices": clean_neg_cls,
+            "negative_weight": float(sample.get("negative_weight")) if sample.get("negative_weight") is not None else None,
+            "source": str(sample.get("source", source_image.parent)),
+            "sha256": digest,
+        })
 
     out_base = Path(output_root).expanduser().resolve()
     # Curated negatives are copied into the temporary virtual dataset. Estimate
@@ -1276,6 +1626,7 @@ def prepare_virtual_dataset(
         negative_labels_dir.mkdir(parents=True)
         negative_training: list[dict[str, Any]] = []
         negative_validation: list[dict[str, Any]] = []
+        class_only_neg_weights: dict[str, float] = {}
         if split_strategy == "testing_dataset":
             negative_training = list(negative_records)
             negative_validation = []
@@ -1317,12 +1668,28 @@ def prepare_virtual_dataset(
                 safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", source_image.stem)[:60] or "background"
                 output_name = f"{record['sha256'][:16]}_{safe_stem}{source_image.suffix.lower()}"
                 target_image = negative_images_dir / output_name
-                shutil.copy2(source_image, target_image)
+                # HR-87-FAST-SCAN-PREPARE-V2: Zero-copy hardlink on same filesystem, automatic copy2 fallback.
+                if not os.path.exists(target_image):
+                    try:
+                        os.link(source_image, target_image)
+                    except OSError:
+                        shutil.copy2(source_image, target_image)
                 # Empty YOLO-OBB label files mark the complete image as a background sample.
                 (negative_labels_dir / f"{target_image.stem}.txt").write_text("", encoding="utf-8")
-                split_paths.append(target_image.resolve())
-                is_hard_neg_rec = bool(record.get("hard_negative")) or ("hard_negatives" in {p.casefold() for p in Path(str(record.get("source", ""))).parts})
-                image_groups[_path_key(target_image)] = "hard_negative_2x" if is_hard_neg_rec else "all_classes_negative"
+                split_paths.append(target_image)
+                scoped_cls = record.get("negative_class_indices")
+                if isinstance(scoped_cls, list) and scoped_cls:
+                    scoped_gid = "class_only_neg_2x_" + "_".join(str(c) for c in scoped_cls)
+                    image_groups[_path_key(target_image)] = scoped_gid
+                    if scoped_gid not in group_masks:
+                        group_masks[scoped_gid] = list(scoped_cls)
+                        group_absent_masks[scoped_gid] = list(scoped_cls)
+                        group_labels[scoped_gid] = [canonical_names[c] for c in scoped_cls]
+                        group_module_types[scoped_gid] = "all"
+                        class_only_neg_weights[scoped_gid] = max(0.1, min(10.0, float(record.get("negative_weight") or 2.0)))
+                else:
+                    is_hard_neg_rec = bool(record.get("hard_negative")) or ("hard_negatives" in {p.casefold() for p in Path(str(record.get("source", ""))).parts})
+                    image_groups[_path_key(target_image)] = "hard_negative_2x" if is_hard_neg_rec else "all_classes_negative"
                 source_key = (record["source"], record["category"])
                 negative_source_counts[source_key] = negative_source_counts.get(source_key, 0) + 1
         train_images.extend(negative_train_images)
@@ -1333,28 +1700,77 @@ def prepare_virtual_dataset(
     group_negative_weights: dict[str, float] = {}
     hard_negative_count = sum(
         1 for r in negative_records
-        if bool(r.get("hard_negative")) or ("hard_negatives" in {p.casefold() for p in Path(str(r.get("source", ""))).parts})
+        if (not r.get("negative_class_indices")) and (
+            bool(r.get("hard_negative")) or ("hard_negatives" in {p.casefold() for p in Path(str(r.get("source", ""))).parts})
+        )
+    )
+    all_class_neg_count = sum(
+        1 for r in negative_records
+        if (not r.get("negative_class_indices")) and not (
+            bool(r.get("hard_negative")) or ("hard_negatives" in {p.casefold() for p in Path(str(r.get("source", ""))).parts})
+        )
     )
     if negative_records:
-        group_masks["all_classes_negative"] = list(range(len(canonical_names)))
-        group_absent_masks["all_classes_negative"] = list(range(len(canonical_names)))
-        group_labels["all_classes_negative"] = list(canonical_names)
-        group_module_types["all_classes_negative"] = "all"
-        group_negative_weights["all_classes_negative"] = 1.0
+        if all_class_neg_count > 0:
+            group_masks["all_classes_negative"] = list(range(len(canonical_names)))
+            group_absent_masks["all_classes_negative"] = list(range(len(canonical_names)))
+            group_labels["all_classes_negative"] = list(canonical_names)
+            group_module_types["all_classes_negative"] = "all"
+            group_negative_weights["all_classes_negative"] = 1.0
         if hard_negative_count > 0:
             group_masks["hard_negative_2x"] = list(range(len(canonical_names)))
             group_absent_masks["hard_negative_2x"] = list(range(len(canonical_names)))
             group_labels["hard_negative_2x"] = list(canonical_names)
             group_module_types["hard_negative_2x"] = "all"
             group_negative_weights["hard_negative_2x"] = 2.0
+        for sc_gid, sc_w in class_only_neg_weights.items():
+            group_negative_weights[sc_gid] = float(sc_w)
 
-    val_sizes = {p.stat().st_size for p in val_images if p.is_file()}
-    val_shas = {_hash_image_file(vp): vp for vp in val_images if vp.is_file()}
+    def _fast_cached_sha(img_p: Path, st_mtime_ns: int, st_size: int) -> tuple[Path, str]:
+        return img_p, _cached_file_sha256(str(img_p), st_mtime_ns, st_size)
+
+    # Size-first intersection: only compute SHA-256 for images whose exact byte size appears in BOTH splits!
+    val_stat_rows: list[tuple[Path, int, int]] = []
+    val_sizes: set[int] = set()
+    for vp in dict.fromkeys(val_images):
+        try:
+            vst = vp.stat()
+            val_stat_rows.append((vp, int(vst.st_mtime_ns), int(vst.st_size)))
+            val_sizes.add(int(vst.st_size))
+        except OSError:
+            continue
+    train_collision_candidates: list[tuple[Path, int, int]] = []
+    shared_sizes: set[int] = set()
     for tp in dict.fromkeys(train_images):
-        if tp.is_file() and tp.stat().st_size in val_sizes:
-            ts = _hash_image_file(tp)
+        try:
+            tst = tp.stat()
+            tsize = int(tst.st_size)
+            if tsize in val_sizes:
+                train_collision_candidates.append((tp, int(tst.st_mtime_ns), tsize))
+                shared_sizes.add(tsize)
+        except OSError:
+            continue
+    if shared_sizes:
+        val_collision_candidates = [row for row in val_stat_rows if row[2] in shared_sizes]
+        hash_workers = min(
+            max(len(val_collision_candidates), len(train_collision_candidates)),
+            min(8, max(1, os.cpu_count() or 4)),
+        )
+        if hash_workers <= 1:
+            val_hashed = [_fast_cached_sha(*r) for r in val_collision_candidates]
+            train_hashed = [_fast_cached_sha(*r) for r in train_collision_candidates]
+        else:
+            with ThreadPoolExecutor(max_workers=hash_workers) as pool:
+                val_hashed = list(pool.map(lambda r: _fast_cached_sha(*r), val_collision_candidates))
+                train_hashed = list(pool.map(lambda r: _fast_cached_sha(*r), train_collision_candidates))
+        val_shas = {digest: vp for vp, digest in val_hashed}
+        for tp, ts in train_hashed:
             if ts in val_shas:
-                raise TrainingDataError(f"Train/validation SHA-256 duplicate content leakage detected: '{tp}' matches '{val_shas[ts]}'.")
+                _hint = " (One file appears to be a grayscale mirror copy; select either the normal datasets or the 'gray scale' folder, not both.)" if ("gray" in str(tp).lower() or "gray" in str(val_shas[ts]).lower()) else ""
+                raise TrainingDataError(f"Train/validation SHA-256 duplicate content leakage detected: '{tp}' matches '{val_shas[ts]}'.{_hint}")
+    # Deterministically interleave/shuffle train_images before writing train.txt so multi-class tiles,
+    # single-class reviewed feedback tiles, and negative-sample tiles mix evenly even when Rect=True disables DataLoader shuffle (TRN-03).
+    rng.shuffle(train_images)
     train_file = merged_dir / "train.txt"
     val_file = merged_dir / "val.txt"
     train_file.write_text("\n".join(p.as_posix() for p in train_images) + "\n", encoding="utf-8")
@@ -1420,6 +1836,8 @@ def prepare_virtual_dataset(
             if split_strategy == "image"
             else ("Testing dataset as validation" if split_strategy == "testing_dataset" else "Source-folder holdout")
         ),
+        "include_grayscale_mirrors": bool(include_grayscale_mirrors),
+        "grayscale_mirror_train_images": sum(int(item.get("train_images", 0)) for item in source_summaries if item.get("split") == "train (grayscale mirror)"),
         "training_only_images": sum(len(unique_source_images[index]) for index, source in enumerate(sources) if source.get("training_only", False)),
         "reviewed_missed_issues_images": sum(len(unique_source_images[index]) for index, source in enumerate(sources) if source.get("reviewed_missed_issues", False)),
         "confirmed_positive_feedback_images": sum(len(unique_source_images[index]) for index, source in enumerate(sources) if source.get("confirmed_positive_feedback", False)),
@@ -1567,6 +1985,8 @@ def prepare_virtual_dataset(
         "training_only_images": sum(len(unique_source_images[index]) for index, source in enumerate(sources) if source.get("training_only", False)),
         "reviewed_missed_issues_images": sum(len(unique_source_images[index]) for index, source in enumerate(sources) if source.get("reviewed_missed_issues", False)),
         "confirmed_positive_feedback_images": sum(len(unique_source_images[index]) for index, source in enumerate(sources) if source.get("confirmed_positive_feedback", False)),
+        "include_grayscale_mirrors": bool(include_grayscale_mirrors),
+        "grayscale_mirror_train_images": manifest["grayscale_mirror_train_images"],
         "source_folder_split": source_split_details if split_strategy == "source_folder" else None,
         "validation_warning": manifest["validation_warning"],
     }
@@ -1702,12 +2122,162 @@ def stage_class_virtual_dataset(
     }
 
 
+def stage_technology_virtual_dataset(
+    base_data_yaml: str | Path,
+    target_technology: str,
+    output_dir: str | Path,
+    *,
+    replay_fraction: float = 0.15,
+    seed: int = 42,
+    class_index: int | None = None,
+) -> dict[str, Any]:
+    """Create a technology-filtered (Poly / Thin-Film) virtual stage dataset with replay, optionally scoped to one class."""
+    import yaml
+
+    norm_tech = normalize_module_type(str(target_technology or ""), allow_mixed=False)
+    if norm_tech not in {"crystalline_silicon", "thin_film"}:
+        raise TrainingDataError(f"Unsupported sequential technology stage: {target_technology!r}")
+
+    base_yaml = Path(base_data_yaml).expanduser().resolve()
+    cfg = yaml.safe_load(base_yaml.read_text(encoding="utf-8")) or {}
+    names = cfg.get("names") or {}
+    train_paths = _read_split_image_paths(base_yaml, "train")
+    val_paths = _read_split_image_paths(base_yaml, "val")
+
+    raw_sup_m = cfg.get("supervision_manifest")
+    base_manifest = Path(str(raw_sup_m)).expanduser() if raw_sup_m else (base_yaml.parent / "supervision_manifest.json")
+    if not base_manifest.is_absolute():
+        base_manifest = (base_yaml.parent / base_manifest).resolve()
+    manifest_doc: dict[str, Any] = {}
+    if base_manifest.is_file():
+        try:
+            manifest_doc = json.loads(base_manifest.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            manifest_doc = {}
+    image_groups = manifest_doc.get("image_groups") if isinstance(manifest_doc.get("image_groups"), dict) else {}
+    group_module_types = manifest_doc.get("group_module_types") if isinstance(manifest_doc.get("group_module_types"), dict) else {}
+
+    def _img_tech(img_p: Path) -> str:
+        for k in (
+            str(img_p).replace("\\", "/").casefold(),
+            str(img_p.resolve(strict=False)).replace("\\", "/").casefold(),
+        ):
+            gid = image_groups.get(k)
+            if gid and gid in group_module_types:
+                mt = str(group_module_types.get(gid) or "").strip().casefold()
+                if mt in {"crystalline_silicon", "thin_film", "all"}:
+                    return mt
+        for part in reversed(img_p.parts):
+            try:
+                mt = normalize_module_type(part, allow_mixed=False)
+                if mt in {"crystalline_silicon", "thin_film"}:
+                    return mt
+            except ValueError:
+                continue
+        return "all"
+
+    focus_train: list[Path] = []
+    other_train: list[Path] = []
+    for img in train_paths:
+        mt = _img_tech(img)
+        tech_match = mt == norm_tech
+        cls_match = True if class_index is None else (int(class_index) in _classes_in_label_file(img))
+        if tech_match and cls_match:
+            focus_train.append(img)
+        else:
+            other_train.append(img)
+
+    if not focus_train:
+        return {
+            "empty": True,
+            "target_technology": norm_tech,
+            "target_class_index": (None if class_index is None else int(class_index)),
+            "focus_train_count": 0,
+            "replay_train_count": 0,
+            "train_count": 0,
+            "val_count": 0,
+        }
+
+    frac = max(0.0, min(0.5, float(replay_fraction)))
+    replay_count = min(len(other_train), max(1, int(round(len(other_train) * frac)))) if (other_train and frac > 0.0) else 0
+    rng = random.Random(int(seed) + (101 if norm_tech == "crystalline_silicon" else 202) + (int(class_index) if class_index is not None else 0))
+    replay_train = rng.sample(other_train, replay_count) if replay_count > 0 else []
+    stage_train = focus_train + replay_train
+    rng.shuffle(stage_train)
+
+    focus_val = [
+        img for img in val_paths
+        if (_img_tech(img) in {norm_tech, "all"})
+        and (class_index is None or int(class_index) in _classes_in_label_file(img))
+    ]
+    stage_val = focus_val if focus_val else list(val_paths)
+
+    stage_dir = Path(output_dir).expanduser().resolve()
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    train_txt = stage_dir / "train.txt"
+    val_txt = stage_dir / "val.txt"
+    train_txt.write_text("\n".join(p.as_posix() for p in stage_train) + "\n", encoding="utf-8")
+    val_txt.write_text("\n".join(p.as_posix() for p in stage_val) + "\n", encoding="utf-8")
+
+    stage_yaml = stage_dir / "data.yaml"
+    stage_cfg = {
+        "path": str(stage_dir),
+        "train": "train.txt",
+        "val": "val.txt",
+        "nc": int(cfg.get("nc") or len(names)),
+        "names": names,
+    }
+    if base_manifest.is_file():
+        stage_manifest = stage_dir / "supervision_manifest.json"
+        shutil.copy2(base_manifest, stage_manifest)
+        stage_cfg["supervision_manifest"] = str(stage_manifest)
+    stage_yaml.write_text(yaml.safe_dump(stage_cfg, sort_keys=False), encoding="utf-8")
+
+    tech_label = "Poly / Crystalline-Si" if norm_tech == "crystalline_silicon" else "Thin-Film"
+    class_label = (
+        names.get(int(class_index), f"class_{class_index}")
+        if (class_index is not None and isinstance(names, dict))
+        else (f"class_{class_index}" if class_index is not None else "all classes")
+    )
+    return {
+        "empty": False,
+        "data_yaml": str(stage_yaml),
+        "stage_dir": str(stage_dir),
+        "target_technology": norm_tech,
+        "target_technology_label": tech_label,
+        "target_class_index": (None if class_index is None else int(class_index)),
+        "target_class_name": str(class_label),
+        "focus_train_count": len(focus_train),
+        "replay_train_count": len(replay_train),
+        "train_count": len(stage_train),
+        "val_count": len(stage_val),
+    }
+
+
 def _file_sha256(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
         for chunk in iter(lambda: f.read(1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _deduplicate_obb_label_lines(raw_text: str) -> tuple[str, bool]:
+    """Remove exact duplicate OBB annotation lines in app-owned replay_bank label copies."""
+    seen: set[str] = set()
+    kept: list[str] = []
+    changed = False
+    for raw_ln in raw_text.splitlines():
+        norm = " ".join(raw_ln.strip().split())
+        if not norm:
+            continue
+        if norm in seen:
+            changed = True
+            continue
+        seen.add(norm)
+        kept.append(raw_ln.strip())
+    out = ("\n".join(kept) + "\n") if kept else ""
+    return out, changed
 
 
 def update_replay_bank(
@@ -1722,6 +2292,12 @@ def update_replay_bank(
     bank.mkdir(parents=True, exist_ok=True)
     resolved_yaml = Path(data_yaml).expanduser().resolve()
     train_paths = _read_split_image_paths(resolved_yaml, "train")
+    protected_resolved: set[Path] = set()
+    for _tp in train_paths:
+        try:
+            protected_resolved.add(_tp.resolve())
+        except OSError:
+            logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 2014")
     sup_manifest: dict[str, Any] = {}
     sup_path = resolved_yaml.parent / "supervision_manifest.json"
     if sup_path.is_file():
@@ -1759,7 +2335,10 @@ def update_replay_bank(
             if any(p.name.startswith(f"{digest}_") for p in existing):
                 continue
             if len(existing) >= max_per_class:
-                victim = rng.choice(existing)
+                evictable = [p for p in existing if p.resolve() not in protected_resolved]
+                if not evictable:
+                    continue
+                victim = rng.choice(evictable)
                 victim_lbl = cls_lbl_dir / f"{victim.stem}.txt"
                 victim_meta = cls_lbl_dir / f"{victim.stem}.meta.json"
                 victim.unlink(missing_ok=True)
@@ -1768,18 +2347,31 @@ def update_replay_bank(
             safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", img.stem)[:48] or "sample"
             dest_name = f"{digest}_{safe_stem}"
             shutil.copy2(img, cls_img_dir / f"{dest_name}{img.suffix.lower()}")
-            shutil.copy2(lbl, cls_lbl_dir / f"{dest_name}.txt")
+            clean_lbl_txt, _ = _deduplicate_obb_label_lines(lbl.read_text(encoding="utf-8", errors="replace"))
+            (cls_lbl_dir / f"{dest_name}.txt").write_text(clean_lbl_txt, encoding="utf-8")
             grp_id = sup_img_groups.get(_path_key(img))
             mod_type = str(sup_group_types.get(grp_id) or "other")
             if mod_type not in {"crystalline_silicon", "thin_film", "other"}:
                 mod_type = "other"
-            active_mask = sup_group_masks.get(grp_id) or sorted(classes)
+            absent_mask_list = sorted({int(x) for x in (sup_absent.get(grp_id) or [])})
+            raw_act_mask = sup_group_masks.get(grp_id) or sorted(classes)
+            active_mask = sorted({int(x) for x in raw_act_mask} | set(classes) | set(absent_mask_list))
             (cls_lbl_dir / f"{dest_name}.meta.json").write_text(
-                json.dumps({"module_type": mod_type, "known_active_classes": list(active_mask), "known_absent_classes": list(sup_absent.get(grp_id, []))}),
+                json.dumps({"module_type": mod_type, "known_active_classes": active_mask, "known_absent_classes": absent_mask_list}),
                 encoding="utf-8",
             )
             added += 1
     return {"replay_bank_dir": str(bank), "added_exemplars": added}
+
+
+def _normalize_replay_base_stem(stem: str, *, strip_digest_prefix: bool = False) -> str:
+    """Normalize an image stem across color and `_gray` mirror variants (and optional `<16-hex>_` replay prefix)."""
+    s = str(stem or "").strip().casefold()
+    if strip_digest_prefix and len(s) > 17 and s[16] == "_" and all(ch in "0123456789abcdef" for ch in s[:16]):
+        s = s[17:]
+    while s.endswith("_gray") and len(s) > 5:
+        s = s[:-5]
+    return s
 
 
 def collect_replay_bank_yaml(
@@ -1788,6 +2380,7 @@ def collect_replay_bank_yaml(
     canonical_names: list[str],
     *,
     exclude_sha256: set[str] | None = None,
+    exclude_base_stems: set[str] | None = None,
     current_train_count: int = 0,
     max_total_ratio: float = 0.12,
     max_per_class_per_run: int = 3,
@@ -1800,6 +2393,7 @@ def collect_replay_bank_yaml(
     if not bank.is_dir():
         return None
     excluded = {str(h)[:16] for h in (exclude_sha256 or ()) if h}
+    excluded_stems = {_normalize_replay_base_stem(st) for st in (exclude_base_stems or ()) if st}
     seen_hashes: set[str] = set()
     rng = random.Random(int(seed))
     exemplars: list[Path] = []
@@ -1814,8 +2408,16 @@ def collect_replay_bank_yaml(
             lbl = _image_label_path(img)
             if not lbl.is_file():
                 continue
+            try:
+                dedup_txt, was_dup = _deduplicate_obb_label_lines(lbl.read_text(encoding="utf-8", errors="replace"))
+                if was_dup and dedup_txt:
+                    lbl.write_text(dedup_txt, encoding="utf-8")
+            except OSError:
+                logging.getLogger(__name__).debug("Skipped in-place replay_bank label dedup for %s", lbl)
             digest = img.name.split("_", 1)[0]
             if digest in excluded or digest in seen_hashes:
+                continue
+            if excluded_stems and _normalize_replay_base_stem(img.stem, strip_digest_prefix=True) in excluded_stems:
                 continue
             candidates.append(img)
         rng.shuffle(candidates)
@@ -1860,6 +2462,7 @@ def collect_replay_bank_yamls(
     canonical_names: list[str],
     *,
     exclude_sha256: set[str] | None = None,
+    exclude_base_stems: set[str] | None = None,
     current_train_count: int = 0,
     technology_filter: str = "all",
     max_total_ratio: float = 0.12,
@@ -1871,7 +2474,8 @@ def collect_replay_bank_yamls(
 
     first = collect_replay_bank_yaml(
         replay_bank_dir, Path(output_dir) / "_raw", canonical_names,
-        exclude_sha256=exclude_sha256, current_train_count=current_train_count,
+        exclude_sha256=exclude_sha256, exclude_base_stems=exclude_base_stems,
+        current_train_count=current_train_count,
         max_total_ratio=max_total_ratio, max_per_class_per_run=max_per_class_per_run, seed=seed,
     )
     if first is None:
@@ -2204,9 +2808,27 @@ def read_run_metrics(
                 "classwise": sd_cw,
             })
     log_available = is_regular_nonsymlink_file(folder / "training.log")
+    if not log_available and metadata.get("log_file"):
+        _meta_install = Path(str(metadata.get("install_folder") or ""))
+        _cand_log = (_meta_install / "logs" / Path(str(metadata["log_file"])).name) if str(_meta_install) else None
+        if _cand_log is not None and is_regular_nonsymlink_file(_cand_log):
+            log_available = True
+    resolved_app_version = str(metadata.get("app_version") or metadata.get("version") or "").strip()
+    if not resolved_app_version:
+        cfg_file = folder / "resolved_run_config.json"
+        if cfg_file.is_file() and not is_link_or_reparse_point(cfg_file):
+            try:
+                cfg_doc = json.loads(cfg_file.read_text(encoding="utf-8"))
+                if isinstance(cfg_doc, dict):
+                    resolved_app_version = str(cfg_doc.get("app_version") or cfg_doc.get("version") or "").strip()
+            except (OSError, json.JSONDecodeError, TypeError, ValueError):
+                logging.getLogger(__name__).debug("Could not read resolved_run_config.json for %s", folder.name, exc_info=True)
+    if resolved_app_version and "app_version" not in metadata:
+        metadata["app_version"] = resolved_app_version
     return {
         "run_name": folder.name,
         "run_dir": str(folder.resolve()),
+        "app_version": resolved_app_version or None,
         "is_sequential": is_sequential,
         "stage_count": len(stage_dirs),
         "stages": stages_payload,
@@ -2255,14 +2877,14 @@ def _run_folder_last_activity(folder: Path, metadata: dict[str, Any] | None = No
             if is_regular_nonsymlink_file(probe):
                 candidates.append(float(probe.stat().st_mtime))
         except OSError:
-            pass
+            logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 2558")
     for sd in _ordered_sequential_stage_dirs(folder):
         for s_probe in (sd / "live_metrics.json", sd / "results.csv", sd / "classwise_metrics.json"):
             try:
                 if is_regular_nonsymlink_file(s_probe):
                     candidates.append(float(s_probe.stat().st_mtime))
             except OSError:
-                pass
+                logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 2565")
     if not candidates:
         try:
             candidates.append(float(folder.stat().st_mtime))
@@ -2327,6 +2949,7 @@ def list_training_runs(
             {
                 "run_name": metrics["run_name"],
                 "run_dir": metrics["run_dir"],
+                "app_version": metrics.get("app_version") or meta.get("app_version") or meta.get("version") or None,
                 "is_sequential": bool(metrics.get("is_sequential")),
                 "stage_count": int(metrics.get("stage_count") or 0),
                 "epochs_recorded": metrics["epochs_recorded"],
@@ -2374,7 +2997,7 @@ def prune_training_runs(
         try:
             protected_dirs.add(Path(active_run_dir).expanduser().resolve(strict=False))
         except OSError:
-            pass
+            logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 2677")
 
     target_name_set: set[str] | None = None
     if run_names is not None:
@@ -2455,7 +3078,7 @@ def prune_training_runs(
                         log_file.unlink(missing_ok=True)
                         removed_logs += 1
                     except OSError:
-                        pass
+                        logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 2758")
 
     return {
         "removed_runs": removed_runs,

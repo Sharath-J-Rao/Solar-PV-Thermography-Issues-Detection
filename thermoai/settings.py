@@ -62,6 +62,8 @@ SCHEMA: list[dict[str, Any]] = [
                   "On CUDA, choose workers from CPUs available to this process (including container quotas; capped at 4 on Windows). Turn off to use Workers exactly."),
                 F("NBS", "NBS (nominal batch)", "int", 64, "Nominal batch size for loss normalisation", min=1, max=4096, arg="nbs"),
                 F("Cos_LR", "Cosine LR", "bool", False, "Use a cosine LR scheduler", arg="cos_lr"),
+            F("OneCycleLR", "OneCycleLR (per-batch)", "bool", False,
+              "Opt-in per-batch Leslie Smith 1cycle scheduler for faster convergence on fresh runs (60–80 epochs). Replaces linear warmup."),
             ]},
             {"title": "Data augmentation", "fields": [
                 F("Mosaic", "Mosaic", "float", 1.0, "Mosaic probability (0-1)", min=0, max=1, arg="mosaic"),
@@ -95,11 +97,11 @@ SCHEMA: list[dict[str, Any]] = [
                 F("Warmup_Epochs", "Warmup epochs", "float", 3.0, "Warmup duration", min=0, max=100, arg="warmup_epochs"),
                 F("Warmup_Momentum", "Warmup momentum", "float", 0.8, "Warmup momentum", min=0, max=1, arg="warmup_momentum"),
                 F("Warmup_Bias_LR", "Warmup bias LR", "float", 0.1, "Warmup bias learning rate", min=0, max=1, arg="warmup_bias_lr"),
-                F("Label_Smoothing", "Label smoothing", "float", 0.0, "Label smoothing epsilon", min=0, max=1, arg="label_smoothing"),
+                F("Label_Smoothing", "Label smoothing", "float", 0.0, "Label smoothing epsilon (legacy; sent only if non-zero)", min=0, max=1, arg="label_smoothing", legacy=True),
                 F("Close_Mosaic", "Close mosaic", "int", 10, "Disable mosaic for the last N epochs", min=0, max=1000, arg="close_mosaic"),
                 F("Dropout", "Dropout", "float", 0.0, "Dropout probability", min=0, max=1, arg="dropout"),
-                F("AMP", "AMP", "bool", False,
-                  "Automatic mixed precision (engine default is off until validated on the target GPU)", arg="amp"),
+                F("AMP", "AMP", "bool", True,
+                  "Automatic mixed precision (enabled by default on CUDA GPUs; automatically disabled on CPU)", arg="amp"),
                 F("Fraction", "Dataset fraction", "float", 1.0, "Fraction of the dataset to use (0-1)", min=0.01, max=1, arg="fraction"),
                 F("Multi_Scale", "Multi-scale", "bool", False, "Multi-scale training", arg="multi_scale"),
             ]},
@@ -113,6 +115,9 @@ SCHEMA: list[dict[str, Any]] = [
                 F("Deterministic", "Deterministic", "bool", False, "Off by default for CUDA throughput. Deterministic kernels can be slower; enable only when run-to-run reproducibility is required.", arg="deterministic"),
                 F("Seed", "Random seed", "int", 42, "RNG seed (0 = random each run)", min=0, max=2**31 - 1),
                 F("SavePeriod", "Save period", "int", -1, "Checkpoint every N epochs (-1 = off)", min=-1, max=1000, arg="save_period"),
+            F("ValPeriod", "Validate every N epochs", "int", 1,
+              "Optional validation interval (1 = validate every epoch, default). Setting 2–5 skips intermediate validation passes while always validating Epoch 1 and the final 2 epochs.",
+              min=1, max=50),
                 F("TimeLimit", "Time limit (h)", "float", 0.0, "Max training hours (0 = no limit)", min=0, max=1000),
                 F("Cache", "Cache", "select", "False", "Cache images to RAM/disk", options=["False", "True", "ram", "disk"]),
                 F("CopyPasteMode", "Copy-paste mode", "select", "flip", "Strategy when copy-paste > 0",
@@ -137,10 +142,19 @@ SCHEMA: list[dict[str, Any]] = [
                 F("Device", "YOLO inference device", "select", "auto", "Auto selects CUDA when PyTorch reports an available NVIDIA GPU; choose CPU to force CPU inference.", options=_DEVICES, wired=True),
                 F("RawBatchSize", "Raw-image GPU batch size", "int", 8, "Number of complete raw images sent together through the single loaded YOLO model (auto-scales to 24 on >=20 GB CUDA GPUs when left at 8).", min=1, max=64, wired=True),
                 F("RawLoadWorkers", "Raw-image loading workers", "int", 4, "CPU threads that decode and prepare raw images in parallel before GPU batching. Does not create extra YOLO models.", min=1, max=16, wired=True),
-                F("TileBatchSize", "Orthomosaic GPU tile batch size", "int", 8, "Number of orthomosaic tiles sent together to the single loaded YOLO model (auto-scales to 24 on >=20 GB CUDA GPUs when left at 8).", min=1, max=64, wired=True),
+                F("TileBatchSize", "Orthomosaic GPU tile batch size", "int", 24, "Number of orthomosaic tiles sent together to the single loaded YOLO model (24 initially on >=20 GiB GPUs such as RTX 4090; 16 on 11-19 GiB; 8 on <11 GiB).", min=1, max=64, wired=True),
                 F("AnomalyOutputMode", "Detected raw-image copy location", "select", "sibling",
                   "Sibling keeps the traditional folder beside raw inputs. Application stores copies under the selected project in the application data folder (useful for read-only inputs).",
                   options=["sibling", "application"], wired=True),
+                F("HybridInMemoryLoader", "Hybrid in-memory orthomosaic loader", "bool", False,
+                  "Optional adaptive single-read RAM preload when peak working memory fits within the RAM ceiling (off by default to keep streaming windowed GDAL execution predictable).",
+                  wired=True),
+                F("HybridMaxRamMB", "Hybrid in-memory RAM cap (MB)", "int", 2048,
+                  "Maximum uncompressed orthomosaic size (MB) eligible for single-read RAM slicing (also bounded to 25% of available host RAM).",
+                  min=128, max=16384, wired=True),
+                F("FastBatchLightweightZip", "Fast batch lightweight ZIP export", "bool", True,
+                  "Write GeoJSON, KML, CSV, and manifest immediately during Batch Folder runs without blocking the GPU queue on 500 crop JPEGs (full image ZIP builds automatically on download).",
+                  wired=True),
             ]},
         ],
     },
@@ -239,21 +253,35 @@ SCHEMA: list[dict[str, Any]] = [
 # Hard-coded presets taken from the thermal app (Quick Presets).
 PRESETS: dict[str, dict[str, Any]] = {
     "ir_cpu": {"Device": "cpu", "FineTune": False, "ResumeFromLast": False, "Epochs": 75, "Batch": 8, "Workers": 4, "LR0": 0.005, "Mosaic": 0.5, "Degrees": 0.0, "FlipLR": 0.3, "HSV_H": 0.0, "HSV_S": 0.0, "HSV_V": 0.2},
-    "ir_gpu": {"Device": "cuda", "FineTune": False, "ResumeFromLast": False, "Epochs": 150, "Batch": 8, "Workers": 8, "LR0": 0.005, "Mosaic": 0.5, "Degrees": 0.0, "FlipLR": 0.3, "HSV_H": 0.0, "HSV_S": 0.0, "HSV_V": 0.2},
+    "ir_gpu": {"Device": "cuda", "FineTune": False, "ResumeFromLast": False, "Epochs": 150, "Batch": 8, "Workers": 8, "AutoWorkers": True, "AMP": True, "Cache": "False", "LR0": 0.005, "Warmup_Bias_LR": 0.0, "Mosaic": 0.5, "Degrees": 0.0, "FlipLR": 0.3, "HSV_H": 0.0, "HSV_S": 0.0, "HSV_V": 0.2},
+    "ir_gpu_fast_2h": {
+        "Device": "cuda", "TrainDevice": "auto", "FineTune": False, "BaseModel": "", "ResumeFromLast": False,
+        "Epochs": 60, "Patience": 18, "Batch": 16, "Workers": 4, "AutoWorkers": True, "Cache": "False",
+        "Optimizer": "AdamW", "LR0": 0.0005, "LR_Final": 0.01, "Cos_LR": True,
+        "Warmup_Epochs": 3.0, "Warmup_Bias_LR": 0.0, "Weight_Decay": 0.0005, "Freeze": 0, "AMP": True,
+        "Box": 7.5, "Cls": 0.5, "Label_Smoothing": 0.0, "AutoAugment": "None", "Erasing": 0.0,
+        "Mosaic": 0.5, "Close_Mosaic": 10, "Degrees": 0.0, "Perspective": 0.0, "Shear": 0.0,
+        "Translate": 0.1, "Scale": 0.5, "FlipLR": 0.5, "FlipUD": 0.0,
+        "HSV_H": 0.0, "HSV_S": 0.0, "HSV_V": 0.2,
+    },
     "ir_gpu_fresh": {
-        "Device": "cuda", "FineTune": False, "ResumeFromLast": False,
-        "Epochs": 150, "Patience": 30, "Batch": 8, "Workers": 4, "AutoWorkers": True,
-        "Optimizer": "AdamW", "LR0": 0.002, "LR_Final": 0.01, "Cos_LR": True,
-        "Warmup_Epochs": 5.0, "Weight_Decay": 0.0005, "Freeze": 0, "AMP": True,
-        "Mosaic": 0.5, "Close_Mosaic": 15, "Degrees": 0.0, "FlipLR": 0.5, "FlipUD": 0.0,
+        "Device": "cuda", "TrainDevice": "auto", "FineTune": False, "BaseModel": "", "ResumeFromLast": False,
+        "Epochs": 150, "Patience": 30, "Batch": 8, "Workers": 4, "AutoWorkers": True, "Cache": "False",
+        "Optimizer": "AdamW", "LR0": 0.0005, "LR_Final": 0.01, "Cos_LR": True,
+        "Warmup_Epochs": 5.0, "Warmup_Bias_LR": 0.0, "Weight_Decay": 0.0005, "Freeze": 0, "AMP": True,
+        "Box": 7.5, "Cls": 0.5, "Label_Smoothing": 0.0, "AutoAugment": "None", "Erasing": 0.0,
+        "Mosaic": 0.5, "Close_Mosaic": 15, "Degrees": 0.0, "Perspective": 0.0, "Shear": 0.0,
+        "Translate": 0.1, "Scale": 0.5, "FlipLR": 0.5, "FlipUD": 0.0,
         "HSV_H": 0.0, "HSV_S": 0.0, "HSV_V": 0.2,
     },
     "ir_gpu_finetune": {
-        "Device": "cuda", "FineTune": True, "ResumeFromLast": False,
-        "Epochs": 25, "Patience": 8, "Batch": 8, "Workers": 4, "AutoWorkers": True,
-        "Optimizer": "AdamW", "LR0": 0.0005, "LR_Final": 0.05, "Cos_LR": True,
-        "Warmup_Epochs": 1.5, "Weight_Decay": 0.0005, "Freeze": 0, "AMP": True,
-        "Mosaic": 0.25, "Close_Mosaic": 5, "Degrees": 0.0, "FlipLR": 0.5, "FlipUD": 0.0,
+        "Device": "cuda", "TrainDevice": "auto", "FineTune": True, "ResumeFromLast": False,
+        "Epochs": 25, "Patience": 8, "Batch": 8, "Workers": 4, "AutoWorkers": True, "Cache": "False",
+        "Optimizer": "AdamW", "LR0": 0.0003, "LR_Final": 0.05, "Cos_LR": True,
+        "Warmup_Epochs": 1.5, "Warmup_Bias_LR": 0.0, "Weight_Decay": 0.0005, "Freeze": 0, "AMP": True,
+        "Box": 7.5, "Cls": 0.5, "Label_Smoothing": 0.0, "AutoAugment": "None", "Erasing": 0.0,
+        "Mosaic": 0.25, "Close_Mosaic": 5, "Degrees": 0.0, "Perspective": 0.0, "Shear": 0.0,
+        "Translate": 0.1, "Scale": 0.5, "FlipLR": 0.5, "FlipUD": 0.0,
         "HSV_H": 0.0, "HSV_S": 0.0, "HSV_V": 0.2,
     },
 }
@@ -305,6 +333,11 @@ def coerce(field: dict[str, Any], value: Any) -> Any:
             if str(value) not in [str(o) for o in field["options"]]:
                 raise ValueError("choose one of: " + ", ".join(map(str, field["options"])))
             return str(value)
+        if typ == "secret":
+            s_sec = "" if value is None else str(value).strip()
+            if s_sec:
+                raise ValueError("secret credentials cannot be stored in plaintext settings; use SecretStore")
+            return ""
         if typ == "color":
             s = str(value).strip()
             if len(s) != 7 or not s.startswith("#") or any(c not in "0123456789abcdefABCDEF" for c in s[1:]):
@@ -451,7 +484,7 @@ def _effective_cpu_count() -> int:
             if value is not None and int(value) > 0:
                 return int(value)
         except (OSError, TypeError, ValueError, NotImplementedError):
-            pass
+            logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 473")
     affinity = getattr(os, "sched_getaffinity", None)
     if callable(affinity):
         try:
@@ -459,7 +492,7 @@ def _effective_cpu_count() -> int:
             if value > 0:
                 return value
         except (OSError, TypeError, ValueError, NotImplementedError):
-            pass
+            logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 481")
     return max(1, int(os.cpu_count() or 1))
 
 

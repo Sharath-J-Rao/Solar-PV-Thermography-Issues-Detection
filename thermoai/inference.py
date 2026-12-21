@@ -87,12 +87,41 @@ def project_ortho_box_to_nearest_raw_frames(
             continue
         if not np.isfinite(raw_pts).all():
             continue
+        # HR-61-P1-MULTIVIEW-HULL: Reject unanchored relative reconstructions and validate projected boxes
+        # against the RANSAC inlier support_polygon so unsupported corner extrapolations are not selected.
+        if frame.get("absolute_anchor_verified") is False or frame.get("relative_reconstruction_only") is True:
+            continue
         rcx, rcy = float(raw_pts[:, 0].mean()), float(raw_pts[:, 1].mean())
-        inside = (0.0 <= rcx <= w) and (0.0 <= rcy <= h)
+        inside_bounds = (0.0 <= rcx <= w) and (0.0 <= rcy <= h)
+        inside_support = True
+        supp_raw = frame.get("support_polygon")
+        if inside_bounds and isinstance(supp_raw, (list, tuple)) and len(supp_raw) >= 3:
+            try:
+                from shapely.geometry import Point as _ShpPoint, Polygon as _ShpPolygon
+                supp_pts = [(float(p[0]), float(p[1])) for p in supp_raw if isinstance(p, (list, tuple)) and len(p) >= 2]
+                if len(supp_pts) >= 3:
+                    supp_poly = _ShpPolygon(supp_pts)
+                    if supp_poly.is_valid and not supp_poly.is_empty:
+                        raw_ext = max(
+                            max(p[0] for p in supp_pts) - min(p[0] for p in supp_pts),
+                            max(p[1] for p in supp_pts) - min(p[1] for p in supp_pts),
+                        )
+                        supp_zone = supp_poly.buffer(max(24.0, raw_ext * 0.12))
+                        cand_poly = _ShpPolygon([(float(x), float(y)) for x, y in raw_pts])
+                        if cand_poly.is_valid and cand_poly.area > 1e-3:
+                            supp_frac = float(cand_poly.intersection(supp_zone).area) / float(cand_poly.area)
+                            inside_support = supp_frac >= 0.35
+                        else:
+                            inside_support = bool(supp_zone.covers(_ShpPoint(rcx, rcy)))
+            except Exception:
+                inside_support = True
+        inside = bool(inside_bounds and inside_support)
         img_name = Path(img_path).name
         is_pref = 0 if (inside and img_name.casefold() in preferred) else 1
-        in_rank = 0 if inside else 1
-        dist = float(np.hypot(rcx - (w * 0.5), rcy - (h * 0.5)))
+        in_rank = 0 if inside else (1 if inside_bounds else 2)
+        reproj_err = frame.get("median_reprojection_error_px")
+        reproj_penalty = (float(reproj_err) * 18.0) if (reproj_err is not None and bool(np.isfinite(float(reproj_err)))) else 0.0
+        dist = float(np.hypot(rcx - (w * 0.5), rcy - (h * 0.5))) + reproj_penalty
         scored.append((
             is_pref,
             in_rank,
@@ -101,6 +130,7 @@ def project_ortho_box_to_nearest_raw_frames(
                 "image_name": img_name,
                 "image_path": img_path,
                 "inside_frame": inside,
+                "inside_support_hull": inside_support,
                 "marker_px": [round(rcx, 2), round(rcy, 2)],
                 "marker_norm": [round(rcx / w, 5), round(rcy / h, 5)],
                 "polygon_px": [[round(float(x), 2), round(float(y), 2)] for x, y in raw_pts],
@@ -108,7 +138,15 @@ def project_ortho_box_to_nearest_raw_frames(
             },
         ))
     scored.sort(key=lambda item: (item[0], item[1], item[2]))
-    chosen = tuple(item[3] for item in scored[:top_k])
+    # HR-79-OPT2-HULL-FALLBACK: Prefer inside-hull frames (in_rank==0) first; if none exist,
+    # fall back to in-bounds registered frames (in_rank==1) so edge-of-frame issues still get raw views.
+    has_supported_frame = any(item[1] == 0 for item in scored)
+    chosen_list: list[dict[str, Any]] = []
+    for _pref_r, rank_r, _dist_r, rec in scored[:top_k]:
+        if not has_supported_frame and rank_r == 1:
+            rec = {**rec, "inside_frame": True}
+        chosen_list.append(rec)
+    chosen = tuple(chosen_list)
     paths = tuple(str(m["image_path"]) for m in chosen)
     return paths, chosen
 
@@ -240,7 +278,7 @@ def _estimate_raw_image_gsd_m_per_px(
                         if raw_fl is None:
                             raw_fl = exif_ifd.get(37386)
                 except Exception:
-                    pass
+                    logging.getLogger(__name__).debug("Non-fatal fallback at line 243", exc_info=True)
                 if raw_35 is not None:
                     focal_35mm = float(raw_35)
                 if raw_fl is not None:
@@ -588,7 +626,7 @@ class InferenceConfig:
     module_min_size_ratio: float = 0.60
     raw_batch_size: int = 8
     raw_workers: int = 4
-    tile_batch_size: int = 8
+    tile_batch_size: int = 24
     tile_reader_workers: int = 4
     tile_prefetch_batches: int = 4
     nodata_skip_fraction: float = 0.01
@@ -604,6 +642,9 @@ class InferenceConfig:
     pass2_conf_floor: float = 0.12
     pass2_min_delta_t_c: float = 2.5
     reflectance_map_path: str | None = None
+    module_type: str = "other"
+    hybrid_in_memory_loader: bool = False
+    hybrid_max_ram_mb: int = 2048
 
     def __post_init__(self) -> None:
         if self.tile_width < 64 or self.tile_height < 64:
@@ -891,9 +932,162 @@ def get_raster_display_profile(asset: str | Path):
     )
 
 
+import threading
+
+_ACTIVE_ORTHO_RAM_CACHE_LOCK = threading.Lock()
+_ACTIVE_ORTHO_RAM_CACHE: dict[str, Any] = {
+    "key": None,
+    "rgb": None,
+    "valid_2d": None,
+}
+
+
+def _available_ram_bytes_safe() -> int | None:
+    try:
+        import psutil
+        avail = int(psutil.virtual_memory().available)
+        return avail if avail > 0 else None
+    except Exception:
+        logging.getLogger(__name__).debug("psutil available RAM probe unavailable", exc_info=True)
+    try:
+        if hasattr(os, "sysconf") and "SC_AVPHYS_PAGES" in os.sysconf_names and "SC_PAGE_SIZE" in os.sysconf_names:
+            avail = int(os.sysconf("SC_AVPHYS_PAGES")) * int(os.sysconf("SC_PAGE_SIZE"))
+            return avail if avail > 0 else None
+    except Exception:
+        logging.getLogger(__name__).debug("sysconf available RAM probe unavailable", exc_info=True)
+    return None
+
+
+def get_cached_in_memory_orthomosaic(asset: str | Path) -> tuple[np.ndarray, np.ndarray] | None:
+    """Return `(rgb_uint8_hwc, valid_2d_bool)` if `asset` matches the active in-memory orthomosaic cache."""
+    try:
+        p = Path(asset).expanduser().resolve(strict=True)
+        st = p.stat()
+        key = (str(p), int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return None
+    with _ACTIVE_ORTHO_RAM_CACHE_LOCK:
+        if _ACTIVE_ORTHO_RAM_CACHE.get("key") == key and _ACTIVE_ORTHO_RAM_CACHE.get("rgb") is not None:
+            return _ACTIVE_ORTHO_RAM_CACHE["rgb"], _ACTIVE_ORTHO_RAM_CACHE["valid_2d"]
+    return None
+
+
+def clear_cached_in_memory_orthomosaic() -> bool:
+    """Release any cached in-memory orthomosaic buffer and return True iff a buffer was freed."""
+    with _ACTIVE_ORTHO_RAM_CACHE_LOCK:
+        had_buffer = _ACTIVE_ORTHO_RAM_CACHE.get("rgb") is not None
+        _ACTIVE_ORTHO_RAM_CACHE["key"] = None
+        _ACTIVE_ORTHO_RAM_CACHE["rgb"] = None
+        _ACTIVE_ORTHO_RAM_CACHE["valid_2d"] = None
+    return had_buffer
+
+
+@contextmanager
+def _fast_gdal_env(rasterio_mod: Any, *, cache_mb: int = 512, num_threads: str = "2"):
+    """Suppress slow GDAL sibling-directory scans and keep GDAL threads safe inside ThreadPoolExecutors."""
+    env_cls = getattr(rasterio_mod, "Env", None)
+    if callable(env_cls):
+        with env_cls(GDAL_DISABLE_READDIR_ON_OPEN="TRUE", GDAL_CACHEMAX=int(cache_mb), GDAL_NUM_THREADS=str(num_threads)):
+            yield
+    else:
+        yield
+
+
+def _try_preload_orthomosaic_in_memory(
+    asset: Path,
+    info: Any,
+    *,
+    max_ram_mb: int = 2048,
+    max_avail_ram_fraction: float = 0.25,
+) -> tuple[np.ndarray, np.ndarray, str] | None:
+    """Single-read RAM loader for orthomosaics within the configured RAM budget; returns None to fall back to windowed reads."""
+    # HR-64-HYBRID-RAM-LOADER: Check existing 1-site RAM cache first so re-reads within the same site take 0 ms.
+    cached = get_cached_in_memory_orthomosaic(asset)
+    if cached is not None:
+        return cached[0], cached[1], "in_memory_cached"
+
+    if getattr(info, "kind", None) != "raster":
+        return None
+    w, h = int(getattr(info, "width", 0) or 0), int(getattr(info, "height", 0) or 0)
+    if w <= 0 or h <= 0:
+        return None
+
+    cap_bytes = max(128, int(max_ram_mb or 2048)) * 1024 * 1024
+    avail = _available_ram_bytes_safe()
+    # Bound peak temporary decode working set to <=20% of available host RAM so Windows never silently swaps to disk.
+    ram_budget = min(cap_bytes, int(avail * min(0.20, float(max_avail_ram_fraction)))) if avail is not None else cap_bytes
+
+    # Pre-check minimum peak footprint (data + mask + rgb copy >= 8 bytes/pixel even for 8-bit 3-band)
+    if (w * h * 8) > ram_budget:
+        return None
+
+    try:
+        import rasterio
+    except ImportError:
+        return None
+
+    try:
+        resolved_p = asset.expanduser().resolve(strict=True)
+        st = resolved_p.stat()
+        indexes, value_range, palette_values = get_raster_display_profile(resolved_p)
+        with _fast_gdal_env(rasterio, num_threads="ALL_CPUS"), rasterio.open(resolved_p) as ds:
+            if (ds.width, ds.height) != (w, h):
+                return None
+            itemsize = max(np.dtype(ds.dtypes[i - 1]).itemsize for i in indexes)
+            # Peak allocation: masked read data + mask + dataset_valid + scaling float32 (if >1 byte/band) + uint8 RGB
+            scale_extra = (len(indexes) * 4) if itemsize > 1 else 0
+            est_peak_bytes = w * h * (len(indexes) * itemsize * 2 + 6 + scale_extra)
+            if est_peak_bytes > ram_budget:
+                return None
+            dataset_valid = ds.dataset_mask() > 0
+            if palette_values is not None:
+                indexed = ds.read(1, masked=True)
+                values = np.asarray(indexed.data)
+                valid_2d = (~np.ma.getmaskarray(indexed)) & dataset_valid & _palette_index_valid_mask(values, len(palette_values))
+                rgb = raster_window_to_rgb(values, valid_2d, value_range, palette_values, channel_first=False)
+            else:
+                data = ds.read(indexes=list(indexes), masked=True)
+                valid_3d = (~np.ma.getmaskarray(data)) & dataset_valid[None, :, :]
+                values = _apply_raster_display_scaling(np.asarray(data.data), indexes, ds.scales, ds.offsets)
+                if not np.issubdtype(values.dtype, np.integer):
+                    valid_3d &= np.isfinite(values)
+                del data
+                rgb = _to_rgb_uint8(values, valid_3d, value_range=value_range, channel_first=True)
+                valid_2d = np.any(valid_3d, axis=0) if valid_3d.ndim == 3 else valid_3d
+                del values, valid_3d
+        with _ACTIVE_ORTHO_RAM_CACHE_LOCK:
+            _ACTIVE_ORTHO_RAM_CACHE["key"] = (str(resolved_p), int(st.st_mtime_ns), int(st.st_size))
+            _ACTIVE_ORTHO_RAM_CACHE["rgb"] = rgb
+            _ACTIVE_ORTHO_RAM_CACHE["valid_2d"] = valid_2d
+        return rgb, valid_2d, "in_memory"
+    except MemoryError:
+        clear_cached_in_memory_orthomosaic()
+        return None
+    except Exception:
+        logging.getLogger(__name__).debug("Hybrid in-memory preload skipped; using windowed Rasterio fallback", exc_info=True)
+        return None
+
+
 @contextmanager
 def _open_asset_window_reader(asset: Path, info, *, model_profile=None):
     """Open an asset once and serve all tile windows with a consistent display profile."""
+    # HR-64-HYBRID-RAM-LOADER: Serve sub-windows directly from the 1-site RAM cache whenever available!
+    if model_profile is None and getattr(info, "kind", None) == "raster":
+        cached_pair = get_cached_in_memory_orthomosaic(asset)
+        if cached_pair is not None:
+            c_rgb, c_valid_2d = cached_pair
+
+            def read_cached_window(x_off: int, y_off: int, width: int, height: int):
+                x_off, y_off, width, height = _validated_window(x_off, y_off, width, height)
+                if x_off + width > c_rgb.shape[1] or y_off + height > c_rgb.shape[0]:
+                    raise InferenceError("Requested inference window is outside the raster bounds.")
+                sub_rgb = c_rgb[y_off:y_off + height, x_off:x_off + width]
+                sub_val = c_valid_2d[y_off:y_off + height, x_off:x_off + width]
+                return np.moveaxis(sub_rgb, -1, 0), np.repeat(sub_val[None, :, :], 3, axis=0)
+
+            yield read_cached_window, None
+            return
+
     if info.kind == "raster":
         try:
             import rasterio
@@ -905,7 +1099,7 @@ def _open_asset_window_reader(asset: Path, info, *, model_profile=None):
         else:
             indexes, value_range = model_profile
             palette_values = None
-        with rasterio.open(asset) as ds:
+        with _fast_gdal_env(rasterio), rasterio.open(asset) as ds:
             if (ds.width, ds.height) != (info.width, info.height):
                 raise InferenceError("Raster dimensions changed after asset inspection.")
             if info.transform is not None and tuple(ds.transform)[:6] != tuple(info.transform):
@@ -1010,7 +1204,8 @@ def _to_rgb_uint8(
     else:
         raise InferenceError(f"Unsupported tile array shape: {a.shape}")
 
-    channel_valid = np.isfinite(a)
+    # HR-63-BATCH-PERF: Integer dtypes (e.g. uint8/uint16) cannot hold NaN/Inf; avoid full-tile boolean allocation.
+    channel_valid = np.ones(a.shape, dtype=bool) if np.issubdtype(a.dtype, np.integer) else np.isfinite(a)
     if valid_mask is not None:
         mask = np.asarray(valid_mask, dtype=bool)
         mask_channel_first = (
@@ -1506,7 +1701,7 @@ def _verify_standalone_raw_multiview(
                 if len(tm_list) == len(combined):
                     combined = tuple(replace(d, **tm) if tm else d for d, tm in zip(combined, tm_list))
             except Exception:
-                pass
+                logging.getLogger(__name__).debug("Non-fatal fallback at line 1510", exc_info=True)
         final_results.append(
             replace(
                 res,
@@ -1557,6 +1752,37 @@ class InferencePipeline:
         self._adaptive_raw_batch_size = self.config.raw_batch_size
         self._adaptive_tile_batch_size = self.config.tile_batch_size
         self.multiband_profile = multiband_profile
+        # HR-66-PERSISTENT-POST-POOL: Benchmark-tuned persistent bounded pool reused across all batches
+        # (2 workers avoids OpenCV thread oversubscription; override with SOLARPV_POSTPROCESS_WORKERS).
+        env_pw = str(os.environ.get("SOLARPV_POSTPROCESS_WORKERS", "") or "").strip()
+        try:
+            configured_pw = int(env_pw) if env_pw else 2
+        except ValueError:
+            configured_pw = 2
+        self._postprocess_worker_count = max(1, min(4, configured_pw, os.cpu_count() or 2))
+        self._postprocess_pool: Any = None
+        self._postprocess_pool_lock = threading.Lock()
+
+    def _get_postprocess_pool(self):
+        with self._postprocess_pool_lock:
+            if self._postprocess_pool is None:
+                from concurrent.futures import ThreadPoolExecutor
+                self._postprocess_pool = ThreadPoolExecutor(
+                    max_workers=self._postprocess_worker_count,
+                    thread_name_prefix="heliorise-post-worker",
+                )
+            return self._postprocess_pool
+
+    def close(self) -> None:
+        """Shut down the persistent bounded post-processing worker pool cleanly."""
+        with self._postprocess_pool_lock:
+            pool = self._postprocess_pool
+            self._postprocess_pool = None
+        if pool is not None:
+            try:
+                pool.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                logging.getLogger(__name__).debug("Post-process pool shutdown warning", exc_info=True)
 
     def _check_cancelled(self) -> None:
         if self.cancel_check is not None and self.cancel_check():
@@ -1591,9 +1817,15 @@ class InferencePipeline:
                     results.append((None, str(exc)))
             return results
         try:
-            batch_results = [split_or_trim_multi_module_boxes(preds, img) for preds, img in zip(self.batch_detector_fn(images), images)]
-            if not isinstance(batch_results, list) or len(batch_results) != len(images):
+            raw_preds = self.batch_detector_fn(images)
+            if not isinstance(raw_preds, list) or len(raw_preds) != len(images):
                 raise InferenceError("Batched detector returned an unexpected number of tile results.")
+            # HR-66-PERSISTENT-POST-POOL: Reuse the persistent bounded worker pool for box splitting (zero per-batch pool churn).
+            if any(bool(p) for p in raw_preds) and len(images) >= 2 and self._postprocess_worker_count > 1:
+                _pp = self._get_postprocess_pool()
+                batch_results = list(_pp.map(lambda pair: split_or_trim_multi_module_boxes(pair[0], pair[1]) if pair[0] else [], zip(raw_preds, images)))
+            else:
+                batch_results = [split_or_trim_multi_module_boxes(preds, img) if preds else [] for preds, img in zip(raw_preds, images)]
             return [(list(detections), None) for detections in batch_results]
         except InferenceCancelled:
             raise
@@ -1705,7 +1937,37 @@ class InferencePipeline:
             )
             normalized_orthomosaic_rgb = None
             normalized_orthomosaic_valid = None
-            if effective_contrast_method != "none" and self.multiband_profile is None and info.kind == "raster" and (info.width * info.height) <= 120_000_000:
+            preloaded_ram_rgb = None
+            preloaded_ram_valid = None
+            loader_mode_used = "windowed"
+            if bool(self.config.hybrid_in_memory_loader) and self.multiband_profile is None and info.kind == "raster":
+                ram_loaded = _try_preload_orthomosaic_in_memory(
+                    asset,
+                    info,
+                    max_ram_mb=int(self.config.hybrid_max_ram_mb or 2048),
+                )
+                if ram_loaded is not None:
+                    preloaded_ram_rgb, preloaded_ram_valid, loader_mode_used = ram_loaded
+                    self._progress(
+                        phase="tiling",
+                        asset_path=str(asset),
+                        tile_current=0,
+                        tile_total=len(windows),
+                        loader_mode=loader_mode_used,
+                        message=(
+                            f"Hybrid RAM loader active ({asset.name}: {info.width}×{info.height} preloaded once into RAM; "
+                            f"slicing {len(windows)} tiles without windowed GDAL re-reads)."
+                        ),
+                    )
+
+            if (
+                preloaded_ram_rgb is None
+                and effective_contrast_method != "none"
+                and self.config.thermal_contrast_tables_only
+                and self.multiband_profile is None
+                and info.kind == "raster"
+                and (info.width * info.height) <= 16_000_000
+            ):
                 with _open_asset_window_reader(asset, info) as (full_read_window, full_value_range):
                     full_raw, full_valid = full_read_window(0, 0, info.width, info.height)
                     full_rgb = _to_rgb_uint8(full_raw, full_valid, value_range=full_value_range, channel_first=True)
@@ -1722,14 +1984,33 @@ class InferencePipeline:
                     del full_valid, full_rgb
 
             def _read_tile_chunk(chunk: list[TileWindow]):
-                """Read a lane using the calling pool thread's persistent reader handle."""
+                """Slice from preloaded NumPy RAM buffer (when active) or read via thread-local Rasterio handle."""
                 prepared: list[tuple[TileWindow, np.ndarray | None, str | None, bool]] = []
-                read_window, value_range = reader_local.reader
+                read_window, value_range = getattr(reader_local, "reader", (None, None))
                 for win in chunk:
                     if producer_stop.is_set():
                         break
                     try:
-                        if normalized_orthomosaic_rgb is not None:
+                        if preloaded_ram_rgb is not None and preloaded_ram_valid is not None:
+                            v_slice = preloaded_ram_valid[win.y_off:win.y_off + win.height, win.x_off:win.x_off + win.width]
+                            valid_fraction = float(v_slice.mean()) if v_slice.size else 0.0
+                            if valid_fraction == 0.0 or valid_fraction < self.config.nodata_skip_fraction:
+                                prepared.append((win, None, None, True))
+                                continue
+                            tile_data = preloaded_ram_rgb[
+                                win.y_off:win.y_off + win.height,
+                                win.x_off:win.x_off + win.width,
+                            ]
+                            if effective_contrast_method != "none":
+                                tile_data = apply_thermal_contrast_normalization(
+                                    tile_data,
+                                    v_slice,
+                                    method=effective_contrast_method,
+                                    tables_only=self.config.thermal_contrast_tables_only,
+                                )
+                            elif self.config.force_grayscale:
+                                tile_data = _convert_rgb_to_grayscale_3ch(tile_data)
+                        elif normalized_orthomosaic_rgb is not None:
                             if normalized_orthomosaic_valid is not None:
                                 v_slice = normalized_orthomosaic_valid[win.y_off:win.y_off + win.height, win.x_off:win.x_off + win.width]
                                 valid_fraction = float(v_slice.mean()) if v_slice.size else 0.0
@@ -1741,6 +2022,7 @@ class InferencePipeline:
                                 win.x_off:win.x_off + win.width,
                             ].copy()
                         else:
+                            assert read_window is not None
                             raw_win, valid_mask = read_window(win.x_off, win.y_off, win.width, win.height)
                             if valid_mask is not None:
                                 valid = np.asarray(valid_mask, dtype=bool)
@@ -1776,8 +2058,9 @@ class InferencePipeline:
                 try:
                     offset = 0
                     reader_count = min(int(self.config.tile_reader_workers), 4)
+                    pool_init = None if preloaded_ram_rgb is not None else initialize_reader
                     with ThreadPoolExecutor(max_workers=reader_count, thread_name_prefix="solar-tile-reader",
-                                            initializer=initialize_reader) as readers:
+                                            initializer=pool_init) as readers:
                         while offset < len(windows) and not producer_stop.is_set():
                             batch_size = max(1, min(effective_batch_size, self._adaptive_tile_batch_size))
                             batch_windows = windows[offset:offset + batch_size]
@@ -1861,20 +2144,24 @@ class InferencePipeline:
                                      f"{batch_start + len(batch_windows)} of {len(windows)}."),
                         )
                         predictions = self._predict_tile_batch(batch_images)
-                        for win, tile_img, (tile_dets, prediction_error) in zip(valid_windows, batch_images, predictions):
-                            self._check_cancelled()
-                            pending_batch_tiles = max(0, pending_batch_tiles - 1)
-                            if prediction_error or tile_dets is None:
-                                tile_errors.append(f"{win.tile_id}: inference failed: {prediction_error or 'no result'}")
-                                continue
-                            processed_tile_count += 1
-                            eff_ortho_floor = (
-                                min(self.config.conf_thresh, self.config.pass2_conf_floor)
-                                if self.config.hybrid_missed_defect_pipeline
-                                else self.config.conf_thresh
-                            )
-                            tile_mapped_dets: list[OBBDetection] = []
-                            for det in tile_dets:
+                        eff_ortho_floor = (
+                            min(self.config.conf_thresh, self.config.pass2_conf_floor)
+                            if self.config.hybrid_missed_defect_pipeline
+                            else self.config.conf_thresh
+                        )
+                        try:
+                            _spot_mt = normalize_module_type(self.config.module_type, allow_mixed=True)
+                        except Exception:
+                            _spot_mt = "other"
+                        _spot_cls_idx = 21 if _spot_mt == "thin_film" else 1
+
+                        def _postprocess_one_tile(item_triple):
+                            t_win, t_img, (t_dets, t_err) = item_triple
+                            if t_err or t_dets is None:
+                                return None, f"{t_win.tile_id}: inference failed: {t_err or 'no result'}"
+                            t_mapped: list[OBBDetection] = []
+                            t_all: list[OBBDetection] = []
+                            for det in t_dets:
                                 confidence = float(det.confidence)
                                 if np.isfinite(confidence) and (
                                     confidence >= self.config.conf_thresh
@@ -1884,37 +2171,56 @@ class InferencePipeline:
                                         and int(det.class_index) in _MULTI_MODULE_SPANNING_CLASS_INDICES
                                     )
                                 ):
-                                    mapped = _map_tile_detection_to_parent(det, win)
+                                    mapped = _map_tile_detection_to_parent(det, t_win)
                                     if mapped is not None:
-                                        tile_mapped_dets.append(mapped)
-                                        all_dets.append(mapped)
-                            if self.config.hybrid_missed_defect_pipeline and isinstance(tile_img, np.ndarray) and tile_img.dtype == np.uint8:
+                                        t_mapped.append(mapped)
+                                        t_all.append(mapped)
+                            if self.config.hybrid_missed_defect_pipeline and isinstance(t_img, np.ndarray) and t_img.dtype == np.uint8:
                                 from .hybrid_pipeline import detect_thermal_hotspot_proposals, detect_thermal_linear_string_anomalies
                                 synth_strings = detect_thermal_linear_string_anomalies(
-                                    tile_img,
-                                    tile_mapped_dets,
-                                    x_off=win.x_off,
-                                    y_off=win.y_off,
-                                    valid_w=win.width,
-                                    valid_h=win.height,
-                                    source_id=win.tile_id,
+                                    t_img,
+                                    t_mapped,
+                                    x_off=t_win.x_off,
+                                    y_off=t_win.y_off,
+                                    valid_w=t_win.width,
+                                    valid_h=t_win.height,
+                                    source_id=t_win.tile_id,
                                     synthetic_confidence=max(self.config.conf_thresh, 0.34),
                                 )
                                 if synth_strings:
-                                    tile_mapped_dets.extend(synth_strings)
-                                    all_dets.extend(synth_strings)
+                                    t_mapped.extend(synth_strings)
+                                    t_all.extend(synth_strings)
                                 synth_spots = detect_thermal_hotspot_proposals(
-                                    tile_img,
-                                    tile_mapped_dets,
-                                    x_off=win.x_off,
-                                    y_off=win.y_off,
-                                    valid_w=win.width,
-                                    valid_h=win.height,
-                                    source_id=win.tile_id,
+                                    t_img,
+                                    t_mapped,
+                                    x_off=t_win.x_off,
+                                    y_off=t_win.y_off,
+                                    valid_w=t_win.width,
+                                    valid_h=t_win.height,
+                                    source_id=t_win.tile_id,
                                     synthetic_confidence=max(self.config.conf_thresh, 0.28),
+                                    target_class_index=_spot_cls_idx,
                                 )
                                 if synth_spots:
-                                    all_dets.extend(synth_spots)
+                                    t_all.extend(synth_spots)
+                            return t_all, None
+
+                        # HR-66-PERSISTENT-POST-POOL: Reuse the persistent bounded worker pool for Pass-2 across all batches.
+                        triples = list(zip(valid_windows, batch_images, predictions))
+                        if self.config.hybrid_missed_defect_pipeline and len(triples) >= 2 and self._postprocess_worker_count > 1:
+                            post_outs = list(self._get_postprocess_pool().map(_postprocess_one_tile, triples))
+                        else:
+                            post_outs = [_postprocess_one_tile(tr) for tr in triples]
+
+                        for t_out_dets, t_out_err in post_outs:
+                            self._check_cancelled()
+                            pending_batch_tiles = max(0, pending_batch_tiles - 1)
+                            if t_out_err is not None or t_out_dets is None:
+                                tile_errors.append(t_out_err or "tile post-processing failed")
+                                continue
+                            processed_tile_count += 1
+                            if t_out_dets:
+                                all_dets.extend(t_out_dets)
                     pending_batch_tiles = 0
                     self._progress(
                         phase="detecting_tiles", asset_path=str(asset), tile_current=tile_offset,
@@ -1923,9 +2229,13 @@ class InferencePipeline:
                     )
             finally:
                 producer_stop.set()
-                # Stop publishing immediately, then wait for active reads and handle cleanup.
-                # Returning early would allow a subsequent job to race with live GDAL readers.
-                producer.join()
+                # Drain any queued items so a blocked producer.publish() unblocks immediately on Stop/Cancel.
+                while True:
+                    try:
+                        batch_queue.get_nowait()
+                    except queue.Empty:
+                        break
+                producer.join(timeout=15.0)
 
         except Exception as exc:
             return AssetInferenceResult(
@@ -1963,20 +2273,47 @@ class InferencePipeline:
                 include_multi_module_classes=False,
                 min_ratio=self.config.module_min_size_ratio,
             )
+        self._check_cancelled()
+        raw_cand_total = len(all_dets)
         if self.config.hybrid_missed_defect_pipeline and all_dets:
+            self._progress(
+                phase="anomaly_coalescing", asset_path=str(asset), tile_current=len(windows), tile_total=len(windows),
+                raw_candidate_count=raw_cand_total,
+                message=f"Coalescing collinear linear anomalies across {raw_cand_total} candidate(s)…",
+            )
             from .hybrid_pipeline import coalesce_collinear_linear_anomalies
             all_dets = coalesce_collinear_linear_anomalies(
                 all_dets,
                 conf_floor=self.config.pass2_conf_floor,
                 conf_thresh=self.config.conf_thresh,
+                source_width=info.width,
+                source_height=info.height,
+                cancel_check=self._check_cancelled,
             )
             all_dets = [d for d in all_dets if float(d.confidence) >= self.config.conf_thresh]
+        self._check_cancelled()
+        self._progress(
+            phase="deduplicating", asset_path=str(asset), tile_current=len(windows), tile_total=len(windows),
+            raw_candidate_count=len(all_dets),
+            message=f"Deduplicating {len(all_dets)} overlapping tile detection(s)…",
+        )
         merged = deduplicate_tile_detections(
             all_dets, iou_threshold=self.config.iou_thresh,
             class_agnostic=self.config.class_agnostic_nms,
             ground_transform=info.transform if coordinate_space == "georeferenced" and info.crs else None,
+            cancel_check=self._check_cancelled,
         )
-        merged = stitch_tile_spanning_detections(merged)
+        self._progress(
+            phase="cross_tile_stitching", asset_path=str(asset), tile_current=len(windows), tile_total=len(windows),
+            detection_count=len(merged),
+            message=f"Stitching tile-spanning detections across {len(merged)} merged box(es)…",
+        )
+        merged = stitch_tile_spanning_detections(
+            merged,
+            source_width=info.width,
+            source_height=info.height,
+            cancel_check=self._check_cancelled,
+        )
         if px_to_m is not None:
             merged = filter_detections_by_module_dimensions(
                 merged,
@@ -1988,6 +2325,12 @@ class InferencePipeline:
         if coordinate_space == "georeferenced" and info.crs and info.transform and len(merged) > 1:
             from .geo_nms import GeoNMSConfig, geospatial_nms
 
+            self._check_cancelled()
+            self._progress(
+                phase="geospatial_nms", asset_path=str(asset), tile_current=len(windows), tile_total=len(windows),
+                detection_count=len(merged),
+                message=f"Running Geospatial NMS on {len(merged)} detection(s)…",
+            )
             a, b, c, d, e, f = info.transform[:6]
             geo_inputs = [
                 {
@@ -2004,12 +2347,18 @@ class InferencePipeline:
                     iou_threshold=self.config.iou_thresh,
                     class_agnostic=self.config.class_agnostic_nms,
                 ),
+                cancel_check=self._check_cancelled,
             )
             merged = [merged[item["_idx"]] for item in kept_geo]
         # Strictly measure orthomosaic temperatures ONLY when an explicit Thermal Reflectance Map is provided (never from visual asset_path)
         if merged and self.config.reflectance_map_path:
             try:
                 from .radiometry import measure_reflectance_map_temperatures
+                self._progress(
+                    phase="temperature_measurements", asset_path=str(asset),
+                    temp_current=0, temp_total=len(merged), detection_count=len(merged),
+                    message=f"Measuring calibrated reflectance temperatures (0 / {len(merged)})…",
+                )
                 refl_tm = measure_reflectance_map_temperatures(
                     self.config.reflectance_map_path,
                     merged,
@@ -2017,6 +2366,12 @@ class InferencePipeline:
                     ortho_crs=info.crs_wkt or info.crs,
                     ortho_width=info.width,
                     ortho_height=info.height,
+                    progress_callback=lambda cur_t, tot_t: self._progress(
+                        phase="temperature_measurements", asset_path=str(asset),
+                        temp_current=cur_t, temp_total=tot_t, detection_count=tot_t,
+                        message=f"Measuring calibrated reflectance temperatures ({cur_t} / {tot_t})…",
+                    ),
+                    cancel_check=self._check_cancelled,
                 )
                 if len(refl_tm) == len(merged) and any(bool(m) for m in refl_tm):
                     merged = [
@@ -2024,7 +2379,7 @@ class InferencePipeline:
                         for det, tm in zip(merged, refl_tm)
                     ]
             except Exception:
-                pass
+                logging.getLogger(__name__).debug("Non-fatal fallback at line 2034", exc_info=True)
         elif merged:
             from .radiometry import is_mechanical_zero_class, mechanical_zero_measurement
             merged = [
@@ -2114,6 +2469,11 @@ class InferencePipeline:
                         _raw_cmap = _ext_pair[0] if _ext_pair is not None else None
                     except Exception:
                         _raw_cmap = None
+                    try:
+                        _raw_spot_mt = normalize_module_type(self.config.module_type, allow_mixed=True)
+                    except Exception:
+                        _raw_spot_mt = "other"
+                    _raw_spot_cls = 21 if _raw_spot_mt == "thin_film" else 1
                     raw_detections.extend(
                         detect_thermal_hotspot_proposals(
                             image_rgb,
@@ -2124,6 +2484,7 @@ class InferencePipeline:
                             valid_h=info.height,
                             source_id=asset.stem,
                             synthetic_confidence=max(self.config.conf_thresh, 0.28),
+                            target_class_index=_raw_spot_cls,
                         )
                     )
                 if self.config.use_module_dimensions and self.config.module_dimensions:
@@ -2154,7 +2515,7 @@ class InferencePipeline:
                                 for d_item, tm in zip(deduped, tm_full)
                             ]
                     except Exception:
-                        pass
+                        logging.getLogger(__name__).debug("Non-fatal fallback at line 2170", exc_info=True)
                 detections = tuple(deduped)
         except Exception as exc:
             return AssetInferenceResult(
@@ -2306,11 +2667,16 @@ class InferencePipeline:
             if (self.config.mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK and opt2_floor + 0.02 < self.config.conf_thresh)
             else max(self.config.conf_thresh, 0.28)
         )
-        augmented: list[tuple[list[OBBDetection] | None, str | None]] = []
-        for img, (dets, err) in zip(images, raw_out):
+        try:
+            _batch_spot_mt = normalize_module_type(self.config.module_type, allow_mixed=True)
+        except Exception:
+            _batch_spot_mt = "other"
+        _batch_spot_cls = 21 if _batch_spot_mt == "thin_film" else 1
+
+        def _augment_one_raw(pair_in):
+            img, (dets, err) = pair_in
             if dets is None or err is not None or not isinstance(img, np.ndarray) or img.dtype != np.uint8:
-                augmented.append((dets, err))
-                continue
+                return (dets, err)
             merged_d = list(dets)
             merged_d.extend(
                 detect_thermal_linear_string_anomalies(
@@ -2319,11 +2685,16 @@ class InferencePipeline:
             )
             merged_d.extend(
                 detect_thermal_hotspot_proposals(
-                    img, merged_d, valid_w=int(img.shape[1]), valid_h=int(img.shape[0]), synthetic_confidence=p2_conf
+                    img, merged_d, valid_w=int(img.shape[1]), valid_h=int(img.shape[0]),
+                    synthetic_confidence=p2_conf, target_class_index=_batch_spot_cls,
                 )
             )
-            augmented.append((merged_d, None))
-        return augmented
+            return (merged_d, None)
+
+        pairs_in = list(zip(images, raw_out))
+        if len(pairs_in) >= 2 and self._postprocess_worker_count > 1:
+            return list(self._get_postprocess_pool().map(_augment_one_raw, pairs_in))
+        return [_augment_one_raw(p) for p in pairs_in]
 
     def _predict_raw_batch_core(self, images: list[np.ndarray]) -> list[tuple[list[OBBDetection] | None, str | None]]:
         """Predict a small batch, splitting on GPU OOM and isolating per-image errors."""
@@ -2358,7 +2729,8 @@ class InferencePipeline:
                     self._release_cuda_cache()
                     midpoint = max(1, len(images) // 2)
                     self._adaptive_raw_batch_size = min(self._adaptive_raw_batch_size, midpoint)
-                    return self._predict_raw_batch(images[:midpoint]) + self._predict_raw_batch(images[midpoint:])
+                    # HR-79-RAW-OOM-CORE: Recurse into _predict_raw_batch_core so Pass-2 does not run twice.
+                    return self._predict_raw_batch_core(images[:midpoint]) + self._predict_raw_batch_core(images[midpoint:])
                 logging.warning("Low-threshold raw-frame batch failed; falling back to configured detector threshold: %s", exc, exc_info=True)
         if self.batch_detector_fn is None or len(images) == 1:
             output: list[tuple[list[OBBDetection] | None, str | None]] = []
@@ -2643,7 +3015,12 @@ class InferencePipeline:
                                 iou_threshold=self.config.iou_thresh,
                                 class_agnostic=self.config.class_agnostic_nms,
                             )
-                            merged_sahi = stitch_tile_spanning_detections(merged_sahi)
+                            # HR-79-OPT3-SAHI-CLAMP: Clamp stitched SAHI OBBs inside raw image pixel bounds.
+                            merged_sahi = stitch_tile_spanning_detections(
+                                merged_sahi,
+                                source_width=int(sahi_info.width),
+                                source_height=int(sahi_info.height),
+                            )
                             if raw_sahi_gsd is not None:
                                 merged_sahi = filter_detections_by_module_dimensions(
                                     merged_sahi,
@@ -3172,6 +3549,11 @@ class InferencePipeline:
                                 if (registration.status == "registered" and registration.homography is not None and registration.absolute_anchor_verified)
                                 else None
                             ),
+                            "support_polygon": (
+                                [list(pt) for pt in registration.support_polygon]
+                                if (registration.status == "registered" and registration.support_polygon)
+                                else None
+                            ),
                             "status": display_registration_status,
                             "method": registration.method,
                             "feature_engine": registration.feature_engine,
@@ -3311,7 +3693,7 @@ class InferencePipeline:
                                 if tm_chk and tm_chk[0] and (tm_chk[0].get("delta_t_c") or 0.0) >= 3.5:
                                     confirmed_in_neighbor = True
                             except Exception:
-                                pass
+                                logging.getLogger(__name__).debug("Non-fatal fallback at line 3333", exc_info=True)
                         if confirmed_in_neighbor:
                             cur_frames.add(f_key)
                             extra_aliases.append(f_key)
@@ -3541,7 +3923,7 @@ class InferencePipeline:
                                 **{k: v for k, v in tm_u.items() if hasattr(enriched_fused[idx_u], k)},
                             )
                 except Exception:
-                    pass
+                    logging.getLogger(__name__).debug("Non-fatal fallback at line 3563", exc_info=True)
         fused_detections = tuple(enriched_fused)
         primary_map = None
         if ortho_res.coordinate_space == "georeferenced":

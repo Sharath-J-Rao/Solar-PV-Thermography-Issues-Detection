@@ -5,7 +5,7 @@ from dataclasses import dataclass, replace
 import logging
 import math
 from numbers import Integral
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 import numpy as np
 from shapely.geometry import Polygon, box
 try:
@@ -113,32 +113,91 @@ def _polygon_iou_cached(a: Polygon, b: Polygon) -> float:
     return intersection / union if union > 0.0 else 0.0
 
 
+def _build_grid_fallback(valid: list[tuple[int, Polygon]]) -> dict[str, Any]:
+    """Build a lightweight 2D spatial hash grid fallback so STRtree failures never degrade to unbounded O(N^2)."""
+    if not valid:
+        return {"cell": 1.0, "buckets": {}}
+    spans = []
+    bounds_list = []
+    for idx, poly in valid:
+        b = poly.bounds
+        bounds_list.append((idx, b))
+        spans.append(max(b[2] - b[0], b[3] - b[1]))
+    med_span = float(np.median(spans)) if spans else 1.0
+    cell = max(1e-6, med_span * 2.0)
+    buckets: dict[tuple[int, int], list[int]] = {}
+    for idx, (x0, y0, x1, y1) in bounds_list:
+        gx0, gy0 = int(math.floor(x0 / cell)), int(math.floor(y0 / cell))
+        gx1, gy1 = int(math.floor(x1 / cell)), int(math.floor(y1 / cell))
+        # Guard pathological oversized boxes against flooding grid buckets
+        if (gx1 - gx0 + 1) * (gy1 - gy0 + 1) > 64:
+            buckets.setdefault((-999999, -999999), []).append(idx)
+            continue
+        for gx in range(gx0, gx1 + 1):
+            for gy in range(gy0, gy1 + 1):
+                buckets.setdefault((gx, gy), []).append(idx)
+    return {"cell": cell, "buckets": buckets}
+
+
+def _query_grid_fallback(grid: dict[str, Any], polygon: Polygon) -> set[int]:
+    cell = float(grid["cell"])
+    buckets: dict[tuple[int, int], list[int]] = grid["buckets"]
+    x0, y0, x1, y1 = polygon.bounds
+    gx0, gy0 = int(math.floor(x0 / cell)), int(math.floor(y0 / cell))
+    gx1, gy1 = int(math.floor(x1 / cell)), int(math.floor(y1 / cell))
+    out: set[int] = set(buckets.get((-999999, -999999), ()))
+    if (gx1 - gx0 + 1) * (gy1 - gy0 + 1) > 256:
+        for vals in buckets.values():
+            out.update(vals)
+        return out
+    for gx in range(gx0, gx1 + 1):
+        for gy in range(gy0, gy1 + 1):
+            hits = buckets.get((gx, gy))
+            if hits:
+                out.update(hits)
+    return out
+
+
 def _spatial_index(polygons: list[Polygon | None]):
-    """Build an STRtree with lookup compatible with Shapely 1.x and 2.x."""
+    """Build an STRtree with fast Shapely 2.x integer-array path, lazy Shapely 1.x fallback, and grid fallback."""
     valid = [(index, poly) for index, poly in enumerate(polygons) if poly is not None]
-    if not valid or STRtree is None:
+    if not valid:
         return None, {}, {}, None
     geoms = [poly for _, poly in valid]
+    tree_indices = [index for index, _ in valid]
     identity_to_indices: dict[int, list[int]] = {}
-    wkb_to_indices: dict[bytes, list[int]] = {}
-    for index, poly in valid:
-        identity_to_indices.setdefault(id(poly), []).append(index)
-        # Shapely 1.x may return cloned geometry wrappers from STRtree.query().
-        wkb_to_indices.setdefault(bytes(poly.wkb), []).append(index)
+    wkb_to_indices: dict[bytes, list[int]] = {"__lazy_geoms__": valid}  # type: ignore[dict-item]
+    if STRtree is None:
+        logging.warning("Shapely STRtree unavailable; using grid-partitioned spatial index for %d polygons.", len(valid))
+        wkb_to_indices["__grid_fallback__"] = _build_grid_fallback(valid)  # type: ignore[assignment]
+        return None, identity_to_indices, wkb_to_indices, tree_indices
     try:
-        return STRtree(geoms), identity_to_indices, wkb_to_indices, [index for index, _ in valid]
+        return STRtree(geoms), identity_to_indices, wkb_to_indices, tree_indices
     except Exception:
-        logging.warning("Could not build OBB STRtree; using bounding-box filtering", exc_info=True)
-        return None, {}, {}, None
+        logging.warning("Could not build OBB STRtree; falling back to grid-partitioned spatial index.", exc_info=True)
+        wkb_to_indices["__grid_fallback__"] = _build_grid_fallback(valid)  # type: ignore[assignment]
+        return None, identity_to_indices, wkb_to_indices, tree_indices
 
 
 def _spatial_candidates(tree: Any, identity_to_indices: dict[int, list[int]],
                         wkb_to_indices: dict[bytes, list[int]], tree_indices: list[int] | None,
                         polygon: Polygon, polygon_count: int) -> set[int]:
     if tree is None:
+        grid = wkb_to_indices.get("__grid_fallback__") if isinstance(wkb_to_indices, dict) else None  # type: ignore[arg-type]
+        if isinstance(grid, dict):
+            return _query_grid_fallback(grid, polygon)
         return set(range(polygon_count))
     try:
         found = tree.query(polygon)
+        if isinstance(found, np.ndarray) and np.issubdtype(found.dtype, np.integer):
+            if found.size == 0:
+                return set()
+            if tree_indices is not None and len(tree_indices) == polygon_count and tree_indices[-1] == polygon_count - 1:
+                return set(found.tolist())
+            if tree_indices is not None:
+                n_ti = len(tree_indices)
+                return {tree_indices[idx_i] for idx_i in found.tolist() if 0 <= idx_i < n_ti}
+            return set()
         result: set[int] = set()
         for item in found:
             if isinstance(item, (int, np.integer)):
@@ -146,6 +205,11 @@ def _spatial_candidates(tree: Any, identity_to_indices: dict[int, list[int]],
                 if tree_indices is not None and 0 <= local_index < len(tree_indices):
                     result.add(tree_indices[local_index])
             else:
+                if "__lazy_geoms__" in wkb_to_indices:  # type: ignore[operator]
+                    lazy_valid = wkb_to_indices.pop("__lazy_geoms__")  # type: ignore[arg-type]
+                    for idx_v, poly_v in lazy_valid:  # type: ignore[attr-defined]
+                        identity_to_indices.setdefault(id(poly_v), []).append(idx_v)
+                        wkb_to_indices.setdefault(bytes(poly_v.wkb), []).append(idx_v)
                 matched = identity_to_indices.get(id(item))
                 if matched is None:
                     try:
@@ -155,7 +219,14 @@ def _spatial_candidates(tree: Any, identity_to_indices: dict[int, list[int]],
                 result.update(matched)
         return result
     except Exception:
-        logging.warning("OBB STRtree query failed; falling back to bounding boxes", exc_info=True)
+        logging.warning("OBB STRtree query failed; switching to grid-partitioned spatial fallback.", exc_info=True)
+        if isinstance(wkb_to_indices, dict):
+            grid = wkb_to_indices.get("__grid_fallback__")  # type: ignore[arg-type]
+            if not isinstance(grid, dict) and "__lazy_geoms__" in wkb_to_indices:  # type: ignore[operator]
+                grid = _build_grid_fallback(wkb_to_indices["__lazy_geoms__"])  # type: ignore[arg-type]
+                wkb_to_indices["__grid_fallback__"] = grid  # type: ignore[assignment]
+            if isinstance(grid, dict):
+                return _query_grid_fallback(grid, polygon)
         return set(range(polygon_count))
 
 
@@ -405,6 +476,7 @@ def deduplicate_tile_detections(
     center_distance_ratio: float = 0.25,
     class_agnostic: bool = False,
     ground_transform: Iterable[float] | None = None,
+    cancel_check: Callable[[], None] | None = None,
 ) -> list[OBBDetection]:
     """Remove cross-tile repeats without relying on mutable object identities.
 
@@ -464,6 +536,8 @@ def deduplicate_tile_detections(
     umbrella_suppressed: set[int] = set()
     if len(valid_items) >= 3:
         for idx_u, det_u in enumerate(valid_items):
+            if cancel_check is not None and (idx_u & 63) == 0:
+                cancel_check()
             if int(det_u.class_index) in multi_module_or_container_classes:
                 continue
             poly_u = polygons[idx_u]
@@ -504,7 +578,9 @@ def deduplicate_tile_detections(
     kept_metadata: list[tuple[float, float, float]] = []
     kept_source_indices: list[int] = []
     kept_position_by_source_index: dict[int, int] = {}
-    for candidate_index in order:
+    for _step_i, candidate_index in enumerate(order):
+        if cancel_check is not None and (_step_i & 63) == 0:
+            cancel_check()
         candidate = valid_items[candidate_index]
         candidate_poly = polygons[candidate_index]
         candidate_meta = metadata[candidate_index]
@@ -525,13 +601,20 @@ def deduplicate_tile_detections(
         for kept_position in candidate_kept_positions:
             other = kept[kept_position]
             other_poly = kept_polygons[kept_position]
-            overlap_iou = _polygon_iou_cached(candidate_poly, other_poly)
-            intersection = float(candidate_poly.intersection(other_poly).area)
+            if not candidate_poly.intersects(other_poly):
+                continue
             cand_area = float(candidate_poly.area)
             other_area = float(other_poly.area)
+            if cand_area <= 0.0 or other_area <= 0.0:
+                continue
+            intersection = float(candidate_poly.intersection(other_poly).area)
+            if intersection <= 0.0:
+                continue
+            union_area = cand_area + other_area - intersection
+            overlap_iou = (intersection / union_area) if union_area > 0.0 else 0.0
             smaller_area = min(cand_area, other_area)
             larger_area = max(cand_area, other_area)
-            containment_ratio = intersection / smaller_area if smaller_area > 0 else 0.0
+            containment_ratio = intersection / smaller_area
             area_ratio = larger_area / smaller_area if smaller_area > 0 else float("inf")
             if candidate.class_index != other.class_index:
                 if not class_agnostic:

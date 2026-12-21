@@ -1,4 +1,5 @@
 """Training run metrics and history endpoints."""
+import logging
 import csv
 import io
 import hashlib
@@ -131,6 +132,146 @@ def build_router(*, settings: SettingsStore,
                 run_name = Path(run_dir).name
             return run_name, run_dir, raw_status
         return None, None, None
+
+    @router.get("/api/v1/train/runs/compare")
+    def compare_training_runs(
+        run_a: str = Query(..., min_length=1, max_length=160),
+        run_b: str = Query(..., min_length=1, max_length=160),
+    ) -> dict[str, Any]:
+        """Compare any two training runs side-by-side (app_version, config, overall metrics & per-class deltas)."""
+        from ..training import read_run_metrics
+
+        ra_name = str(run_a or "").strip()
+        rb_name = str(run_b or "").strip()
+        if ra_name == rb_name:
+            raise HTTPException(status_code=422, detail="Select two different training runs to compare.")
+        dir_a = resolve_run(ra_name)
+        dir_b = resolve_run(rb_name)
+        doc_a = read_run_metrics(dir_a)
+        doc_b = read_run_metrics(dir_b)
+
+        def _extract_scalar(final_row: dict[str, Any], candidates: tuple[str, ...]) -> float | None:
+            for key in candidates:
+                if key in final_row and final_row[key] is not None:
+                    try:
+                        v = float(final_row[key])
+                        if v == v:
+                            return round(v, 5)
+                    except (TypeError, ValueError):
+                        continue
+            for k, val in final_row.items():
+                kl = str(k).strip().lower()
+                if any(c.lower() in kl for c in candidates):
+                    try:
+                        v = float(val)
+                        if v == v:
+                            return round(v, 5)
+                    except (TypeError, ValueError):
+                        continue
+            return None
+
+        def _summary_of(doc: dict[str, Any]) -> dict[str, Any]:
+            meta = doc.get("metadata") if isinstance(doc.get("metadata"), dict) else {}
+            fin = doc.get("final") if isinstance(doc.get("final"), dict) else {}
+            cw_all = ((doc.get("classwise") or {}).get("overall")) if isinstance(doc.get("classwise"), dict) else {}
+            cw_all = cw_all if isinstance(cw_all, dict) else {}
+            m50 = _extract_scalar(fin, ("metrics/mAP50(B)", "mAP50"))
+            if m50 is None and cw_all.get("map50") is not None:
+                m50 = round(float(cw_all["map50"]), 5)
+            m5095 = _extract_scalar(fin, ("metrics/mAP50-95(B)", "mAP50-95"))
+            if m5095 is None and cw_all.get("map50_95") is not None:
+                m5095 = round(float(cw_all["map50_95"]), 5)
+            prec = _extract_scalar(fin, ("metrics/precision(B)", "precision"))
+            if prec is None and cw_all.get("precision") is not None:
+                prec = round(float(cw_all["precision"]), 5)
+            rec = _extract_scalar(fin, ("metrics/recall(B)", "recall"))
+            if rec is None and cw_all.get("recall") is not None:
+                rec = round(float(cw_all["recall"]), 5)
+            return {
+                "run_name": doc.get("run_name"),
+                "app_version": doc.get("app_version") or meta.get("app_version") or meta.get("version") or None,
+                "status": meta.get("status") or "completed",
+                "is_sequential": bool(doc.get("is_sequential")),
+                "epochs_recorded": int(doc.get("epochs_recorded") or 0),
+                "variant": meta.get("variant"),
+                "technology_filter": meta.get("technology_filter"),
+                "se_attention": bool(meta.get("se_attention", False)),
+                "nwd_loss": bool(meta.get("nwd_loss", False)),
+                "incomplete_label_ignore": bool(meta.get("incomplete_label_ignore", False)),
+                "freeze_bn_stats": bool(meta.get("freeze_bn_stats", False)),
+                "amp_enabled": meta.get("amp_enabled"),
+                "weights_init_mode": meta.get("weights_init_mode"),
+                "map50": m50,
+                "map50_95": m5095,
+                "precision": prec,
+                "recall": rec,
+            }
+
+        sa = _summary_of(doc_a)
+        sb = _summary_of(doc_b)
+
+        def _delta(va: float | None, vb: float | None) -> float | None:
+            return round(float(vb) - float(va), 5) if (va is not None and vb is not None) else None
+
+        overall_deltas = {
+            "map50": _delta(sa["map50"], sb["map50"]),
+            "map50_95": _delta(sa["map50_95"], sb["map50_95"]),
+            "precision": _delta(sa["precision"], sb["precision"]),
+            "recall": _delta(sa["recall"], sb["recall"]),
+        }
+
+        def _cw_map(doc: dict[str, Any]) -> dict[int, dict[str, Any]]:
+            cw = doc.get("classwise") if isinstance(doc.get("classwise"), dict) else {}
+            rows = cw.get("classes") if isinstance(cw.get("classes"), list) else []
+            out: dict[int, dict[str, Any]] = {}
+            for r in rows:
+                if not isinstance(r, dict) or r.get("consolidated_into"):
+                    continue
+                if r.get("class_index") is None:
+                    continue
+                if (int(r.get("instances") or 0) == 0) and (r.get("map50") is None):
+                    continue
+                out[int(r["class_index"])] = r
+            return out
+
+        cma = _cw_map(doc_a)
+        cmb = _cw_map(doc_b)
+        class_rows: list[dict[str, Any]] = []
+        for cidx in sorted(set(cma.keys()) | set(cmb.keys())):
+            ra = cma.get(cidx) or {}
+            rb = cmb.get(cidx) or {}
+            m50_a = float(ra["map50"]) if ra.get("map50") is not None else None
+            m50_b = float(rb["map50"]) if rb.get("map50") is not None else None
+            m95_a = float(ra["map50_95"]) if ra.get("map50_95") is not None else None
+            m95_b = float(rb["map50_95"]) if rb.get("map50_95") is not None else None
+            p_a = float(ra["precision"]) if ra.get("precision") is not None else None
+            p_b = float(rb["precision"]) if rb.get("precision") is not None else None
+            r_a = float(ra["recall"]) if ra.get("recall") is not None else None
+            r_b = float(rb["recall"]) if rb.get("recall") is not None else None
+            class_rows.append({
+                "class_index": cidx,
+                "class_name": str(rb.get("class_name") or ra.get("class_name") or f"class_{cidx}"),
+                "class_display_name": str(rb.get("class_display_name") or ra.get("class_display_name") or rb.get("class_name") or ra.get("class_name") or f"Class {cidx}"),
+                "instances_a": int(ra.get("instances") or 0),
+                "instances_b": int(rb.get("instances") or 0),
+                "precision_a": round(p_a, 4) if p_a is not None else None,
+                "precision_b": round(p_b, 4) if p_b is not None else None,
+                "recall_a": round(r_a, 4) if r_a is not None else None,
+                "recall_b": round(r_b, 4) if r_b is not None else None,
+                "map50_a": round(m50_a, 4) if m50_a is not None else None,
+                "map50_b": round(m50_b, 4) if m50_b is not None else None,
+                "delta_map50": _delta(m50_a, m50_b),
+                "map50_95_a": round(m95_a, 4) if m95_a is not None else None,
+                "map50_95_b": round(m95_b, 4) if m95_b is not None else None,
+                "delta_map50_95": _delta(m95_a, m95_b),
+            })
+        class_rows.sort(key=lambda x: (-(abs(x["delta_map50"]) if x["delta_map50"] is not None else -1.0), int(x["class_index"])))
+        return {
+            "run_a": sa,
+            "run_b": sb,
+            "overall_deltas": overall_deltas,
+            "class_comparison": class_rows,
+        }
 
     @router.get("/api/v1/train/runs")
     def training_runs(
@@ -281,7 +422,7 @@ def build_router(*, settings: SettingsStore,
                                 if log_candidate is None and (meta or {}).get("job_id"):
                                     eff_job_id = eff_job_id or str(meta["job_id"])
                             except (OSError, ValueError):
-                                pass
+                                logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 284")
                         if log_candidate is None:
                             matches = [
                                 p for p in logs_root.iterdir()
@@ -292,7 +433,7 @@ def build_router(*, settings: SettingsStore,
                             if matches:
                                 log_candidate = max(matches, key=lambda p: p.stat().st_mtime_ns)
             except HTTPException:
-                pass
+                logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 295")
 
         if log_candidate is None and app_home is not None:
             logs_root = app_home / "logs"

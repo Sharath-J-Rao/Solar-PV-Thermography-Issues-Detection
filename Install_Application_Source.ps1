@@ -124,7 +124,7 @@ try {
     $staging = Join-Path $appParent (".stage-" + $AppVersion + "-" + $token)
     $backup = Join-Path $appParent (".old-" + $AppVersion + "-" + $token)
     $excludedDirectories = @(
-        '.git', '.venv', 'venv', '__pycache__', '.pytest_cache', '.mypy_cache',
+        '.git', '.venv', 'venv', 'venv_vlm_lora', '__pycache__', '.pytest_cache', '.mypy_cache',
         '.ruff_cache', 'node_modules', 'app', 'data', 'datasets', 'models', 'runs',
         'logs', 'cache', 'temp', 'tmp', 'output', 'outputs', 'test-results', 'tests', 'docs'
     )

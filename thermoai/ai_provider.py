@@ -1,5 +1,6 @@
 """Provider selection, failover, local Ollama vision adaptation, and strict VLM/Co-Pilot separation."""
 from __future__ import annotations
+import logging
 
 from dataclasses import dataclass
 import json
@@ -310,6 +311,8 @@ def _request_ollama_native_chat(provider: Provider, payload: dict[str, Any], *, 
         raise AIProviderError("Local VLM response exceeded the response size limit.")
     doc = json.loads(raw.decode("utf-8"))
     msg = doc.get("message") if isinstance(doc.get("message"), dict) else {}
+    p_eval = int(doc.get("prompt_eval_count") or 0)
+    c_eval = int(doc.get("eval_count") or 0)
     return {
         "choices": [{
             "message": {
@@ -317,7 +320,12 @@ def _request_ollama_native_chat(provider: Provider, payload: dict[str, Any], *, 
                 "content": str(msg.get("content") or doc.get("response") or ""),
                 "tool_calls": msg.get("tool_calls") or [],
             }
-        }]
+        }],
+        "usage": {
+            "prompt_tokens": p_eval,
+            "completion_tokens": c_eval,
+            "total_tokens": p_eval + c_eval,
+        },
     }
 
 
@@ -399,7 +407,7 @@ def _request_json(provider: Provider, payload: dict[str, Any], *, timeout: float
                         + (f": {native_detail}" if native_detail else "")
                     ) from exc3
                 except Exception:
-                    pass
+                    logging.getLogger(__name__).debug("Non-fatal fallback at line 409", exc_info=True)
             raise AIProviderError(
                 f"{provider.name} ({provider.model}) request rejected ({exc.code})"
                 + (f": {first_detail}" if first_detail else "")
@@ -407,17 +415,26 @@ def _request_json(provider: Provider, payload: dict[str, Any], *, timeout: float
         raise
 
 
+def _extract_token_usage(result: dict[str, Any]) -> dict[str, int]:
+    raw_u = result.get("usage") if isinstance(result.get("usage"), dict) else {}
+    p_tok = int(raw_u.get("prompt_tokens") or raw_u.get("input_tokens") or result.get("prompt_eval_count") or 0)
+    c_tok = int(raw_u.get("completion_tokens") or raw_u.get("output_tokens") or result.get("eval_count") or 0)
+    t_tok = int(raw_u.get("total_tokens") or (p_tok + c_tok))
+    return {"prompt_tokens": max(0, p_tok), "completion_tokens": max(0, c_tok), "total_tokens": max(0, t_tok)}
+
+
 def _normalize_response(provider: Provider, result: dict[str, Any]) -> dict[str, Any]:
+    usage = _extract_token_usage(result if isinstance(result, dict) else {})
     if provider.name == "anthropic":
         content = result.get("content", [])
         text = "\n".join(str(item.get("text", "")) for item in content if item.get("type") == "text").strip()
         calls = [{"id": item.get("id", ""), "function": {"name": item.get("name", ""),
                   "arguments": json.dumps(item.get("input", {}), ensure_ascii=False)}}
                  for item in content if item.get("type") == "tool_use"]
-        return {"content": text, "tool_calls": calls}
+        return {"content": text, "tool_calls": calls, "usage": usage}
     try:
         message = result["choices"][0]["message"]
-        return {"content": message.get("content") or "", "tool_calls": message.get("tool_calls") or []}
+        return {"content": message.get("content") or "", "tool_calls": message.get("tool_calls") or [], "usage": usage}
     except (KeyError, IndexError, TypeError) as exc:
         raise AIProviderError("AI provider returned an incomplete chat response.") from exc
 
@@ -446,8 +463,11 @@ def chat(messages: list[dict[str, Any]], *, tools: list[dict[str, Any]] | None =
     for provider in providers:
         try:
             _wait_for_provider_slot(provider.name)
-            return {**_normalize_response(provider, _request_json(provider, payload, timeout=eff_timeout)),
-                    "provider": provider.name, "model": provider.model, "fallback": bool(failures)}
+            _t0 = time.monotonic()
+            _raw_res = _request_json(provider, payload, timeout=eff_timeout)
+            _lat_ms = int(round((time.monotonic() - _t0) * 1000.0))
+            return {**_normalize_response(provider, _raw_res),
+                    "provider": provider.name, "model": provider.model, "fallback": bool(failures), "latency_ms": _lat_ms}
         except urllib.error.HTTPError as exc:
             detail = _extract_http_error_detail(exc)
             suffix = f": {detail}" if detail else ""

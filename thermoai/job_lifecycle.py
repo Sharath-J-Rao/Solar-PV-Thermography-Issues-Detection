@@ -151,11 +151,18 @@ class JobLifecycleService:
             raise JobLifecycleError(409, "This job kind does not support cancellation.")
         if item.get("status") not in {"queued", "running"}:
             raise JobLifecycleError(409, f"This job is already {item.get('status')}.")
-        if kind == "inference" and item.get("status") == "queued":
-            cancel_unclaimed = getattr(self.store, "cancel_queued_inference_job", None)
-            if callable(cancel_unclaimed) and cancel_unclaimed(safe_id):
+        if item.get("status") == "queued":
+            cancel_any = getattr(self.store, "cancel_queued_job", None)
+            cancel_inf = getattr(self.store, "cancel_queued_inference_job", None)
+            did_cancel = (
+                bool(cancel_any(safe_id))
+                if callable(cancel_any)
+                else (bool(cancel_inf(safe_id)) if (kind == "inference" and callable(cancel_inf)) else False)
+            )
+            if did_cancel:
+                label_k = "Training" if kind == "training" else ("Dataset build" if kind == "dataset" else "Inference")
                 return {"job_id": safe_id, "status": "cancelled",
-                        "message": "Inference cancelled before worker dispatch."}
+                        "message": f"{label_k} cancelled before worker dispatch."}
             # The job may have transitioned to running during the cancellation request.
             item = self.store.get_job_status(safe_id)
             if item is None or item.get("status") not in {"queued", "running"}:

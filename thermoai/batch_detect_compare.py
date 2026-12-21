@@ -1,9 +1,11 @@
 """Batch folder orthomosaic detection + GeoJSON comparison and automatic missed-issue import."""
 from __future__ import annotations
+import logging
 
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
+import hashlib
 import re
 import uuid
 
@@ -29,6 +31,13 @@ from .store import SQLiteStore
 class BatchDetectCompareError(ValueError):
     """Raised when a batch orthomosaic + GeoJSON folder cannot be processed safely."""
 
+
+_BATCH_EXCLUDED_DIRS: frozenset[str] = frozenset({
+    ".git", "__pycache__", "node_modules", ".venv", "venv", "venv_vlm_lora",
+    "runs", "models", "cache", "logs", "exports", "images", "labels", "masks",
+    "crops", "overviews", "annotated_images", "issue_images",
+    "gray scale", "grayscale", "gray_scale", "dist", "build",
+})
 
 _REFLECTANCE_NAME_TOKENS = (
     "reflectance",
@@ -97,11 +106,12 @@ def _discover_tifs_with_single_master_geojson(root: Path, master_geo: Path) -> l
         dirs[:] = [
             d for d in sorted(dirs)
             if not d.startswith(".")
-            and d.casefold() not in {".git", "__pycache__", "node_modules"}
+            and not d.casefold().startswith(".building")
+            and d.casefold() not in _BATCH_EXCLUDED_DIRS
             and not is_link_or_reparse_point(folder / d)
         ]
         tifs = sorted(
-            (folder / fn for fn in files if Path(fn).suffix.casefold() in {".tif", ".tiff", ".btf"} and not is_link_or_reparse_point(folder / fn)),
+            (folder / fn for fn in files if Path(fn).suffix.casefold() in {".tif", ".tiff", ".btf", ".mbtiles"} and not is_link_or_reparse_point(folder / fn)),
             key=lambda p: p.name.casefold(),
         )
         for tif_p in tifs:
@@ -158,7 +168,8 @@ def discover_batch_detect_pairs(
             dirs[:] = [
                 d for d in sorted(dirs)
                 if not d.startswith(".")
-                and d.casefold() not in {".git", "__pycache__", "node_modules"}
+                and not d.casefold().startswith(".building")
+                and d.casefold() not in _BATCH_EXCLUDED_DIRS
                 and not is_link_or_reparse_point(folder / d)
             ]
             geos = sorted(
@@ -175,7 +186,7 @@ def discover_batch_detect_pairs(
             tifs = sorted(
                 (
                     folder / fn for fn in files
-                    if Path(fn).suffix.casefold() in {".tif", ".tiff", ".btf"}
+                    if Path(fn).suffix.casefold() in {".tif", ".tiff", ".btf", ".mbtiles"}
                     and not is_link_or_reparse_point(folder / fn)
                     and not _is_probable_reflectance_companion(folder / fn)
                 ),
@@ -269,6 +280,9 @@ def discover_batch_detect_pairs(
 
 
 
+_MASTER_GEOJSON_SPATIAL_CACHE: dict[tuple[str, int, int, str, str], dict[str, Any]] = {}
+
+
 def _filter_geojson_to_raster_bounds(
     geojson_path: Path,
     tif_path: Path,
@@ -286,13 +300,10 @@ def _filter_geojson_to_raster_bounds(
         from shapely.ops import transform as shp_transform
         from .dataset_builder import _geojson_crs
         from .missed_geojson_import import _first_sample_coord
+        from .obb import _spatial_candidates, _spatial_index
 
-        raw = _json.loads(geojson_path.read_text(encoding="utf-8-sig"))
-        if not isinstance(raw, dict) or not isinstance(raw.get("features"), list):
-            raise ValueError("Expected a GeoJSON feature collection")
-        features = raw["features"]
-        if not features:
-            return geojson_path
+        geo_resolved = geojson_path.resolve()
+        g_stat = geo_resolved.stat()
         with rasterio.open(tif_path) as ds:
             if ds.crs is None:
                 raise ValueError("The target raster has no CRS")
@@ -300,7 +311,19 @@ def _filter_geojson_to_raster_bounds(
             raster_box = Polygon([ds.transform * xy for xy in (
                 (0, 0), (ds.width, 0), (ds.width, ds.height), (0, ds.height)
             )])
-            explicit_override = geojson_crs.strip() if isinstance(geojson_crs, str) and geojson_crs.strip() else None
+
+        explicit_override = geojson_crs.strip() if isinstance(geojson_crs, str) and geojson_crs.strip() else ""
+        mem_key = (str(geo_resolved), int(g_stat.st_mtime_ns), int(g_stat.st_size), explicit_override, raster_crs.to_string())
+        cached_entry = _MASTER_GEOJSON_SPATIAL_CACHE.get(mem_key)
+
+        if cached_entry is None:
+            # HR-63-BATCH-PERF: Parse, project, and STRtree-index a Master GeoJSON ONCE across all 100 sites.
+            raw = _json.loads(geojson_path.read_text(encoding="utf-8-sig"))
+            if not isinstance(raw, dict) or not isinstance(raw.get("features"), list):
+                raise ValueError("Expected a GeoJSON feature collection")
+            features = raw["features"]
+            if not features:
+                return geojson_path
             sample_xy = _first_sample_coord(features)
             if explicit_override:
                 input_crs = CRS.from_user_input(explicit_override)
@@ -315,11 +338,13 @@ def _filter_geojson_to_raster_bounds(
                     input_crs = _geojson_crs(raw, None)
                 except Exception:
                     input_crs = CRS.from_epsg(4326)
+            from .geo import create_accurate_transformer as _create_accurate_transformer
             transformer = (
-                Transformer.from_crs(input_crs, raster_crs, always_xy=True).transform
+                _create_accurate_transformer(input_crs, raster_crs).transform
                 if input_crs != raster_crs else None
             )
-            kept = []
+            valid_feats: list[dict[str, Any]] = []
+            proj_geoms: list[Any] = []
             for feat in features:
                 geom = (feat or {}).get("geometry")
                 if not geom:
@@ -328,26 +353,56 @@ def _filter_geojson_to_raster_bounds(
                     shp = shape(geom)
                     if transformer is not None:
                         shp = shp_transform(transformer, shp)
-                    if shp.intersects(raster_box):
-                        kept.append(feat)
+                    valid_feats.append(feat)
+                    proj_geoms.append(shp)
                 except Exception:
                     continue
-            clipped_dir = out_dir / ".clipped_master_geojson"
-            clipped_dir.mkdir(parents=True, exist_ok=True)
-            from .export import _atomic_write_json
-            cache_key = (str(tif_path.resolve()), str(geojson_path.resolve()), str(input_crs))
-            path_digest = _hashlib.sha256(_json.dumps(cache_key).encode()).hexdigest()[:16]
-            clipped_path = clipped_dir / f"{tif_path.stem}_{path_digest}_{geojson_path.stem[:32]}.geojson"
-            clipped = {**raw, "features": kept}
-            _atomic_write_json(clipped_path, clipped)
-            return clipped_path
+            tree, id_map, wkb_map, tree_indices = _spatial_index(proj_geoms)
+            raw_shell = {k: v for k, v in raw.items() if k != "features"}
+            cached_entry = {
+                "raw_shell": raw_shell,
+                "input_crs": input_crs,
+                "valid_feats": valid_feats,
+                "proj_geoms": proj_geoms,
+                "tree": tree,
+                "id_map": id_map,
+                "wkb_map": wkb_map,
+                "tree_indices": tree_indices,
+            }
+            if len(_MASTER_GEOJSON_SPATIAL_CACHE) >= 6:
+                _MASTER_GEOJSON_SPATIAL_CACHE.clear()
+            _MASTER_GEOJSON_SPATIAL_CACHE[mem_key] = cached_entry
+
+        raw = cached_entry["raw_shell"]
+        input_crs = cached_entry["input_crs"]
+        valid_feats = cached_entry["valid_feats"]
+        proj_geoms = cached_entry["proj_geoms"]
+        if cached_entry["tree"] is not None:
+            cand_idxs = _spatial_candidates(
+                cached_entry["tree"], cached_entry["id_map"], cached_entry["wkb_map"],
+                cached_entry["tree_indices"], raster_box, len(proj_geoms),
+            )
+            kept = [valid_feats[idx] for idx in sorted(cand_idxs) if 0 <= idx < len(proj_geoms) and proj_geoms[idx].intersects(raster_box)]
+        else:
+            kept = [feat for feat, shp in zip(valid_feats, proj_geoms) if shp.intersects(raster_box)]
+        # HR-74-MASTER-GEOJSON-CLIP-RETURN-FIX: Always write and return clipped_path for both STRtree and fallback paths.
+        clipped_dir = out_dir / ".clipped_master_geojson"
+        clipped_dir.mkdir(parents=True, exist_ok=True)
+        from .export import _atomic_write_json
+        cache_key = (str(tif_path.resolve()), str(geojson_path.resolve()), str(input_crs))
+        path_digest = _hashlib.sha256(_json.dumps(cache_key).encode()).hexdigest()[:16]
+        clipped_path = clipped_dir / f"{tif_path.stem}_{path_digest}_{geojson_path.stem[:32]}.geojson"
+        clipped = {**raw, "features": kept}
+        _atomic_write_json(clipped_path, clipped)
+        return clipped_path
     except Exception as exc:
         raise BatchDetectCompareError(f"Cannot filter master GeoJSON for {tif_path.name}: {exc}") from exc
 
 
 def export_batch_site(
     store: SQLiteStore, app_home: Path, project_id: str, run_id: str, job_id: str,
-    asset: dict[str, Any], site_label: str,
+    asset: dict[str, Any], site_label: str, *, fast_batch_export: bool = False,
+    issues_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Export the persisted, post-comparison rows for one orthomosaic site."""
     from .export import create_orthomosaic_detection_zip
@@ -356,19 +411,54 @@ def export_batch_site(
     base = re.sub(r"[^A-Za-z0-9._ -]+", "_", stem).strip(" ._-")[:80] or "site_detections"
     if re.fullmatch(r"CON|PRN|AUX|NUL|(?:COM|LPT)[1-9]", base, re.I):
         base = "_" + base
-    archive = app_home / "projects" / project_id / "exports" / f"{base}_{job_id}_batch_detections.zip"
+    # HR-60-RERUN-REPLACE: Deterministic path_tag per normalized orthomosaic path overwrites stale ZIPs on re-run
+    # while keeping identically named TIFFs in distinct folders collision-free.
+    norm_asset_path = str(Path(str(asset["asset_path"])).expanduser().resolve(strict=False)).replace("\\", "/").casefold()
+    tag_seed = f"{norm_asset_path}|{str(issues_sha256).strip().lower()}" if (issues_sha256 and str(issues_sha256).strip()) else norm_asset_path
+    path_tag = hashlib.sha256(tag_seed.encode("utf-8")).hexdigest()[:10]
+    exports_dir = app_home / "projects" / project_id / "exports"
+    archive = exports_dir / f"{base}_{path_tag}_batch_detections.zip"
     rows = store.list_detections(run_id, limit=-1, include_retired=False, include_excluded=False)
-    metadata = {"job_id": job_id, "run_id": run_id, "project_id": project_id, "site_label": site_label}
+    metadata = {
+        "job_id": job_id,
+        "run_id": run_id,
+        "project_id": project_id,
+        "site_label": site_label,
+        "lightweight_batch_export": bool(fast_batch_export),
+    }
     output = create_orthomosaic_detection_zip(
-        [{**asset, "detections": rows}], output_path=archive, archive_root_name=base, metadata=metadata,
+        [{**asset, "detections": rows}],
+        output_path=archive,
+        archive_root_name=base,
+        metadata=metadata,
+        max_crops=(0 if fast_batch_export else None),
+        include_overview=(not fast_batch_export),
     )
     export_id = store.register_export(
         project_id, "image_detection_zip", archive, run_id=run_id, job_id=job_id, sha256=output["sha256"],
         metadata={**metadata, "file_name": output["file_name"], "detection_count": output["detection_count"]},
     )
+    if hasattr(store, "supersede_prior_batch_runs_for_asset"):
+        try:
+            store.supersede_prior_batch_runs_for_asset(
+                project_id,
+                str(asset["asset_path"]),
+                keep_run_id=str(run_id),
+                keep_job_id=str(job_id),
+                exports_dir=exports_dir,
+                keep_export_path=archive,
+                issues_sha256=issues_sha256,
+            )
+        except Exception:
+            logging.getLogger(__name__).debug("Non-fatal supersede cleanup skip", exc_info=True)
     output.pop("output_path", None)
-    return {**output, "export_id": export_id, "storage_name": archive.name,
-            "download_url": f"/api/v1/detect/{job_id}/export-image-zip"}
+    return {
+        **output,
+        "export_id": export_id,
+        "storage_name": archive.name,
+        "lightweight_batch_export": bool(fast_batch_export),
+        "download_url": f"/api/v1/detect/{job_id}/export-image-zip",
+    }
 
 
 def run_batch_folder_detect_and_compare(
@@ -424,7 +514,7 @@ def run_batch_folder_detect_and_compare(
     from .inference_job_runner import resolve_vram_aware_batch_size
     from .settings import resolve_device
     resolved_device = resolve_device("auto")
-    eff_tile_batch = max(1, min(64, int(tile_batch_size) if tile_batch_size is not None else resolve_vram_aware_batch_size(8, resolved_device)))
+    eff_tile_batch = max(1, min(64, int(tile_batch_size) if tile_batch_size is not None else resolve_vram_aware_batch_size(32, resolved_device)))
     if detector_fn is None:
         if not weights_path:
             raise BatchDetectCompareError("Select a trained YOLO26-OBB .pt or .onnx model before running batch detection.")
@@ -453,6 +543,54 @@ def run_batch_folder_detect_and_compare(
     total_matched_in_geojson = 0
     total_missed_added = 0
 
+    try:
+        return _execute_batch_sites_loop(
+            pairs=pairs, discovery=discovery, store=store, app_home=app_home, project_id=project_id,
+            cmap=cmap, class_entries=class_entries, adapter=adapter, detector_fn=detector_fn,
+            resolved_weights_str=resolved_weights_str, weights_path=weights_path,
+            conf=conf, iou=iou, tile_width=tile_width, tile_height=tile_height, overlap=overlap,
+            eff_tile_batch=eff_tile_batch, class_agnostic_nms=class_agnostic_nms,
+            consolidate_technology_classes=consolidate_technology_classes, force_grayscale=force_grayscale,
+            thermal_contrast_normalization=thermal_contrast_normalization,
+            thermal_contrast_method=thermal_contrast_method,
+            thermal_contrast_tables_only=thermal_contrast_tables_only,
+            hybrid_missed_defect_pipeline=hybrid_missed_defect_pipeline,
+            pass2_conf_floor=pass2_conf_floor, pass2_min_delta_t_c=pass2_min_delta_t_c,
+            auto_add_missed=auto_add_missed, review_geojson_only=review_geojson_only,
+            reward_matched_positives=reward_matched_positives,
+            penalize_unmatched_false_positives=penalize_unmatched_false_positives,
+            exclude_hotspots_from_2x_weight=exclude_hotspots_from_2x_weight,
+            geojson_crs=geojson_crs, match_same_class_only=match_same_class_only,
+            include_layout_features=include_layout_features,
+            refresh_detection_module_association=refresh_detection_module_association,
+            site_results=site_results, failed_sites=failed_sites,
+            total_detected=total_detected, total_matched_in_geojson=total_matched_in_geojson,
+            total_missed_added=total_missed_added,
+        )
+    finally:
+        if adapter is not None and hasattr(adapter, "close"):
+            try:
+                adapter.close()
+            except Exception:
+                logging.getLogger(__name__).debug("Non-fatal fallback at line 494", exc_info=True)
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            logging.getLogger(__name__).debug("Non-fatal fallback at line 500", exc_info=True)
+
+
+def _execute_batch_sites_loop(
+    *, pairs, discovery, store, app_home, project_id, cmap, class_entries, adapter, detector_fn,
+    resolved_weights_str, weights_path, conf, iou, tile_width, tile_height, overlap, eff_tile_batch,
+    class_agnostic_nms, consolidate_technology_classes, force_grayscale, thermal_contrast_normalization,
+    thermal_contrast_method, thermal_contrast_tables_only, hybrid_missed_defect_pipeline,
+    pass2_conf_floor, pass2_min_delta_t_c, auto_add_missed, review_geojson_only, reward_matched_positives,
+    penalize_unmatched_false_positives, exclude_hotspots_from_2x_weight, geojson_crs, match_same_class_only,
+    include_layout_features, refresh_detection_module_association, site_results, failed_sites,
+    total_detected, total_matched_in_geojson, total_missed_added,
+) -> dict[str, Any]:
     for site_idx, pair in enumerate(pairs, start=1):
         tif_path = Path(pair["tif_path"])
         geojson_path = Path(pair["geojson_path"]) if pair.get("geojson_path") else None
@@ -501,6 +639,7 @@ def run_batch_folder_detect_and_compare(
                 pass2_conf_floor=pass2_conf_floor,
                 pass2_min_delta_t_c=pass2_min_delta_t_c,
                 reflectance_map_path=refl_path,
+                module_type=pair_mod,
             ),
             batch_detector_fn=batch_pred_fn,
             multiband_profile=getattr(adapter, "multiband_profile", None) if adapter is not None else None,
@@ -589,7 +728,7 @@ def run_batch_folder_detect_and_compare(
                     replace_existing=False,
                     review_geojson_only=review_geojson_only,
                     reward_matched_positives=reward_matched_positives,
-                    penalize_unmatched_false_positives=penalize_unmatched_false_positives,
+                    penalize_unmatched_false_positives=(False if match_same_class_only else penalize_unmatched_false_positives),
                     exclude_hotspots_from_2x_weight=exclude_hotspots_from_2x_weight,
                     refresh_detection_module_association=refresh_detection_module_association,
                 )
@@ -642,12 +781,17 @@ def run_batch_folder_detect_and_compare(
             "export_zip": site_zip_descriptor,
         })
 
+    if adapter is not None and hasattr(adapter, "close"):
+        try:
+            adapter.close()
+        except Exception:
+            logging.getLogger(__name__).debug("Non-fatal fallback at line 707", exc_info=True)
     try:
         import torch
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
     except Exception:
-        pass
+        logging.getLogger(__name__).debug("Non-fatal fallback at line 713", exc_info=True)
     return {
         "status": ("partial_error" if site_results else "failed") if failed_sites else "completed",
         "failed_sites": failed_sites,

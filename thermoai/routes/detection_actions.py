@@ -1,9 +1,11 @@
+import logging
 import re
 import os
 import uuid
 from datetime import datetime, timezone
 import threading
 """Detection review, editing, lineage and missed-issue endpoints."""
+import hashlib
 import json
 from pathlib import Path
 from typing import Any, Callable
@@ -92,9 +94,18 @@ def save_reviewed_missed_issue(store: SQLiteStore, app_home: Path, job_id: str, 
         if class_item is None:
             raise ValueError("The selected class is not part of the canonical 41-class taxonomy.")
 
-        from ..module_types import consolidate_class_index_for_technology
+        from ..module_types import MODULE_TYPE_EXCLUDED_CLASS_NAMES, consolidate_class_index_for_technology, normalize_module_type
         j_req_cfg = (job.get("request") or {}) if isinstance(job, dict) else {}
         run_mod_type = str(j_req_cfg.get("module_type") or result.get("module_type") or "")
+        if run_mod_type.strip():
+            try:
+                _norm_rm = normalize_module_type(run_mod_type, allow_mixed=True)
+            except ValueError:
+                _norm_rm = "other"
+            if _norm_rm in {"crystalline_silicon", "thin_film"} and str(class_item["name"]) in MODULE_TYPE_EXCLUDED_CLASS_NAMES[_norm_rm]:
+                raise ValueError(
+                    f"Class '{class_item['display_name']}' ({class_item['name']}) is not applicable to {_norm_rm} PV modules."
+                )
         run_consolidate = bool(j_req_cfg.get("consolidate_technology_classes", True))
         train_cls_idx = consolidate_class_index_for_technology(int(request.class_index), run_mod_type, consolidate=run_consolidate)
         train_cls_item = next((item for item in entries if int(item["model_index"]) == train_cls_idx), class_item)
@@ -137,7 +148,7 @@ def save_reviewed_missed_issue(store: SQLiteStore, app_home: Path, job_id: str, 
                     if tm_raw_m and tm_raw_m[0]:
                         extra_meas.update(tm_raw_m[0])
             except Exception:
-                pass
+                logging.getLogger(__name__).debug("Non-fatal fallback path at line 149", exc_info=True)
         elif source_asset.get("coordinate_space") == "georeferenced":
             try:
                 full_job = store.get_job(job_id) or {}
@@ -179,7 +190,7 @@ def save_reviewed_missed_issue(store: SQLiteStore, app_home: Path, job_id: str, 
                                     if tm_list and tm_list[0]:
                                         views_tm.append(tm_list[0])
                                 except Exception:
-                                    pass
+                                    logging.getLogger(__name__).debug("Non-fatal fallback path at line 191", exc_info=True)
                         if views_tm:
                             extra_meas.update(reconcile_multiframe_glare_temperatures(views_tm))
                 eff_refl = str(
@@ -201,7 +212,7 @@ def save_reviewed_missed_issue(store: SQLiteStore, app_home: Path, job_id: str, 
                     if tm_refl and tm_refl[0]:
                         extra_meas.update(tm_refl[0])
             except Exception:
-                pass
+                logging.getLogger(__name__).debug("Non-fatal fallback path at line 213", exc_info=True)
 
         try:
             from ..missed_diagnostics import diagnose_missed_issue
@@ -219,13 +230,16 @@ def save_reviewed_missed_issue(store: SQLiteStore, app_home: Path, job_id: str, 
                 probe_model=False,
             )
         except Exception:
-            pass
+            logging.getLogger(__name__).debug("Non-fatal fallback path at line 231", exc_info=True)
 
+        if train_cls_idx != int(request.class_index):
+            extra_meas["source_class_name"] = str(class_item["name"])
+            extra_meas["consolidated_for_thermal"] = True
         record = store.record_reviewed_missed_issue(
             job_id=job_id, asset_id=context["asset_id"], dataset_id=dataset_id,
-            annotation_id=request.annotation_id, model_index=request.class_index,
-            class_id=int(class_item["class_id"]), class_name=str(class_item["name"]),
-            class_display_name=str(class_item["display_name"]), polygon=request.polygon,
+            annotation_id=request.annotation_id, model_index=train_cls_idx,
+            class_id=int(train_cls_item["class_id"]), class_name=str(train_cls_item["name"]),
+            class_display_name=str(train_cls_item["display_name"]), polygon=request.polygon,
             coordinate_space=str(source_asset.get("coordinate_space")), width=width, height=height,
             sample_image_path=saved["image_path"], sample_label_path=saved["label_path"],
             notes=request.notes,
@@ -234,7 +248,7 @@ def save_reviewed_missed_issue(store: SQLiteStore, app_home: Path, job_id: str, 
         )
         return {**saved, **record, **extra_meas, "dataset_path": str(output_root),
                 "dataset_yaml": saved["dataset_yaml"], "sample_count": saved["sample_count"],
-                "active_class_indices": [request.class_index],
+                "active_class_indices": [train_cls_idx],
                 "training_only": True, "taxonomy_profile": taxonomy["name"]}
     except (ReviewDatasetError, StoreError, OSError, ValueError, StopIteration) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -335,7 +349,7 @@ def _remeasure_edited_detection(
                         if tm_list and tm_list[0] and tm_list[0].get("t_max_c") is not None:
                             views_tm.append(tm_list[0])
                     except Exception:
-                        pass
+                        logging.getLogger(__name__).debug("Non-fatal fallback path at line 350", exc_info=True)
             if views_tm:
                 updates.update(reconcile_multiframe_glare_temperatures(views_tm))
 
@@ -358,7 +372,7 @@ def _remeasure_edited_detection(
             if tm_refl and tm_refl[0]:
                 updates.update(tm_refl[0])
     except Exception:
-        pass
+        logging.getLogger(__name__).debug("Non-fatal fallback path at line 373", exc_info=True)
     return updates
 
 
@@ -373,6 +387,19 @@ def edit_detection_action(
     class_entry = class_map.model_by_index.get(int(request.class_index))
     if class_entry is None:
         raise HTTPException(status_code=422, detail="The selected class is not in the canonical 41-class taxonomy.")
+    job_doc = store.get_job_summary(job_id) or {}
+    raw_job_mod = str(((job_doc.get("request") or {}).get("module_type")) or ((job_doc.get("result") or {}).get("module_type")) or "").strip()
+    if raw_job_mod:
+        from ..module_types import MODULE_TYPE_EXCLUDED_CLASS_NAMES, normalize_module_type
+        try:
+            norm_job_mod = normalize_module_type(raw_job_mod, allow_mixed=True)
+        except ValueError:
+            norm_job_mod = "other"
+        if norm_job_mod in {"crystalline_silicon", "thin_film"} and str(class_entry["name"]) in MODULE_TYPE_EXCLUDED_CLASS_NAMES[norm_job_mod]:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Class '{class_entry['display_name']}' is not applicable to {norm_job_mod} PV modules.",
+            )
     try:
         meas_updates = _remeasure_edited_detection(
             store,
@@ -465,7 +492,7 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
                     asset_path=ctx.get("asset_path"),
                 )
         except Exception:
-            pass
+            logging.getLogger(__name__).debug("Non-fatal fallback path at line 493", exc_info=True)
 
     @router.post("/api/v1/detections/{detection_id}/review")
     def review_detection(detection_id: str, request: ReviewDecisionRequest) -> dict[str, Any]:
@@ -485,7 +512,7 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
                             store=store, app_home=app_home, job_id="", detection_id=detection_id
                         )
                     except Exception:
-                        pass
+                        logging.getLogger(__name__).debug("Non-fatal fallback path at line 513", exc_info=True)
             return res
         except StoreError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -520,6 +547,20 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
                 from ..negative_samples import remove_reviewer_hard_negative_crop
                 if not restored.get("excluded") and str(restored.get("review_status") or "") != "rejected":
                     remove_reviewer_hard_negative_crop(store=store, app_home=app_home, job_id=str(context["job_id"]), detection_id=detection_id)
+                try:
+                    from ..annotation import remove_confirmed_positive_feedback_for_detection, sync_confirmed_positive_feedback_for_detection
+                    if not restored.get("excluded") and str(restored.get("review_status") or "") == "confirmed":
+                        sync_confirmed_positive_feedback_for_detection(
+                            store=store, app_home=app_home, job_id=str(context["job_id"]), detection_id=detection_id
+                        )
+                    elif context.get("project_id"):
+                        remove_confirmed_positive_feedback_for_detection(
+                            app_home / "reviewed_confirmed_positives" / str(context["project_id"]),
+                            job_id=str(context["job_id"]),
+                            detection_id=detection_id,
+                        )
+                except Exception:
+                    logging.getLogger(__name__).debug("Non-fatal fallback path at line 561", exc_info=True)
                 association = refresh_detection_module_association(context["job_id"], detection_id)
                 if association is not None:
                     result["module_id"] = association.get("module_id")
@@ -547,7 +588,7 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
                 store=store, app_home=app_home, job_id=job_id, detection_id=detection_id, asset_path=safe_req.asset_path
             )
         except Exception:
-            pass
+            logging.getLogger(__name__).debug("Non-fatal fallback path at line 589", exc_info=True)
         return edited_res
 
     @router.get("/api/v1/runs/{run_id}/lineage")
@@ -675,7 +716,7 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
                         if len(entries) >= safe_limit:
                             break
             except Exception:
-                pass
+                logging.getLogger(__name__).debug("Non-fatal fallback path at line 717", exc_info=True)
         return {
             "job_id": job_id,
             "log_file_path": str(txt_path),
@@ -711,10 +752,44 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
             headers={"Cache-Control": "no-store", "Content-Disposition": f'attachment; filename="{fname}"'},
         )
 
+    @router.post("/api/v1/detect/{job_id}/class-only-negative-feedback")
+    def send_class_only_negative_feedback(job_id: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Export tiles for selected false classes as class-only 2.0x negative training feedback without penalizing other defect classes."""
+        from ..negative_samples import export_class_only_negative_tiles
+        body = payload if isinstance(payload, dict) else {}
+        raw_cls = body.get("class_indices") or []
+        if not isinstance(raw_cls, list) or not raw_cls:
+            raise HTTPException(status_code=422, detail="Provide at least one class index in class_indices.")
+        try:
+            safe_asset = _constrain_hosted_input_path(
+                body.get("asset_path"),
+                hosted_data_root=hosted_data_root,
+                upload_root=upload_root,
+                app_home=app_home,
+                label="Asset path",
+            )
+            res = export_class_only_negative_tiles(
+                store=store,
+                app_home=app_home,
+                job_id=job_id,
+                class_indices=[int(c) for c in raw_cls],
+                asset_path=safe_asset,
+                max_tiles=int(body.get("max_tiles") or 32),
+                negative_weight=float(body.get("negative_weight") or 2.0),
+                retire_from_review=bool(body.get("retire_from_review", True)),
+            )
+            if int(res.get("retired_count") or 0) > 0:
+                _sync_job_latest_detection_summary(job_id)
+            return res
+        except HTTPException:
+            raise
+        except (StoreError, OSError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @router.post("/api/v1/detect/{job_id}/clear-all")
     def clear_all_job_detections(job_id: str, request: ClearAllDetectionsRequest | None = None) -> dict[str, Any]:
         """Retire all active detections on the run (or one asset) so a manually reviewed GeoJSON can be imported cleanly."""
-        from ..annotation import delete_reviewed_missed_issue, remove_confirmed_positive_feedback_for_detection
+        from ..annotation import delete_reviewed_exports_bulk, remove_confirmed_positive_feedback_bulk
         try:
             job = store.get_job_summary(job_id)
             if job is None or job.get("kind") != "inference" or job.get("status") != "completed":
@@ -729,20 +804,22 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
             cleared = store.clear_all_detections(job_id, asset_path=safe_asset)
             _sync_job_latest_detection_summary(job_id)
             project_id = str(job.get("project_id") or "")
-            if project_id:
+            cleared_ids = [str(cid) for cid in (cleared.get("cleared_ids") or []) if str(cid or "").strip()]
+            if project_id and cleared_ids:
                 review_output_root = app_home / "reviewed_missed_issues" / project_id
                 tp_clear_root = app_home / "reviewed_confirmed_positives" / project_id
-                for cid in cleared.get("cleared_ids") or []:
-                    try:
-                        if str(cid).startswith("man-"):
-                            delete_reviewed_missed_issue(output_root=review_output_root, annotation_id=str(cid))
-                            delete_reviewed_missed_issue(output_root=tp_clear_root, annotation_id=str(cid))
-                        else:
-                            remove_confirmed_positive_feedback_for_detection(
-                                tp_clear_root, job_id=job_id, detection_id=str(cid), asset_path=safe_asset
-                            )
-                    except Exception:
-                        pass
+                man_ids = [cid for cid in cleared_ids if cid.startswith("man-")]
+                model_ids = [cid for cid in cleared_ids if not cid.startswith("man-")]
+                try:
+                    if man_ids:
+                        delete_reviewed_exports_bulk(output_root=review_output_root, annotation_ids=man_ids)
+                        delete_reviewed_exports_bulk(output_root=tp_clear_root, annotation_ids=man_ids)
+                    if model_ids:
+                        remove_confirmed_positive_feedback_bulk(
+                            tp_clear_root, job_id=job_id, detection_ids=model_ids, asset_path=safe_asset
+                        )
+                except Exception:
+                    logging.getLogger(__name__).debug("Non-fatal bulk feedback cleanup skip in clear-all", exc_info=True)
             return cleared
         except HTTPException:
             raise
@@ -1004,12 +1081,18 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
     @router.post("/api/v1/detect/{job_id}/save-all")
     def save_all_detections(job_id: str, request: DetectionSaveAllRequest) -> dict[str, Any]:
         """Commit all pending Detect & Review changes (manual boxes -> Reviewed Missed Issues, edits, statuses, notes, exclusions, deletions) with latest-change-wins semantics."""
-        from ..annotation import delete_reviewed_missed_issue, remove_confirmed_positive_feedback_for_detection
+        from ..annotation import (
+            delete_reviewed_exports_bulk,
+            delete_reviewed_missed_issue,
+            remove_confirmed_positive_feedback_bulk,
+            remove_confirmed_positive_feedback_for_detection,
+        )
 
         job = store.get_job_summary(job_id)
         if job is None or job.get("kind") != "inference" or job.get("status") != "completed":
             raise HTTPException(status_code=422, detail="Save All requires a completed inference job.")
         project_id = str(job.get("project_id") or "")
+        run_id = str(job.get("run_id") or "")
         review_output_root = app_home / "reviewed_missed_issues" / project_id
         tp_output_root = app_home / "reviewed_confirmed_positives" / project_id
 
@@ -1019,16 +1102,76 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
                 del latest_by_id[item.id]
             latest_by_id[item.id] = item
 
+        # HR-70-SAVE-ALL-FAST-FULL-SEND: Preload current active rows ONCE so full-canvas Save All payloads
+        # (including thousands of unchanged boxes alongside user edits) skip no-op DB/disk work cleanly!
+        existing_by_id: dict[str, dict[str, Any]] = {}
+        if run_id and len(latest_by_id) > 1:
+            try:
+                for ex_r in store.list_detections(run_id, limit=-1, include_retired=False, include_excluded=True):
+                    eid = str(ex_r.get("id") or "")
+                    if eid:
+                        existing_by_id[eid] = ex_r
+            except Exception:
+                existing_by_id = {}
+
+        def _same_polygon(poly_a: Any, poly_b: Any) -> bool:
+            if not isinstance(poly_a, (list, tuple)) or not isinstance(poly_b, (list, tuple)) or len(poly_a) != len(poly_b):
+                return False
+            try:
+                for pa, pb in zip(poly_a, poly_b):
+                    if abs(float(pa[0]) - float(pb[0])) > 1e-3 or abs(float(pa[1]) - float(pb[1])) > 1e-3:
+                        return False
+                return True
+            except (TypeError, ValueError, IndexError):
+                return False
+
         manual_synced = 0
         manual_removed = 0
         geometry_or_class_saved = 0
         review_saved = 0
         exclusions_saved = 0
         deleted_saved = 0
+        unchanged_skipped = 0
         results: list[dict[str, Any]] = []
 
+        # Batch-process deleted items in ONE transaction instead of per-ID SQLite opens!
+        deleted_items = [(did, it) for did, it in latest_by_id.items() if it.deleted]
+        if deleted_items:
+            del_man_ids = [did for did, _ in deleted_items if str(did).startswith("man-")]
+            del_mod_ids = [did for did, _ in deleted_items if not str(did).startswith("man-")]
+            if project_id and del_man_ids:
+                r_m_cnt = delete_reviewed_exports_bulk(output_root=review_output_root, annotation_ids=del_man_ids)
+                r_tp_cnt = delete_reviewed_exports_bulk(output_root=tp_output_root, annotation_ids=del_man_ids)
+                manual_removed += max(r_m_cnt, r_tp_cnt)
+            if project_id and del_mod_ids:
+                first_ap = next((it.asset_path for _, it in deleted_items if it.asset_path), None)
+                remove_confirmed_positive_feedback_bulk(
+                    tp_output_root, job_id=job_id, detection_ids=del_mod_ids, asset_path=first_ap
+                )
+            if len(deleted_items) <= 50:
+                try:
+                    from ..negative_samples import remove_reviewer_hard_negative_crop
+                    for did, _ in deleted_items:
+                        remove_reviewer_hard_negative_crop(store=store, app_home=app_home, job_id=job_id, detection_id=did)
+                except Exception:
+                    logging.getLogger(__name__).debug("Non-fatal fallback path in save-all delete", exc_info=True)
+            try:
+                all_del_ids = [did for did, _ in deleted_items]
+                if hasattr(store, "retire_detections_bulk"):
+                    store.retire_detections_bulk(job_id, all_del_ids)
+                else:
+                    for did in all_del_ids:
+                        store.retire_detection(job_id, did)
+            except StoreError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            deleted_saved += len(deleted_items)
+            for did, _ in deleted_items:
+                results.append({"id": did, "action": "deleted", "manual": str(did).startswith("man-")})
+
         for det_id, item in latest_by_id.items():
-            if not item.deleted and hosted_data_root is not None:
+            if item.deleted:
+                continue
+            if hosted_data_root is not None:
                 try:
                     safe_item_asset = _constrain_hosted_input_path(
                         item.asset_path, hosted_data_root=hosted_data_root,
@@ -1039,31 +1182,27 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
                 except ValueError as exc:
                     raise HTTPException(status_code=422, detail=str(exc)) from exc
             is_manual = str(det_id).startswith("man-")
-            if item.deleted:
-                if is_manual and project_id:
-                    r_m = delete_reviewed_missed_issue(output_root=review_output_root, annotation_id=det_id)
-                    r_tp = delete_reviewed_missed_issue(output_root=tp_output_root, annotation_id=det_id)
-                    if r_m or r_tp:
-                        manual_removed += 1
-                elif project_id:
-                    remove_confirmed_positive_feedback_for_detection(
-                        tp_output_root, job_id=job_id, detection_id=det_id, asset_path=item.asset_path
-                    )
-                try:
-                    from ..negative_samples import remove_reviewer_hard_negative_crop
-                    remove_reviewer_hard_negative_crop(store=store, app_home=app_home, job_id=job_id, detection_id=det_id)
-                except Exception:
-                    pass
-                try:
-                    store.retire_detection(job_id, det_id)
-                except StoreError as exc:
-                    raise HTTPException(status_code=422, detail=str(exc)) from exc
-                deleted_saved += 1
-                results.append({"id": det_id, "action": "deleted", "manual": is_manual})
-                continue
+            ex_row = existing_by_id.get(str(det_id))
 
             if is_manual:
                 eff_status = str(item.review_status or "confirmed")
+                eff_notes = str(item.notes or "")[:1000]
+                if ex_row is not None:
+                    ex_excl = bool(ex_row.get("excluded"))
+                    ex_st = str(ex_row.get("review_status") or "confirmed")
+                    ex_notes = str(ex_row.get("notes") or "")
+                    ex_cls = int(ex_row.get("model_index", ex_row.get("class_index", -1)))
+                    ex_poly = ((ex_row.get("geometry") or {}).get("polygon") if isinstance(ex_row.get("geometry"), dict) else None) or ex_row.get("polygon")
+                    req_excl = bool(item.excluded) if item.excluded is not None else ex_excl
+                    if (
+                        req_excl == ex_excl
+                        and eff_status == ex_st
+                        and eff_notes == ex_notes
+                        and (item.class_index is None or int(item.class_index) == ex_cls)
+                        and (not item.polygon or _same_polygon(item.polygon, ex_poly))
+                    ):
+                        unchanged_skipped += 1
+                        continue
                 if item.excluded is True or eff_status == "rejected":
                     if project_id:
                         r_m = delete_reviewed_missed_issue(output_root=review_output_root, annotation_id=det_id)
@@ -1075,13 +1214,13 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
                             store.set_detection_excluded(det_id, True)
                             exclusions_saved += 1
                         if eff_status:
-                            store.review_detection(det_id, {"status": eff_status, "notes": str(item.notes or "")[:1000]})
+                            store.review_detection(det_id, {"status": eff_status, "notes": eff_notes})
                             review_saved += 1
                         if str(det_id).startswith("man-det-"):
                             from ..negative_samples import sync_reviewer_hard_negative_crop
                             sync_reviewer_hard_negative_crop(store=store, app_home=app_home, job_id=job_id, detection_id=det_id)
                     except StoreError:
-                        pass
+                        logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 1124")
                     results.append({"id": det_id, "action": "manual_excluded_or_rejected", "manual": True})
                     continue
 
@@ -1096,7 +1235,7 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
                         annotation_id=det_id,
                         class_index=int(item.class_index),
                         polygon=item.polygon,
-                        notes=str(item.notes or "")[:1000],
+                        notes=eff_notes,
                         review_status=eff_status,
                     ),
                 )
@@ -1125,8 +1264,28 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
                 })
                 continue
 
+            # Diff model detection against preloaded DB state so unchanged boxes skip DB/disk I/O
+            need_geom_edit = bool(item.edit_geometry_or_class and item.class_index is not None and item.polygon and len(item.polygon) == 4)
+            need_excl_edit = item.excluded is not None
+            need_rev_edit = bool(item.edit_review and item.review_status)
+            if ex_row is not None:
+                ex_cls = int(ex_row.get("model_index", ex_row.get("class_index", -1)))
+                ex_poly = ((ex_row.get("geometry") or {}).get("polygon") if isinstance(ex_row.get("geometry"), dict) else None) or ex_row.get("polygon")
+                ex_excl = bool(ex_row.get("excluded"))
+                ex_st = str(ex_row.get("review_status") or "needs_review")
+                ex_notes = str(ex_row.get("notes") or "")
+                if need_geom_edit and int(item.class_index) == ex_cls and _same_polygon(item.polygon, ex_poly):
+                    need_geom_edit = False
+                if need_excl_edit and bool(item.excluded) == ex_excl:
+                    need_excl_edit = False
+                if need_rev_edit and str(item.review_status) == ex_st and str(item.notes if item.notes is not None else "") == ex_notes:
+                    need_rev_edit = False
+                if not (need_geom_edit or need_excl_edit or need_rev_edit):
+                    unchanged_skipped += 1
+                    continue
+
             item_res: dict[str, Any] = {"id": det_id, "manual": False}
-            if item.edit_geometry_or_class and item.class_index is not None and item.polygon and len(item.polygon) == 4:
+            if need_geom_edit:
                 edited = edit_detection_action(
                     store,
                     job_id,
@@ -1153,7 +1312,7 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
                 if "module_association" in edited:
                     item_res["module_association"] = edited["module_association"]
 
-            if item.excluded is not None:
+            if need_excl_edit:
                 try:
                     excl_res = store.set_detection_excluded(det_id, bool(item.excluded))
                     exclusions_saved += 1
@@ -1170,7 +1329,7 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
                 except StoreError as exc:
                     raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-            if item.edit_review and item.review_status:
+            if need_rev_edit:
                 try:
                     rev_res = store.review_detection(
                         det_id,
@@ -1200,7 +1359,7 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
                     if tp_synced:
                         item_res["confirmed_positive_synced"] = True
                 except Exception:
-                    pass
+                    logging.getLogger(__name__).debug("Non-fatal fallback path at line 1242", exc_info=True)
 
             results.append(item_res)
 
@@ -1234,39 +1393,37 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
             raise HTTPException(status_code=422, detail="status must be confirmed, rejected, or needs_review.")
         excluded_val = bool((payload or {}).get("excluded", status_val == "rejected"))
         notes_val = str((payload or {}).get("notes") or "").strip()[:1000]
-        run_id = str(job["run_id"])
-        valid_ids = {
-            str(r["id"]) for r in store.list_detections(run_id, limit=50000, include_retired=False, include_excluded=True)
-        }
-        updated = 0
-        skipped = 0
         project_id = str(job.get("project_id") or "")
-        for raw_did in raw_ids:
-            did = str(raw_did or "").strip()
-            if not did or did not in valid_ids:
-                skipped += 1
-                continue
-            store.review_detection(did, {"status": status_val, "notes": notes_val})
-            store.set_detection_excluded(did, excluded_val)
-            if (excluded_val or status_val == "rejected") and project_id:
+        bulk_res = store.bulk_review_detections(
+            job_id,
+            [str(x or "").strip() for x in raw_ids],
+            status=status_val,
+            excluded=excluded_val,
+            notes=notes_val,
+        )
+        updated_ids = bulk_res["updated_ids"]
+        updated = int(bulk_res["updated_count"])
+        skipped = int(bulk_res["skipped_count"])
+        if updated_ids and project_id:
+            if excluded_val or status_val == "rejected":
                 try:
-                    from ..annotation import remove_confirmed_positive_feedback_for_detection
-                    remove_confirmed_positive_feedback_for_detection(
+                    from ..annotation import remove_confirmed_positive_feedback_bulk
+                    remove_confirmed_positive_feedback_bulk(
                         app_home / "reviewed_confirmed_positives" / project_id,
                         job_id=job_id,
-                        detection_id=did,
+                        detection_ids=updated_ids,
                     )
                 except Exception:
-                    pass
-            elif status_val == "confirmed" and not excluded_val and project_id:
+                    logging.getLogger(__name__).debug("Non-fatal bulk TP removal skip in bulk-review", exc_info=True)
+            elif status_val == "confirmed" and not excluded_val and len(updated_ids) <= 250:
                 try:
                     from ..annotation import sync_confirmed_positive_feedback_for_detection
-                    sync_confirmed_positive_feedback_for_detection(
-                        store=store, app_home=app_home, job_id=job_id, detection_id=did
-                    )
+                    for did in updated_ids:
+                        sync_confirmed_positive_feedback_for_detection(
+                            store=store, app_home=app_home, job_id=job_id, detection_id=did
+                        )
                 except Exception:
-                    pass
-            updated += 1
+                    logging.getLogger(__name__).debug("Non-fatal TP sync skip in bulk-review", exc_info=True)
         latest_active_count = _sync_job_latest_detection_summary(job_id)
         return {
             "job_id": job_id,
@@ -1318,7 +1475,7 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
                     if not is_link_or_reparse_point(cp) and cp.is_file() and cp.suffix.lower() in {".pt", ".onnx"}:
                         return str(cp.resolve())
             except Exception:
-                pass
+                logging.getLogger(__name__).debug("Non-fatal fallback path at line 1360", exc_info=True)
         try:
             proj = store.ensure_default_project()
             models = store.list_project_records(proj["id"], "models")
@@ -1329,7 +1486,7 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
                     if not is_link_or_reparse_point(cp) and cp.is_file() and cp.suffix.lower() in {".pt", ".onnx"}:
                         return str(cp.resolve())
         except Exception:
-            pass
+            logging.getLogger(__name__).debug("Non-fatal fallback path at line 1371", exc_info=True)
         if settings is not None:
             try:
                 wf_raw = str(((settings.get() or {}).get("PATHS") or {}).get("WeightsFolder") or "").strip()
@@ -1346,7 +1503,7 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
                         if cands:
                             return str(cands[0].resolve())
             except Exception:
-                pass
+                logging.getLogger(__name__).debug("Non-fatal fallback path at line 1388", exc_info=True)
         return None
 
     def _hydrate_batch_status(manifest: dict[str, Any], *, nudge_pump: bool = True) -> dict[str, Any]:
@@ -1355,6 +1512,7 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
         queued_n = 0
         running_n = 0
         completed_n = 0
+        skipped_done_n = 0
         failed_n = 0
         cancelled_n = 0
         total_det = 0
@@ -1386,7 +1544,11 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
             det_count = res_doc.get("detection_count")
             if det_count is None and jdoc.get("run_id") and jst == "completed":
                 try:
-                    det_count = len(store.list_detections(str(jdoc["run_id"]), include_retired=False, include_excluded=False))
+                    det_count = (
+                        store.count_active_detections(str(jdoc["run_id"]), include_excluded=False)
+                        if hasattr(store, "count_active_detections")
+                        else len(store.list_detections(str(jdoc["run_id"]), include_retired=False, include_excluded=False))
+                    )
                 except Exception:
                     det_count = 0
             matched_count = cmp_sum.get("matched_count")
@@ -1406,6 +1568,9 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
                 status_msg = "Queued for GPU worker"
             elif jst == "completed":
                 completed_n += 1
+                if bool(s.get("skipped_already_done")):
+                    skipped_done_n += 1
+                    status_msg = "Skipped — already completed with same issues"
                 last_completed_job_id = jid or last_completed_job_id
                 total_det += int(det_count or 0)
                 total_matched += int(matched_count or 0)
@@ -1428,8 +1593,10 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
                 "job_id": jid or None,
                 "run_id": jdoc.get("run_id") or s.get("run_id"),
                 "status": jst,
+                "skipped_already_done": bool(s.get("skipped_already_done") and jst == "completed"),
                 "phase": jphase or None,
                 "status_message": status_msg,
+                "app_version": res_doc.get("app_version") or None,
                 "detections": int(det_count) if det_count is not None and jst == "completed" else None,
                 "matched": int(matched_count) if matched_count is not None and jst == "completed" else (0 if jst == "completed" and s.get("geojson_path") else None),
                 "missed": int(missed_count) if missed_count is not None and jst == "completed" else (0 if jst == "completed" and s.get("geojson_path") else None),
@@ -1440,27 +1607,97 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
             try:
                 pump_inference_queue()
             except Exception:
-                pass
+                logging.getLogger(__name__).debug("Non-fatal fallback path at line 1482", exc_info=True)
 
         is_active = (queued_n + running_n) > 0
+        skip_note = f" ({skipped_done_n} already done, skipped)" if skipped_done_n else ""
         if is_active:
             agg_status = "running"
-            summary_line = active_site_msg or f"Queued {queued_n} site(s) on GPU inference worker ({completed_n}/{len(sites_in)} completed)…"
+            summary_line = active_site_msg or f"Queued {queued_n} new site(s) on GPU inference worker ({completed_n}/{len(sites_in)} completed{skip_note})…"
         elif completed_n == 0 and cancelled_n > 0 and failed_n == 0:
             agg_status = "cancelled"
             summary_line = f"Batch cancelled ({cancelled_n}/{len(sites_in)} site(s) cancelled)."
         elif completed_n == 0 and failed_n > 0:
             agg_status = "failed"
             summary_line = f"Batch failed ({failed_n}/{len(sites_in)} site(s) failed)."
+        elif skipped_done_n == len(sites_in) and len(sites_in) > 0:
+            agg_status = "completed"
+            summary_line = (
+                f"All {len(sites_in)} site(s) already completed with identical issues — skipped detection · "
+                f"{total_det} detected · {total_matched} matched · +{total_missed} missed."
+            )
         else:
             agg_status = "completed"
             summary_line = (
-                f"Batch complete: {completed_n}/{len(sites_in)} site(s) · "
+                f"Batch complete: {completed_n}/{len(sites_in)} site(s){skip_note} · "
                 f"{total_det} detected · {total_matched} matched · +{total_missed} missed auto-added"
                 + (f" · {cancelled_n} cancelled" if cancelled_n else "")
                 + (f" · {failed_n} failed" if failed_n else "")
                 + "."
             )
+
+        classwise_summary: list[dict[str, Any]] = []
+        completed_run_to_site = {
+            str(st_item["run_id"]): st_item
+            for st_item in hydrated_sites
+            if st_item.get("status") == "completed" and st_item.get("run_id")
+        }
+        if completed_run_to_site and hasattr(store, "get_multi_run_classwise_summary"):
+            try:
+                from ..config import inference_display_name, load_class_map
+                cmap_b = load_class_map()
+                agg = store.get_multi_run_classwise_summary(list(completed_run_to_site.keys()))
+                by_run_map = agg.get("by_run") or {}
+                for rid_k, st_item in completed_run_to_site.items():
+                    site_cls_rows = []
+                    for c_row in by_run_map.get(rid_k) or []:
+                        c_info = cmap_b.model_by_index.get(int(c_row["model_index"])) or {}
+                        site_cls_rows.append({
+                            **c_row,
+                            "class_name": str(c_info.get("name") or f"class_{c_row['model_index']}"),
+                            "class_display_name": inference_display_name(c_info) if c_info else f"Class {c_row['model_index']}",
+                            "color": str(c_info.get("color") or "#f97316"),
+                        })
+                    st_item["class_counts"] = site_cls_rows
+                for c_agg in agg.get("class_counts") or []:
+                    midx = int(c_agg["model_index"])
+                    c_info = cmap_b.model_by_index.get(midx) or {}
+                    site_entries = []
+                    for r_entry in c_agg.get("runs") or []:
+                        st_ref = completed_run_to_site.get(str(r_entry["run_id"]))
+                        if not st_ref:
+                            continue
+                        site_entries.append({
+                            "site_index": st_ref["site_index"],
+                            "site_label": st_ref["site_label"],
+                            "tif_name": st_ref.get("tif_name") or st_ref["site_label"],
+                            "job_id": st_ref.get("job_id"),
+                            "run_id": st_ref.get("run_id"),
+                            "count": int(r_entry["count"]),
+                            "confirmed_count": int(r_entry.get("confirmed_count") or 0),
+                            "needs_review_count": int(r_entry.get("needs_review_count") or 0),
+                            "rejected_count": int(r_entry.get("rejected_count") or 0),
+                            "avg_confidence": r_entry.get("avg_confidence"),
+                        })
+                    classwise_summary.append({
+                        "model_index": midx,
+                        "class_id": int(c_agg["class_id"]),
+                        "class_name": str(c_info.get("name") or f"class_{midx}"),
+                        "class_display_name": inference_display_name(c_info) if c_info else f"Class {midx}",
+                        "color": str(c_info.get("color") or "#f97316"),
+                        "count": int(c_agg["count"]),
+                        "site_count": len(site_entries),
+                        "confirmed_count": int(c_agg.get("confirmed_count") or 0),
+                        "needs_review_count": int(c_agg.get("needs_review_count") or 0),
+                        "rejected_count": int(c_agg.get("rejected_count") or 0),
+                        "min_confidence": c_agg.get("min_confidence"),
+                        "avg_confidence": c_agg.get("avg_confidence"),
+                        "max_confidence": c_agg.get("max_confidence"),
+                        "confidence_buckets": c_agg.get("confidence_buckets") or {},
+                        "sites": site_entries,
+                    })
+            except Exception:
+                logging.getLogger(__name__).debug("Batch classwise rollup skipped safely", exc_info=True)
 
         return {
             "batch_id": manifest["batch_id"],
@@ -1474,6 +1711,7 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
             "queued_sites": queued_n,
             "running_sites": running_n,
             "completed_sites": completed_n,
+            "skipped_already_done_sites": skipped_done_n,
             "failed_sites": failed_n,
             "cancelled_sites": cancelled_n,
             "total_detections": total_det,
@@ -1481,8 +1719,9 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
             "total_missed_added": total_missed,
             "last_completed_job_id": last_completed_job_id,
             "summary_message": summary_line,
+            "classwise_summary": classwise_summary,
             "sites": hydrated_sites,
-            "result": {"sites": hydrated_sites},
+            "result": {"sites": hydrated_sites, "classwise_summary": classwise_summary},
         }
 
     @router.post("/api/v1/detect/batch-folder-job", status_code=202)
@@ -1569,13 +1808,82 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
 
         batch_id = f"batch-{uuid.uuid4().hex[:10]}"
         auto_add_missed = bool(body.get("auto_add_missed", True))
+        skip_completed_same_issues = bool(body.get("skip_completed_same_issues", True))
+        req_geojson_crs = str(body.get("geojson_crs") or "").strip() or None
+        completed_by_asset = (
+            store.list_completed_batch_jobs_by_asset(project_id)
+            if (skip_completed_same_issues and hasattr(store, "list_completed_batch_jobs_by_asset"))
+            else {}
+        )
         manifest_sites: list[dict[str, Any]] = []
+        enqueued_new_count = 0
 
         for idx, pair in enumerate(pairs):
             site_mod = normalize_module_type(
                 str(pair.get("module_type") or body.get("module_type") or "crystalline_silicon"),
                 allow_mixed=True,
             )
+            norm_pair_tif = str(Path(str(pair["tif_path"])).expanduser().resolve(strict=False)).replace("\\", "/").casefold()
+            cur_issues_sha: str | None = None
+            matched_prior: dict[str, Any] | None = None
+            if skip_completed_same_issues and norm_pair_tif in completed_by_asset:
+                raw_geo_str = str(pair.get("geojson_path") or "").strip()
+                want_compare = bool(auto_add_missed and raw_geo_str)
+                if want_compare:
+                    try:
+                        from ..batch_detect_compare import _filter_geojson_to_raster_bounds
+                        from ..missed_geojson_import import compute_geojson_issues_sha256
+                        raw_geo_p = Path(raw_geo_str)
+                        tif_p = Path(str(pair["tif_path"]))
+                        eff_geo_p = (
+                            _filter_geojson_to_raster_bounds(
+                                raw_geo_p,
+                                tif_p,
+                                app_home / "cache" / "batch_detect",
+                                geojson_crs=req_geojson_crs,
+                            )
+                            if bool(pair.get("master_geojson"))
+                            else raw_geo_p
+                        )
+                        if eff_geo_p is not None and Path(eff_geo_p).is_file():
+                            cur_issues_sha = compute_geojson_issues_sha256(geojson_path=eff_geo_p)
+                    except Exception:
+                        logging.getLogger(__name__).debug("Skip-if-done issues hash check failed; will re-run site", exc_info=True)
+                        cur_issues_sha = None
+                expected_tag = (
+                    hashlib.sha256(f"{norm_pair_tif}|{cur_issues_sha}".encode("utf-8")).hexdigest()[:10]
+                    if cur_issues_sha
+                    else hashlib.sha256(norm_pair_tif.encode("utf-8")).hexdigest()[:10]
+                )
+                for cand in completed_by_asset.get(norm_pair_tif) or []:
+                    cand_sha = str(cand.get("issues_sha256") or "").strip().lower()
+                    cand_zip = str(cand.get("storage_name") or "")
+                    if want_compare:
+                        if not cur_issues_sha:
+                            continue
+                        if cand_sha == cur_issues_sha or (not cand_sha and f"_{expected_tag}_batch_detections.zip" in cand_zip):
+                            matched_prior = cand
+                            break
+                    else:
+                        if not cand.get("has_geojson") and not cand_sha:
+                            matched_prior = cand
+                            break
+            if matched_prior is not None:
+                manifest_sites.append({
+                    "site_index": idx + 1,
+                    "site_label": pair.get("site_label") or pair.get("tif_name") or f"Site {idx + 1}",
+                    "tif_path": pair.get("tif_path"),
+                    "tif_name": pair.get("tif_name"),
+                    "geojson_path": pair.get("geojson_path"),
+                    "geojson_name": pair.get("geojson_name"),
+                    "reflectance_map_path": pair.get("reflectance_map_path"),
+                    "module_type": site_mod,
+                    "master_geojson": bool(pair.get("master_geojson")),
+                    "job_id": str(matched_prior["job_id"]),
+                    "run_id": str(matched_prior["run_id"]),
+                    "skipped_already_done": True,
+                })
+                continue
             det_req = DetectRequest(
                 mode="orthomosaic_only",
                 module_type=site_mod,
@@ -1586,6 +1894,7 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
                 iou=float(body.get("iou") if body.get("iou") is not None else 0.45),
                 class_agnostic_nms=bool(body.get("class_agnostic_nms", True)),
                 consolidate_technology_classes=bool(body.get("consolidate_technology_classes", True)),
+                filter_untrained_classes=bool(body.get("filter_untrained_classes", True)),
                 force_grayscale=bool(body.get("force_grayscale", False)),
                 thermal_contrast_method=str(body.get("thermal_contrast_method") or "none"),
                 thermal_contrast_tables_only=bool(body.get("thermal_contrast_tables_only", False)),
@@ -1595,8 +1904,18 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
                 hybrid_missed_defect_pipeline=bool(body.get("hybrid_missed_defect_pipeline", False)),
                 pass2_conf_floor=float(body.get("pass2_conf_floor") or 0.12),
                 pass2_min_delta_t_c=float(body.get("pass2_min_delta_t_c") or 2.5),
+                hybrid_in_memory_loader=(
+                    bool(body["hybrid_in_memory_loader"]) if body.get("hybrid_in_memory_loader") is not None else None
+                ),
+                hybrid_max_ram_mb=(
+                    int(body["hybrid_max_ram_mb"]) if body.get("hybrid_max_ram_mb") not in (None, "") else None
+                ),
+                fast_batch_export=(
+                    bool(body["fast_batch_export"]) if body.get("fast_batch_export") is not None else None
+                ),
             )
-            input_gsd = estimate_raster_gsd(det_req.asset_path) if det_req.asset_path else None
+            # HR-63-BATCH-PERF: Avoid opening 100 GeoTIFF headers synchronously on the HTTP thread when training_gsd is unset.
+            input_gsd = estimate_raster_gsd(det_req.asset_path) if (det_req.asset_path and training_gsd is not None) else None
             gsd_cmp = compare_gsd(input_gsd, training_gsd, threshold_factor=2.0)
             run_cfg = {
                 **det_req.model_dump(),
@@ -1615,8 +1934,10 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
                     "auto_add_missed": bool(auto_add_missed and pair.get("geojson_path")),
                     "geojson_path": pair.get("geojson_path"),
                     "master_geojson": bool(pair.get("master_geojson")),
-                    "geojson_crs": (str(body.get("geojson_crs") or "").strip() or None),
-                    "match_same_class_only": bool(body.get("match_same_class_only", False)),
+                    "issues_sha256": cur_issues_sha,
+                    "geojson_crs": req_geojson_crs,
+                    # HR-60-SAME-CLS: Default strict same-class GeoJSON comparison to True across batch queue submissions.
+                    "match_same_class_only": bool(body.get("match_same_class_only", True)),
                     "include_layout_features": bool(body.get("include_layout_features", False)),
                     "review_geojson_only": bool(body.get("review_geojson_only", True)),
                     "reward_matched_positives": bool(body.get("reward_matched_positives", True)),
@@ -1628,6 +1949,7 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
             enq_jid, enq_rid, _dup = store.enqueue_hosted_inference_job(
                 candidate_jid, project_id, "ortho_only", model_id, run_cfg
             )
+            enqueued_new_count += 1
             manifest_sites.append({
                 "site_index": idx + 1,
                 "site_label": pair.get("site_label") or pair.get("tif_name") or f"Site {idx + 1}",
@@ -1653,14 +1975,15 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
         _write_batch_manifest(project_id, manifest_doc)
         if ui_state is not None:
             try:
-                ui_state.update({"activeBatchId": batch_id})
+                # UIStateStore requires string values; reset cleared flag whenever a new batch starts.
+                ui_state.update({"activeBatchId": str(batch_id), "batchQueueCleared": "false"})
             except Exception:
-                pass
-        if inference_dispatch_mode != "external" and callable(pump_inference_queue):
+                logging.getLogger(__name__).debug("Non-fatal fallback updating activeBatchId", exc_info=True)
+        if enqueued_new_count > 0 and inference_dispatch_mode != "external" and callable(pump_inference_queue):
             try:
                 pump_inference_queue()
             except Exception:
-                pass
+                logging.getLogger(__name__).debug("Non-fatal fallback path at line 1702", exc_info=True)
 
         hydrated = _hydrate_batch_status(manifest_doc, nudge_pump=False)
         return {
@@ -1672,13 +1995,20 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
     def get_active_or_latest_batch_folder_job() -> dict[str, Any]:
         """Return the currently running (or most recent) persistent Batch Folder manifest so browser refreshes reconnect seamlessly."""
         saved_bid = ""
+        queue_was_cleared = False
         if ui_state is not None:
             try:
-                saved_bid = str((ui_state.get() or {}).get("activeBatchId") or "").strip()
+                ui_doc = ui_state.get() or {}
+                saved_bid = str(ui_doc.get("activeBatchId") or "").strip().strip('"')
+                raw_cleared = str(ui_doc.get("batchQueueCleared") or "").strip().strip('"').lower()
+                queue_was_cleared = raw_cleared in {"1", "true", "yes"}
             except Exception:
                 saved_bid = ""
         found = _find_batch_manifest(saved_bid) if saved_bid else None
-        if found is None:
+        # HR-69-CLEAR-QUEUE-PERSIST: Never resurrect a batch manifest that was explicitly cleared from the queue view.
+        if found is not None and (bool(found[1].get("cleared_from_queue_view")) or queue_was_cleared):
+            found = None
+        if found is None and not queue_was_cleared:
             proj = store.ensure_default_project()
             bdir = _batches_dir(str(proj["id"]))
             manifests = sorted(
@@ -1686,15 +2016,121 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
                 key=lambda p: p.stat().st_mtime if p.exists() else 0.0,
                 reverse=True,
             )
-            if manifests:
+            for mf_p in manifests:
                 try:
-                    found = (str(proj["id"]), json.loads(manifests[0].read_text(encoding="utf-8")))
+                    cand_doc = json.loads(mf_p.read_text(encoding="utf-8"))
                 except Exception:
-                    found = None
+                    continue
+                if not isinstance(cand_doc, dict) or not cand_doc.get("batch_id"):
+                    continue
+                if bool(cand_doc.get("cleared_from_queue_view")):
+                    continue
+                found = (str(proj["id"]), cand_doc)
+                break
         if found is None:
-            return {"active": False, "batch": None}
+            return {"active": False, "cleared": queue_was_cleared, "batch": None}
         hydrated = _hydrate_batch_status(found[1], nudge_pump=True)
-        return {"active": bool(hydrated.get("active")), "batch": hydrated}
+        return {"active": bool(hydrated.get("active")), "cleared": False, "batch": hydrated}
+
+    @router.post("/api/v1/detect/batch-folder-job/clear-queue")
+    def clear_server_batch_folder_queue(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Cancel pending queued batch/inference jobs and optionally clear the persistent batch queue view."""
+        # HR-62-BATCH-QUEUE-CLEAR: Drain pending queued jobs and mark batch manifests cleared across refreshes.
+        from ..job_lifecycle import JobLifecycleError, JobLifecycleService
+
+        body = payload if isinstance(payload, dict) else {}
+        req_bid = str(body.get("batch_id") or "").strip()
+        cancel_running = bool(body.get("cancel_running", False))
+        clear_view = bool(body.get("clear_view", True))
+
+        proj = store.ensure_default_project()
+        proj_id = str(proj["id"])
+        svc = JobLifecycleService(store=store, app_home=app_home)
+
+        drained = (
+            store.clear_queued_inference_jobs(proj_id)
+            if hasattr(store, "clear_queued_inference_jobs")
+            else {"cancelled_job_ids": [], "cancelled_count": 0}
+        )
+        cancelled_set: set[str] = set(drained.get("cancelled_job_ids") or [])
+
+        bdir = _batches_dir(proj_id)
+        manifests_to_touch: list[tuple[str, dict[str, Any]]] = []
+        if req_bid:
+            found_req = _find_batch_manifest(req_bid)
+            if found_req is not None:
+                manifests_to_touch.append(found_req)
+        for mf_p in sorted(bdir.glob("batch-*.json")):
+            if not mf_p.is_file() or is_link_or_reparse_point(mf_p):
+                continue
+            try:
+                doc = json.loads(mf_p.read_text(encoding="utf-8"))
+                if isinstance(doc, dict) and doc.get("batch_id"):
+                    if not any(m[1].get("batch_id") == doc.get("batch_id") for m in manifests_to_touch):
+                        manifests_to_touch.append((proj_id, doc))
+            except Exception:
+                continue
+
+        for m_pid, manifest in manifests_to_touch:
+            changed = False
+            for s in (manifest.get("sites") or []):
+                jid = str(s.get("job_id") or "").strip()
+                if not jid:
+                    continue
+                jdoc = store.get_job_status(jid) or {}
+                jst = str(jdoc.get("status") or "").lower()
+                if jst == "queued" or (cancel_running and jst == "running"):
+                    try:
+                        svc.cancel(jid)
+                        cancelled_set.add(jid)
+                        changed = True
+                    except JobLifecycleError:
+                        logging.getLogger(__name__).debug("Job %s already terminal during batch cancel", jid)
+            if clear_view and not manifest.get("cleared_from_queue_view"):
+                manifest["cleared_from_queue_view"] = True
+                changed = True
+            if changed:
+                manifest["stop_requested"] = "cleared"
+                _write_batch_manifest(m_pid, manifest)
+
+        if cancel_running and hasattr(store, "get_accelerator_queue"):
+            try:
+                q_now = store.get_accelerator_queue(limit=100)
+                for entry in (q_now.get("entries") or []):
+                    if isinstance(entry, dict) and entry.get("kind") == "inference":
+                        ejid = str(entry.get("job_id") or "")
+                        est = str(entry.get("status") or "").lower()
+                        if ejid and (est == "queued" or (cancel_running and est == "running")):
+                            try:
+                                svc.cancel(ejid)
+                                cancelled_set.add(ejid)
+                            except JobLifecycleError:
+                                logging.getLogger(__name__).debug("Queued job %s already finished during queue clear", ejid)
+            except Exception:
+                logging.getLogger(__name__).debug("Secondary queue cancellation sweep skipped", exc_info=True)
+
+        if ui_state is not None and clear_view:
+            try:
+                # All UIStateStore values MUST be strings (`ui_state.py:90`).
+                ui_state.update({
+                    "activeBatchId": "",
+                    "batchQueueCleared": "true",
+                    "det.activeBatchId": '""',
+                    "det.batchSites": "[]",
+                    "det.batchStatus": '""',
+                    "det.batchSkipped": "[]",
+                })
+            except Exception:
+                logging.getLogger(__name__).debug("Non-fatal fallback clearing ui_state batch queue", exc_info=True)
+
+        q_after = store.get_accelerator_queue(limit=100) if hasattr(store, "get_accelerator_queue") else {"entries": [], "queued_count": 0, "running_count": 0}
+        return {
+            "ok": True,
+            "cancelled_job_ids": sorted(cancelled_set),
+            "cancelled_count": len(cancelled_set),
+            "cleared_view": clear_view,
+            "queue": q_after,
+        }
 
     @router.get("/api/v1/detect/batch-folder-job/{batch_id}/status")
     def get_server_batch_folder_job_status(batch_id: str) -> dict[str, Any]:
@@ -1728,7 +2164,7 @@ def build_actions_router(*, store: SQLiteStore, app_home: Path,
                     svc.cancel(jid)
                     cancelled_jids.append(jid)
                 except JobLifecycleError:
-                    pass
+                    logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 1771")
         manifest["stop_requested"] = mode
         _write_batch_manifest(proj_id, manifest)
         return {

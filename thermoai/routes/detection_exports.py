@@ -366,13 +366,15 @@ def build_router(*, store: SQLiteStore, app_home: Path, state: Any) -> APIRouter
             raise HTTPException(status_code=409, detail="Image-detection ZIP is available after inference has completed.")
         descriptor = ((job.get("result") or {}).get("image_detection_zip") or {})
         storage_name = str(descriptor.get("storage_name") or "")
-        if (not storage_name or Path(storage_name).name != storage_name) and isinstance((job.get("result") or {}).get("assets"), list) and (job.get("result") or {}).get("assets"):
+        # HR-64-FAST-BATCH-EXPORT: Automatically upgrade lightweight batch ZIPs with full crops, 512x512 strips, & overview on first download!
+        needs_full_upgrade = bool(descriptor.get("lightweight_batch_export"))
+        if (needs_full_upgrade or not storage_name or Path(storage_name).name != storage_name) and isinstance((job.get("result") or {}).get("assets"), list) and (job.get("result") or {}).get("assets"):
             try:
                 built_desc = _build_reviewed_image_detection_zip(job_id, f"ondemand-{uuid.uuid4().hex[:8]}")
                 descriptor = built_desc
                 storage_name = str(built_desc.get("storage_name") or "")
             except Exception:
-                pass
+                logging.getLogger(__name__).debug("Non-fatal fallback path at line 375", exc_info=True)
         if not storage_name or Path(storage_name).name != storage_name:
             raise HTTPException(status_code=404, detail="This inference job has no image-detection ZIP export.")
         exports_root = app_home / "projects" / str(job["project_id"]) / "exports"
@@ -504,7 +506,7 @@ def build_router(*, store: SQLiteStore, app_home: Path, state: Any) -> APIRouter
                                     if tm_list and tm_list[0]:
                                         views_tm.append(tm_list[0])
                                 except Exception:
-                                    pass
+                                    logging.getLogger(__name__).debug("Non-fatal fallback path at line 507", exc_info=True)
                         reconciled = reconcile_multiframe_glare_temperatures(views_tm)
                         if reconciled:
                             detection_payload.update(reconciled)
@@ -534,7 +536,7 @@ def build_router(*, store: SQLiteStore, app_home: Path, state: Any) -> APIRouter
                             if tm_refl and tm_refl[0] and tm_refl[0].get("t_max_c") is not None:
                                 detection_payload.update(tm_refl[0])
                         except Exception:
-                            pass
+                            logging.getLogger(__name__).debug("Non-fatal fallback path at line 537", exc_info=True)
 
                 detection_payload["nearest_raw_images"] = near_imgs
                 detection_payload["raw_image_markers"] = raw_markers
@@ -607,6 +609,7 @@ def build_router(*, store: SQLiteStore, app_home: Path, state: Any) -> APIRouter
                                 cmap_j,
                                 output_path=out_file,
                                 rgb_cache=raw_decode_cache,
+                                crop_to_strip=False,
                             )
                             rel_ref = f"{issue_img_dir.name}/{out_name}"
                             m["issue_marked_image"] = rel_ref
@@ -745,7 +748,7 @@ def build_router(*, store: SQLiteStore, app_home: Path, state: Any) -> APIRouter
                         if tm_list and tm_list[0]:
                             views_tm.append(tm_list[0])
                     except Exception:
-                        pass
+                        logging.getLogger(__name__).debug("Non-fatal fallback path at line 748", exc_info=True)
             temps = dict(reconcile_multiframe_glare_temperatures(views_tm))
         if not is_mechanical_zero_class(c_idx_val) and temps.get("t_max_c") is None and polygon:
             eff_refl_proj = str(
@@ -772,7 +775,7 @@ def build_router(*, store: SQLiteStore, app_home: Path, state: Any) -> APIRouter
                     if tm_r and tm_r[0] and tm_r[0].get("t_max_c") is not None:
                         temps = dict(tm_r[0])
                 except Exception:
-                    pass
+                    logging.getLogger(__name__).debug("Non-fatal fallback path at line 775", exc_info=True)
         return {
             "nearest_raw_images": list(near_paths),
             "raw_image_markers": list(near_markers),
@@ -830,6 +833,7 @@ def build_router(*, store: SQLiteStore, app_home: Path, state: Any) -> APIRouter
                 "delta_t_c": det.get("delta_t_c"),
             },
             load_class_map(),
+            crop_to_strip=False,
         )
         return Response(content=jpeg_bytes, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
@@ -866,6 +870,21 @@ def build_router(*, store: SQLiteStore, app_home: Path, state: Any) -> APIRouter
         tax_classes = sorted(taxonomy["classes"], key=lambda item: int(item["model_index"]))
         idx_to_name = {int(c["model_index"]): str(c["name"]) for c in tax_classes}
         names_yaml = "\n".join(f"  {int(c['model_index'])}: {json.dumps(c['name'], ensure_ascii=False)}" for c in tax_classes)
+        from ..module_types import (
+            MODULE_TYPE_EXCLUDED_CLASS_NAMES,
+            consolidate_class_index_for_technology,
+            normalize_module_type,
+            resolve_technology_class_consolidation,
+        )
+        raw_mod_type = str((job.get("request") or {}).get("module_type") or result_doc.get("module_type") or "other")
+        try:
+            mod_type = normalize_module_type(raw_mod_type, allow_mixed=True)
+        except ValueError:
+            mod_type = "other"
+        yaml_mod_type = "other" if mod_type == "mixed" else mod_type
+        excluded_cls_export = sorted(MODULE_TYPE_EXCLUDED_CLASS_NAMES.get(yaml_mod_type, frozenset()))
+        excluded_cls_set = set(excluded_cls_export)
+        consolidate_on = bool((job.get("request") or {}).get("consolidate_technology_classes", True))
 
         dets_by_asset: dict[str, list[dict[str, Any]]] = {}
         for d in active_dets:
@@ -908,7 +927,10 @@ def build_router(*, store: SQLiteStore, app_home: Path, state: Any) -> APIRouter
                 if info.kind == "image" and max(W, H) <= 1536:
                     lines: list[str] = []
                     for d in asset_dets:
-                        c_idx = int(d.get("model_index", d.get("class_index", 0)))
+                        raw_c_idx = int(d.get("model_index", d.get("class_index", 0)))
+                        if idx_to_name.get(raw_c_idx) in excluded_cls_set:
+                            continue
+                        c_idx = consolidate_class_index_for_technology(raw_c_idx, yaml_mod_type, consolidate=consolidate_on)
                         geom = d.get("geometry") if isinstance(d.get("geometry"), dict) else {}
                         pts = geom.get("polygon") or d.get("polygon") or []
                         if len(pts) != 4:
@@ -935,7 +957,10 @@ def build_router(*, store: SQLiteStore, app_home: Path, state: Any) -> APIRouter
                 windows = make_tile_windows(W, H, overlap_fraction=0.20, tile_width=tile_w, tile_height=tile_h)
                 det_polys: list[tuple[int, str, Polygon]] = []
                 for d in asset_dets:
-                    c_idx = int(d.get("model_index", d.get("class_index", 0)))
+                    raw_c_idx = int(d.get("model_index", d.get("class_index", 0)))
+                    if idx_to_name.get(raw_c_idx) in excluded_cls_set:
+                        continue
+                    c_idx = consolidate_class_index_for_technology(raw_c_idx, yaml_mod_type, consolidate=consolidate_on)
                     c_name = idx_to_name.get(c_idx, f"class_{c_idx}")
                     geom = d.get("geometry") if isinstance(d.get("geometry"), dict) else {}
                     pts = geom.get("polygon") or d.get("polygon") or []
@@ -1051,22 +1076,14 @@ def build_router(*, store: SQLiteStore, app_home: Path, state: Any) -> APIRouter
             if tiles_written == 0:
                 raise HTTPException(status_code=422, detail="No valid labelled tiles could be generated from the active detections.")
 
-            from ..module_types import MODULE_TYPE_EXCLUDED_CLASS_NAMES, normalize_module_type, resolve_technology_class_consolidation
-            raw_mod_type = str((job.get("request") or {}).get("module_type") or result_doc.get("module_type") or "other")
-            try:
-                mod_type = normalize_module_type(raw_mod_type, allow_mixed=True)
-            except ValueError:
-                mod_type = "other"
-            excluded_cls_export = sorted(MODULE_TYPE_EXCLUDED_CLASS_NAMES.get(mod_type, frozenset()))
-            consolidate_on = bool((job.get("request") or {}).get("consolidate_technology_classes", True))
             remapped_cls_export: list[str] = []
-            if consolidate_on and mod_type in {"crystalline_silicon", "thin_film"}:
-                _t_cls, _s_cls = resolve_technology_class_consolidation(mod_type)
+            if consolidate_on and yaml_mod_type in {"crystalline_silicon", "thin_film"}:
+                _t_cls, _s_cls = resolve_technology_class_consolidation(yaml_mod_type)
                 remapped_cls_export = sorted((set(_s_cls) - set(excluded_cls_export)) - classes_used)
             zf.writestr(
                 "data.yaml",
                 f"# Reviewed YOLO26-OBB Dataset exported from Detect & Review (job {job_id})\n"
-                f"path: .\nmodule_type: {json.dumps(mod_type)}\n"
+                f"path: .\nmodule_type: {json.dumps(yaml_mod_type)}\n"
                 f"known_absent_classes: {json.dumps(excluded_cls_export)}\n"
                 f"remapped_absent_classes: {json.dumps(remapped_cls_export)}\n"
                 f"train: images\nval: images\nnc: {len(tax_classes)}\nnames:\n{names_yaml}\n",
@@ -1171,14 +1188,14 @@ def build_router(*, store: SQLiteStore, app_home: Path, state: Any) -> APIRouter
             )
         except Exception as exc:
             raise HTTPException(status_code=422, detail=f"Could not export VLM SFT + RAG package: {exc}") from exc
+        resp_headers: dict[str, str] = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+        if os.environ.get("SOLARPV_DEPLOY_MODE", "desktop").strip().lower() != "hosted":
+            resp_headers["X-SolarPV-Saved-Path"] = str(zip_out.resolve(strict=False))
         return FileResponse(
             zip_out,
             media_type="application/zip",
             filename=zip_out.name,
-            headers={
-                "Cache-Control": "no-store",
-                "X-SolarPV-Saved-Path": str(zip_out.resolve(strict=False)),
-            },
+            headers=resp_headers,
         )
 
     return router

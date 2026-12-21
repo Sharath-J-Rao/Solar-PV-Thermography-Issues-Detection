@@ -114,6 +114,19 @@ def authenticate_bearer_token(
     if not jwt_secret and not jwt_public_key and not jwt_jwks_url:
         raise AuthError(401, "A valid bearer token is required.")
 
+    if jwt_jwks_url and not jwt_public_key:
+        import urllib.parse as _urlparse
+        parsed_jwks = _urlparse.urlsplit(jwt_jwks_url)
+        jwks_host = (parsed_jwks.hostname or "").strip().casefold()
+        allow_local_http = (
+            os.environ.get("SOLARPV_ALLOW_INSECURE_LOCAL_JWKS", "").strip() == "1"
+            and jwks_host in {"127.0.0.1", "localhost", "::1"}
+        )
+        if parsed_jwks.scheme.casefold() != "https" and not allow_local_http:
+            raise AuthError(401, "SOLARPV_JWT_JWKS_URL must use https:// in hosted mode.")
+        if jwks_host in {"169.254.169.254", "metadata.google.internal", "100.100.100.200"}:
+            raise AuthError(401, "SOLARPV_JWT_JWKS_URL cannot target cloud metadata endpoints.")
+
     try:
         import jwt
     except ImportError as exc:
@@ -124,9 +137,14 @@ def authenticate_bearer_token(
             with _JWKS_LOCK:
                 jwk_client = _JWKS_CLIENTS.get(jwt_jwks_url)
                 if jwk_client is None:
-                    jwk_client = jwt.PyJWKClient(jwt_jwks_url)
+                    try:
+                        jwk_client = jwt.PyJWKClient(jwt_jwks_url, timeout=5)
+                    except TypeError:
+                        jwk_client = jwt.PyJWKClient(jwt_jwks_url)
                     _JWKS_CLIENTS[jwt_jwks_url] = jwk_client
-            key = jwk_client.get_signing_key_from_jwt(supplied).key
+                key = jwk_client.get_signing_key_from_jwt(supplied).key
+        except AuthError:
+            raise
         except Exception as exc:
             raise AuthError(401, f"Unable to resolve OIDC signing key: {type(exc).__name__}") from exc
         default_algs = "RS256,ES256"
@@ -187,8 +205,25 @@ def required_role_for_request(method: str, path: str) -> str:
             "/api/v1/system/worker-logs/download",
             "/api/v1/system/email/config",
             "/api/v1/system/docker-host",
-        }:
+            "/api/v1/system/docker-host/logs",
+            "/api/v1/system/folder-path",
+            "/api/v1/system/maintenance/storage",
+            "/api/v1/hosted/files",
+        } or norm_path.startswith("/api/v1/system/mcp/") or norm_path.startswith("/api/v1/system/setup/"):
             return "admin"
+        if (
+            norm_path in {
+                "/api/v1/settings",
+                "/api/v1/system/integrations",
+                "/api/v1/model/export-onnx-zip",
+                "/api/v1/vlm/export-sft-rag",
+                "/api/v1/vlm/sft-packages",
+                "/api/v1/vlm/sft-packages/download",
+            }
+            or norm_path.startswith("/api/v1/train/vlm/")
+            or norm_path.startswith("/api/v1/dataset/export-zip/")
+        ):
+            return "operator"
         return "viewer"
     if norm_path == "/api/v1/storage/head":
         return "viewer"
@@ -199,6 +234,11 @@ def required_role_for_request(method: str, path: str) -> str:
         "/api/v1/system/folder-map",
         "/api/v1/system/open-folder",
         "/api/v1/system/maintenance/cleanup",
+        "/api/v1/system/maintenance/vacuum",
+        "/api/v1/system/app-update/apply",
+        "/api/v1/system/startup",
+        "/api/v1/system/install-torch",
+        "/api/v1/train/vlm/install-deps",
     } or norm_path.startswith("/api/v1/system/email/") or norm_path.startswith("/api/v1/system/mcp/") or norm_path.startswith("/api/v1/system/docker-host") or norm_path.startswith("/api/v1/system/setup/"):
         return "admin"
     if (
@@ -221,7 +261,17 @@ def required_role_for_request(method: str, path: str) -> str:
         or norm_path.endswith("/refresh-image-zip")
         or "/vlm-patterns/" in norm_path
         or norm_path.startswith("/api/v1/train/ai/review/")
-        or norm_path.startswith("/api/v1/vlm/")
+        or norm_path in {
+            "/api/v1/vlm/chat",
+            "/api/v1/vlm/compare",
+            "/api/v1/vlm/test",
+            "/api/v1/vlm/actions/execute",
+            "/api/v1/vlm/actions/decline",
+        }
+        or norm_path.startswith("/api/v1/vlm/conversation")
+        or norm_path.startswith("/api/v1/train/ai/conversation")
+        or norm_path.startswith("/api/v1/vlm/attachments")
+        or norm_path.startswith("/api/v1/vlm/rag/rules")
     ):
         return "reviewer"
     return "operator"

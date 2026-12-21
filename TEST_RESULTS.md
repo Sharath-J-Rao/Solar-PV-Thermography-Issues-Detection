@@ -1,0 +1,4 @@
+# TEST_RESULTS.md — HelioRise v2.9.67.88 (cp0054)
+
+- **Tested revision:** `HelioRise_v2.9.67.88_cp0054.zip` (parent `HelioRise_v2.9.67.87_cp0053.zip`, SHA-256 `57178c22e00101e6ba86f8d581924337d73a060526f0248145720d75e548808e`)
+- **Targeted Verification Results:** All modified and repository-wide Python files passed AST syntax validation (`0` errors), zero untimed `subprocess.run` across all non-test `.py` files, HR-49 TF32/cuDNN invariants preserved, root tracking document & version synchronization verified across all required files, `FILE_MANIFEST.json` regenerated with verified SHA-256 digests, and behavioral unit tests passed for `HR-88-HEAD-PARITY`, `HR-88-CONSOLIDATION-BN`, `HR-88-CONSOLIDATION-WARMUP`, `HR-88-RESOLVED-CFG-NONE`, and `HR-88-VAL-MASK-AUDIT` (note: full `pytest`/CUDA Ultralytics suite was not run in this CPU-only sandbox without `ultralytics`/`pytest` installed).

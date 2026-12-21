@@ -1,5 +1,6 @@
 """Cooperative training pause/resume checks at safe trainer boundaries."""
 from __future__ import annotations
+import logging
 
 import stat
 import time
@@ -45,7 +46,7 @@ def wait_if_training_paused(
                 on_state_change(state)
             except Exception:
                 # Observability must never break the training loop.
-                pass
+                logging.getLogger(__name__).debug("Non-fatal fallback at line 48", exc_info=True)
 
     paused = False
     while True:

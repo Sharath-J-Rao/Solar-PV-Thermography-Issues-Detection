@@ -7,7 +7,7 @@ import subprocess
 import threading
 from typing import Any, Callable
 
-_JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
+_JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 
 class WorkerDispatchError(OSError):

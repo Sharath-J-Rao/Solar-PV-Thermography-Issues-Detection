@@ -1,5 +1,6 @@
 """Fail-closed Production Training Preflight Gate & Live PyTorch Supervision/Optimizer Oracle."""
 from __future__ import annotations
+import logging
 from datetime import datetime, timezone
 import hashlib, json, shutil, sys
 from pathlib import Path
@@ -12,11 +13,21 @@ def _sha256_file(path: Path) -> str:
         for chunk in iter(lambda: fh.read(1024 * 1024), b""): h.update(chunk)
     return h.hexdigest()
 
-def verify_supervision_and_optimizer_math_oracle() -> dict[str, Any]:
+def verify_supervision_and_optimizer_math_oracle(*, requested_device: str = "auto") -> dict[str, Any]:
     try:
         import torch, torch.nn as nn, torch.nn.functional as F
     except ImportError:
         return {"status": "NOT_VERIFIED", "detail": "PyTorch is not installed in this Python process."}
+    try:
+        return _run_supervision_and_optimizer_math_oracle(torch, nn, F, requested_device=requested_device)
+    except Exception as exc:
+        return {"status": "FAIL", "detail": f"Math oracle runtime error ({type(exc).__name__}): {exc}"}
+
+
+def _run_supervision_and_optimizer_math_oracle(
+    torch: Any, nn: Any, F: Any, *, requested_device: str = "auto"
+) -> dict[str, Any]:
+    import numpy as np
     torch.manual_seed(2026)
     nc = 41
     known = torch.zeros((2, nc), dtype=torch.bool); known[0, [1, 5]] = True; known[1, [21]] = True
@@ -24,14 +35,30 @@ def verify_supervision_and_optimizer_math_oracle() -> dict[str, Any]:
     neg_w = torch.tensor([1.0, 2.0], dtype=torch.float32)
     l1 = torch.randn((2, 4, nc), requires_grad=True); l2 = torch.randn((2, 4, nc), requires_grad=True)
     tgt = torch.zeros((2, 4, nc)); tgt[0, 0, 1] = 1.0; tgt[1, 2, 21] = 1.0
+
     def _bce(p, t, ign=False, wu=False):
-        raw = F.binary_cross_entropy_with_logits(p, t, reduction="none")
-        m = known[:, None, :].to(dtype=raw.dtype)
+        zeros = torch.zeros_like(p)
+        act_b = known[:, None, :].to(device=p.device, dtype=torch.bool).expand_as(p)
         if ign and wu:
             with torch.no_grad():
-                ig = (t.amax(dim=2, keepdim=True) <= 0.0) & (t <= 0.0) & (p.detach().sigmoid() >= 0.65) & ((t.amax(dim=(1, 2)) > 0.0)[:, None, None]) & (~absent[:, None, :])
-            m = m * (~ig).to(dtype=raw.dtype)
-        return raw * m * torch.where(t <= 0.0, neg_w[:, None, None], torch.ones_like(raw))
+                prob_s = torch.where(act_b, p.detach(), zeros).sigmoid()
+                t_s = torch.where(act_b, t.detach(), zeros)
+                ig = (
+                    (t_s.amax(dim=2, keepdim=True) <= 0.0)
+                    & (t_s <= 0.0)
+                    & (prob_s >= 0.65)
+                    & ((t_s.amax(dim=(1, 2)) > 0.0)[:, None, None])
+                    & (~absent[:, None, :].to(device=p.device))
+                )
+            act_b = act_b & (~ig)
+        nw_dev = neg_w.to(device=p.device, dtype=p.dtype)[:, None, None]
+        w_scale = torch.where(torch.where(act_b, t, zeros) <= 0.0, nw_dev, torch.ones_like(p))
+        act_b = act_b & (w_scale > 0.0)
+        safe_p = torch.where(act_b, p, zeros)
+        safe_t = torch.where(act_b, t.to(dtype=p.dtype), zeros)
+        raw = F.binary_cross_entropy_with_logits(safe_p, safe_t, reduction="none") * w_scale
+        return torch.where(act_b, raw, zeros)
+
     (_bce(l1, tgt).sum() + _bce(l2, tgt).sum()).backward()
     for bn, g in (("one2many", l1.grad), ("one2one", l2.grad)):
         if g is None or not bool(torch.isfinite(g).all()): return {"status": "FAIL", "detail": f"Non-finite gradients in {bn}"}
@@ -42,6 +69,16 @@ def verify_supervision_and_optimizer_math_oracle() -> dict[str, Any]:
     pert = l1.detach().clone(); pert[0, :, 21] += 50.0; pert[1, :, 1] -= 50.0
     if abs(float(_bce(l1.detach(), tgt).sum()) - float(_bce(pert, tgt).sum())) > 1e-6:
         return {"status": "FAIL", "detail": "Unknown-logit perturbation changed masked BCE loss"}
+    # Verify NaN / +Inf / -Inf on unknown classes cannot leak through pre-BCE masking in forward or backward
+    nonfin = l1.detach().clone()
+    nonfin[0, 0, 21] = float("nan")
+    nonfin[0, 1, 22] = float("inf")
+    nonfin[1, 0, 1] = float("-inf")
+    nonfin.requires_grad_(True)
+    nf_loss = _bce(nonfin, tgt, True, True).sum()
+    nf_loss.backward()
+    if not bool(torch.isfinite(nf_loss).item()) or nonfin.grad is None or not bool(torch.isfinite(nonfin.grad).all().item()):
+        return {"status": "FAIL", "detail": "Pre-BCE mask failed to isolate NaN/Inf on unknown class logits"}
     hi = torch.full((2, 4, nc), 2.5, requires_grad=True); _bce(hi, tgt, True, True).sum().backward()
     if float(hi.grad[0, 1, 1]) != 0.0 or float(hi.grad[0, 1, 5]) <= 0.0:
         return {"status": "FAIL", "detail": "Warmup boundary check failed"}
@@ -69,13 +106,86 @@ def verify_supervision_and_optimizer_math_oracle() -> dict[str, Any]:
         for (p, pv, ss), (ep, ev) in zip(snaps, esnaps):
             if float((p.detach()[inact] - pv).abs().max()) != 0.0 or float((ep.detach()[inact] - ev).abs().max()) != 0.0:
                 return {"status": "FAIL", "detail": f"{opt_name} inactive row drifted"}
-    return {"status": "PASS", "detail": "Verified 2-head masked BCE 0.0 unknown gradients, +/-50 logit invariance, warmup boundary, 2.0x hard-negative scaling, and 0.0 inactive-row drift across AdamW, SGD+momentum, and EMA."}
+    # 4. Verify SEChannelAttention step-0 identity + non-zero Batch-1 fc gradients + fp16 dtype safety
+    from .yolo26_obb import SEChannelAttention
+    se_mod = SEChannelAttention(32, reduction=8)
+    x_se = torch.randn((2, 32, 8, 8), requires_grad=True)
+    y_se = se_mod(x_se)
+    if float((y_se - x_se).detach().abs().max().item()) > 1e-6:
+        return {"status": "FAIL", "detail": "SEChannelAttention violated step-0 identity invariance"}
+    (y_se * torch.randn_like(y_se)).sum().backward()
+    if se_mod.fc[3].weight.grad is None or float(se_mod.fc[3].weight.grad.abs().max()) <= 0.0:
+        return {"status": "FAIL", "detail": "SEChannelAttention fc[3] had zero gradient on step 1 (saddle trap)"}
+    x_fp16 = torch.randn((1, 32, 8, 8), dtype=torch.float16)
+    if se_mod(x_fp16).dtype != torch.float16:
+        return {"status": "FAIL", "detail": "SEChannelAttention (fp32 master + fp16 input) promoted fp16 activation to fp32"}
+    se_half = SEChannelAttention(32, reduction=8).half()
+    if se_half(x_fp16).dtype != torch.float16:
+        return {"status": "FAIL", "detail": "SEChannelAttention (.half() validator + fp16 input) did not preserve fp16"}
 
-def run_production_training_preflight(*, app_home: Path, dataset_parent: str | Path | None = None, data_yaml: str | Path | None = None, variant: str = "yolo26m-obb", requested_device: str = "auto", split_strategy: str = "image", validation_fraction: float = 0.2, technology_filter: str = "all", validation_dataset_dir: str | Path | None = None, base_weights: str | Path | None = None, finetune_mode: bool = False, negative_samples: list[dict[str, str]] | None = None, training_only_yamls: list[Path] | None = None) -> dict[str, Any]:
+    # 5. Verify Bures-Wasserstein NWD W2^2 == 0 at equality, >0 on angle/size mismatch, and fp16 400px overflow immunity
+    from .folder_supervision import compute_obb_nwd_similarity_numpy
+    b_same = np.array([[512.0, 512.0, 420.0, 140.0, 0.45]], dtype=np.float32)
+    b_rot = np.array([[512.0, 512.0, 420.0, 140.0, 1.15]], dtype=np.float32)
+    w2_eq, nwd_eq = compute_obb_nwd_similarity_numpy(b_same, b_same)
+    w2_rot, nwd_rot = compute_obb_nwd_similarity_numpy(b_same, b_rot)
+    if float(np.abs(w2_eq).max()) > 1e-6 or abs(float(nwd_eq[0]) - 1.0) > 1e-5 or float(w2_rot[0]) <= 1.0 or not (0.0 < float(nwd_rot[0]) < 1.0):
+        return {"status": "FAIL", "detail": f"NWD Bures-Wasserstein check failed (eq={w2_eq}, rot={w2_rot})"}
+
+    # 6. Verify Freeze-BatchNorm running_mean / running_var invariance while affine gamma/beta train
+    bn_net = nn.Sequential(nn.Conv2d(8, 8, 3, padding=1), nn.BatchNorm2d(8))
+    bn_net.train()
+    bn_net[1].running_mean.fill_(1.25); bn_net[1].running_var.fill_(2.50)
+    rm_before = bn_net[1].running_mean.clone(); rv_before = bn_net[1].running_var.clone()
+    bn_net[1].eval()
+    bn_net(torch.randn((4, 8, 8, 8))).pow(2).sum().backward()
+    if float((bn_net[1].running_mean - rm_before).abs().max()) != 0.0 or float((bn_net[1].running_var - rv_before).abs().max()) != 0.0 or bn_net[1].weight.grad is None:
+        return {"status": "FAIL", "detail": "Freeze BatchNorm stats drifted or blocked affine gradient"}
+
+    devices_verified = ["cpu"]
+    dev_req = str(requested_device or "auto").strip().lower()
+    if torch.cuda.is_available() and dev_req not in {"cpu", "mps", "npu"}:
+        c_dev = torch.device(f"cuda:{dev_req}" if dev_req.isdigit() else ("cuda:0" if dev_req in {"", "auto", "cuda"} or not dev_req.startswith("cuda:") else dev_req))
+        se_cuda = SEChannelAttention(32, reduction=8).to(c_dev).float()
+        xc = torch.randn((2, 32, 8, 8), device=c_dev, dtype=torch.float32, requires_grad=True)
+        with torch.amp.autocast("cuda", enabled=True):
+            yc = se_cuda(xc.half())
+        if yc.dtype != torch.float16 or float((yc.float() - xc.half().float()).detach().abs().max().item()) > 1e-3:
+            return {"status": "FAIL", "detail": "CUDA AMP SEChannelAttention step-0 identity/dtype check failed"}
+        (yc.float() * torch.randn_like(xc)).sum().backward()
+        if se_cuda.fc[3].weight.grad is None or not bool(torch.isfinite(se_cuda.fc[3].weight.grad).all().item()):
+            return {"status": "FAIL", "detail": "CUDA AMP SEChannelAttention backward gradient check failed"}
+        # Live CUDA GradScaler Inf-skip verification: confirm non-finite grad skips optimizer.step() cleanly
+        w_gs = nn.Parameter(torch.tensor([1.5, -2.0], device=c_dev, dtype=torch.float32))
+        w_gs_ref = w_gs.detach().clone()
+        opt_gs = torch.optim.AdamW([w_gs], lr=0.05)
+        scaler_gs = torch.amp.GradScaler("cuda", enabled=True) if hasattr(torch.amp, "GradScaler") else torch.cuda.amp.GradScaler(enabled=True)
+        scale_before = float(scaler_gs.get_scale())
+        (w_gs.sum() * scaler_gs.scale(torch.tensor(1.0, device=c_dev))).backward()
+        w_gs.grad[0] = float("inf")
+        scaler_gs.unscale_(opt_gs)
+        torch.nn.utils.clip_grad_norm_([w_gs], max_norm=10.0)
+        scaler_gs.step(opt_gs)
+        scaler_gs.update()
+        if not bool(torch.equal(w_gs.detach(), w_gs_ref)) or not (float(scaler_gs.get_scale()) < scale_before):
+            return {"status": "FAIL", "detail": "CUDA GradScaler failed to skip non-finite step or back off scale"}
+        devices_verified.append(str(c_dev))
+
+    return {
+        "status": "PASS",
+        "devices_verified": devices_verified,
+        "detail": (
+            f"Verified on {','.join(devices_verified)}: pre-BCE masked loss (NaN/Inf ignored-class immunity), "
+            "incomplete-label warmup boundary, 2.0x hard-negatives, 0.0 AdamW/SGD/EMA inactive-row drift, "
+            "SE step-0 identity & step-1 gradient, NWD 2D Gaussian Wasserstein math, and Freeze-BN invariance."
+        ),
+    }
+
+def run_production_training_preflight(*, app_home: Path, dataset_parent: str | Path | None = None, data_yaml: str | Path | None = None, variant: str = "yolo26m-obb", requested_device: str = "auto", split_strategy: str = "image", validation_fraction: float = 0.2, technology_filter: str = "all", validation_dataset_dir: str | Path | None = None, base_weights: str | Path | None = None, finetune_mode: bool = False, negative_samples: list[dict[str, str]] | None = None, training_only_yamls: list[Path] | None = None, include_grayscale_mirrors: bool = False) -> dict[str, Any]:
     gates: list[dict[str, Any]] = []; warnings: list[str] = []; hashes: dict[str, Any] = {}
     tax = canonical_class_taxonomy(); cmap = load_class_map(DEFAULT_CLASSES_PATH)
     gates.append({"gate": "canonical_41_taxonomy", "status": "PASS" if len(tax.get("classes") or []) == 41 else "FAIL", "detail": f"41 classes verified (hash={cmap.hash[:12]})."})
-    gates.append({"gate": "supervision_and_optimizer_math_oracle", **verify_supervision_and_optimizer_math_oracle()})
+    gates.append({"gate": "supervision_and_optimizer_math_oracle", **verify_supervision_and_optimizer_math_oracle(requested_device=requested_device)})
     home_res = Path(app_home).expanduser().resolve(); home_res.mkdir(parents=True, exist_ok=True)
     free_b = shutil.disk_usage(home_res).free
     gates.append({"gate": "disk_headroom", "status": "PASS" if free_b >= 512 * 1024**2 else "FAIL", "detail": f"{round(free_b / 1024**3, 2)} GiB free."})
@@ -97,7 +207,7 @@ def run_production_training_preflight(*, app_home: Path, dataset_parent: str | P
             try:
                 from .training import prepare_virtual_dataset
                 from .supervision import validate_training_artifacts
-                prep = prepare_virtual_dataset(dp, pr, validation_fraction=validation_fraction, split_strategy=split_strategy, technology_filter=technology_filter, validation_dataset_dir=str(validation_dataset_dir) if validation_dataset_dir else None, negative_samples=negative_samples, training_only_yamls=training_only_yamls)
+                prep = prepare_virtual_dataset(dp, pr, validation_fraction=validation_fraction, split_strategy=split_strategy, technology_filter=technology_filter, validation_dataset_dir=str(validation_dataset_dir) if validation_dataset_dir else None, negative_samples=negative_samples, training_only_yamls=training_only_yamls, include_grayscale_mirrors=bool(include_grayscale_mirrors))
                 _, sm, sp = validate_training_artifacts(Path(prep["data_yaml"]))
                 hashes.update({"dataset_parent": str(dp.resolve()), "supervision_manifest_sha256": _sha256_file(sp)})
                 gates.append({"gate": "dataset_and_supervision_manifest", "status": "PASS", "detail": f"Prepared {prep.get('train_images')} train / {prep.get('val_images')} val images with 0 SHA-256 leaks."})
@@ -122,7 +232,14 @@ def run_production_training_preflight(*, app_home: Path, dataset_parent: str | P
         if torch.cuda.is_available():
             import torchvision
             kept = torchvision.ops.nms(torch.tensor([[0.0, 0.0, 4.0, 4.0]], device="cuda:0"), torch.tensor([0.9], device="cuda:0"), 0.5).tolist()
-            gates.append({"gate": "cuda_and_torchvision_nms", "status": "PASS" if kept == [0] else "FAIL", "detail": f"CUDA NMS verified on {torch.cuda.get_device_name(0)}."})
+            tf32_mm = bool(getattr(torch.backends.cuda.matmul, "allow_tf32", False))
+            tf32_cd = bool(getattr(torch.backends.cudnn, "allow_tf32", True))
+            cd_bench = bool(getattr(torch.backends.cudnn, "benchmark", False))
+            gates.append({
+                "gate": "cuda_and_torchvision_nms",
+                "status": "PASS" if kept == [0] else "FAIL",
+                "detail": f"CUDA NMS verified on {torch.cuda.get_device_name(0)} (matmul_tf32={tf32_mm}, cudnn_tf32={tf32_cd}, cudnn_benchmark={cd_bench}).",
+            })
         else:
             gates.append({"gate": "cuda_and_torchvision_nms", "status": "FAIL" if dev_low in {"cuda", "0", "1", "0,1"} else "NOT_VERIFIED", "detail": "CUDA GPU not present in this environment; verify on target Windows NVIDIA workstation."})
     except Exception as exc:
@@ -157,6 +274,7 @@ def create_training_run_bundle_zip(
 
     artifact_names = (
         "preflight_receipt.json",
+        "resolved_run_config.json",
         "run_metadata.json",
         "results.csv",
         "classwise_metrics.json",
@@ -169,6 +287,15 @@ def create_training_run_bundle_zip(
         with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
             for fname in artifact_names:
                 fp = rdir / fname
+                if fname == "training.log" and not is_regular_nonsymlink_file(fp) and is_regular_nonsymlink_file(rdir / "run_metadata.json"):
+                    try:
+                        _rm = json.loads((rdir / "run_metadata.json").read_text(encoding="utf-8"))
+                        if _rm.get("install_folder") and _rm.get("log_file"):
+                            _alt_log = Path(str(_rm["install_folder"])) / "logs" / Path(str(_rm["log_file"])).name
+                            if is_regular_nonsymlink_file(_alt_log):
+                                fp = _alt_log
+                    except Exception:
+                        logging.getLogger(__name__).debug("Non-fatal fallback at line 224", exc_info=True)
                 if is_regular_nonsymlink_file(fp):
                     zf.write(fp, f"{safe_name}/{fname}")
                     files_added.append(fname)

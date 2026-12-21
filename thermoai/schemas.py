@@ -52,6 +52,7 @@ class AITrainingExperimentPlanRequest(BaseModel):
     focus_classes: list[int] | None = None
     focus_replay_fraction: float = Field(default=0.0, ge=0.0, le=0.5)
     include_reviewed_missed_issues: bool = False
+    include_grayscale_mirrors: bool = False
     previous_comparison: dict[str, Any] | None = None
 
 
@@ -108,6 +109,7 @@ class PrepareDatasetRequest(BaseModel):
     focus_classes: list[int] | None = None
     focus_replay_fraction: float = Field(default=0.0, ge=0.0, le=0.5)
     include_reviewed_missed_issues: bool = False
+    include_grayscale_mirrors: bool = False
 
 
 class ReviewedMissedIssueRequest(BaseModel):
@@ -342,6 +344,7 @@ class DetectRequest(BaseModel):
     iou: float = Field(default=0.45, ge=0.05, le=1.0)
     class_agnostic_nms: bool = True
     consolidate_technology_classes: bool = True
+    filter_untrained_classes: bool = True
     thermal_contrast_normalization: bool = False
     thermal_contrast_method: str = Field(default="none", pattern="^(none|auto|clahe|wallis|both)$")
     thermal_contrast_tables_only: bool = False
@@ -354,6 +357,9 @@ class DetectRequest(BaseModel):
     hybrid_missed_defect_pipeline: bool = True
     pass2_conf_floor: float = Field(default=0.12, ge=0.03, le=0.50)
     pass2_min_delta_t_c: float = Field(default=2.5, ge=0.5, le=30.0)
+    hybrid_in_memory_loader: bool | None = None
+    hybrid_max_ram_mb: int | None = Field(default=None, ge=128, le=16384)
+    fast_batch_export: bool | None = None
 
 
 class GeoJSONDetectionInput(BaseModel):

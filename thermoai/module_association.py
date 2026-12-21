@@ -388,9 +388,9 @@ def split_multi_module_footprint_detections(
             new_list.append(det)
             continue
         hits.sort(key=lambda item: -item[2])
-        emitted_parts = 0
+        candidate_parts: list[dict[str, Any]] = []
         base_id = str(det.get("id") or "det")
-        for part_i, (_m_idx, inter_geom, _a) in enumerate(hits, 1):
+        for _m_idx, inter_geom, _a in hits:
             rect = inter_geom.minimum_rotated_rectangle
             if rect.geom_type != "Polygon" or rect.area <= 0:
                 continue
@@ -400,13 +400,14 @@ def split_multi_module_footprint_detections(
             px_pts = [list(inv_aff * (float(mx), float(my))) for mx, my in coords_m]
             sub_det = dict(det)
             sub_det["polygon"] = [[round(float(x), 3), round(float(y), 3)] for x, y in px_pts]
-            if part_i > 1:
-                sub_det["id"] = f"{base_id}-m{part_i}"
-            new_list.append(sub_det)
-            emitted_parts += 1
-        if emitted_parts >= 2:
+            part_num = len(candidate_parts) + 1
+            if part_num > 1:
+                sub_det["id"] = f"{base_id}-m{part_num}"
+            candidate_parts.append(sub_det)
+        if len(candidate_parts) >= 2:
+            new_list.extend(candidate_parts)
             split_count += 1
-        elif emitted_parts == 0:
+        else:
             new_list.append(det)
     if split_count > 0:
         asset["detections"] = new_list

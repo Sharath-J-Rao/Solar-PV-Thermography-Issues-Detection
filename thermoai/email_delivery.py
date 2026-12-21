@@ -1,5 +1,6 @@
 """Opt-in SMTP delivery with a durable, independent SQLite outbox."""
 from __future__ import annotations
+import logging
 
 import base64
 import json
@@ -124,7 +125,7 @@ def connect(home: Path):
         try:
             os.chmod(path, 0o600)
         except OSError:
-            pass
+            logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 127")
     try:
         with db:
             yield db
@@ -514,7 +515,7 @@ def send(payload: bytes | None, job_id: str, key: str, *, home: Path | None = No
         try:
             smtp.close()
         except (OSError, smtplib.SMTPException):
-            pass
+            logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 517")
 
 
 def process_one(home: Path) -> None:

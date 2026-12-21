@@ -1,5 +1,6 @@
 """Pinned YOLO26 OBB baseline adapter, trainer, and ONNX output decoder (WP-06)."""
 from __future__ import annotations
+import logging
 
 import hashlib
 import os
@@ -94,6 +95,179 @@ def resolve_yolo26_obb_yaml(variant: str = "yolo26m-obb") -> tuple[Path, str]:
     return yaml_path, sha256_file(yaml_path)
 
 
+def resolve_trained_classes_for_checkpoint(
+    weights_path: str | Path | None,
+    model_obj: Any = None,
+) -> tuple[int, ...] | None:
+    """Resolve the sorted model class indices actually trained for a checkpoint (or None if unknown/unrestricted)."""
+    inner = getattr(model_obj, "model", model_obj) if model_obj is not None else None
+    yaml_cfg = getattr(inner, "yaml", None) if inner is not None else None
+    if isinstance(yaml_cfg, dict):
+        raw_tc = yaml_cfg.get("heliorise_trained_classes")
+        if isinstance(raw_tc, (list, tuple)) and raw_tc:
+            clean = sorted({int(c) for c in raw_tc if not isinstance(c, bool) and isinstance(c, (int, float)) and int(c) >= 0})
+            if clean:
+                return tuple(clean)
+
+    if not weights_path:
+        return None
+    try:
+        wp = Path(weights_path).expanduser().resolve()
+    except OSError:
+        return None
+    run_dir = wp.parent.parent if wp.parent.name.casefold() == "weights" else wp.parent
+
+    import json as _json_tc
+    # 1. Check sibling run_metadata.json (explicit trained_classes or dataset source classes_present)
+    meta_file = run_dir / "run_metadata.json"
+    if meta_file.is_file():
+        try:
+            meta = _json_tc.loads(meta_file.read_text(encoding="utf-8"))
+            if isinstance(meta, dict):
+                raw_mtc = meta.get("trained_classes")
+                if isinstance(raw_mtc, list) and raw_mtc:
+                    clean = sorted({int(c) for c in raw_mtc if not isinstance(c, bool) and isinstance(c, (int, float)) and int(c) >= 0})
+                    if clean:
+                        return tuple(clean)
+                ds = meta.get("dataset") if isinstance(meta.get("dataset"), dict) else {}
+                found_cls: set[int] = set()
+                for src in (ds.get("sources") or []):
+                    if not isinstance(src, dict):
+                        continue
+                    for key in ("classes_present_indices", "classes_present"):
+                        vals = src.get(key)
+                        if isinstance(vals, list):
+                            for v in vals:
+                                if not isinstance(v, bool) and isinstance(v, (int, float)) and int(v) >= 0:
+                                    found_cls.add(int(v))
+                if found_cls:
+                    return tuple(sorted(found_cls))
+        except (OSError, _json_tc.JSONDecodeError, TypeError, ValueError):
+            logging.getLogger(__name__).debug("Could not parse run_metadata.json for trained classes at %s", meta_file, exc_info=True)
+
+    # 2. Fallback: sibling classwise_metrics.json (classes with instances > 0)
+    cw_file = run_dir / "classwise_metrics.json"
+    if cw_file.is_file():
+        try:
+            cw = _json_tc.loads(cw_file.read_text(encoding="utf-8"))
+            if isinstance(cw, dict) and isinstance(cw.get("classes"), list):
+                found_cw = sorted({
+                    int(r["class_index"])
+                    for r in cw["classes"]
+                    if isinstance(r, dict)
+                    and r.get("class_index") is not None
+                    and not r.get("consolidated_into")
+                    and int(r.get("instances") or 0) > 0
+                })
+                if found_cw:
+                    return tuple(found_cw)
+        except (OSError, _json_tc.JSONDecodeError, TypeError, ValueError):
+            logging.getLogger(__name__).debug("Could not parse classwise_metrics.json for trained classes at %s", cw_file, exc_info=True)
+    return None
+
+
+def should_validate_epoch(
+    epoch_1based: int,
+    total_epochs: int,
+    val_period: int,
+    *,
+    stop_requested: bool = False,
+    possible_stop: bool = False,
+) -> bool:
+    """Return True when validation should execute for this 1-based epoch under optional val_period."""
+    period = max(1, int(val_period or 1))
+    if period <= 1:
+        return True
+    ep = max(1, int(epoch_1based or 1))
+    tot = max(0, int(total_epochs or 0))
+    if ep == 1 or stop_requested or possible_stop:
+        return True
+    if tot > 0 and ep >= max(1, tot - 1):
+        return True
+    return (ep % period) == 0
+
+
+def resolve_is_cuda_device(device: Any, cuda_available: bool) -> bool:
+    """Shared deterministic CUDA device resolver used across both training and inference."""
+    if not cuda_available or isinstance(device, bool):
+        return False
+    if isinstance(device, int):
+        return device >= 0
+    if not isinstance(device, str):
+        return False
+    value = device.strip().casefold()
+    if value in {"", "auto", "cuda"}:
+        return True
+    if value in {"cpu", "mps", "npu"}:
+        return False
+    if value.isdigit():
+        return True
+    if value.startswith("cuda:"):
+        return value[5:].isdigit()
+    parts = [p.strip() for p in value.split(",")]
+    return len(parts) > 1 and all(part.isdigit() for part in parts)
+
+
+def _resolve_local_pretrained_obb_weights(variant: str, search_dirs: list[Path]) -> Path | None:
+    """Locate an already-present local pretrained yolo26{scale}-obb.pt checkpoint (no network downloads)."""
+    filename = f"{variant}.pt"
+    seen: set[Path] = set()
+    for folder in search_dirs:
+        if not folder:
+            continue
+        try:
+            cand = (Path(folder).expanduser() / filename).resolve()
+        except OSError:
+            continue
+        if cand in seen:
+            continue
+        seen.add(cand)
+        if cand.is_file() and cand.stat().st_size > 1024:
+            return cand
+    return None
+
+
+def _resolve_or_download_pretrained_obb_weights(
+    variant: str,
+    search_dirs: list[Path],
+    download_dir: Path | None = None,
+) -> Path | None:
+    """Locate local pretrained yolo26{scale}-obb.pt weights, or download via Ultralytics assets when online."""
+    extra_dirs = list(search_dirs)
+    try:
+        from ultralytics import SETTINGS
+        w_dir = SETTINGS.get("weights_dir") if isinstance(SETTINGS, dict) else None
+        if w_dir:
+            extra_dirs.append(Path(str(w_dir)))
+    except Exception:
+        logging.getLogger(__name__).debug("Non-fatal fallback at line 150", exc_info=True)
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        extra_dirs.append(Path(local_app) / "Ultralytics")
+    extra_dirs.append(Path.home() / ".config" / "Ultralytics")
+    found = _resolve_local_pretrained_obb_weights(variant, extra_dirs)
+    if found is not None:
+        return found
+    if (
+        os.environ.get("SOLARPV_OFFLINE_ONLY", "").strip() == "1"
+        or os.environ.get("PYTEST_CURRENT_TEST") is not None
+    ):
+        return None
+    try:
+        from ultralytics.utils.downloads import attempt_download_asset
+        dest_dir = Path(download_dir).expanduser().resolve() if download_dir else Path(extra_dirs[0]).expanduser().resolve()
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        target_pt = dest_dir / f"{variant}.pt"
+        resolved_str = attempt_download_asset(str(target_pt))
+        resolved_pt = Path(str(resolved_str)).expanduser().resolve()
+        if resolved_pt.is_file() and resolved_pt.stat().st_size > 1024:
+            return resolved_pt
+    except Exception:
+        import logging
+        logging.getLogger(__name__).debug("Pretrained OBB asset download skipped/unavailable for %s", variant, exc_info=True)
+    return None
+
+
 @dataclass(frozen=True)
 class YOLO26OBBConfig:
     variant: str = "yolo26m-obb"
@@ -108,6 +282,11 @@ class YOLO26OBBConfig:
     incomplete_label_ignore: bool = False
     incomplete_label_warmup_epochs: int | None = None
     freeze_bn_stats: bool = False
+    one_cycle_lr: bool = False
+    one_cycle_pct_start: float = 0.25
+    technology_filter: str = "all"
+    pretrained_backbone: bool = True
+    pretrained_weights: str | None = None
 
 
 try:
@@ -128,18 +307,44 @@ class SEChannelAttention(_SEModuleBase):  # type: ignore[misc]
             raise YOLO26OBBError("PyTorch is required to instantiate SEChannelAttention.")
         super().__init__()
         reduced = max(4, int(channels) // max(1, int(reduction)))
+        out_proj = _nn.Conv2d(reduced, int(channels), 1, bias=True)
+        # Zero-init final projection so Sigmoid(0) == 0.5 -> (2*0.5 - 1) == 0 -> exact identity y == x at step 0,
+        # while non-zero alpha=0.20 ensures immediate non-zero gradients into out_proj on batch 1 (no saddle point).
+        _nn.init.zeros_(out_proj.weight)
+        if out_proj.bias is not None:
+            _nn.init.zeros_(out_proj.bias)
         self.fc = _nn.Sequential(
             _nn.AdaptiveAvgPool2d(1),
             _nn.Conv2d(int(channels), reduced, 1, bias=True),
             _nn.SiLU(inplace=True),
-            _nn.Conv2d(reduced, int(channels), 1, bias=True),
+            out_proj,
             _nn.Sigmoid(),
         )
-        # Zero-initialized residual gate preserves pretrained YOLO26-OBB weights at epoch 0.
-        self.alpha = _nn.Parameter(_torch.zeros(1))
+        self.alpha = _nn.Parameter(_torch.full((1,), 0.20))
 
     def forward(self, x: Any) -> Any:
-        return x * (1.0 + self.alpha * (2.0 * self.fc(x) - 1.0))
+        # Pool HxW -> 1x1 in native x.dtype first, then align the tiny (B, C, 1, 1) vector to each 1x1 Conv2d's
+        # bias/weight dtype & device so FP16 (`c10::Half`), BF16, and FP32 inputs work with or without autocast.
+        pooled = self.fc[0](x)
+        conv1 = self.fc[1]
+        w1 = conv1.weight
+        b1 = conv1.bias
+        t_dtype1 = b1.dtype if b1 is not None else w1.dtype
+        if pooled.device != w1.device or pooled.dtype != t_dtype1:
+            pooled = pooled.to(device=w1.device, dtype=t_dtype1)
+        hidden = self.fc[2](conv1(pooled))
+        conv2 = self.fc[3]
+        w2 = conv2.weight
+        b2 = conv2.bias
+        t_dtype2 = b2.dtype if b2 is not None else w2.dtype
+        if hidden.device != w2.device or hidden.dtype != t_dtype2:
+            hidden = hidden.to(device=w2.device, dtype=t_dtype2)
+        gate = self.fc[4](conv2(hidden))
+        scale_delta = 2.0 * gate.to(device=x.device, dtype=x.dtype) - 1.0
+        alpha_x = self.alpha.to(dtype=x.dtype)
+        if alpha_x.device != x.device:
+            alpha_x = alpha_x.to(device=x.device)
+        return x * (1.0 + alpha_x * scale_delta)
 
 
 def _apply_head_se_pre_hook(module: Any, args: tuple[Any, ...]) -> tuple[Any, ...] | None:
@@ -153,6 +358,23 @@ def _apply_head_se_pre_hook(module: Any, args: tuple[Any, ...]) -> tuple[Any, ..
     return (enhanced, *args[1:])
 
 
+def _ensure_single_se_pre_hook(head: Any) -> None:
+    """Register `_apply_head_se_pre_hook` idempotently, refreshing stale unpickled copies without duplicating."""
+    hooks = getattr(head, "_forward_pre_hooks", None)
+    if isinstance(hooks, dict):
+        matched_keys = [
+            k for k, fn in list(hooks.items())
+            if fn is _apply_head_se_pre_hook or getattr(fn, "__name__", "") == "_apply_head_se_pre_hook"
+        ]
+        if matched_keys:
+            first_k = matched_keys[0]
+            hooks[first_k] = _apply_head_se_pre_hook
+            for extra_k in matched_keys[1:]:
+                hooks.pop(extra_k, None)
+            return
+    head.register_forward_pre_hook(_apply_head_se_pre_hook)
+
+
 def attach_se_attention_to_nn_model(inner: Any, *, reduction: int = 16) -> bool:
     """Attach (or re-register) optional residual SE channel attention on an inner YOLO OBB module."""
     import torch.nn as nn
@@ -162,9 +384,7 @@ def attach_se_attention_to_nn_model(inner: Any, *, reduction: int = 16) -> bool:
         return False
     head = layers[-1]
     if hasattr(head, "se_blocks"):
-        hooks = getattr(head, "_forward_pre_hooks", None)
-        if not hooks or _apply_head_se_pre_hook not in hooks.values():
-            head.register_forward_pre_hook(_apply_head_se_pre_hook)
+        _ensure_single_se_pre_hook(head)
         if isinstance(getattr(inner, "yaml", None), dict):
             inner.yaml["se_attention"] = True
         return True
@@ -178,11 +398,13 @@ def attach_se_attention_to_nn_model(inner: Any, *, reduction: int = 16) -> bool:
             return False
         channels_list.append(in_ch)
     try:
-        device = next(head.parameters()).device
+        _p0 = next(head.parameters())
+        device, param_dtype = _p0.device, _p0.dtype
     except StopIteration:
-        device = "cpu"
-    head.se_blocks = nn.ModuleList([SEChannelAttention(ch, reduction=reduction) for ch in channels_list]).to(device)
-    head.register_forward_pre_hook(_apply_head_se_pre_hook)
+        device, param_dtype = "cpu", (_torch.float32 if _torch is not None else None)
+    se_list = nn.ModuleList([SEChannelAttention(ch, reduction=reduction) for ch in channels_list])
+    head.se_blocks = se_list.to(device=device, dtype=param_dtype) if param_dtype is not None else se_list.to(device)
+    _ensure_single_se_pre_hook(head)
     if isinstance(getattr(inner, "yaml", None), dict):
         inner.yaml["se_attention"] = True
     return True
@@ -235,6 +457,8 @@ class YOLO26OBBAdapter:
         self.generated_yaml_path: Path | None = None
         self.model: Any = None
         self.predict_imgsz: tuple[int, int] = tuple(int(v) for v in self.config.imgsz)
+        self._checkpoint_validated_with_nms: bool | None = None
+        self._logged_head_parity_fallback: bool = False
 
     @staticmethod
     def _default_model_yaml_dir() -> Path:
@@ -320,6 +544,50 @@ class YOLO26OBBAdapter:
         # project fallback (1024x1024 for this release) rather than tile size.
         return tuple(int(v) for v in self.config.imgsz)
 
+    def _resolve_checkpoint_validated_nms(self) -> bool | None:
+        """Detect whether a loaded YOLO26-OBB checkpoint was validated on one2many+NMS (True) or one2one (False)."""
+        checkpoint = getattr(self.model, "ckpt", None)
+        train_args = None
+        if isinstance(checkpoint, dict):
+            for key in ("train_args", "args"):
+                cand = checkpoint.get(key)
+                if isinstance(cand, dict):
+                    train_args = cand
+                    break
+        if isinstance(train_args, dict) and "nms" in train_args:
+            saved_nms = train_args.get("nms")
+            if saved_nms is False:
+                return False
+            if saved_nms in (None, True):
+                inner = getattr(self.model, "model", None)
+                layers = getattr(inner, "model", None)
+                head = layers[-1] if (hasattr(layers, "__getitem__") and len(layers) > 0) else None
+                if head is not None:
+                    head_end2end = getattr(head, "end2end", None)
+                    if head_end2end is None:
+                        head_end2end = getattr(head, "_end2end", None)
+                    if head_end2end is False:
+                        return True
+                if saved_nms is True:
+                    return True
+        return None
+
+    def _effective_predict_nms(self) -> bool:
+        """Match inference head selection to the checkpoint's validated head unless overridden via env."""
+        default_nms = not bool(self.config.nms_free)
+        force_nms_free = str(os.environ.get("SOLARPV_FORCE_NMS_FREE", "")).strip().lower() in {"1", "true", "yes", "on"}
+        if not default_nms and not force_nms_free and getattr(self, "_checkpoint_validated_with_nms", None) is True:
+            if not getattr(self, "_logged_head_parity_fallback", False):
+                import logging
+                logging.getLogger(__name__).warning(
+                    "HR-88-HEAD-PARITY: Loaded checkpoint was validated on the one-to-many + NMS head "
+                    "(train_args.nms=None/True, head.end2end=False); using one-to-many + NMS parity "
+                    "(set SOLARPV_FORCE_NMS_FREE=1 to force the one-to-one head)."
+                )
+                self._logged_head_parity_fallback = True
+            return True
+        return default_nms
+
     def build_model(
         self,
         weights: str | Path | None = None,
@@ -338,12 +606,15 @@ class YOLO26OBBAdapter:
             ) from exc
 
         self._legacy_unused_index = False
+        self._checkpoint_validated_with_nms = None
+        self._logged_head_parity_fallback = False
         if weights is not None:
             w_path = Path(weights)
             if not w_path.is_file():
                 raise YOLO26OBBError(f"Weights file not found: {w_path}")
             self.model = YOLO(str(w_path), task="obb")
             self.predict_imgsz = self._checkpoint_image_size()
+            self._checkpoint_validated_with_nms = self._resolve_checkpoint_validated_nms()
             # Enforce the selected model scale when the checkpoint retains its model YAML metadata.
             checkpoint_yaml = getattr(getattr(self.model, "model", None), "yaml", {}) or {}
             checkpoint_scale = checkpoint_yaml.get("scale") if isinstance(checkpoint_yaml, dict) else None
@@ -389,11 +660,58 @@ class YOLO26OBBAdapter:
             scale = self.config.variant.replace("yolo26", "").replace("-obb", "")
             if scale in ("n", "s", "m", "l", "x"):
                 cfg["scale"] = scale
+            # Persist custom training options inside the generated YAML so multi-GPU DDP
+            # spawn workers and subprocesses never lose thread-local flags (BUG-07).
+            self._pretrained_backbone_path = None
+            pretrained_candidate: Path | None = None
+            if bool(self.config.pretrained_backbone):
+                if self.config.pretrained_weights and str(self.config.pretrained_weights).strip():
+                    explicit_pt = Path(str(self.config.pretrained_weights).strip()).expanduser()
+                    if explicit_pt.is_file():
+                        pretrained_candidate = explicit_pt.resolve()
+                if pretrained_candidate is None:
+                    cache_pretrained_dir = self.model_yaml_dir.parent / "pretrained"
+                    search_roots = [
+                        cache_pretrained_dir,
+                        self.model_yaml_dir.parent.parent / "models",
+                        self.model_yaml_dir.parent.parent / "weights",
+                        Path.cwd(),
+                    ]
+                    pretrained_candidate = _resolve_or_download_pretrained_obb_weights(
+                        self.config.variant, search_roots, download_dir=cache_pretrained_dir
+                    )
+            cfg["heliorise_train_options"] = {
+                "se_attention": bool(self.config.se_attention),
+                "nwd_loss": bool(self.config.nwd_loss),
+                "incomplete_label_ignore": bool(self.config.incomplete_label_ignore),
+                "incomplete_label_warmup_epochs": (
+                    None
+                    if self.config.incomplete_label_warmup_epochs is None
+                    else max(0, int(self.config.incomplete_label_warmup_epochs))
+                ),
+                "freeze_bn_stats": bool(self.config.freeze_bn_stats),
+                "one_cycle_lr": bool(self.config.one_cycle_lr),
+                "one_cycle_pct_start": max(0.05, min(0.50, float(self.config.one_cycle_pct_start or 0.25))),
+                "pretrained_weights_path": str(pretrained_candidate) if pretrained_candidate is not None else None,
+            }
 
             # Do not use NamedTemporaryFile here. Ultralytics can reopen the model YAML
             # during train(), after this method has returned. Keep the file in app cache.
             persistent_yaml = self._write_persistent_model_yaml(cfg)
             self.model = YOLO(str(persistent_yaml), task="obb")
+            if pretrained_candidate is not None:
+                try:
+                    # Ultralytics Model.load transfers shape-compatible backbone/neck tensors
+                    # while keeping the 41-class cv3/one2one_cv3 classification heads fresh.
+                    self.model.load(str(pretrained_candidate))
+                    self._pretrained_backbone_path = str(pretrained_candidate)
+                except Exception:
+                    import logging
+                    logging.getLogger(__name__).warning(
+                        "Could not transfer pretrained OBB backbone from %s; continuing with fresh YAML weights.",
+                        pretrained_candidate,
+                        exc_info=True,
+                    )
             self.predict_imgsz = tuple(int(v) for v in self.config.imgsz)
             self.model.model.names = {
                 idx: info["name"] for idx, info in self.class_map.model_by_index.items()
@@ -405,11 +723,37 @@ class YOLO26OBBAdapter:
         if self.config.se_attention or inner_head is not None or yaml_se:
             attach_se_attention(self.model)
         if getattr(self.model, "model", None) is not None:
+            # HR-78-FP32-INFER-PARITY: Keep inference weights/buffers in FP32 (matching v2.9.59 and trainer)
+            # unless SOLARPV_INFERENCE_FP16=1 is explicitly enabled; wrap Attention in FP32 when FP16 is opted in.
+            opt_in_fp16 = str(os.environ.get("SOLARPV_INFERENCE_FP16", "")).strip().lower() in {"1", "true", "yes", "on"}
+            if weights is not None and _torch is not None and hasattr(self.model.model, "modules"):
+                if not opt_in_fp16:
+                    try:
+                        with _torch.no_grad():
+                            for _m in self.model.model.modules():
+                                for _pn, _pv in list(getattr(_m, "_parameters", {}).items()):
+                                    if isinstance(_pv, _torch.Tensor) and _pv.is_floating_point() and _pv.dtype != _torch.float32:
+                                        _m._parameters[_pn] = _torch.nn.Parameter(
+                                            _pv.detach().float(), requires_grad=_pv.requires_grad
+                                        )
+                                for _bn, _bv in list(getattr(_m, "_buffers", {}).items()):
+                                    if isinstance(_bv, _torch.Tensor) and _bv.is_floating_point() and _bv.dtype != _torch.float32:
+                                        _m._buffers[_bn] = _bv.detach().float()
+                    except Exception:
+                        logging.getLogger(__name__).debug("FP32 inference weight unification skipped", exc_info=True)
+                else:
+                    try:
+                        from .folder_supervision import _wrap_attention_modules_fp32
+                        _wrap_attention_modules_fp32(self.model.model)
+                    except Exception:
+                        logging.getLogger(__name__).debug("FP32 Attention wrapper skipped for opt-in FP16 inference", exc_info=True)
             self.model.model._nwd_loss_weight = 0.25 if self.config.nwd_loss else 0.0
             self.model.model._incomplete_label_ignore = bool(self.config.incomplete_label_ignore)
             if self.config.incomplete_label_warmup_epochs is not None:
                 self.model.model._incomplete_label_warmup_epochs = max(0, int(self.config.incomplete_label_warmup_epochs))
             self.model.model._freeze_bn_stats = bool(self.config.freeze_bn_stats)
+            self.model.model._one_cycle_lr = bool(self.config.one_cycle_lr)
+            self.model.model._one_cycle_pct_start = max(0.05, min(0.50, float(self.config.one_cycle_pct_start or 0.25)))
         return self.model
 
     def predict_batch(
@@ -436,32 +780,82 @@ class YOLO26OBBAdapter:
             for image in images
         ]
         from contextlib import nullcontext
+        # HR-78-FP32-INFER-PARITY: Default to FP32 inference (matching SolarPV v2.9.59 & Ultralytics predict)
+        # because unguarded CUDA FP16 overflows YOLO26 PSA Attention and triggers false-class explosions.
+        # Opt into FP16 explicitly with SOLARPV_INFERENCE_FP16=1.
+        opt_in_fp16 = str(os.environ.get("SOLARPV_INFERENCE_FP16", "")).strip().lower() in {"1", "true", "yes", "on"}
         use_half = False
-        try:
-            dev_str = str(self.config.device).strip().lower()
-            is_cuda_dev = dev_str.startswith("cuda") or (
-                bool(dev_str) and all(p.strip().isdigit() for p in dev_str.split(",") if p.strip())
-            )
-            if _torch is not None and _torch.cuda.is_available() and is_cuda_dev:
-                use_half = True
-        except Exception:
-            use_half = False
+        if opt_in_fp16:
+            try:
+                cuda_avail = bool(_torch is not None and _torch.cuda.is_available())
+                if resolve_is_cuda_device(self.config.device, cuda_avail):
+                    use_half = True
+            except Exception:
+                use_half = False
+        fp16_kw = getattr(self, "_resolved_fp16_kw", None)
+        if fp16_kw is None or getattr(self, "_resolved_fp16_flag", None) != use_half:
+            if not use_half:
+                fp16_kw = {}
+            else:
+                fp16_kw = {"half": True}
+                try:
+                    from ultralytics.cfg import DEFAULT_CFG_DICT as _ucfg_dict
+                    if "quantize" in _ucfg_dict:
+                        dq = _ucfg_dict.get("quantize")
+                        if isinstance(dq, bool):
+                            fp16_kw = {"quantize": True}
+                        elif isinstance(dq, int):
+                            fp16_kw = {"quantize": 16}
+                        else:
+                            import inspect as _u_insp
+                            import ultralytics.cfg as _u_cfg_mod
+                            _u_src = _u_insp.getsource(_u_cfg_mod)
+                            if '"fp16"' in _u_src or "'fp16'" in _u_src:
+                                fp16_kw = {"quantize": "fp16"}
+                            elif "16" in _u_src:
+                                fp16_kw = {"quantize": 16}
+                            else:
+                                fp16_kw = {"quantize": True}
+                except Exception:
+                    fp16_kw = {"half": True}
+            self._resolved_fp16_kw = fp16_kw
+            self._resolved_fp16_flag = use_half
+
+        effective_nms = self._effective_predict_nms()
         infer_ctx = _torch.inference_mode() if (_torch is not None and hasattr(_torch, "inference_mode")) else nullcontext()
         with infer_ctx:
-            results = self.model.predict(
-                model_inputs,
-                batch=len(model_inputs),
-                half=use_half,
-                imgsz=list(self.predict_imgsz),
-                conf=conf,
-                iou=iou,
-                nms=not self.config.nms_free,
-                max_det=self.config.max_det,
-                device=self.config.device,
-                rect=self.config.rect,
-                stream=False,
-                verbose=False,
-            )
+            try:
+                results = self.model.predict(
+                    model_inputs,
+                    imgsz=list(self.predict_imgsz),
+                    conf=conf,
+                    iou=iou,
+                    nms=effective_nms,
+                    max_det=self.config.max_det,
+                    device=self.config.device,
+                    rect=self.config.rect,
+                    stream=False,
+                    verbose=False,
+                    **fp16_kw,
+                )
+            except (TypeError, ValueError, KeyError):
+                if "quantize" not in fp16_kw:
+                    raise
+                fp16_kw = {"half": True} if use_half else {}
+                self._resolved_fp16_kw = fp16_kw
+                results = self.model.predict(
+                    model_inputs,
+                    imgsz=list(self.predict_imgsz),
+                    conf=conf,
+                    iou=iou,
+                    nms=effective_nms,
+                    max_det=self.config.max_det,
+                    device=self.config.device,
+                    rect=self.config.rect,
+                    stream=False,
+                    verbose=False,
+                    **fp16_kw,
+                )
         if results is None:
             return [[] for _ in images]
         if not isinstance(results, (list, tuple)):
@@ -520,6 +914,7 @@ class YOLO26OBBAdapter:
         on_pause_state: Any | None = None,
         mirror_metrics_dir: str | Path | None = None,
         stage_info: dict[str, Any] | None = None,
+        val_period: int = 1,
         **overrides: Any,
     ) -> Any:
         """Run OBB training with the configured rectangular-batching policy.
@@ -544,6 +939,7 @@ class YOLO26OBBAdapter:
             batch=batch,
             imgsz=list(self.config.imgsz),
             rect=self.config.rect,
+            nms=not bool(self.config.nms_free),
             seed=self.config.seed,
             device=self.config.device,
             project=str(project),
@@ -557,7 +953,11 @@ class YOLO26OBBAdapter:
             overrides.pop(protected_key, None)
         kwargs.update(overrides)
         kwargs["data"] = str(Path(data_yaml).expanduser().resolve())
-        kwargs["imgsz"] = list(self.config.imgsz)
+        kwargs["imgsz"] = (
+            int(self.config.imgsz[0])
+            if len(self.config.imgsz) == 2 and int(self.config.imgsz[0]) == int(self.config.imgsz[1])
+            else list(self.config.imgsz)
+        )
         # Always use the app's folder-mask-aware trainer. A stock trainer would silently
         # interpret every unlabelled class as absent and invalidate partial supervision.
         from contextlib import nullcontext
@@ -584,35 +984,101 @@ class YOLO26OBBAdapter:
                 on_state_change=on_pause_state,
             )
 
-        telemetry_state: dict[str, Any] = {"last_publish_monotonic": 0.0, "last_classwise_sig": None}
+        telemetry_state: dict[str, Any] = {
+            "last_publish_monotonic": 0.0,
+            "last_classwise_sig": None,
+            "epoch_idx": -1,
+            "batch_in_epoch": 0,
+        }
 
-        def publish_live_batch_metrics(trainer: Any, *, force: bool = False) -> None:
-            # Reading a CUDA loss tensor onto CPU synchronizes the device. The
-            # previous per-batch callback therefore forced a host/device barrier
-            # on every iteration. Publish at most once per 1.5 seconds and once
-            # at epoch end; the JSON replacement itself is atomic but non-durable.
+        def _write_telemetry_snapshot(trainer: Any, *, force: bool = False) -> None:
             import time
             now = time.monotonic()
             if not force and now - telemetry_state["last_publish_monotonic"] < 1.5:
                 return
             telemetry_state["last_publish_monotonic"] = now
+            cur_b = int(telemetry_state.get("batch_in_epoch", 0) or 0)
+            tot_b = int(getattr(trainer, "nb", 0) or 0)
+            if not tot_b:
+                tl = getattr(trainer, "train_loader", None)
+                if tl is not None:
+                    try:
+                        tot_b = len(tl)
+                    except Exception:
+                        tot_b = 0
             try:
                 from .training_live_metrics import write_live_batch_metrics
-                write_live_batch_metrics(trainer, stage_info=stage_info)
+                write_live_batch_metrics(
+                    trainer, stage_info=stage_info, batch_override=cur_b, batches_override=tot_b
+                )
                 if mirror_path is not None:
                     save_dir = getattr(trainer, "save_dir", None)
                     if not save_dir or Path(save_dir).expanduser().resolve() != mirror_path:
-                        write_live_batch_metrics(trainer, run_dir=mirror_path, stage_info=stage_info)
+                        write_live_batch_metrics(
+                            trainer, run_dir=mirror_path, stage_info=stage_info,
+                            batch_override=cur_b, batches_override=tot_b,
+                        )
             except Exception:
                 import logging
                 logging.getLogger(__name__).debug("Could not publish live batch metrics", exc_info=True)
 
+        def on_epoch_start_telemetry(trainer: Any) -> None:
+            telemetry_state["epoch_idx"] = int(getattr(trainer, "epoch", 0) or 0)
+            telemetry_state["batch_in_epoch"] = 0
+            _write_telemetry_snapshot(trainer, force=True)
+
+        def publish_live_batch_metrics(trainer: Any, *, force: bool = False) -> None:
+            cur_ep = int(getattr(trainer, "epoch", 0) or 0)
+            if cur_ep != telemetry_state.get("epoch_idx"):
+                telemetry_state["epoch_idx"] = cur_ep
+                telemetry_state["batch_in_epoch"] = 0
+            telemetry_state["batch_in_epoch"] = int(telemetry_state.get("batch_in_epoch", 0) or 0) + 1
+            _write_telemetry_snapshot(trainer, force=force or telemetry_state["batch_in_epoch"] == 1)
+
+        eff_val_period = max(1, min(50, int(val_period or 1)))
+        val_schedule_state: dict[str, Any] = {"orig_val": None}
+
+        def apply_val_period_schedule(trainer: Any) -> None:
+            """Optionally skip intermediate validation passes while preserving Epoch 1, final 2 epochs, CSV columns & best.pt."""
+            if eff_val_period <= 1:
+                return
+            args_obj = getattr(trainer, "args", None)
+            if args_obj is None or not hasattr(args_obj, "val"):
+                return
+            if val_schedule_state["orig_val"] is None:
+                val_schedule_state["orig_val"] = bool(getattr(args_obj, "val", True))
+            if not val_schedule_state["orig_val"]:
+                return
+            ep_1based = int(getattr(trainer, "epoch", 0) or 0) + 1
+            tot_ep = int(getattr(trainer, "epochs", 0) or 0)
+            stop_req = bool(getattr(trainer, "stop", False))
+            poss_stop = bool(getattr(getattr(trainer, "stopper", None), "possible_stop", False))
+            run_val = should_validate_epoch(
+                ep_1based,
+                tot_ep,
+                eff_val_period,
+                stop_requested=stop_req,
+                possible_stop=poss_stop,
+            )
+            args_obj.val = bool(run_val)
+            if not run_val:
+                # Keep trainer.metrics intact so results.csv preserves full column width,
+                # while setting fitness=None so EarlyStopping & save_model() ignore skipped epochs.
+                trainer.fitness = None
+
+        def restore_val_period_flag(trainer: Any) -> None:
+            if val_schedule_state["orig_val"] is not None:
+                args_obj = getattr(trainer, "args", None)
+                if args_obj is not None and hasattr(args_obj, "val"):
+                    args_obj.val = bool(val_schedule_state["orig_val"])
+
         def publish_epoch_metrics(trainer: Any) -> None:
-            publish_live_batch_metrics(trainer, force=True)
+            _write_telemetry_snapshot(trainer, force=True)
 
         def publish_classwise_validation_metrics(cb_source: Any) -> None:
             try:
-                from .training_live_metrics import format_classwise_log, write_classwise_metrics
+                import logging
+                from .training_live_metrics import extract_classwise_metrics, format_classwise_log, write_classwise_metrics
                 is_trainer_cb = hasattr(cb_source, "validator")
                 trainer_obj = cb_source if is_trainer_cb else getattr(self.model, "trainer", None)
                 resolved_epoch: int | None = None
@@ -624,67 +1090,85 @@ class YOLO26OBBAdapter:
                         if tot_ep > 0:
                             resolved_epoch = min(resolved_epoch, tot_ep)
                         break
-                # Prefer trainer.save_dir over validator.save_dir so final_eval() (where Ultralytics
-                # invokes validator with trainer=None and allocates a separate val/ folder) still
-                # publishes classwise_metrics.json directly into the active training run folder.
                 save_dir = getattr(trainer_obj, "save_dir", None) or mirror_path or getattr(cb_source, "save_dir", None)
                 val_enabled = bool(getattr(getattr(trainer_obj, "args", None), "val", True))
                 is_final_ep = bool(tot_ep > 0 and resolved_epoch is not None and resolved_epoch >= tot_ep)
-                payload = None
-                if not is_trainer_cb or val_enabled or is_final_ep:
-                    payload = write_classwise_metrics(
-                        cb_source, run_dir=save_dir, stage_info=stage_info, epoch=resolved_epoch
-                    )
+                tech_filter_cfg = str(getattr(self.config, "technology_filter", "") or "all")
+                if is_trainer_cb and not (val_enabled or is_final_ep):
+                    return
+                extracted = extract_classwise_metrics(cb_source, epoch=resolved_epoch)
+                if extracted is None:
+                    return
+                cw_sig = (
+                    extracted.get("epoch"),
+                    (stage_info or {}).get("index"),
+                    tuple(
+                        (r.get("class_index"), r.get("instances"), r.get("map50"), r.get("map50_95"))
+                        for r in (extracted.get("classes") or [])
+                        if r.get("map50") is not None
+                    ),
+                )
+                # Deduplicate on_val_end + on_fit_epoch_end BEFORE disk writes & logging (BUG-05).
+                if cw_sig == telemetry_state.get("last_classwise_sig"):
+                    return
+                telemetry_state["last_classwise_sig"] = cw_sig
+                payload = write_classwise_metrics(
+                    cb_source,
+                    run_dir=save_dir,
+                    stage_info=stage_info,
+                    epoch=resolved_epoch,
+                    technology_filter=tech_filter_cfg,
+                    extracted_payload=extracted,
+                )
                 if mirror_path is not None and save_dir:
                     resolved_save = Path(save_dir).expanduser().resolve()
                     if resolved_save != mirror_path:
                         if payload is not None:
                             write_classwise_metrics(
-                                cb_source, run_dir=mirror_path, stage_info=stage_info, epoch=resolved_epoch
+                                cb_source,
+                                run_dir=mirror_path,
+                                stage_info=stage_info,
+                                epoch=resolved_epoch,
+                                technology_filter=tech_filter_cfg,
+                                extracted_payload=extracted,
                             )
                         src_csv = resolved_save / "results.csv"
                         if src_csv.is_file():
                             import shutil as _shutil
-                            _shutil.copy2(src_csv, mirror_path / "results.csv")
+                            import time as _t_copy
+                            for _cp_try in range(4):
+                                try:
+                                    _shutil.copy2(src_csv, mirror_path / "results.csv")
+                                    break
+                                except OSError:
+                                    if _cp_try >= 3:
+                                        logging.getLogger(__name__).debug("Transient lock copying results.csv to mirror dir", exc_info=True)
+                                    else:
+                                        _t_copy.sleep(0.05 * (_cp_try + 1))
                 if payload is not None:
-                    cw_sig = (
-                        payload.get("epoch"),
-                        (stage_info or {}).get("index"),
-                        tuple(
-                            (r.get("class_index"), r.get("instances"), r.get("map50"), r.get("map50_95"))
-                            for r in (payload.get("classes") or [])
-                            if r.get("map50") is not None
-                        ),
-                    )
-                    if cw_sig != telemetry_state.get("last_classwise_sig"):
-                        telemetry_state["last_classwise_sig"] = cw_sig
-                        import logging
-                        from .module_types import consolidate_classwise_rows_for_technology
-                        from .training_live_metrics import summarize_classwise_rows
-                        log_payload = dict(payload)
-                        if isinstance(log_payload.get("classes"), list):
-                            c_rows = consolidate_classwise_rows_for_technology(
-                                log_payload["classes"],
-                                str(getattr(self.config, "technology_filter", "") or "all"),
-                            )
-                            eval_r = [r for r in c_rows if r.get("map50") is not None and not r.get("consolidated_into")]
-                            act_r = [r for r in eval_r if int(r.get("instances") or 0) > 0]
-                            log_payload["classes"] = [r for r in c_rows if not r.get("consolidated_into")]
-                            log_payload["summary_all"] = summarize_classwise_rows(eval_r)
-                            log_payload["summary_active"] = summarize_classwise_rows(act_r)
-                        table_text = format_classwise_log(log_payload)
-                        logging.getLogger("thermoai.training").info("%s", table_text)
+                    log_payload = dict(payload)
+                    if isinstance(log_payload.get("classes"), list):
+                        log_payload["classes"] = [r for r in log_payload["classes"] if not r.get("consolidated_into")]
+                    table_text = format_classwise_log(log_payload)
+                    tr_logger = logging.getLogger("thermoai.training")
+                    if tr_logger.hasHandlers():
+                        tr_logger.info("%s", table_text)
+                    else:
                         print(table_text, flush=True)
             except Exception:
                 import logging
                 logging.getLogger(__name__).warning("Could not publish classwise validation metrics", exc_info=True)
 
         callbacks.append(("on_pretrain_routine_end", request_safe_stop))
+        callbacks.append(("on_train_epoch_start", on_epoch_start_telemetry))
         callbacks.append(("on_train_batch_start", wait_at_safe_boundary))
         callbacks.append(("on_train_batch_end", publish_live_batch_metrics))
         callbacks.append(("on_train_batch_end", request_safe_stop))
         callbacks.append(("on_train_epoch_end", publish_epoch_metrics))
         callbacks.append(("on_train_epoch_end", request_safe_stop))
+        if eff_val_period > 1:
+            callbacks.append(("on_train_epoch_end", apply_val_period_schedule))
+            callbacks.append(("on_train_end", restore_val_period_flag))
         callbacks.append(("on_val_end", publish_classwise_validation_metrics))
         callbacks.append(("on_fit_epoch_end", publish_classwise_validation_metrics))
         # Remove only callbacks installed by this invocation, even on failure.
@@ -702,6 +1186,8 @@ class YOLO26OBBAdapter:
                     incomplete_label_ignore=self.config.incomplete_label_ignore,
                     incomplete_label_warmup_epochs=self.config.incomplete_label_warmup_epochs,
                     freeze_bn_stats=bool(getattr(self.config, "freeze_bn_stats", False)),
+                    one_cycle_lr=bool(getattr(self.config, "one_cycle_lr", False)),
+                    one_cycle_pct_start=float(getattr(self.config, "one_cycle_pct_start", 0.25) or 0.25),
                 )
                 if callable(active_training_model_options)
                 else nullcontext()
@@ -732,6 +1218,7 @@ class YOLO26OBBAdapter:
             target = Path(output_path)
             if target.exists() or target.is_symlink():
                 raise FileExistsError(f"Refusing to overwrite existing ONNX export: {target}")
+        effective_nms_free = not self._effective_predict_nms()
         exported = Path(
             self.model.export(
                 format="onnx",
@@ -740,9 +1227,9 @@ class YOLO26OBBAdapter:
                 imgsz=list(self.predict_imgsz),
                 opset=opset,
                 dynamic=dynamic,
-                half=False,
+                # Omit default half=False so Ultralytics >=8.4 does not emit deprecation warning on FP32 ONNX export
                 simplify=False,
-                nms=False if self.config.nms_free else None,
+                nms=False if effective_nms_free else None,
                 max_det=self.config.max_det,
                 device=self.config.device,
             )
@@ -784,7 +1271,7 @@ class YOLO26OBBAdapter:
             num_classes=len(export_map.model_by_index),
             imgsz=self.predict_imgsz,
             rect=self.config.rect,
-            nms_free=self.config.nms_free,
+            nms_free=effective_nms_free,
             max_det=self.config.max_det,
             onnx_path=str(exported),
             onnx_sha256=sha256_file(exported),
