@@ -2624,6 +2624,7 @@ def _read_classwise_json_file(classwise_path: Path, classes: list[str] | None = 
                 "summary_active": summary_active,
                 "summary_selected": summary_selected,
                 "stage": raw_classwise.get("stage"),
+                "validation_mask": raw_classwise.get("validation_mask"),
             }
     except (OSError, ValueError, TypeError, OverflowError):
         return None

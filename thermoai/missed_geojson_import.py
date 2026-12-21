@@ -16,6 +16,7 @@ from shapely import make_valid
 from shapely.geometry import Polygon, box, shape
 from shapely.ops import unary_union
 from .obb import _spatial_candidates, _spatial_index
+from .detection_metrics import score_issue_detections
 
 from .annotation import export_reviewed_missed_issues_batch, purge_reviewed_exports_for_asset
 from .config import canonical_class_entries, canonical_class_taxonomy
@@ -715,6 +716,8 @@ def import_missed_issues_from_geojson(
 
     missed_candidates: list[dict[str, Any]] = []
     imported_comp_polys: list[tuple[Polygon, int]] = []
+    scoring_refs: list[tuple[Polygon, int]] = []
+    scoring_seen: set[tuple[int, bytes]] = set()
 
     for feat_no, feature in enumerate(features, start=1):
         if not isinstance(feature, dict):
@@ -824,6 +827,13 @@ def import_missed_issues_from_geojson(
                 if comp_poly is None:
                     skipped_outside_or_invalid += 1
                     continue
+
+                # Count eligible reference issues independently of review containment,
+                # class relaxation, union coverage and the feedback export policy.
+                ref_key = (cls_idx, comp_poly.normalize().wkb)
+                if ref_key not in scoring_seen:
+                    scoring_refs.append((comp_poly, cls_idx))
+                    scoring_seen.add(ref_key)
 
                 # 1. Check against active existing detections on this orthomosaic
                 already_hit = False
@@ -1548,6 +1558,11 @@ def import_missed_issues_from_geojson(
         "orthomosaic_crs": raster_crs.to_string(),
         "total_geojson_features": len(features),
         "existing_active_detections": len(existing_polys),
+        "strict_detection_metrics": score_issue_detections(
+            scoring_refs,
+            ((poly, cls, float(row.get("confidence") or 0.0))
+             for poly, cls, row in zip(existing_polys, existing_classes, existing_det_rows)),
+        ),
         "cleared_existing_count": cleared_before_import,
         "imported_missed_count": len(imported_ids),
         "exclude_hotspots_from_2x_weight": bool(exclude_hotspots_from_2x_weight),

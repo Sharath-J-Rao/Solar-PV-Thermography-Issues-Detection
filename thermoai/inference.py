@@ -416,6 +416,15 @@ def filter_detections_for_module_type(detections: list[Any], class_map: Any,
         return list(detections)
     return [item for item in detections if int(getattr(item, "class_index", -1)) not in excluded_indices]
 
+def select_model_detections(detections, class_map, module_type, *, consolidate, allowed):
+    """Filter raw model IDs before an unrelated output can be renamed as a trained class."""
+    if allowed is not None:
+        detections = [d for d in detections if int(d.class_index) in allowed]
+    return consolidate_detections_for_module_type(
+        detections, class_map, module_type, consolidate=consolidate,
+    )
+
+
 def consolidate_detections_for_module_type(
     detections: list[Any],
     class_map: Any,

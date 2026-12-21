@@ -374,6 +374,7 @@ def extract_classwise_metrics(source: Any, *, epoch: int | None = None) -> dict[
         "classes": rows,
         "summary_all": summarize_classwise_rows(evaluated_rows),
         "summary_active": summarize_classwise_rows(active_rows),
+        "validation_mask": getattr(validator, "_last_val_mask_filter_summary", None),
     }
 
 

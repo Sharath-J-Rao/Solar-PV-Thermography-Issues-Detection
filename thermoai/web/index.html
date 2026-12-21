@@ -19014,6 +19014,23 @@ function DetectPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 	const [nmsIou, setNmsIou] = usePersistedState("det.nmsIou", () => Number(SERVER_SETTINGS_CACHE?.DETECTION?.NMS_IOU ?? 0.45) || 0.45);
 	const [consolidateTech, setConsolidateTech] = usePersistedState("det.consolidateTech", true);
 	const [filterUntrained, setFilterUntrained] = usePersistedState("det.filterUntrained", true);
+	const [modelClasses, setModelClasses] = import_react.useState([]);
+	const classPicker = import_jsx_runtime.jsxs("details", {
+		className: "rounded border border-[var(--border-hairline)] p-2 text-xs",
+		children: [
+			import_jsx_runtime.jsx("summary", { className: "cursor-pointer", children: modelClasses.length
+				? "Model outputs limited to " + classes.filter(c => modelClasses.includes(c.id)).map(c => c.name).join(", ")
+				: "Model outputs · All eligible classes" }),
+			import_jsx_runtime.jsx("p", { className: "my-2", children: "Choose raw classes before technology mapping. Leave empty for all. A limited run can miss other defects. GeoJSON comparison still includes all eligible reference issues." }),
+			import_jsx_runtime.jsx("button", {type: "button", className: "text-cyan-400", onClick: () => setModelClasses([]), children: "Clear selection"}),
+			import_jsx_runtime.jsx("div", {className: "max-h-44 overflow-y-auto", children: classes.map(c =>
+				import_jsx_runtime.jsxs("label", {className: "flex gap-2 py-1", children: [
+					import_jsx_runtime.jsx("input", {type: "checkbox", checked: modelClasses.includes(c.id),
+						onChange: e => { const checked = e.target.checked; setModelClasses(prev => checked ? [...prev, c.id] : prev.filter(id => id !== c.id)); }}),
+					getClassDisplayName(c, c.name)
+				]}, c.id)) })
+		]
+	});
 	const [forceGrayscale, setForceGrayscale] = usePersistedState("det.forceGrayscale", false);
 	const [multiViewMinFrames, setMultiViewMinFrames] = usePersistedState("det.multiViewMinFrames", "3");
 	const [liveRunMsg, setLiveRunMsg] = import_react.useState("");
@@ -19395,6 +19412,7 @@ function DetectPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 				class_agnostic_nms: crossClassNms,
 				consolidate_technology_classes: consolidateTech,
 				filter_untrained_classes: filterUntrained,
+				model_classes: modelClasses.length ? modelClasses : void 0,
 				force_grayscale: forceGrayscale,
 				tile_profile: tileProfile || null,
 				overlap_pct: overlapPct !== "" ? Number(overlapPct) : null,
@@ -19667,6 +19685,7 @@ function DetectPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 				class_agnostic_nms: crossClassNms,
 				consolidate_technology_classes: consolidateTech,
 				filter_untrained_classes: filterUntrained,
+				model_classes: modelClasses.length ? modelClasses : void 0,
 				force_grayscale: forceGrayscale,
 				thermal_contrast_method: thermalContrast,
 				thermal_contrast_tables_only: tablesOnly,
@@ -20273,10 +20292,11 @@ function DetectPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 										}),
 										import_jsx_runtime.jsx(SwitchRow, {
 											label: "Suppress untrained classes",
-											description: "Hide detections from 0-instance classes never trained in the selected checkpoint (uncheck to inspect all 41 raw outputs).",
+											description: "Uses training metadata when available. For older checkpoints, explicitly select the model outputs below.",
 											checked: filterUntrained,
 											onChange: (v) => { setFilterUntrained(v); saveLocal("det.filterUntrained", v); }
 										}),
+										classPicker,
 										import_jsx_runtime.jsx(SwitchRow, {
 											label: "Skip already-completed orthomosaics (same issues)",
 											description: "Checks prior completed runs by orthomosaic + GeoJSON issues hash. Already-done sites are skipped; new orthos or changed issues run through detection. Untick to force re-running all sites.",
@@ -20599,16 +20619,24 @@ function DetectPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 											className: "text-[11px] text-red-400",
 											children: toText(r.error)
 										}),
-										(r.detections != null || r.matched != null || r.missed != null) && /* @__PURE__ */ import_jsx_runtime.jsxs("div", {
+										r.strict_detection_metrics && import_jsx_runtime.jsx("div", {
+												className: "text-xs font-mono text-cyan-400",
+												title: "Before feedback. Each prediction and issue can match once. Precision assumes all issues are labeled.",
+												children: ((m) => {
+													const pct = v => v == null ? "—" : (100 * v).toFixed(1) + "%";
+													return `Same class · IoU ≥ 0.50 · Precision ${pct(m.precision)} · Recall ${pct(m.recall)} · F1 ${pct(m.f1)} · TP ${m.tp} / FP ${m.fp} / FN ${m.fn}`;
+												})(r.strict_detection_metrics)
+											}),
+											(r.detections != null || r.matched != null || r.missed != null) && /* @__PURE__ */ import_jsx_runtime.jsxs("div", {
 											className: "flex flex-wrap gap-1.5 pt-0.5 font-mono text-[10.5px]",
 											children: [
 												/* @__PURE__ */ import_jsx_runtime.jsxs("span", {
 													className: "rounded border border-[var(--border-hairline)] bg-[var(--surface-primary)] px-2 py-0.5 text-[var(--text-secondary)]",
-													children: ["Detected: ", /* @__PURE__ */ import_jsx_runtime.jsx("b", { children: r.detections ?? "—" })]
+													children: ["Review rows: ", /* @__PURE__ */ import_jsx_runtime.jsx("b", { children: r.detections ?? "—" })]
 												}),
 												/* @__PURE__ */ import_jsx_runtime.jsxs("span", {
 													className: "rounded border border-[var(--border-hairline)] bg-[var(--surface-primary)] px-2 py-0.5 text-[var(--text-secondary)]",
-													children: ["GeoJSON matched: ", /* @__PURE__ */ import_jsx_runtime.jsx("b", { children: r.matched ?? "—" })]
+													children: ["Review matches: ", /* @__PURE__ */ import_jsx_runtime.jsx("b", { children: r.matched ?? "—" })]
 												}),
 												/* @__PURE__ */ import_jsx_runtime.jsxs("span", {
 													className: "rounded border border-fuchsia-500/40 bg-fuchsia-500/10 px-2 py-0.5 text-fuchsia-400",
@@ -20778,10 +20806,11 @@ function DetectPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
 											}),
 											import_jsx_runtime.jsx(SwitchRow, {
 												label: "Suppress untrained classes",
-												description: "Hide detections from 0-instance classes never trained in the selected checkpoint (uncheck to inspect all 41 raw outputs).",
+												description: "Uses training metadata when available. For older checkpoints, explicitly select the model outputs below.",
 												checked: filterUntrained,
 												onChange: (v) => { setFilterUntrained(v); saveLocal("det.filterUntrained", v); }
 											}),
+											classPicker,
 											import_jsx_runtime.jsx(SwitchRow, {
 												label: "Force 3-channel grayscale normalization at inference",
 												checked: forceGrayscale,
@@ -28251,20 +28280,40 @@ function TrainSetupView({ isActiveTab = true, classes, notify, confirmAction, da
 										h("div", {
 											className: "flex flex-wrap gap-2",
 											children: [
-												{ id: "ir_gpu_fast_2h", label: "IR · 24GB Fast (<2.5h · 60 ep · Batch 16)" },
+												{ id: "ir_recovery", label: "Recovery · Fine-tune M · 105 min budget" },
+												{ id: "ir_baseline", label: "Fresh baseline · S · 105 min budget" },
+												{ id: "ir_gpu_fast_2h", label: "IR · 24GB Fast (60 ep · Batch 16)" },
 												{ id: "ir_gpu_fresh", label: "IR · GPU Fresh Run (150 ep)" },
 												{ id: "ir_gpu_finetune", label: "IR · GPU Fine-Tune (25 ep)" }
 											].map((pr) => h(Button, {
 												key: pr.id,
-												variant: (pr.id === "ir_gpu_fast_2h" && !trSettings?.TRAINING?.FineTune && Number(trSettings?.TRAINING?.Epochs) === 60) || (pr.id === "ir_gpu_fresh" && !trSettings?.TRAINING?.FineTune && Number(trSettings?.TRAINING?.Epochs) !== 60) || (pr.id === "ir_gpu_finetune" && Boolean(trSettings?.TRAINING?.FineTune)) ? "primary" : "outline",
+												variant: Number(trSettings?.TRAINING?.TimeLimit) === 1.75
+													? (pr.id === (trSettings?.TRAINING?.FineTune ? "ir_recovery" : "ir_baseline") ? "primary" : "outline")
+													: (pr.id === "ir_gpu_fast_2h" && !trSettings?.TRAINING?.FineTune && Number(trSettings?.TRAINING?.Epochs) === 60) || (pr.id === "ir_gpu_fresh" && !trSettings?.TRAINING?.FineTune && Number(trSettings?.TRAINING?.Epochs) !== 60) || (pr.id === "ir_gpu_finetune" && Boolean(trSettings?.TRAINING?.FineTune)) ? "primary" : "outline",
 												size: "xs",
 												onClick: () => {
 													post(`/api/v1/settings/preset/${encodeURIComponent(pr.id)}`, {})
-														.then((u) => { if (u) publishServerSettings(u); notify(`Applied ${pr.label} settings.`, "ok"); })
+														.then((u) => {
+															if (u) publishServerSettings(u);
+															if (["ir_recovery", "ir_baseline"].includes(pr.id)) {
+																setSequential(false); setSeqTechOrder("none"); setFocusClassIds([]);
+																setSplitStrategy("testing_dataset"); setScanData(null);
+																setUserTouchedTrainTile(true); setTileProfile("1024x1024");
+																setFreezeBn(false); setOneCycleLr(false); setValPeriod("1");
+																setIgnoreMask(false); setIgnoreWarmupEpochs(""); setNwdLoss(false);
+																setReplayMix("0"); setIncludeMissed(false); setIncludeGrayscale(false);
+																setSeAttention(false); setThermalAug(false); setCudaFastKernels(true);
+															}
+															notify(`Applied ${pr.label} settings.`, "ok");
+														})
 														.catch((e) => notify(e?.message, "err"));
 												},
 												children: pr.label
 											}))
+										}),
+										Number(trSettings?.TRAINING?.TimeLimit) > 0 && h("p", {
+											className: "text-xs text-amber-300",
+											children: `Training budget ${Number(trSettings.TRAINING.TimeLimit) * 60} min per stage. Setup and final validation take extra time. Use a separate validation site. ${trSettings.TRAINING.FineTune ? "Select your base .pt below." : "Fresh run uses a pretrained backbone when available."}`
 										}),
 										(String(trSettings?.TRAINING?.Cache || "") === "disk" || Number(trSettings?.TRAINING?.Warmup_Epochs || 0) > 10 || Number(trSettings?.TRAINING?.Cls || 0) > 1.5 || (Number(trSettings?.TRAINING?.Warmup_Bias_LR || 0) > 0.01 && ["AdamW", "Adam", "auto"].includes(String(trSettings?.TRAINING?.Optimizer || "auto"))) || (trSettings?.TRAINING?.AutoAugment && trSettings?.TRAINING?.AutoAugment !== "None")) && jsxs("div", {
 											className: "flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/45 bg-amber-500/10 px-3 py-2 text-xs text-amber-300",
@@ -28283,10 +28332,10 @@ function TrainSetupView({ isActiveTab = true, classes, notify, confirmAction, da
 													size: "xs",
 													onClick: () => {
 														post("/api/v1/settings/preset/ir_gpu_fast_2h", {})
-															.then((u) => { if (u) publishServerSettings(u); notify("Reset to clean 24GB Fast (<2.5h) Thermal IR settings.", "ok"); })
+															.then((u) => { if (u) publishServerSettings(u); notify("Reset to clean 24GB Fast (60 epochs) Thermal IR settings.", "ok"); })
 															.catch((e) => notify(e?.message, "err"));
 													},
-													children: "Reset to 24GB Fast (<2.5h)"
+													children: "Reset to 24GB Fast (60 epochs)"
 												})
 											]
 										}),
@@ -30123,7 +30172,8 @@ function MetricsView({ isActiveTab = true, mode, onSwitchMode, onLiveModeChange,
 				title: isSeq && activeStage
 					? `EPOCH METRICS · LIVE UPDATES — Stage ${activeStage.index || (resolvedStageIdx + 1)}: ${activeStage.label || activeStage.stage_id} (${epochs.length} completed${displayEpochs.length > epochs.length ? " + 1 LIVE" : ""})`
 					: `EPOCH METRICS · LIVE UPDATES (${epochs.length} completed${displayEpochs.length > epochs.length ? ` · Epoch ${displayEpochs[displayEpochs.length - 1].epoch} LIVE` : ""})`,
-				description: "Per-epoch training losses, validation losses, precision, recall, and mAP progression (scrollable).",
+				description: "Tile validation scores depend on stage and class coverage. Check full-site precision and recall in Batch Detect with a fully labeled site." +
+					(classwiseDoc?.validation_mask ? ` Latest validation excluded ${classwiseDoc.validation_mask.filtered_unknown_class_predictions} of ${classwiseDoc.validation_mask.raw_predictions} predictions for unlabeled classes.` : ""),
 				actions: jsxs(Button, {
 					variant: "outline",
 					size: "xs",

@@ -6,7 +6,7 @@
   "excluded": [
     "FILE_MANIFEST.json"
   ],
-  "file_count": 789,
+  "file_count": 792,
   "files": [
     {
       "path": ".dockerignore",
@@ -77,6 +77,11 @@
       "path": "Ensure_Application_Directories.ps1",
       "bytes": 1272,
       "sha256": "d0ebac6e9446ce1ddc4fe41001a759c86cb850b32ca102689342dbd885deae5c"
+    },
+    {
+      "path": "FIELD_AUDIT.md",
+      "bytes": 4836,
+      "sha256": "b3f92b62ba8ae355e0038993fa937bf5debc40ca790a38f06d76c4bf76b2e029"
     },
     {
       "path": "Find_Python310.ps1",
@@ -2434,6 +2439,11 @@
       "sha256": "7f290542c6f7875956bf3804d674e09a13467926675b070b7a7121dcfa518c35"
     },
     {
+      "path": "tests/test_field_detection_metrics.py",
+      "bytes": 3881,
+      "sha256": "ba9a21796ae3fbe3500ad8e5782bbf71036de61da6c8c4698ccbabaa06c11b89"
+    },
+    {
       "path": "tests/test_full_taxonomy_training.py",
       "bytes": 18137,
       "sha256": "80550103c8757a0ecaaa3ae910684e73474ed6c258d6af0d8ff576b457370679"
@@ -3299,6 +3309,11 @@
       "sha256": "16b307e3fd383bfd533fc22489a21f22e5dd0d95912474680c6853e6277b0e16"
     },
     {
+      "path": "thermoai/detection_metrics.py",
+      "bytes": 2187,
+      "sha256": "42ef7250f57133e1fd25ea12b54516b7bfc6dcc9657653a6d990707a5b4cb727"
+    },
+    {
       "path": "thermoai/diagnostics.py",
       "bytes": 13771,
       "sha256": "a819615d2d33c9560e1d8f0eb6c27e018a310ccd1e0a5509fd97535293154408"
@@ -3505,8 +3520,8 @@
     },
     {
       "path": "thermoai/inference.py",
-      "bytes": 218704,
-      "sha256": "1c2890552cdb06aac37e614476f69e7e42a174ff7bc5f7b56fa04464c576e521"
+      "bytes": 219121,
+      "sha256": "c564c12200f25393f59c9e9d455e1778226e52b53c49ab1800f3227c1bb6d016"
     },
     {
       "path": "thermoai/inference_adapter_cache.py",
@@ -3520,8 +3535,8 @@
     },
     {
       "path": "thermoai/inference_job_runner.py",
-      "bytes": 77452,
-      "sha256": "054f07318df99cf8070780b45bc15393cbba2b04926bcfd47faf0d9f02b3d07d"
+      "bytes": 77577,
+      "sha256": "74fe48a00be525595cb7d918f726f14748af733595d6fb39e86513b2b0d0f8c5"
     },
     {
       "path": "thermoai/inference_paths.py",
@@ -3580,8 +3595,8 @@
     },
     {
       "path": "thermoai/missed_geojson_import.py",
-      "bytes": 80342,
-      "sha256": "cd0c7d5c39efd9a1e5bf1a0f8018ac6826c16d4bd9ce4a6f2668adcbbe9e90f8"
+      "bytes": 81137,
+      "sha256": "e7875af69e593ee0bad5a291c891ba42ea1b231b311d9365dd0444ceaf999261"
     },
     {
       "path": "thermoai/module_association.py",
@@ -3690,8 +3705,8 @@
     },
     {
       "path": "thermoai/routes/detection_actions.py",
-      "bytes": 119203,
-      "sha256": "0b0e84ab22e1cad2cf4151329e88df95268f802b52a88372f82aea923406f74e"
+      "bytes": 119377,
+      "sha256": "19d5052c5f4b817dfdd457a865d4ea6ac3228da4db053161e60db8d0cd8453e9"
     },
     {
       "path": "thermoai/routes/detection_exports.py",
@@ -3805,8 +3820,8 @@
     },
     {
       "path": "thermoai/schemas.py",
-      "bytes": 20428,
-      "sha256": "baeb4e1445793ef05678d50f4b9e84c6ce2aeb58b2ec833fb418b21fa7ec120e"
+      "bytes": 20874,
+      "sha256": "111667d1e9155472e2b897c9e57daf18750ae002904e0382dba26077bfb2cda2"
     },
     {
       "path": "thermoai/secret_store.py",
@@ -3815,8 +3830,8 @@
     },
     {
       "path": "thermoai/settings.py",
-      "bytes": 36611,
-      "sha256": "6cea953a72d369b341f4de0e3011c56ebf66d4e977faf539d40f93c841a3eec2"
+      "bytes": 37141,
+      "sha256": "49fbcde458cd16ba906f467829aa3ad3aee73d32cfcc501ead0f6e2fda4b7acf"
     },
     {
       "path": "thermoai/sharpness.py",
@@ -3855,8 +3870,8 @@
     },
     {
       "path": "thermoai/training.py",
-      "bytes": 156745,
-      "sha256": "dcac6599f75b9ee6af4633259d1f1418a2eb443ca57cb6a8355eb35e62ecf5e1"
+      "bytes": 156818,
+      "sha256": "deecd7da37f62afd17947b6bba071fa76998b0ebdc81dc797b765b94b0d2353b"
     },
     {
       "path": "thermoai/training_control.py",
@@ -3870,8 +3885,8 @@
     },
     {
       "path": "thermoai/training_live_metrics.py",
-      "bytes": 19687,
-      "sha256": "48c6e1aeab2bd24ea32b149589ca78b4ee419cae8b002802c882ba7457a0d534"
+      "bytes": 19773,
+      "sha256": "4282c871f346b682cfd6ad6fbcfbfd75138088f4b65aa99d17d987c3326a65aa"
     },
     {
       "path": "thermoai/training_models.py",
@@ -3930,8 +3945,8 @@
     },
     {
       "path": "thermoai/web/index.html",
-      "bytes": 1584677,
-      "sha256": "cdc65c11d19ae6773d3d52573a868773f144d475ea3f5ad685d4204ca35f7810"
+      "bytes": 1588499,
+      "sha256": "022ad77bc04ba7a25ee91458b419f9fcd9d0f6147d12e7122974aba62ac24d70"
     },
     {
       "path": "thermoai/worker_control.py",
@@ -3950,8 +3965,9 @@
     },
     {
       "path": "thermoai/yolo26_obb.py",
-      "bytes": 66401,
-      "sha256": "c66eba86459c2983374fe260c3df83152a846b829c54cdf6a5df349c5ad5aadf"
+      "bytes": 65604,
+      "sha256": "7d5419be062800e09c0125a4818f892144608ed4b2c891bf5ec781942b7ccae5"
     }
-  ]
+  ],
+  "revision": "field-fix-1"
 }

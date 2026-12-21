@@ -518,8 +518,7 @@ class InferenceJobRunner:
                     })
                     _job_update(job_id, phase=ph_now, message=msg_txt, progress=dict(worker_progress))
 
-                from .inference import consolidate_detections_for_module_type
-                from .module_types import consolidate_class_index_for_technology
+                from .inference import select_model_detections
                 from .yolo26_obb import resolve_trained_classes_for_checkpoint
 
                 do_consolidate = bool(getattr(request, "consolidate_technology_classes", True))
@@ -528,22 +527,21 @@ class InferenceJobRunner:
                 if do_filter_untrained:
                     raw_trained = resolve_trained_classes_for_checkpoint(weights_value, getattr(adapter, "model", None))
                     if raw_trained:
-                        expanded_trained = set(raw_trained)
-                        for tc_idx in raw_trained:
-                            expanded_trained.add(
-                                consolidate_class_index_for_technology(
-                                    tc_idx, module_type, consolidate=do_consolidate, class_map=cmap
-                                )
-                            )
-                        trained_class_set = frozenset(expanded_trained)
+                        trained_class_set = frozenset(raw_trained)
+                selected = getattr(request, "model_classes", None)
+                if selected is not None:
+                    allowed = frozenset(selected)
+                    if trained_class_set is not None:
+                        allowed &= trained_class_set
+                    if not allowed:
+                        raise ValueError("No selected classes remain after filtering untrained outputs.")
+                else:
+                    allowed = trained_class_set
 
                 def _post_model_filter(raw_dets):
-                    cons = consolidate_detections_for_module_type(
-                        raw_dets, cmap, module_type, consolidate=do_consolidate,
+                    return select_model_detections(
+                        raw_dets, cmap, module_type, consolidate=do_consolidate, allowed=allowed,
                     )
-                    if trained_class_set is not None:
-                        return [d for d in cons if int(d.class_index) in trained_class_set]
-                    return cons
 
                 def predict_for_module(tile):
                     return _post_model_filter(adapter.predict(tile, conf=request.conf, iou=request.iou))
@@ -797,6 +795,8 @@ class InferenceJobRunner:
                            for i, entry in enumerate(class_entries)]
                 from . import __version__ as _heliorise_app_version
                 completed_result = {"mode": mode.value, "app_version": _heliorise_app_version, "assets": assets, "classes": classes,
+                                    "model_classes": sorted(allowed) if allowed is not None else None,
+                                    "training_class_metadata_missing": do_filter_untrained and trained_class_set is None,
                                     "module_dimensions_enabled": module_dimensions_enabled,
                                     "multiple_module_dimensions": bool(request.multiple_module_dimensions),
                                     "module_dimensions": module_dimension_payload,
@@ -1073,6 +1073,7 @@ class InferenceJobRunner:
                             "issues_sha256": cmp_rep.get("issues_sha256"),
                             "imported_missed_count": missed_n,
                             "matched_count": matched_n,
+                            "strict_detection_metrics": cmp_rep.get("strict_detection_metrics"),
                             "already_detected_skipped": int(cmp_rep.get("already_detected_skipped") or 0),
                             "matched_geojson_imported_count": int(cmp_rep.get("matched_geojson_imported_count") or 0),
                             "missed_hotspots_1x_count": int(cmp_rep.get("missed_hotspots_1x_count") or 0),

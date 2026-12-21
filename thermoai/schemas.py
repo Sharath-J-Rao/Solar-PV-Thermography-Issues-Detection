@@ -345,6 +345,17 @@ class DetectRequest(BaseModel):
     class_agnostic_nms: bool = True
     consolidate_technology_classes: bool = True
     filter_untrained_classes: bool = True
+    model_classes: list[int] | None = Field(default=None, min_length=1, max_length=41)
+
+    @field_validator("model_classes", mode="before")
+    @classmethod
+    def _check_model_classes(cls, value):
+        if value is not None and (not isinstance(value, list) or any(
+            type(i) is not int or not 0 <= i < 41 for i in value
+        )):
+            raise ValueError("Choose model class indices from 0 through 40")
+        return value
+
     thermal_contrast_normalization: bool = False
     thermal_contrast_method: str = Field(default="none", pattern="^(none|auto|clahe|wallis|both)$")
     thermal_contrast_tables_only: bool = False

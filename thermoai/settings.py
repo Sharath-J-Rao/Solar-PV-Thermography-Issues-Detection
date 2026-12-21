@@ -287,6 +287,17 @@ PRESETS: dict[str, dict[str, Any]] = {
 }
 
 
+for _profile, _base in (("ir_recovery", "ir_gpu_finetune"), ("ir_baseline", "ir_gpu_fast_2h")):
+    PRESETS[_profile] = {
+        **PRESETS[_base],
+        "Variant": "yolo26m-obb" if _profile == "ir_recovery" else "yolo26s-obb",
+        "TimeLimit": 1.75, "ValPeriod": 1, "Batch": 8, "Patience": 10,
+        "Seed": 42, "Fraction": 1.0, "Rect": False, "Multi_Scale": False,
+        "MixUp": 0.0, "CutMix": 0.0, "CopyPaste": 0.0, "Scale": 0.2,
+        "Mosaic": 0.0, "Close_Mosaic": 0, "HSV_V": 0.1,
+    }
+
+
 def _fields() -> dict[str, dict[str, dict[str, Any]]]:
     out: dict[str, dict[str, dict[str, Any]]] = {}
     for sec in SCHEMA:
@@ -456,7 +467,7 @@ class SettingsStore:
 def apply_preset(store: SettingsStore, name: str) -> dict[str, dict[str, Any]]:
     if name not in PRESETS:
         raise SettingsError(f"Unknown preset: {name}")
-    return store.update({"TRAINING": PRESETS[name]})
+    return store.update({"TRAINING": {"TimeLimit": 0.0, **PRESETS[name]}})
 
 
 def resolve_device(value: str) -> str | int | None:

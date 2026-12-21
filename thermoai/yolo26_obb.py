@@ -145,24 +145,8 @@ def resolve_trained_classes_for_checkpoint(
         except (OSError, _json_tc.JSONDecodeError, TypeError, ValueError):
             logging.getLogger(__name__).debug("Could not parse run_metadata.json for trained classes at %s", meta_file, exc_info=True)
 
-    # 2. Fallback: sibling classwise_metrics.json (classes with instances > 0)
-    cw_file = run_dir / "classwise_metrics.json"
-    if cw_file.is_file():
-        try:
-            cw = _json_tc.loads(cw_file.read_text(encoding="utf-8"))
-            if isinstance(cw, dict) and isinstance(cw.get("classes"), list):
-                found_cw = sorted({
-                    int(r["class_index"])
-                    for r in cw["classes"]
-                    if isinstance(r, dict)
-                    and r.get("class_index") is not None
-                    and not r.get("consolidated_into")
-                    and int(r.get("instances") or 0) > 0
-                })
-                if found_cw:
-                    return tuple(found_cw)
-        except (OSError, _json_tc.JSONDecodeError, TypeError, ValueError):
-            logging.getLogger(__name__).debug("Could not parse classwise_metrics.json for trained classes at %s", cw_file, exc_info=True)
+    # Validation support is not evidence of training coverage. In particular,
+    # absent validation classes must not silently disappear at deployment.
     return None
 
 
