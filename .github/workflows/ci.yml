@@ -189,7 +189,7 @@ jobs:
           print(output, output.stat().st_size)
           PY
           sha256sum "${{ runner.temp }}/SolarPV_v${{ steps.package_version.outputs.value }}.zip" > "${{ runner.temp }}/SolarPV_v${{ steps.package_version.outputs.value }}.zip.sha256"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: SolarPV_v${{ steps.package_version.outputs.value }}
           path: |
