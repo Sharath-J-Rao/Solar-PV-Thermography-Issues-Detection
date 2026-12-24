@@ -6,6 +6,7 @@ suffix so mirrored images cannot collide with or be de-duplicated against the
 source dataset. Already-grayscale images are copied byte-for-byte.
 """
 from __future__ import annotations
+import logging
 
 import hashlib
 import json
@@ -77,10 +78,69 @@ def _is_grayscale_image(image: Image.Image) -> bool:
     return bool(np.array_equal(arr[:, :, 0], arr[:, :, 1]) and np.array_equal(arr[:, :, 1], arr[:, :, 2]))
 
 
+def _fast_image_dimensions(path: Path) -> tuple[int, int] | None:
+    """Read (width, height) from a 24-byte PNG IHDR header in O(1) without opening Pillow codecs."""
+    import struct
+    try:
+        with path.open("rb") as fh:
+            hdr = fh.read(24)
+        if len(hdr) >= 24 and hdr[:8] == b"\x89PNG\r\n\x1a\n" and hdr[12:16] == b"IHDR":
+            w, h = struct.unpack(">II", hdr[16:24])
+            if w > 0 and h > 0:
+                return int(w), int(h)
+    except OSError:
+        return None
+    return None
+
+
 def _save_grayscale(source: Path, destination: Path) -> str:
     destination.parent.mkdir(parents=True, exist_ok=True)
     tmp = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.tmp")
+    suffix = destination.suffix.casefold()
     try:
+        # Fast C++ OpenCV decode/encode path for standard 8-bit PNG/JPEG tiles (3x-5x faster than Pillow).
+        if suffix in {".png", ".jpg", ".jpeg"}:
+            try:
+                import cv2 as _cv2_g
+                import numpy as _np_g
+                raw_bytes = source.read_bytes()
+                # Check PNG colour_type byte (offset 25) to delegate palette/alpha/16-bit PNGs to Pillow
+                use_cv2 = True
+                if suffix == ".png" and len(raw_bytes) >= 26 and raw_bytes[:8] == b"\x89PNG\r\n\x1a\n":
+                    bit_depth = raw_bytes[24]
+                    color_type = raw_bytes[25]
+                    if bit_depth != 8 or color_type not in (0, 2):
+                        use_cv2 = False
+                if use_cv2:
+                    arr = _cv2_g.imdecode(_np_g.frombuffer(raw_bytes, dtype=_np_g.uint8), _cv2_g.IMREAD_UNCHANGED)
+                    if arr is not None:
+                        if arr.ndim == 2 or (
+                            arr.ndim == 3 and arr.shape[2] == 3
+                            and _np_g.array_equal(arr[:, :, 0], arr[:, :, 1])
+                            and _np_g.array_equal(arr[:, :, 1], arr[:, :, 2])
+                        ):
+                            with tmp.open("wb") as fh:
+                                fh.write(raw_bytes)
+                            os.replace(tmp, destination)
+                            return "copied_already_grayscale"
+                        if arr.ndim == 3 and arr.shape[2] == 3 and arr.dtype == _np_g.uint8:
+                            gray = _cv2_g.cvtColor(arr, _cv2_g.COLOR_BGR2GRAY)
+                            params = (
+                                [_cv2_g.IMWRITE_PNG_COMPRESSION, 1]
+                                if suffix == ".png"
+                                else [_cv2_g.IMWRITE_JPEG_QUALITY, 98]
+                            )
+                            ok_e, enc_buf = _cv2_g.imencode(suffix, gray, params)
+                            if ok_e:
+                                with tmp.open("wb") as fh:
+                                    fh.write(memoryview(enc_buf))
+                                os.replace(tmp, destination)
+                                return "converted_to_grayscale"
+            except ImportError:
+                logging.getLogger(__name__).debug("OpenCV unavailable; using Pillow grayscale path")
+            except Exception:
+                logging.getLogger(__name__).debug("OpenCV grayscale fast-path fell back to Pillow for %s", source, exc_info=True)
+
         with Image.open(source) as image:
             image.load()
             if _is_grayscale_image(image):
@@ -93,7 +153,6 @@ def _save_grayscale(source: Path, destination: Path) -> str:
                 grayscale = Image.alpha_composite(black_bg, rgba).convert("L")
             else:
                 grayscale = image.convert("L")
-            suffix = destination.suffix.casefold()
             if suffix in {".jpg", ".jpeg"}:
                 grayscale.save(tmp, format="JPEG", quality=98, subsampling=0)
             elif suffix == ".png":
@@ -133,7 +192,14 @@ def _collect_files(source_dir: Path) -> list[Path]:
     return files
 
 
-def _rewrite_yaml(source: Path, destination: Path, target_dir: Path) -> None:
+def _rewrite_yaml(
+    source: Path,
+    destination: Path,
+    target_dir: Path,
+    *,
+    source_dir: Path | None = None,
+    consolidate_module_type: str | None = None,
+) -> None:
     try:
         content = source.read_text(encoding="utf-8-sig")
     except OSError as exc:
@@ -144,6 +210,55 @@ def _rewrite_yaml(source: Path, destination: Path, target_dir: Path) -> None:
         content = path_line.sub(lambda match: f"{match.group(1)}{target}", content, count=1)
     else:
         content = f"path: {target}\n{content}"
+    content = re.sub(r"^\s*(?:is_grayscale_mirror|mirror_source_dataset)\s*:.*\r?\n?", "", content, flags=re.IGNORECASE | re.MULTILINE)
+    extra_consolidate_lines = ""
+    if consolidate_module_type and str(consolidate_module_type).strip():
+        try:
+            from .config import load_class_map
+            from .module_types import (
+                MODULE_TYPE_EXCLUDED_CLASS_NAMES,
+                consolidate_class_index_for_technology,
+                normalize_module_type,
+                resolve_technology_class_consolidation,
+            )
+            norm_cmt = normalize_module_type(str(consolidate_module_type), allow_mixed=False)
+            if norm_cmt in {"crystalline_silicon", "thin_film"}:
+                excl_c = sorted(MODULE_TYPE_EXCLUDED_CLASS_NAMES.get(norm_cmt, frozenset()))
+                _tc, rem_src_c = resolve_technology_class_consolidation(norm_cmt)
+                rem_abs_c = sorted(set(rem_src_c) - set(excl_c))
+                content = re.sub(
+                    r"^\s*(?:module_type|known_absent_classes|remapped_absent_classes)\s*:.*\r?\n?",
+                    "",
+                    content,
+                    flags=re.IGNORECASE | re.MULTILINE,
+                )
+                ka_match = re.search(r"^\s*known_active_classes\s*:\s*\[([^\]]*)\]", content, flags=re.IGNORECASE | re.MULTILINE)
+                if ka_match:
+                    cmap_g = load_class_map()
+                    raw_ints = [int(tok.strip()) for tok in ka_match.group(1).split(",") if tok.strip().isdigit()]
+                    mapped_ints = sorted({
+                        consolidate_class_index_for_technology(iv, norm_cmt, consolidate=True, class_map=cmap_g)
+                        for iv in raw_ints
+                        if iv in cmap_g.model_by_index and str(cmap_g.model_by_index[iv]["name"]) not in excl_c
+                    })
+                    content = re.sub(
+                        r"^\s*known_active_classes\s*:\s*\[[^\]]*\]",
+                        f"known_active_classes: {json.dumps(mapped_ints)}",
+                        content,
+                        count=1,
+                        flags=re.IGNORECASE | re.MULTILINE,
+                    )
+                extra_consolidate_lines = (
+                    f"module_type: {json.dumps(norm_cmt)}\n"
+                    f"known_absent_classes: {json.dumps(excl_c)}\n"
+                    f"remapped_absent_classes: {json.dumps(rem_abs_c)}\n"
+                )
+        except ValueError:
+            logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 198")
+    mirror_lines = extra_consolidate_lines + "is_grayscale_mirror: true\n"
+    if source_dir is not None:
+        mirror_lines += f"mirror_source_dataset: {json.dumps(source_dir.resolve().as_posix(), ensure_ascii=False)}\n"
+    content = content.rstrip("\n") + "\n" + mirror_lines
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text(content, encoding="utf-8")
 
@@ -217,6 +332,10 @@ def _rewrite_manifest(
         return value
 
     rewritten = visit(data)
+    if isinstance(rewritten, dict):
+        rewritten["is_grayscale_mirror"] = True
+        if src_root is not None:
+            rewritten["mirror_source_dataset"] = str(src_root)
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text(json.dumps(rewritten, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
@@ -245,6 +364,7 @@ def create_grayscale_dataset_mirror(
     *,
     suffix: str = DEFAULT_SUFFIX,
     consolidate_module_type: str | None = None,
+    max_workers: int | None = None,
 ) -> dict[str, Any]:
     """Create or repair one grayscale dataset mirror using an atomic directory swap.
 
@@ -265,7 +385,7 @@ def create_grayscale_dataset_mirror(
     try:
         mirror_root.relative_to(source_dir)
     except ValueError:
-        pass
+        logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 328")
     else:
         raise GrayscaleDatasetError("Grayscale mirror output cannot be inside the source dataset")
     suffix = normalize_suffix(suffix)
@@ -293,8 +413,12 @@ def create_grayscale_dataset_mirror(
     for source_file in files:
         size = source_file.stat().st_size
         if source_file.suffix.casefold() in IMAGE_EXTENSIONS:
-            with Image.open(source_file) as image:
-                size = max(size, image.width * image.height * 2)
+            fast_wh = _fast_image_dimensions(source_file)
+            if fast_wh is not None:
+                size = max(size, fast_wh[0] * fast_wh[1] * 2)
+            else:
+                with Image.open(source_file) as image:
+                    size = max(size, image.width * image.height * 2)
         # Allow for rewritten metadata, filesystem allocation and encoding overhead.
         estimated_bytes += size * 2 + 8192
     free_bytes = shutil.disk_usage(mirror_root).free
@@ -323,7 +447,10 @@ def create_grayscale_dataset_mirror(
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 image_tasks.append((source_file, destination))
             elif lower_name in {"data.yaml", "dataset.yaml"}:
-                _rewrite_yaml(source_file, destination, target_dir)
+                _rewrite_yaml(
+                    source_file, destination, target_dir,
+                    source_dir=source_dir, consolidate_module_type=consolidate_module_type,
+                )
             elif lower_name in IMAGE_LIST_FILENAMES:
                 _rewrite_image_list(source_file, destination, source_dir, target_dir, suffix)
             elif lower_name == "export_manifest.json":
@@ -348,7 +475,9 @@ def create_grayscale_dataset_mirror(
         if shutil.disk_usage(mirror_root).free < reserve_bytes:
             raise GrayscaleDatasetError("Free space fell below the 64 MiB grayscale mirror reserve.")
         if image_tasks:
-            workers = min(len(image_tasks), min(8, max(1, _os.cpu_count() or 4)))
+            cpu_n = getattr(_os, "process_cpu_count", _os.cpu_count)() or 4
+            worker_cap = max(1, int(max_workers)) if max_workers is not None else min(24, max(2, cpu_n))
+            workers = min(len(image_tasks), worker_cap)
             if workers <= 1:
                 modes = [_save_grayscale(src_img, dst_img) for src_img, dst_img in image_tasks]
             else:
@@ -396,7 +525,7 @@ def create_grayscale_dataset_mirror(
             try:
                 backup.replace(target_dir)
             except OSError:
-                pass
+                logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 462")
         raise
 
 

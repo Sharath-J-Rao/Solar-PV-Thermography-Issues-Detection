@@ -52,13 +52,3 @@ def test_raw_images_zip_and_orthomosaic_zip_safe_extraction_and_resync(tmp_path:
     assert resolved_tif.is_file()
     assert resolved_tif.name == "site_main.tif"
     assert (resolved_tif.parent / "site_main.tfw").is_file()
-
-
-def test_detect_and_review_ui_exposes_zip_upload_controls() -> None:
-    root = Path(__file__).resolve().parents[1]
-    html = (root / "thermoai/web/index.html").read_text(encoding="utf-8")
-    assert 'id="orthoUploadFile"' in html
-    assert 'id="rawImagesZipUploadFile"' in html
-    assert "function uploadDetectionRawInput(" in html
-    assert "function uploadDetectionInputAsset(" in html
-    assert "'.zip'" in html

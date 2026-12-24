@@ -21,14 +21,7 @@ except ImportError:  # pragma: no cover - headless test fallback
             self.detail = detail
 
 
-def _safe_csv_cell(value: Any) -> Any:
-    """Neutralize spreadsheet formula execution on untrusted string fields while keeping typed numbers intact."""
-    if not isinstance(value, str):
-        return value
-    if value.startswith(("\t", "\r", "\n")) or value.lstrip().startswith(("=", "+", "-", "@")):
-        return "'" + value
-    return value
-
+from ..export import _safe_csv_cell
 from ..schemas import CreateProjectRequest, CreateRunRequest
 from ..store import StoreError
 
@@ -108,7 +101,12 @@ def build_router(store: Any) -> APIRouter:
         try:
             summary = store.get_project_summary(project_id)
             runs = store.list_project_records(project_id, "runs")
-            jobs = store.list_project_records(project_id, "jobs")
+            counts_map = summary.get("counts") if isinstance(summary, dict) else None
+            jobs_total = (
+                int(counts_map["jobs"])
+                if isinstance(counts_map, dict) and "jobs" in counts_map
+                else len(store.list_jobs(project_id, limit=1000) if hasattr(store, "list_jobs") else store.list_project_records(project_id, "jobs"))
+            )
         except StoreError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -132,7 +130,7 @@ def build_router(store: Any) -> APIRouter:
             )
 
         import json
-        payload = {"project_id": project_id, "summary": summary, "runs": runs, "jobs_count": len(jobs)}
+        payload = {"project_id": project_id, "summary": summary, "runs": runs, "jobs_count": jobs_total}
         return Response(
             content=json.dumps(payload, indent=2),
             media_type="application/json",

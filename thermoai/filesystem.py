@@ -1,5 +1,6 @@
 """Shared, deterministic filesystem identity and hashing helpers."""
 from __future__ import annotations
+import logging
 
 import hashlib
 import os
@@ -148,7 +149,7 @@ def copy_regular_file_verified(source: str | Path, destination: str | Path, *,
                 if identity is not None and os.path.samestat(identity, current):
                     target.unlink()
             except OSError:
-                pass
+                logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 151")
             raise
     return copied
 

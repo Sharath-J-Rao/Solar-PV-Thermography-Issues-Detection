@@ -59,8 +59,8 @@ class TrainingWorkerServices:
             return
         status_value = str(values.get("status", snapshot.get("status", "running")))
         status_map = {
-            "preparing": "running", "running": "running", "completed": "completed",
-            "failed": "failed", "cancelled": "cancelled",
+            "preparing": "running", "running": "running", "paused": "running",
+            "completed": "completed", "failed": "failed", "cancelled": "cancelled",
         }
         mapped_status = status_map.get(status_value)
         if not mapped_status:
@@ -79,11 +79,28 @@ class TrainingWorkerServices:
                 "worker_heartbeat_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 "worker_health": "ready",
             })
+            raw_err = values.get("error")
+            if mapped_status == "failed":
+                if isinstance(raw_err, dict):
+                    norm_err: dict[str, Any] | None = raw_err
+                elif existing and isinstance(existing.get("error"), dict):
+                    norm_err = existing.get("error")
+                elif raw_err is not None:
+                    norm_err = {"type": "TrainingError", "message": str(raw_err)}
+                else:
+                    norm_err = None
+            else:
+                norm_err = None
+            default_msg = (
+                "Training completed." if status_value == "completed"
+                else ("Training stopped at a safe batch/epoch boundary." if status_value == "cancelled"
+                      else ("Training failed." if status_value == "failed" else f"Training {status_value}…"))
+            )
             self.store.update_job(
                 job_id, status=mapped_status, phase=status_value,
-                message=str(values.get("message") or f"Training {status_value}…"),
+                message=str(values.get("message") or default_msg),
                 progress=progress,
-                error=values.get("error") if mapped_status == "failed" else None,
+                error=norm_err,
             )
         except Exception:
             logging.exception("Could not persist training job %s", job_id)

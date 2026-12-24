@@ -1,11 +1,13 @@
 """Opt-in SMTP delivery with a durable, independent SQLite outbox."""
 from __future__ import annotations
+import logging
 
 import base64
 import json
 import urllib.request
 import urllib.error
 import os
+import re
 import smtplib
 import sqlite3
 import ssl
@@ -124,7 +126,7 @@ def connect(home: Path):
         try:
             os.chmod(path, 0o600)
         except OSError:
-            pass
+            logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 127")
     try:
         with db:
             yield db
@@ -133,6 +135,8 @@ def connect(home: Path):
 
 
 def _resolve_result_image_zip(home: Path, result: dict[str, Any], project_id: str | None = None) -> Path | None:
+    from .filesystem import is_link_or_reparse_point
+    home_root = Path(home).expanduser()
     descriptor = result.get("image_detection_zip")
     if isinstance(descriptor, dict) and descriptor.get("storage_name"):
         storage_name = str(descriptor["storage_name"]).strip()
@@ -140,24 +144,34 @@ def _resolve_result_image_zip(home: Path, result: dict[str, Any], project_id: st
             proj = str(project_id or (result.get("image_zip_metadata") or {}).get("project_id") or "").strip()
             candidate_dirs: list[Path] = []
             if proj and Path(proj).name == proj:
-                candidate_dirs.append(home / "projects" / proj / "exports")
-            projects_root = home / "projects"
-            if projects_root.is_dir():
-                candidate_dirs.extend(p / "exports" for p in projects_root.iterdir() if p.is_dir())
+                candidate_dirs.append(home_root / "projects" / proj / "exports")
+            projects_root = home_root / "projects"
+            if projects_root.is_dir() and not is_link_or_reparse_point(projects_root):
+                candidate_dirs.extend(
+                    p / "exports" for p in projects_root.iterdir()
+                    if p.is_dir() and not is_link_or_reparse_point(p)
+                )
             for exports_dir in candidate_dirs:
-                if not exports_dir.is_dir():
+                if not exports_dir.is_dir() or is_link_or_reparse_point(exports_dir):
                     continue
                 try:
+                    reject_linked_path_components(home_root, exports_dir, label="Image-detection exports folder")
                     resolved = resolve_within_root(exports_dir, storage_name, label="Image-detection ZIP", must_exist=True)
                     if is_regular_nonsymlink_file(resolved) and resolved.suffix.lower() == ".zip":
                         return resolved
                 except Exception:
+                    logging.getLogger(__name__).debug("Skipped candidate image-detection ZIP path", exc_info=True)
                     continue
     raw_zip_path = result.get("image_zip_path")
     if raw_zip_path:
         cand = Path(str(raw_zip_path)).expanduser()
-        if is_regular_nonsymlink_file(cand) and cand.suffix.lower() == ".zip":
-            return cand
+        try:
+            reject_linked_path_components(home_root, cand, label="Image-detection ZIP")
+            jailed = resolve_within_root(home_root, cand, label="Image-detection ZIP", must_exist=True)
+            if is_regular_nonsymlink_file(jailed) and jailed.suffix.lower() == ".zip":
+                return jailed
+        except Exception:
+            logging.getLogger(__name__).debug("Rejected out-of-home image_zip_path in email_delivery", exc_info=True)
     return None
 
 
@@ -203,13 +217,18 @@ def _hydrate_compacted_email_assets(
         p_poly = p_geom.get("polygon") or row.get("polygon")
         if not isinstance(p_poly, list) or len(p_poly) < 3:
             continue
-        akey = _norm_asset_key(row.get("asset_path"))
-        by_asset.setdefault(akey, []).append({
+        ext_m = row.get("extra_measurement") if isinstance(row.get("extra_measurement"), dict) else {}
+        merged_row = {
             **row,
             "class_index": int(row.get("model_index", row.get("class_index", 0))),
             "polygon": p_poly,
             "excluded": False,
-        })
+        }
+        for t_key in ("t_min_c", "t_max_c", "t_mean_c", "t_ref_c", "delta_t_c", "thermal_CalibrationState"):
+            if merged_row.get(t_key) is None and ext_m.get(t_key) is not None:
+                merged_row[t_key] = ext_m[t_key]
+        akey = _norm_asset_key(row.get("asset_path"))
+        by_asset.setdefault(akey, []).append(merged_row)
     hydrated: list[dict[str, Any]] = []
     for asset in assets:
         acopy = dict(asset)
@@ -237,7 +256,12 @@ def enqueue(
     from .export import build_inference_geojson
     primary = [a for a in result.get("assets", []) if not a.get("detail_only")]
     assets = [a for a in primary if a.get("coordinate_space") == "georeferenced"]
-    limit = min(20, max(1, int(os.getenv("SOLARPV_EMAIL_MAX_MIB", "10")))) * 1024 * 1024
+    raw_mib = str(os.getenv("SOLARPV_EMAIL_MAX_MIB", "10") or "").strip()
+    try:
+        parsed_mib = int(raw_mib) if raw_mib else 10
+    except ValueError:
+        parsed_mib = 10
+    limit = min(20, max(1, parsed_mib)) * 1024 * 1024
     if assets and len(assets) == len(primary) and not result.get("error") and not any(a.get("error") or a.get("failed_tile_count") for a in primary):
         hydrated_assets = _hydrate_compacted_email_assets(assets, result=result, store=store, run_id=run_id)
         collection = build_inference_geojson(hydrated_assets)
@@ -379,7 +403,7 @@ def gmail_access_token(home: Path | None = None) -> str:
         headers={"Content-Type": "application/x-www-form-urlencoded"}, method="POST")
     with urllib.request.build_opener(NoRedirect()).open(request, timeout=20) as response:
         token = json.loads(response.read(65536)).get("access_token")
-    if not isinstance(token, str) or not token or any(c in token for c in "\r\n\x01"):
+    if not isinstance(token, str) or not token or any(c in token for c in "\r\n\x00\x01"):
         raise ValueError("Invalid Gmail access token")
     return token
 
@@ -390,6 +414,34 @@ def enqueue_failure(home: Path, job_id: str) -> str:
     with connect(home) as db:
         db.execute("INSERT OR IGNORE INTO deliveries(id,job_id,payload,state,next_at) VALUES(?,?,?,'queued',?)",
                    (key, job_id, b"", time.time()))
+    return key
+
+
+def enqueue_run_stopped(
+    home: Path,
+    job_id: str,
+    *,
+    kind: str = "training",
+    status: str = "stopped",
+    run_name: str = "",
+    message: str = "",
+) -> str:
+    """Queue a deduplicated plain-text email alert whenever a run stops (completed/failed/cancelled/interrupted)."""
+    safe_status = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(status or "stopped").strip().lower())[:32] or "stopped"
+    key = f"runstop-{job_id}-{safe_status}"
+    meta = {
+        "_run_stopped": True,
+        "kind": str(kind or "job").strip()[:48],
+        "status": str(status or "stopped").strip()[:48],
+        "run_name": str(run_name or "").strip()[:160],
+        "message": str(message or "").strip()[:600],
+    }
+    raw = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    with connect(home) as db:
+        db.execute(
+            "INSERT OR IGNORE INTO deliveries(id,job_id,payload,state,next_at) VALUES(?,?,?,'queued',?)",
+            (key, job_id, raw, time.time()),
+        )
     return key
 
 
@@ -435,8 +487,36 @@ def send(payload: bytes | None, job_id: str, key: str, *, home: Path | None = No
     bcc = [_clean_header_token(item.strip(), "bcc") for item in _local_cfg("SOLARPV_EMAIL_BCC").replace(";", ",").split(",") if item.strip()]
     safe_job_id = _clean_header_token(job_id, "job_id")
     safe_key = _clean_header_token(key, "delivery_id")
-    subject = "SolarPV inference failed" if payload == b"" else ("SolarPV detection result" if payload is not None else "SolarPV test email")
-    body = f"SolarPV job: {safe_job_id}. " + ("Inference failed. Inspect job status in SolarPV." if payload == b"" else "Automated detections require review.")
+    attachment_payload = payload
+    run_stop_meta = None
+    if isinstance(payload, (bytes, bytearray)) and bytes(payload).startswith(b'{"_run_stopped":'):
+        try:
+            parsed_meta = json.loads(bytes(payload).decode("utf-8"))
+            if isinstance(parsed_meta, dict) and parsed_meta.get("_run_stopped") is True:
+                run_stop_meta = parsed_meta
+                attachment_payload = None
+        except (ValueError, UnicodeDecodeError):
+            run_stop_meta = None
+    if run_stop_meta is not None:
+        rs_kind = _clean_header_token(str(run_stop_meta.get("kind") or "job").capitalize(), "kind")
+        rs_status = _clean_header_token(str(run_stop_meta.get("status") or "stopped"), "status")
+        rs_name = _clean_header_token(str(run_stop_meta.get("run_name") or ""), "run_name")
+        rs_msg = str(run_stop_meta.get("message") or "").strip()
+        suffix = f" — {rs_name}" if rs_name else ""
+        subject = f"HelioRise: {rs_kind} run stopped ({rs_status}){suffix}"
+        lines = [
+            f"Your HelioRise {rs_kind.lower()} run has stopped.",
+            f"Status: {rs_status}",
+            f"Job ID: {safe_job_id}",
+        ]
+        if rs_name:
+            lines.append(f"Run Name: {rs_name}")
+        if rs_msg:
+            lines.append(f"Detail: {rs_msg}")
+        body = "\n".join(lines)
+    else:
+        subject = "SolarPV inference failed" if payload == b"" else ("SolarPV detection result" if payload is not None else "SolarPV test email")
+        body = f"SolarPV job: {safe_job_id}. " + ("Inference failed. Inspect job status in SolarPV." if payload == b"" else "Automated detections require review.")
     if mode == "sendgrid":
         personal = {"to": [{"email": x} for x in to]}
         for field, addresses in (("cc", cc), ("bcc", bcc)):
@@ -444,10 +524,10 @@ def send(payload: bytes | None, job_id: str, key: str, *, home: Path | None = No
                 personal[field] = [{"email": x} for x in addresses]
         data = {"personalizations": [personal], "from": {"email": sender},
                 "subject": subject, "content": [{"type": "text/plain", "value": body}]}
-        if payload:
-            is_zip = payload[:4] == b"PK\x03\x04"
+        if attachment_payload:
+            is_zip = attachment_payload[:4] == b"PK\x03\x04"
             data["attachments"] = [{
-                "content": base64.b64encode(payload).decode("ascii"),
+                "content": base64.b64encode(attachment_payload).decode("ascii"),
                 "type": "application/zip" if is_zip else "application/geo+json",
                 "filename": "detections_images.zip" if is_zip else "detections.geojson",
             }]
@@ -483,10 +563,10 @@ def send(payload: bytes | None, job_id: str, key: str, *, home: Path | None = No
         msg["Cc"] = ", ".join(cc)
     msg["Message-ID"] = f"<{safe_key}@solarpv.local>"
     msg.set_content(body)
-    if payload:
-        is_zip = payload[:4] == b"PK\x03\x04"
+    if attachment_payload:
+        is_zip = attachment_payload[:4] == b"PK\x03\x04"
         msg.add_attachment(
-            payload,
+            attachment_payload,
             maintype="application",
             subtype="zip" if is_zip else "geo+json",
             filename="detections_images.zip" if is_zip else "detections.geojson",
@@ -514,7 +594,7 @@ def send(payload: bytes | None, job_id: str, key: str, *, home: Path | None = No
         try:
             smtp.close()
         except (OSError, smtplib.SMTPException):
-            pass
+            logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 517")
 
 
 def process_one(home: Path) -> None:

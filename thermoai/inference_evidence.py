@@ -1,5 +1,6 @@
 """Safe, compressed storage for source-image inference evidence kept outside SQLite job JSON."""
 from __future__ import annotations
+import logging
 
 import copy
 import gzip
@@ -79,7 +80,7 @@ def write_image_detection_evidence(
         try:
             temporary.unlink(missing_ok=True)
         except OSError:
-            pass
+            logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 82")
         raise
 
 

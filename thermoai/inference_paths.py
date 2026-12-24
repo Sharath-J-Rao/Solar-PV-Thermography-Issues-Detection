@@ -1,5 +1,6 @@
 """Safe input discovery helpers shared by API preflight and inference workers."""
 from __future__ import annotations
+import logging
 
 import json
 import os
@@ -12,7 +13,7 @@ from .filesystem import is_link_or_reparse_point, is_regular_nonsymlink_file, re
 
 SUPPORTED_RAW_IMAGE_SUFFIXES = {".tif", ".tiff", ".btf", ".jpg", ".jpeg", ".png", ".bmp", ".webp", ".fff", ".seq"}
 SUPPORTED_CALIBRATION_SIDECAR_SUFFIXES = {".csv", ".txt", ".xml", ".xmp", ".pos"}
-SUPPORTED_ORTHOMOSAIC_SUFFIXES = {".tif", ".tiff", ".btf"}
+SUPPORTED_ORTHOMOSAIC_SUFFIXES = {".tif", ".tiff", ".btf", ".mbtiles"}
 MAX_RAW_ARCHIVE_MEMBERS = 10000
 MAX_RAW_MEMBER_BYTES = 512 * 1024 * 1024
 MAX_ORTHO_MEMBER_BYTES = 32 * 1024 * 1024 * 1024
@@ -54,7 +55,7 @@ def extract_zip_raw_images_folder(zip_path_input: str | Path) -> Path:
             if old_stamp.get("size") == stamp_payload["size"] and old_stamp.get("mtime_ns") == stamp_payload["mtime_ns"]:
                 return extract_dir.resolve(strict=True)
         except Exception:
-            pass
+            logging.getLogger(__name__).debug("Non-fatal fallback at line 57", exc_info=True)
         shutil.rmtree(extract_dir, ignore_errors=True)
 
     extract_dir.mkdir(parents=True, exist_ok=True)
@@ -109,7 +110,7 @@ def extract_zip_raw_images_folder(zip_path_input: str | Path) -> Path:
             if not marker.exists() and not is_link_or_reparse_point(marker):
                 marker.write_bytes(b"SolarPV completed browser-folder upload v1\n")
     except OSError:
-        pass
+        logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 113")
     return extract_root
 
 
@@ -143,7 +144,7 @@ def resolve_orthomosaic_or_zip_path(asset_value: str | Path | None) -> Path:
             ):
                 return cached_tif.resolve(strict=True)
         except Exception:
-            pass
+            logging.getLogger(__name__).debug("Non-fatal fallback at line 146", exc_info=True)
         shutil.rmtree(extract_dir, ignore_errors=True)
 
     extract_dir.mkdir(parents=True, exist_ok=True)
@@ -187,7 +188,7 @@ def resolve_orthomosaic_or_zip_path(asset_value: str | Path | None) -> Path:
     except zipfile.BadZipFile as exc:
         raise ValueError(f"Invalid orthomosaic ZIP archive: {candidate.name}") from exc
     if not extracted_tiffs:
-        raise ValueError(f"The ZIP archive '{candidate.name}' does not contain a GeoTIFF (.tif / .tiff / .btf) file.")
+        raise ValueError(f"The ZIP archive '{candidate.name}' does not contain a supported orthomosaic (.tif / .tiff / .btf / .mbtiles) file.")
     extracted_tiffs.sort(key=lambda p: (-p.stat().st_size, p.name.casefold()))
     primary = extracted_tiffs[0].resolve(strict=True)
     try:
@@ -197,7 +198,7 @@ def resolve_orthomosaic_or_zip_path(asset_value: str | Path | None) -> Path:
             if not marker.exists() and not is_link_or_reparse_point(marker):
                 marker.write_bytes(b"SolarPV completed browser-folder upload v1\n")
     except OSError:
-        pass
+        logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 201")
     return primary
 
 

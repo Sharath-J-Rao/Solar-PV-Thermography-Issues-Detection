@@ -1,0 +1,9 @@
+{
+  "version": "2.9.68.10",
+  "checkpoint": "cp0128-full-project-maintenance",
+  "display_name": "HelioRise \u2014 Solar PV Thermography Workstation",
+  "package_scope": "CP0127 plus full authorized project file maintenance through MCP and browser, checkpoint selection, source/data edits, preserved originals, lineage safeguards, and worker reload guard. 31 targeted tests passed, local browser script syntax checked; live WS-14 GPU acceptance pending.",
+  "built_utc": "2026-12-24T19:01:11.840666+00:00",
+  "parent_archive": "HelioRise_v2.9.68.10_cp0127_Finalization_Fix.zip",
+  "parent_sha256": "4fa2150eefb7bc4cf1683c0ae0f27dd76705e055c6e1c46afec5343658cc3fc9"
+}

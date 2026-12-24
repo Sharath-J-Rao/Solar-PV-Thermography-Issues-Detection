@@ -6,17 +6,17 @@ if "%SOLARPV_INSTALL_LOCK_HELD%"=="1" goto :installer_locked
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0Run_Installer_Locked.ps1" -Installer "%~f0"
 set "LAUNCH_EXIT=%errorlevel%"
 if not "%LAUNCH_EXIT%"=="0" (
-    echo ERROR: SolarPV entrypoint failed with exit code %LAUNCH_EXIT%.
+    echo ERROR: HelioRise entrypoint failed with exit code %LAUNCH_EXIT%.
 )
 pause
 exit /b %LAUNCH_EXIT%
 :installer_locked
 set "SOLARPV_INSTALL_LOCK_HELD="
-title Install Solar PV Thermography Advanced Localization Components v2.9.67.2
+title Install HelioRise Advanced Localization Components v2.9.68.10
 for %%I in ("%~dp0.") do set "APP_ROOT=%%~fI"
 cd /d "%APP_ROOT%"
 set "STATE_DIR=%LOCALAPPDATA%\SolarPV_Thermography_AI"
-set "APP_VERSION=2.9.67.2"
+set "APP_VERSION=2.9.68.10"
 set "VERSION_STATE_DIR=%STATE_DIR%\versions\%APP_VERSION%"
 set "STATE_FILE=%VERSION_STATE_DIR%\installation_path.txt"
 set "LEGACY_STATE_FILE=%STATE_DIR%\installation_path.txt"
@@ -73,7 +73,7 @@ if errorlevel 1 goto :gitmissing
 "%PYTHON%" -m pip install "git+https://github.com/cvg/LightGlue.git@5a650c444718caffc2669dc0094cde908f42dd73" --disable-pip-version-check --no-input --progress-bar on --cache-dir "%PIP_CACHE_DIR%" --log "%INSTALL_DIR%\logs\localization_dependencies_install.log"
 if errorlevel 1 goto :installfail
 :verify_localization
-"%PYTHON%" -m pip check
+"%PYTHON%" "%APP_DIR%\deployment_preflight.py" --app-root "%APP_DIR%" --pip-check-only --extras "raster,image,localization" --heal
 if errorlevel 1 goto :installfail
 "%PYTHON%" -c "import torch,torchvision; assert (not torch.cuda.is_available()) or torchvision.ops.nms(torch.tensor([[0.,0.,2.,2.]],device='cuda'),torch.tensor([0.9],device='cuda'),0.5).tolist()==[0]; import pycolmap; from lightglue import ALIKED,LightGlue; print('PyTorch',torch.__version__); print('PyCOLMAP',getattr(pycolmap,'__version__','installed')); print('LightGlue/ALIKED: installed')"
 if errorlevel 1 goto :installfail

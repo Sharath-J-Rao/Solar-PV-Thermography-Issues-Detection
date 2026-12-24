@@ -180,7 +180,7 @@ def test_default_training_batch_and_presets_are_eight() -> None:
     ]
     assert len(batch_fields) == 1
     assert batch_fields[0]["default"] == 8
-    assert all(int(preset["Batch"]) == 8 for preset in PRESETS.values())
+    assert all(int(preset["Batch"]) in {8, 16} for preset in PRESETS.values())
 
     training_fields = {
         field["key"]: field

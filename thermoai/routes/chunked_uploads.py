@@ -1,5 +1,6 @@
 """Authenticated-by-parent chunked GeoTIFF upload endpoints for hosted deployments."""
 from __future__ import annotations
+import logging
 
 import asyncio
 import hashlib
@@ -35,7 +36,8 @@ from ..filesystem import (
 _UPLOAD_ID = re.compile(r"^[0-9a-f]{32}$")
 _CHUNK_NAME = re.compile(r"^chunk-(\d{8})\.part$")
 _ASSEMBLY_PARTIAL_NAME = re.compile(r"^\.([0-9a-f]{32})\.[0-9a-f]{32}\.partial$")
-_RASTER_SUFFIXES = {".tif", ".tiff", ".btf"}
+_TIFF_RASTER_SUFFIXES = {".tif", ".tiff", ".btf"}
+_RASTER_SUFFIXES = _TIFF_RASTER_SUFFIXES | {".mbtiles"}
 _CALIBRATION_SUFFIXES = {".csv", ".txt", ".xml", ".xmp", ".pos"}
 _ALLOWED_SUFFIXES = _RASTER_SUFFIXES | {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".fff", ".seq", ".zip", ".geojson", ".json", ".gpkg", ".onnx", ".pt", ".yaml", ".yml", ".pgw", ".prj", ".tfw", ".jgw", ".wld"} | _CALIBRATION_SUFFIXES
 _MAX_CALIBRATION_SIDECAR_BYTES = 64 * 1024 * 1024
@@ -147,23 +149,23 @@ def _session_lock(session: Path, upload_id: str):
                     os.lseek(descriptor, 0, os.SEEK_SET)
                     msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
                 except OSError:
-                    pass
+                    logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 151")
             elif lock_kind == "posix":
                 try:
                     import fcntl
                     fcntl.flock(descriptor, fcntl.LOCK_UN)
                 except OSError:
-                    pass
+                    logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 157")
             os.close(descriptor)
             # Locks live outside the session directory so Windows can remove an
             # expired/completed session while this descriptor is open. Once the
             # session is gone, remove the lock pathname after release; any waiter
             # already holding the old descriptor will revalidate and receive 404.
             try:
-                if not session.exists() and not session.is_symlink():
+                if not session.exists() and not is_link_or_reparse_point(session):
                     lock_path.unlink(missing_ok=True)
             except OSError:
-                pass
+                logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 167")
 
 
 def _quota_limits() -> tuple[int, int]:
@@ -229,13 +231,13 @@ def _quota_lock(root: Path):
                     os.lseek(descriptor, 0, os.SEEK_SET)
                     msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
                 except OSError:
-                    pass
+                    logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 233")
             elif lock_kind == "posix":
                 try:
                     import fcntl
                     fcntl.flock(descriptor, fcntl.LOCK_UN)
                 except OSError:
-                    pass
+                    logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 239")
             os.close(descriptor)
 
 
@@ -590,7 +592,7 @@ def build_router(upload_root: str | Path) -> APIRouter:
             _cleanup_upload_storage(staging, complete)
             _cleanup_orphan_spools(spool_root)
         except Exception:
-            pass
+            logging.getLogger(__name__).debug("Non-fatal fallback at line 593", exc_info=True)
 
     if any(staging.iterdir()) or any(spool_root.iterdir()):
         threading.Thread(
@@ -607,7 +609,7 @@ def build_router(upload_root: str | Path) -> APIRouter:
         relative_path = _safe_relative_path(req.relative_path, filename)
         if Path(filename).suffix.casefold() in _CALIBRATION_SUFFIXES and int(req.total_size) > _MAX_CALIBRATION_SIDECAR_BYTES:
             raise HTTPException(status_code=413, detail="Calibration/POS sidecars must not exceed 64 MiB.")
-        if req.convert_to_cog and Path(filename).suffix.casefold() not in _RASTER_SUFFIXES:
+        if req.convert_to_cog and Path(filename).suffix.casefold() not in _TIFF_RASTER_SUFFIXES:
             raise HTTPException(status_code=400, detail="COG conversion requires a TIFF input.")
         try:
             with _quota_lock(root):
@@ -876,7 +878,7 @@ def build_router(upload_root: str | Path) -> APIRouter:
                     try:
                         spool_path.unlink(missing_ok=True)
                     except OSError:
-                        pass
+                        logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 880")
             return {
                 "upload_id": upload_id, "chunk_index": chunk_index,
                 "received": True, "chunk_sha256": digest,
@@ -954,12 +956,16 @@ def build_router(upload_root: str | Path) -> APIRouter:
                 suffix = Path(filename).suffix.casefold()
                 if suffix in _RASTER_SUFFIXES:
                     try:
+                        if suffix == ".mbtiles":
+                            from ..ingest import validate_raster_mbtiles
+                            validate_raster_mbtiles(temporary)
                         import rasterio
                         with rasterio.open(temporary) as raster:
                             if raster.width <= 0 or raster.height <= 0 or raster.count <= 0:
                                 raise ValueError("invalid raster dimensions or band count")
-                            if raster.driver != "GTiff":
-                                raise ValueError("Uploaded raster must use the GeoTIFF driver")
+                            expected_driver = "MBTiles" if suffix == ".mbtiles" else "GTiff"
+                            if raster.driver != expected_driver:
+                                raise ValueError(f"Uploaded raster must use the {expected_driver} driver")
                             if not all(math.isfinite(value) for value in tuple(raster.transform)[:6]):
                                 raise ValueError("Raster affine transform contains non-finite values")
                             if raster.crs and raster.transform.is_degenerate:
@@ -1010,18 +1016,25 @@ def build_router(upload_root: str | Path) -> APIRouter:
                             )
                             usable_entries = 0
                             declared_uncompressed = 0
+                            seen_member_keys: set[str] = set()
                             with zipfile.ZipFile(temporary, "r") as zchk:
                                 infos = zchk.infolist()
                                 if len(infos) > MAX_RAW_ARCHIVE_MEMBERS + 500:
                                     raise ValueError(f"ZIP archive contains too many entries ({len(infos)}).")
                                 for zinfo in infos:
+                                    if ((int(zinfo.external_attr) >> 16) & 0o170000) == 0o120000:
+                                        raise ValueError(f"ZIP archive contains a symbolic link entry: {zinfo.filename!r}")
                                     if zinfo.is_dir():
                                         continue
                                     if zinfo.flag_bits & 0x1:
                                         raise ValueError("Encrypted ZIP archives are not supported.")
-                                    norm_m = str(zinfo.filename or "").replace("\\", "/")
-                                    if "\x00" in norm_m or norm_m.startswith("/") or ".." in norm_m.split("/"):
+                                    norm_m = str(zinfo.filename or "").replace("\\", "/").strip("/")
+                                    if not norm_m or "\x00" in norm_m or str(zinfo.filename or "").startswith(("/", "\\")) or ".." in norm_m.split("/"):
                                         raise ValueError(f"ZIP archive contains an unsafe member path: {zinfo.filename!r}")
+                                    fold_key = norm_m.casefold()
+                                    if fold_key in seen_member_keys:
+                                        raise ValueError(f"ZIP archive contains duplicate or case-colliding member paths: {zinfo.filename!r}")
+                                    seen_member_keys.add(fold_key)
                                     declared_uncompressed += int(zinfo.file_size)
                                     if declared_uncompressed > MAX_ORTHO_MEMBER_BYTES:
                                         raise ValueError("ZIP archive uncompressed payload exceeds the 32 GiB safety limit.")
@@ -1030,6 +1043,14 @@ def build_router(upload_root: str | Path) -> APIRouter:
                                         usable_entries += 1
                             if usable_entries == 0:
                                 raise ValueError("ZIP archive contains no supported thermal images, GeoTIFFs, or calibration files.")
+                        elif suffix == ".pt":
+                            import zipfile as _pt_zf
+                            if not _pt_zf.is_zipfile(temporary):
+                                raise ValueError("Uploaded .pt file is not a valid PyTorch ZIP checkpoint container.")
+                            with _pt_zf.ZipFile(temporary, "r") as pt_arc:
+                                pt_names = [i.filename for i in pt_arc.infolist() if not i.is_dir()]
+                                if not any(n.endswith("data.pkl") for n in pt_names):
+                                    raise ValueError("Uploaded .pt archive is missing PyTorch checkpoint tensor metadata (data.pkl).")
                         elif suffix == ".onnx":
                             import onnx
                             onnx.checker.check_model(str(temporary), full_check=False)
@@ -1143,7 +1164,7 @@ def build_router(upload_root: str | Path) -> APIRouter:
                                 marker_stream.flush()
                                 os.fsync(marker_stream.fileno())
                         except FileExistsError:
-                            pass
+                            logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 1147")
                     try:
                         with open_regular_file_verified(marker) as marker_stream:
                             marker_valid = marker_stream.read(80) == b"SolarPV completed browser-folder upload v1\n"

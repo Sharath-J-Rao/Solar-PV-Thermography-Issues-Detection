@@ -48,7 +48,14 @@ class DatasetJobService:
         """Enforce hosted confinement even for callers bypassing HTTP middleware."""
         if self.allowed_root is None:
             return
-        keys = ("source_root", "out_dir") if folder else ("tif_path", "geojson_path", "out_dir")
+        keys = (("source_root", "out_dir", "master_geojson_path") if payload.get("master_geojson_path") else ("source_root", "out_dir")) if folder else ("tif_path", "geojson_path", "out_dir")
+        for sel_p in (payload.get("selected_tif_paths") or ()) if folder else ():
+            if str(sel_p).strip():
+                raw_s = Path(str(sel_p)).expanduser()
+                if not raw_s.is_absolute():
+                    raise PathBoundaryError("Hosted Make Data selected_tif_paths must be absolute data-root paths.")
+                reject_linked_path_components(self.allowed_root, raw_s, label="selected_tif_paths")
+                resolve_within_root(self.allowed_root, raw_s, label="selected_tif_paths", must_exist=True)
         for key in keys:
             raw = Path(str(payload[key])).expanduser()
             if not raw.is_absolute():
@@ -172,6 +179,11 @@ class DatasetJobService:
                                   message="Validating Make Data inputs.",
                                   progress={**owner_metadata, "stage": "preparing", "percent": 0,
                                             "cancel_file": str(cancel_file)})
+            accel_active = (
+                self.store.get_latest_active_job_status("inference") is not None
+                or self.store.get_latest_active_job_status("training") is not None
+            )
+            parallel_worker_cap = max(1, min(4, (os.cpu_count() or 4) // 2)) if accel_active else None
             if folder:
                 request = MakeDatasetFolderRequest.model_validate(payload)
                 result = build_datasets_from_folder(
@@ -184,8 +196,12 @@ class DatasetJobService:
                     thermal_contrast_method=request.thermal_contrast_method,
                     thermal_contrast_tables_only=request.thermal_contrast_tables_only,
                     module_type=request.module_type,
+                    master_geojson_path=request.master_geojson_path,
+                    allow_folder_master_geojson=request.allow_folder_master_geojson,
                     create_grayscale_mirror=request.create_grayscale_mirror,
                     cancel_check=check_cancel, progress_callback=on_progress,
+                    max_workers=parallel_worker_cap,
+                    selected_tif_paths=request.selected_tif_paths,
                 )
             else:
                 request = MakeDatasetRequest.model_validate(payload)
@@ -208,14 +224,18 @@ class DatasetJobService:
                         Path(request.out_dir).expanduser() / "gray scale" / technology_folder
                         if request.create_grayscale_mirror else None),
                     cancel_check=check_cancel, progress_callback=on_progress,
+                    max_workers=parallel_worker_cap,
                 )
             # Report partial batches accurately; never treat failed/skipped pairs as complete.
             outcome = result.get("status", "completed")
             status = "completed" if outcome in {"completed", "partial"} else "failed"
-            if status == "completed":
+            # Local desktop sessions write dataset folders directly to the user's disk; skip
+            # redundant multi-minute post-build .zip compression (hosted clients use on-demand
+            # /api/v1/dataset/export-zip/start when downloading, or pre-package single-site hosted runs).
+            if status == "completed" and self.allowed_root is not None and result.get("dataset_dir"):
                 try:
                     from .dataset_package import create_dataset_package_zip
-                    ds_target_dir = Path(str(result.get("dataset_dir") or result.get("out_dir") or "")).expanduser()
+                    ds_target_dir = Path(str(result["dataset_dir"])).expanduser()
                     if ds_target_dir.is_dir() and not is_link_or_reparse_point(ds_target_dir):
                         exports_dir = self.app_home / "cache" / "dataset_exports"
                         exports_dir.mkdir(parents=True, exist_ok=True)
@@ -235,14 +255,18 @@ class DatasetJobService:
                                   message=message,
                                   progress={**owner_metadata, "stage": "finished", "percent": 100},
                                   result=result)
+            self._notify_run_stopped(job_id, status=status, payload=payload, message=message)
         except DatasetBuildCancelled:
-            self.store.update_job(job_id, status="cancelled", phase="cancelled",
-                                  message="Make Data cancelled; unfinished staging removed. Completed site datasets remain.")
+            cancel_msg = "Make Data cancelled; unfinished staging removed. Completed site datasets remain."
+            self.store.update_job(job_id, status="cancelled", phase="cancelled", message=cancel_msg)
+            self._notify_run_stopped(job_id, status="cancelled", payload=payload, message=cancel_msg)
         except Exception as exc:
             logging.getLogger(__name__).exception("Make Data job %s failed", job_id)
+            fail_msg = f"Make Data failed: {type(exc).__name__}: {exc}"
             self.store.update_job(job_id, status="failed", phase="failed",
                                   message="Make Data failed; inspect the job error.",
                                   error={"type": type(exc).__name__, "message": str(exc)})
+            self._notify_run_stopped(job_id, status="failed", payload=payload, message=fail_msg)
         finally:
             # This process must release only its own cancellation marker. The
             # surviving API worker may still be using the same shared directory.
@@ -255,6 +279,22 @@ class DatasetJobService:
                 if self._active_id == job_id:
                     self._active_id = None
                     self._worker = None
+
+    def _notify_run_stopped(self, job_id: str, *, status: str, payload: dict[str, Any], message: str) -> None:
+        try:
+            from . import email_delivery as _mail
+            if _mail.enabled(self.app_home) and _mail.configured(self.app_home):
+                target_label = Path(str(payload.get("out_dir") or payload.get("source_root") or payload.get("tif_path") or "dataset")).name
+                _mail.enqueue_run_stopped(
+                    self.app_home,
+                    job_id,
+                    kind="dataset",
+                    status=status,
+                    run_name=target_label,
+                    message=message,
+                )
+        except Exception:
+            logging.getLogger(__name__).debug("Make Data run-stopped email alert skipped", exc_info=True)
 
     def shutdown(self) -> None:
         """Stop at the next cooperative boundary; interrupted jobs are recovered on restart."""

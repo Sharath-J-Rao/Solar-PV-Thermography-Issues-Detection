@@ -52,9 +52,17 @@ def test_lightglue_aliked_is_used_after_sift_failure(monkeypatch):
 def test_pycolmap_is_last_fallback_and_cannot_bypass_quality_gate(monkeypatch):
     raw_points, ortho_points = _points()
     rgb = np.zeros((1200, 1600, 3), dtype=np.uint8)
-    monkeypatch.setattr(registration, "_sift_correspondences", lambda *a, **k: (
-        raw_points, ortho_points, {"matches": len(raw_points)}
-    ))
+    sift_calls = {"count": 0}
+
+    def _sift_primary_only(*_a, **_k):
+        sift_calls["count"] += 1
+        # Primary 0-deg SIFT returns candidate pairs (which fail initial geometry gate);
+        # subsequent CardinalRot 180/90/270-deg passes find no matches so fallback reaches PyCOLMAP.
+        if sift_calls["count"] == 1:
+            return raw_points, ortho_points, {"matches": len(raw_points)}
+        return np.empty((0, 2), np.float32), np.empty((0, 2), np.float32), {"reason": "no rotated SIFT match"}
+
+    monkeypatch.setattr(registration, "_sift_correspondences", _sift_primary_only)
     monkeypatch.setattr(registration, "_lightglue_correspondences", lambda *a, **k: (
         np.empty((0, 2), np.float32), np.empty((0, 2), np.float32), {"reason": "not installed"}
     ))
@@ -74,7 +82,15 @@ def test_pycolmap_is_last_fallback_and_cannot_bypass_quality_gate(monkeypatch):
     homography, metrics = registration._match_homography(rgb, rgb)
     assert homography is not None
     assert metrics["feature_engine"] == "PyCOLMAP two-view geometry"
+    assert metrics["fallback_chain"] == ["SIFT", "LightGlue/ALIKED", "CardinalRot", "PyCOLMAP"]
     assert metrics["pycolmap_inliers"] >= 14
+
+    # Also prove PyCOLMAP cannot bypass the shared homography quality gate when estimator rejects it.
+    sift_calls["count"] = 0
+    monkeypatch.setattr(registration, "_estimate_homography_from_pairs", lambda *a, **k: (None, {"reason": "gate rejected"}))
+    rejected_h, rejected_m = registration._match_homography(rgb, rgb)
+    assert rejected_h is None
+    assert "PyCOLMAP: gate rejected" in rejected_m["reason"]
 
 
 def test_no_crs_orthomosaic_is_not_accepted_as_geographic_anchor(tmp_path: Path):

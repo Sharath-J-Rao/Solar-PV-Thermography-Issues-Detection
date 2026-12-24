@@ -9,11 +9,9 @@ from PIL import Image
 
 
 def test_training_worker_loads_confirmed_positives_and_supervision_validates_negative_weights() -> None:
-    from thermoai import __version__
     from thermoai.config import canonical_class_entries
     from thermoai.supervision import SupervisionManifestError, validate_manifest_payload
 
-    assert __version__ == "2.9.67.2"
     root = Path(__file__).resolve().parents[1]
     tjr_src = (root / "thermoai/training_job_runner.py").read_text(encoding="utf-8")
     assert 'tp_root = app_home / "reviewed_confirmed_positives" / training_project["id"]' in tjr_src

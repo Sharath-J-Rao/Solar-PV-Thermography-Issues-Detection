@@ -6,17 +6,17 @@ if "%SOLARPV_INSTALL_LOCK_HELD%"=="1" goto :installer_locked
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0Run_Installer_Locked.ps1" -Installer "%~f0"
 set "LAUNCH_EXIT=%errorlevel%"
 if not "%LAUNCH_EXIT%"=="0" (
-    echo ERROR: SolarPV entrypoint failed with exit code %LAUNCH_EXIT%.
+    echo ERROR: HelioRise entrypoint failed with exit code %LAUNCH_EXIT%.
 )
 pause
 exit /b %LAUNCH_EXIT%
 :installer_locked
 set "SOLARPV_INSTALL_LOCK_HELD="
-title Install Solar PV Qwen3-VL LoRA Fine-Tuning Components v2.9.67.2
+title Install HelioRise Qwen3-VL LoRA Fine-Tuning Components v2.9.68.10
 for %%I in ("%~dp0.") do set "APP_ROOT=%%~fI"
 cd /d "%APP_ROOT%"
 set "STATE_DIR=%LOCALAPPDATA%\SolarPV_Thermography_AI"
-set "APP_VERSION=2.9.67.2"
+set "APP_VERSION=2.9.68.10"
 set "VERSION_STATE_DIR=%STATE_DIR%\versions\%APP_VERSION%"
 set "STATE_FILE=%VERSION_STATE_DIR%\installation_path.txt"
 set "LEGACY_STATE_FILE=%STATE_DIR%\installation_path.txt"
@@ -52,17 +52,27 @@ if not defined APP_DIR goto :pathfail
 if not exist "%APP_DIR%\pyproject.toml" goto :pathfail
 set "PYTHONPATH=%APP_DIR%"
 cd /d "%APP_DIR%"
-echo Installing Qwen3-VL LoRA Fine-Tuning components (LLaMA-Factory, qwen-vl-utils>=0.0.14, PEFT, Accelerate) into:
-echo %INSTALL_DIR%\venv
+set "VLM_VENV=%INSTALL_DIR%\venv_vlm_lora"
+set "VLM_PYTHON=%VLM_VENV%\Scripts\python.exe"
+if not exist "%VLM_PYTHON%" (
+    echo Creating isolated VLM LoRA environment so LLaMA-Factory/Gradio pins never downgrade HelioRise numpy/Pillow...
+    "%PYTHON%" -m venv "%VLM_VENV%"
+    if errorlevel 1 goto :installfail
+)
+echo Installing Qwen3-VL LoRA Fine-Tuning components (PyTorch, LLaMA-Factory, qwen-vl-utils>=0.0.14, PEFT, Accelerate) into:
+echo %VLM_VENV%
 echo Pip download cache:
 echo %PIP_CACHE_DIR%
-"%PYTHON%" -m pip install --upgrade --cache-dir "%PIP_CACHE_DIR%" "qwen-vl-utils>=0.0.14" peft accelerate llamafactory --log "%INSTALL_DIR%\logs\vlm_lora_dependencies_install.log"
+"%VLM_PYTHON%" "%APP_DIR%\install_torch.py" --log "%INSTALL_DIR%\logs\vlm_lora_dependencies_install.log"
 if errorlevel 1 goto :installfail
-"%PYTHON%" -c "import qwen_vl_utils, peft, accelerate; print('Qwen3-VL LoRA core libraries verified.')"
+"%VLM_PYTHON%" -m pip install --upgrade --cache-dir "%PIP_CACHE_DIR%" "qwen-vl-utils>=0.0.14" peft accelerate llamafactory --log "%INSTALL_DIR%\logs\vlm_lora_dependencies_install.log"
+if errorlevel 1 goto :installfail
+"%VLM_PYTHON%" -m pip install --upgrade --cache-dir "%PIP_CACHE_DIR%" bitsandbytes --log "%INSTALL_DIR%\logs\vlm_lora_dependencies_install.log" >nul 2>nul
+"%VLM_PYTHON%" -c "import qwen_vl_utils, peft, accelerate, llamafactory; print('Qwen3-VL LoRA isolated environment verified.')"
 if errorlevel 1 goto :installfail
 echo.
-echo Qwen3-VL LoRA Fine-Tuning components are installed in the permanent SolarPV venv.
-echo Optional high-speed Unsloth engine: "%PYTHON%" -m pip install --upgrade unsloth
+echo Qwen3-VL LoRA Fine-Tuning components are installed in the isolated HelioRise VLM environment (%VLM_VENV%).
+echo Optional high-speed Unsloth engine: "%VLM_PYTHON%" -m pip install --upgrade unsloth
 echo Log: %INSTALL_DIR%\logs\vlm_lora_dependencies_install.log
 exit /b 0
 :pathfail

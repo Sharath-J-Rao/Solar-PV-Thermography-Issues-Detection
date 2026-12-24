@@ -94,9 +94,11 @@ def test_locked_launcher_preserves_spaced_path_and_exit_code(tmp_path: Path, exi
         f'exit /b {exit_code}\n', encoding="ascii"
     )
     helper = Path(__file__).resolve().parents[1] / "Run_Installer_Locked.ps1"
+    isolated_env = {**os.environ, "SOLARPV_MUTEX_NAMESPACE": f"Local\\SolarPVTest_{os.getpid()}_{exit_code}"}
     result = subprocess.run(
         [powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
          "-File", str(helper), "-Installer", str(batch)],
+        env=isolated_env,
         capture_output=True, text=True, timeout=30, check=False,
     )
     assert result.returncode == exit_code, result.stdout + result.stderr

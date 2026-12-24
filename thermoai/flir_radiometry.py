@@ -17,6 +17,7 @@ Supports:
      - FLIR 16-bit TLinear 0.04 K (`DN * 0.04 - 273.15`), 0.01 K (`DN * 0.01 - 273.15`), and FFF-in-TIFF.
 """
 from __future__ import annotations
+import logging
 
 import io
 import json
@@ -209,7 +210,7 @@ def _decode_flir_raw_payload(
                 rough_sw = _spatial_roughness(arr_swapped)
                 return arr_swapped if rough_sw < rough_be else arr_be
         except Exception:
-            pass
+            logging.getLogger(__name__).debug("Non-fatal fallback at line 212", exc_info=True)
 
     # 2. Embedded TIFF (`II*\x00` or `MM\x00*`)
     for sig in (b"II*\x00", b"MM\x00*"):
@@ -223,7 +224,7 @@ def _decode_flir_raw_payload(
                 if arr_t.ndim == 2 and arr_t.size >= 16:
                     return arr_t.astype(np.uint16, copy=False)
             except Exception:
-                pass
+                logging.getLogger(__name__).debug("Non-fatal fallback at line 226", exc_info=True)
 
     # 3. Uncompressed 16-bit Raw Counts
     if width > 0 and height > 0:
@@ -452,7 +453,7 @@ def _extract_exif_or_xmp_planck_celsius(raw_bytes: bytes, raw_counts_override: n
                     if math.isfinite(fv):
                         return fv
                 except ValueError:
-                    pass
+                    logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 456")
         return None
 
     r1 = _find_tag_float(("PlanckR1", "R1"))
@@ -617,12 +618,19 @@ def _extract_flir_via_exiftool_cli(image_path: Path) -> np.ndarray | None:
     return None
 
 
+_MAX_FLIR_SINGLE_FRAME_BYTES = 256 * 1024 * 1024
+_MAX_FLIR_SEQ_BYTES = 512 * 1024 * 1024
+
+
 def extract_flir_celsius_from_file(image_path: str | Path) -> np.ndarray | None:
     """Universal FLIR R-JPEG / .fff / .seq extractor (native FFF -> ExifTool CLI -> optional flirpy)."""
     path = Path(image_path)
     if not path.is_file():
         return None
     try:
+        f_size = path.stat().st_size
+        if f_size <= 0 or f_size > _MAX_FLIR_SINGLE_FRAME_BYTES:
+            return None
         raw_bytes = path.read_bytes()
     except OSError:
         return None
@@ -647,11 +655,13 @@ def extract_flir_celsius_from_file(image_path: str | Path) -> np.ndarray | None:
         from flirpy.io.fff import Fff  # type: ignore
 
         fff_obj = Fff(raw_bytes)
-        rad = np.asarray(fff_obj.get_radiometric_image(dtype="float"), dtype=np.float32)
-        if rad.ndim == 2 and rad.size >= 16 and np.isfinite(rad).any():
-            return rad
+        rad = np.array(fff_obj.get_radiometric_image(dtype="float"), dtype=np.float32, copy=True)
+        if rad.ndim == 2 and rad.size >= 16:
+            rad[~np.isfinite(rad) | (rad <= -95.0) | (rad >= 800.0)] = np.nan
+            if int(np.count_nonzero(np.isfinite(rad))) >= 16:
+                return rad
     except Exception:
-        pass
+        logging.getLogger(__name__).debug("Non-fatal fallback at line 654", exc_info=True)
     return None
 
 
@@ -667,7 +677,7 @@ def _inspect_tiff_text_headers(path: Path) -> str:
                 fh.seek(max(0, size - 128 * 1024))
                 chunks.append(fh.read(128 * 1024).decode("latin-1", errors="ignore"))
     except OSError:
-        pass
+        logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 671")
     return "\n".join(chunks)
 
 
@@ -683,7 +693,7 @@ def extract_tiff_or_sentera_celsius(path: Path) -> np.ndarray | None:
             if fff_c is not None:
                 return fff_c
         except Exception:
-            pass
+            logging.getLogger(__name__).debug("Non-fatal fallback at line 686", exc_info=True)
 
     is_sentera = any(tok in header_low for tok in ("sentera", "6x thermal", "fieldagent", "centikelvin"))
     is_flir_tiff = any(tok in header_low for tok in ("flir", "boson", "tau", "vue pro", "duo pro", "hadron", "zenmuse xt", "tlinear", "researchir"))
@@ -836,7 +846,7 @@ def extract_tiff_or_sentera_celsius(path: Path) -> np.ndarray | None:
             if planck_tiff_c is not None:
                 return planck_tiff_c
         except Exception:
-            pass
+            logging.getLogger(__name__).debug("Non-fatal fallback at line 839", exc_info=True)
         et_tiff_c = _extract_flir_via_exiftool_cli(path)
         if et_tiff_c is not None:
             return et_tiff_c
@@ -888,16 +898,22 @@ def render_flir_raw_visual_uint8(image_path: str | Path) -> np.ndarray | None:
 
 def split_flir_seq_frames(seq_path: str | Path, output_dir: str | Path, *, max_frames: int = 500) -> list[Path]:
     """Split a multi-frame FLIR .seq recording into individual frame_NNNN.fff files when >1 FFF frame is present."""
+    from .filesystem import is_link_or_reparse_point
+
     src = Path(seq_path)
-    if not src.is_file():
+    if not src.is_file() or is_link_or_reparse_point(src):
         return []
     try:
+        seq_size = src.stat().st_size
+        if seq_size <= 0 or seq_size > _MAX_FLIR_SEQ_BYTES:
+            return []
         blob = src.read_bytes()
     except OSError:
         return []
+    cap_frames = max(1, min(int(max_frames), 5000))
     offsets: list[int] = []
     start = 0
-    while len(offsets) <= max_frames:
+    while len(offsets) <= cap_frames:
         idx = blob.find(b"FFF\x00", start)
         if idx < 0:
             break
@@ -911,14 +927,19 @@ def split_flir_seq_frames(seq_path: str | Path, output_dir: str | Path, *, max_f
     if len(offsets) <= 1:
         return [src]
     out_root = Path(output_dir)
+    if out_root.exists() and is_link_or_reparse_point(out_root):
+        raise ValueError("Refusing to write split FLIR .seq frames into a linked output directory.")
     out_root.mkdir(parents=True, exist_ok=True)
+    safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", src.stem).strip("._") or "flir"
     written_frames: list[Path] = []
-    for f_idx, off in enumerate(offsets[:max_frames]):
+    for f_idx, off in enumerate(offsets[:cap_frames]):
         end_off = offsets[f_idx + 1] if (f_idx + 1) < len(offsets) else len(blob)
         frame_bytes = blob[off:end_off]
         if len(frame_bytes) < 96:
             continue
-        frame_file = out_root / f"{src.stem}_frame_{f_idx:04d}.fff"
+        frame_file = out_root / f"{safe_stem}_frame_{f_idx:04d}.fff"
+        if is_link_or_reparse_point(frame_file):
+            continue
         if not frame_file.exists():
             frame_file.write_bytes(frame_bytes)
         written_frames.append(frame_file)

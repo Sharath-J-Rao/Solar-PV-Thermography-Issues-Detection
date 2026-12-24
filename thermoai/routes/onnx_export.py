@@ -68,6 +68,7 @@ def build_router(*, state: Any, store: Any, settings: Any, app_home: Path,
                  hosted_data_root: Path | None = None) -> APIRouter:
     """Reuse the application's existing locks and training state."""
     router = APIRouter()
+    exported_onnx_zips: set[Path] = set()
 
     @router.post("/api/v1/model/export-onnx")
     def export_model_onnx(request: ExportONNXRequest) -> dict[str, Any]:
@@ -117,7 +118,7 @@ def build_router(*, state: Any, store: Any, settings: Any, app_home: Path,
                 ))
             from ..config import load_class_map
             from ..settings import resolve_device
-            from ..yolo26_obb import YOLO26OBBAdapter, YOLO26OBBConfig, sha256_file
+            from ..yolo26_obb import YOLO26OBBAdapter, YOLO26OBBConfig, resolve_trained_classes_for_checkpoint, sha256_file
 
             saved = settings.get()
             training = saved.get("TRAINING", {})
@@ -140,6 +141,7 @@ def build_router(*, state: Any, store: Any, settings: Any, app_home: Path,
                     model_yaml_dir=app_home / "cache" / "model_yamls",
                 )
                 adapter.build_model(weights=staged_weights, strict_variant=False)
+                exported_trained_classes = resolve_trained_classes_for_checkpoint(source, getattr(adapter, "model", None))
                 release = adapter.export_onnx(output_path=target, opset=request.opset, dynamic=request.dynamic)
                 created_target = target.is_file()
             from ..config import DEFAULT_CLASSES_PATH
@@ -156,6 +158,7 @@ def build_router(*, state: Any, store: Any, settings: Any, app_home: Path,
                     variant=release.variant, taxonomy_profile=cmap.profile, class_map_sha256=cmap.hash,
                     metadata={"source_checkpoint": str(source), "opset": request.opset,
                               "dynamic": request.dynamic, "inference_enabled": True, "inference_backend": "onnxruntime-obb",
+                              "trained_classes": (list(exported_trained_classes) if exported_trained_classes else None),
                               "note": "ONNX Runtime OBB backend is enabled; validate output parity on representative site imagery before production rollout."},
                 )
             except Exception:
@@ -172,6 +175,7 @@ def build_router(*, state: Any, store: Any, settings: Any, app_home: Path,
                 "dynamic": bool(request.dynamic),
                 "task": "obb",
                 "class_count": len(class_map.model_by_index),
+                "trained_classes": (list(exported_trained_classes) if exported_trained_classes else None),
                 "input_size_hw": list(adapter.predict_imgsz),
                 "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 "class_map": [
@@ -196,6 +200,7 @@ def build_router(*, state: Any, store: Any, settings: Any, app_home: Path,
                     zf.write(metadata_path, metadata_path.name)
                 os.replace(tmp_ox_zip, zip_target)
                 zip_sha = sha256_file(zip_target)
+                exported_onnx_zips.add(zip_target.resolve())
             except Exception:
                 tmp_ox_zip.unlink(missing_ok=True)
             return {"status": "completed", "onnx_path": str(target),
@@ -225,7 +230,7 @@ def build_router(*, state: Any, store: Any, settings: Any, app_home: Path,
             state.onnx_export_lock.release()
 
 
-    @router.get("/api/v1/model/export-onnx-zip")
+    @router.get("/api/v1/model/export-onnx-zip", response_model=None)
     def download_exported_onnx_zip(zip_path: str):
         from fastapi.responses import FileResponse
         raw_z = Path(str(zip_path or "").strip()).expanduser()
@@ -238,6 +243,27 @@ def build_router(*, state: Any, store: Any, settings: Any, app_home: Path,
                 raw_z = resolve_within_root(data_root, raw_z, label="ONNX package ZIP", must_exist=True)
             except (PathBoundaryError, OSError, ValueError) as exc:
                 raise HTTPException(status_code=403, detail=str(exc)) from exc
+        else:
+            try:
+                resolved_desktop_z = raw_z.resolve(strict=False)
+            except OSError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+            in_app_home = False
+            try:
+                resolved_desktop_z.relative_to(app_home.resolve())
+                in_app_home = True
+            except ValueError:
+                in_app_home = False
+            in_configured_runs = False
+            try:
+                runs_cfg = str((settings.get() or {}).get("TRAINING", {}).get("RunsDir") or "").strip()
+                if runs_cfg:
+                    resolved_desktop_z.relative_to(Path(runs_cfg).expanduser().resolve())
+                    in_configured_runs = True
+            except (OSError, ValueError):
+                in_configured_runs = False
+            if not in_app_home and not in_configured_runs and resolved_desktop_z not in exported_onnx_zips:
+                raise HTTPException(status_code=403, detail="ONNX package ZIP path is outside allowed export locations.")
         if is_link_or_reparse_point(raw_z) or not is_regular_nonsymlink_file(raw_z) or raw_z.suffix.lower() != ".zip":
             raise HTTPException(status_code=404, detail="ONNX package ZIP not found.")
         return FileResponse(

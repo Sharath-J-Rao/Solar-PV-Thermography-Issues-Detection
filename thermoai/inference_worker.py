@@ -265,15 +265,51 @@ def execute_one_job(runtime: Any, job_id: str, dispatch_owner: str | None = None
             _cleanup_cancel_path(cancel_path)
 
 
-def _shutdown_runtime(runtime: Any) -> None:
-    """Release model/provider resources when the persistent process is exiting."""
+def _idle_unload_seconds() -> float:
+    """Return idle seconds after which cached detector weights are released from VRAM (0 disables)."""
+    raw = os.environ.get("SOLARPV_INFERENCE_IDLE_UNLOAD_SECONDS", "").strip()
+    if not raw:
+        return 180.0
+    try:
+        value = float(raw)
+    except ValueError:
+        logging.warning("Invalid SOLARPV_INFERENCE_IDLE_UNLOAD_SECONDS=%r; using default 180s", raw)
+        return 180.0
+    if not (value == value) or value <= 0:
+        return 0.0
+    return min(value, 86400.0)
+
+
+def _cache_has_loaded_adapter(runtime: Any) -> bool:
+    state = getattr(runtime, "state", None)
+    cache = getattr(state, "inference_adapter_cache", None)
+    if cache is None:
+        return False
+    snap = getattr(cache, "snapshot", None)
+    if callable(snap):
+        try:
+            info = snap()
+            return bool(isinstance(info, dict) and info.get("loaded"))
+        except Exception:
+            logging.debug("Could not inspect inference adapter cache snapshot", exc_info=True)
+            return True
+    if isinstance(cache, dict):
+        return bool(cache.get("adapter") is not None)
+    return True
+
+
+def _release_cached_models(runtime: Any, *, force_cleanup: bool = False) -> bool:
+    """Release cached detector adapters and reclaim GPU VRAM without stopping the worker process."""
+    was_loaded = _cache_has_loaded_adapter(runtime)
+    if not was_loaded and not force_cleanup:
+        return False
     state = getattr(runtime, "state", None)
     cache = getattr(state, "inference_adapter_cache", None)
     if cache is not None and callable(getattr(cache, "close", None)):
         try:
             cache.close()
         except Exception:
-            logging.warning("Inference adapter cache failed during shutdown", exc_info=True)
+            logging.warning("Inference adapter cache failed during release", exc_info=True)
     elif isinstance(cache, dict):
         # Backward-compatible shutdown for mocked/older runtime hosts.
         adapter = cache.get("adapter")
@@ -284,28 +320,66 @@ def _shutdown_runtime(runtime: Any) -> None:
                     try:
                         method()
                     except Exception:
-                        logging.warning("Inference adapter %s failed during shutdown", method_name, exc_info=True)
+                        logging.warning("Inference adapter %s failed during release", method_name, exc_info=True)
                     break
         cache.clear()
     try:
         import gc
         gc.collect()
     except Exception:
-        logging.debug("Garbage collection failed during inference worker shutdown", exc_info=True)
-    # CUDA is optional. Import only at shutdown so CPU/DirectML installations do
-    # not gain a hard PyTorch dependency from this cleanup path.
+        logging.debug("Garbage collection failed during inference worker release", exc_info=True)
+    # CUDA is optional. Import lazily so CPU/DirectML installations do not gain a hard PyTorch dependency.
     try:
         import torch
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
     except Exception:
         logging.debug("CUDA cache cleanup is unavailable", exc_info=True)
+    return was_loaded
+
+
+def _shutdown_runtime(runtime: Any) -> None:
+    """Release model/provider resources when the persistent process is exiting."""
+    _release_cached_models(runtime, force_cleanup=True)
 
 
 def serve(runtime: Any, input_stream=None) -> int:
-    """Process newline-delimited job ids serially using one long-lived runtime."""
+    """Process newline-delimited job ids serially using one long-lived runtime with hosted-safe idle VRAM release."""
     stream = input_stream if input_stream is not None else sys.stdin
-    logging.info("Persistent headless inference worker ready (pid=%s)", os.getpid())
+    idle_seconds = _idle_unload_seconds()
+    job_lock = threading.Lock()
+    job_active = False
+    idle_timer: threading.Timer | None = None
+
+    def _cancel_idle_timer() -> None:
+        nonlocal idle_timer
+        if idle_timer is not None:
+            idle_timer.cancel()
+            idle_timer = None
+
+    def _arm_idle_timer() -> None:
+        nonlocal idle_timer
+        _cancel_idle_timer()
+        if idle_seconds <= 0:
+            return
+
+        def _on_idle_timeout() -> None:
+            with job_lock:
+                if job_active:
+                    return
+                if _release_cached_models(runtime, force_cleanup=False):
+                    logging.info(
+                        "Idle local inference worker released cached model VRAM after %.0fs (worker stays ready).",
+                        idle_seconds,
+                    )
+
+        timer = threading.Timer(idle_seconds, _on_idle_timeout)
+        timer.daemon = True
+        timer.name = "inference-idle-vram-release"
+        idle_timer = timer
+        timer.start()
+
+    logging.info("Persistent headless inference worker ready (pid=%s, idle_unload=%gs)", os.getpid(), idle_seconds)
     try:
         for line in stream:
             command = line.strip()
@@ -313,15 +387,31 @@ def serve(runtime: Any, input_stream=None) -> int:
                 continue
             if command == "__stop__":
                 break
+            if command == "__unload__":
+                with job_lock:
+                    _cancel_idle_timer()
+                    if _release_cached_models(runtime, force_cleanup=False):
+                        logging.info("Persistent inference worker unloaded cached model VRAM on command.")
+                continue
             parts = command.split(None, 1)
             job_id, owner = parts[0], (parts[1] if len(parts) == 2 else None)
-            execute_one_job(runtime, job_id, dispatch_owner=owner)
+            with job_lock:
+                _cancel_idle_timer()
+                job_active = True
+            try:
+                execute_one_job(runtime, job_id, dispatch_owner=owner)
+            finally:
+                with job_lock:
+                    job_active = False
+                    _arm_idle_timer()
         logging.info("Persistent inference worker received EOF/stop; shutting down (pid=%s)", os.getpid())
         return 0
     except Exception:
         logging.exception("Persistent inference worker command stream failed")
         return 1
     finally:
+        with job_lock:
+            _cancel_idle_timer()
         _shutdown_runtime(runtime)
 
 
@@ -329,15 +419,18 @@ def poll_persisted_jobs(runtime: Any, *, poll_seconds: float = 1.0,
                         stop_event: threading.Event | None = None) -> int:
     """Run claimed inference jobs independently of the ASGI/desktop process.
 
-    The deployment must share one *local* SQLite/application-data volume with
-    the API. This is not a multi-host remote-queue implementation.
+    Keeps the container process and healthcheck heartbeat alive across idle windows,
+    releasing cached GPU VRAM automatically after SOLARPV_INFERENCE_IDLE_UNLOAD_SECONDS
+    and reloading the model on demand when the next queued job arrives.
     """
     if not 0.2 <= poll_seconds <= 60.0:
         raise ValueError("Inference worker polling interval must be between 0.2 and 60 seconds.")
     stop = stop_event if stop_event is not None else threading.Event()
     store = runtime.state.store
     owner = uuid.uuid4().hex
-    logging.info("Independent inference worker ready (pid=%s)", os.getpid())
+    idle_seconds = _idle_unload_seconds()
+    last_activity = time.monotonic()
+    logging.info("Independent inference worker ready (pid=%s, idle_unload=%gs)", os.getpid(), idle_seconds)
     try:
         while not stop.is_set():
             _write_heartbeat(runtime, mode="poll_queue", state="idle")
@@ -348,6 +441,12 @@ def poll_persisted_jobs(runtime: Any, *, poll_seconds: float = 1.0,
                 stop.wait(poll_seconds)
                 continue
             if job_id is None:
+                if idle_seconds > 0 and (time.monotonic() - last_activity) >= idle_seconds:
+                    if _release_cached_models(runtime, force_cleanup=False):
+                        logging.info(
+                            "Idle hosted inference worker released cached model VRAM after %.0fs (staying online & healthy).",
+                            idle_seconds,
+                        )
                 stop.wait(poll_seconds)
                 continue
             # Failures are persisted by execute_one_job; no automatic replay.
@@ -363,6 +462,7 @@ def poll_persisted_jobs(runtime: Any, *, poll_seconds: float = 1.0,
             finally:
                 finished.set()
                 ticker.join(timeout=5.0)
+                last_activity = time.monotonic()
         return 0
     finally:
         _clear_heartbeat(runtime)

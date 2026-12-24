@@ -5,6 +5,7 @@ job state transitions and the on-disk pause/cancellation protocol.
 """
 from __future__ import annotations
 
+import logging
 import os
 from datetime import datetime, timezone
 from pathlib import Path
@@ -151,11 +152,18 @@ class JobLifecycleService:
             raise JobLifecycleError(409, "This job kind does not support cancellation.")
         if item.get("status") not in {"queued", "running"}:
             raise JobLifecycleError(409, f"This job is already {item.get('status')}.")
-        if kind == "inference" and item.get("status") == "queued":
-            cancel_unclaimed = getattr(self.store, "cancel_queued_inference_job", None)
-            if callable(cancel_unclaimed) and cancel_unclaimed(safe_id):
+        if item.get("status") == "queued":
+            cancel_any = getattr(self.store, "cancel_queued_job", None)
+            cancel_inf = getattr(self.store, "cancel_queued_inference_job", None)
+            did_cancel = (
+                bool(cancel_any(safe_id))
+                if callable(cancel_any)
+                else (bool(cancel_inf(safe_id)) if (kind == "inference" and callable(cancel_inf)) else False)
+            )
+            if did_cancel:
+                label_k = "Training" if kind == "training" else ("Dataset build" if kind == "dataset" else "Inference")
                 return {"job_id": safe_id, "status": "cancelled",
-                        "message": "Inference cancelled before worker dispatch."}
+                        "message": f"{label_k} cancelled before worker dispatch."}
             # The job may have transitioned to running during the cancellation request.
             item = self.store.get_job_status(safe_id)
             if item is None or item.get("status") not in {"queued", "running"}:
@@ -206,13 +214,114 @@ class JobLifecycleService:
                         os.close(descriptor)
         except OSError as exc:
             raise JobLifecycleError(409, f"Could not safely create the cancellation signal: {exc}") from exc
+        # If cancelling a paused training job, clear the pause marker so nothing waits on resume.
+        if kind == "training":
+            pause_marker = worker_root / f"{safe_id}.pause"
+            try:
+                if pause_marker.exists() and is_regular_nonsymlink_file(pause_marker):
+                    pause_marker.unlink(missing_ok=True)
+            except OSError:
+                logging.getLogger(__name__).debug("Pause marker cleanup skipped during cancel", exc_info=True)
+            # HR-90-TRAINING-CANCEL-UNSTUCK: If the attached training worker PID is already dead/gone
+            # (orphaned job after crash/restart), finalize cancelled immediately instead of sticking in 'cancelling'.
+            raw_wpid = progress.get("worker_pid")
+            raw_wid = progress.get("worker_identity")
+            already_cancelling = (
+                str(item.get("phase") or "").strip().casefold() == "cancelling"
+                or bool(progress.get("cancel_requested"))
+            )
+
+            def _finalize_cancelled_now(final_msg: str, *, force_stopped: bool = False) -> dict[str, Any]:
+                progress.update({
+                    "cancel_file": str(cancel_path),
+                    "cancel_requested": True,
+                    "cancel_requested_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    **({"force_stopped": True} if force_stopped else {}),
+                })
+                self.store.update_job(
+                    safe_id,
+                    status="cancelled",
+                    phase="cancelled",
+                    message=final_msg,
+                    progress=progress,
+                    error=None,
+                )
+                try:
+                    if cancel_path.exists() and is_regular_nonsymlink_file(cancel_path):
+                        cancel_path.unlink(missing_ok=True)
+                except OSError:
+                    logging.getLogger(__name__).debug("Cancel marker cleanup skipped", exc_info=True)
+                return {"job_id": safe_id, "status": "cancelled", "message": final_msg}
+
+            if isinstance(raw_wpid, int) and raw_wpid > 0:
+                from .store import process_identity_for_pid
+                live_id = process_identity_for_pid(raw_wpid)
+                worker_dead = (
+                    (isinstance(raw_wid, str) and bool(raw_wid) and live_id != raw_wid)
+                    or live_id is None
+                )
+                if worker_dead:
+                    return _finalize_cancelled_now("Training worker was no longer running; job marked cancelled.")
+                if already_cancelling:
+                    # HR-111: Repeat cancel click ("Force Stop") immediately terminates the worker tree (using taskkill /F /T on Windows)!
+                    eff_wid = raw_wid if (isinstance(raw_wid, str) and raw_wid) else live_id
+                    try:
+                        from .process_tree import terminate_process_tree
+                        terminate_process_tree(
+                            raw_wpid, expected_identity=eff_wid, grace_seconds=0.25, kill_grace_seconds=1.0,
+                        )
+                    except Exception as _force_exc:
+                        logging.getLogger(__name__).warning("Force-stop process tree error for job %s: %s", safe_id, _force_exc)
+                    return _finalize_cancelled_now("Training worker was force-stopped cleanly.", force_stopped=True)
+                # First cancel click: arm a bounded 5s background fallback killer in case the worker is hung
+                # or retained across an API restart without its original supervisor thread.
+                import threading as _cancel_th
+                _eff_wid_bg = raw_wid if (isinstance(raw_wid, str) and raw_wid) else live_id
+
+                def _delayed_force_stop(
+                    _store=self.store, _jid=safe_id, _pid=raw_wpid, _wid=_eff_wid_bg, _cpath=cancel_path,
+                ) -> None:
+                    try:
+                        from .training_control import resolve_training_cancel_grace_seconds
+                        grace_wait = resolve_training_cancel_grace_seconds()
+                    except Exception:
+                        grace_wait = 5.0
+                    import time as _t_wait
+                    _t_wait.sleep(max(1.0, min(15.0, float(grace_wait))))
+                    try:
+                        cur = _store.get_job_status(_jid)
+                        if cur is None or cur.get("status") not in {"queued", "running"}:
+                            return
+                        if str(cur.get("phase") or "").strip().casefold() != "cancelling":
+                            return
+                        from .process_tree import terminate_process_tree
+                        terminate_process_tree(_pid, expected_identity=_wid, grace_seconds=0.5, kill_grace_seconds=1.0)
+                        cur_after = _store.get_job_status(_jid)
+                        if cur_after is not None and cur_after.get("status") in {"queued", "running"}:
+                            p_doc = dict(cur_after.get("progress") or {})
+                            p_doc["force_stopped"] = True
+                            _store.update_job(
+                                _jid, status="cancelled", phase="cancelled",
+                                message="Training worker did not exit within grace window and was force-stopped.",
+                                progress=p_doc, error=None,
+                            )
+                            if _cpath.exists() and is_regular_nonsymlink_file(_cpath):
+                                _cpath.unlink(missing_ok=True)
+                    except Exception:
+                        logging.getLogger(__name__).debug("Delayed cancel watchdog skipped for %s", _jid, exc_info=True)
+
+                _cancel_th.Thread(target=_delayed_force_stop, name=f"cancel-watchdog-{safe_id[:8]}", daemon=True).start()
+            elif already_cancelling:
+                # No worker_pid attached but user clicked Force Stop while stuck in cancelling -> unstick immediately!
+                return _finalize_cancelled_now("Stuck training job had no active worker PID and was cleared to cancelled.", force_stopped=True)
+
         progress.update({
             "cancel_file": str(cancel_path),
             "cancel_requested": True,
             "cancel_requested_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         })
         message = (
-            "Cancellation requested; waiting for a safe training batch/epoch boundary."
+            "Cancellation requested; stopping training at the current batch boundary."
             if kind == "training" else
             "Cancellation requested; waiting for a safe Make Data tile boundary."
             if kind == "dataset" else

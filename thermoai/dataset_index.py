@@ -28,7 +28,7 @@ from .filesystem import (
 
 MAX_INDEX_ENTRIES = 50_000
 MAX_SCAN_ERRORS = 100
-_RASTER_SUFFIXES = {".tif", ".tiff", ".btf", ".cog"}
+_RASTER_SUFFIXES = {".tif", ".tiff", ".btf", ".cog", ".mbtiles"}
 _IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 _VECTOR_SUFFIXES = {".geojson", ".gpkg", ".shp"}
 
@@ -325,16 +325,25 @@ class DatasetIndexService:
         root_key = os.path.normcase(str(resolved_root)).casefold()
         offset = max(0, int(offset))
         limit = min(200, max(1, int(limit)))
-        predicate = "root_path=?" + ("" if include_missing else " AND present=1")
         with closing(self.store.connect()) as connection:
-            count = int(connection.execute(
-                f"SELECT COUNT(*) FROM dataset_index_files WHERE {predicate}", (root_key,)
-            ).fetchone()[0])
-            rows = connection.execute(
-                "SELECT relative_path,kind,size_bytes,mtime_ns,metadata_json,metadata_status,metadata_error,present,first_seen,last_seen "
-                f"FROM dataset_index_files WHERE {predicate} ORDER BY relative_path LIMIT ? OFFSET ?",
-                (root_key, limit, offset),
-            ).fetchall()
+            if include_missing:
+                count = int(connection.execute(
+                    "SELECT COUNT(*) FROM dataset_index_files WHERE root_path=?", (root_key,)
+                ).fetchone()[0])
+                rows = connection.execute(
+                    "SELECT relative_path,kind,size_bytes,mtime_ns,metadata_json,metadata_status,metadata_error,present,first_seen,last_seen "
+                    "FROM dataset_index_files WHERE root_path=? ORDER BY relative_path LIMIT ? OFFSET ?",
+                    (root_key, limit, offset),
+                ).fetchall()
+            else:
+                count = int(connection.execute(
+                    "SELECT COUNT(*) FROM dataset_index_files WHERE root_path=? AND present=1", (root_key,)
+                ).fetchone()[0])
+                rows = connection.execute(
+                    "SELECT relative_path,kind,size_bytes,mtime_ns,metadata_json,metadata_status,metadata_error,present,first_seen,last_seen "
+                    "FROM dataset_index_files WHERE root_path=? AND present=1 ORDER BY relative_path LIMIT ? OFFSET ?",
+                    (root_key, limit, offset),
+                ).fetchall()
         return {"root": str(resolved_root), "offset": offset, "limit": limit, "total": count,
                 "items": [{**dict(row), "metadata": json.loads(row["metadata_json"] or "{}")}
                           for row in rows]}

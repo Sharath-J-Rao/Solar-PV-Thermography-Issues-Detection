@@ -1,7 +1,7 @@
 """Three-mode Solar PV thermal inference pipeline (WP-07)."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from enum import Enum
@@ -11,6 +11,7 @@ from typing import Any, Callable, Sequence
 import numpy as np
 import hashlib
 import logging
+import math
 import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -35,7 +36,7 @@ class InferenceError(RuntimeError):
 
 
 def registration_worker_count(image_count: int, requested: int | None = None) -> int:
-    """Return a safe bounded worker count (default 2, max 4) for raw-frame registration."""
+    """Return a safe bounded worker count (default 2, max 4) for parallel raw-frame registration."""
     count = max(0, int(image_count))
     if count <= 1:
         return count
@@ -87,12 +88,41 @@ def project_ortho_box_to_nearest_raw_frames(
             continue
         if not np.isfinite(raw_pts).all():
             continue
+        # HR-61-P1-MULTIVIEW-HULL: Reject unanchored relative reconstructions and validate projected boxes
+        # against the RANSAC inlier support_polygon so unsupported corner extrapolations are not selected.
+        if frame.get("absolute_anchor_verified") is False or frame.get("relative_reconstruction_only") is True:
+            continue
         rcx, rcy = float(raw_pts[:, 0].mean()), float(raw_pts[:, 1].mean())
-        inside = (0.0 <= rcx <= w) and (0.0 <= rcy <= h)
+        inside_bounds = (0.0 <= rcx <= w) and (0.0 <= rcy <= h)
+        inside_support = True
+        supp_raw = frame.get("support_polygon")
+        if inside_bounds and isinstance(supp_raw, (list, tuple)) and len(supp_raw) >= 3:
+            try:
+                from shapely.geometry import Point as _ShpPoint, Polygon as _ShpPolygon
+                supp_pts = [(float(p[0]), float(p[1])) for p in supp_raw if isinstance(p, (list, tuple)) and len(p) >= 2]
+                if len(supp_pts) >= 3:
+                    supp_poly = _ShpPolygon(supp_pts)
+                    if supp_poly.is_valid and not supp_poly.is_empty:
+                        raw_ext = max(
+                            max(p[0] for p in supp_pts) - min(p[0] for p in supp_pts),
+                            max(p[1] for p in supp_pts) - min(p[1] for p in supp_pts),
+                        )
+                        supp_zone = supp_poly.buffer(max(24.0, raw_ext * 0.12))
+                        cand_poly = _ShpPolygon([(float(x), float(y)) for x, y in raw_pts])
+                        if cand_poly.is_valid and cand_poly.area > 1e-3:
+                            supp_frac = float(cand_poly.intersection(supp_zone).area) / float(cand_poly.area)
+                            inside_support = supp_frac >= 0.35
+                        else:
+                            inside_support = bool(supp_zone.covers(_ShpPoint(rcx, rcy)))
+            except Exception:
+                inside_support = True
+        inside = bool(inside_bounds and inside_support)
         img_name = Path(img_path).name
         is_pref = 0 if (inside and img_name.casefold() in preferred) else 1
-        in_rank = 0 if inside else 1
-        dist = float(np.hypot(rcx - (w * 0.5), rcy - (h * 0.5)))
+        in_rank = 0 if inside else (1 if inside_bounds else 2)
+        reproj_err = frame.get("median_reprojection_error_px")
+        reproj_penalty = (float(reproj_err) * 18.0) if (reproj_err is not None and bool(np.isfinite(float(reproj_err)))) else 0.0
+        dist = float(np.hypot(rcx - (w * 0.5), rcy - (h * 0.5))) + reproj_penalty
         scored.append((
             is_pref,
             in_rank,
@@ -101,6 +131,7 @@ def project_ortho_box_to_nearest_raw_frames(
                 "image_name": img_name,
                 "image_path": img_path,
                 "inside_frame": inside,
+                "inside_support_hull": inside_support,
                 "marker_px": [round(rcx, 2), round(rcy, 2)],
                 "marker_norm": [round(rcx / w, 5), round(rcy / h, 5)],
                 "polygon_px": [[round(float(x), 2), round(float(y), 2)] for x, y in raw_pts],
@@ -108,7 +139,15 @@ def project_ortho_box_to_nearest_raw_frames(
             },
         ))
     scored.sort(key=lambda item: (item[0], item[1], item[2]))
-    chosen = tuple(item[3] for item in scored[:top_k])
+    # HR-79-OPT2-HULL-FALLBACK: Prefer inside-hull frames (in_rank==0) first; if none exist,
+    # fall back to in-bounds registered frames (in_rank==1) so edge-of-frame issues still get raw views.
+    has_supported_frame = any(item[1] == 0 for item in scored)
+    chosen_list: list[dict[str, Any]] = []
+    for _pref_r, rank_r, _dist_r, rec in scored[:top_k]:
+        if not has_supported_frame and rank_r == 1:
+            rec = {**rec, "inside_frame": True}
+        chosen_list.append(rec)
+    chosen = tuple(chosen_list)
     paths = tuple(str(m["image_path"]) for m in chosen)
     return paths, chosen
 
@@ -182,6 +221,8 @@ def _pixel_to_local_metres_matrix(
         a, b, c, d, e, f = (float(v) for v in coeffs)
         crs = CRS.from_user_input(crs_value)
         if crs.is_projected:
+            if len(crs.axis_info) < 2:
+                return None
             x_factor = float(crs.axis_info[0].unit_conversion_factor or 1.0)
             y_factor = float(crs.axis_info[1].unit_conversion_factor or x_factor)
             mat = np.array([[a * x_factor, b * x_factor], [d * y_factor, e * y_factor]], dtype=np.float64)
@@ -240,7 +281,7 @@ def _estimate_raw_image_gsd_m_per_px(
                         if raw_fl is None:
                             raw_fl = exif_ifd.get(37386)
                 except Exception:
-                    pass
+                    logging.getLogger(__name__).debug("Non-fatal fallback at line 243", exc_info=True)
                 if raw_35 is not None:
                     focal_35mm = float(raw_35)
                 if raw_fl is not None:
@@ -356,6 +397,7 @@ def filter_detections_by_module_dimensions(
             det_long_m = max(edge_lengths)
             det_short_m = min(edge_lengths)
         except Exception:
+            logging.getLogger(__name__).debug("Module-dimension geometry check skipped on unexpected shape error", exc_info=True)
             kept.append(det)
             continue
 
@@ -377,6 +419,45 @@ def filter_detections_for_module_type(detections: list[Any], class_map: Any,
     if not excluded_indices:
         return list(detections)
     return [item for item in detections if int(getattr(item, "class_index", -1)) not in excluded_indices]
+
+def resolve_allowed_output_classes(
+    selected: Any | None,
+    trained_class_set: frozenset[int] | None,
+    class_map: Any,
+    module_type: str,
+    *,
+    consolidate: bool = True,
+) -> tuple[frozenset[int] | None, tuple[int, ...] | None]:
+    """HR-88: Compute (allowed_raw_ids, allowed_output_classes) blocking untrained classes in both model and Pass-2."""
+    from .module_types import consolidate_class_index_for_technology
+
+    if selected is not None:
+        allowed: frozenset[int] | None = frozenset(int(c) for c in selected)
+        if trained_class_set is not None:
+            allowed = allowed & trained_class_set
+        if not allowed:
+            raise ValueError("No selected classes remain after filtering untrained outputs.")
+    else:
+        allowed = trained_class_set
+
+    if allowed is None:
+        return None, None
+
+    allowed_output = tuple(sorted({
+        consolidate_class_index_for_technology(int(c), module_type, consolidate=consolidate, class_map=class_map)
+        for c in allowed
+    } | set(allowed)))
+    return allowed, allowed_output
+
+
+def select_model_detections(detections, class_map, module_type, *, consolidate, allowed):
+    """Filter raw model IDs before an unrelated output can be renamed as a trained class."""
+    if allowed is not None:
+        detections = [d for d in detections if int(d.class_index) in allowed]
+    return consolidate_detections_for_module_type(
+        detections, class_map, module_type, consolidate=consolidate,
+    )
+
 
 def consolidate_detections_for_module_type(
     detections: list[Any],
@@ -588,7 +669,7 @@ class InferenceConfig:
     module_min_size_ratio: float = 0.60
     raw_batch_size: int = 8
     raw_workers: int = 4
-    tile_batch_size: int = 8
+    tile_batch_size: int = 24
     tile_reader_workers: int = 4
     tile_prefetch_batches: int = 4
     nodata_skip_fraction: float = 0.01
@@ -598,12 +679,17 @@ class InferenceConfig:
     thermal_contrast_method: str = "none"
     thermal_contrast_tables_only: bool = False
     force_grayscale: bool = False
+    grayscale_fallback: bool = True
     tile_raw_images: bool = True
     multi_view_verification: bool = False
     hybrid_missed_defect_pipeline: bool = False
     pass2_conf_floor: float = 0.12
     pass2_min_delta_t_c: float = 2.5
     reflectance_map_path: str | None = None
+    module_type: str = "other"
+    hybrid_in_memory_loader: bool = False
+    hybrid_max_ram_mb: int = 2048
+    allowed_output_classes: tuple[int, ...] | None = None
 
     def __post_init__(self) -> None:
         if self.tile_width < 64 or self.tile_height < 64:
@@ -614,12 +700,12 @@ class InferenceConfig:
             raise ValueError("Confidence threshold must be in [0, 1]")
         if not np.isfinite(self.iou_thresh) or not 0.0 <= self.iou_thresh <= 1.0:
             raise ValueError("IoU threshold must be in [0, 1]")
-        if isinstance(self.raw_batch_size, bool) or not isinstance(self.raw_batch_size, int) or not 1 <= self.raw_batch_size <= 32:
-            raise ValueError("Raw image batch size must be an integer in [1, 32]")
+        if isinstance(self.raw_batch_size, bool) or not isinstance(self.raw_batch_size, int) or not 1 <= self.raw_batch_size <= 64:
+            raise ValueError("Raw image batch size must be an integer in [1, 64]")
         if isinstance(self.raw_workers, bool) or not isinstance(self.raw_workers, int) or not 1 <= self.raw_workers <= 16:
             raise ValueError("Raw image loading workers must be an integer in [1, 16]")
-        if isinstance(self.tile_batch_size, bool) or not isinstance(self.tile_batch_size, int) or not 1 <= self.tile_batch_size <= 32:
-            raise ValueError("Orthomosaic tile batch size must be an integer in [1, 32]")
+        if isinstance(self.tile_batch_size, bool) or not isinstance(self.tile_batch_size, int) or not 1 <= self.tile_batch_size <= 64:
+            raise ValueError("Orthomosaic tile batch size must be an integer in [1, 64]")
         if isinstance(self.tile_reader_workers, bool) or not isinstance(self.tile_reader_workers, int) or not 1 <= self.tile_reader_workers <= 4:
             raise ValueError("Orthomosaic tile reader workers must be an integer in [1, 4]")
         if isinstance(self.tile_prefetch_batches, bool) or not isinstance(self.tile_prefetch_batches, int) or not 1 <= self.tile_prefetch_batches <= 4:
@@ -651,6 +737,12 @@ class InferenceConfig:
                         "height_m": float(h_m),
                     })
         object.__setattr__(self, "module_dimensions", tuple(norm_dims))
+        if self.allowed_output_classes is not None:
+            clean_allowed = tuple(sorted({
+                int(c) for c in self.allowed_output_classes
+                if not isinstance(c, bool) and isinstance(c, (int, float)) and int(c) >= 0
+            }))
+            object.__setattr__(self, "allowed_output_classes", clean_allowed)
 
 
 @dataclass(frozen=True)
@@ -811,6 +903,40 @@ def _cached_raster_display_profile(
                 ).astype(np.float32, copy=False)
                 valid = ~np.ma.getmaskarray(sample) & np.isfinite(values)
                 valid &= (ds.dataset_mask(out_shape=(sample_h, sample_w)) > 0)[None, :, :]
+                if ds.nodata is None and sample_h >= 16 and sample_w >= 16 and np.any(valid):
+                    b0 = values[0]
+                    v0 = valid[0]
+                    edge_mask = np.zeros((sample_h, sample_w), dtype=bool)
+                    edge_mask[0, :] = True
+                    edge_mask[-1, :] = True
+                    edge_mask[:, 0] = True
+                    edge_mask[:, -1] = True
+                    edge_vals = b0[edge_mask & v0]
+                    if edge_vals.size >= 16:
+                        u_vals, u_cnts = np.unique(edge_vals, return_counts=True)
+                        dom_idx = int(np.argmax(u_cnts))
+                        dom_val = float(u_vals[dom_idx])
+                        if u_cnts[dom_idx] >= 0.25 * edge_vals.size and (
+                            dom_val in {0.0, 65535.0, 32767.0, -32768.0, -9999.0, 9999.0, -10000.0}
+                            or abs(dom_val) >= 1.0e15
+                        ):
+                            same_all = np.all(np.isclose(values, dom_val, rtol=0.0, atol=1e-4), axis=0)
+                            seeds = np.argwhere(edge_mask & same_all)
+                            if seeds.size > 0:
+                                collar = np.zeros((sample_h, sample_w), dtype=bool)
+                                stack_pts = [tuple(int(x) for x in pt) for pt in seeds]
+                                for r_s, c_s in stack_pts:
+                                    collar[r_s, c_s] = True
+                                idx_q = 0
+                                while idx_q < len(stack_pts):
+                                    cr, cc = stack_pts[idx_q]
+                                    idx_q += 1
+                                    for nr, nc in ((cr - 1, cc), (cr + 1, cc), (cr, cc - 1), (cr, cc + 1)):
+                                        if 0 <= nr < sample_h and 0 <= nc < sample_w and not collar[nr, nc] and same_all[nr, nc]:
+                                            collar[nr, nc] = True
+                                            stack_pts.append((nr, nc))
+                                if np.count_nonzero(v0 & ~collar) >= max(16, int(0.02 * sample_h * sample_w)):
+                                    valid = valid & (~collar)[None, :, :]
                 if np.any(valid):
                     from .thermal_contrast import estimate_value_range
                     measured = estimate_value_range(values[valid], contrast_profile)
@@ -857,9 +983,185 @@ def get_raster_display_profile(asset: str | Path):
     )
 
 
+import threading
+
+_ACTIVE_ORTHO_RAM_CACHE_LOCK = threading.Lock()
+_ACTIVE_ORTHO_RAM_CACHE: dict[str, Any] = {
+    "key": None,
+    "rgb": None,
+    "valid_2d": None,
+}
+
+
+def _available_ram_bytes_safe() -> int | None:
+    """Return available physical/cgroup RAM across Windows (GlobalMemoryStatusEx), Linux, and macOS."""
+    try:
+        from .training_performance import available_host_memory_bytes
+        host_avail = available_host_memory_bytes()
+        if host_avail is not None and int(host_avail) > 0:
+            return int(host_avail)
+    except Exception:
+        logging.getLogger(__name__).debug("available_host_memory_bytes probe unavailable", exc_info=True)
+    try:
+        import psutil
+        avail = int(psutil.virtual_memory().available)
+        return avail if avail > 0 else None
+    except Exception:
+        logging.getLogger(__name__).debug("psutil available RAM probe unavailable", exc_info=True)
+    try:
+        if hasattr(os, "sysconf") and "SC_AVPHYS_PAGES" in os.sysconf_names and "SC_PAGE_SIZE" in os.sysconf_names:
+            avail = int(os.sysconf("SC_AVPHYS_PAGES")) * int(os.sysconf("SC_PAGE_SIZE"))
+            return avail if avail > 0 else None
+    except Exception:
+        logging.getLogger(__name__).debug("sysconf available RAM probe unavailable", exc_info=True)
+    return None
+
+
+def get_cached_in_memory_orthomosaic(asset: str | Path) -> tuple[np.ndarray, np.ndarray] | None:
+    """Return `(rgb_uint8_hwc, valid_2d_bool)` if `asset` matches the active in-memory orthomosaic cache."""
+    try:
+        p = Path(asset).expanduser().resolve(strict=True)
+        st = p.stat()
+        key = (str(p), int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return None
+    with _ACTIVE_ORTHO_RAM_CACHE_LOCK:
+        if _ACTIVE_ORTHO_RAM_CACHE.get("key") == key and _ACTIVE_ORTHO_RAM_CACHE.get("rgb") is not None:
+            return _ACTIVE_ORTHO_RAM_CACHE["rgb"], _ACTIVE_ORTHO_RAM_CACHE["valid_2d"]
+    return None
+
+
+def clear_cached_in_memory_orthomosaic() -> bool:
+    """Release any cached in-memory orthomosaic buffer and return True iff a buffer was freed."""
+    with _ACTIVE_ORTHO_RAM_CACHE_LOCK:
+        had_buffer = _ACTIVE_ORTHO_RAM_CACHE.get("rgb") is not None
+        _ACTIVE_ORTHO_RAM_CACHE["key"] = None
+        _ACTIVE_ORTHO_RAM_CACHE["rgb"] = None
+        _ACTIVE_ORTHO_RAM_CACHE["valid_2d"] = None
+    return had_buffer
+
+
+@contextmanager
+def _fast_gdal_env(rasterio_mod: Any, *, cache_mb: int = 128, num_threads: str = "2"):
+    """Suppress slow GDAL sibling-directory scans and keep GDAL threads safe inside ThreadPoolExecutors."""
+    env_cls = getattr(rasterio_mod, "Env", None)
+    if callable(env_cls):
+        with env_cls(GDAL_DISABLE_READDIR_ON_OPEN="TRUE", GDAL_CACHEMAX=int(cache_mb) * 1024 * 1024, GDAL_NUM_THREADS=str(num_threads)):
+            yield
+    else:
+        yield
+
+
+def _try_preload_orthomosaic_in_memory(
+    asset: Path,
+    info: Any,
+    *,
+    max_ram_mb: int = 2048,
+    max_avail_ram_fraction: float = 0.25,
+) -> tuple[np.ndarray, np.ndarray, str] | None:
+    """Single-read RAM loader for orthomosaics within the configured RAM budget; returns None to fall back to windowed reads."""
+    # HR-64-HYBRID-RAM-LOADER: Check existing 1-site RAM cache first so re-reads within the same site take 0 ms.
+    cached = get_cached_in_memory_orthomosaic(asset)
+    if cached is not None:
+        return cached[0], cached[1], "in_memory_cached"
+
+    if getattr(info, "kind", None) != "raster":
+        return None
+    w, h = int(getattr(info, "width", 0) or 0), int(getattr(info, "height", 0) or 0)
+    if w <= 0 or h <= 0:
+        return None
+
+    cap_bytes = max(128, int(max_ram_mb or 2048)) * 1024 * 1024
+    avail = _available_ram_bytes_safe()
+    # Bound peak temporary decode working set to <=20% of available host RAM so Windows never silently swaps to disk.
+    ram_budget = min(cap_bytes, int(avail * min(0.20, float(max_avail_ram_fraction)))) if avail is not None else cap_bytes
+
+    # Pre-check minimum peak footprint (data + mask + rgb copy >= 8 bytes/pixel even for 8-bit 3-band)
+    if (w * h * 8) > ram_budget:
+        return None
+
+    try:
+        import rasterio
+    except ImportError:
+        return None
+
+    try:
+        resolved_p = asset.expanduser().resolve(strict=True)
+        st = resolved_p.stat()
+        indexes, value_range, palette_values = get_raster_display_profile(resolved_p)
+        with _fast_gdal_env(rasterio, cache_mb=256, num_threads="ALL_CPUS"), rasterio.open(resolved_p) as ds:
+            if (ds.width, ds.height) != (w, h):
+                return None
+            itemsize = max(np.dtype(ds.dtypes[i - 1]).itemsize for i in indexes)
+            # Peak allocation: masked read data + mask + dataset_valid + scaling float32 (if >1 byte/band) + uint8 RGB
+            scale_extra = (len(indexes) * 4) if itemsize > 1 else 0
+            est_peak_bytes = w * h * (len(indexes) * itemsize * 2 + 6 + scale_extra)
+            if est_peak_bytes > ram_budget:
+                return None
+            dataset_valid = ds.dataset_mask() > 0
+            if palette_values is not None:
+                indexed = ds.read(1, masked=True)
+                values = np.asarray(indexed.data)
+                valid_2d = (~np.ma.getmaskarray(indexed)) & dataset_valid & _palette_index_valid_mask(values, len(palette_values))
+                rgb = raster_window_to_rgb(values, valid_2d, value_range, palette_values, channel_first=False)
+            else:
+                data = ds.read(indexes=list(indexes), masked=True)
+                valid_3d = (~np.ma.getmaskarray(data)) & dataset_valid[None, :, :]
+                values = _apply_raster_display_scaling(np.asarray(data.data), indexes, ds.scales, ds.offsets)
+                if not np.issubdtype(values.dtype, np.integer):
+                    valid_3d &= np.isfinite(values)
+                del data
+                rgb = _to_rgb_uint8(values, valid_3d, value_range=value_range, channel_first=True)
+                valid_2d = np.any(valid_3d, axis=0) if valid_3d.ndim == 3 else valid_3d
+                del values, valid_3d
+        with _ACTIVE_ORTHO_RAM_CACHE_LOCK:
+            _ACTIVE_ORTHO_RAM_CACHE["key"] = (str(resolved_p), int(st.st_mtime_ns), int(st.st_size))
+            _ACTIVE_ORTHO_RAM_CACHE["rgb"] = rgb
+            _ACTIVE_ORTHO_RAM_CACHE["valid_2d"] = valid_2d
+        return rgb, valid_2d, "in_memory"
+    except MemoryError:
+        clear_cached_in_memory_orthomosaic()
+        return None
+    except Exception:
+        logging.getLogger(__name__).debug("Hybrid in-memory preload skipped; using windowed Rasterio fallback", exc_info=True)
+        return None
+
+
 @contextmanager
 def _open_asset_window_reader(asset: Path, info, *, model_profile=None):
     """Open an asset once and serve all tile windows with a consistent display profile."""
+    # HR-64-HYBRID-RAM-LOADER: Serve sub-windows directly from the 1-site RAM cache whenever available!
+    if model_profile is None and getattr(info, "kind", None) == "raster":
+        cached_pair = get_cached_in_memory_orthomosaic(asset)
+        if cached_pair is not None:
+            c_rgb, c_valid_2d = cached_pair
+
+            def read_cached_window(x_off: int, y_off: int, width: int, height: int):
+                if isinstance(x_off, bool) or isinstance(y_off, bool) or isinstance(width, bool) or isinstance(height, bool):
+                    raise InferenceError("Window coordinates must be integers.")
+                x_off, y_off, width, height = int(x_off), int(y_off), int(width), int(height)
+                if width < 1 or height < 1:
+                    raise InferenceError("Window dimensions must be positive.")
+                img_h, img_w = int(c_rgb.shape[0]), int(c_rgb.shape[1])
+                ix0, iy0 = max(0, x_off), max(0, y_off)
+                ix1, iy1 = min(img_w, x_off + width), min(img_h, y_off + height)
+                if ix1 <= ix0 or iy1 <= iy0:
+                    raise InferenceError("Requested inference window is outside the raster bounds.")
+                if ix0 == x_off and iy0 == y_off and (ix1 - ix0) == width and (iy1 - iy0) == height:
+                    sub_rgb = c_rgb[iy0:iy1, ix0:ix1]
+                    sub_val = c_valid_2d[iy0:iy1, ix0:ix1]
+                else:
+                    # HR-89-EDGE-CROP-PADDING: Zero-pad edge overhang so edge crops never fail.
+                    sub_rgb = np.zeros((height, width, c_rgb.shape[2]), dtype=c_rgb.dtype)
+                    sub_val = np.zeros((height, width), dtype=bool)
+                    dx, dy = ix0 - x_off, iy0 - y_off
+                    sub_rgb[dy:dy + (iy1 - iy0), dx:dx + (ix1 - ix0)] = c_rgb[iy0:iy1, ix0:ix1]
+                    sub_val[dy:dy + (iy1 - iy0), dx:dx + (ix1 - ix0)] = c_valid_2d[iy0:iy1, ix0:ix1]
+                return np.moveaxis(sub_rgb, -1, 0), np.repeat(sub_val[None, :, :], 3, axis=0)
+
+            yield read_cached_window, None
+            return
+
     if info.kind == "raster":
         try:
             import rasterio
@@ -871,7 +1173,7 @@ def _open_asset_window_reader(asset: Path, info, *, model_profile=None):
         else:
             indexes, value_range = model_profile
             palette_values = None
-        with rasterio.open(asset) as ds:
+        with _fast_gdal_env(rasterio), rasterio.open(asset) as ds:
             if (ds.width, ds.height) != (info.width, info.height):
                 raise InferenceError("Raster dimensions changed after asset inspection.")
             if info.transform is not None and tuple(ds.transform)[:6] != tuple(info.transform):
@@ -885,20 +1187,35 @@ def _open_asset_window_reader(asset: Path, info, *, model_profile=None):
             ):
                 raise InferenceError("Raster does not contain the ONNX model's declared input bands.")
             def read_window(x_off: int, y_off: int, width: int, height: int):
-                x_off, y_off, width, height = _validated_window(x_off, y_off, width, height)
-                if x_off + width > ds.width or y_off + height > ds.height:
+                if isinstance(x_off, bool) or isinstance(y_off, bool) or isinstance(width, bool) or isinstance(height, bool):
+                    raise InferenceError("Window coordinates must be integers.")
+                x_off, y_off, width, height = int(x_off), int(y_off), int(width), int(height)
+                if width < 1 or height < 1:
+                    raise InferenceError("Window dimensions must be positive.")
+                ix0, iy0 = max(0, x_off), max(0, y_off)
+                ix1, iy1 = min(int(ds.width), x_off + width), min(int(ds.height), y_off + height)
+                if ix1 <= ix0 or iy1 <= iy0:
                     raise InferenceError("Requested inference window is outside the raster bounds.")
+                is_edge_pad = (ix0 != x_off or iy0 != y_off or (ix1 - ix0) != width or (iy1 - iy0) != height)
                 win = Window(x_off, y_off, width, height)
-                dataset_valid = ds.dataset_mask(window=win) > 0
+                if is_edge_pad:
+                    # HR-89-EDGE-CROP-PADDING: Boundless zero-padded rasterio read with strict in-bounds validity mask.
+                    in_mask = np.zeros((height, width), dtype=bool)
+                    dx, dy = ix0 - x_off, iy0 - y_off
+                    in_win = Window(ix0, iy0, ix1 - ix0, iy1 - iy0)
+                    in_mask[dy:dy + (iy1 - iy0), dx:dx + (ix1 - ix0)] = ds.dataset_mask(window=in_win) > 0
+                    dataset_valid = in_mask
+                else:
+                    dataset_valid = ds.dataset_mask(window=win) > 0
                 if palette_values is not None:
-                    indexed = ds.read(1, window=win, masked=True)
+                    indexed = ds.read(1, window=win, masked=True, boundless=is_edge_pad, fill_value=0)
                     values = np.asarray(indexed.data)
                     valid = (~np.ma.getmaskarray(indexed)) & dataset_valid
                     valid &= _palette_index_valid_mask(values, len(palette_values))
                     rgb = raster_window_to_rgb(values, valid, value_range, palette_values, channel_first=False)
                     rgb_chw = np.moveaxis(rgb, -1, 0)
                     return rgb_chw, np.repeat(valid[None, :, :], 3, axis=0)
-                data = ds.read(indexes=list(indexes), window=win, masked=True)
+                data = ds.read(indexes=list(indexes), window=win, masked=True, boundless=is_edge_pad, fill_value=0)
                 valid = ~np.ma.getmaskarray(data)
                 valid &= dataset_valid[None, :, :]
                 values = _apply_raster_display_scaling(
@@ -918,8 +1235,21 @@ def _open_asset_window_reader(asset: Path, info, *, model_profile=None):
         if gray_u8 is None:
             raise InferenceError(f"Could not decode FLIR raw frame {asset.name}")
         def read_flir_window(x_off: int, y_off: int, width: int, height: int):
-            crop = gray_u8[y_off:y_off + height, x_off:x_off + width].copy()
-            return crop, np.ones(crop.shape[:2], dtype=bool)
+            x_off, y_off, width, height = int(x_off), int(y_off), int(width), int(height)
+            fh, fw = int(gray_u8.shape[0]), int(gray_u8.shape[1])
+            ix0, iy0 = max(0, x_off), max(0, y_off)
+            ix1, iy1 = min(fw, x_off + width), min(fh, y_off + height)
+            if ix1 <= ix0 or iy1 <= iy0:
+                raise InferenceError("Requested inference window is outside the image bounds.")
+            if ix0 == x_off and iy0 == y_off and (ix1 - ix0) == width and (iy1 - iy0) == height:
+                crop = gray_u8[iy0:iy1, ix0:ix1].copy()
+                return crop, np.ones(crop.shape[:2], dtype=bool)
+            crop = np.zeros((height, width), dtype=gray_u8.dtype)
+            valid_f = np.zeros((height, width), dtype=bool)
+            dx, dy = ix0 - x_off, iy0 - y_off
+            crop[dy:dy + (iy1 - iy0), dx:dx + (ix1 - ix0)] = gray_u8[iy0:iy1, ix0:ix1]
+            valid_f[dy:dy + (iy1 - iy0), dx:dx + (ix1 - ix0)] = True
+            return crop, valid_f
         yield read_flir_window, None
         return
     try:
@@ -928,21 +1258,30 @@ def _open_asset_window_reader(asset: Path, info, *, model_profile=None):
         raise InferenceError("Pillow is required for standard-image inference") from exc
     with Image.open(asset) as source:
         def read_window(x_off: int, y_off: int, width: int, height: int):
+            x_off, y_off, width, height = int(x_off), int(y_off), int(width), int(height)
+            ix0, iy0 = max(0, x_off), max(0, y_off)
+            ix1, iy1 = min(int(source.width), x_off + width), min(int(source.height), y_off + height)
+            if width < 1 or height < 1 or ix1 <= ix0 or iy1 <= iy0:
+                raise InferenceError("Requested inference window is outside the image bounds.")
+            # PIL .crop() natively zero-pads outside image bounds; build exact in-bounds validity mask.
+            in_bounds = np.zeros((height, width), dtype=bool)
+            dx, dy = ix0 - x_off, iy0 - y_off
+            in_bounds[dy:dy + (iy1 - iy0), dx:dx + (ix1 - ix0)] = True
             crop = source.crop((x_off, y_off, x_off + width, y_off + height))
             if crop.mode in ("1", "L", "I", "I;16", "I;16B", "I;16L", "F"):
                 values = np.asarray(crop).copy()
-                return values, np.isfinite(values)
+                return values, np.isfinite(values) & in_bounds
             if crop.mode == "RGB":
                 rgb = np.asarray(crop).copy()
-                return rgb, np.ones(rgb.shape[:2], dtype=bool)
+                return rgb, in_bounds
             if crop.mode == "RGBA":
                 rgba = np.asarray(crop)
-                return rgba[:, :, :3].copy(), rgba[:, :, 3] > 0
+                return rgba[:, :, :3].copy(), (rgba[:, :, 3] > 0) & in_bounds
             if "A" in crop.getbands() or "transparency" in crop.info:
                 rgba = np.asarray(crop.convert("RGBA"))
-                return rgba[:, :, :3].copy(), rgba[:, :, 3] > 0
+                return rgba[:, :, :3].copy(), (rgba[:, :, 3] > 0) & in_bounds
             rgb = np.asarray(crop.convert("RGB"))
-            return rgb, np.ones(rgb.shape[:2], dtype=bool)
+            return rgb, in_bounds
 
         yield read_window, None
 
@@ -976,7 +1315,8 @@ def _to_rgb_uint8(
     else:
         raise InferenceError(f"Unsupported tile array shape: {a.shape}")
 
-    channel_valid = np.isfinite(a)
+    # HR-63-BATCH-PERF: Integer dtypes (e.g. uint8/uint16) cannot hold NaN/Inf; avoid full-tile boolean allocation.
+    channel_valid = np.ones(a.shape, dtype=bool) if np.issubdtype(a.dtype, np.integer) else np.isfinite(a)
     if valid_mask is not None:
         mask = np.asarray(valid_mask, dtype=bool)
         mask_channel_first = (
@@ -1253,6 +1593,9 @@ def _verify_standalone_raw_multiview(
     *,
     conf_thresh: float,
     minimum_frames: int = 3,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
+    cancel_check: Callable[[], None] | None = None,
+    max_workers: int = 6,
 ) -> tuple[list[AssetInferenceResult], dict[str, int]]:
     """Cross-check overlapping raw images in standalone image inference (Option 3).
 
@@ -1295,22 +1638,36 @@ def _verify_standalone_raw_multiview(
     if len(active_indices) < 2:
         return _enforce_threshold_fallback(results), stats
 
-    sift = cv2.SIFT_create(nfeatures=900)
-    feats: dict[int, tuple[Any, Any, float, float, int, int]] = {}
-    for idx in sorted(active_indices):
-        p = Path(results[idx].asset_path)
+    sorted_active = sorted(active_indices)
+    mv_workers = max(1, min(int(max_workers or 6), len(sorted_active), os.cpu_count() or 4))
+    if progress_cb is not None:
+        progress_cb({
+            "phase": "multiview_verification",
+            "asset_current": 0,
+            "asset_total": len(sorted_active),
+            "message": f"Option 3 multi-view verification: extracting SIFT features across {len(sorted_active)} overlapping frame(s) ({mv_workers} threads)…",
+        })
+
+    def _extract_sift_one(idx_val: int) -> tuple[int, tuple[Any, Any, float, float, int, int] | None]:
+        p = Path(results[idx_val].asset_path)
         if not p.is_file():
-            continue
+            return idx_val, None
         try:
             with Image.open(p) as im:
                 orig_w, orig_h = im.size
                 raw_arr = np.asarray(im)
             if raw_arr.ndim == 3:
-                raw_gray = raw_arr[:, :, :3].mean(axis=2)
+                raw_gray = (
+                    0.299 * raw_arr[:, :, 0].astype(np.float32)
+                    + 0.587 * raw_arr[:, :, 1].astype(np.float32)
+                    + 0.114 * raw_arr[:, :, 2].astype(np.float32)
+                )
             else:
                 raw_gray = raw_arr
             if raw_gray.dtype == np.uint8:
                 gray_full = raw_gray
+            elif raw_arr.ndim == 3 and raw_arr.dtype == np.uint8:
+                gray_full = np.clip(raw_gray, 0.0, 255.0).astype(np.uint8)
             else:
                 f_gray = raw_gray.astype(np.float32, copy=False)
                 fin = f_gray[np.isfinite(f_gray) & (f_gray > 0)] if raw_gray.dtype == np.uint16 else f_gray[np.isfinite(f_gray)]
@@ -1330,37 +1687,92 @@ def _verify_standalone_raw_multiview(
                 )
             else:
                 gray = gray_full
-            kps, desc = sift.detectAndDescriptor(gray, None) if hasattr(sift, "detectAndDescriptor") else sift.detectAndCompute(gray, None)
+            local_sift = cv2.SIFT_create(nfeatures=500)
+            kps, desc = (
+                local_sift.detectAndDescriptor(gray, None)
+                if hasattr(local_sift, "detectAndDescriptor")
+                else local_sift.detectAndCompute(gray, None)
+            )
             if desc is not None and len(kps) >= 12:
                 sx = float(orig_w) / float(gray.shape[1])
                 sy = float(orig_h) / float(gray.shape[0])
                 pts = np.float32([kp.pt for kp in kps])
-                feats[idx] = (pts, desc, sx, sy, orig_w, orig_h)
+                return idx_val, (pts, desc, sx, sy, orig_w, orig_h)
         except Exception:
-            continue
+            return idx_val, None
+        return idx_val, None
 
-    # Pairwise homographies H[(i, j)] mapping full-res pixels of frame i -> full-res pixels of frame j
+    feats: dict[int, tuple[Any, Any, float, float, int, int]] = {}
+    if mv_workers <= 1 or len(sorted_active) <= 2:
+        for idx_val in sorted_active:
+            if cancel_check is not None:
+                cancel_check()
+            k_i, f_val = _extract_sift_one(idx_val)
+            if f_val is not None:
+                feats[k_i] = f_val
+    else:
+        with ThreadPoolExecutor(max_workers=mv_workers, thread_name_prefix="opt3-mv-sift") as sift_pool:
+            for k_i, f_val in sift_pool.map(_extract_sift_one, sorted_active):
+                if cancel_check is not None:
+                    cancel_check()
+                if f_val is not None:
+                    feats[k_i] = f_val
+
+    pair_jobs: list[tuple[int, int]] = [
+        (i, j)
+        for i in sorted(feats)
+        for j in range(i + 1, min(n_imgs, i + 4))
+        if j in feats
+    ]
+
+    def _match_pair(pair_ij: tuple[int, int]) -> tuple[int, int, np.ndarray, np.ndarray] | None:
+        i, j = pair_ij
+        pts_i, desc_i, sxi, syi, wi, hi = feats[i]
+        pts_j, desc_j, sxj, syj, wj, hj = feats[j]
+        try:
+            local_bf = cv2.BFMatcher(cv2.NORM_L2)
+            knn = local_bf.knnMatch(desc_i, desc_j, k=2)
+            good = [m for m_pair in knn if len(m_pair) == 2 for m, n in [m_pair] if m.distance < 0.76 * n.distance]
+            if len(good) < 12:
+                return None
+            src_pts = np.float32([[pts_i[m.queryIdx][0] * sxi, pts_i[m.queryIdx][1] * syi] for m in good])
+            dst_pts = np.float32([[pts_j[m.trainIdx][0] * sxj, pts_j[m.trainIdx][1] * syj] for m in good])
+            H_ij, mask = cv2.findHomography(src_pts, dst_pts, cv2.RANSAC, 12.0)
+            if H_ij is None or mask is None or int(mask.sum()) < 10 or not np.isfinite(H_ij).all():
+                return None
+            det_hij = float(np.linalg.det(H_ij))
+            if not math.isfinite(det_hij) or det_hij <= 1e-10:
+                return None
+            corners_i = np.float32([[[0.0, 0.0]], [[float(max(1, wi - 1)), 0.0]], [[float(max(1, wi - 1)), float(max(1, hi - 1))]], [[0.0, float(max(1, hi - 1))]]])
+            proj_j = cv2.perspectiveTransform(corners_i, H_ij).reshape(4, 2)
+            if not np.isfinite(proj_j).all() or not cv2.isContourConvex(proj_j.astype(np.float32)):
+                return None
+            H_ji = np.linalg.inv(H_ij)
+            if not np.isfinite(H_ji).all():
+                return None
+            return (i, j, H_ij, H_ji)
+        except Exception:
+            return None
+
     homographies: dict[tuple[int, int], np.ndarray] = {}
-    bf = cv2.BFMatcher(cv2.NORM_L2)
-    for i in sorted(feats):
-        pts_i, desc_i, sxi, syi, _, _ = feats[i]
-        for j in range(i + 1, min(n_imgs, i + 4)):
-            if j not in feats:
-                continue
-            pts_j, desc_j, sxj, syj, _, _ = feats[j]
-            try:
-                knn = bf.knnMatch(desc_i, desc_j, k=2)
-                good = [m for m_pair in knn if len(m_pair) == 2 for m, n in [m_pair] if m.distance < 0.76 * n.distance]
-                if len(good) < 12:
-                    continue
-                src = np.float32([[pts_i[m.queryIdx][0] * sxi, pts_i[m.queryIdx][1] * syi] for m in good])
-                dst = np.float32([[pts_j[m.trainIdx][0] * sxj, pts_j[m.trainIdx][1] * syj] for m in good])
-                H_ij, mask = cv2.findHomography(src, dst, cv2.RANSAC, 12.0)
-                if H_ij is not None and mask is not None and int(mask.sum()) >= 10 and abs(float(np.linalg.det(H_ij))) > 1e-10:
-                    homographies[(i, j)] = H_ij
-                    homographies[(j, i)] = np.linalg.inv(H_ij)
-            except Exception:
-                continue
+    if pair_jobs:
+        if mv_workers <= 1 or len(pair_jobs) <= 3:
+            matched_pairs = [_match_pair(p_ij) for p_ij in pair_jobs]
+        else:
+            with ThreadPoolExecutor(max_workers=mv_workers, thread_name_prefix="opt3-mv-match") as match_pool:
+                matched_pairs = list(match_pool.map(_match_pair, pair_jobs))
+        for mp in matched_pairs:
+            if mp is not None:
+                i, j, H_ij, H_ji = mp
+                homographies[(i, j)] = H_ij
+                homographies[(j, i)] = H_ji
+    if progress_cb is not None:
+        progress_cb({
+            "phase": "multiview_verification",
+            "asset_current": len(sorted_active),
+            "asset_total": len(sorted_active),
+            "message": f"Option 3 multi-view verification: matched {len(homographies) // 2} overlapping frame pair(s); reconciling consensus…",
+        })
 
     if not homographies:
         # No overlap homographies found (e.g., non-overlapping handheld photos): keep standard >= conf_thresh
@@ -1472,7 +1884,7 @@ def _verify_standalone_raw_multiview(
                 if len(tm_list) == len(combined):
                     combined = tuple(replace(d, **tm) if tm else d for d, tm in zip(combined, tm_list))
             except Exception:
-                pass
+                logging.getLogger(__name__).debug("Non-fatal fallback at line 1510", exc_info=True)
         final_results.append(
             replace(
                 res,
@@ -1483,22 +1895,41 @@ def _verify_standalone_raw_multiview(
     return final_results, stats
 
 
+def _is_color_rgb_uint8(arr: np.ndarray) -> bool:
+    """Return True when arr is a uint8 HxWx3+ image whose R/G/B channels are not already grayscale (fast strided pre-check)."""
+    if not isinstance(arr, np.ndarray) or arr.dtype != np.uint8 or arr.ndim != 3 or arr.shape[2] < 3:
+        return False
+    h, w = arr.shape[0], arr.shape[1]
+    if h >= 32 and w >= 32:
+        sample = arr[::32, ::32, :3]
+        if not (np.array_equal(sample[:, :, 0], sample[:, :, 1]) and np.array_equal(sample[:, :, 1], sample[:, :, 2])):
+            return True
+    return not (np.array_equal(arr[:, :, 0], arr[:, :, 1]) and np.array_equal(arr[:, :, 1], arr[:, :, 2]))
+
+
 def _convert_rgb_to_grayscale_3ch(rgb: np.ndarray) -> np.ndarray:
     """Convert an HxWx3 uint8 RGB/palette image to 3-channel luminance grayscale [Y, Y, Y] for grayscale-trained OBB models."""
-    if not isinstance(rgb, np.ndarray) or rgb.dtype != np.uint8 or rgb.ndim != 3 or rgb.shape[2] < 3:
+    if not isinstance(rgb, np.ndarray) or rgb.dtype != np.uint8:
         return rgb
-    if np.array_equal(rgb[:, :, 0], rgb[:, :, 1]) and np.array_equal(rgb[:, :, 1], rgb[:, :, 2]):
+    if rgb.ndim == 2:
+        return np.stack([rgb, rgb, rgb], axis=-1)
+    if rgb.ndim == 3 and rgb.shape[2] == 1:
+        g = rgb[:, :, 0]
+        return np.stack([g, g, g], axis=-1)
+    if rgb.ndim != 3 or rgb.shape[2] < 3:
         return rgb
+    if not _is_color_rgb_uint8(rgb):
+        return rgb[:, :, :3]
     luma = np.clip(
         np.round(
             0.299 * rgb[:, :, 0].astype(np.float32)
             + 0.587 * rgb[:, :, 1].astype(np.float32)
             + 0.114 * rgb[:, :, 2].astype(np.float32)
         ),
-        0.0,
-        255.0,
+        0,
+        255,
     ).astype(np.uint8)
-    return np.repeat(luma[:, :, None], 3, axis=2)
+    return np.stack([luma, luma, luma], axis=-1)
 
 
 class InferencePipeline:
@@ -1522,7 +1953,39 @@ class InferencePipeline:
         self.cancel_check = cancel_check
         self._adaptive_raw_batch_size = self.config.raw_batch_size
         self._adaptive_tile_batch_size = self.config.tile_batch_size
+        self._paletted_hits_seen = 0
         self.multiband_profile = multiband_profile
+        # HR-66-PERSISTENT-POST-POOL: Benchmark-tuned persistent bounded pool reused across all batches
+        # (2 workers avoids OpenCV thread oversubscription; override with SOLARPV_POSTPROCESS_WORKERS).
+        env_pw = str(os.environ.get("SOLARPV_POSTPROCESS_WORKERS", "") or "").strip()
+        try:
+            configured_pw = int(env_pw) if env_pw else 2
+        except ValueError:
+            configured_pw = 2
+        self._postprocess_worker_count = max(1, min(4, configured_pw, os.cpu_count() or 2))
+        self._postprocess_pool: Any = None
+        self._postprocess_pool_lock = threading.Lock()
+
+    def _get_postprocess_pool(self):
+        with self._postprocess_pool_lock:
+            if self._postprocess_pool is None:
+                from concurrent.futures import ThreadPoolExecutor
+                self._postprocess_pool = ThreadPoolExecutor(
+                    max_workers=self._postprocess_worker_count,
+                    thread_name_prefix="heliorise-post-worker",
+                )
+            return self._postprocess_pool
+
+    def close(self) -> None:
+        """Shut down the persistent bounded post-processing worker pool cleanly."""
+        with self._postprocess_pool_lock:
+            pool = self._postprocess_pool
+            self._postprocess_pool = None
+        if pool is not None:
+            try:
+                pool.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                logging.getLogger(__name__).debug("Post-process pool shutdown warning", exc_info=True)
 
     def _check_cancelled(self) -> None:
         if self.cancel_check is not None and self.cancel_check():
@@ -1537,6 +2000,90 @@ class InferencePipeline:
                 # UI/progress reporting must never interrupt image inference, but
                 # the lost update must remain visible in the application log.
                 logging.warning("Inference progress callback failed; continuing image processing.", exc_info=True)
+
+    def _run_grayscale_fallback_for_batch(
+        self,
+        images: list[np.ndarray],
+        results: list[tuple[list[OBBDetection] | None, str | None]],
+        *,
+        raw_floor: float | None = None,
+    ) -> list[tuple[list[OBBDetection] | None, str | None]]:
+        """HR-89-GRAYSCALE-VALIDATION-AND-FALLBACK-PARITY:
+        When paletted/color detection returns 0 detections on a color image (and force_grayscale is OFF),
+        automatically run a batched 3-channel luminance grayscale fallback pass so grayscale-trained
+        detectors still fire reliably even when paletted detection fails to trigger.
+        """
+        if (
+            not self.config.grayscale_fallback
+            or self.config.force_grayscale
+            or self.multiband_profile is not None
+            or self._paletted_hits_seen > 0
+            or not images
+            or len(images) != len(results)
+        ):
+            return results
+        # HR-97: Scan for any paletted detection BEFORE allocating/converting grayscale arrays so hit batches cost 0 allocations.
+        for img_i, (dets_i, err_i) in zip(images, results):
+            if err_i is None and dets_i and len(dets_i) > 0 and _is_color_rgb_uint8(img_i):
+                self._paletted_hits_seen += len(dets_i)
+        if self._paletted_hits_seen > 0:
+            return results
+        cand_indices: list[int] = []
+        gray_imgs: list[np.ndarray] = []
+        for idx_i, (img_i, (dets_i, err_i)) in enumerate(zip(images, results)):
+            if err_i is None and dets_i is not None and len(dets_i) == 0 and _is_color_rgb_uint8(img_i):
+                cand_indices.append(idx_i)
+                gray_imgs.append(_convert_rgb_to_grayscale_3ch(img_i))
+        if not cand_indices:
+            return results
+        self._check_cancelled()
+        fb_preds: list[list[OBBDetection]] = []
+        try:
+            if (
+                raw_floor is not None
+                and self.raw_batch_detector_fn is not None
+                and raw_floor < self.config.conf_thresh
+            ):
+                raw_fb = self.raw_batch_detector_fn(gray_imgs, raw_floor)
+                if isinstance(raw_fb, list) and len(raw_fb) == len(gray_imgs):
+                    fb_preds = [
+                        split_or_trim_multi_module_boxes(list(p), g_img) if p else []
+                        for p, g_img in zip(raw_fb, gray_imgs)
+                    ]
+            elif self.batch_detector_fn is not None and len(gray_imgs) > 1:
+                raw_fb = self.batch_detector_fn(gray_imgs)
+                if isinstance(raw_fb, list) and len(raw_fb) == len(gray_imgs):
+                    fb_preds = [
+                        split_or_trim_multi_module_boxes(list(p), g_img) if p else []
+                        for p, g_img in zip(raw_fb, gray_imgs)
+                    ]
+            else:
+                for g_img in gray_imgs:
+                    self._check_cancelled()
+                    p_single = self.detector_fn(g_img)
+                    fb_preds.append(split_or_trim_multi_module_boxes(list(p_single), g_img) if p_single else [])
+        except InferenceCancelled:
+            raise
+        except Exception as fb_exc:
+            if self._is_fatal_provider_error(fb_exc):
+                raise InferenceError(f"Inference provider/session failed during grayscale fallback: {fb_exc}") from fb_exc
+            logging.getLogger(__name__).debug("Grayscale fallback pass skipped on error: %s", fb_exc, exc_info=True)
+            return results
+        if len(fb_preds) != len(cand_indices):
+            return results
+        updated = list(results)
+        recovered_tiles = 0
+        for target_i, recovered in zip(cand_indices, fb_preds):
+            if recovered:
+                updated[target_i] = (list(recovered), None)
+                recovered_tiles += 1
+        if recovered_tiles > 0:
+            logging.getLogger(__name__).info(
+                "HR-89-GRAYSCALE-FALLBACK: Recovered detections on %d/%d empty paletted tile/frame(s) via luminance grayscale fallback.",
+                recovered_tiles,
+                len(cand_indices),
+            )
+        return updated
 
     def _predict_tile_batch(self, images: list[np.ndarray]) -> list[tuple[list[OBBDetection] | None, str | None]]:
         """Predict a bounded tile batch; split on CUDA OOM and isolate tile failures."""
@@ -1555,12 +2102,18 @@ class InferencePipeline:
                     if self._is_fatal_provider_error(exc):
                         raise InferenceError(f"Inference provider/session failed: {exc}") from exc
                     results.append((None, str(exc)))
-            return results
+            return self._run_grayscale_fallback_for_batch(images, results)
         try:
-            batch_results = [split_or_trim_multi_module_boxes(preds, img) for preds, img in zip(self.batch_detector_fn(images), images)]
-            if not isinstance(batch_results, list) or len(batch_results) != len(images):
+            raw_preds = self.batch_detector_fn(images)
+            if not isinstance(raw_preds, list) or len(raw_preds) != len(images):
                 raise InferenceError("Batched detector returned an unexpected number of tile results.")
-            return [(list(detections), None) for detections in batch_results]
+            # HR-66-PERSISTENT-POST-POOL: Reuse the persistent bounded worker pool for box splitting (zero per-batch pool churn).
+            if any(bool(p) for p in raw_preds) and len(images) >= 2 and self._postprocess_worker_count > 1:
+                _pp = self._get_postprocess_pool()
+                batch_results = list(_pp.map(lambda pair: split_or_trim_multi_module_boxes(pair[0], pair[1]) if pair[0] else [], zip(raw_preds, images)))
+            else:
+                batch_results = [split_or_trim_multi_module_boxes(preds, img) if preds else [] for preds, img in zip(raw_preds, images)]
+            return self._run_grayscale_fallback_for_batch(images, [(list(detections), None) for detections in batch_results])
         except InferenceCancelled:
             raise
         except Exception as exc:
@@ -1630,7 +2183,7 @@ class InferencePipeline:
             channels = 3 if self.multiband_profile is None else len(self.multiband_profile[0])
             bytes_per_channel = 1 if self.multiband_profile is None else 4
             tile_bytes = self.config.tile_width * self.config.tile_height * channels * bytes_per_channel
-            buffer_budget = 256 * 1024 * 1024
+            buffer_budget = 1024 * 1024 * 1024
             # Reserve one batch for the consumer and one for the producer.
             memory_batch_limit = max(1, buffer_budget // max(1, 3 * tile_bytes))
             effective_batch_size = min(self.config.tile_batch_size, memory_batch_limit)
@@ -1650,18 +2203,18 @@ class InferencePipeline:
                 return False
 
             reader_local = threading.local()
-            reader_contexts = []
-            reader_contexts_lock = threading.Lock()
+            def read_partition(chunk):
+                if preloaded_ram_rgb is None and not hasattr(reader_local, "reader"):
+                    context = (_open_asset_window_reader(asset, info) if self.multiband_profile is None
+                               else _open_asset_window_reader(asset, info, model_profile=self.multiband_profile))
+                    reader_local.reader = context.__enter__()
+                    reader_local.context = context
+                return _read_tile_chunk(chunk)
 
-            def initialize_reader() -> None:
-                """Open one independent dataset handle for each persistent pool thread."""
-                context = (_open_asset_window_reader(asset, info) if self.multiband_profile is None
-                           else _open_asset_window_reader(asset, info, model_profile=self.multiband_profile))
-                reader = context.__enter__()
-                reader_local.context = context
-                reader_local.reader = reader
-                with reader_contexts_lock:
-                    reader_contexts.append(context)
+            def close_reader():
+                context = getattr(reader_local, "context", None)
+                if context is not None:
+                    context.__exit__(None, None, None)
 
             from .thermal_contrast import apply_thermal_contrast_normalization, resolve_contrast_method
 
@@ -1671,7 +2224,37 @@ class InferencePipeline:
             )
             normalized_orthomosaic_rgb = None
             normalized_orthomosaic_valid = None
-            if effective_contrast_method != "none" and self.multiband_profile is None and info.kind == "raster" and (info.width * info.height) <= 120_000_000:
+            preloaded_ram_rgb = None
+            preloaded_ram_valid = None
+            loader_mode_used = "windowed"
+            if bool(self.config.hybrid_in_memory_loader) and self.multiband_profile is None and info.kind == "raster":
+                ram_loaded = _try_preload_orthomosaic_in_memory(
+                    asset,
+                    info,
+                    max_ram_mb=int(self.config.hybrid_max_ram_mb or 2048),
+                )
+                if ram_loaded is not None:
+                    preloaded_ram_rgb, preloaded_ram_valid, loader_mode_used = ram_loaded
+                    self._progress(
+                        phase="tiling",
+                        asset_path=str(asset),
+                        tile_current=0,
+                        tile_total=len(windows),
+                        loader_mode=loader_mode_used,
+                        message=(
+                            f"Hybrid RAM loader active ({asset.name}: {info.width}×{info.height} preloaded once into RAM; "
+                            f"slicing {len(windows)} tiles without windowed GDAL re-reads)."
+                        ),
+                    )
+
+            if (
+                preloaded_ram_rgb is None
+                and effective_contrast_method != "none"
+                and self.config.thermal_contrast_tables_only
+                and self.multiband_profile is None
+                and info.kind == "raster"
+                and (info.width * info.height) <= 16_000_000
+            ):
                 with _open_asset_window_reader(asset, info) as (full_read_window, full_value_range):
                     full_raw, full_valid = full_read_window(0, 0, info.width, info.height)
                     full_rgb = _to_rgb_uint8(full_raw, full_valid, value_range=full_value_range, channel_first=True)
@@ -1688,14 +2271,31 @@ class InferencePipeline:
                     del full_valid, full_rgb
 
             def _read_tile_chunk(chunk: list[TileWindow]):
-                """Read a lane using the calling pool thread's persistent reader handle."""
+                """Slice from preloaded NumPy RAM buffer (when active) or read via thread-local Rasterio handle."""
                 prepared: list[tuple[TileWindow, np.ndarray | None, str | None, bool]] = []
-                read_window, value_range = reader_local.reader
+                read_window, value_range = getattr(reader_local, "reader", (None, None))
                 for win in chunk:
                     if producer_stop.is_set():
                         break
                     try:
-                        if normalized_orthomosaic_rgb is not None:
+                        if preloaded_ram_rgb is not None and preloaded_ram_valid is not None:
+                            v_slice = preloaded_ram_valid[win.y_off:win.y_off + win.height, win.x_off:win.x_off + win.width]
+                            valid_fraction = float(v_slice.mean()) if v_slice.size else 0.0
+                            if valid_fraction == 0.0 or valid_fraction < self.config.nodata_skip_fraction:
+                                prepared.append((win, None, None, True))
+                                continue
+                            tile_data = preloaded_ram_rgb[
+                                win.y_off:win.y_off + win.height,
+                                win.x_off:win.x_off + win.width,
+                            ]
+                            if effective_contrast_method != "none":
+                                tile_data = apply_thermal_contrast_normalization(
+                                    tile_data,
+                                    v_slice,
+                                    method=effective_contrast_method,
+                                    tables_only=self.config.thermal_contrast_tables_only,
+                                )
+                        elif normalized_orthomosaic_rgb is not None:
                             if normalized_orthomosaic_valid is not None:
                                 v_slice = normalized_orthomosaic_valid[win.y_off:win.y_off + win.height, win.x_off:win.x_off + win.width]
                                 valid_fraction = float(v_slice.mean()) if v_slice.size else 0.0
@@ -1707,6 +2307,7 @@ class InferencePipeline:
                                 win.x_off:win.x_off + win.width,
                             ].copy()
                         else:
+                            assert read_window is not None
                             raw_win, valid_mask = read_window(win.x_off, win.y_off, win.width, win.height)
                             if valid_mask is not None:
                                 valid = np.asarray(valid_mask, dtype=bool)
@@ -1730,6 +2331,8 @@ class InferencePipeline:
                                     method=effective_contrast_method,
                                     tables_only=self.config.thermal_contrast_tables_only,
                                 )
+                        if self.config.force_grayscale and self.multiband_profile is None and isinstance(tile_data, np.ndarray):
+                            tile_data = _convert_rgb_to_grayscale_3ch(tile_data)
                         tile_rgb = _pad_tile(tile_data, win)
                         prepared.append((win, tile_rgb, None, False))
                     except Exception as read_exc:
@@ -1742,8 +2345,16 @@ class InferencePipeline:
                 try:
                     offset = 0
                     reader_count = min(int(self.config.tile_reader_workers), 4)
-                    with ThreadPoolExecutor(max_workers=reader_count, thread_name_prefix="solar-tile-reader",
-                                            initializer=initialize_reader) as readers:
+                    # Keep one executor per handle so cleanup runs on the same
+                    # GDAL thread. ExitStack submits cleanup before each shutdown.
+                    with ExitStack() as stack:
+                        readers = []
+                        for index in range(reader_count):
+                            executor = stack.enter_context(ThreadPoolExecutor(
+                                max_workers=1, thread_name_prefix=f"solar-tile-reader-{index}",
+                            ))
+                            readers.append(executor)
+                            stack.callback(lambda pool=executor: pool.submit(close_reader).result())
                         while offset < len(windows) and not producer_stop.is_set():
                             batch_size = max(1, min(effective_batch_size, self._adaptive_tile_batch_size))
                             batch_windows = windows[offset:offset + batch_size]
@@ -1751,7 +2362,8 @@ class InferencePipeline:
                             # when the chunk results are merged for inference.
                             chunks = [batch_windows[index::reader_count] for index in range(reader_count)]
                             chunks = [chunk for chunk in chunks if chunk]
-                            chunk_results = list(readers.map(_read_tile_chunk, chunks))
+                            pending = [pool.submit(read_partition, chunk) for pool, chunk in zip(readers, chunks)]
+                            chunk_results = [future.result() for future in pending]
                             by_tile: dict[str, tuple[TileWindow, np.ndarray | None, str | None, bool]] = {}
                             for chunk_result in chunk_results:
                                 for result in chunk_result:
@@ -1780,14 +2392,6 @@ class InferencePipeline:
                     logging.exception("Orthomosaic tile producer failed for %s", asset)
                     publish(("producer_error", producer_exc))
                 finally:
-                    # ThreadPoolExecutor.__exit__ has joined every reader thread.
-                    # Close thread-owned GDAL handles only after no worker can still
-                    # be inside ds.read() or ds.dataset_mask(), even on exceptions.
-                    for context in reader_contexts:
-                        try:
-                            context.__exit__(None, None, None)
-                        except Exception:
-                            logging.debug("Could not close a tile reader cleanly", exc_info=True)
                     publish(producer_done)
             producer = threading.Thread(
                 target=produce_tile_batches, daemon=True,
@@ -1827,20 +2431,24 @@ class InferencePipeline:
                                      f"{batch_start + len(batch_windows)} of {len(windows)}."),
                         )
                         predictions = self._predict_tile_batch(batch_images)
-                        for win, tile_img, (tile_dets, prediction_error) in zip(valid_windows, batch_images, predictions):
-                            self._check_cancelled()
-                            pending_batch_tiles = max(0, pending_batch_tiles - 1)
-                            if prediction_error or tile_dets is None:
-                                tile_errors.append(f"{win.tile_id}: inference failed: {prediction_error or 'no result'}")
-                                continue
-                            processed_tile_count += 1
-                            eff_ortho_floor = (
-                                min(self.config.conf_thresh, self.config.pass2_conf_floor)
-                                if self.config.hybrid_missed_defect_pipeline
-                                else self.config.conf_thresh
-                            )
-                            tile_mapped_dets: list[OBBDetection] = []
-                            for det in tile_dets:
+                        eff_ortho_floor = (
+                            min(self.config.conf_thresh, self.config.pass2_conf_floor)
+                            if self.config.hybrid_missed_defect_pipeline
+                            else self.config.conf_thresh
+                        )
+                        try:
+                            _spot_mt = normalize_module_type(self.config.module_type, allow_mixed=True)
+                        except Exception:
+                            _spot_mt = "other"
+                        _spot_cls_idx = 21 if _spot_mt == "thin_film" else 1
+
+                        def _postprocess_one_tile(item_triple):
+                            t_win, t_img, (t_dets, t_err) = item_triple
+                            if t_err or t_dets is None:
+                                return None, f"{t_win.tile_id}: inference failed: {t_err or 'no result'}"
+                            t_mapped: list[OBBDetection] = []
+                            t_all: list[OBBDetection] = []
+                            for det in t_dets:
                                 confidence = float(det.confidence)
                                 if np.isfinite(confidence) and (
                                     confidence >= self.config.conf_thresh
@@ -1850,37 +2458,59 @@ class InferencePipeline:
                                         and int(det.class_index) in _MULTI_MODULE_SPANNING_CLASS_INDICES
                                     )
                                 ):
-                                    mapped = _map_tile_detection_to_parent(det, win)
+                                    mapped = _map_tile_detection_to_parent(det, t_win)
                                     if mapped is not None:
-                                        tile_mapped_dets.append(mapped)
-                                        all_dets.append(mapped)
-                            if self.config.hybrid_missed_defect_pipeline and isinstance(tile_img, np.ndarray) and tile_img.dtype == np.uint8:
+                                        t_mapped.append(mapped)
+                                        t_all.append(mapped)
+                            if self.config.hybrid_missed_defect_pipeline and isinstance(t_img, np.ndarray) and t_img.dtype == np.uint8:
                                 from .hybrid_pipeline import detect_thermal_hotspot_proposals, detect_thermal_linear_string_anomalies
-                                synth_strings = detect_thermal_linear_string_anomalies(
-                                    tile_img,
-                                    tile_mapped_dets,
-                                    x_off=win.x_off,
-                                    y_off=win.y_off,
-                                    valid_w=win.width,
-                                    valid_h=win.height,
-                                    source_id=win.tile_id,
-                                    synthetic_confidence=max(self.config.conf_thresh, 0.34),
-                                )
-                                if synth_strings:
-                                    tile_mapped_dets.extend(synth_strings)
-                                    all_dets.extend(synth_strings)
-                                synth_spots = detect_thermal_hotspot_proposals(
-                                    tile_img,
-                                    tile_mapped_dets,
-                                    x_off=win.x_off,
-                                    y_off=win.y_off,
-                                    valid_w=win.width,
-                                    valid_h=win.height,
-                                    source_id=win.tile_id,
-                                    synthetic_confidence=max(self.config.conf_thresh, 0.28),
-                                )
-                                if synth_spots:
-                                    all_dets.extend(synth_spots)
+                                _allow_out = self.config.allowed_output_classes
+                                if _allow_out is None or 5 in _allow_out:
+                                    synth_strings = detect_thermal_linear_string_anomalies(
+                                        t_img,
+                                        t_mapped,
+                                        x_off=t_win.x_off,
+                                        y_off=t_win.y_off,
+                                        valid_w=t_win.width,
+                                        valid_h=t_win.height,
+                                        source_id=t_win.tile_id,
+                                        synthetic_confidence=max(self.config.conf_thresh, 0.34),
+                                    )
+                                    if synth_strings:
+                                        t_mapped.extend(synth_strings)
+                                        t_all.extend(synth_strings)
+                                if _allow_out is None or _spot_cls_idx in _allow_out:
+                                    synth_spots = detect_thermal_hotspot_proposals(
+                                        t_img,
+                                        t_mapped,
+                                        x_off=t_win.x_off,
+                                        y_off=t_win.y_off,
+                                        valid_w=t_win.width,
+                                        valid_h=t_win.height,
+                                        source_id=t_win.tile_id,
+                                        synthetic_confidence=max(self.config.conf_thresh, 0.28),
+                                        target_class_index=_spot_cls_idx,
+                                    )
+                                    if synth_spots:
+                                        t_all.extend(synth_spots)
+                            return t_all, None
+
+                        # HR-66-PERSISTENT-POST-POOL: Reuse the persistent bounded worker pool for Pass-2 across all batches.
+                        triples = list(zip(valid_windows, batch_images, predictions))
+                        if self.config.hybrid_missed_defect_pipeline and len(triples) >= 2 and self._postprocess_worker_count > 1:
+                            post_outs = list(self._get_postprocess_pool().map(_postprocess_one_tile, triples))
+                        else:
+                            post_outs = [_postprocess_one_tile(tr) for tr in triples]
+
+                        for t_out_dets, t_out_err in post_outs:
+                            self._check_cancelled()
+                            pending_batch_tiles = max(0, pending_batch_tiles - 1)
+                            if t_out_err is not None or t_out_dets is None:
+                                tile_errors.append(t_out_err or "tile post-processing failed")
+                                continue
+                            processed_tile_count += 1
+                            if t_out_dets:
+                                all_dets.extend(t_out_dets)
                     pending_batch_tiles = 0
                     self._progress(
                         phase="detecting_tiles", asset_path=str(asset), tile_current=tile_offset,
@@ -1889,9 +2519,13 @@ class InferencePipeline:
                     )
             finally:
                 producer_stop.set()
-                # Stop publishing immediately, then wait for active reads and handle cleanup.
-                # Returning early would allow a subsequent job to race with live GDAL readers.
-                producer.join()
+                # Drain any queued items so a blocked producer.publish() unblocks immediately on Stop/Cancel.
+                while True:
+                    try:
+                        batch_queue.get_nowait()
+                    except queue.Empty:
+                        break
+                producer.join(timeout=15.0)
 
         except Exception as exc:
             return AssetInferenceResult(
@@ -1929,20 +2563,47 @@ class InferencePipeline:
                 include_multi_module_classes=False,
                 min_ratio=self.config.module_min_size_ratio,
             )
+        self._check_cancelled()
+        raw_cand_total = len(all_dets)
         if self.config.hybrid_missed_defect_pipeline and all_dets:
+            self._progress(
+                phase="anomaly_coalescing", asset_path=str(asset), tile_current=len(windows), tile_total=len(windows),
+                raw_candidate_count=raw_cand_total,
+                message=f"Coalescing collinear linear anomalies across {raw_cand_total} candidate(s)…",
+            )
             from .hybrid_pipeline import coalesce_collinear_linear_anomalies
             all_dets = coalesce_collinear_linear_anomalies(
                 all_dets,
                 conf_floor=self.config.pass2_conf_floor,
                 conf_thresh=self.config.conf_thresh,
+                source_width=info.width,
+                source_height=info.height,
+                cancel_check=self._check_cancelled,
             )
             all_dets = [d for d in all_dets if float(d.confidence) >= self.config.conf_thresh]
+        self._check_cancelled()
+        self._progress(
+            phase="deduplicating", asset_path=str(asset), tile_current=len(windows), tile_total=len(windows),
+            raw_candidate_count=len(all_dets),
+            message=f"Deduplicating {len(all_dets)} overlapping tile detection(s)…",
+        )
         merged = deduplicate_tile_detections(
             all_dets, iou_threshold=self.config.iou_thresh,
             class_agnostic=self.config.class_agnostic_nms,
             ground_transform=info.transform if coordinate_space == "georeferenced" and info.crs else None,
+            cancel_check=self._check_cancelled,
         )
-        merged = stitch_tile_spanning_detections(merged)
+        self._progress(
+            phase="cross_tile_stitching", asset_path=str(asset), tile_current=len(windows), tile_total=len(windows),
+            detection_count=len(merged),
+            message=f"Stitching tile-spanning detections across {len(merged)} merged box(es)…",
+        )
+        merged = stitch_tile_spanning_detections(
+            merged,
+            source_width=info.width,
+            source_height=info.height,
+            cancel_check=self._check_cancelled,
+        )
         if px_to_m is not None:
             merged = filter_detections_by_module_dimensions(
                 merged,
@@ -1954,6 +2615,12 @@ class InferencePipeline:
         if coordinate_space == "georeferenced" and info.crs and info.transform and len(merged) > 1:
             from .geo_nms import GeoNMSConfig, geospatial_nms
 
+            self._check_cancelled()
+            self._progress(
+                phase="geospatial_nms", asset_path=str(asset), tile_current=len(windows), tile_total=len(windows),
+                detection_count=len(merged),
+                message=f"Running Geospatial NMS on {len(merged)} detection(s)…",
+            )
             a, b, c, d, e, f = info.transform[:6]
             geo_inputs = [
                 {
@@ -1970,12 +2637,18 @@ class InferencePipeline:
                     iou_threshold=self.config.iou_thresh,
                     class_agnostic=self.config.class_agnostic_nms,
                 ),
+                cancel_check=self._check_cancelled,
             )
             merged = [merged[item["_idx"]] for item in kept_geo]
         # Strictly measure orthomosaic temperatures ONLY when an explicit Thermal Reflectance Map is provided (never from visual asset_path)
         if merged and self.config.reflectance_map_path:
             try:
                 from .radiometry import measure_reflectance_map_temperatures
+                self._progress(
+                    phase="temperature_measurements", asset_path=str(asset),
+                    temp_current=0, temp_total=len(merged), detection_count=len(merged),
+                    message=f"Measuring calibrated reflectance temperatures (0 / {len(merged)})…",
+                )
                 refl_tm = measure_reflectance_map_temperatures(
                     self.config.reflectance_map_path,
                     merged,
@@ -1983,6 +2656,12 @@ class InferencePipeline:
                     ortho_crs=info.crs_wkt or info.crs,
                     ortho_width=info.width,
                     ortho_height=info.height,
+                    progress_callback=lambda cur_t, tot_t: self._progress(
+                        phase="temperature_measurements", asset_path=str(asset),
+                        temp_current=cur_t, temp_total=tot_t, detection_count=tot_t,
+                        message=f"Measuring calibrated reflectance temperatures ({cur_t} / {tot_t})…",
+                    ),
+                    cancel_check=self._check_cancelled,
                 )
                 if len(refl_tm) == len(merged) and any(bool(m) for m in refl_tm):
                     merged = [
@@ -1990,7 +2669,7 @@ class InferencePipeline:
                         for det, tm in zip(merged, refl_tm)
                     ]
             except Exception:
-                pass
+                logging.getLogger(__name__).debug("Non-fatal fallback at line 2034", exc_info=True)
         elif merged:
             from .radiometry import is_mechanical_zero_class, mechanical_zero_measurement
             merged = [
@@ -2051,6 +2730,8 @@ class InferencePipeline:
                     if self.multiband_profile is None else
                     _to_multiband_float(image_array, valid_mask, self.multiband_profile[1])
                 )
+                if self.config.force_grayscale and self.multiband_profile is None and isinstance(image_rgb, np.ndarray):
+                    image_rgb = _convert_rgb_to_grayscale_3ch(image_rgb)
                 self._progress(
                     phase="detecting_full_image", asset_path=str(asset), asset_current=1,
                     asset_total=1, image_width=info.width, image_height=info.height,
@@ -2061,37 +2742,66 @@ class InferencePipeline:
                     if np.isfinite(float(detection.confidence))
                     and float(detection.confidence) >= self.config.conf_thresh
                 ]
+                if (
+                    not raw_detections
+                    and self.config.grayscale_fallback
+                    and not self.config.force_grayscale
+                    and self.multiband_profile is None
+                    and _is_color_rgb_uint8(image_rgb)
+                ):
+                    gray_full = _convert_rgb_to_grayscale_3ch(image_rgb)
+                    fb_full = [
+                        detection for detection in split_or_trim_multi_module_boxes(self.detector_fn(gray_full), gray_full)
+                        if np.isfinite(float(detection.confidence))
+                        and float(detection.confidence) >= self.config.conf_thresh
+                    ]
+                    if fb_full:
+                        raw_detections = fb_full
+                        logging.getLogger(__name__).info(
+                            "HR-89-GRAYSCALE-FALLBACK: Recovered %d detection(s) on %s via luminance grayscale fallback.",
+                            len(fb_full),
+                            asset.name,
+                        )
                 if self.config.hybrid_missed_defect_pipeline and isinstance(image_rgb, np.ndarray) and image_rgb.dtype == np.uint8:
                     from .hybrid_pipeline import detect_thermal_hotspot_proposals, detect_thermal_linear_string_anomalies
-                    raw_detections.extend(
-                        detect_thermal_linear_string_anomalies(
-                            image_rgb,
-                            raw_detections,
-                            valid_w=info.width,
-                            valid_h=info.height,
-                            source_id=asset.stem,
-                            synthetic_confidence=max(self.config.conf_thresh, 0.34),
+                    _allow_full_out = self.config.allowed_output_classes
+                    if _allow_full_out is None or 5 in _allow_full_out:
+                        raw_detections.extend(
+                            detect_thermal_linear_string_anomalies(
+                                image_rgb,
+                                raw_detections,
+                                valid_w=info.width,
+                                valid_h=info.height,
+                                source_id=asset.stem,
+                                synthetic_confidence=max(self.config.conf_thresh, 0.34),
+                            )
                         )
-                    )
-                    _raw_cmap = None
                     try:
-                        from .radiometry import extract_celsius_map
-                        _ext_pair = extract_celsius_map(asset)
-                        _raw_cmap = _ext_pair[0] if _ext_pair is not None else None
+                        _raw_spot_mt = normalize_module_type(self.config.module_type, allow_mixed=True)
                     except Exception:
+                        _raw_spot_mt = "other"
+                    _raw_spot_cls = 21 if _raw_spot_mt == "thin_film" else 1
+                    if _allow_full_out is None or _raw_spot_cls in _allow_full_out:
                         _raw_cmap = None
-                    raw_detections.extend(
-                        detect_thermal_hotspot_proposals(
-                            image_rgb,
-                            raw_detections,
-                            celsius_map=_raw_cmap,
-                            min_delta_t_c=max(3.5, float(self.config.pass2_min_delta_t_c)),
-                            valid_w=info.width,
-                            valid_h=info.height,
-                            source_id=asset.stem,
-                            synthetic_confidence=max(self.config.conf_thresh, 0.28),
+                        try:
+                            from .radiometry import extract_celsius_map
+                            _ext_pair = extract_celsius_map(asset)
+                            _raw_cmap = _ext_pair[0] if _ext_pair is not None else None
+                        except Exception:
+                            _raw_cmap = None
+                        raw_detections.extend(
+                            detect_thermal_hotspot_proposals(
+                                image_rgb,
+                                raw_detections,
+                                celsius_map=_raw_cmap,
+                                min_delta_t_c=max(3.5, float(self.config.pass2_min_delta_t_c)),
+                                valid_w=info.width,
+                                valid_h=info.height,
+                                source_id=asset.stem,
+                                synthetic_confidence=max(self.config.conf_thresh, 0.28),
+                                target_class_index=_raw_spot_cls,
+                            )
                         )
-                    )
                 if self.config.use_module_dimensions and self.config.module_dimensions:
                     raw_gsd = _estimate_raw_image_gsd_m_per_px(asset, info.width, info.height)
                     if raw_gsd is not None:
@@ -2120,7 +2830,7 @@ class InferencePipeline:
                                 for d_item, tm in zip(deduped, tm_full)
                             ]
                     except Exception:
-                        pass
+                        logging.getLogger(__name__).debug("Non-fatal fallback at line 2170", exc_info=True)
                 detections = tuple(deduped)
         except Exception as exc:
             return AssetInferenceResult(
@@ -2188,6 +2898,7 @@ class InferencePipeline:
         return destination
 
     def run_orthomosaic(self, ortho_path: str | Path, *, inspection=None) -> AssetInferenceResult:
+        self._paletted_hits_seen = 0
         return self.run_asset(ortho_path, coordinate_space="georeferenced", inspection=inspection)
 
     @staticmethod
@@ -2200,35 +2911,111 @@ class InferencePipeline:
         thermal_contrast_tables_only: bool = False,
         force_grayscale: bool = False,
     ) -> tuple[Path, Any, np.ndarray | None, str | None]:
-        """Decode and normalize one complete raw image; this runs in a CPU worker."""
+        """Decode and normalize one complete raw image in a single file open; runs in a CPU worker."""
         asset = Path(path)
         try:
-            info = inspect_asset(asset, calculate_hash=False)
-            if info.width <= 0 or info.height <= 0:
-                raise InferenceError("The raw image has invalid dimensions.")
-            with (_open_asset_window_reader(asset, info) if multiband_profile is None
-                  else _open_asset_window_reader(asset, info, model_profile=multiband_profile)) as reader:
-                read_window, value_range = reader
-                image_array, valid_mask = read_window(0, 0, info.width, info.height)
-                image_rgb = (
-                    _to_rgb_uint8(image_array, valid_mask, value_range=value_range,
-                                  channel_first=(info.kind == "raster"))
-                    if multiband_profile is None else
-                    _to_multiband_float(image_array, valid_mask, multiband_profile[1])
+            suffix = asset.suffix.lower()
+            info = None
+            image_rgb: np.ndarray | None = None
+            valid_mask: np.ndarray | None = None
+
+            # HR-96: Fast single-open path for standard still images (avoids double JPEG decode + verify()).
+            if multiband_profile is None and suffix in {".jpg", ".jpeg", ".png", ".bmp", ".webp"}:
+                from PIL import Image
+                from .ingest import AssetInspection, DEFAULT_MAX_IMAGE_PIXELS, _resolve_asset_path
+                import mimetypes
+
+                resolved_asset = _resolve_asset_path(asset)
+                with Image.open(resolved_asset) as source:
+                    width, height = int(source.width), int(source.height)
+                    if width <= 0 or height <= 0 or width * height > DEFAULT_MAX_IMAGE_PIXELS:
+                        raise InferenceError(
+                            f"Image dimensions are outside allowed range: {width}x{height} (limit {DEFAULT_MAX_IMAGE_PIXELS:,} pixels)"
+                        )
+                    mode = str(source.mode)
+                    bands = source.getbands()
+                    if mode == "RGB":
+                        image_rgb = np.asarray(source).copy()
+                        valid_mask = np.ones((height, width), dtype=bool)
+                    elif mode in ("1", "L", "I", "I;16", "I;16B", "I;16L", "F"):
+                        arr = np.asarray(source).copy()
+                        valid_mask = np.isfinite(arr)
+                        image_rgb = _to_rgb_uint8(arr, valid_mask, value_range=None, channel_first=False)
+                    elif mode == "RGBA":
+                        rgba = np.asarray(source)
+                        image_rgb = rgba[:, :, :3].copy()
+                        valid_mask = rgba[:, :, 3] > 0
+                    elif "A" in bands or "transparency" in source.info:
+                        rgba = np.asarray(source.convert("RGBA"))
+                        image_rgb = rgba[:, :, :3].copy()
+                        valid_mask = rgba[:, :, 3] > 0
+                    else:
+                        image_rgb = np.asarray(source.convert("RGB")).copy()
+                        valid_mask = np.ones((height, width), dtype=bool)
+
+                warnings = ["No calibrated thermal decoder has been applied; temperature fields must remain null."]
+                if suffix in {".jpg", ".jpeg"}:
+                    warnings.append(
+                        "Radiometric JPEG support requires a validated FLIR/DJI sensor adapter; file extension alone is not proof of radiometry."
+                    )
+                info = AssetInspection(
+                    path=str(resolved_asset), sha256="", kind="image",
+                    media_type=mimetypes.guess_type(resolved_asset.name)[0],
+                    width=width, height=height, band_count=len(bands), dtypes=(mode,),
+                    crs=None, transform=None, nodata=tuple(None for _ in bands),
+                    calibration_state="unavailable", adapter_name="pillow_metadata", warnings=tuple(warnings),
                 )
+            elif multiband_profile is None and suffix in {".fff", ".seq"}:
+                # HR-96: Single FLIR visual decode instead of decoding twice in inspect_asset + _open_asset_window_reader.
+                from .flir_radiometry import render_flir_raw_visual_uint8
+                from .ingest import AssetInspection, DEFAULT_MAX_IMAGE_PIXELS, _resolve_asset_path
+
+                resolved_asset = _resolve_asset_path(asset)
+                gray_u8 = render_flir_raw_visual_uint8(resolved_asset)
+                if gray_u8 is None:
+                    raise InferenceError(f"Could not decode FLIR raw frame {resolved_asset.name}")
+                height, width = int(gray_u8.shape[0]), int(gray_u8.shape[1])
+                if width <= 0 or height <= 0 or width * height > DEFAULT_MAX_IMAGE_PIXELS:
+                    raise InferenceError(f"FLIR frame dimensions are outside allowed range: {width}x{height}")
+                valid_mask = np.ones((height, width), dtype=bool)
+                image_rgb = np.repeat(gray_u8[:, :, None], 3, axis=2)
+                info = AssetInspection(
+                    path=str(resolved_asset), sha256="", kind="image",
+                    media_type="application/octet-stream",
+                    width=width, height=height, band_count=1, dtypes=("uint8",),
+                    crs=None, transform=None, nodata=(None,),
+                    calibration_state="radiometric_calibrated", adapter_name="flir_fff_native",
+                    warnings=(),
+                )
+            else:
+                info = inspect_asset(asset, calculate_hash=False)
+                if info.width <= 0 or info.height <= 0:
+                    raise InferenceError("The raw image has invalid dimensions.")
+                with (_open_asset_window_reader(asset, info) if multiband_profile is None
+                      else _open_asset_window_reader(asset, info, model_profile=multiband_profile)) as reader:
+                    read_window, value_range = reader
+                    image_array, valid_mask = read_window(0, 0, info.width, info.height)
+                    image_rgb = (
+                        _to_rgb_uint8(image_array, valid_mask, value_range=value_range,
+                                      channel_first=(info.kind == "raster"))
+                        if multiband_profile is None else
+                        _to_multiband_float(image_array, valid_mask, multiband_profile[1])
+                    )
+
+            if multiband_profile is None and isinstance(image_rgb, np.ndarray):
                 from .thermal_contrast import apply_thermal_contrast_normalization, resolve_contrast_method
                 effective_contrast_method = resolve_contrast_method(
                     thermal_contrast_method,
                     legacy_enabled=thermal_contrast_normalization,
                 )
-                if effective_contrast_method != "none" and multiband_profile is None:
+                if effective_contrast_method != "none":
                     image_rgb = apply_thermal_contrast_normalization(
                         image_rgb,
                         valid_mask,
                         method=effective_contrast_method,
                         tables_only=thermal_contrast_tables_only,
                     )
-                if force_grayscale and multiband_profile is None and isinstance(image_rgb, np.ndarray):
+                if force_grayscale:
                     image_rgb = _convert_rgb_to_grayscale_3ch(image_rgb)
             return asset, info, image_rgb, None
         except Exception as exc:
@@ -2272,24 +3059,37 @@ class InferencePipeline:
             if (self.config.mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK and opt2_floor + 0.02 < self.config.conf_thresh)
             else max(self.config.conf_thresh, 0.28)
         )
-        augmented: list[tuple[list[OBBDetection] | None, str | None]] = []
-        for img, (dets, err) in zip(images, raw_out):
+        try:
+            _batch_spot_mt = normalize_module_type(self.config.module_type, allow_mixed=True)
+        except Exception:
+            _batch_spot_mt = "other"
+        _batch_spot_cls = 21 if _batch_spot_mt == "thin_film" else 1
+
+        def _augment_one_raw(pair_in):
+            img, (dets, err) = pair_in
             if dets is None or err is not None or not isinstance(img, np.ndarray) or img.dtype != np.uint8:
-                augmented.append((dets, err))
-                continue
+                return (dets, err)
             merged_d = list(dets)
-            merged_d.extend(
-                detect_thermal_linear_string_anomalies(
-                    img, merged_d, valid_w=int(img.shape[1]), valid_h=int(img.shape[0]), synthetic_confidence=p2_conf
+            _allow_raw_out = self.config.allowed_output_classes
+            if _allow_raw_out is None or 5 in _allow_raw_out:
+                merged_d.extend(
+                    detect_thermal_linear_string_anomalies(
+                        img, merged_d, valid_w=int(img.shape[1]), valid_h=int(img.shape[0]), synthetic_confidence=p2_conf
+                    )
                 )
-            )
-            merged_d.extend(
-                detect_thermal_hotspot_proposals(
-                    img, merged_d, valid_w=int(img.shape[1]), valid_h=int(img.shape[0]), synthetic_confidence=p2_conf
+            if _allow_raw_out is None or _batch_spot_cls in _allow_raw_out:
+                merged_d.extend(
+                    detect_thermal_hotspot_proposals(
+                        img, merged_d, valid_w=int(img.shape[1]), valid_h=int(img.shape[0]),
+                        synthetic_confidence=p2_conf, target_class_index=_batch_spot_cls,
+                    )
                 )
-            )
-            augmented.append((merged_d, None))
-        return augmented
+            return (merged_d, None)
+
+        pairs_in = list(zip(images, raw_out))
+        if len(pairs_in) >= 2 and self._postprocess_worker_count > 1:
+            return list(self._get_postprocess_pool().map(_augment_one_raw, pairs_in))
+        return [_augment_one_raw(p) for p in pairs_in]
 
     def _predict_raw_batch_core(self, images: list[np.ndarray]) -> list[tuple[list[OBBDetection] | None, str | None]]:
         """Predict a small batch, splitting on GPU OOM and isolating per-image errors."""
@@ -2314,7 +3114,7 @@ class InferencePipeline:
                 batch_results = [split_or_trim_multi_module_boxes(preds, img) for preds, img in zip(self.raw_batch_detector_fn(images, raw_floor), images)]
                 if not isinstance(batch_results, list) or len(batch_results) != len(images):
                     raise InferenceError("Raw-frame detector returned an unexpected number of results.")
-                return [(list(detections), None) for detections in batch_results]
+                return self._run_grayscale_fallback_for_batch(images, [(list(detections), None) for detections in batch_results], raw_floor=raw_floor)
             except InferenceCancelled:
                 raise
             except Exception as exc:
@@ -2324,7 +3124,8 @@ class InferencePipeline:
                     self._release_cuda_cache()
                     midpoint = max(1, len(images) // 2)
                     self._adaptive_raw_batch_size = min(self._adaptive_raw_batch_size, midpoint)
-                    return self._predict_raw_batch(images[:midpoint]) + self._predict_raw_batch(images[midpoint:])
+                    # HR-79-RAW-OOM-CORE: Recurse into _predict_raw_batch_core so Pass-2 does not run twice.
+                    return self._predict_raw_batch_core(images[:midpoint]) + self._predict_raw_batch_core(images[midpoint:])
                 logging.warning("Low-threshold raw-frame batch failed; falling back to configured detector threshold: %s", exc, exc_info=True)
         if self.batch_detector_fn is None or len(images) == 1:
             output: list[tuple[list[OBBDetection] | None, str | None]] = []
@@ -2345,7 +3146,7 @@ class InferencePipeline:
                         logging.warning("Stopping raw-image inference retries after repeated provider/tile failure: %s", exc, exc_info=True)
                         output.extend([(None, f"Aborted after repeated inference failures: {exc}")] * (len(images) - len(output)))
                         break
-            return output
+            return self._run_grayscale_fallback_for_batch(images, output)
 
         try:
             batch_results = [split_or_trim_multi_module_boxes(preds, img) for preds, img in zip(self.batch_detector_fn(images), images)]
@@ -2354,7 +3155,7 @@ class InferencePipeline:
                     f"Batched detector returned {len(batch_results) if isinstance(batch_results, list) else 'an invalid number of'} "
                     f"results for {len(images)} images."
                 )
-            return [(list(detections), None) for detections in batch_results]
+            return self._run_grayscale_fallback_for_batch(images, [(list(detections), None) for detections in batch_results])
         except Exception as exc:
             if self._is_fatal_provider_error(exc):
                 raise InferenceError(f"Inference provider/session failed: {exc}") from exc
@@ -2400,6 +3201,7 @@ class InferencePipeline:
         allowed_anomaly_output_root: str | Path | None = None,
     ) -> tuple[list[AssetInferenceResult], dict[str, Any]]:
         """Process full raw frames with overlapped CPU prefetch and one bounded GPU model batch."""
+        self._paletted_hits_seen = 0
         import json
         from time import perf_counter
         from concurrent.futures import ThreadPoolExecutor
@@ -2485,11 +3287,24 @@ class InferencePipeline:
             current_size = max(1, min(batch_size, self._adaptive_raw_batch_size))
             current_paths = image_paths[offset:offset + current_size]
             current_future = schedule(current_paths)
+            last_img_progress_t = 0.0
             while current_paths:
                 self._check_cancelled()
                 prepared = await_prepared(current_future)
                 batch_index += 1
+                next_offset = offset + len(current_paths)
+                next_size = max(1, min(batch_size, self._adaptive_raw_batch_size))
+                next_paths = image_paths[next_offset:next_offset + next_size]
+                next_future = schedule(next_paths) if next_paths else None
+                remaining_batches = ((total_images - next_offset + next_size - 1) // next_size) if next_paths else 0
+                current_batch_total = batch_index + remaining_batches
                 valid_items = [item for item in prepared if item[2] is not None and item[1] is not None]
+                self._progress(
+                    phase="raw_batch_prepared", batch_current=batch_index, batch_total=current_batch_total,
+                    asset_current=min(offset + len(current_paths), total_images), asset_total=total_images,
+                    batch_size=len(current_paths), loaded_count=len(valid_items), prefetching=bool(next_paths),
+                    message=f"Decoded raw batch {batch_index}/{current_batch_total} ({len(valid_items)}/{len(current_paths)} ready); running GPU inference…",
+                )
                 full_frame_items = [
                     item for item in valid_items
                     if not (
@@ -2609,7 +3424,12 @@ class InferencePipeline:
                                 iou_threshold=self.config.iou_thresh,
                                 class_agnostic=self.config.class_agnostic_nms,
                             )
-                            merged_sahi = stitch_tile_spanning_detections(merged_sahi)
+                            # HR-79-OPT3-SAHI-CLAMP: Clamp stitched SAHI OBBs inside raw image pixel bounds.
+                            merged_sahi = stitch_tile_spanning_detections(
+                                merged_sahi,
+                                source_width=int(sahi_info.width),
+                                source_height=int(sahi_info.height),
+                            )
                             if raw_sahi_gsd is not None:
                                 merged_sahi = filter_detections_by_module_dimensions(
                                     merged_sahi,
@@ -2624,27 +3444,13 @@ class InferencePipeline:
                 predicted_images += len(valid_items)
                 self._progress(
                     phase="raw_batch_inferred", batch_current=batch_index,
-                    batch_total=max(batch_index, (total_images + max(1, self._adaptive_raw_batch_size) - 1)
-                                    // max(1, self._adaptive_raw_batch_size)),
+                    batch_total=current_batch_total,
+                    asset_current=min(next_offset, total_images),
+                    asset_total=total_images,
                     batch_size=len(valid_items), batch_inference_seconds=round(elapsed, 3),
                     average_seconds_per_image=round(elapsed / max(1, len(valid_items)), 3),
-                    message=(f"GPU inference finished for batch {batch_index}: {len(valid_items)} image(s) in {elapsed:.2f}s "
-                             f"({elapsed / max(1, len(valid_items)):.2f}s/image average)."),
-                )
-
-                # Select and begin decoding the next batch only after any adaptive
-                # OOM backoff above has updated _adaptive_raw_batch_size.
-                next_offset = offset + len(current_paths)
-                next_size = max(1, min(batch_size, self._adaptive_raw_batch_size))
-                next_paths = image_paths[next_offset:next_offset + next_size]
-                next_future = schedule(next_paths) if next_paths else None
-                remaining_batches = ((total_images - next_offset + next_size - 1) // next_size) if next_paths else 0
-                current_batch_total = batch_index + remaining_batches
-                self._progress(
-                    phase="raw_batch_prepared", batch_current=batch_index, batch_total=current_batch_total,
-                    asset_current=min(next_offset, total_images), asset_total=total_images,
-                    batch_size=len(current_paths), loaded_count=len(valid_items), prefetching=bool(next_paths),
-                    message=f"Prepared batch {batch_index}: {len(valid_items)} of {len(current_paths)} images decoded; next batch size {len(next_paths)}.",
+                    message=(f"GPU batch {batch_index}/{current_batch_total}: {len(valid_items)} raw image(s) inferred in {elapsed:.2f}s "
+                             f"({elapsed / max(1, len(valid_items)):.2f}s/image)."),
                 )
 
                 for asset, info, image_rgb, prep_error in prepared:
@@ -2680,9 +3486,8 @@ class InferencePipeline:
                                 det for det in detections
                                 if np.isfinite(float(det.confidence)) and float(det.confidence) >= raw_floor
                             ]
-                            frame_key = hashlib.sha256(
-                                str(Path(asset).resolve()).casefold().encode("utf-8")
-                            ).hexdigest()[:16]
+                            norm_asset_key = str(info.path or (asset if (asset.is_absolute() and ".." not in asset.parts) else asset.resolve()))
+                            frame_key = hashlib.sha256(norm_asset_key.casefold().encode("utf-8")).hexdigest()[:16]
                             kept = tuple(
                                 replace(
                                     det,
@@ -2701,20 +3506,35 @@ class InferencePipeline:
                             )
 
                     results.append(result)
-                    self._progress(
-                        phase="raw_image_complete", asset_path=result.asset_path,
-                        asset_current=len(results), asset_total=total_images,
-                        detection_count=len(result.detections), status=result.status,
-                        batch_current=batch_index, batch_total=current_batch_total,
-                        message=f"Finished {len(results)}/{total_images}: {Path(result.asset_path).name} — {len(result.detections)} detection(s).",
-                    )
-                # Parallel radiometric extraction across newly added batch results with detections
+                    now_p = perf_counter()
+                    if (
+                        result.status not in {"clean", "needs_review"}
+                        or len(results) == total_images
+                        or len(results) == next_offset
+                        or (now_p - last_img_progress_t) >= 0.75
+                    ):
+                        last_img_progress_t = now_p
+                        batch_dets = sum(len(r.detections) for r in results[max(0, len(results) - len(prepared)):])
+                        self._progress(
+                            phase="raw_image_complete", asset_path=result.asset_path,
+                            asset_current=len(results), asset_total=total_images,
+                            detection_count=batch_dets, status=result.status,
+                            batch_current=batch_index, batch_total=current_batch_total,
+                            message=(
+                                f"Processed {len(results)}/{total_images} raw frames "
+                                f"(latest: {Path(result.asset_path).name}, {len(result.detections)} detection(s))."
+                            ),
+                        )
                 batch_start_idx = len(results) - len(prepared)
-                rad_targets = [
-                    (r_idx, results[r_idx])
-                    for r_idx in range(max(0, batch_start_idx), len(results))
-                    if results[r_idx].detections
-                ]
+                rad_targets = (
+                    []
+                    if self.config.mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK
+                    else [
+                        (r_idx, results[r_idx])
+                        for r_idx in range(max(0, batch_start_idx), len(results))
+                        if results[r_idx].detections
+                    ]
+                )
                 if rad_targets:
                     try:
                         from .radiometry import measure_raw_frame_temperatures
@@ -2758,24 +3578,46 @@ class InferencePipeline:
                 results,
                 conf_thresh=self.config.conf_thresh,
                 minimum_frames=self.config.multi_view_consensus_min_frames,
+                progress_cb=lambda ev: self._progress(**ev),
+                cancel_check=self._check_cancelled,
+                max_workers=max(2, min(8, int(self.config.raw_workers))),
             )
 
-        for idx_res, result in enumerate(results):
-            has_copyable_anomaly = (
-                any(float(d.confidence) >= self.config.conf_thresh for d in result.detections)
-                if self.config.mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK
-                else bool(result.detections)
-            )
-            if has_copyable_anomaly and output is not None and root is not None:
+        if output is not None and root is not None:
+            copy_targets: list[tuple[int, AssetInferenceResult]] = []
+            for idx_res, result in enumerate(results):
+                has_copyable_anomaly = (
+                    any(float(d.confidence) >= self.config.conf_thresh for d in result.detections)
+                    if self.config.mode == InferenceMode.ORTHOMOSAIC_WITH_RAW_FALLBACK
+                    else bool(result.detections)
+                )
+                if has_copyable_anomaly:
+                    copy_targets.append((idx_res, result))
+
+            def _copy_one(pair_c: tuple[int, AssetInferenceResult]) -> tuple[int, Path | None, str | None]:
+                idx_r, res_r = pair_c
                 try:
-                    copied = self._copy_anomaly_image(Path(result.asset_path), root, output, anomaly_root=raw_output)
-                    copied_relative.append(copied.relative_to(output).as_posix())
-                    result = replace(result, anomaly_copy_path=str(copied))
-                    results[idx_res] = result
+                    copied_p = self._copy_anomaly_image(Path(res_r.asset_path), root, output, anomaly_root=raw_output)
+                    return idx_r, copied_p, None
                 except Exception as exc:
-                    logging.warning("Could not copy anomalous source image %s", result.asset_path, exc_info=True)
-                    result = replace(result, anomaly_copy_error=str(exc))
-                    results[idx_res] = result
+                    logging.warning("Could not copy anomalous source image %s", res_r.asset_path, exc_info=True)
+                    return idx_r, None, str(exc)
+
+            if len(copy_targets) >= 16 and workers > 1:
+                with ThreadPoolExecutor(max_workers=min(8, workers), thread_name_prefix="anomaly-copy") as copy_pool:
+                    copy_outcomes = list(copy_pool.map(_copy_one, copy_targets))
+            else:
+                copy_outcomes = [_copy_one(pair_c) for pair_c in copy_targets]
+
+            for idx_r, copied_p, copy_err in copy_outcomes:
+                res_r = results[idx_r]
+                if copied_p is not None and copy_err is None:
+                    copied_relative.append(copied_p.relative_to(output).as_posix())
+                    results[idx_r] = replace(res_r, anomaly_copy_path=str(copied_p))
+                else:
+                    results[idx_r] = replace(res_r, anomaly_copy_error=str(copy_err or "copy failed"))
+
+        for result in results:
             payload: dict[str, Any] = {
                 "asset_path": result.asset_path, "coordinate_space": result.coordinate_space,
                 "status": result.status, "detection_count": len(result.detections), "tile_count": result.tile_count,
@@ -2984,6 +3826,12 @@ class InferencePipeline:
                 )
 
         # Option 2 is now a two-source workflow, not a conditional fallback.
+        self._progress(
+            phase="option2_raw_pass",
+            asset_current=0,
+            asset_total=len(raw_image_paths),
+            message=f"Option 2 orthomosaic pass complete ({len(ortho_res.detections)} detection(s)); running GPU batch inference on {len(raw_image_paths)} raw frame(s)…",
+        )
         raw_results, manifest = self.run_standalone_batch(
             raw_image_paths, batch_id=batch_id, source_root=raw_source_root,
             anomaly_output_folder=anomaly_output_folder,
@@ -3006,6 +3854,12 @@ class InferencePipeline:
         if ortho_res.coordinate_space == "georeferenced" and ortho_res.crs and ortho_res.transform:
             try:
                 from .photo_registration import OrthomosaicRegistrar
+                self._progress(
+                    phase="registering_raw_images",
+                    asset_current=0,
+                    asset_total=len(raw_results),
+                    message=f"Option 2: initializing OrthomosaicRegistrar for {len(raw_results)} raw frame(s)…",
+                )
                 with OrthomosaicRegistrar(
                     ortho_path, target_crs=ortho_res.crs_wkt or ortho_res.crs,
                     calibration_path=calibration_path, calibration_crs=calibration_crs,
@@ -3021,36 +3875,72 @@ class InferencePipeline:
                     registration_workers_used = registration_workers
                     registrations_by_index: dict[int, Any] = {}
                     if registration_total:
-                        with ThreadPoolExecutor(max_workers=registration_workers,
-                                                thread_name_prefix="raw-frame-registration") as pool:
-                            future_indexes = {
-                                pool.submit(registrar.register, raw_results[index].asset_path): index
-                                for index in registration_indices
-                            }
+                        from concurrent.futures import FIRST_COMPLETED, wait as _wait_futures
+
+                        reg_pool = ThreadPoolExecutor(
+                            max_workers=registration_workers,
+                            thread_name_prefix="raw-frame-registration",
+                        )
+                        reg_completed_ok = False
+                        reg_aligned_cnt = 0
+                        max_in_flight = max(registration_workers * 3, 12)
+                        try:
                             completed = 0
-                            for future in as_completed(future_indexes):
-                                result_index = future_indexes[future]
-                                completed += 1
-                                try:
-                                    registrations_by_index[result_index] = future.result()
-                                except InferenceCancelled:
-                                    raise
-                                except Exception as exc:
-                                    # A single frame registration failure must not discard
-                                    # valid results from other frames in the same survey.
-                                    from .photo_registration import ImageRegistration
-                                    logging.exception("Raw-frame registration failed for %s",
-                                                      raw_results[result_index].asset_path)
-                                    registrations_by_index[result_index] = ImageRegistration(
-                                        "unregistered", None, None, 0, 0, 0.0, None, False,
-                                        f"Registration attempt failed safely: {type(exc).__name__}: {exc}",
-                                    )
-                                self._progress(
-                                    phase="registering_raw_images", asset_path=raw_results[result_index].asset_path,
-                                    asset_current=completed, asset_total=registration_total,
-                                    message=(f"Registered raw frame {completed}/{registration_total}: "
-                                             f"{Path(raw_results[result_index].asset_path).name}; preserving source order."),
+                            submit_cursor = 0
+                            pending_futures: dict[Any, int] = {}
+
+                            def _top_up_reg_window() -> None:
+                                nonlocal submit_cursor
+                                while submit_cursor < registration_total and len(pending_futures) < max_in_flight:
+                                    idx_next = registration_indices[submit_cursor]
+                                    submit_cursor += 1
+                                    fut = reg_pool.submit(registrar.register, raw_results[idx_next].asset_path)
+                                    pending_futures[fut] = idx_next
+
+                            _top_up_reg_window()
+                            while pending_futures:
+                                self._check_cancelled()
+                                done_set, _ = _wait_futures(
+                                    pending_futures.keys(), timeout=0.25, return_when=FIRST_COMPLETED
                                 )
+                                if not done_set:
+                                    continue
+                                for future in done_set:
+                                    self._check_cancelled()
+                                    result_index = pending_futures.pop(future)
+                                    completed += 1
+                                    try:
+                                        reg_out = future.result()
+                                        registrations_by_index[result_index] = reg_out
+                                        if getattr(reg_out, "status", None) == "registered":
+                                            reg_aligned_cnt += 1
+                                    except InferenceCancelled:
+                                        raise
+                                    except Exception as exc:
+                                        from .photo_registration import ImageRegistration
+                                        logging.exception("Raw-frame registration failed for %s",
+                                                          raw_results[result_index].asset_path)
+                                        registrations_by_index[result_index] = ImageRegistration(
+                                            "unregistered", None, None, 0, 0, 0.0, None, False,
+                                            f"Registration attempt failed safely: {type(exc).__name__}: {exc}",
+                                        )
+                                    if completed == 1 or completed == registration_total or (completed % max(1, min(10, registration_total // 8 or 1))) == 0:
+                                        self._progress(
+                                            phase="registering_raw_images", asset_path=raw_results[result_index].asset_path,
+                                            asset_current=completed, asset_total=registration_total,
+                                            message=(
+                                                f"Registration {completed}/{registration_total} ({registration_workers} threads · "
+                                                f"{reg_aligned_cnt} aligned, {completed - reg_aligned_cnt} skipped): "
+                                                f"{Path(raw_results[result_index].asset_path).name}."
+                                            ),
+                                        )
+                                _top_up_reg_window()
+                            reg_completed_ok = True
+                        finally:
+                            if reg_completed_ok:
+                                reg_pool.shutdown(wait=True)
+                            else:
+                                reg_pool.shutdown(wait=False, cancel_futures=True)
                     # Apply results to the lists in original input order. Registration
                     # completion order never affects detections, exports or review UI.
                     for result_index, result in enumerate(raw_results):
@@ -3136,6 +4026,11 @@ class InferencePipeline:
                             "homography": (
                                 [list(r) for r in registration.homography]
                                 if (registration.status == "registered" and registration.homography is not None and registration.absolute_anchor_verified)
+                                else None
+                            ),
+                            "support_polygon": (
+                                [list(pt) for pt in registration.support_polygon]
+                                if (registration.status == "registered" and registration.support_polygon)
                                 else None
                             ),
                             "status": display_registration_status,
@@ -3277,7 +4172,7 @@ class InferencePipeline:
                                 if tm_chk and tm_chk[0] and (tm_chk[0].get("delta_t_c") or 0.0) >= 3.5:
                                     confirmed_in_neighbor = True
                             except Exception:
-                                pass
+                                logging.getLogger(__name__).debug("Non-fatal fallback at line 3333", exc_info=True)
                         if confirmed_in_neighbor:
                             cur_frames.add(f_key)
                             extra_aliases.append(f_key)
@@ -3316,18 +4211,31 @@ class InferencePipeline:
 
             pass1_high = [d for d in primary_image if float(d.confidence) >= self.config.conf_thresh]
             pass2_low = [d for d in primary_image if float(d.confidence) < self.config.conf_thresh]
+            self._progress(
+                phase="hybrid_triangulation",
+                asset_current=len(raw_results),
+                asset_total=len(raw_results),
+                message=f"Option 2 Pass-2 & triangulation: {len(pass1_high)} primary + {len(pass2_low)} low-conf candidate(s)…",
+            )
+            _p2_rgb_cache: dict[str, np.ndarray] = {}
 
             def _redetect_single_frame_neighbor(img_path_str: str, poly_px_list: list[list[float]], floor_val: float) -> list[OBBDetection]:
                 try:
-                    _asset_p, _inf_p, rgb_arr, _err_p = self._prepare_full_image(
-                        img_path_str,
-                        self.multiband_profile,
-                        thermal_contrast_normalization=self.config.thermal_contrast_normalization,
-                        thermal_contrast_method="clahe" if self.config.thermal_contrast_method == "none" else self.config.thermal_contrast_method,
-                        thermal_contrast_tables_only=False,
-                    )
+                    rgb_arr = _p2_rgb_cache.get(img_path_str)
                     if rgb_arr is None:
-                        return []
+                        _asset_p, _inf_p, rgb_arr, _err_p = self._prepare_full_image(
+                            img_path_str,
+                            self.multiband_profile,
+                            thermal_contrast_normalization=self.config.thermal_contrast_normalization,
+                            thermal_contrast_method="clahe" if self.config.thermal_contrast_method == "none" else self.config.thermal_contrast_method,
+                            thermal_contrast_tables_only=False,
+                            force_grayscale=bool(self.config.force_grayscale),
+                        )
+                        if rgb_arr is None:
+                            return []
+                        if len(_p2_rgb_cache) >= 16:
+                            _p2_rgb_cache.pop(next(iter(_p2_rgb_cache)))
+                        _p2_rgb_cache[img_path_str] = rgb_arr
                     xs_p = [float(pt[0]) for pt in poly_px_list]
                     ys_p = [float(pt[1]) for pt in poly_px_list]
                     ih_p, iw_p = rgb_arr.shape[:2]
@@ -3456,6 +4364,12 @@ class InferencePipeline:
                         (idx_in_fused, {"class_index": det_updated.class_index, "polygon_px": m["polygon_px"]})
                     )
         if per_raw_image_queries:
+            self._progress(
+                phase="fusing_option2_results",
+                asset_current=len(raw_results),
+                asset_total=len(raw_results),
+                message=f"Option 2 fusion & glare-filtered radiometry across {len(per_raw_image_queries)} registered raw frame(s) ({len(enriched_fused)} fused detection(s))…",
+            )
             collected_by_fused: dict[int, list[dict[str, object]]] = {}
             try:
                 query_entries = list(per_raw_image_queries.items())
@@ -3507,7 +4421,7 @@ class InferencePipeline:
                                 **{k: v for k, v in tm_u.items() if hasattr(enriched_fused[idx_u], k)},
                             )
                 except Exception:
-                    pass
+                    logging.getLogger(__name__).debug("Non-fatal fallback at line 3563", exc_info=True)
         fused_detections = tuple(enriched_fused)
         primary_map = None
         if ortho_res.coordinate_space == "georeferenced":

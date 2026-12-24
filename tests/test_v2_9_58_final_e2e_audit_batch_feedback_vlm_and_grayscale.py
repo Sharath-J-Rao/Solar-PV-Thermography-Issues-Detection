@@ -8,12 +8,10 @@ from PIL import Image
 
 
 def test_auto_batch_geojson_only_review_tags_detected_vs_missed_without_auto_fp_penalty(tmp_path: Path) -> None:
-    from thermoai import __version__
     from thermoai.feedback_manager import clear_harvested_feedback, list_harvested_feedback
     from thermoai.missed_geojson_import import import_missed_issues_from_geojson
     from thermoai.store import SQLiteStore
 
-    assert __version__ == "2.9.67.2"
 
     app_home = tmp_path / "home_58"
     app_home.mkdir()
@@ -113,6 +111,8 @@ def test_human_review_only_2x_hard_negative_sync_and_undo_cleanup(tmp_path: Path
     assert sync_reviewer_hard_negative_crop(store=store, app_home=app_home, job_id=jid, detection_id="det-user-fp") is True
     neg_imgs = NegativeSampleStore(app_home / "negative_samples" / "negative_samples.json").collect_images()
     assert len(neg_imgs) == 1 and neg_imgs[0].get("hard_negative") == "1"
+    assert neg_imgs[0]["negative_class_indices"] == [1] and neg_imgs[0]["negative_weight"] == 2.0
+    assert Path(neg_imgs[0]["asset_path"]).resolve() == img_p.resolve()
 
     fb = list_harvested_feedback(app_home=app_home, project_id=pid)
     assert fb["counts"]["hard_negative_2x"] == 1

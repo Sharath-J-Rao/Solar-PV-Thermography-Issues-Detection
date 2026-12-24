@@ -1,0 +1,52 @@
+"""Pytest session/function isolation so inherited live-server SOLARPV_* env vars never break temp-dir tests."""
+from __future__ import annotations
+
+import pytest
+
+_STRIP_INHERITED_ENV_KEYS = (
+    "SOLARPV_HOME",
+    "SOLARPV_MUTEX_NAMESPACE",
+    "SOLARPV_APP_HOME",
+    "HELIORISE_APP_HOME",
+    "HELIORISE_HOME",
+    "DRONETHERMO_DATA",
+    "SOLARPV_DEPLOY_MODE",
+    "SOLARPV_DATA_ROOT",
+    "SOLARPV_API_TOKEN",
+    "SOLARPV_ALLOWED_HOSTS",
+    "SOLARPV_JWT_SECRET",
+    "SOLARPV_JWT_PUBLIC_KEY",
+    "SOLARPV_JWT_JWKS_URL",
+    "SOLARPV_JWT_ALGORITHMS",
+    "SOLARPV_JWT_ISSUER",
+    "SOLARPV_JWT_AUDIENCE",
+    "SOLARPV_ALLOWED_TENANT_ID",
+    "SOLARPV_VERSION_STATE_FILE",
+    "SOLARPV_SHARED_STATE_DIR",
+    "SOLARPV_INFERENCE_DISPATCH_MODE",
+    "SOLARPV_TRAINING_DISPATCH_MODE",
+    "SOLARPV_INFERENCE_ONLY",
+    "SOLARPV_ENABLE_AI_COPILOT",
+    "SOLARPV_ENABLE_EXTERNAL_CLIENT_API",
+    "SOLARPV_ENABLE_HOSTED_DOCS",
+    "SOLARPV_ALLOW_HOSTED_TEST_RUNNER",
+    "SOLARPV_MCP_AUTO_APPROVE",
+    "SOLARPV_MCP_AUTO_APPROVE_TOOLS",
+    "SOLARPV_RATE_LIMIT_RPM",
+    "SOLARPV_TRAINING_CANCEL_GRACE_SECONDS",
+    "SOLARPV_WORKER_CANCEL_GRACE_SECONDS",
+    "SOLARPV_EMAIL_ENABLED",
+    "SOLARPV_EMAIL_PROVIDER",
+    "SOLARPV_EMAIL_TO",
+    "SOLARPV_EMAIL_FROM",
+    "SOLARPV_SMTP_USER",
+    "SOLARPV_SMTP_PASSWORD",
+    "SOLARPV_SMTP_HOST",
+)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_inherited_solarpv_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Clear inherited live-desktop/hosted SOLARPV_* env vars before each test runs."""
+    for key in _STRIP_INHERITED_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)

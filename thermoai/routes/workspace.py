@@ -59,12 +59,17 @@ def build_router(
             raise HTTPException(status_code=400, detail="Directory is unavailable within the hosted data root.")
 
     @router.post("/api/v1/browse")
-    def browse_path(request: BrowseRequest) -> dict[str, str]:
+    def browse_path(request: BrowseRequest) -> dict[str, Any]:
         if deploy_mode == "hosted":
             raise HTTPException(status_code=403, detail="Native file dialogs are disabled in hosted mode.")
         start = request.initial_dir if request.initial_dir and Path(request.initial_dir).is_dir() else ""
         try:
-            return {"path": run_native_dialog(request.kind, request.title, start)}
+            raw_sel = run_native_dialog(request.kind, request.title, start)
+            if request.kind == "files":
+                paths_out = [p.strip() for p in str(raw_sel or "").splitlines() if p.strip()]
+                parent_d = str(Path(paths_out[0]).parent) if paths_out else ""
+                return {"path": (paths_out[0] if paths_out else ""), "paths": paths_out, "parent_dir": parent_d}
+            return {"path": raw_sel}
         except dialog_unavailable_cls as exc:
             raise HTTPException(status_code=500, detail=f"Browse dialog failed: {exc}") from exc
 

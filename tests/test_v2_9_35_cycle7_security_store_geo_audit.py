@@ -42,7 +42,13 @@ def test_annotation_and_negative_samples_hosted_path_jails_reject_traversal_and_
             assert raised, f"Expected PathBoundaryError for {bad}"
 
     link_inside = data_root / "linked_ortho.png"
-    link_inside.symlink_to(inside_img)
+    try:
+        link_inside.symlink_to(inside_img)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:
+            raise
+        import pytest
+        pytest.skip("Windows symlink privilege unavailable")
     local_storage = LocalObjectStorage(data_root)
     assert local_storage.exists(parse_object_uri("ortho.png")) is True
     assert local_storage.exists(parse_object_uri("linked_ortho.png")) is False
@@ -85,7 +91,7 @@ def test_store_list_project_runs_populates_active_detection_count_and_csv_neutra
     assert runs[0]["detection_count"] == 2
 
     assert _safe_csv_cell(2) == 2
-    assert _safe_csv_cell("=CMD|' /C calc'!A0") == "'=CMD|' /C calc'!A0"
+    assert _safe_csv_cell("=1+1") == "'=1+1"
     assert _safe_csv_cell(" +SUM(A1:A2)") == "' +SUM(A1:A2)"
     assert _safe_csv_cell("ortho_only") == "ortho_only"
 

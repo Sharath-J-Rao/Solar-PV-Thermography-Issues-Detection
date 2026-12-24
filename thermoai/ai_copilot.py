@@ -1,5 +1,6 @@
 """Allowlisted AI Co-Pilot tools and short-lived, user-confirmed actions."""
 from __future__ import annotations
+import logging
 
 import hashlib
 import json
@@ -31,6 +32,23 @@ _SETTING_SECTIONS = list(FIELDS.keys())  # ["TRAINING", "DETECTION", "AI_COPILOT
 
 TOOLS = [
     _tool("list_jobs", "List recent SolarPV training and inference jobs.", {}, []),
+    _tool("list_training_runs",
+          "List SolarPV training runs with final mAP/loss metrics and sequential stage counts. Filterable by mode ('all', 'standard', or 'sequential').",
+          {"mode": {"type": "string", "enum": ["all", "standard", "sequential"]},
+           "limit": {"type": "integer", "minimum": 1, "maximum": 100}}, []),
+    _tool("get_training_metrics",
+          "Read detailed epoch metrics, consolidated Hotspot / Cell Failure classwise validation accuracy, and per-stage sequential training metrics for a selected run_name.",
+          {"run_name": {"type": "string", "minLength": 1, "maxLength": 160},
+           "stage_index": {"type": "integer", "minimum": 1, "maximum": 64},
+           "max_epochs": {"type": "integer", "minimum": 1, "maximum": 100}}, ["run_name"]),
+    _tool("get_live_training_metrics",
+          "Read live in-progress training batch/epoch telemetry, active sequential stage, and latest validation metrics.",
+          {}, []),
+    _tool("recommend_training_settings",
+          "Inspect the prepared or parent training dataset, class balance, image resolution, GPU VRAM, and recent standard/sequential run metrics to recommend concrete settings (Variant, Epochs, Batch, ImgSz, LR0, Optimizer, SplitStrategy, Sequential_Class_Finetuning) for the next training run.",
+          {"dataset_parent": {"type": "string", "maxLength": 4096},
+           "data_yaml": {"type": "string", "maxLength": 4096},
+           "run_goal": {"type": "string", "enum": ["fresh_model", "fine_tune", "sequential_rare_classes"]}}, []),
     _tool("get_job", "Get a job's status, progress and sanitized error details.",
           {"job_id": {"type": "string"}}, ["job_id"]),
     _tool("list_settings",
@@ -176,7 +194,8 @@ TOOLS = [
 ]
 
 TOOLS.append(_tool("audit_folder_labels_for_ground", "Inspect YOLO-OBB labels in a dataset folder (using VLM vision crops + thermal boundary checks) to flag any boxes covering bare ground or inter-row soil.", {"root": {"type": "string", "minLength": 1, "maxLength": 4096}, "max_images": {"type": "integer", "minimum": 1, "maximum": 120}}, ["root"]))
-READ_ONLY_TOOLS = {"audit_folder_labels_for_ground", "list_jobs", "get_job", "list_settings", "get_setting", "list_detections", "analyze_detection_patterns", "list_visual_patterns"}
+READ_ONLY_TOOLS = {
+    "list_training_runs", "get_training_metrics", "get_live_training_metrics", "recommend_training_settings","audit_folder_labels_for_ground", "list_jobs", "get_job", "list_settings", "get_setting", "list_detections", "analyze_detection_patterns", "list_visual_patterns"}
 _PENDING: dict[str, tuple[float, str, dict[str, Any]]] = {}
 _PENDING_LOCK = threading.Lock()
 
@@ -292,6 +311,8 @@ class PendingActionLedger:
 
     def __init__(self, path: str | Path, *, max_pending: int = 100):
         self.path = Path(path).expanduser().absolute()
+        if is_link_or_reparse_point(self.path.parent):
+            raise RuntimeError("Co-Pilot action ledger parent directory cannot be a symbolic link or reparse point.")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         if is_link_or_reparse_point(self.path) or (self.path.exists() and not is_regular_nonsymlink_file(self.path)):
             raise RuntimeError("Co-Pilot action ledger must be a regular, non-linked file.")
@@ -306,13 +327,16 @@ class PendingActionLedger:
                 action_name TEXT NOT NULL,
                 arguments_json TEXT NOT NULL,
                 created_at TEXT NOT NULL,
-                expires_at TEXT NOT NULL
+                expires_at TEXT NOT NULL,
+                consumed_at TEXT
             )""")
             columns = {str(row["name"]) for row in conn.execute("PRAGMA table_info(pending_actions)").fetchall()}
             if "conversation_id" not in columns:
                 # Previously staged approvals had no conversation binding. They
                 # are ephemeral and must not survive this security migration.
                 conn.execute("ALTER TABLE pending_actions ADD COLUMN conversation_id TEXT NOT NULL DEFAULT ''")
+            if "consumed_at" not in columns:
+                conn.execute("ALTER TABLE pending_actions ADD COLUMN consumed_at TEXT")
             conn.execute("DELETE FROM pending_actions WHERE conversation_id='' ")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_pending_actions_expiry ON pending_actions(expires_at)")
             conn.execute(
@@ -323,11 +347,11 @@ class PendingActionLedger:
             try:
                 os.chmod(self.path, 0o600)
             except OSError:
-                pass
+                logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 344")
 
     @contextmanager
     def _connect(self):
-        if is_link_or_reparse_point(self.path) or (self.path.exists() and not is_regular_nonsymlink_file(self.path)):
+        if is_link_or_reparse_point(self.path.parent) or is_link_or_reparse_point(self.path) or (self.path.exists() and not is_regular_nonsymlink_file(self.path)):
             raise RuntimeError("Co-Pilot action ledger path changed to a linked or non-regular file.")
         conn = sqlite3.connect(self.path, timeout=10.0)
         conn.row_factory = sqlite3.Row
@@ -382,26 +406,60 @@ class PendingActionLedger:
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            conn.execute("DELETE FROM pending_actions WHERE expires_at<=?", (now,))
             row = conn.execute(
-                "SELECT conversation_id,action_name,arguments_json FROM pending_actions "
+                "SELECT conversation_id,action_name,arguments_json,consumed_at FROM pending_actions "
                 "WHERE token_hash=? AND expires_at>?",
                 (token_hash, now),
             ).fetchone()
-            if row is None:
-                conn.execute("DELETE FROM pending_actions WHERE token_hash=? OR expires_at<=?", (token_hash, now))
+            if row is None or row["consumed_at"] is not None:
                 return None
             # A mismatched conversation must not consume the legitimate token;
             # the correct conversation can still approve or decline it.
             if str(row["conversation_id"]) != conversation_key:
                 return None
-            conn.execute("DELETE FROM pending_actions WHERE token_hash=?", (token_hash,))
+            cur = conn.execute(
+                "UPDATE pending_actions SET consumed_at=? WHERE token_hash=? AND consumed_at IS NULL",
+                (now, token_hash),
+            )
+            if cur.rowcount != 1:
+                return None
             try:
                 arguments = json.loads(row["arguments_json"])
             except (TypeError, ValueError, json.JSONDecodeError):
+                conn.execute("DELETE FROM pending_actions WHERE token_hash=?", (token_hash,))
                 return None
             if not isinstance(arguments, dict):
+                conn.execute("DELETE FROM pending_actions WHERE token_hash=?", (token_hash,))
                 return None
             return str(row["action_name"]), arguments
+
+    def release(self, token_hash: str, *, conversation_id: str) -> bool:
+        """Restore a claimed Co-Pilot token if downstream execution fails before completion."""
+        conversation_key = _normalized_conversation_id(conversation_id)
+        if conversation_key is None:
+            return False
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            cur = conn.execute(
+                "UPDATE pending_actions SET consumed_at=NULL WHERE token_hash=? AND conversation_id=? "
+                "AND expires_at>? AND consumed_at IS NOT NULL",
+                (token_hash, conversation_key, now),
+            )
+            return cur.rowcount > 0
+
+    def finalize(self, token_hash: str, *, conversation_id: str) -> None:
+        """Permanently remove a claimed Co-Pilot token after successful execution."""
+        conversation_key = _normalized_conversation_id(conversation_id)
+        if conversation_key is None:
+            return
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "DELETE FROM pending_actions WHERE token_hash=? AND conversation_id=?",
+                (token_hash, conversation_key),
+            )
 
     def discard(self, token_hash: str, *, conversation_id: str) -> bool:
         conversation_key = _normalized_conversation_id(conversation_id)
@@ -410,10 +468,22 @@ class PendingActionLedger:
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             cursor = conn.execute(
-                "DELETE FROM pending_actions WHERE token_hash=? AND conversation_id=?",
+                "DELETE FROM pending_actions WHERE token_hash=? AND conversation_id=? AND consumed_at IS NULL",
                 (token_hash, conversation_key),
             )
             return cursor.rowcount > 0
+
+    def clear_conversation(self, *, conversation_id: str) -> int:
+        conversation_key = _normalized_conversation_id(conversation_id)
+        if conversation_key is None:
+            return 0
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            cursor = conn.execute(
+                "DELETE FROM pending_actions WHERE conversation_id=?",
+                (conversation_key,),
+            )
+            return int(cursor.rowcount or 0)
 
     def protected_attachment_ids(self) -> set[str]:
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -421,7 +491,7 @@ class PendingActionLedger:
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             conn.execute("DELETE FROM pending_actions WHERE expires_at<=?", (now,))
-            rows = conn.execute("SELECT arguments_json FROM pending_actions WHERE expires_at>?", (now,)).fetchall()
+            rows = conn.execute("SELECT arguments_json FROM pending_actions WHERE expires_at>? AND consumed_at IS NULL", (now,)).fetchall()
             for row in rows:
                 try:
                     arguments = json.loads(row["arguments_json"])
@@ -488,6 +558,18 @@ def discard_pending_action(token: str, *, ledger: PendingActionLedger | None = N
         return _PENDING.pop(str(token), None) is not None
 
 
+def clear_pending_actions_for_conversation(
+    conversation_id: str | None, *, ledger: PendingActionLedger | None = None
+) -> int:
+    """Drop all staged pending actions belonging to a cleared AI Advisor conversation."""
+    if ledger is not None:
+        try:
+            return ledger.clear_conversation(conversation_id=str(conversation_id or ""))
+        except (UnicodeEncodeError, ValueError):
+            return 0
+    return 0
+
+
 def consume_pending_action(token: str, *, ledger: PendingActionLedger | None = None,
                            conversation_id: str | None = None) -> tuple[str, dict[str, Any]] | None:
     if ledger is not None:
@@ -500,6 +582,26 @@ def consume_pending_action(token: str, *, ledger: PendingActionLedger | None = N
     if item is None or item[0] <= time.monotonic():
         return None
     return item[1], item[2]
+
+
+def release_pending_action(token: str, *, ledger: PendingActionLedger | None = None,
+                           conversation_id: str | None = None) -> bool:
+    """Restore a claimed Co-Pilot approval token when downstream action execution fails."""
+    if ledger is not None:
+        try:
+            return ledger.release(_token_digest(token), conversation_id=str(conversation_id or ""))
+        except (UnicodeEncodeError, ValueError):
+            return False
+    return False
+
+
+def finalize_pending_action(token: str, *, ledger: PendingActionLedger | None = None,
+                            conversation_id: str | None = None) -> None:
+    if ledger is not None:
+        try:
+            ledger.finalize(_token_digest(token), conversation_id=str(conversation_id or ""))
+        except (UnicodeEncodeError, ValueError):
+            return
 
 
 # --------------------------------------------------------------------------- UI context

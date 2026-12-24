@@ -20,6 +20,9 @@ Architecture (SolarPV v2.9.59):
 """
 from __future__ import annotations
 
+import os
+import logging
+
 import hashlib
 import io
 import json
@@ -99,25 +102,109 @@ DEFAULT_IEC_RAG_RULES: tuple[dict[str, Any], ...] = (
 class HybridRAGStore:
     """Persistent IEC TS 62446-3 + Site-Rule RAG knowledge store for VLM triage and SFT export."""
 
+    _CANONICAL_SIMPLE_PID_RE = re.compile(r"^[a-z0-9](?:[a-z0-9_-]{0,62}[a-z0-9])?$")
+
     def __init__(self, app_home: str | Path) -> None:
+        from .filesystem import is_link_or_reparse_point
         self.app_home = Path(app_home)
+        if is_link_or_reparse_point(self.app_home):
+            raise ValueError("Application home directory cannot be a symbolic link or reparse point.")
         self.rag_dir = self.app_home / "vlm_rag"
+        if is_link_or_reparse_point(self.rag_dir):
+            raise ValueError("VLM RAG storage directory cannot be a symbolic link or reparse point.")
         self.rag_dir.mkdir(parents=True, exist_ok=True)
 
     def _rules_file(self, project_id: str) -> Path:
-        safe_pid = re.sub(r"[^A-Za-z0-9._-]+", "_", str(project_id or "default"))
-        return self.rag_dir / f"{safe_pid}_rules.json"
+        import hashlib
+        from .filesystem import is_link_or_reparse_point
+        if is_link_or_reparse_point(self.rag_dir):
+            raise ValueError("VLM RAG storage directory cannot be a symbolic link or reparse point.")
+        raw_pid = str("default" if project_id is None or project_id == "" else project_id)
+        if "--" not in raw_pid and self._CANONICAL_SIMPLE_PID_RE.fullmatch(raw_pid):
+            stem = raw_pid
+        else:
+            prefix = re.sub(r"[^a-z0-9_-]+", "_", raw_pid.casefold()).strip("_-")[:24] or "proj"
+            digest = hashlib.sha256(raw_pid.encode("utf-8")).hexdigest()[:16]
+            stem = f"{prefix}--{digest}"
+        target = self.rag_dir / f"{stem}_rules.json"
+        if is_link_or_reparse_point(target):
+            raise ValueError("VLM RAG rules file cannot be a symbolic link or reparse point.")
+        return target
 
-    def list_rules(self, project_id: str = "default") -> list[dict[str, Any]]:
-        custom: list[dict[str, Any]] = []
-        p = self._rules_file(project_id)
-        if p.is_file():
+    def _read_validated_custom_rules(self, p: Path, *, strict: bool) -> list[dict[str, Any]]:
+        import logging
+        from .filesystem import is_link_or_reparse_point
+        if is_link_or_reparse_point(p):
+            raise ValueError("VLM RAG rules file cannot be a symbolic link or reparse point.")
+        if not p.exists():
+            return []
+        raw_bytes: bytes | None = None
+        try:
+            if not p.is_file():
+                raise ValueError(f"VLM RAG rules path is not a regular file: {p.name}")
+            raw_bytes = p.read_bytes()
+            loaded = json.loads(raw_bytes.decode("utf-8"))
+            if not isinstance(loaded, list) or any(not isinstance(item, dict) for item in loaded):
+                raise ValueError(f"VLM RAG rules file {p.name} must contain a JSON array of rule objects.")
+            return [r for r in loaded if isinstance(r, dict) and r.get("rule_id")]
+        except Exception as exc:
+            logging.getLogger(__name__).error("Failed to read/validate VLM RAG rules file %s: %s", p, exc)
+            if not strict:
+                return []
+            if raw_bytes is not None:
+                ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                quarantine = self.rag_dir / f".{p.name}.corrupt-{ts}-{uuid.uuid4().hex[:8]}.bak"
+                try:
+                    self._atomic_write_bytes(quarantine, raw_bytes)
+                except OSError:
+                    logging.getLogger(__name__).debug("Quarantine snapshot write skipped for %s", p, exc_info=True)
+            raise ValueError(
+                f"Existing VLM RAG rules file '{p.name}' is malformed or unreadable and was preserved without overwriting."
+            ) from exc
+
+    def _atomic_write_bytes(self, target: Path, payload_bytes: bytes) -> None:
+        import logging
+        import stat as _stat
+        from .filesystem import is_link_or_reparse_point
+        if is_link_or_reparse_point(self.rag_dir) or is_link_or_reparse_point(target):
+            raise ValueError("Refusing to write VLM RAG data through a symbolic link or reparse point.")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        tmp_path = self.rag_dir / f".{target.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+        fd = os.open(str(tmp_path), flags, 0o600)
+        try:
+            st = os.fstat(fd)
+            if not _stat.S_ISREG(st.st_mode):
+                raise ValueError("Temporary VLM RAG file is not a regular file.")
+            view = memoryview(payload_bytes)
+            written = 0
+            while written < len(payload_bytes):
+                written += os.write(fd, view[written:])
+            os.fsync(fd)
+        except Exception:
             try:
-                loaded = json.loads(p.read_text(encoding="utf-8"))
-                if isinstance(loaded, list):
-                    custom = [r for r in loaded if isinstance(r, dict) and r.get("rule_id")]
-            except Exception:
-                custom = []
+                os.close(fd)
+            except OSError:
+                logging.getLogger(__name__).debug("RAG temp fd close skipped", exc_info=True)
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                logging.getLogger(__name__).debug("RAG temp unlink skipped", exc_info=True)
+            raise
+        os.close(fd)
+        try:
+            if is_link_or_reparse_point(target):
+                raise ValueError("Target VLM RAG file became a symbolic link or reparse point before commit.")
+            os.replace(str(tmp_path), str(target))
+        except Exception:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                logging.getLogger(__name__).debug("RAG temp cleanup skipped", exc_info=True)
+            raise
+
+    def list_rules(self, project_id: str = "default", *, strict: bool = False) -> list[dict[str, Any]]:
+        p = self._rules_file(project_id)
+        custom = self._read_validated_custom_rules(p, strict=strict)
         by_id = {r["rule_id"]: dict(r, builtin=True) for r in DEFAULT_IEC_RAG_RULES}
         for r in custom:
             by_id[str(r["rule_id"])] = {**r, "builtin": False}
@@ -139,14 +226,8 @@ class HybridRAGStore:
             raise ValueError("RAG rule title and guidance text are required.")
         rid = str(rule_id or f"site-{uuid.uuid4().hex[:10]}").strip()
         p = self._rules_file(project_id)
-        existing: list[dict[str, Any]] = []
-        if p.is_file():
-            try:
-                raw = json.loads(p.read_text(encoding="utf-8"))
-                if isinstance(raw, list):
-                    existing = [x for x in raw if isinstance(x, dict) and x.get("rule_id") != rid]
-            except Exception:
-                existing = []
+        loaded = self._read_validated_custom_rules(p, strict=True)
+        existing = [x for x in loaded if isinstance(x, dict) and str(x.get("rule_id")) != rid]
         new_rule = {
             "rule_id": rid,
             "standard": str(standard or "Site SOP").strip()[:100],
@@ -156,28 +237,21 @@ class HybridRAGStore:
             "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
         existing.append(new_rule)
-        tmp = p.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(existing, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        tmp.replace(p)
+        encoded = (json.dumps(existing, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+        self._atomic_write_bytes(p, encoded)
         return new_rule
 
     def delete_rule(self, project_id: str, rule_id: str) -> bool:
         p = self._rules_file(project_id)
-        if not p.is_file():
+        if not p.exists():
             return False
-        try:
-            raw = json.loads(p.read_text(encoding="utf-8"))
-            if not isinstance(raw, list):
-                return False
-            kept = [x for x in raw if isinstance(x, dict) and str(x.get("rule_id")) != str(rule_id)]
-            if len(kept) == len(raw):
-                return False
-            tmp = p.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(kept, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-            tmp.replace(p)
-            return True
-        except Exception:
+        raw = self._read_validated_custom_rules(p, strict=True)
+        kept = [x for x in raw if isinstance(x, dict) and str(x.get("rule_id")) != str(rule_id)]
+        if len(kept) == len(raw):
             return False
+        encoded = (json.dumps(kept, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+        self._atomic_write_bytes(p, encoded)
+        return True
 
     def retrieve_context(
         self,
@@ -223,6 +297,9 @@ def coalesce_collinear_linear_anomalies(
     *,
     conf_floor: float = 0.12,
     conf_thresh: float = 0.25,
+    source_width: int | None = None,
+    source_height: int | None = None,
+    cancel_check: Callable[[], None] | None = None,
 ) -> list[OBBDetection]:
     """Promote and coalesce collinear Pass-2 sub-threshold fragments for String Hot, String Short, Tracker Malfunction & Combiner Box Offline."""
     items = list(detections)
@@ -268,33 +345,63 @@ def coalesce_collinear_linear_anomalies(
             x = parent[x]
         return x
 
+    # HR-65-POST-TILE-HANG-FIX: Replace O(N^2) pairwise pa.distance(pb) loop (which froze 30-50 min at conf=0.10)
+    # with per-class Shapely STRtree spatial index + cached centroids + cooperative cancel_check!
+    from shapely.geometry import box as _shp_box
+    from .obb import _spatial_candidates, _spatial_index
+
     valid_lin = sorted(polys.keys())
-    for i_pos, idx_a in enumerate(valid_lin):
-        da = items[idx_a]
-        pa = polys[idx_a]
-        ang_a, maj_a, min_a = axes[idx_a]
-        for idx_b in valid_lin[i_pos + 1 :]:
-            db = items[idx_b]
-            if da.class_index != db.class_index:
-                continue
-            pb = polys[idx_b]
-            ang_b, maj_b, min_b = axes[idx_b]
-            d_ang = abs(ang_a - ang_b) % math.pi
-            d_ang = min(d_ang, math.pi - d_ang)
-            if math.degrees(d_ang) > 18.0:
-                continue
-            short_ref = min(min_a, min_b)
-            max_gap = short_ref * (2.5 if int(da.class_index) == 33 else 2.2)
-            if float(pa.distance(pb)) > max_gap:
-                continue
-            dx_c = float(pb.centroid.x - pa.centroid.x)
-            dy_c = float(pb.centroid.y - pa.centroid.y)
-            cross_track = abs(-math.sin(ang_a) * dx_c + math.cos(ang_a) * dy_c)
-            max_cross = (1.15 if int(da.class_index) == 33 else 0.55) * max(min_a, min_b)
-            if cross_track <= max_cross:
-                ra, rb = find(idx_a), find(idx_b)
-                if ra != rb:
-                    parent[rb] = ra
+    centroids = {idx: (float(polys[idx].centroid.x), float(polys[idx].centroid.y)) for idx in valid_lin}
+    by_cls: dict[int, list[int]] = {}
+    for idx in valid_lin:
+        by_cls.setdefault(int(items[idx].class_index), []).append(idx)
+
+    for cls_id, cls_indices in by_cls.items():
+        if len(cls_indices) < 2:
+            continue
+        cls_polys = [polys[idx] for idx in cls_indices]
+        tree, id_map, wkb_map, tree_indices = _spatial_index(cls_polys)
+        gap_mult = 2.5 if cls_id == 33 else 2.2
+        cross_mult = 1.15 if cls_id == 33 else 0.55
+        for pos_a, idx_a in enumerate(cls_indices):
+            if cancel_check is not None and (pos_a & 63) == 0:
+                cancel_check()
+            pa = polys[idx_a]
+            ang_a, _maj_a, min_a = axes[idx_a]
+            cax, cay = centroids[idx_a]
+            ax0, ay0, ax1, ay1 = pa.bounds
+            search_pad = max(4.0, min_a * gap_mult)
+            if tree is not None:
+                q_box = _shp_box(ax0 - search_pad, ay0 - search_pad, ax1 + search_pad, ay1 + search_pad)
+                cand_positions = sorted(_spatial_candidates(tree, id_map, wkb_map, tree_indices, q_box, len(cls_indices)))
+            else:
+                cand_positions = range(pos_a + 1, len(cls_indices))
+            for pos_b in cand_positions:
+                if pos_b <= pos_a:
+                    continue
+                idx_b = cls_indices[pos_b]
+                if find(idx_a) == find(idx_b):
+                    continue
+                pb = polys[idx_b]
+                ang_b, _maj_b, min_b = axes[idx_b]
+                d_ang = abs(ang_a - ang_b) % math.pi
+                d_ang = min(d_ang, math.pi - d_ang)
+                if math.degrees(d_ang) > 18.0:
+                    continue
+                max_gap = min(min_a, min_b) * gap_mult
+                bx0, by0, bx1, by1 = pb.bounds
+                if bx0 > ax1 + max_gap or bx1 < ax0 - max_gap or by0 > ay1 + max_gap or by1 < ay0 - max_gap:
+                    continue
+                if float(pa.distance(pb)) > max_gap:
+                    continue
+                cbx, cby = centroids[idx_b]
+                dx_c = cbx - cax
+                dy_c = cby - cay
+                cross_track = abs(-math.sin(ang_a) * dx_c + math.cos(ang_a) * dy_c)
+                if cross_track <= cross_mult * max(min_a, min_b):
+                    ra, rb = find(idx_a), find(idx_b)
+                    if ra != rb:
+                        parent[rb] = ra
 
     groups: dict[int, list[int]] = {}
     for idx in valid_lin:
@@ -318,6 +425,12 @@ def coalesce_collinear_linear_anomalies(
         corners = tuple((float(x), float(y)) for x, y in list(mrr.exterior.coords)[:4])
         if len(corners) != 4:
             continue
+        # HR-78-STITCH-BOUNDS-CLAMP: Clamp coalesced rotated corners strictly inside [0..W, 0..H].
+        if source_width is not None and source_height is not None and source_width > 0 and source_height > 0:
+            fw, fh = float(source_width), float(source_height)
+            corners = tuple((min(fw, max(0.0, cx)), min(fh, max(0.0, cy))) for cx, cy in corners)
+            if _valid_polygon(corners) is None:
+                continue
         best_member = max((items[m] for m in members), key=lambda d: float(d.confidence))
         boosted_conf = min(0.98, max(float(best_member.confidence), conf_thresh + 0.04 * min(4, len(members))))
         consumed.update(members)
@@ -421,7 +534,7 @@ def run_pass2_and_triangulation(
                             cand = replace(cand, **{k: v for k, v in tm[0].items() if hasattr(cand, k)})
                             break
                     except Exception:
-                        pass
+                        logging.getLogger(__name__).debug("Non-fatal fallback path at line 424", exc_info=True)
 
         is_linear_cls = int(cand.class_index) in LINEAR_ARRAY_CLASS_INDICES
         distinct_cnt = len({str(v) for v in cand.source_frame_aliases if v} | ({str(cand.source_frame_id)} if cand.source_frame_id else set()))
@@ -530,7 +643,7 @@ def run_pass2_and_triangulation(
                                 elif dt_probe < 1.0:
                                     m["_verified_cool_panel"] = True
                     except Exception:
-                        pass
+                        logging.getLogger(__name__).debug("Non-fatal fallback path at line 533", exc_info=True)
                 if resend_hit:
                     frames.add(f_key)
                     extra_frames.append(f_key)
@@ -688,6 +801,7 @@ def export_vlm_sft_and_rag_package(
                 target_json = json.dumps({
                     "verdict": "reject_false_positive" if is_false_pos else "confirm_defect",
                     "class_name": None if is_false_pos else c_info["name"],
+                    "source_class": c_info["name"],
                     "display_name": "False Positive / Sun Glare" if is_false_pos else c_info["display_name"],
                     "bbox_2d": bbox_2d_sft,
                     "iec_rule_applied": rule_ref,
@@ -776,38 +890,51 @@ def export_vlm_sft_and_rag_package(
             extra_cli_lines += '    "--fp16", "True",\n'
         elif eff_prec == "bf16":
             extra_cli_lines += '    "--bf16", "True",\n'
+        lora_cli_lines = (
+            f'    "--lora_rank", "{eff_rank}",\n'
+            f'    "--lora_alpha", "{eff_alpha}",\n'
+            f'    "--lora_dropout", "{eff_drop}",\n'
+            f'    "--lora_target", {json.dumps(eff_target)},\n'
+        ) if eff_ft == "lora" else ""
         zf.writestr(
             "train_vlm_lora.py",
-            '"""Starter LoRA SFT script for Qwen2.5-VL on SolarPV reviewed thermal crops (via LLaMA-Factory)."""\n'
-            "import importlib.util, subprocess, sys\n\n"
-            'if importlib.util.find_spec("qwen_vl_utils") is None:\n'
-            '    print("WARNING: qwen-vl-utils is required for Qwen2.5-VL image preprocessing. Install with: pip install qwen-vl-utils", file=sys.stderr)\n\n'
-            "CMD = [\n"
-            '    "llamafactory-cli", "train",\n'
+            '"""Starter LoRA / Full SFT script for Qwen3-VL / Qwen2.5-VL on SolarPV reviewed thermal crops (via LLaMA-Factory; requires llamafactory, qwen-vl-utils>=0.0.14, peft, accelerate)."""\n'
+            "import os, shutil, subprocess, sys\n"
+            "from pathlib import Path\n\n"
+            "def _find_cli():\n"
+            "    py_dir = Path(sys.executable).resolve().parent\n"
+            "    names = ('llamafactory-cli.exe', 'llamafactory-cli') if os.name == 'nt' else ('llamafactory-cli',)\n"
+            "    for d in (py_dir, py_dir / 'Scripts', py_dir.parent.parent / 'venv_vlm_lora' / 'Scripts', py_dir.parent.parent / 'venv_vlm_lora' / 'bin'):\n"
+            "        for n in names:\n"
+            "            if (d / n).is_file(): return [str(d / n)]\n"
+            "    wb = shutil.which('llamafactory-cli')\n"
+            "    return [wb] if wb else [sys.executable, '-m', 'llamafactory.cli']\n\n"
+            "ARGS = [\n"
+            '    "train",\n'
             '    "--stage", "sft",\n'
             '    "--do_train", "True",\n'
+            '    "--trust_remote_code", "True",\n'
+            '    "--overwrite_output_dir", "True",\n'
             f'    "--model_name_or_path", {json.dumps(eff_model)},\n'
             '    "--dataset_dir", ".",\n'
             '    "--dataset", "solarpv_thermal_vlm_sft",\n'
             f'    "--template", {json.dumps(eff_tpl)},\n'
             f'    "--finetuning_type", {json.dumps(eff_ft)},\n'
-            f'    "--lora_rank", "{eff_rank}",\n'
-            f'    "--lora_alpha", "{eff_alpha}",\n'
-            f'    "--lora_dropout", "{eff_drop}",\n'
-            f'    "--lora_target", {json.dumps(eff_target)},\n'
+            + lora_cli_lines +
             f'    "--freeze_vision_tower", "{"True" if eff_freeze_vt else "False"}",\n'
             f'    "--image_max_pixels", "{eff_max_px}",\n'
             f'    "--cutoff_len", "{eff_cut}",\n'
-            '    "--output_dir", "./solarpv_qwen25vl_lora",\n'
+            '    "--output_dir", "./adapter_output",\n'
             f'    "--per_device_train_batch_size", "{eff_bs}",\n'
             f'    "--gradient_accumulation_steps", "{eff_ga}",\n'
             f'    "--learning_rate", "{eff_lr}",\n'
             f'    "--num_train_epochs", "{eff_ep}",\n'
-            + extra_cli_lines +
+            + (extra_cli_lines if eff_ft == "lora" or "--quantization_bit" not in extra_cli_lines else "".join(ln for ln in extra_cli_lines.splitlines(True) if "--quantization_bit" not in ln)) +
             "]\n"
             'if __name__ == "__main__":\n'
-            '    print("Running:", " ".join(CMD))\n'
-            "    sys.exit(subprocess.call(CMD))\n",
+            "    cmd = _find_cli() + ARGS\n"
+            '    print("Running:", " ".join(cmd))\n'
+            "    sys.exit(subprocess.call(cmd))\n",
         )
         unsloth_lines = [
             '"""High-speed 24GB-GPU Unsloth LoRA / 4-bit QLoRA trainer for Qwen3-VL-8B-Instruct with bbox_2d grounding."""',
@@ -823,21 +950,27 @@ def export_vlm_sft_and_rag_package(
             f"BATCH = {eff_bs}",
             f"GRAD_ACCUM = {eff_ga}",
             f"FREEZE_VISION = {'True' if eff_freeze_vt else 'False'}",
+            f"AUTO_MERGE_LORA = {'True' if bool(tp_cfg.get('auto_merge_lora', True)) and eff_ft == 'lora' else 'False'}",
             "def main():",
+            "    # HR-60-VLM: Support both Qwen3-VL and Qwen2.5-VL ShareGPT JSONL names plus standalone 16-bit merge.",
             "    from unsloth import FastVisionModel",
             "    from unsloth.trainer import UnslothVisionDataCollator",
             "    from trl import SFTTrainer, SFTConfig",
             "    model, tokenizer = FastVisionModel.from_pretrained(MODEL_ID, load_in_4bit=LOAD_IN_4BIT, use_gradient_checkpointing='unsloth')",
             "    model = FastVisionModel.get_peft_model(model, finetune_vision_layers=not FREEZE_VISION, finetune_language_layers=True, finetune_attention_modules=True, finetune_mlp_modules=True, r=LORA_RANK, lora_alpha=LORA_ALPHA, lora_dropout=0.0, bias='none', random_state=42)",
+            "    sft_file = Path('qwen3_vl_sharegpt_sft.jsonl') if Path('qwen3_vl_sharegpt_sft.jsonl').is_file() else Path('qwen2_5_vl_sharegpt_sft.jsonl')",
             "    samples = []",
-            "    for ln in Path('qwen3_vl_sharegpt_sft.jsonl').read_text(encoding='utf-8').splitlines():",
+            "    for ln in sft_file.read_text(encoding='utf-8').splitlines():",
             "        if not ln.strip(): continue",
-            "        rec = json.loads(ln); im = Image.open(rec['images'][0]).convert('RGB'); convs = rec['conversations']",
+            "        rec = json.loads(ln); convs = rec['conversations']",
+            "        with Image.open(rec['images'][0]) as _im: im = _im.convert('RGB')",
             "        u_txt = convs[0]['value'].replace('<image>', '').strip(); a_txt = convs[1]['value']",
             "        samples.append({'messages': [{'role': 'user', 'content': [{'type': 'image', 'image': im}, {'type': 'text', 'text': u_txt}]}, {'role': 'assistant', 'content': [{'type': 'text', 'text': a_txt}]}]})",
             "    FastVisionModel.for_training(model)",
             "    trainer = SFTTrainer(model=model, tokenizer=tokenizer, data_collator=UnslothVisionDataCollator(model, tokenizer), train_dataset=samples, args=SFTConfig(per_device_train_batch_size=BATCH, gradient_accumulation_steps=GRAD_ACCUM, warmup_ratio=0.05, num_train_epochs=EPOCHS, learning_rate=LR, logging_steps=5, optim='adamw_8bit', weight_decay=0.01, lr_scheduler_type='cosine', seed=42, output_dir='adapter_output', report_to='none', remove_unused_columns=False, dataset_text_field='', dataset_kwargs={'skip_prepare_dataset': True}))",
             "    trainer.train(); model.save_pretrained('adapter_output'); tokenizer.save_pretrained('adapter_output')",
+            "    if AUTO_MERGE_LORA and hasattr(model, 'save_pretrained_merged'):",
+            "        model.save_pretrained_merged('merged_model', tokenizer, save_method='merged_16bit')",
             "if __name__ == '__main__': main()",
         ]
         zf.writestr("train_unsloth_qwen3vl_lora.py", "\n".join(unsloth_lines) + "\n")
@@ -885,7 +1018,7 @@ def export_vlm_sft_and_rag_package(
                 metadata={"sample_count": sample_idx, "rag_rule_count": len(rag_rules), "saved_folder": str(export_dir)},
             )
         except Exception:
-            pass
+            logging.getLogger(__name__).debug("Non-fatal fallback path at line 903", exc_info=True)
     return zip_path
 
 
@@ -1041,6 +1174,7 @@ def detect_thermal_hotspot_proposals(
     source_id: str | None = None,
     target_class_index: int = 1,
     synthetic_confidence: float = 0.22,
+    max_proposals: int = 24,
 ) -> list[OBBDetection]:
     """Table-masked temperature-contrast hotspot proposal scanner for YOLO + multi-view validation."""
     try:
@@ -1110,7 +1244,12 @@ def detect_thermal_hotspot_proposals(
 
     existing_polys = [p for p in (_valid_polygon(d.polygon) for d in existing_detections) if p is not None]
     proposals: list[OBBDetection] = []
+    if len(contours) > 96:
+        contours = sorted(contours, key=cv2.contourArea, reverse=True)[:96]
+    cap_limit = max(1, int(max_proposals))
     for cnt in contours:
+        if len(proposals) >= cap_limit:
+            break
         area_px = float(cv2.contourArea(cnt))
         min_blob_area = 3.0 if use_celsius else 16.0
         if area_px < min_blob_area or area_px > 2600.0:

@@ -121,12 +121,3 @@ def test_export_geojson_accepts_mechanical_zero_measurement_state() -> None:
     props = fc["features"][0]["properties"]
     assert props["max"] == 0.0 and props["min"] == 0.0 and props["delta"] == 0.0
     assert props["measurement_state"] == "mechanical_zero"
-
-
-def test_review_ui_submit_review_and_manual_export_dedup_guards_present() -> None:
-    root = Path(__file__).resolve().parents[1]
-    html = (root / "thermoai" / "web" / "index.html").read_text(encoding="utf-8")
-    assert "esc(savedStatus)" in html
-    assert "esc(res.status)" not in html
-    assert "const existingIds = new Set(results.map(r => String(r.id)));" in html
-    assert html.count("allDets.filter(det => !(D.deletedIds && D.deletedIds.has(det.id)))") >= 2

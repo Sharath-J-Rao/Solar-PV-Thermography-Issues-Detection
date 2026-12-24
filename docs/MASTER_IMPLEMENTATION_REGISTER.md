@@ -1,3 +1,139 @@
+## Cycle 132 (`v2.9.68.7` / `cp0079`) — Implemented & Sandbox-Verified
+- `HR-79-DEDUP-FEEDBACK-MERGE` | `thermoai/training.py` | Label-aware multi-box feedback consolidation + unioned supervision masks + replay_bank merge | Implemented and verified
+- `HR-79-BLANK-NODATA-SKIP` | `thermoai/training.py`, `thermoai/dataset_builder.py` | All-zero NoData tile pre-filter + sparse scanline collar mask + blank PNG suppression | Implemented and verified
+- `HR-79-STORE-EMAIL-TEMP-PARITY` | `thermoai/store.py` | Top-level `extra_measurement` calibrated temperature persistence & hydration | Implemented and verified
+
+## Cycle 131 (`v2.9.68.6` / `cp0078`) — Implemented & Sandbox-Verified
+- `HR-78-EMAIL-ZIP-JAIL-AND-TEMP-HYDRATION` | `thermoai/email_delivery.py` | Confined `image_zip_path` inside `SOLARPV_HOME`, hydrated `extra_measurement` temperatures in emailed GeoJSON, and hardened `SOLARPV_EMAIL_MAX_MIB` | Implemented and verified
+- `HR-78-LABELINSPECTOR-VLM-ISOLATION-AND-LINK-GUARDS` | `thermoai/labelinspector.py` | Enforced strict VLM provider isolation, `<think>` stripping, `allowed_root` `data.yaml` boundary, and `os.walk(followlinks=False)` + symlink rejection | Implemented and verified
+- `HR-78-UPLOAD-ZIP-SYMLINK-AND-PT-MAGIC` | `thermoai/routes/chunked_uploads.py` | Added ZIP symlink/case-collision rejection and `.pt` PyTorch archive header verification | Implemented and verified
+
+## Cycle 130 (`v2.9.68.5` / `cp0077`) — Implemented & Sandbox-Verified
+- `HR-77-VLM-MATH-IMPORT` | `thermoai/vlm_service.py` | Restored `import math` for `_iec_severity_cue_label` & visual-cue crop preview | Implemented and verified
+- `HR-77-COPILOT-LEDGER-RELEASE-AND-PARENT-LINK` | `thermoai/ai_copilot.py`, `thermoai/api.py` | Parent symlink guard + atomic `consumed_at` claim/release/finalize lifecycle | Implemented and verified
+- `HR-77-QGIS-FEEDBACK-SYNC` | `thermoai/routes/qgis_plugin.py` | Bidirectional `1.0x` TP & `2.0x` hard-negative feedback sync across QGIS review/undo | Implemented and verified
+- `HR-77-MCP-MULTI-TIF-AND-PAUSE-PHASE` | `thermoai/mcp_server.py` | `_job_summary()` `effective_status='paused'` on `pause_job`/`resume_job` + `selected_tif_paths` forwarding | Implemented and verified
+
+## Cycle 122 (`v2.9.68.0` / `cp0069`) — Implemented & Sandbox-Verified
+- `HR-69-MAKEDATA-RAM-PRELOAD` | `thermoai/dataset_builder.py`, `thermoai/inference.py` | Default RAM preload with Windows `GlobalMemoryStatusEx`, `_MakeDataMemoryBudget` semaphore & spatially contiguous >RAM fallback | Implemented and verified
+- `HR-69-MAKEDATA-VEC-GRID` | `thermoai/dataset_builder.py` | C-vectorized Shapely 2 `STRtree.query()` window preflight + parallel OBB clipping | Implemented and verified
+- `HR-69-MAKEDATA-GEOJSON-FAST` | `thermoai/dataset_builder.py` | Single-read GeoJSON SHA-256/bbox cache + $O(1)$ geographic bbox prefilter for Master GeoJSONs | Implemented and verified
+- `HR-69-MAKEDATA-FAST-IO-GRAY` | `thermoai/dataset_builder.py`, `thermoai/grayscale_dataset.py` | 32-core CPU scaling, `memoryview` PNG writes, $O(1)$ parent link check & OpenCV/IHDR grayscale mirror | Implemented and verified
+
+## Cycle 120 (`v2.9.67.99` / `cp0067`) — Implemented & Sandbox-Verified
+- `HR-67-RAD-01` | `thermoai/radiometry.py` | Multi-view glare reconciliation compares `ordered[-1]` vs `ordered[-2]` and reconciles `ordered[:-1]` | Implemented and verified
+- `HR-67-RAD-02` | `thermoai/radiometry.py` | DJI `int16` sentinel check & NaN-safe normalized bilinear reflectance resampling | Implemented and verified
+- `HR-67-FLIR-01` | `thermoai/flir_radiometry.py` | FLIR `.seq`/`.fff` size caps, `flirpy` sentinel clamp, stem sanitization & symlink guard | Implemented and verified
+- `HR-67-VLM-01` | `thermoai/vlm_service.py`, `thermoai/api.py` | VLM pending-action rollback, run-ownership & status guards, batch tech exclusion/consolidation & O(1) job summary lookup | Implemented and verified
+
+## Cycle 119 (`v2.9.67.99` / `cp0066`) — Implemented & Sandbox-Verified
+- `HR-99-INFER-PASS2-CLASS-FILTER` | `thermoai/inference.py`, `thermoai/inference_job_runner.py` | Pass-2 synthetic proposals gated by `allowed_output_classes` across tile/full/batch paths & `_pixel_to_local_metres_matrix` axis guard | Implemented and verified
+- `HR-99-OPT3-MULTIVIEW-HOMOGRAPHY-GUARD` | `thermoai/inference.py` | Positive-determinant, finiteness, and convexity gates on Option-3 pairwise raw homographies | Implemented and verified
+- `HR-99-RETENTION-FAST-JSON1` | `thermoai/store.py`, `thermoai/retention.py` | SQLite JSON1 fast retention job scan without hydrating >32 KiB detection arrays | Implemented and verified
+- `HR-99-INFER-ZIP-WARN-AND-RUN-STOP-PARITY` | `thermoai/inference_job_runner.py`, `thermoai/dataset_jobs.py`, `thermoai/routes/system_integrations.py` | Fixed premature `image_zip_error` return, added `enqueue_run_stopped` parity, and preserved remote tunnel MCP token | Implemented and verified
+- `HR-99-TENANT-ALLOWLIST-ISOLATION` (`HR-AUD-09`) | `thermoai/auth.py`, `.env.example`, `HOSTED_DEPLOYMENT.md` | `SOLARPV_ALLOWED_TENANT_ID` OIDC tenant fence | Implemented and verified
+
+## Cycle 115 (`v2.9.67.96` / `cp0062`) — Implemented & Sandbox-Verified
+- `HR-96-FAST-CACHE-CLEANUP` | `thermoai/store.py`, `thermoai/training_job_runner.py`, `thermoai/api.py`, `thermoai/routes/projects.py` | O(1) retryable-only dataset ref lookup without `SELECT * FROM jobs` | Implemented and verified
+- `HR-96-NONBLOCKING-DATALOADER-TEARDOWN` | `thermoai/training_job_runner.py`, `thermoai/yolo26_obb.py`, `run_training_worker.py` | Bounded daemon DataLoader teardown, queue `cancel_join_thread`, `_shutdown=True` GC guard, hung worker kill | Implemented and verified
+- `HR-96-SNAPSHOT-BEFORE-CLEANUP` | `thermoai/training_job_runner.py`, `thermoai/training_worker_services.py` | Terminal snapshot & run-stop alerts published immediately after DB commit and before teardown/cache cleanup | Implemented and verified
+
+## Cycle 114 (`v2.9.67.95` / `cp0061`) — Implemented & Sandbox-Verified
+- `HR-95-P1-REGISTRATION-GATES` | `thermoai/plugins/raw_frame_registration.py` | Ortho-collinearity rejection, native quad convexity/bounds check, all-stage GPS/POS drift caps | Implemented and verified
+- `HR-95-P2-GEO-EXPORT-AND-REVIEW-GUARDS` | `thermoai/geo.py`, `thermoai/export.py`, `thermoai/web/index.html` | Offline-safe PROJ default, interior-hole & rotated-affine GeoJSON export guards, Review/Detect async generation & `AbortController` guards | Implemented and verified
+- `HR-95-HOST-ADMIN-RBAC-AND-TUNNEL-BOUNDARY` | `thermoai/auth.py`, `thermoai/api.py`, `thermoai/routes/system_integrations.py` | Admin RBAC on `local-tunnel`/`preflight`, non-mutating hosted preflight, expanded `via_local_tunnel` host-admin block | Implemented and verified
+
+## Cycle 113 (`v2.9.67.94` / `cp0060`) — Implemented & Sandbox-Verified
+- `HR-94-TORCH-CLI-CONTRACT` | `install_torch.py`, `thermoai/routes/system_integrations.py`, `thermoai/web/index.html` | Unified `--channel`/`--verify` CLI & `cu126/cu128/cu130/cu132/cpu/auto` contract | Implemented and verified
+- `HR-94-VLM-TORCH-RC` | `thermoai/vlm_trainer.py` | Fail closed on non-zero `install_torch.py` exit status | Implemented and verified
+- `HR-94-RAG-HARDENING` | `thermoai/hybrid_pipeline.py`, `thermoai/routes/detection_exports.py` | `O_CREAT|O_EXCL|O_NOFOLLOW` atomic RAG writes, SHA-256 collision-free IDs, project lookup, corrupt-JSON preservation | Implemented and verified
+- `HR-94-LOCAL-TUNNEL-SECURITY` & `HR-94-AUTH-IMG-RELOAD` | `thermoai/api.py`, `thermoai/routes/system_integrations.py`, `thermoai/web/index.html` | Loopback-only host-admin boundary for tunnel traffic, `Cf-Visitor` + case-folded HTTPS Origin check, exclusive config writes, `ProtectedImg` 401 prompt + auth-change reload | Implemented and verified
+- `HR-94-SILENT-EXCEPT-ZERO` | `thermoai/api.py`, `thermoai/store.py`, `thermoai/routes/system_integrations.py`, `thermoai/training.py` | 0 bare/silent except-pass handlers across all 131 non-test Python files | Implemented and verified
+- `HR-94-RELEASE-RECORDS-SYNC` | Root 6 records + `STATUS.md` + `docs/AUDIT_COVERAGE.tsv` | Full `v2.9.67.94` (`cp0060`) release & coverage synchronization | Implemented and verified
+
+# HelioRise 2.9.67.22 · Cycle 41
+
+Audit in progress on codex/solar-pv-2.9.67.22. Local 2.9.67.21 superseded GitHub 8198e6a. Sync commit 1ba6c92 preserved the repository README structure and GitHub-only checks. Corrections 1496543 and 8e91d57. [CI](https://github.com/Sharath-J-Rao/Solar-PV-Thermography-Issues-Detection/actions/runs/50568946645) and [security](https://github.com/Sharath-J-Rao/Solar-PV-Thermography-Issues-Detection/actions/runs/50568946692) passed.
+
+Windows Python 3.10 CPU suite passed 728 with 24 skipped, zero failed, 406 warnings. Rasterio emitted a Windows native diagnostic during initialization although raster checks and pytest finished successfully. Investigate that environment before deployment. Ruff and scoped mypy passed. Review displayed actual raster pixels in headless Chrome. High zoom and rapid site switching need separate verification.
+
+Two real surveys produced 58 valid polygons, 63 tiles and 105 overlapping OBB labels. Training preparation split 50/13 with no shared file hashes. This does not measure spatial independence or accuracy. Known crops from three mosaics registered with SIFT within 0.012 px forward and rounded to zero reverse error. Independent drone frames require separate confirmation.
+
+Local median timings on equal outputs were 884.4 to 2.526 ms for a 1024-square collar mask (five runs), 300.28 to 2.46 ms for 600 exact pairs (three runs, sequential lookup comparison). No GPU benchmark.
+
+Next inspect thermoai/plugins/raw_frame_registration.py and the Review tile lifecycle in thermoai/web/index.html. Verify camera-frame registration, manual edits, zoom and reload on matching surveys. CUDA training, real inference, external delivery and two clean whole-application passes remain pending. Automated checks do not establish line-by-line coverage.
+
+### HR-01 · Identity
+
+Old titles and versions differed across the app, API, scripts and README. Aligned visible branding with HelioRise. Kept package, executable, storage and endpoint identifiers compatible. Verified the served title and version.
+
+### HR-02 · UI config
+
+The server depended on an exact version string. Replace the contents of the runtime script by ID. A missing tag now raises an explicit error. Tested hosted and desktop flags.
+
+### HR-03 · FastAPI
+
+An optional Request union made FastAPI treat the MCP request as a body. Use injected Request. Verified startup, OpenAPI and GET status.
+
+### HR-04 · Pairing
+
+Batch selected the first JSON when stems differed. Make Data and batch now share one-to-one exact, normalized and matching numbered block rules. Skip ambiguities and ignore metadata JSON. Real pairs and collision fixtures passed.
+
+### HR-05 · GIS
+
+Use the transformed four-corner footprint for rotated rasters. Include both source paths and CRS in the cache key. Publish atomically and report filtering errors. Tested separate masters and rotation.
+
+### HR-06 · Feedback
+
+Reject an explicitly mismatched asset. Use native four-connected flood fill with a tested Python fallback. Fetch exclusion rows in groups of 250. Validate crop manifests and registration before reporting hard negatives. Count active rows in SQL.
+
+### HR-07 · Job state
+
+Keep comparison in progress through persistence. Limit pre-completion edits to the internal comparison phase. Return failed status for comparison or archive errors and avoid success email on failure. Direct batch failure tests passed. GPU worker path pending.
+
+### HR-08 · Editing
+
+Serialize backup, save and clear through the same reentrant lock. Concurrent backup regression passed on Windows.
+
+### HR-09 · Review
+
+Remove silent 25-page truncation, reject stalled cursors, avoid overlapping polls and add the minimum temperature difference filter. Node exercised long pagination, failure and threshold boundaries.
+
+### HR-10 · Advisor
+
+Track approved training, dataset and detection jobs. Deduplicate pending clicks, clean up subscriptions and restore failed VLM attachments. Enforce inference-only mode for batch dataset actions. Node exercised retry and watcher cleanup.
+
+### HR-11 · Thermal
+
+An identity transform on an unreferenced companion was interpreted as world coordinates. Use the aligned proportional path for this case. Synthetic 59 C hotspot recovered. Alignment still requires co-registered input.
+
+### HR-12 · VLM
+
+Center native detail on a padded patch grid instead of stretching axes independently. Verified pixels and corrected the three-panel fixture to 384 plus 24 header pixels.
+
+### HR-13 · Training
+
+Synthetic sites reused identical image bytes. Made fixtures distinct while retaining leakage checks. No change to 41 classes, protected masks or CUDA requirements.
+
+### HR-14 · Tests
+
+Removed obsolete pre-React tests and inline DOM assumptions. Consolidated release checks, kept mixed backend assertions and added executable UI checks. Symlink creation skips only on Windows error 1314.
+
+### HR-15 · Batch ZIP
+
+Generate both batch archives from active persisted rows after comparison. Reopened an archive with a missed issue and verified CSV, GeoJSON, KML and manifest counts.
+
+### HR-16 · Export
+
+Reuse projected geometry for KML. Fail on missing spatial records. Count omitted optional images and share CSV formula neutralization. Restored GitHub-only CSV coverage with an arithmetic fixture.
+
+### HR-17 · Distribution
+
+Corrected stale builder labels and remaining console messages. Verified versioned source ZIP with clean runtime preflight. Windows EXE build pending.
+
+### HR-18 · CI
+
+Enable CI and security checks on the test branch. Code commit 8e91d57 passed both, including Docker, Windows, Linux, static gates and pinned runtime contracts. No release tag or main merge.
 # SolarPV — Master implementation and acceptance register
 Baseline: main, v2.1.10.73. This is the single execution queue; historical reports and logs are evidence, not competing queues.
 ## Rules
@@ -485,3 +621,18 @@ See docs/ROADMAP_27_CURRENT_RECONCILIATION.md for all 27 statuses and the scope 
 ## Cycle 35 — v2.9.67.2 24GB GPU Two-Stage YOLO26m + Qwen3-VL-8B/32B Integration, Make Data `'auto'` Fix, Testing-Folder Default Validation, Poly Hotspot Mask Fidelity, QGIS `'S'` Select-All & Universal Log/VLM Downloads
 - **VLM-67.2-01 (`thermoai/vlm_review.py`, `thermoai/vlm_service.py`, `thermoai/vlm_trainer.py`, `thermoai/hybrid_pipeline.py`, `thermoai/ai_provider.py`, `Install_VLM_LoRA_Components.bat`)**: Integrated `Qwen3-VL-8B-Instruct` & `Qwen3-VL-32B-Instruct`, direct `bbox_2d` `[0-1000]` OBB refinement, dynamic resolution (32px stride, non-squashed 3-panel strips), LLaMA-Factory `qwen3_vl` + Unsloth `FastVisionModel` LoRA scripts, `<think>` stripping, 8B vs 32B A/B benchmark (`/api/v1/vlm/compare`), and `VLMReviewLedger` `consume`/`get_pattern_with_examples` fixes. Status: Implemented and verified.
 - **TRN-67.2-02 (`thermoai/schemas.py`, `thermoai/dataset_builder.py`, `thermoai/annotation.py`, `thermoai/settings.py`, `thermoai/routes/training_metrics.py`, `thermoai/routes/vlm_training.py`, `thermoai/web/index.html`)**: Fixed Make Data `'auto'` HTTP 422 bug, defaulted Train validation split to `testing_dataset`, added IR/RGB GPU Fresh & Fine-Tune presets, propagated Poly Hotspot-only `known_absent_classes`/`remapped_absent_classes` into Batch/Review harvested `data.yaml`, added Epoch-1 live batch UI sync, QGIS `'S'` Select-All in Review, and universal log/VLM artifact downloads. Status: Implemented and verified.
+
+
+## Cycle 38 (Increments 1–2) — v2.9.67.13–v2.9.67.14 Review/Save-All Integrity, RGB Cleanup, 24GB GPU Batching, Master GeoJSON Collar Guard & Parallel Scan
+- **REV-67.13-01 (`thermoai/web/index.html`, `thermoai/routes/detection_actions.py`, `thermoai/annotation.py`, `thermoai/api.py`)**: Tracked review deletions across `Save all`/`Undo`, synced confirmed model edits to `reviewed_confirmed_positives`, removed RGB training presets & duplicate React keys, restored `Select All [S]` bulk toolbar actions, removed orthomosaic `Site Map` pin markers, and added full inference/missed job-log downloads. Status: Implemented and verified (source + AST/symtable).
+- **INF-67.14-01 (`thermoai/yolo26_obb.py`, `thermoai/inference.py`, `thermoai/settings.py`, `thermoai/inference_job_runner.py`, `thermoai/batch_detect_compare.py`)**: Added `torch.inference_mode()`, multi-GPU FP16 check, auto `batch=24` on `>=20 GiB` CUDA GPUs (cap `64`), `1 GiB` tile prefetch queue budget, and batched/ONNX support in `batch_detect_compare`. Status: Implemented and verified (source + AST/symtable; physical 24 GB GPU benchmark pending).
+- **GEO-67.14-02 (`thermoai/batch_detect_compare.py`, `thermoai/missed_geojson_import.py`)**: Fixed projected-CRS handling and path-hash deduplication in `_filter_geojson_to_raster_bounds()` and added exterior border-collar flood masking (`0`/`255` padding) so rotated solar block orthomosaics ignore adjacent block vectors. Status: Implemented and verified.
+- **TRN-67.14-03 (`thermoai/dataset_jobs.py`, `thermoai/routes/dataset_build.py`, `thermoai/dataset_builder.py`, `thermoai/training.py`)**: Gated parallel Make Data strictly to inference (blocking with `409` during active training) and parallelized `discover_dataset_yamls()` (pruning leaf `images`/`labels` dirs), `technology_filter` YAML reads, and `>=256`-image OBB label scans. Status: Implemented and verified.
+- **INF-67.15-01 (`thermoai/routes/detection_actions.py`, `thermoai/inference_job_runner.py`, `thermoai/api.py`, `thermoai/web/index.html`)**: Worker-dispatched SQLite persistent Batch Folder queue + non-unmounting workspace tab persistence. Status: Implementation pending (Increment 3).
+- **UI-67.16-01 (`thermoai/web/index.html`, `thermoai/annotation.py`, `thermoai/routes/detection_actions.py`, `tests/*`)**: Native XYZ tile streaming + bilinear overview rendering, `open_manual_workspace` asset-link fix, full version synchronization, and test fixture alignment. Status: Implementation pending (Increment 4).
+
+## Cycle 38 — v2.9.67.13 to v2.9.67.16 Four-Increment Production Closure
+- **INC-1 (`v2.9.67.13`)**: Save-All deletion retirement + `1.0x` confirmed positive sync, RGB preset removal, `Select All [S]` toolbar, orthomosaic marker cleanup, and full worker/missed log downloads. Status: Source-verified.
+- **INC-2 (`v2.9.67.14`)**: 24 GB GPU batch saturation (`batch=24` auto on >=20 GiB CUDA, `64` cap, `1 GiB` prefetch, `torch.inference_mode()`), Master GeoJSON rotated-collar flood masking, inference-only Make-Data concurrency, and parallel pruned dataset YAML/label scanning. Status: Source-verified.
+- **INC-3 (`v2.9.67.15`)**: Persistent SQLite worker-drained Batch Folder queue (`thermoai.inference_worker`, post-inference GeoJSON auto-grading in `InferenceJobRunner`, `after_current`/`immediate` cancel) and non-unmounting workspace tab + F5 refresh persistence. Status: Source-verified.
+- **INC-4 (`v2.9.67.16`)**: Live viewport-culled XYZ tile pyramid streaming (`/api/v1/runs/{run_id}/tiles/...`) up to `24x` zoom on Map Review & `NativeTileModal`, bilinear GeoTIFF overviews + untagged collar sentinel exclusion + `?enhance=1` thermal contrast stretch, `open_manual_workspace` `run_assets` linking, and full version/test fixture alignment. Status: Source-verified; live ASGI/CUDA 24 GB workstation runtime verification pending.

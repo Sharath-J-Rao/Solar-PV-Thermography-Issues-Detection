@@ -37,11 +37,9 @@ def test_site_adaptive_calibrated_celsius_hotspot_proposals_across_cold_and_hot_
 
 
 def test_vlm_training_manager_stages_full_qwen2vl_qlora_workspace_and_normalizes_template(tmp_path: Path) -> None:
-    from thermoai import __version__
     from thermoai.store import SQLiteStore
     from thermoai.vlm_trainer import VLMTrainerError, VLMTrainingManager, normalize_vlm_template
 
-    assert __version__ == "2.9.67.2"
     assert normalize_vlm_template("qwen2_5_vl") == "qwen2_vl"
     assert normalize_vlm_template("qwen2.5-vl") == "qwen2_vl"
     assert normalize_vlm_template("llava") == "llava"
@@ -164,12 +162,3 @@ def test_vlm_training_ui_controls_rbac_and_task3_plan_present() -> None:
 
     root = Path(__file__).resolve().parents[1]
     assert (root / "docs/TASK3_RAW_PANEL_GRID_PLAN.md").is_file()
-    html = (root / "thermoai/web/index.html").read_text(encoding="utf-8")
-    for dom_id in (
-        "vlmTrainSubTab", "vlmTrainView", "vlmTrBaseModel", "vlmTrTemplate", "vlmTrFinetuneType",
-        "vlmTrQuantBit", "vlmTrPrecision", "vlmTrLoraRank", "vlmTrLoraAlpha", "vlmTrLoraDropout",
-        "vlmTrLoraTarget", "vlmTrEpochs", "vlmTrLr", "vlmTrBatchSize", "vlmTrGradAccum",
-        "vlmTrCutoffLen", "vlmTrMaxPixels", "vlmTrFreezeVision", "vlmTrAutoMerge",
-        "vlmOllamaBase", "vlmOllamaTarget", "btnStartVlmLora", "btnBuildVlmOllama",
-    ):
-        assert f'id="{dom_id}"' in html, f"Missing VLM Studio control #{dom_id}"

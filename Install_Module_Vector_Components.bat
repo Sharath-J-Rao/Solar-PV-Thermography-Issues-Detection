@@ -6,17 +6,17 @@ if "%SOLARPV_INSTALL_LOCK_HELD%"=="1" goto :installer_locked
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0Run_Installer_Locked.ps1" -Installer "%~f0"
 set "LAUNCH_EXIT=%errorlevel%"
 if not "%LAUNCH_EXIT%"=="0" (
-    echo ERROR: SolarPV entrypoint failed with exit code %LAUNCH_EXIT%.
+    echo ERROR: HelioRise entrypoint failed with exit code %LAUNCH_EXIT%.
 )
 pause
 exit /b %LAUNCH_EXIT%
 :installer_locked
 set "SOLARPV_INSTALL_LOCK_HELD="
-title Install Solar PV Module Vector Support v2.9.67.2
+title Install HelioRise Module Vector Support v2.9.68.10
 for %%I in ("%~dp0.") do set "APP_ROOT=%%~fI"
 cd /d "%APP_ROOT%"
 set "STATE_DIR=%LOCALAPPDATA%\SolarPV_Thermography_AI"
-set "APP_VERSION=2.9.67.2"
+set "APP_VERSION=2.9.68.10"
 set "VERSION_STATE_DIR=%STATE_DIR%\versions\%APP_VERSION%"
 set "STATE_FILE=%VERSION_STATE_DIR%\installation_path.txt"
 set "LEGACY_STATE_FILE=%STATE_DIR%\installation_path.txt"
@@ -53,7 +53,7 @@ echo Installing the optional Fiona vector reader for Shapefile and GeoPackage su
 echo GeoJSON module-footprint layers do not require this optional component.
 "%PYTHON%" -m pip install --upgrade "%APP_DIR%[vector]" --disable-pip-version-check --no-input --progress-bar on --cache-dir "%PIP_CACHE_DIR%" --log "%INSTALL_DIR%\logs\module_vector_dependencies_install.log"
 if errorlevel 1 goto :installfail
-"%PYTHON%" -m pip check
+"%PYTHON%" "%APP_DIR%\deployment_preflight.py" --app-root "%APP_DIR%" --pip-check-only --extras "raster,image,vector" --heal
 if errorlevel 1 goto :installfail
 "%PYTHON%" -c "import fiona; print('Fiona',fiona.__version__); print('GDAL',fiona.__gdal_version__)"
 if errorlevel 1 goto :installfail

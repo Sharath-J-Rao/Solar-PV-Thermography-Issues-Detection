@@ -1,12 +1,12 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
 chcp 65001 >nul
-title Build SolarPV Windows EXE v2.9.67.2
+title Build HelioRise Windows EXE v2.9.68.10
 for %%I in ("%~dp0.") do set "APP_ROOT=%%~fI"
 cd /d "%APP_ROOT%"
 
 echo ============================================================
-echo   SolarPV Thermography Detection App v2.9.67.2 - EXE Builder
+echo   HelioRise Detection App v2.9.68.10 - EXE Builder
 echo ============================================================
 echo.
 
@@ -25,7 +25,7 @@ if not defined PYTHON (
     for /f "usebackq delims=" %%P in (`powershell -NoProfile -ExecutionPolicy Bypass -File "%APP_ROOT%\Find_Python310.ps1" -SavedPathFile "%STATE_DIR%\python_executable.txt"`) do set "PYTHON=%%P"
 )
 if not defined PYTHON (
-    echo [ERROR] Could not locate the SolarPV venv or Python 3.10+ interpreter.
+    echo [ERROR] Could not locate the HelioRise venv or Python 3.10+ interpreter.
     echo Run Launch_Solar_PV_Thermography_Detection_App.bat once first to install all runtime packages, then run Build_Windows_EXE.bat.
     pause
     exit /b 1
@@ -57,7 +57,7 @@ if errorlevel 1 (
 
 set "BUILT_EXE=%APP_ROOT%\dist\SolarPV_Thermography_App\SolarPV_Thermography_App.exe"
 if not exist "%BUILT_EXE%" (
-    echo [ERROR] Expected executable was not produced: %BUILT_EXE%
+    echo [ERROR] Expected executable was not produced: "%BUILT_EXE%"
     pause
     exit /b 1
 )

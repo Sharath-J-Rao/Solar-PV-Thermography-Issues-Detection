@@ -46,7 +46,7 @@ def test_schema_matches_defaults_and_presets_are_valid() -> None:
 def test_training_overrides_mapping() -> None:
     d = defaults()["TRAINING"]
     o = training_overrides(d)
-    assert o["epochs"] == 100 and o["batch"] == 8 and o["rect"] is False and o["amp"] is False
+    assert o["epochs"] == 100 and o["batch"] == 8 and o["rect"] is False and o["amp"] is True
     assert "dfl" not in o and "auto_augment" not in o and "time" not in o  # untouched legacy/none values omitted
     d.update(DFL=2.0, AutoAugment="randaugment", TimeLimit=1.5, Seed=0, Cache="ram", TrainDevice="cpu")
     o = training_overrides(d)

@@ -7,7 +7,7 @@ import subprocess
 import threading
 from typing import Any, Callable
 
-_JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
+_JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 
 class WorkerDispatchError(OSError):
@@ -82,7 +82,7 @@ class PersistentWorkerChannel:
     def clear_if_exited(self, process: Any) -> bool:
         """Forget a dead process only when it is still the channel's current process."""
         with self.lock:
-            if self.process is process and process.poll() is not None:
+            if self.process is not None and self.process is process and self.process.poll() is not None:
                 self.process = None
                 self._dispatched_job_ids.clear()
                 self._close_stdin(process)

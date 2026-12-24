@@ -58,6 +58,10 @@ In **Settings → Detection**, choose **Detected raw-image copy location**:
 
 Application startup conservatively removes unreferenced completed browser uploads older than 90 days and managed application backups older than 90 days. Configure `SOLARPV_COMPLETED_UPLOAD_RETENTION_DAYS` and `SOLARPV_BACKUP_RETENTION_DAYS` (positive integers) to change the periods. A referenced upload, a recent file, and all uploads while active jobs exist are preserved. Large/unsafe upload trees are retained for manual inspection. At least two most recent application backups are preserved regardless of age. This housekeeping does **not** delete user-named backups outside the managed backup directory or externally sourced images.
 
-## Optional AI Co-Pilot feature
+## Optional AI AI Advisor feature
 
-`SOLARPV_ENABLE_AI_COPILOT=1` enables the AI Co-Pilot chat, actions, attachment upload and training-advisor endpoints in hosted mode. Hosted defaults to **disabled** (`0`), returning HTTP 404 for `/api/v1/train/ai/` requests and hiding the AI tab/settings. Desktop defaults to enabled for compatibility with existing local installations. Set `SOLARPV_ENABLE_AI_COPILOT=0` to disable it on desktop too. The flag accepts `1/0`, `true/false`, `yes/no`, or `on/off` (case-insensitive). This feature flag does **not** replace OIDC, RBAC or isolation across deployments.
+`SOLARPV_ENABLE_AI_COPILOT=1` enables the AI AI Advisor chat, actions, attachment upload and training-advisor endpoints in hosted mode. Hosted defaults to **disabled** (`0`), returning HTTP 404 for `/api/v1/train/ai/` requests and hiding the AI tab/settings. Desktop defaults to enabled for compatibility with existing local installations. Set `SOLARPV_ENABLE_AI_COPILOT=0` to disable it on desktop too. The flag accepts `1/0`, `true/false`, `yes/no`, or `on/off` (case-insensitive). This feature flag does **not** replace OIDC, RBAC or isolation across deployments.
+
+## Tenant Isolation Architecture (`HR-AUD-09`)
+
+Each hosted HelioRise deployment operates as a dedicated **single-tenant** instance sharing one `SOLARPV_DATA_ROOT` and `app.sqlite3` database. When integrating with a shared enterprise OIDC/JWKS identity provider, set `SOLARPV_ALLOWED_TENANT_ID=<your-tenant-id>` in `.env` so `authenticate_bearer_token()` rejects JWTs issued for any other `tenant_id` / `org_id` with HTTP 403 before route execution. For multi-tenant SaaS separation, deploy one isolated container + volume stack per tenant.

@@ -4,7 +4,7 @@
 
 - [AI training advisor](AI_TRAINING_ADVISOR.md)
 - [Dataset index](DATASET_INDEX.md)
-- [MCP Co-Pilot](MCP_COPILOT.md)
+- [MCP AI Advisor](MCP_COPILOT.md)
 - [VLM review](VLM_REVIEW.md)
 - [Implementation log — 2.1.10.69.4](IMPLEMENTATION_LOG_v2.1.10.69.4.md)
 - [Validation record — 2.1.10.69.4](VALIDATION_v2.1.10.69.4.md)

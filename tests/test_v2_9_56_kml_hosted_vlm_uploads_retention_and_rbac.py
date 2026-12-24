@@ -10,7 +10,6 @@ from PIL import Image
 
 
 def test_kml_export_core_route_plugin_and_ui_wiring(tmp_path: Path) -> None:
-    from thermoai import __version__
     from thermoai.export import ExportService
     from thermoai.inference import AssetInferenceResult
     from thermoai.obb import OBBDetection
@@ -19,11 +18,7 @@ def test_kml_export_core_route_plugin_and_ui_wiring(tmp_path: Path) -> None:
     from thermoai.schemas import GeoJSONExportRequest
     from thermoai.store import SQLiteStore
 
-    assert __version__ == "2.9.67.2"
     root = Path(__file__).resolve().parents[1]
-    html = (root / "thermoai/web/index.html").read_text(encoding="utf-8")
-    assert 'onclick="exportKML()"' in html
-    assert "async function exportKML()" in html
 
     svc = ExportService()
     asset_res = AssetInferenceResult(
@@ -136,7 +131,6 @@ def test_kml_export_core_route_plugin_and_ui_wiring(tmp_path: Path) -> None:
 def test_hosted_copilot_disabled_ui_vlm_attachment_isolation_and_rbac() -> None:
     from thermoai.auth import required_role_for_request
     from thermoai.routes.copilot_support import build_router as build_copilot_support_router
-    from thermoai.ui import render_ui_html
 
     assert required_role_for_request("POST", "/api/v1/detect/job-1/check-issue-in-raw-images") == "reviewer"
     assert required_role_for_request("POST", "/api/v1/detect/job-1/export-kml") == "reviewer"
@@ -147,20 +141,6 @@ def test_hosted_copilot_disabled_ui_vlm_attachment_isolation_and_rbac() -> None:
     cs_paths = {r.path for r in cs_router.routes}
     assert "/api/v1/vlm/attachments" in cs_paths
     assert "/api/v1/vlm/attachments/{attachment_id}" in cs_paths
-
-    render_ui_html.cache_clear()
-    html_on = render_ui_html(ai_copilot_enabled=True)
-    html_off = render_ui_html(ai_copilot_enabled=False)
-
-    assert "let sidebarMode = 'vlm';" in html_on
-    assert "'/api/v1/vlm/attachments'" in html_on
-    assert "if (+e.key <= TABS.length)" in html_on
-    for persisted_id in ("mdSourceRoot", "negativeCropSource", "negativeFolder", "onnxWeightsPath", "onnxOutputFolder", "split3OutputDir", "replaySourceDir"):
-        assert f"'{persisted_id}'" in html_on
-
-    assert 'id="sideTabCopilot" role="tab" hidden' in html_off
-    assert "sidebarMode = 'vlm';" in html_off
-    assert "const TABS = ['projects', 'annotate', 'dataset', 'training', 'detection', 'inspector', 'settings'];" in html_off
 
 
 def test_hosted_data_root_upload_retention_sweeps_separate_data_root(tmp_path: Path) -> None:

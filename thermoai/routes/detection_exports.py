@@ -94,13 +94,27 @@ def build_router(*, store: SQLiteStore, app_home: Path, state: Any) -> APIRouter
             prev_stem = Path(str(previous.get("storage_name") or f"{job_id[:12]}_ortho_detections.zip")).stem
             storage_name = f"{prev_stem}_reviewed_{uuid.uuid4().hex[:8]}.zip"
             archive_path = export_dir / storage_name
-            enriched_ortho_assets = [{**a, "detections": [r for r in active_rows if not a.get("asset_path") or not r.get("asset_path") or str(r.get("asset_path")) == str(a.get("asset_path"))]} for a in ortho_assets]
+            def _norm_ap(v: Any) -> str:
+                s = str(v or "").strip()
+                return os.path.normcase(os.path.normpath(s)) if s else ""
+
+            enriched_ortho_assets = [
+                {
+                    **a,
+                    "detections": [
+                        r for r in active_rows
+                        if not a.get("asset_path") or not r.get("asset_path") or _norm_ap(r.get("asset_path")) == _norm_ap(a.get("asset_path"))
+                    ],
+                }
+                for a in ortho_assets
+            ]
             arc_res = create_orthomosaic_detection_zip(
                 enriched_ortho_assets,
                 output_path=archive_path,
                 archive_root_name=str(metadata.get("archive_root_name") or prev_stem),
                 metadata={**metadata, "reviewed_export": True, "excluded_detection_count": excl_cnt, "reviewed_from_job": job_id},
                 class_map=load_class_map(),
+                include_overview=False,
             )
             export_id = store.register_export(
                 project_id, "image_detection_zip", archive_path, run_id=job.get("run_id"), job_id=job_id,
@@ -366,13 +380,15 @@ def build_router(*, store: SQLiteStore, app_home: Path, state: Any) -> APIRouter
             raise HTTPException(status_code=409, detail="Image-detection ZIP is available after inference has completed.")
         descriptor = ((job.get("result") or {}).get("image_detection_zip") or {})
         storage_name = str(descriptor.get("storage_name") or "")
-        if (not storage_name or Path(storage_name).name != storage_name) and isinstance((job.get("result") or {}).get("assets"), list) and (job.get("result") or {}).get("assets"):
+        # HR-64-FAST-BATCH-EXPORT: Automatically upgrade lightweight batch ZIPs with full crops, 512x512 strips, & overview on first download!
+        needs_full_upgrade = bool(descriptor.get("lightweight_batch_export"))
+        if (needs_full_upgrade or not storage_name or Path(storage_name).name != storage_name) and isinstance((job.get("result") or {}).get("assets"), list) and (job.get("result") or {}).get("assets"):
             try:
                 built_desc = _build_reviewed_image_detection_zip(job_id, f"ondemand-{uuid.uuid4().hex[:8]}")
                 descriptor = built_desc
                 storage_name = str(built_desc.get("storage_name") or "")
             except Exception:
-                pass
+                logging.getLogger(__name__).debug("Non-fatal fallback path at line 375", exc_info=True)
         if not storage_name or Path(storage_name).name != storage_name:
             raise HTTPException(status_code=404, detail="This inference job has no image-detection ZIP export.")
         exports_root = app_home / "projects" / str(job["project_id"]) / "exports"
@@ -504,7 +520,7 @@ def build_router(*, store: SQLiteStore, app_home: Path, state: Any) -> APIRouter
                                     if tm_list and tm_list[0]:
                                         views_tm.append(tm_list[0])
                                 except Exception:
-                                    pass
+                                    logging.getLogger(__name__).debug("Non-fatal fallback path at line 507", exc_info=True)
                         reconciled = reconcile_multiframe_glare_temperatures(views_tm)
                         if reconciled:
                             detection_payload.update(reconciled)
@@ -534,7 +550,7 @@ def build_router(*, store: SQLiteStore, app_home: Path, state: Any) -> APIRouter
                             if tm_refl and tm_refl[0] and tm_refl[0].get("t_max_c") is not None:
                                 detection_payload.update(tm_refl[0])
                         except Exception:
-                            pass
+                            logging.getLogger(__name__).debug("Non-fatal fallback path at line 537", exc_info=True)
 
                 detection_payload["nearest_raw_images"] = near_imgs
                 detection_payload["raw_image_markers"] = raw_markers
@@ -575,47 +591,88 @@ def build_router(*, store: SQLiteStore, app_home: Path, state: Any) -> APIRouter
         export_dir.mkdir(parents=True, exist_ok=True)
         export_stem = f"{job_id}_{uuid.uuid4().hex[:8]}_reviewed"
         if render_issue_jpegs:
+            from contextlib import ExitStack
             from ..config import load_class_map as _load_cm
             from ..export import render_single_issue_marked_jpeg
+            from ..filesystem import is_link_or_reparse_point
+            from ..ingest import inspect_asset as _inspect_exp_asset
+            from ..inference import _open_asset_window_reader as _open_exp_reader
             cmap_j = _load_cm()
             issue_img_dir = export_dir / f"{export_stem}_issue_images"
             raw_decode_cache: dict[str, tuple[Any, bytes | None]] = {}
             for asset_obj in export_assets:
-                for det_obj in asset_obj["detections"]:
-                    safe_id = re.sub(r"[^A-Za-z0-9._-]+", "_", str(det_obj["id"]))[:72]
-                    marked_names: list[str] = []
-                    marked_urls: list[str] = []
-                    for s_idx, m in enumerate((det_obj.get("raw_image_markers") or [])[:4], start=1):
-                        if not isinstance(m, dict):
-                            continue
-                        r_path = Path(str(m.get("image_path") or "")).expanduser()
-                        if not r_path.is_file():
-                            continue
-                        out_name = f"{safe_id}_raw{s_idx}_{r_path.stem}.jpg"
-                        out_file = issue_img_dir / out_name
+                ortho_ap = Path(str(asset_obj.get("asset_path") or "")).expanduser() if asset_obj.get("asset_path") else None
+                with ExitStack() as exp_stack:
+                    shared_ortho_reader: tuple[Any, Any, Any] | None = None
+                    if ortho_ap is not None and not is_link_or_reparse_point(ortho_ap) and ortho_ap.is_file() and ortho_ap.suffix.casefold() not in {".fff", ".seq"}:
                         try:
-                            render_single_issue_marked_jpeg(
-                                r_path,
-                                {
-                                    "detection_id": det_obj["id"],
-                                    "class_index": det_obj["class_index"],
-                                    "polygon_px": m.get("polygon_px"),
-                                    "marker_px": m.get("marker_px"),
-                                    "t_max_c": det_obj.get("t_max_c"),
-                                    "delta_t_c": det_obj.get("delta_t_c"),
-                                },
-                                cmap_j,
-                                output_path=out_file,
-                                rgb_cache=raw_decode_cache,
-                            )
-                            rel_ref = f"{issue_img_dir.name}/{out_name}"
-                            m["issue_marked_image"] = rel_ref
-                            marked_names.append(rel_ref)
-                            marked_urls.append(f"/api/v1/detect/{job_id}/detections/{det_obj['id']}/issue-raw-image/{s_idx}")
+                            o_info = _inspect_exp_asset(ortho_ap, calculate_hash=False)
+                            o_rw, o_vr = exp_stack.enter_context(_open_exp_reader(ortho_ap, o_info))
+                            shared_ortho_reader = (o_info, o_rw, o_vr)
                         except Exception:
-                            logging.debug("Single-issue raw JPEG render skipped for %s", det_obj["id"], exc_info=True)
-                    det_obj["issue_marked_images"] = marked_names
-                    det_obj["issue_marked_image_urls"] = marked_urls
+                            shared_ortho_reader = None
+                    for det_obj in asset_obj["detections"]:
+                        safe_id = re.sub(r"[^A-Za-z0-9._-]+", "_", str(det_obj["id"]))[:72]
+                        # HR-101: Attach the 512x512 marked crop of the issue (NOT the full orthomosaic) + nearest raw images with marker!
+                        if ortho_ap is not None and not is_link_or_reparse_point(ortho_ap) and ortho_ap.is_file():
+                            crop_name = f"{safe_id}_crop.jpg"
+                            crop_file = issue_img_dir / crop_name
+                            try:
+                                render_single_issue_marked_jpeg(
+                                    ortho_ap,
+                                    {
+                                        "detection_id": det_obj["id"],
+                                        "class_index": det_obj["class_index"],
+                                        "polygon_px": det_obj.get("polygon"),
+                                        "marker_px": det_obj.get("marker_px"),
+                                        "t_max_c": det_obj.get("t_max_c"),
+                                        "delta_t_c": det_obj.get("delta_t_c"),
+                                    },
+                                    cmap_j,
+                                    output_path=crop_file,
+                                    crop_to_strip=True,
+                                    strip_size=512,
+                                    preopened_reader=shared_ortho_reader,
+                                )
+                                det_obj["issue_crop_image"] = f"{issue_img_dir.name}/{crop_name}"
+                            except Exception:
+                                logging.debug("Single-issue ortho crop render skipped for %s", det_obj["id"], exc_info=True)
+                        marked_names: list[str] = []
+                        marked_urls: list[str] = []
+                        for s_idx, m in enumerate((det_obj.get("raw_image_markers") or [])[:4], start=1):
+                            if not isinstance(m, dict):
+                                continue
+                            r_path = Path(str(m.get("image_path") or "")).expanduser()
+                            if is_link_or_reparse_point(r_path) or not r_path.is_file():
+                                continue
+                            out_name = f"{safe_id}_raw{s_idx}_{r_path.stem}.jpg"
+                            out_file = issue_img_dir / out_name
+                            try:
+                                if len(raw_decode_cache) >= 16:
+                                    raw_decode_cache.pop(next(iter(raw_decode_cache)))
+                                render_single_issue_marked_jpeg(
+                                    r_path,
+                                    {
+                                        "detection_id": det_obj["id"],
+                                        "class_index": det_obj["class_index"],
+                                        "polygon_px": m.get("polygon_px"),
+                                        "marker_px": m.get("marker_px"),
+                                        "t_max_c": det_obj.get("t_max_c"),
+                                        "delta_t_c": det_obj.get("delta_t_c"),
+                                    },
+                                    cmap_j,
+                                    output_path=out_file,
+                                    rgb_cache=raw_decode_cache,
+                                    crop_to_strip=False,
+                                )
+                                rel_ref = f"{issue_img_dir.name}/{out_name}"
+                                m["issue_marked_image"] = rel_ref
+                                marked_names.append(rel_ref)
+                                marked_urls.append(f"/api/v1/detect/{job_id}/detections/{det_obj['id']}/issue-raw-image/{s_idx}")
+                            except Exception:
+                                logging.debug("Single-issue raw JPEG render skipped for %s", det_obj["id"], exc_info=True)
+                        det_obj["issue_marked_images"] = marked_names
+                        det_obj["issue_marked_image_urls"] = marked_urls
         return job, export_assets, module_dimension_metadata, export_dir, export_stem
 
     @router.post("/api/v1/detect/{job_id}/export-kml")
@@ -745,7 +802,7 @@ def build_router(*, store: SQLiteStore, app_home: Path, state: Any) -> APIRouter
                         if tm_list and tm_list[0]:
                             views_tm.append(tm_list[0])
                     except Exception:
-                        pass
+                        logging.getLogger(__name__).debug("Non-fatal fallback path at line 748", exc_info=True)
             temps = dict(reconcile_multiframe_glare_temperatures(views_tm))
         if not is_mechanical_zero_class(c_idx_val) and temps.get("t_max_c") is None and polygon:
             eff_refl_proj = str(
@@ -772,7 +829,7 @@ def build_router(*, store: SQLiteStore, app_home: Path, state: Any) -> APIRouter
                     if tm_r and tm_r[0] and tm_r[0].get("t_max_c") is not None:
                         temps = dict(tm_r[0])
                 except Exception:
-                    pass
+                    logging.getLogger(__name__).debug("Non-fatal fallback path at line 775", exc_info=True)
         return {
             "nearest_raw_images": list(near_paths),
             "raw_image_markers": list(near_markers),
@@ -816,8 +873,9 @@ def build_router(*, store: SQLiteStore, app_home: Path, state: Any) -> APIRouter
         if len(markers) < slot:
             raise HTTPException(status_code=404, detail=f"No raw image slot {slot} for {detection_id}.")
         m = markers[slot - 1]
+        from ..filesystem import is_link_or_reparse_point
         raw_path = Path(str(m.get("image_path") or "")).expanduser()
-        if not raw_path.is_file():
+        if is_link_or_reparse_point(raw_path) or not raw_path.is_file():
             raise HTTPException(status_code=404, detail="Source raw image is unavailable on disk.")
         jpeg_bytes = render_single_issue_marked_jpeg(
             raw_path,
@@ -830,6 +888,7 @@ def build_router(*, store: SQLiteStore, app_home: Path, state: Any) -> APIRouter
                 "delta_t_c": det.get("delta_t_c"),
             },
             load_class_map(),
+            crop_to_strip=False,
         )
         return Response(content=jpeg_bytes, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
@@ -866,6 +925,21 @@ def build_router(*, store: SQLiteStore, app_home: Path, state: Any) -> APIRouter
         tax_classes = sorted(taxonomy["classes"], key=lambda item: int(item["model_index"]))
         idx_to_name = {int(c["model_index"]): str(c["name"]) for c in tax_classes}
         names_yaml = "\n".join(f"  {int(c['model_index'])}: {json.dumps(c['name'], ensure_ascii=False)}" for c in tax_classes)
+        from ..module_types import (
+            MODULE_TYPE_EXCLUDED_CLASS_NAMES,
+            consolidate_class_index_for_technology,
+            normalize_module_type,
+            resolve_technology_class_consolidation,
+        )
+        raw_mod_type = str((job.get("request") or {}).get("module_type") or result_doc.get("module_type") or "other")
+        try:
+            mod_type = normalize_module_type(raw_mod_type, allow_mixed=True)
+        except ValueError:
+            mod_type = "other"
+        yaml_mod_type = "other" if mod_type == "mixed" else mod_type
+        excluded_cls_export = sorted(MODULE_TYPE_EXCLUDED_CLASS_NAMES.get(yaml_mod_type, frozenset()))
+        excluded_cls_set = set(excluded_cls_export)
+        consolidate_on = bool((job.get("request") or {}).get("consolidate_technology_classes", True))
 
         dets_by_asset: dict[str, list[dict[str, Any]]] = {}
         for d in active_dets:
@@ -908,7 +982,10 @@ def build_router(*, store: SQLiteStore, app_home: Path, state: Any) -> APIRouter
                 if info.kind == "image" and max(W, H) <= 1536:
                     lines: list[str] = []
                     for d in asset_dets:
-                        c_idx = int(d.get("model_index", d.get("class_index", 0)))
+                        raw_c_idx = int(d.get("model_index", d.get("class_index", 0)))
+                        if idx_to_name.get(raw_c_idx) in excluded_cls_set:
+                            continue
+                        c_idx = consolidate_class_index_for_technology(raw_c_idx, yaml_mod_type, consolidate=consolidate_on)
                         geom = d.get("geometry") if isinstance(d.get("geometry"), dict) else {}
                         pts = geom.get("polygon") or d.get("polygon") or []
                         if len(pts) != 4:
@@ -935,7 +1012,10 @@ def build_router(*, store: SQLiteStore, app_home: Path, state: Any) -> APIRouter
                 windows = make_tile_windows(W, H, overlap_fraction=0.20, tile_width=tile_w, tile_height=tile_h)
                 det_polys: list[tuple[int, str, Polygon]] = []
                 for d in asset_dets:
-                    c_idx = int(d.get("model_index", d.get("class_index", 0)))
+                    raw_c_idx = int(d.get("model_index", d.get("class_index", 0)))
+                    if idx_to_name.get(raw_c_idx) in excluded_cls_set:
+                        continue
+                    c_idx = consolidate_class_index_for_technology(raw_c_idx, yaml_mod_type, consolidate=consolidate_on)
                     c_name = idx_to_name.get(c_idx, f"class_{c_idx}")
                     geom = d.get("geometry") if isinstance(d.get("geometry"), dict) else {}
                     pts = geom.get("polygon") or d.get("polygon") or []
@@ -1051,22 +1131,14 @@ def build_router(*, store: SQLiteStore, app_home: Path, state: Any) -> APIRouter
             if tiles_written == 0:
                 raise HTTPException(status_code=422, detail="No valid labelled tiles could be generated from the active detections.")
 
-            from ..module_types import MODULE_TYPE_EXCLUDED_CLASS_NAMES, normalize_module_type, resolve_technology_class_consolidation
-            raw_mod_type = str((job.get("request") or {}).get("module_type") or result_doc.get("module_type") or "other")
-            try:
-                mod_type = normalize_module_type(raw_mod_type, allow_mixed=True)
-            except ValueError:
-                mod_type = "other"
-            excluded_cls_export = sorted(MODULE_TYPE_EXCLUDED_CLASS_NAMES.get(mod_type, frozenset()))
-            consolidate_on = bool((job.get("request") or {}).get("consolidate_technology_classes", True))
             remapped_cls_export: list[str] = []
-            if consolidate_on and mod_type in {"crystalline_silicon", "thin_film"}:
-                _t_cls, _s_cls = resolve_technology_class_consolidation(mod_type)
+            if consolidate_on and yaml_mod_type in {"crystalline_silicon", "thin_film"}:
+                _t_cls, _s_cls = resolve_technology_class_consolidation(yaml_mod_type)
                 remapped_cls_export = sorted((set(_s_cls) - set(excluded_cls_export)) - classes_used)
             zf.writestr(
                 "data.yaml",
                 f"# Reviewed YOLO26-OBB Dataset exported from Detect & Review (job {job_id})\n"
-                f"path: .\nmodule_type: {json.dumps(mod_type)}\n"
+                f"path: .\nmodule_type: {json.dumps(yaml_mod_type)}\n"
                 f"known_absent_classes: {json.dumps(excluded_cls_export)}\n"
                 f"remapped_absent_classes: {json.dumps(remapped_cls_export)}\n"
                 f"train: images\nval: images\nnc: {len(tax_classes)}\nnames:\n{names_yaml}\n",
@@ -1092,19 +1164,33 @@ def build_router(*, store: SQLiteStore, app_home: Path, state: Any) -> APIRouter
             background=BackgroundTask(lambda: Path(zip_path).unlink(missing_ok=True)),
         )
 
+    def _resolve_verified_rag_project_id(raw_project_id: Any) -> str:
+        supplied = str(raw_project_id).strip() if raw_project_id is not None else ""
+        if not supplied:
+            return str((store.ensure_default_project() or {}).get("id") or "default")
+        if supplied == "default":
+            return "default"
+        proj = store.get_project(supplied)
+        if not proj:
+            raise HTTPException(status_code=404, detail="Unknown project_id for VLM RAG rules.")
+        return str(proj["id"])
+
     @router.get("/api/v1/vlm/rag/rules")
     def list_vlm_rag_rules(project_id: str | None = None) -> dict[str, Any]:
         """List built-in IEC TS 62446-3 rules + custom project Site SOP rules used for VLM RAG triage."""
         from ..hybrid_pipeline import HybridRAGStore
-        pid = str(project_id or (store.ensure_default_project() or {}).get("id") or "default")
-        rules = HybridRAGStore(app_home).list_rules(pid)
+        pid = _resolve_verified_rag_project_id(project_id)
+        try:
+            rules = HybridRAGStore(app_home).list_rules(pid, strict=True)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         return {"project_id": pid, "count": len(rules), "rules": rules}
 
     @router.post("/api/v1/vlm/rag/rules")
     def add_vlm_rag_rule(payload: dict[str, Any]) -> dict[str, Any]:
         """Create or update a project-specific Site SOP / IEC RAG rule for VLM triage."""
         from ..hybrid_pipeline import HybridRAGStore
-        pid = str(payload.get("project_id") or (store.ensure_default_project() or {}).get("id") or "default")
+        pid = _resolve_verified_rag_project_id(payload.get("project_id"))
         try:
             saved = HybridRAGStore(app_home).upsert_rule(
                 pid,
@@ -1116,14 +1202,18 @@ def build_router(*, store: SQLiteStore, app_home: Path, state: Any) -> APIRouter
             )
             return {"status": "saved", "project_id": pid, "rule": saved}
         except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
+            code = 409 if "malformed or unreadable" in str(exc) else 422
+            raise HTTPException(status_code=code, detail=str(exc)) from exc
 
     @router.delete("/api/v1/vlm/rag/rules/{rule_id}")
     def remove_vlm_rag_rule(rule_id: str, project_id: str | None = None) -> dict[str, Any]:
         """Delete a custom Site SOP RAG rule."""
         from ..hybrid_pipeline import HybridRAGStore
-        pid = str(project_id or (store.ensure_default_project() or {}).get("id") or "default")
-        deleted = HybridRAGStore(app_home).delete_rule(pid, rule_id)
+        pid = _resolve_verified_rag_project_id(project_id)
+        try:
+            deleted = HybridRAGStore(app_home).delete_rule(pid, rule_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         return {"deleted": deleted, "rule_id": rule_id}
 
     @router.get("/api/v1/vlm/sft-packages")
@@ -1171,14 +1261,14 @@ def build_router(*, store: SQLiteStore, app_home: Path, state: Any) -> APIRouter
             )
         except Exception as exc:
             raise HTTPException(status_code=422, detail=f"Could not export VLM SFT + RAG package: {exc}") from exc
+        resp_headers: dict[str, str] = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+        if os.environ.get("SOLARPV_DEPLOY_MODE", "desktop").strip().lower() != "hosted":
+            resp_headers["X-SolarPV-Saved-Path"] = str(zip_out.resolve(strict=False))
         return FileResponse(
             zip_out,
             media_type="application/zip",
             filename=zip_out.name,
-            headers={
-                "Cache-Control": "no-store",
-                "X-SolarPV-Saved-Path": str(zip_out.resolve(strict=False)),
-            },
+            headers=resp_headers,
         )
 
     return router

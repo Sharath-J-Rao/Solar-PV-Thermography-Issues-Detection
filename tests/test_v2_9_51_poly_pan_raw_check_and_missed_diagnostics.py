@@ -13,24 +13,6 @@ import numpy as np
 from PIL import Image
 
 
-def test_p_draw_polygon_h_pan_shortcuts_and_missed_log_ui_wiring() -> None:
-    from thermoai import __version__
-
-    assert __version__ == "2.9.67.2"
-    root = Path(__file__).resolve().parents[1]
-    html = (root / "thermoai/web/index.html").read_text(encoding="utf-8")
-
-    assert 'id="btnDetPoly4Tool" onclick="setDetVectorTool(\'poly4\')"' in html
-    assert "if (k === 'p') { e.preventDefault(); setDetVectorTool('poly4'); }" in html
-    assert "if (D.vectorTool === 'poly4')" in html
-    assert "toggleHand('D')" in html
-
-    assert 'id="detMissedDiagCard"' in html
-    assert 'id="btnCheckIssueInRaw"' in html
-    assert "checkSelectedIssueInRawImages()" in html
-    assert "viewWorkerLog('missed','detectWorkerLogBox')" in html
-
-
 def test_missed_issue_root_cause_diagnosis_logs_and_raw_image_presence_check(tmp_path: Path) -> None:
     from thermoai.export import build_inference_geojson
     from thermoai.missed_diagnostics import (

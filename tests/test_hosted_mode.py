@@ -65,8 +65,9 @@ def test_hosted_ai_copilot_is_disabled_by_default_without_affecting_training(tmp
         assert client.post("/api/v1/train/ai/attachments", headers=headers).status_code == 404
         assert client.get("/", headers=headers).status_code == 200
         html = client.get("/").text
-        assert 'data-tab="ai" title="AI Co-Pilot and MCP connector" hidden' in html
-        assert "x.id !== 'AI_COPILOT'" in html
+        assert '"aiCopilotEnabled": false' in html
+        assert 'AI_COPILOT_ENABLED ? ["ai"] : []' in html
+        assert 'AI_COPILOT_ENABLED || sec.id !== "AI_COPILOT"' in html
 
 
 def test_hosted_ai_copilot_flag_enables_routes_and_existing_ui(tmp_path, monkeypatch):

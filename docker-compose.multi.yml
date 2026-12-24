@@ -1,7 +1,8 @@
 # Multi-service production topology: separate API, inference-worker, and training-worker.
 # Usage: docker compose -f docker-compose.multi.yml up --build
 services:
-  api:
+  solarpv:
+    hostname: solarpv
     build:
       context: .
       dockerfile: Dockerfile
@@ -18,7 +19,8 @@ services:
       SOLARPV_DATA_ROOT: /data
       PORT: "8000"
       SOLARPV_INFERENCE_DISPATCH_MODE: external
-      SOLARPV_API_TOKEN: "${SOLARPV_API_TOKEN:-}"
+      SOLARPV_TRAINING_DISPATCH_MODE: external
+      SOLARPV_API_TOKEN: "${SOLARPV_API_TOKEN:?Set SOLARPV_API_TOKEN in .env (minimum 32 characters)}"
       SOLARPV_JWT_SECRET: "${SOLARPV_JWT_SECRET:-}"
       SOLARPV_JWT_PUBLIC_KEY: "${SOLARPV_JWT_PUBLIC_KEY:-}"
       SOLARPV_JWT_JWKS_URL: "${SOLARPV_JWT_JWKS_URL:-}"
@@ -57,11 +59,16 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    networks:
+      default:
+        aliases:
+          - solarpv
+          - api
 
   inference-worker:
     image: solarpv:hosted
     depends_on:
-      api:
+      solarpv:
         condition: service_healthy
     command: ["python", "-m", "thermoai.inference_worker", "--database", "/data/app.sqlite3", "--poll-queue"]
     restart: unless-stopped
@@ -69,6 +76,7 @@ services:
     environment:
       SOLARPV_HOME: /data
       SOLARPV_DATA_ROOT: /data
+      SOLARPV_INFERENCE_IDLE_UNLOAD_SECONDS: "${SOLARPV_INFERENCE_IDLE_UNLOAD_SECONDS:-180}"
       AWS_ACCESS_KEY_ID: "${AWS_ACCESS_KEY_ID:-}"
       AWS_SECRET_ACCESS_KEY: "${AWS_SECRET_ACCESS_KEY:-}"
       AWS_DEFAULT_REGION: "${AWS_DEFAULT_REGION:-}"
@@ -100,7 +108,7 @@ services:
         SOLARPV_TORCH_CHANNEL: ${SOLARPV_TORCH_CHANNEL:-cpu}
     image: solarpv:training
     depends_on:
-      api:
+      solarpv:
         condition: service_healthy
     command: ["python", "run_training_worker.py", "--poll-queue", "--database", "/data/app.sqlite3", "--app-home", "/data"]
     restart: unless-stopped

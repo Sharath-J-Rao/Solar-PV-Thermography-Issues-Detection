@@ -31,6 +31,53 @@ def build_vlm_training_router(manager: VLMTrainingManager) -> APIRouter:
         except VLMTrainerError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    @router.post("/api/v1/train/vlm/prepare-from-yolo")
+    def prepare_vlm_dataset_from_yolo(payload: dict[str, Any]) -> dict[str, Any]:
+        """Convert YOLO-OBB dataset annotations into class-balanced VLM training crops + ShareGPT JSONL."""
+        from ..mcp_vlm_eval import prepare_vlm_dataset_from_yolo_obb
+        from ..filesystem import reject_linked_path_components, resolve_within_root
+        doc = payload if isinstance(payload, dict) else {}
+        src_path = str(doc.get("yolo_dataset_path") or doc.get("dataset_path") or "").strip()
+        if not src_path:
+            raise HTTPException(status_code=422, detail="Provide yolo_dataset_path.")
+        if getattr(manager, "hosted_data_root", None) is not None:
+            try:
+                rp = Path(src_path).expanduser()
+                reject_linked_path_components(manager.hosted_data_root, rp, label="YOLO dataset")
+                src_path = str(resolve_within_root(manager.hosted_data_root, rp, label="YOLO dataset", must_exist=True))
+            except Exception as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+        out_dir = str(doc.get("output_dir") or "").strip()
+        if not out_dir:
+            out_dir = str(manager.app_home / "vlm_sft_packages" / f"yolo_vlm_{Path(src_path).stem}")
+        try:
+            return prepare_vlm_dataset_from_yolo_obb(
+                src_path,
+                out_dir,
+                max_samples_per_class=int(doc.get("max_samples_per_class", 200)),
+                crop_padding=float(doc.get("crop_padding", 0.25)),
+                image_max_side=int(doc.get("image_max_side", 512)),
+                seed=int(doc.get("seed", 42)),
+            )
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.post("/api/v1/train/vlm/evaluate")
+    def evaluate_vlm_or_yolo_model(payload: dict[str, Any]) -> dict[str, Any]:
+        """Compute precision, recall, F1, confusion matrix, hallucination rate, VRAM & latency on independent test data."""
+        from ..mcp_vlm_eval import evaluate_model_predictions
+        doc = payload if isinstance(payload, dict) else {}
+        preds = doc.get("predictions")
+        gts = doc.get("ground_truth")
+        if not isinstance(preds, list) or not isinstance(gts, list):
+            raise HTTPException(status_code=422, detail="Provide 'predictions' and 'ground_truth' lists.")
+        return evaluate_model_predictions(
+            preds,
+            gts,
+            latency_ms_samples=doc.get("latency_ms_samples") if isinstance(doc.get("latency_ms_samples"), list) else None,
+            peak_vram_mb=doc.get("peak_vram_mb"),
+        )
+
     @router.post("/api/v1/train/vlm/start")
     def start_vlm_lora_training(request: VLMTrainConfigRequest) -> dict[str, Any]:
         try:
@@ -67,16 +114,26 @@ def build_vlm_training_router(manager: VLMTrainingManager) -> APIRouter:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
-    @router.get("/api/v1/train/vlm/log")
+    @router.get("/api/v1/train/vlm/log", response_model=None)
     def download_vlm_training_log(workspace_name: str | None = Query(default=None, max_length=160)):
         import re as _re
         from fastapi.responses import Response
-        from ..filesystem import is_regular_nonsymlink_file
+        from ..filesystem import PathBoundaryError, is_regular_nonsymlink_file, resolve_within_root
 
         st = manager.get_status()
         ws_candidates = []
-        if workspace_name and _re.fullmatch(r"[A-Za-z0-9._:-]{1,160}", workspace_name):
-            ws_candidates.append(manager.app_home / "models" / "vlm_lora" / workspace_name)
+        vlm_base_root = (manager.app_home / "models" / "vlm_lora").resolve()
+        if (
+            workspace_name
+            and workspace_name not in {".", ".."}
+            and ".." not in workspace_name
+            and Path(workspace_name).name == workspace_name
+            and _re.fullmatch(r"[A-Za-z0-9._:-]{1,160}", workspace_name)
+        ):
+            try:
+                ws_candidates.append(resolve_within_root(vlm_base_root, workspace_name, label="VLM log workspace", must_exist=True))
+            except (PathBoundaryError, OSError, ValueError):
+                raise HTTPException(status_code=422, detail="Invalid VLM workspace name.")
         if st.get("workspace_dir"):
             ws_candidates.append(Path(str(st["workspace_dir"])))
         vlm_root = manager.app_home / "models" / "vlm_lora"
@@ -105,7 +162,7 @@ def build_vlm_training_router(manager: VLMTrainingManager) -> APIRouter:
             headers={"Cache-Control": "no-store", "Content-Disposition": 'attachment; filename="vlm_studio.log"'},
         )
 
-    @router.get("/api/v1/train/vlm/download-file")
+    @router.get("/api/v1/train/vlm/download-file", response_model=None)
     def download_vlm_workspace_artifact(
         file_kind: str = Query(..., pattern="^(sft_jsonl|openai_jsonl|train_yaml|merge_yaml|unsloth_py|llamafactory_py|modelfile|rag_kb|dataset_info|workspace_zip)$"),
         workspace_name: str | None = Query(default=None, max_length=160),
@@ -125,7 +182,10 @@ def build_vlm_training_router(manager: VLMTrainingManager) -> APIRouter:
         else:
             st = manager.get_status()
             if st.get("workspace_dir") and Path(str(st["workspace_dir"])).is_dir():
-                ws_dir = Path(str(st["workspace_dir"])).resolve()
+                cand_ws = Path(str(st["workspace_dir"])).resolve()
+                if manager.hosted_data_root is not None:
+                    cand_ws = resolve_within_root(manager.hosted_data_root.resolve(), cand_ws, label="VLM workspace", must_exist=True)
+                ws_dir = cand_ws
             elif vlm_root.is_dir():
                 dirs = sorted((d for d in vlm_root.iterdir() if d.is_dir() and not is_link_or_reparse_point(d)), key=lambda p: p.stat().st_mtime, reverse=True)
                 if dirs:
@@ -142,15 +202,15 @@ def build_vlm_training_router(manager: VLMTrainingManager) -> APIRouter:
                         zf.write(item, f"{ws_dir.name}/{item.relative_to(ws_dir).as_posix()}")
             return FileResponse(
                 z_out, media_type="application/zip", filename=z_out.name,
-                headers={"Cache-Control": "no-store"},
+                headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
                 background=BackgroundTask(lambda d=tmp_d: shutil.rmtree(d, ignore_errors=True)),
             )
 
         file_map = {
             "sft_jsonl": ("qwen3_vl_sharegpt_sft.jsonl", "qwen2_5_vl_sharegpt_sft.jsonl"),
             "openai_jsonl": ("openai_vision_finetune.jsonl",),
-            "train_yaml": ("train_qwen25vl_lora.yaml",),
-            "merge_yaml": ("merge_qwen25vl_lora.yaml",),
+            "train_yaml": ("train_qwen3vl_lora.yaml", "train_qwen25vl_lora.yaml"),
+            "merge_yaml": ("merge_qwen3vl_lora.yaml", "merge_qwen25vl_lora.yaml"),
             "unsloth_py": ("train_unsloth_qwen3vl_lora.py",),
             "llamafactory_py": ("train_vlm_lora.py",),
             "modelfile": ("Modelfile.ollama",),
@@ -160,10 +220,10 @@ def build_vlm_training_router(manager: VLMTrainingManager) -> APIRouter:
         for cand_name in file_map[file_kind]:
             fp = ws_dir / cand_name
             if is_regular_nonsymlink_file(fp):
-                return FileResponse(fp, filename=f"{ws_dir.name}_{cand_name}", headers={"Cache-Control": "no-store"})
+                return FileResponse(fp, filename=f"{ws_dir.name}_{cand_name}", headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
         raise HTTPException(status_code=404, detail=f"Artifact '{file_kind}' was not found in VLM workspace {ws_dir.name}.")
 
-    @router.get("/api/v1/vlm/sft-packages/download")
+    @router.get("/api/v1/vlm/sft-packages/download", response_model=None)
     def download_saved_vlm_sft_package(file_name: str = Query(..., min_length=3, max_length=220)):
         from fastapi.responses import FileResponse
         from ..filesystem import is_regular_nonsymlink_file, resolve_within_root
@@ -176,7 +236,7 @@ def build_vlm_training_router(manager: VLMTrainingManager) -> APIRouter:
                 if proj_dir.is_dir():
                     cand = resolve_within_root(proj_dir.resolve(), file_name, label="SFT package ZIP", must_exist=False)
                     if is_regular_nonsymlink_file(cand):
-                        return FileResponse(cand, media_type="application/zip", filename=cand.name, headers={"Cache-Control": "no-store"})
+                        return FileResponse(cand, media_type="application/zip", filename=cand.name, headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
         raise HTTPException(status_code=404, detail=f"Saved SFT package not found: {file_name}")
 
     return router

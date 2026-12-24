@@ -27,7 +27,7 @@ RUN python -c "import sys; extras=sys.argv[1].split(chr(44)); providers=set(extr
     && case ",${SOLARPV_EXTRAS}," in \
          *,training,*|*,localization,*) \
            case "${SOLARPV_TORCH_CHANNEL}" in cpu|cu126|cu130|cu132) ;; *) exit 2 ;; esac; \
-           python -m pip install "torch==2.14.1" "torchvision==0.29.1" --index-url "https://download.pytorch.org/whl/${SOLARPV_TORCH_CHANNEL}" ;; \
+           python -m pip install "torch==2.14.1" "torchvision==0.29.1" --index-url "https://download.pytorch.org/whl/${SOLARPV_TORCH_CHANNEL}" --extra-index-url "https://pypi.org/simple" ;; \
          *) true ;; \
        esac \
     && python -m pip install ".[${SOLARPV_EXTRAS}]" \

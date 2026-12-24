@@ -62,6 +62,8 @@ SCHEMA: list[dict[str, Any]] = [
                   "On CUDA, choose workers from CPUs available to this process (including container quotas; capped at 4 on Windows). Turn off to use Workers exactly."),
                 F("NBS", "NBS (nominal batch)", "int", 64, "Nominal batch size for loss normalisation", min=1, max=4096, arg="nbs"),
                 F("Cos_LR", "Cosine LR", "bool", False, "Use a cosine LR scheduler", arg="cos_lr"),
+            F("OneCycleLR", "OneCycleLR (per-batch)", "bool", False,
+              "Opt-in per-batch Leslie Smith 1cycle scheduler for faster convergence on fresh runs (60–80 epochs). Replaces linear warmup."),
             ]},
             {"title": "Data augmentation", "fields": [
                 F("Mosaic", "Mosaic", "float", 1.0, "Mosaic probability (0-1)", min=0, max=1, arg="mosaic"),
@@ -95,11 +97,11 @@ SCHEMA: list[dict[str, Any]] = [
                 F("Warmup_Epochs", "Warmup epochs", "float", 3.0, "Warmup duration", min=0, max=100, arg="warmup_epochs"),
                 F("Warmup_Momentum", "Warmup momentum", "float", 0.8, "Warmup momentum", min=0, max=1, arg="warmup_momentum"),
                 F("Warmup_Bias_LR", "Warmup bias LR", "float", 0.1, "Warmup bias learning rate", min=0, max=1, arg="warmup_bias_lr"),
-                F("Label_Smoothing", "Label smoothing", "float", 0.0, "Label smoothing epsilon", min=0, max=1, arg="label_smoothing"),
+                F("Label_Smoothing", "Label smoothing", "float", 0.0, "Label smoothing epsilon (legacy; sent only if non-zero)", min=0, max=1, arg="label_smoothing", legacy=True),
                 F("Close_Mosaic", "Close mosaic", "int", 10, "Disable mosaic for the last N epochs", min=0, max=1000, arg="close_mosaic"),
                 F("Dropout", "Dropout", "float", 0.0, "Dropout probability", min=0, max=1, arg="dropout"),
-                F("AMP", "AMP", "bool", False,
-                  "Automatic mixed precision (engine default is off until validated on the target GPU)", arg="amp"),
+                F("AMP", "AMP", "bool", True,
+                  "Automatic mixed precision (enabled by default on CUDA GPUs; automatically disabled on CPU)", arg="amp"),
                 F("Fraction", "Dataset fraction", "float", 1.0, "Fraction of the dataset to use (0-1)", min=0.01, max=1, arg="fraction"),
                 F("Multi_Scale", "Multi-scale", "bool", False, "Multi-scale training", arg="multi_scale"),
             ]},
@@ -113,6 +115,9 @@ SCHEMA: list[dict[str, Any]] = [
                 F("Deterministic", "Deterministic", "bool", False, "Off by default for CUDA throughput. Deterministic kernels can be slower; enable only when run-to-run reproducibility is required.", arg="deterministic"),
                 F("Seed", "Random seed", "int", 42, "RNG seed (0 = random each run)", min=0, max=2**31 - 1),
                 F("SavePeriod", "Save period", "int", -1, "Checkpoint every N epochs (-1 = off)", min=-1, max=1000, arg="save_period"),
+            F("ValPeriod", "Validate every N epochs", "int", 1,
+              "Optional validation interval (1 = validate every epoch, default). Setting 2–5 skips intermediate validation passes while always validating Epoch 1 and the final 2 epochs.",
+              min=1, max=50),
                 F("TimeLimit", "Time limit (h)", "float", 0.0, "Max training hours (0 = no limit)", min=0, max=1000),
                 F("Cache", "Cache", "select", "False", "Cache images to RAM/disk", options=["False", "True", "ram", "disk"]),
                 F("CopyPasteMode", "Copy-paste mode", "select", "flip", "Strategy when copy-paste > 0",
@@ -135,27 +140,47 @@ SCHEMA: list[dict[str, Any]] = [
                   "Used for .onnx inference. Auto tries CUDA, then DirectML, then CPU. An explicitly selected CUDA or DirectML provider falls back only to CPU if it is unavailable or cannot initialize. Actual selection and fallback are recorded on each inference job.",
                   options=["CPUExecutionProvider", "CUDAExecutionProvider", "DmlExecutionProvider", "auto"], wired=True),
                 F("Device", "YOLO inference device", "select", "auto", "Auto selects CUDA when PyTorch reports an available NVIDIA GPU; choose CPU to force CPU inference.", options=_DEVICES, wired=True),
-                F("RawBatchSize", "Raw-image GPU batch size", "int", 8, "Number of complete raw images sent together through the single loaded YOLO model. Reduce if GPU memory is exhausted.", min=1, max=32, wired=True),
+                F("RawBatchSize", "Raw-image GPU batch size", "int", 8, "Number of complete raw images sent together through the single loaded YOLO model (auto-scales to 24 on >=20 GB CUDA GPUs when left at 8).", min=1, max=64, wired=True),
                 F("RawLoadWorkers", "Raw-image loading workers", "int", 4, "CPU threads that decode and prepare raw images in parallel before GPU batching. Does not create extra YOLO models.", min=1, max=16, wired=True),
-                F("TileBatchSize", "Orthomosaic GPU tile batch size", "int", 8, "Number of orthomosaic tiles sent together to the single loaded YOLO model. Reduce if GPU memory is exhausted.", min=1, max=32, wired=True),
+                F("TileBatchSize", "Orthomosaic GPU tile batch size", "int", 24, "Number of orthomosaic tiles sent together to the single loaded YOLO model (24 initially on >=20 GiB GPUs such as RTX 4090; 16 on 11-19 GiB; 8 on <11 GiB).", min=1, max=64, wired=True),
                 F("AnomalyOutputMode", "Detected raw-image copy location", "select", "sibling",
                   "Sibling keeps the traditional folder beside raw inputs. Application stores copies under the selected project in the application data folder (useful for read-only inputs).",
                   options=["sibling", "application"], wired=True),
+                F("HybridInMemoryLoader", "Hybrid in-memory orthomosaic loader", "bool", False,
+                  "Optional adaptive single-read RAM preload when peak working memory fits within the RAM ceiling (off by default to keep streaming windowed GDAL execution predictable).",
+                  wired=True),
+                F("HybridMaxRamMB", "Hybrid in-memory RAM cap (MB)", "int", 2048,
+                  "Maximum uncompressed orthomosaic size (MB) eligible for single-read RAM slicing (also bounded to 25% of available host RAM).",
+                  min=128, max=16384, wired=True),
+                F("FastBatchLightweightZip", "Fast batch lightweight ZIP export", "bool", True,
+                  "Write GeoJSON, KML, CSV, and manifest immediately during Batch Folder runs without blocking the GPU queue on 500 crop JPEGs (full image ZIP builds automatically on download).",
+                  wired=True),
             ]},
         ],
     },
     {
-        "id": "AI_COPILOT", "title": "AI Co-Pilot", "accent": "#f39c12", "page": "settings",
+        "id": "AI_COPILOT", "title": "AI Advisor", "accent": "#f39c12", "page": "settings",
         "groups": [
             {"title": "Provider", "fields": [
                 F("Provider", "AI provider", "select", "openai",
-                  "Used by the built-in AI Co-Pilot tab when no SOLARPV_AI_* environment variables are set.",
+                  "Used by the built-in AI Advisor tab when no SOLARPV_AI_* environment variables are set.",
                   options=["openai", "gemini", "anthropic"]),
                 F("Model", "AI model", "str", "",
                   'Model name for the selected provider (e.g. "gpt-4o-mini", "gemini-2.5-flash", "claude-sonnet-5").'),
                 F("ApiKey", "AI API key", "secret", "",
                   "Stored encrypted on disk in its own file, separate from this settings file -- never written here in "
                   "plain text. Leave the mask unchanged to keep the current key; clear the field and save to remove it."),
+            ]},
+            {"title": "MCP automation (Antigravity / IDE)", "fields": [
+                F("McpUnattendedLocalAutoApprove", "Allow unattended local MCP automation (AFK mode)", "bool", False,
+                  "Loopback 127.0.0.1 / localhost only (always blocked for remote/hosted URLs). When enabled, connected MCP agents such as Antigravity can prepare/train YOLO & VLM models, build Ollama domain models, install VLM LoRA dependencies, and run Make Data/Inference without interactive permission prompts while you are AFK.",
+                  wired=True),
+    F("McpAutoApproveMode", "Saved MCP auto-approve mode", "select", "off",
+      "Server-locked MCP approval mode: off (ask every time), scoped (train/detect/VLM/scheduler), or full (auto-approve all MCP tools).",
+      options=["off", "scoped", "full"], wired=True),
+    F("McpAllowRemoteAutoApprove", "Allow saved MCP auto-approve for remote/LAN/tunnel systems", "bool", False,
+      "Explicit opt-in allowing remote systems, LAN browsers, Cloudflare tunnels, and ChatGPT/remote MCP clients to execute tools using your saved MCP auto-approve mode without requiring a local-only Accept prompt.",
+      wired=True),
             ]},
             {"title": "Chat attachments", "fields": [
                 F("AttachmentRetentionHours", "Attachment retention (hours)", "int", 24,
@@ -177,7 +202,7 @@ SCHEMA: list[dict[str, Any]] = [
         "groups": [
             {"title": "VLM provider & Qwen3-VL A/B comparison", "fields": [
                 F("Provider", "VLM provider", "select", "local",
-                  "Dedicated Stage-2 vision auditor — strictly separate from AI Co-Pilot. Choose 'local' for Ollama / vLLM / LM Studio (recommended on 24GB GPU: qwen3-vl:8b-instruct at ~8-12GB VRAM, or qwen3-vl:32b-instruct 4-bit sequential) or cloud vision APIs.",
+                  "Dedicated Stage-2 vision auditor — strictly separate from AI Advisor. Choose 'local' for Ollama / vLLM / LM Studio (recommended on 24GB GPU: qwen3-vl:8b-instruct at ~8-12GB VRAM, or qwen3-vl:32b-instruct 4-bit sequential) or cloud vision APIs.",
                   options=["openai", "gemini", "anthropic", "local"]),
                 F("Model", "Primary VLM model", "str", "",
                   'Primary vision model (24GB GPU sweet spot: "qwen3-vl:8b-instruct" or "Qwen/Qwen3-VL-8B-Instruct"; 32B teacher: "qwen3-vl:32b-instruct" or "Qwen/Qwen3-VL-32B-Instruct").'),
@@ -186,7 +211,7 @@ SCHEMA: list[dict[str, Any]] = [
                 F("BaseUrl", "VLM base URL (optional / local)", "str", "",
                   "Local or custom OpenAI-compatible endpoint (e.g. http://127.0.0.1:11434/v1 for Ollama, http://127.0.0.1:8000/v1 for vLLM, or https://... gateway). Leave blank for default."),
                 F("ApiKey", "VLM API key", "secret", "",
-                  "Stored encrypted on disk in its own SecretStore file, separate from user_settings.json and AI Co-Pilot. Optional when Provider is 'local' on localhost/127.0.0.1."),
+                  "Stored encrypted on disk in its own SecretStore file, separate from user_settings.json and AI Advisor. Optional when Provider is 'local' on localhost/127.0.0.1."),
             ]},
             {"title": "Qwen3-VL spatial grounding (bbox_2d) & dynamic resolution", "fields": [
                 F("EnableBBox2D", "Direct bounding-box output (bbox_2d 0–1000)", "bool", True,
@@ -213,7 +238,11 @@ SCHEMA: list[dict[str, Any]] = [
         "id": "PATHS", "title": "Folder Paths", "accent": "#9b59b6", "page": "settings",
         "groups": [
             {"title": "Folder paths (persist across sessions)", "fields": [
-                F("TrainingInputFolder", "Training input", "path", "", "Source folder for dataset preparation", pathkind="dir", wired=True),
+                F("DataParentFolder", "Parent data folder (YOLO, VLM & MCP root)", "path", "",
+                  "Master parent directory holding all training datasets, validation sets, VLM data, models, and project files. Exposed to connected MCP tools for safe inspection.", pathkind="dir", wired=True),
+                F("TrainingInputFolder", "YOLO training data folder", "path", "", "Source folder for YOLO dataset preparation and training", pathkind="dir", wired=True),
+                F("VlmTrainingDataFolder", "VLM training data folder", "path", "",
+                  "Folder containing VLM SFT/LoRA training datasets, JSONL files, image strips, and RAG rules (optional; MCP also inspects Parent data folder & app VLM pools).", pathkind="dir", wired=True),
                 F("TestingDataFolder", "Testing dataset (validation set)", "path", "",
                   "Separate dataset folder used for validation when 'Testing dataset as validation' is selected in Train.", pathkind="dir", wired=True),
                 F("DetectInputFolder", "Detect input", "path", "", "Source folder for detection runs", pathkind="dir", wired=True),
@@ -238,43 +267,50 @@ SCHEMA: list[dict[str, Any]] = [
 
 # Hard-coded presets taken from the thermal app (Quick Presets).
 PRESETS: dict[str, dict[str, Any]] = {
-    "rgb_cpu": {"Device": "cpu", "FineTune": False, "ResumeFromLast": False, "Epochs": 50, "Batch": 8, "Workers": 4, "LR0": 0.01, "Mosaic": 1.0, "Degrees": 5.0, "FlipLR": 0.5, "HSV_H": 0.0, "HSV_S": 0.0, "HSV_V": 0.2},
-    "rgb_gpu": {"Device": "cuda", "FineTune": False, "ResumeFromLast": False, "Epochs": 100, "Batch": 8, "Workers": 8, "LR0": 0.01, "Mosaic": 1.0, "Degrees": 5.0, "FlipLR": 0.5, "HSV_H": 0.0, "HSV_S": 0.0, "HSV_V": 0.2},
     "ir_cpu": {"Device": "cpu", "FineTune": False, "ResumeFromLast": False, "Epochs": 75, "Batch": 8, "Workers": 4, "LR0": 0.005, "Mosaic": 0.5, "Degrees": 0.0, "FlipLR": 0.3, "HSV_H": 0.0, "HSV_S": 0.0, "HSV_V": 0.2},
-    "ir_gpu": {"Device": "cuda", "FineTune": False, "ResumeFromLast": False, "Epochs": 150, "Batch": 8, "Workers": 8, "LR0": 0.005, "Mosaic": 0.5, "Degrees": 0.0, "FlipLR": 0.3, "HSV_H": 0.0, "HSV_S": 0.0, "HSV_V": 0.2},
+    "ir_gpu": {"Device": "cuda", "FineTune": False, "ResumeFromLast": False, "Epochs": 150, "Batch": 8, "Workers": 8, "AutoWorkers": True, "AMP": True, "Cache": "False", "LR0": 0.005, "Warmup_Bias_LR": 0.0, "Mosaic": 0.5, "Degrees": 0.0, "FlipLR": 0.3, "HSV_H": 0.0, "HSV_S": 0.0, "HSV_V": 0.2},
+    "ir_gpu_fast_2h": {
+        "Device": "cuda", "TrainDevice": "auto", "FineTune": False, "BaseModel": "", "ResumeFromLast": False,
+        "Epochs": 60, "Patience": 18, "Batch": 16, "Workers": 4, "AutoWorkers": True, "Cache": "False",
+        "Optimizer": "AdamW", "LR0": 0.0005, "LR_Final": 0.01, "Cos_LR": True,
+        "Warmup_Epochs": 3.0, "Warmup_Bias_LR": 0.0, "Weight_Decay": 0.0005, "Freeze": 0, "AMP": True,
+        "Box": 7.5, "Cls": 0.5, "Label_Smoothing": 0.0, "AutoAugment": "None", "Erasing": 0.0,
+        "Mosaic": 0.5, "Close_Mosaic": 10, "Degrees": 0.0, "Perspective": 0.0, "Shear": 0.0,
+        "Translate": 0.1, "Scale": 0.5, "FlipLR": 0.5, "FlipUD": 0.0,
+        "HSV_H": 0.0, "HSV_S": 0.0, "HSV_V": 0.2,
+    },
     "ir_gpu_fresh": {
-        "Device": "cuda", "FineTune": False, "ResumeFromLast": False,
-        "Epochs": 150, "Patience": 30, "Batch": 8, "Workers": 4, "AutoWorkers": True,
-        "Optimizer": "AdamW", "LR0": 0.002, "LR_Final": 0.01, "Cos_LR": True,
-        "Warmup_Epochs": 5.0, "Weight_Decay": 0.0005, "Freeze": 0, "AMP": True,
-        "Mosaic": 0.5, "Close_Mosaic": 15, "Degrees": 0.0, "FlipLR": 0.5, "FlipUD": 0.0,
+        "Device": "cuda", "TrainDevice": "auto", "FineTune": False, "BaseModel": "", "ResumeFromLast": False,
+        "Epochs": 150, "Patience": 30, "Batch": 8, "Workers": 4, "AutoWorkers": True, "Cache": "False",
+        "Optimizer": "AdamW", "LR0": 0.0005, "LR_Final": 0.01, "Cos_LR": True,
+        "Warmup_Epochs": 5.0, "Warmup_Bias_LR": 0.0, "Weight_Decay": 0.0005, "Freeze": 0, "AMP": True,
+        "Box": 7.5, "Cls": 0.5, "Label_Smoothing": 0.0, "AutoAugment": "None", "Erasing": 0.0,
+        "Mosaic": 0.5, "Close_Mosaic": 15, "Degrees": 0.0, "Perspective": 0.0, "Shear": 0.0,
+        "Translate": 0.1, "Scale": 0.5, "FlipLR": 0.5, "FlipUD": 0.0,
         "HSV_H": 0.0, "HSV_S": 0.0, "HSV_V": 0.2,
     },
     "ir_gpu_finetune": {
-        "Device": "cuda", "FineTune": True, "ResumeFromLast": False,
-        "Epochs": 25, "Patience": 8, "Batch": 8, "Workers": 4, "AutoWorkers": True,
-        "Optimizer": "AdamW", "LR0": 0.0005, "LR_Final": 0.05, "Cos_LR": True,
-        "Warmup_Epochs": 1.5, "Weight_Decay": 0.0005, "Freeze": 0, "AMP": True,
-        "Mosaic": 0.25, "Close_Mosaic": 5, "Degrees": 0.0, "FlipLR": 0.5, "FlipUD": 0.0,
-        "HSV_H": 0.0, "HSV_S": 0.0, "HSV_V": 0.2,
-    },
-    "rgb_gpu_fresh": {
-        "Device": "cuda", "FineTune": False, "ResumeFromLast": False,
-        "Epochs": 120, "Patience": 25, "Batch": 8, "Workers": 4, "AutoWorkers": True,
-        "Optimizer": "AdamW", "LR0": 0.002, "LR_Final": 0.01, "Cos_LR": True,
-        "Warmup_Epochs": 5.0, "Weight_Decay": 0.0005, "Freeze": 0, "AMP": True,
-        "Mosaic": 1.0, "Close_Mosaic": 12, "Degrees": 5.0, "FlipLR": 0.5, "FlipUD": 0.0,
-        "HSV_H": 0.0, "HSV_S": 0.0, "HSV_V": 0.2,
-    },
-    "rgb_gpu_finetune": {
-        "Device": "cuda", "FineTune": True, "ResumeFromLast": False,
-        "Epochs": 25, "Patience": 8, "Batch": 8, "Workers": 4, "AutoWorkers": True,
-        "Optimizer": "AdamW", "LR0": 0.0005, "LR_Final": 0.05, "Cos_LR": True,
-        "Warmup_Epochs": 1.5, "Weight_Decay": 0.0005, "Freeze": 0, "AMP": True,
-        "Mosaic": 0.35, "Close_Mosaic": 5, "Degrees": 5.0, "FlipLR": 0.5, "FlipUD": 0.0,
+        "Device": "cuda", "TrainDevice": "auto", "FineTune": True, "ResumeFromLast": False,
+        "Epochs": 25, "Patience": 8, "Batch": 8, "Workers": 4, "AutoWorkers": True, "Cache": "False",
+        "Optimizer": "AdamW", "LR0": 0.0003, "LR_Final": 0.05, "Cos_LR": True,
+        "Warmup_Epochs": 1.5, "Warmup_Bias_LR": 0.0, "Weight_Decay": 0.0005, "Freeze": 0, "AMP": True,
+        "Box": 7.5, "Cls": 0.5, "Label_Smoothing": 0.0, "AutoAugment": "None", "Erasing": 0.0,
+        "Mosaic": 0.25, "Close_Mosaic": 5, "Degrees": 0.0, "Perspective": 0.0, "Shear": 0.0,
+        "Translate": 0.1, "Scale": 0.5, "FlipLR": 0.5, "FlipUD": 0.0,
         "HSV_H": 0.0, "HSV_S": 0.0, "HSV_V": 0.2,
     },
 }
+
+
+for _profile, _base in (("ir_recovery", "ir_gpu_finetune"), ("ir_baseline", "ir_gpu_fast_2h")):
+    PRESETS[_profile] = {
+        **PRESETS[_base],
+        "Variant": "yolo26m-obb" if _profile == "ir_recovery" else "yolo26s-obb",
+        "TimeLimit": 1.75, "ValPeriod": 1, "Batch": 8, "Patience": 10,
+        "Seed": 42, "Fraction": 1.0, "Rect": False, "Multi_Scale": False,
+        "MixUp": 0.0, "CutMix": 0.0, "CopyPaste": 0.0, "Scale": 0.2,
+        "Mosaic": 0.0, "Close_Mosaic": 0,
+    }
 
 
 def _fields() -> dict[str, dict[str, dict[str, Any]]]:
@@ -323,6 +359,11 @@ def coerce(field: dict[str, Any], value: Any) -> Any:
             if str(value) not in [str(o) for o in field["options"]]:
                 raise ValueError("choose one of: " + ", ".join(map(str, field["options"])))
             return str(value)
+        if typ == "secret":
+            s_sec = "" if value is None else str(value).strip()
+            if s_sec:
+                raise ValueError("secret credentials cannot be stored in plaintext settings; use SecretStore")
+            return ""
         if typ == "color":
             s = str(value).strip()
             if len(s) != 7 or not s.startswith("#") or any(c not in "0123456789abcdefABCDEF" for c in s[1:]):
@@ -441,7 +482,7 @@ class SettingsStore:
 def apply_preset(store: SettingsStore, name: str) -> dict[str, dict[str, Any]]:
     if name not in PRESETS:
         raise SettingsError(f"Unknown preset: {name}")
-    return store.update({"TRAINING": PRESETS[name]})
+    return store.update({"TRAINING": {"TimeLimit": 0.0, **PRESETS[name]}})
 
 
 def resolve_device(value: str) -> str | int | None:
@@ -469,7 +510,7 @@ def _effective_cpu_count() -> int:
             if value is not None and int(value) > 0:
                 return int(value)
         except (OSError, TypeError, ValueError, NotImplementedError):
-            pass
+            logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 473")
     affinity = getattr(os, "sched_getaffinity", None)
     if callable(affinity):
         try:
@@ -477,7 +518,7 @@ def _effective_cpu_count() -> int:
             if value > 0:
                 return value
         except (OSError, TypeError, ValueError, NotImplementedError):
-            pass
+            logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 481")
     return max(1, int(os.cpu_count() or 1))
 
 

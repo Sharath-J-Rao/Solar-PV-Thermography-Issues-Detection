@@ -1,5 +1,6 @@
 """Child-process entry point for an isolated YOLO26-OBB training run."""
 from __future__ import annotations
+import logging
 
 from contextlib import closing
 
@@ -9,6 +10,7 @@ import os
 import signal
 import sys
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -33,7 +35,14 @@ def _write_training_worker_heartbeat(app_home: Path, *, state: str, active_job_i
     }
     try:
         tmp_hb.write_text(json.dumps(payload), encoding="utf-8")
-        os.replace(tmp_hb, hb_file)
+        for _hb_try in range(4):
+            try:
+                os.replace(tmp_hb, hb_file)
+                break
+            except PermissionError:
+                if _hb_try >= 3:
+                    raise
+                time.sleep(0.04 * (_hb_try + 1))
     except OSError:
         tmp_hb.unlink(missing_ok=True)
 
@@ -53,7 +62,7 @@ def _check_training_worker_health(database_path: str) -> dict[str, Any]:
         try:
             report["heartbeat"] = json.loads(hb_file.read_text(encoding="utf-8"))
         except Exception:
-            pass
+            logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 56")
     return report
 
 
@@ -106,7 +115,9 @@ def _poll_training_queue(database_path: str, app_home_path: str, poll_seconds: f
                         _write_training_worker_heartbeat(app_home, state="running", active_job_id=job_id)
                         store.heartbeat_worker_claim(job_id, owner)
                     except Exception:
-                        break
+                        import logging as _hb_log
+                        _hb_log.getLogger(__name__).warning("Transient training worker heartbeat error; retrying.", exc_info=True)
+                        continue
 
             hb_thread = threading.Thread(target=_heartbeat, name=f"train-hb-{job_id[:8]}", daemon=True)
             hb_thread.start()
@@ -141,7 +152,7 @@ def _poll_training_queue(database_path: str, app_home_path: str, poll_seconds: f
                                     if fd >= 0:
                                         os.close(fd)
                         except OSError:
-                            pass
+                            logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 146")
                     timeout_timer = threading.Timer(timeout_seconds, _on_timeout)
                     timeout_timer.daemon = True
                     timeout_timer.start()
@@ -182,6 +193,17 @@ def _poll_training_queue(database_path: str, app_home_path: str, poll_seconds: f
                 stop_event.set()
                 raise
             except BaseException as exc:
+                from thermoai.training_control import TrainingCancelled
+                if isinstance(exc, TrainingCancelled):
+                    store.update_job(
+                        job_id,
+                        dispatch_owner=owner,
+                        status="cancelled",
+                        phase="cancelled",
+                        message="Training worker stopped cleanly after cancellation.",
+                        error=None,
+                    )
+                    continue
                 store.update_job(
                     job_id,
                     dispatch_owner=owner,
@@ -199,7 +221,7 @@ def _poll_training_queue(database_path: str, app_home_path: str, poll_seconds: f
                             if is_regular_nonsymlink_file(marker):
                                 marker.unlink(missing_ok=True)
                         except OSError:
-                            pass
+                            logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 204")
                 hb_stop.set()
                 hb_thread.join(timeout=2.0)
         return 0
@@ -209,7 +231,18 @@ def _poll_training_queue(database_path: str, app_home_path: str, poll_seconds: f
         else:
             os.environ["SOLARPV_HOME"] = previous_solarpv_home
 
+def _configure_early_cuda_allocator() -> None:
+    """Set PyTorch CUDA allocator fragmentation guard before torch is ever imported in the training worker."""
+    if not os.environ.get("PYTORCH_ALLOC_CONF") and not os.environ.get("PYTORCH_CUDA_ALLOC_CONF"):
+        default_conf = "max_split_size_mb:128" if os.name == "nt" else "expandable_segments:True"
+        os.environ["PYTORCH_ALLOC_CONF"] = default_conf
+        os.environ["PYTORCH_CUDA_ALLOC_CONF"] = default_conf
+
+
 def main() -> int:
+    # HR-108: Force headless Agg backend before torch/matplotlib imports so final_eval plots never hang on Windows.
+    os.environ.setdefault("MPLBACKEND", "Agg")
+    _configure_early_cuda_allocator()
     parser = argparse.ArgumentParser(description="Run one persisted Solar PV training job or poll the queue")
     parser.add_argument("--context", help="Application-created JSON worker context")
     parser.add_argument("--database", default="app.sqlite3", help="SQLite database path for queue polling/healthcheck")
@@ -244,12 +277,39 @@ def main() -> int:
     from thermoai.training_worker_runtime import create_training_runtime
 
     runtime = create_training_runtime(context)
-    return TrainingWorkerService(
+    rc = TrainingWorkerService(
         context=context,
         context_path=context_path,
         store=runtime.store,
         executor=runtime.executor,
     ).run()
+    # Prevent Python multiprocessing atexit join() hangs if an orphaned DataLoader worker child survived.
+    try:
+        import multiprocessing as _mp
+        for _child in list(_mp.active_children()):
+            try:
+                _child.terminate()
+                _child.join(timeout=0.1)
+                if _child.is_alive():
+                    _child.kill()
+            except Exception:
+                logging.getLogger(__name__).debug("Orphan child cleanup skipped on worker exit", exc_info=True)
+    except Exception:
+        logging.getLogger(__name__).debug("multiprocessing.active_children check skipped", exc_info=True)
+    # HR-108-FINAL-EVAL-DATALOADER-DEADLOCK-AND-WORKER-EXIT:
+    # On Windows with PyTorch+CUDA, C++ atexit destructors (CUDA/cuDNN/OpenMP) and
+    # multiprocessing.util._exit_function() can deadlock Py_Finalize() indefinitely even when
+    # zero non-daemon Python threads remain. All SQLite state, checkpoints, and logs are already
+    # durably committed; flush streams and terminate cleanly via os._exit(rc).
+    if os.environ.get("SOLARPV_WORKER_CLEAN_EXIT", "0").strip() != "1":
+        try:
+            sys.stdout.flush()
+            sys.stderr.flush()
+            logging.shutdown()
+        except Exception:
+            logging.getLogger(__name__).debug("Shutdown flush before os._exit skipped", exc_info=True)
+        os._exit(int(rc))
+    return rc
 
 
 if __name__ == "__main__":

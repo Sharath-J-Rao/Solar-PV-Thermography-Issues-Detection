@@ -1,10 +1,10 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
 cd /d "%~dp0"
-title SolarPV Hosted Docker Launcher
+title HelioRise Hosted Docker Launcher
 
 echo ============================================================
-echo   SolarPV Thermography - Hosted Docker Launcher
+echo   HelioRise - Hosted Docker Launcher
 echo ============================================================
 echo.
 
@@ -79,7 +79,7 @@ if not errorlevel 1 (
 )
 
 echo.
-echo Building and starting SolarPV hosted container...
+echo Building and starting HelioRise hosted container...
 echo (First build may take several minutes; subsequent starts are fast.)
 echo.
 docker compose %COMPOSE_ARGS% up -d --build
@@ -92,7 +92,7 @@ if errorlevel 1 (
 
 echo.
 echo ============================================================
-echo   SolarPV Hosted Server is running!
+echo   HelioRise Hosted Server is running!
 echo   URL   : http://127.0.0.1:%APP_PORT%
 echo   Token : %APP_TOKEN%
 echo ============================================================

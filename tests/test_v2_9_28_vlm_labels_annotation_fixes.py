@@ -115,7 +115,3 @@ def test_annotation_yaml_quotes_special_paths_and_copilot_ui_monitors_chained_jo
     ann_src = (root / "thermoai" / "annotation.py").read_text(encoding="utf-8")
     assert "json.dumps(root.resolve().as_posix(), ensure_ascii=False)" in ann_src
     assert '"native_crs_wkt": getattr(info, "crs_wkt", None)' in ann_src
-
-    html = (root / "thermoai" / "web" / "index.html").read_text(encoding="utf-8")
-    assert "['start_training', 'train_from_make_data_job'].includes(action.tool)" in html
-    assert "['start_detection', 'detect_from_training_job'].includes(action.tool)" in html

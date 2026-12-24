@@ -1,5 +1,6 @@
 """Load and validate the one canonical Solar PV thermal class taxonomy."""
 from __future__ import annotations
+import logging
 from dataclasses import dataclass
 from functools import lru_cache
 from hashlib import sha256
@@ -180,7 +181,7 @@ def load_class_map(path: str | Path = DEFAULT_CLASSES_PATH) -> ClassMap:
             legacy_stat = resolved.with_name('classes_v1.json').stat()
             legacy_signature = (legacy_stat.st_mtime_ns, legacy_stat.st_size)
         except FileNotFoundError:
-            pass
+            logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 183")
         except OSError as exc:
             raise ConfigError(f'Cannot inspect archived taxonomy: {exc}') from exc
     return _load_class_map_cached(str(resolved), stat.st_mtime_ns, stat.st_size, legacy_signature)

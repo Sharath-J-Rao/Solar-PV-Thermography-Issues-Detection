@@ -1,5 +1,6 @@
 """Lazy ONNX Runtime session wrapper; decoding remains backend-specific."""
 from __future__ import annotations
+import logging
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -69,7 +70,7 @@ class ONNXDetector:
                 for controller in controllers.split(","):
                     memberships[controller] = location
         except (OSError, ValueError):
-            pass
+            logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 72")
         roots = [(root, unified, Path(memberships.get("" if unified else "cpu", "/").lstrip("/"))) for root, unified, _ in roots]
         # Discover nonstandard cgroup mount points and mount-relative memberships.
         try:
@@ -91,7 +92,7 @@ class ONNXDetector:
                     continue
                 roots.append((mount_point, unified, relative))
         except (OSError, ValueError, IndexError):
-            pass
+            logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 94")
         for root, unified, relative in roots:
             if ".." in relative.parts:
                 continue
@@ -108,7 +109,7 @@ class ONNXDetector:
                     if quota > 0 and period > 0:
                         count = min(count, max(1, quota // period))
                 except (OSError, ValueError):
-                    pass
+                    logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 111")
                 if current == root:
                     break
                 current = current.parent

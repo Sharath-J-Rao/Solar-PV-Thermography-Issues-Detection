@@ -6,17 +6,17 @@ if "%SOLARPV_INSTALL_LOCK_HELD%"=="1" goto :installer_locked
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0Run_Installer_Locked.ps1" -Installer "%~f0"
 set "LAUNCH_EXIT=%errorlevel%"
 if not "%LAUNCH_EXIT%"=="0" (
-    echo ERROR: SolarPV entrypoint failed with exit code %LAUNCH_EXIT%.
+    echo ERROR: HelioRise entrypoint failed with exit code %LAUNCH_EXIT%.
 )
 pause
 exit /b %LAUNCH_EXIT%
 :installer_locked
 set "SOLARPV_INSTALL_LOCK_HELD="
-title Install Solar PV Thermography Detection App Training Components v2.9.67.2
+title Install HelioRise Training Components v2.9.68.10
 for %%I in ("%~dp0.") do set "APP_ROOT=%%~fI"
 cd /d "%APP_ROOT%"
 set "STATE_DIR=%LOCALAPPDATA%\SolarPV_Thermography_AI"
-set "APP_VERSION=2.9.67.2"
+set "APP_VERSION=2.9.68.10"
 set "VERSION_STATE_DIR=%STATE_DIR%\versions\%APP_VERSION%"
 set "STATE_FILE=%VERSION_STATE_DIR%\installation_path.txt"
 set "LEGACY_STATE_FILE=%STATE_DIR%\installation_path.txt"
@@ -31,6 +31,7 @@ if not exist "%RESOLVED_PATH_FILE%" goto :pathresolvefail
 set /p "INSTALL_DIR="<"%RESOLVED_PATH_FILE%"
 del /q "%RESOLVED_PATH_FILE%" >nul 2>nul
 if not defined INSTALL_DIR goto :pathresolvefail
+if not exist "%INSTALL_DIR%" mkdir "%INSTALL_DIR%" >nul 2>nul
 powershell -NoProfile -ExecutionPolicy Bypass -File "%APP_ROOT%\Check_Real_Directory.ps1" -Path "%INSTALL_DIR%"
 if errorlevel 1 goto :pathresolvefail
 
@@ -70,14 +71,16 @@ echo The install can take time because PyTorch is large; keep this window open.
 if errorlevel 1 goto :installfail
 "%PYTHON%" -m pip install --upgrade "%APP_DIR%[training]" --disable-pip-version-check --no-input --progress-bar on --cache-dir "%PIP_CACHE_DIR%" --log "%INSTALL_DIR%\logs\training_dependencies_install.log"
 if errorlevel 1 goto :installfail
-"%PYTHON%" -m pip check
+"%PYTHON%" "%APP_DIR%\deployment_preflight.py" --app-root "%APP_DIR%" --pip-check-only --extras "raster,image,training" --heal
 if errorlevel 1 goto :installfail
 "%PYTHON%" -c "import torch,torchvision; assert torch.cuda.is_available(); assert torchvision.ops.nms(torch.tensor([[0.,0.,2.,2.]],device='cuda'),torch.tensor([0.9],device='cuda'),0.5).tolist()==[0]; import onnx,ultralytics; print('PyTorch',torch.__version__,'CUDA runtime',torch.version.cuda,'CUDA available',torch.cuda.is_available()); print('ONNX',onnx.__version__); print('Ultralytics',ultralytics.__version__); from packaging.version import Version; raise SystemExit(0 if Version('8.4.231') <= Version(ultralytics.__version__) < Version('8.5.0') else 1)"
 if errorlevel 1 goto :installfail
+echo Pre-caching official YOLO26m-OBB pretrained backbone weights for fast fresh-run convergence...
+"%PYTHON%" -c "from pathlib import Path; import sys; from ultralytics.utils.downloads import attempt_download_asset; d=Path(sys.argv[1])/'cache'/'pretrained'; d.mkdir(parents=True,exist_ok=True); t=d/'yolo26m-obb.pt'; p=Path(attempt_download_asset(str(t))) if not t.is_file() else t; print('Pretrained OBB backbone ready:', p) if p.is_file() else None" "%INSTALL_DIR%" 2>nul
 
 echo.
 echo Training components are installed and verified in the app environment.
-echo Restart Solar PV Thermography Detection App before starting training.
+echo Restart HelioRise before starting training.
 echo Details: %INSTALL_DIR%\logs\training_dependencies_install.log
 rem Pause is handled by the outer entrypoint after mutex release.
 exit /b 0

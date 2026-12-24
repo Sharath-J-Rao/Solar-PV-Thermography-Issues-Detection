@@ -67,14 +67,3 @@ def test_classwise_metrics_reads_validator_nt_per_class_and_maps_ap_indices_corr
     subset = compute_class_subset_metrics(extracted["classes"], None)
     assert subset["class_count"] == 2
     assert subset["map50"] == round((0.84 + 0.95) / 2, 5)
-
-
-def test_ui_live_preparing_placeholder_and_replay_controls_present() -> None:
-    root = Path(__file__).resolve().parents[1]
-    html = (root / "thermoai" / "web" / "index.html").read_text(encoding="utf-8")
-    assert "__live_preparing__" in html
-    assert "followLiveTrainingRun" in html
-    assert "onMetricsRunSelectChanged()" in html
-    assert "clearMetricsDisplay(true, true)" in html
-    assert 'id="replaySourceDir"' in html
-    assert 'id="freezeBnStats"' in html

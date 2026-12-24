@@ -8,7 +8,6 @@
 """
 from __future__ import annotations
 
-import sqlite3
 import uuid
 from pathlib import Path
 
@@ -16,7 +15,6 @@ from PIL import Image
 
 
 def test_thinfilm_positional_cell_hot_remap_to_cell_failure_and_pid_suspected_crack_excluded(tmp_path: Path) -> None:
-    from thermoai import __version__
     from thermoai.config import inference_display_name, load_class_map
     from thermoai.inference import consolidate_detections_for_module_type
     from thermoai.missed_geojson_import import import_missed_issues_from_geojson
@@ -29,7 +27,6 @@ def test_thinfilm_positional_cell_hot_remap_to_cell_failure_and_pid_suspected_cr
     from thermoai.store import SQLiteStore
     from thermoai.vlm_service import resolve_mentioned_class
 
-    assert __version__ == "2.9.67.2"
     cmap = load_class_map()
 
     # 1. All 4 positional thin-film cell-hot classes are in THIN_FILM_CONSOLIDATED_SOURCE_CLASSES
@@ -41,13 +38,13 @@ def test_thinfilm_positional_cell_hot_remap_to_cell_failure_and_pid_suspected_cr
     ):
         assert pos_name in THIN_FILM_CONSOLIDATED_SOURCE_CLASSES
 
-    # 2. Suspected Crack Module / PID (potential_induced_degradation, index 7) is NEVER in consolidation!
+    # 2. Suspected Crack Module / PID (potential_induced_degradation, index 7) is Thin-Film only (standalone in Thin-Film, consolidated to hotspot in Poly)!
     assert "potential_induced_degradation" not in THIN_FILM_CONSOLIDATED_SOURCE_CLASSES
-    assert "potential_induced_degradation" not in POLY_CONSOLIDATED_SOURCE_CLASSES
+    assert "potential_induced_degradation" in POLY_CONSOLIDATED_SOURCE_CLASSES
     tf_target, tf_sources = resolve_technology_class_consolidation("thin_film")
     poly_target, poly_sources = resolve_technology_class_consolidation("crystalline_silicon")
     assert tf_target == "cell_failure" and "potential_induced_degradation" not in tf_sources
-    assert poly_target == "hotspot" and "potential_induced_degradation" not in poly_sources
+    assert poly_target == "hotspot" and "potential_induced_degradation" in poly_sources
 
     # 3. Inference remaps 36..39 -> cell_failure (21) on thin_film while keeping PID (7) untouched as index 7!
     dets_in = [
@@ -65,16 +62,17 @@ def test_thinfilm_positional_cell_hot_remap_to_cell_failure_and_pid_suspected_cr
     assert inference_display_name(cmap.model_by_index[7]) == "Suspected Crack Module"
 
     poly_pid_out = consolidate_detections_for_module_type([dets_in[-1]], cmap, "crystalline_silicon", consolidate=True)
-    assert len(poly_pid_out) == 1 and poly_pid_out[0].class_index == 7
+    assert len(poly_pid_out) == 1 and poly_pid_out[0].class_index == cmap.model_index_by_name["hotspot"]
 
     # 4. VLM class resolver maps "partial interior cell hot" -> cell_failure on thin_film,
-    #    while "suspected crack" / "pid" stays potential_induced_degradation (index 7)!
+    #    keeps "suspected crack" / "pid" as potential_induced_degradation (index 7) on thin_film, and maps to hotspot on Poly!
     vlm_pos = resolve_mentioned_class("this is partial interior cell hot", module_type="thin_film")
     assert vlm_pos is not None and vlm_pos["name"] == "cell_failure"
     for pid_phrase in ("this is suspected crack", "suspected crack module", "this is pid"):
-        for mod in ("thin_film", "crystalline_silicon"):
-            resolved_pid = resolve_mentioned_class(pid_phrase, module_type=mod)
-            assert resolved_pid is not None and resolved_pid["name"] == "potential_induced_degradation"
+        resolved_tf = resolve_mentioned_class(pid_phrase, module_type="thin_film")
+        assert resolved_tf is not None and resolved_tf["name"] == "potential_induced_degradation"
+        resolved_poly = resolve_mentioned_class(pid_phrase, module_type="crystalline_silicon")
+        assert resolved_poly is not None and resolved_poly["name"] == "hotspot"
 
     # 5. GeoJSON missed-issue importer on Thin-Film maps partial_interior_cell_hot -> cell_failure
     #    and keeps Suspected Crack / PID as potential_induced_degradation (display: Suspected Crack Module)!

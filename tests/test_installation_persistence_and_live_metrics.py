@@ -59,15 +59,6 @@ def test_metrics_csv_reader_sees_rows_appended_during_training(tmp_path: Path) -
     assert second["final"]["metrics/mAP50(B)"] == 0.48
 
 
-def test_metrics_tab_has_an_independent_active_job_poll_fallback() -> None:
-    """The visible Metrics sub-tab reconnects even when no page monitor owns the job."""
-    html = (ROOT / "thermoai" / "web" / "index.html").read_text(encoding="utf-8")
-    assert "async function pollActiveTrainingMetricsTab()" in html
-    assert "curTab() !== 'training' || $('metricsView').hidden" in html
-    assert "monitorTrainingJob(live.job_id)" in html
-    assert "setInterval(pollActiveTrainingMetricsTab, 4000)" in html
-
-
 def test_live_metrics_api_reads_the_current_run_while_status_is_running(tmp_path: Path) -> None:
     from fastapi.testclient import TestClient
 
@@ -79,9 +70,12 @@ def test_live_metrics_api_reads_the_current_run_while_status_is_running(tmp_path
     (run_dir / "results.csv").write_text(
         "epoch,train/box_loss,metrics/mAP50(B)\n1,1.2,0.4\n", encoding="utf-8"
     )
-    app.state.training_snapshot.update(
-        status="running", run_name="active-run", run_dir=str(run_dir), started_utc="2026-12-12T00:00:00Z"
-    )
+    # The live endpoint requires a persisted active job, not a stale memory snapshot.
+    store = app.state.store
+    project = store.ensure_default_project()
+    store.create_job("live-training", project["id"], None, "training", {})
+    store.update_job("live-training", status="running", phase="training",
+                     progress={"run_name": "active-run", "run_dir": str(run_dir)})
 
     response = TestClient(app).get("/api/v1/train/live-metrics")
 
@@ -124,7 +118,7 @@ def test_pytorch_installer_passes_the_persistent_cache_to_pip(tmp_path: Path, mo
     monkeypatch.setenv("PIP_CACHE_DIR", str(cache_dir))
     captured: list[str] = []
 
-    def fake_run(command, check=False):
+    def fake_run(command, check=False, **_kwargs):
         captured.extend(str(item) for item in command)
 
         class Result:

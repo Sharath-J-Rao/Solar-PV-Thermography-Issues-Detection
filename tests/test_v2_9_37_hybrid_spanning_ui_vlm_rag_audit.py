@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import os
-import re
 import zipfile
 from pathlib import Path
 from PIL import Image
@@ -186,23 +185,3 @@ def test_multi_issue_umbrella_box_suppressed_and_local_vlm_and_studio_ui_parity(
     by_index, by_id, by_slug = _build_class_resolver()
     entry, reason = _resolve_feature_class({"class_id": 999, "class_name": "combiner_box_offline"}, by_index, by_id, by_slug)
     assert reason is None and entry is not None and entry["name"] == "combiner_box_offline"
-
-    root = Path(__file__).resolve().parents[1]
-    html = (root / "thermoai/web/index.html").read_text(encoding="utf-8")
-    assert "ADDED_ISSUE_COLOR = '#ff2bf2'" in html
-    for dom_id in (
-        "detLeftTabClasses", "detLeftTabSetup", "detLeftTabIo",
-        "detRightTabInspector", "detRightTabTable",
-        "moduleType", "inferMode", "assetPath", "rawFolderPath", "calibrationPath",
-        "moduleFootprintsPath", "weightsPath", "savedModelSelect", "useModuleDimensions",
-        "confThresh", "classAgnosticNms", "detectThermalContrastMethod", "detectTileProfile",
-        "detectOverlapPct", "detectTileRawImages", "detectMultiViewVerification", "detectHybridPipeline",
-        "detectCanvas", "detWrap", "detLegend", "detClassCardsList", "detReviewCallout",
-        "detId", "statusSelect", "segStatus", "status", "reviewNotes",
-        "btnSaveAllDetections", "btnSaveAllReviewPanel", "btnSaveMissedIssue",
-        "missedGeojsonImportDetails", "missedGeojsonFile", "missedGeojsonPath", "btnImportMissedGeojson",
-        "nearestDefectImagesBox", "nearestDefectImagesTitle", "nearestDefectImagesGrid", "rawImageModal",
-        "fSearch", "fClass", "fStatus", "fSource", "fSort", "fMinConf", "showExcluded",
-        "detectTable", "detectPageInfo", "detectPrevPage", "detectNextPage", "appVersionFooter",
-    ):
-        assert len(re.findall(rf'\bid=["\']{re.escape(dom_id)}["\']', html)) == 1, f"Missing or duplicate DOM id: {dom_id}"

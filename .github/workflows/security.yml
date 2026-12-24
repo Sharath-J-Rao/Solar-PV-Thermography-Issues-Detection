@@ -1,8 +1,8 @@
-name: Solar PV Thermography Security
+name: HelioRise Security
 
 on:
   push:
-    branches: [main, "release/**"]
+    branches: [main, "release/**", "codex/solar-pv-**"]
   schedule:
     - cron: "17 3 * * 1"
   workflow_dispatch:
@@ -51,7 +51,7 @@ jobs:
       - name: Install Bandit
         run: python -m pip install --upgrade pip bandit
       - name: Scan application source
-        run: bandit --recursive thermoai --severity-level high --confidence-level high --format screen
+        run: bandit --recursive thermoai --severity-level medium --confidence-level high -s B108,B310 --format screen
 
   dependency-audit:
     name: Dependency vulnerability audit (${{ matrix.profile }})

@@ -1,4 +1,5 @@
 """System provider and external integration status endpoints."""
+import logging
 import json
 import os
 import re
@@ -109,39 +110,197 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
             result["mcp"]["reason"] = "MCP setup details are available only in local desktop mode."
         return result
 
+    def _normalize_mcp_auto_approve_mode(raw: Any) -> str:
+        val = str(raw or "off").strip().casefold()
+        return val if val in {"off", "scoped", "full"} else "off"
+
+    def _read_saved_mcp_policy() -> dict[str, Any]:
+        ai_sec = (settings.get().get("AI_COPILOT") or {}) if settings is not None else {}
+        saved_mode = _normalize_mcp_auto_approve_mode(ai_sec.get("McpAutoApproveMode"))
+        if saved_mode == "off" and bool(ai_sec.get("McpUnattendedLocalAutoApprove", False)):
+            saved_mode = "scoped"
+        allow_remote = bool(ai_sec.get("McpAllowRemoteAutoApprove", False))
+        return {
+            "auto_approve_mode": saved_mode,
+            "allow_remote": allow_remote,
+            "unattended_local": bool(saved_mode != "off" or ai_sec.get("McpUnattendedLocalAutoApprove", False)),
+            "locked": saved_mode != "off",
+        }
+
+    def _build_mcp_env(mcp_api_url: str, auto_approve_mode: str, *, allow_remote: bool = False) -> dict[str, str]:
+        env_map: dict[str, str] = {
+            "DRONETHERMO_DATA": str(app_home),
+            "SOLARPV_MCP_API_URL": mcp_api_url,
+        }
+        mode = _normalize_mcp_auto_approve_mode(auto_approve_mode)
+        is_local = any(h in mcp_api_url for h in ("127.0.0.1", "localhost", "[::1]"))
+        if (is_local or allow_remote) and mode == "scoped":
+            env_map["SOLARPV_MCP_AUTO_APPROVE_TOOLS"] = "scoped"
+        elif (is_local or allow_remote) and mode == "full":
+            env_map["SOLARPV_MCP_AUTO_APPROVE"] = "1"
+        if allow_remote and mode != "off":
+            env_map["SOLARPV_MCP_ALLOW_REMOTE_AUTO_APPROVE"] = "1"
+        return env_map
+
+    def _build_codex_toml_block(command_exe: str, args_list: list[str], env_map: dict[str, str]) -> str:
+        def _tstr(val: str) -> str:
+            return json.dumps(str(val))
+        args_toml = ", ".join(_tstr(a) for a in args_list)
+        env_lines = "\n".join(f"{k} = {_tstr(v)}" for k, v in env_map.items())
+        return (
+            "[mcp_servers.solarpv]\n"
+            f"command = {_tstr(command_exe)}\n"
+            f"args = [{args_toml}]\n"
+            "\n[mcp_servers.solarpv.env]\n"
+            f"{env_lines}\n"
+        )
+
+    def _upsert_codex_toml(existing_text: str, block_text: str) -> str:
+        out_lines: list[str] = []
+        skip = False
+        for ln in (existing_text or "").splitlines():
+            s = ln.strip()
+            if s.startswith("[") and s.endswith("]"):
+                sec = s[1:-1].strip()
+                skip = sec in {"mcp_servers.solarpv", "mcp_servers.solarpv.env"}
+            if not skip:
+                out_lines.append(ln)
+        prefix = "\n".join(out_lines).rstrip()
+        return (prefix + "\n\n" + block_text) if prefix else block_text
+
+    @router.post("/api/v1/system/mcp/policy")
+    def save_mcp_approval_policy(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Persist and lock MCP auto-approve mode ('off'|'scoped'|'full') and remote-system opt-in on the server."""
+        doc = payload if isinstance(payload, dict) else {}
+        mode = _normalize_mcp_auto_approve_mode(doc.get("auto_approve_mode"))
+        allow_remote = bool(doc.get("allow_remote", False))
+        settings.update({
+            "AI_COPILOT": {
+                "McpAutoApproveMode": mode,
+                "McpUnattendedLocalAutoApprove": bool(mode != "off"),
+                "McpAllowRemoteAutoApprove": allow_remote,
+            }
+        })
+        saved = _read_saved_mcp_policy()
+        return {
+            "ok": True,
+            "saved_policy": saved,
+            "message": (
+                f"Locked MCP policy on server: {saved['auto_approve_mode']}"
+                + (" (local + remote systems enabled)" if saved["allow_remote"] and saved["auto_approve_mode"] != "off" else " (local loopback only)")
+                + "."
+            ),
+        }
+
     @router.get("/api/v1/system/mcp/status")
-    def mcp_connection_status() -> dict[str, Any]:
-        """Report live MCP stdio server processes launched by configured local MCP hosts."""
+    def mcp_connection_status(request: Request, auto_approve_mode: str | None = None) -> dict[str, Any]:
+        """Report live MCP server status, saved server approval policy, install command, and host client JSON."""
+        import importlib.util
+        from ..bundle_paths import is_frozen_exe
+
+        saved_pol = _read_saved_mcp_policy()
+        eff_mode = _normalize_mcp_auto_approve_mode(auto_approve_mode) if auto_approve_mode is not None else saved_pol["auto_approve_mode"]
         if deploy_mode != "desktop":
-            return {"available": False, "connected": False, "active_sessions": 0,
-                    "message": "MCP host-session status is available in local desktop mode."}
-        session_dir = app_home / "mcp_sessions"
-        if not session_dir.exists():
-            return {"available": True, "connected": False, "active_sessions": 0,
-                    "message": "No MCP host session is currently detected."}
+            raw_h_base = str(getattr(request, "base_url", "") or "").rstrip("/") or "http://127.0.0.1:8000"
+            msg_h = "Remote/hosted MCP ready via Streamable HTTP (/mcp) or saved server auto-approve policy."
+            return {
+                "available": True,
+                "sdk_installed": importlib.util.find_spec("mcp") is not None,
+                "connected": False,
+                "active_sessions": 0,
+                "saved_policy": saved_pol,
+                "client_config": {
+                    "mcpServers": {
+                        "solarpv": {
+                            "command": sys.executable,
+                            "args": ["-m", "thermoai.mcp_server"],
+                            "env": _build_mcp_env(raw_h_base, eff_mode, allow_remote=saved_pol["allow_remote"]),
+                        }
+                    }
+                },
+                "message": msg_h,
+                "detail": msg_h,
+            }
         try:
-            reject_linked_path_components(app_home, session_dir, label="MCP session directory")
-            if not is_real_directory(session_dir):
-                raise PathBoundaryError("MCP session directory is not a real directory.")
-            sessions: list[dict[str, str]] = []
-            for marker in list(session_dir.iterdir())[:64]:
-                if not re.fullmatch(r"[0-9]{1,10}-[0-9a-f]{32}\.json", marker.name):
-                    continue
-                try:
-                    with open_regular_file_verified(marker) as stream:
-                        record = json.loads(stream.read(4096).decode("utf-8"))
-                    pid = int(record.get("pid", 0))
-                    identity = str(record.get("process_identity", ""))
-                    if pid > 0 and identity and process_identity_for_pid(pid) == identity:
-                        sessions.append({"started_at": str(record.get("started_at", ""))[:40]})
-                except (OSError, ValueError, TypeError, UnicodeDecodeError, json.JSONDecodeError):
-                    continue
-        except (OSError, PathBoundaryError) as exc:
-            raise HTTPException(status_code=503, detail=f"MCP session status is unavailable: {exc}") from exc
-        return {"available": True, "connected": bool(sessions), "active_sessions": len(sessions),
-                "started_at": max((item["started_at"] for item in sessions), default=None),
-                "message": ("MCP server process detected; protocol connection is managed by the external host."
-                            if sessions else "No MCP host session is currently detected.")}
+            sdk_installed = importlib.util.find_spec("mcp") is not None
+        except (ImportError, ValueError):
+            sdk_installed = False
+        raw_base = str(getattr(request, "base_url", "") or "").rstrip("/")
+        mcp_api_url = raw_base if any(h in raw_base for h in ("127.0.0.1", "localhost", "[::1]", "https://")) else "http://127.0.0.1:8765"
+        package_root = Path(__file__).resolve().parents[2]
+        mcp_installer = package_root / "Install_MCP_Components.bat"
+        pip_cache_dir = app_home / "cache" / "pip"
+        install_command = (
+            f'cmd.exe /c ""{mcp_installer}""'
+            if os.name == "nt" and mcp_installer.is_file()
+            else f'"{sys.executable}" -m pip install -e "{package_root}[mcp]" --cache-dir "{pip_cache_dir}"'
+        )
+        norm_auto_mode = eff_mode
+        client_config = {
+            "mcpServers": {
+                "solarpv": {
+                    "command": sys.executable,
+                    "args": ["--internal-mcp-server"] if is_frozen_exe() else ["-m", "thermoai.mcp_server"],
+                    "env": _build_mcp_env(mcp_api_url, norm_auto_mode, allow_remote=saved_pol["allow_remote"]),
+                }
+            }
+        }
+        session_dir = app_home / "mcp_sessions"
+        sessions: list[dict[str, str]] = []
+        if session_dir.exists():
+            try:
+                reject_linked_path_components(app_home, session_dir, label="MCP session directory")
+                if not is_real_directory(session_dir):
+                    raise PathBoundaryError("MCP session directory is not a real directory.")
+                for marker in list(session_dir.iterdir())[:64]:
+                    if not re.fullmatch(r"[0-9]{1,10}-[0-9a-f]{32}\.json", marker.name):
+                        continue
+                    try:
+                        with open_regular_file_verified(marker) as stream:
+                            record = json.loads(stream.read(4096).decode("utf-8"))
+                        pid = int(record.get("pid", 0))
+                        identity = str(record.get("process_identity", ""))
+                        if pid > 0 and identity and process_identity_for_pid(pid) == identity:
+                            sessions.append({"started_at": str(record.get("started_at", ""))[:40]})
+                    except (OSError, ValueError, TypeError, UnicodeDecodeError, json.JSONDecodeError):
+                        continue
+            except (OSError, PathBoundaryError) as exc:
+                raise HTTPException(status_code=503, detail=f"MCP session status is unavailable: {exc}") from exc
+        msg = (
+            "MCP server process detected; protocol connection is managed by the external host."
+            if sessions
+            else ("MCP SDK installed; no active external MCP host session detected yet."
+                  if sdk_installed else "MCP Python SDK is not installed yet. Run Install_MCP_Components.bat below.")
+        )
+        return {
+            "available": True,
+            "sdk_installed": sdk_installed,
+            "connected": bool(sessions),
+            "active_sessions": len(sessions),
+            "started_at": max((item["started_at"] for item in sessions), default=None),
+            "message": msg,
+            "detail": msg,
+            "install_command": install_command,
+            "auto_approve_mode": norm_auto_mode,
+            "client_config": client_config,
+            "saved_policy": saved_pol,
+            "remote_http_config": {
+                "streamable_http_command": f'"{sys.executable}" -m thermoai.mcp_server --transport streamable-http --host 127.0.0.1 --port 8766 --stateless-http',
+                "chatgpt_developer_mode_url": "https://<your-https-tunnel-domain>/mcp",
+                "antigravity_remote_config": {
+                    "mcpServers": {
+                        "solarpv": {
+                            "serverUrl": "https://<your-https-tunnel-domain>/mcp",
+                        }
+                    }
+                },
+            },
+            "codex_toml_config": _build_codex_toml_block(
+                sys.executable,
+                ["--internal-mcp-server"] if is_frozen_exe() else ["-m", "thermoai.mcp_server"],
+                _build_mcp_env(mcp_api_url, norm_auto_mode, allow_remote=saved_pol["allow_remote"]),
+            ),
+        }
 
     @router.get("/api/v1/system/email")
     def email_status() -> dict[str, Any]:
@@ -389,6 +548,158 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
             raise HTTPException(409, "Delivery cannot be retried.")
         return {"status": "queued"}
 
+    def _safe_dir_usage(root_dir: Path, *, max_entries: int = 120000) -> dict[str, Any]:
+        """Measure non-symlink byte size and file count inside an application-owned directory."""
+        total_bytes = 0
+        file_count = 0
+        truncated = False
+        if not root_dir.exists() or is_link_or_reparse_point(root_dir) or not is_real_directory(root_dir):
+            return {"path": str(root_dir), "exists": False, "bytes": 0, "files": 0, "truncated": False}
+        stack = [root_dir]
+        scanned = 0
+        while stack:
+            cur = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        scanned += 1
+                        if scanned > max_entries:
+                            truncated = True
+                            stack.clear()
+                            break
+                        try:
+                            if entry.is_symlink():
+                                continue
+                            if entry.is_dir(follow_symlinks=False):
+                                p_ent = Path(entry.path)
+                                if not is_link_or_reparse_point(p_ent):
+                                    stack.append(p_ent)
+                            elif entry.is_file(follow_symlinks=False):
+                                total_bytes += int(entry.stat(follow_symlinks=False).st_size)
+                                file_count += 1
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+        return {
+            "path": str(root_dir),
+            "exists": True,
+            "bytes": total_bytes,
+            "files": file_count,
+            "truncated": truncated,
+        }
+
+    def _safe_sqlite_aux_stats(db_path: Path) -> dict[str, Any]:
+        def _fsize(p: Path) -> int:
+            try:
+                return int(p.stat().st_size) if p.is_file() and not p.is_symlink() else 0
+            except OSError:
+                return 0
+
+        if not db_path.exists() or is_link_or_reparse_point(db_path) or not db_path.is_file():
+            return {"exists": False, "path": str(db_path), "main_bytes": 0, "wal_bytes": 0, "shm_bytes": 0, "total_bytes": 0, "reclaimable_bytes": 0}
+        main_b = _fsize(db_path)
+        wal_b = _fsize(Path(str(db_path) + "-wal"))
+        shm_b = _fsize(Path(str(db_path) + "-shm"))
+        reclaim_b = 0
+        try:
+            import sqlite3 as _sq
+            c = _sq.connect(db_path, timeout=5.0)
+            try:
+                ps = int(c.execute("PRAGMA page_size").fetchone()[0] or 0)
+                fc = int(c.execute("PRAGMA freelist_count").fetchone()[0] or 0)
+                reclaim_b = max(0, ps * fc)
+            finally:
+                c.close()
+        except Exception:
+            logging.getLogger(__name__).debug("Aux SQLite pragma probe skipped for %s", db_path, exc_info=True)
+        return {
+            "exists": True,
+            "path": str(db_path),
+            "main_bytes": main_b,
+            "wal_bytes": wal_b,
+            "shm_bytes": shm_b,
+            "total_bytes": main_b + wal_b + shm_b,
+            "reclaimable_bytes": reclaim_b,
+        }
+
+    def _collect_storage_snapshot() -> dict[str, Any]:
+        import shutil as _shutil
+        from ..backup import VLM_DB_NAME
+
+        db_stats = store.get_database_storage_stats()
+        vlm_db_path = app_home / VLM_DB_NAME
+        vlm_db_stats = _safe_sqlite_aux_stats(vlm_db_path)
+
+        # Measure projects/*/exports cleanly without double-counting non-export project folders
+        exports_bytes = 0
+        exports_files = 0
+        projects_root = app_home / "projects"
+        if projects_root.is_dir() and not is_link_or_reparse_point(projects_root):
+            try:
+                for pdir in projects_root.iterdir():
+                    exp_sub = pdir / "exports"
+                    if exp_sub.is_dir() and not is_link_or_reparse_point(exp_sub):
+                        eu = _safe_dir_usage(exp_sub)
+                        exports_bytes += eu["bytes"]
+                        exports_files += eu["files"]
+            except OSError:
+                logging.getLogger(__name__).debug("Projects export storage scan interrupted", exc_info=True)
+
+        # Feedback pools (1x TP + 2x Missed + 2x Hard Negatives)
+        fb_bytes = 0
+        fb_files = 0
+        for fb_sub in (app_home / "reviewed_missed_issues", app_home / "reviewed_confirmed_positives", app_home / "negative_samples" / "hard_negatives"):
+            fu = _safe_dir_usage(fb_sub)
+            fb_bytes += fu["bytes"]
+            fb_files += fu["files"]
+
+        cache_u = _safe_dir_usage(app_home / "cache")
+        logs_u = _safe_dir_usage(app_home / "logs")
+        models_u = _safe_dir_usage(app_home / "models")
+        try:
+            raw_runs_dir = str((settings.get().get("TRAINING") or {}).get("RunsDir") or "runs/obb").strip() or "runs/obb"
+            runs_dir_p = Path(raw_runs_dir).expanduser()
+            if not runs_dir_p.is_absolute():
+                runs_dir_p = app_home / runs_dir_p
+            runs_u = _safe_dir_usage(runs_dir_p)
+        except Exception:
+            runs_u = {"path": "", "exists": False, "bytes": 0, "files": 0, "truncated": False}
+
+        try:
+            du = _shutil.disk_usage(app_home)
+            disk_info = {
+                "total_bytes": int(du.total),
+                "used_bytes": int(du.used),
+                "free_bytes": int(du.free),
+                "used_pct": round((du.used / max(1, du.total)) * 100.0, 1),
+            }
+        except OSError:
+            disk_info = {"total_bytes": 0, "used_bytes": 0, "free_bytes": 0, "used_pct": 0.0}
+
+        active_train = store.get_latest_active_job_status("training") is not None
+        active_infer = store.get_latest_active_job_status("inference") is not None
+        return {
+            "app_home": str(app_home),
+            "database": db_stats,
+            "vlm_database": vlm_db_stats,
+            "buckets": {
+                "cache": cache_u,
+                "exports": {"path": str(projects_root), "exists": projects_root.is_dir(), "bytes": exports_bytes, "files": exports_files, "truncated": False},
+                "logs": logs_u,
+                "feedback": {"path": str(app_home), "exists": fb_files > 0, "bytes": fb_bytes, "files": fb_files, "truncated": False},
+                "models": models_u,
+                "runs": runs_u,
+            },
+            "disk": disk_info,
+            "active_jobs": {"training": active_train, "inference": active_infer, "any": bool(active_train or active_infer)},
+        }
+
+    @router.get("/api/v1/system/maintenance/storage")
+    def get_maintenance_storage() -> dict[str, Any]:
+        """Return live SQLite, cache, exports, models, runs, feedback, and disk space metrics."""
+        return _collect_storage_snapshot()
+
     @router.post("/api/v1/system/maintenance/cleanup")
     def run_maintenance_cleanup(request: Request) -> dict[str, Any]:
         runner = getattr(request.app.state, "run_retention_sweep", None)
@@ -396,6 +707,116 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
             return runner()
         from ..retention import cleanup_managed_artifacts
         return cleanup_managed_artifacts(app_home, store, hosted_data_root=os.environ.get("SOLARPV_DATA_ROOT") or None)
+
+    @router.post("/api/v1/system/maintenance/vacuum")
+    def run_storage_and_sqlite_vacuum(request: Request, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """One-click safe maintenance: clean expired caches/clipped GeoJSONs, WAL-checkpoint & VACUUM SQLite."""
+        import gc
+        import sqlite3 as _sq
+        from ..backup import VLM_DB_NAME
+        from ..retention import cleanup_managed_artifacts
+
+        body = payload if isinstance(payload, dict) else {}
+        include_artifacts = bool(body.get("include_artifact_cleanup", True))
+        clear_clipped_cache = bool(body.get("clear_clipped_geojson_cache", True))
+        vacuum_vlm = bool(body.get("vacuum_vlm_db", True))
+
+        active_train = store.get_latest_active_job_status("training")
+        active_infer = store.get_latest_active_job_status("inference")
+        if active_train or active_infer:
+            active_kind = "training" if active_train else "inference"
+            raise HTTPException(
+                status_code=409,
+                detail=f"Wait for the active {active_kind} job to finish before running Storage & SQLite Vacuum cleanup.",
+            )
+
+        before_cache = _safe_dir_usage(app_home / "cache")
+        artifact_report: dict[str, Any] = {"status": "skipped", "removed_count": 0}
+        if include_artifacts:
+            runner = getattr(request.app.state, "run_retention_sweep", None)
+            if callable(runner):
+                artifact_report = runner()
+            else:
+                artifact_report = cleanup_managed_artifacts(
+                    app_home, store, hosted_data_root=os.environ.get("SOLARPV_DATA_ROOT") or None
+                )
+
+        clipped_removed = 0
+        clipped_reclaimed = 0
+        if clear_clipped_cache:
+            clipped_dir = app_home / "cache" / "batch_detect" / ".clipped_master_geojson"
+            if clipped_dir.is_dir() and not is_link_or_reparse_point(clipped_dir):
+                for item in list(clipped_dir.iterdir()):
+                    try:
+                        if item.is_symlink() or not item.is_file():
+                            continue
+                        sz = int(item.stat().st_size)
+                        item.unlink(missing_ok=True)
+                        clipped_removed += 1
+                        clipped_reclaimed += sz
+                    except OSError:
+                        continue
+
+        # Release idle in-memory orthomosaic cache if loaded
+        try:
+            from ..inference import clear_cached_in_memory_orthomosaic
+            clear_cached_in_memory_orthomosaic()
+        except Exception:
+            logging.getLogger(__name__).debug("In-memory orthomosaic flush skipped during vacuum", exc_info=True)
+
+        db_vacuum = store.vacuum_and_checkpoint()
+
+        vlm_reclaimed = 0
+        vlm_vacuum_status = "skipped"
+        if vacuum_vlm:
+            vlm_db_path = app_home / VLM_DB_NAME
+            if vlm_db_path.is_file() and not is_link_or_reparse_point(vlm_db_path):
+                vlm_before = _safe_sqlite_aux_stats(vlm_db_path)
+                try:
+                    vc = _sq.connect(vlm_db_path, timeout=30.0, isolation_level=None)
+                    try:
+                        vc.execute("PRAGMA busy_timeout=30000")
+                        vc.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                        vc.execute("PRAGMA optimize")
+                        vc.execute("VACUUM")
+                        vc.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    finally:
+                        vc.close()
+                    vlm_after = _safe_sqlite_aux_stats(vlm_db_path)
+                    vlm_reclaimed = max(0, int(vlm_before["total_bytes"]) - int(vlm_after["total_bytes"]))
+                    vlm_vacuum_status = "ok"
+                except Exception as exc:
+                    vlm_vacuum_status = f"skipped: {exc}"
+
+        gc.collect()
+        try:
+            import torch as _t_vac
+            if _t_vac.cuda.is_available():
+                _t_vac.cuda.empty_cache()
+        except Exception:
+            logging.getLogger(__name__).debug("CUDA empty_cache skipped during vacuum", exc_info=True)
+
+        after_snapshot = _collect_storage_snapshot()
+        cache_reclaimed = max(clipped_reclaimed, max(0, int(before_cache["bytes"]) - int(after_snapshot["buckets"]["cache"]["bytes"])))
+        total_reclaimed = int(db_vacuum["reclaimed_bytes"]) + int(vlm_reclaimed) + int(cache_reclaimed)
+        removed_total = int(artifact_report.get("removed_count") or 0) + clipped_removed
+        reclaimed_mb = total_reclaimed / (1024 * 1024)
+        msg = (
+            f"Storage & SQLite vacuum complete · Reclaimed {reclaimed_mb:.2f} MB "
+            f"(SQLite {(db_vacuum['reclaimed_bytes'] + vlm_reclaimed) / (1024 * 1024):.2f} MB · "
+            f"Removed {removed_total} temp file(s))."
+        )
+        return {
+            "ok": True,
+            "message": msg,
+            "database_vacuum": db_vacuum,
+            "vlm_database_vacuum": {"status": vlm_vacuum_status, "reclaimed_bytes": vlm_reclaimed},
+            "artifact_cleanup": artifact_report,
+            "clipped_geojson_removed": clipped_removed,
+            "reclaimed_bytes": total_reclaimed,
+            "removed_files": removed_total,
+            "storage": after_snapshot,
+        }
 
     @router.get("/api/v1/system/endpoints")
     def list_api_endpoints(request: Request) -> dict[str, Any]:
@@ -556,17 +977,24 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         mcp_api_url = base_url if any(h in base_url for h in ("127.0.0.1", "localhost", "[::1]", "https://")) else "http://127.0.0.1:8765"
         from ..bundle_paths import is_frozen_exe
 
+        norm_auto_mode = _normalize_mcp_auto_approve_mode((payload or {}).get("auto_approve_mode"))
+        allow_remote_req = bool((payload or {}).get("allow_remote", _read_saved_mcp_policy()["allow_remote"]))
+        settings.update({
+            "AI_COPILOT": {
+                "McpAutoApproveMode": norm_auto_mode,
+                "McpUnattendedLocalAutoApprove": bool(norm_auto_mode != "off"),
+                "McpAllowRemoteAutoApprove": allow_remote_req,
+            }
+        })
         server_entry = {
             "command": sys.executable,
             "args": ["--internal-mcp-server"] if is_frozen_exe() else ["-m", "thermoai.mcp_server"],
-            "env": {
-                "DRONETHERMO_DATA": str(app_home),
-                "SOLARPV_MCP_API_URL": mcp_api_url,
-            },
+            "env": _build_mcp_env(mcp_api_url, norm_auto_mode, allow_remote=allow_remote_req),
         }
         home_dir = Path.home()
         candidates: list[tuple[str, Path]] = [
-            ("antigravity", home_dir / ".gemini" / "antigravity" / "mcp_config.json"),
+            ("antigravity", home_dir / ".gemini" / "config" / "mcp_config.json"),
+            ("antigravity_legacy", home_dir / ".gemini" / "antigravity" / "mcp_config.json"),
             ("cursor", home_dir / ".cursor" / "mcp.json"),
         ]
         if os.name == "nt":
@@ -587,7 +1015,7 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
             if requested_targets and host_name not in requested_targets:
                 continue
             if not cfg_path.parent.is_dir():
-                if create_missing and requested_targets:
+                if (create_missing and requested_targets) or (host_name == "antigravity" and cfg_path.parent.parent.is_dir()):
                     cfg_path.parent.mkdir(parents=True, exist_ok=True)
                 else:
                     skipped_hosts.append({"host": host_name, "path": str(cfg_path), "reason": "host directory not found"})
@@ -608,10 +1036,30 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
             except Exception as exc:
                 skipped_hosts.append({"host": host_name, "path": str(cfg_path), "reason": str(exc)})
 
+        hosts_summary = ", ".join(f"{c['host']} ({c['path']})" for c in configured_hosts)
+        codex_cfg_path = home_dir / ".codex" / "config.toml"
+        if not requested_targets or "codex" in requested_targets:
+            if codex_cfg_path.parent.is_dir() or (create_missing and "codex" in requested_targets):
+                try:
+                    codex_cfg_path.parent.mkdir(parents=True, exist_ok=True)
+                    prev_toml = codex_cfg_path.read_text(encoding="utf-8") if codex_cfg_path.is_file() else ""
+                    codex_block = _build_codex_toml_block(server_entry["command"], list(server_entry["args"]), dict(server_entry["env"]))
+                    codex_cfg_path.write_text(_upsert_codex_toml(prev_toml, codex_block), encoding="utf-8")
+                    configured_hosts.append({"host": "codex", "path": str(codex_cfg_path)})
+                except Exception as exc:
+                    skipped_hosts.append({"host": "codex", "path": str(codex_cfg_path), "reason": str(exc)})
+            else:
+                skipped_hosts.append({"host": "codex", "path": str(codex_cfg_path), "reason": "host directory not found"})
         return {
             "ok": bool(configured_hosts),
+            "auto_approve_mode": norm_auto_mode,
             "configured": configured_hosts,
             "skipped": skipped_hosts,
+            "message": (
+                f"Configured MCP ({norm_auto_mode} permissions): {hosts_summary}."
+                if configured_hosts else
+                "No local MCP host folder detected; copy the MCP JSON into ~/.gemini/config/mcp_config.json manually."
+            ),
             "server_entry": {"mcpServers": {"solarpv": server_entry}},
         }
 
@@ -704,13 +1152,136 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
                     if info.returncode == 0 and "nvidia" in (info.stdout or "").lower():
                         files.extend(["-f", "docker-compose.gpu.yml"])
                 except Exception:
-                    pass
+                    logging.getLogger(__name__).debug("Non-fatal fallback path at line 748", exc_info=True)
         if domain and https_compose.is_file():
             files.extend(["-f", "docker-compose.https.yml"])
         return files
 
     docker_probe_cache: dict[str, Any] = {"ts": 0.0, "engine_running": False, "running": False, "healthy": False}
-    tunnel_state: dict[str, Any] = {"active": False, "url": "", "error": "", "proc": None, "installing": False}
+    tunnel_state: dict[str, Any] = {
+        "active": False, "url": "", "error": "", "proc": None, "installing": False, "mode": "quick",
+    }
+    local_tunnel_state: dict[str, Any] = {
+        "active": False, "url": "", "error": "", "proc": None, "mode": "quick", "hostname": "", "port": 8765,
+    }
+    local_tunnel_cfg_path = app_home / "local_tunnel_config.json"
+
+    def _validate_tunnel_hostname(raw: str) -> str:
+        clean = str(raw or "").strip().lower()
+        if not clean:
+            return ""
+        if any(c in clean for c in (" ", "/", ":", "\n", "\r", "\x00", "@", "?", "#")):
+            raise HTTPException(status_code=422, detail="Tunnel hostname must be a bare domain (e.g. heliorise.example.com).")
+        if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+", clean):
+            raise HTTPException(status_code=422, detail="Tunnel hostname must be a valid domain name (e.g. heliorise.example.com).")
+        return clean
+
+    def _validate_allowed_mail(raw: str) -> str:
+        items = [part.strip() for part in str(raw or "").replace(";", ",").split(",") if part.strip()]
+        cleaned: list[str] = []
+        for item in items:
+            if any(c in item for c in (" ", "\t", "\n", "\r", "\x00")) or item.startswith("-"):
+                raise HTTPException(status_code=422, detail=f"Invalid allowed email pattern: {item!r}")
+            if not re.fullmatch(r"(\*|[A-Za-z0-9._%+-]+)@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", item):
+                raise HTTPException(status_code=422, detail=f"Allowed email must look like user@domain.com or *@domain.com (got {item!r}).")
+            if item not in cleaned:
+                cleaned.append(item)
+        return ",".join(cleaned)
+
+    def _mask_secret(raw: str) -> str:
+        val = str(raw or "").strip()
+        if not val:
+            return ""
+        if len(val) <= 10:
+            return "••••"
+        return f"{val[:4]}…{val[-4:]}"
+
+    def _load_local_tunnel_config(detected_port: int = 8765) -> dict[str, Any]:
+        import secrets
+        cfg: dict[str, Any] = {}
+        if local_tunnel_cfg_path.is_file() and not is_link_or_reparse_point(local_tunnel_cfg_path):
+            try:
+                loaded = json.loads(local_tunnel_cfg_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    cfg = loaded
+            except (OSError, ValueError):
+                cfg = {}
+        changed = False
+        if len(str(cfg.get("access_token") or "").strip()) < 32:
+            cfg["access_token"] = secrets.token_hex(24)
+            changed = True
+        cfg.setdefault("mode", "quick")
+        cfg.setdefault("port", int(detected_port or 8765))
+        cfg.setdefault("custom_port", False)
+        cfg.setdefault("protocol", "http2")
+        cfg.setdefault("hostname", "")
+        cfg.setdefault("tunnel_token", "")
+        cfg.setdefault("allowed_mail", "")
+        cfg.setdefault("require_token", True)
+        if not bool(cfg.get("custom_port", False)) and int(detected_port or 0) > 0 and int(cfg.get("port") or 0) != int(detected_port):
+            cfg["port"] = int(detected_port)
+            changed = True
+        if changed or not local_tunnel_cfg_path.exists():
+            _save_local_tunnel_config(cfg)
+        return cfg
+
+    def _save_local_tunnel_config(cfg: dict[str, Any]) -> dict[str, Any]:
+        import uuid as _uuid
+        if is_link_or_reparse_point(local_tunnel_cfg_path.parent) or is_link_or_reparse_point(local_tunnel_cfg_path):
+            raise HTTPException(status_code=400, detail="Local tunnel configuration path cannot be a symbolic link or reparse point.")
+        local_tunnel_cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_p = local_tunnel_cfg_path.parent / f".{local_tunnel_cfg_path.name}.{os.getpid()}.{_uuid.uuid4().hex}.tmp"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        payload_bytes = (json.dumps(cfg, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+        fd = os.open(str(tmp_p), flags, 0o600)
+        try:
+            os.write(fd, payload_bytes)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        try:
+            os.replace(str(tmp_p), str(local_tunnel_cfg_path))
+        except OSError:
+            tmp_p.unlink(missing_ok=True)
+            raise
+        if os.name != "nt":
+            try:
+                os.chmod(local_tunnel_cfg_path, 0o600)
+            except OSError:
+                logging.getLogger(__name__).debug("chmod 0600 on local_tunnel_config.json skipped", exc_info=True)
+        return cfg
+
+    def _sync_local_tunnel_gate(app_state: Any, *, active: bool, hosts: set[str], require_token: bool, token: str, proc: Any) -> None:
+        lt_lock = getattr(app_state, "local_tunnel_lock", None)
+        lt_gate = getattr(app_state, "local_tunnel_gate", None)
+        if lt_lock is None or not isinstance(lt_gate, dict):
+            return
+        with lt_lock:
+            lt_gate["active"] = bool(active)
+            lt_gate["hosts"] = {h.casefold() for h in hosts if h}
+            lt_gate["require_token"] = bool(require_token)
+            if token:
+                lt_gate["token"] = str(token)
+            lt_gate["proc"] = proc
+
+    def _build_antigravity_mcp_json(api_url: str, access_token: str, require_token: bool) -> str:
+        import urllib.parse as _up
+        from ..bundle_paths import is_frozen_exe
+        env_block: dict[str, str] = {"SOLARPV_MCP_API_URL": api_url}
+        host_cf = (_up.urlsplit(str(api_url or "")).hostname or "").casefold()
+        is_remote = bool(host_cf and host_cf not in {"127.0.0.1", "localhost", "::1"})
+        if access_token and (require_token or is_remote):
+            env_block["SOLARPV_API_TOKEN"] = access_token
+        entry = {
+            "mcpServers": {
+                "solarpv": {
+                    "command": sys.executable,
+                    "args": ["--internal-mcp-server"] if is_frozen_exe() else ["-m", "thermoai.mcp_server"],
+                    "env": env_block,
+                }
+            }
+        }
+        return json.dumps(entry, indent=2)
 
     def _find_cloudflared() -> str | None:
         import shutil
@@ -729,7 +1300,7 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
             if ip and not ip.startswith("127."):
                 return str(ip)
         except OSError:
-            pass
+            logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 774")
         finally:
             sock.close()
         return ""
@@ -759,6 +1330,12 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         torch_channel = parsed.get("SOLARPV_TORCH_CHANNEL") or "cpu"
         compose_profile = parsed.get("SOLARPV_COMPOSE_PROFILE") or "standard"
         token = parsed.get("SOLARPV_API_TOKEN", "")
+        docker_tunnel_mode = (parsed.get("SOLARPV_DOCKER_TUNNEL_MODE") or "quick").strip().lower()
+        if docker_tunnel_mode not in {"quick", "named"}:
+            docker_tunnel_mode = "quick"
+        docker_tunnel_hostname = parsed.get("SOLARPV_DOCKER_TUNNEL_HOSTNAME", "")
+        docker_tunnel_token_raw = parsed.get("SOLARPV_DOCKER_TUNNEL_TOKEN", "")
+        docker_tunnel_allowed_mail = parsed.get("SOLARPV_DOCKER_TUNNEL_ALLOWED_MAIL", "")
         cloud_storage_configured = bool(parsed.get("AWS_ACCESS_KEY_ID") or parsed.get("GOOGLE_APPLICATION_CREDENTIALS"))
         aws_region = parsed.get("AWS_DEFAULT_REGION", "")
         s3_endpoint_url = parsed.get("S3_ENDPOINT_URL", "")
@@ -778,12 +1355,19 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         lan_ip = _detect_lan_ip()
         lan_url = f"http://{lan_ip}:{port}" if lan_ip else ""
         disk_free_gb, disk_total_gb = _disk_stats()
+        tunnel_running = bool(tunnel_state["active"] and tunnel_state["proc"] is not None and tunnel_state["proc"].poll() is None)
         tunnel_info = {
             "available": bool(_find_cloudflared()),
             "installing": bool(tunnel_state["installing"]),
-            "active": bool(tunnel_state["active"] and tunnel_state["proc"] is not None and tunnel_state["proc"].poll() is None),
-            "url": tunnel_state["url"] if (tunnel_state["proc"] is not None and tunnel_state["proc"].poll() is None) else "",
+            "active": tunnel_running,
+            "mode": tunnel_state.get("mode") if tunnel_running else docker_tunnel_mode,
+            "url": tunnel_state["url"] if tunnel_running else "",
             "error": tunnel_state["error"],
+            "configured_mode": docker_tunnel_mode,
+            "hostname": docker_tunnel_hostname,
+            "token_configured": bool(docker_tunnel_token_raw),
+            "token_masked": _mask_secret(docker_tunnel_token_raw),
+            "allowed_mail": docker_tunnel_allowed_mail,
         }
         compose_path = repo_root / "docker-compose.yml"
         if not compose_path.is_file():
@@ -881,14 +1465,38 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         compose_profile = str(payload.get("compose_profile", "standard")).strip().lower()
         if compose_profile not in {"standard", "gpu-worker", "inference-worker"}:
             raise HTTPException(status_code=422, detail="Compose profile must be 'standard', 'gpu-worker', or 'inference-worker'.")
-        parsed = _write_env_updates({
+        env_updates: dict[str, str] = {
             "PORT": str(port_num),
             "SOLARPV_BIND_ADDRESS": bind_addr,
             "SOLARPV_ALLOWED_HOSTS": allowed_hosts,
             "SOLARPV_DOMAIN": domain,
             "SOLARPV_TORCH_CHANNEL": torch_channel,
             "SOLARPV_COMPOSE_PROFILE": compose_profile,
-        })
+        }
+        if "tunnel_mode" in payload:
+            d_tmode = str(payload.get("tunnel_mode") or "quick").strip().lower()
+            if d_tmode not in {"quick", "named"}:
+                raise HTTPException(status_code=422, detail="Tunnel mode must be 'quick' or 'named'.")
+            env_updates["SOLARPV_DOCKER_TUNNEL_MODE"] = d_tmode
+        if "tunnel_hostname" in payload:
+            d_thost = _validate_tunnel_hostname(str(payload.get("tunnel_hostname") or ""))
+            env_updates["SOLARPV_DOCKER_TUNNEL_HOSTNAME"] = d_thost
+            if d_thost:
+                hosts_list = [h.strip() for h in allowed_hosts.split(",") if h.strip()]
+                if d_thost not in hosts_list:
+                    hosts_list.append(d_thost)
+                    allowed_hosts = ",".join(hosts_list)
+                    env_updates["SOLARPV_ALLOWED_HOSTS"] = allowed_hosts
+        if "tunnel_allowed_mail" in payload:
+            env_updates["SOLARPV_DOCKER_TUNNEL_ALLOWED_MAIL"] = _validate_allowed_mail(str(payload.get("tunnel_allowed_mail") or ""))
+        if payload.get("tunnel_token") is not None and str(payload.get("tunnel_token")).strip() != "":
+            raw_tok = str(payload.get("tunnel_token")).strip()
+            if any(c in raw_tok for c in ("\n", "\r", "\x00", " ")):
+                raise HTTPException(status_code=422, detail="Cloudflare tunnel token must not contain whitespace or newlines.")
+            env_updates["SOLARPV_DOCKER_TUNNEL_TOKEN"] = raw_tok
+        elif payload.get("clear_tunnel_token"):
+            env_updates["SOLARPV_DOCKER_TUNNEL_TOKEN"] = ""
+        parsed = _write_env_updates(env_updates)
         return {
             "ok": True,
             "port": parsed.get("PORT", str(port_num)),
@@ -1274,57 +1882,127 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
                 try:
                     tmp_dest.unlink(missing_ok=True)
                 except OSError:
-                    pass
+                    logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 1319")
                 tunnel_state.update({"installing": False, "error": f"cloudflared download failed: {exc}"})
 
         threading.Thread(target=_dl, name="solarpv-cloudflared-dl", daemon=True).start()
         return {"ok": True, "installing": True, "message": "Downloading cloudflared.exe in background…"}
 
     @router.post("/api/v1/system/docker-host/tunnel/start")
-    def start_docker_tunnel() -> dict[str, Any]:
-        """Start a Cloudflare Quick Tunnel pointing at the local hosted port and allowlist its hostname."""
+    def start_docker_tunnel(request: Request, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Start a Cloudflare Quick or Named Tunnel for the Hosted Docker container."""
         if deploy_mode != "desktop":
-            raise HTTPException(status_code=403, detail="Quick tunnel is only available in local desktop mode.")
-        import re
-        import subprocess
+            raise HTTPException(status_code=403, detail="Docker tunnel is only available in local desktop mode.")
         import threading
         import urllib.parse
+        from ..bundle_paths import windows_no_window_flags
         cf_bin = _find_cloudflared()
         if not cf_bin:
             raise HTTPException(status_code=503, detail="cloudflared CLI was not found. Click Install cloudflared first.")
-        if tunnel_state["proc"] is not None and tunnel_state["proc"].poll() is None and tunnel_state["url"]:
-            return {"ok": True, "active": True, "url": tunnel_state["url"]}
+        if tunnel_state["proc"] is not None and tunnel_state["proc"].poll() is None:
+            return {"ok": True, "active": True, "mode": tunnel_state.get("mode", "quick"), "url": tunnel_state["url"]}
         _, parsed = _ensure_hosted_docker_env()
-        port = parsed.get("PORT") or "8000"
+        body = payload if isinstance(payload, dict) else {}
+        port = str(body.get("port") or parsed.get("PORT") or "8000").strip()
+        mode = str(body.get("tunnel_mode") or parsed.get("SOLARPV_DOCKER_TUNNEL_MODE") or "quick").strip().lower()
+        if mode not in {"quick", "named"}:
+            raise HTTPException(status_code=422, detail="Tunnel mode must be 'quick' or 'named'.")
+        no_win = windows_no_window_flags()
+        if mode == "named":
+            cf_token = str(body.get("tunnel_token") or parsed.get("SOLARPV_DOCKER_TUNNEL_TOKEN") or "").strip()
+            cf_host = _validate_tunnel_hostname(str(body.get("tunnel_hostname") or parsed.get("SOLARPV_DOCKER_TUNNEL_HOSTNAME") or ""))
+            if not cf_token or not cf_host:
+                raise HTTPException(status_code=422, detail="Named Tunnel requires both a Cloudflare Tunnel Token and a Named Tunnel Hostname.")
+            cur_hosts = [h.strip() for h in parsed.get("SOLARPV_ALLOWED_HOSTS", "localhost,127.0.0.1").split(",") if h.strip()]
+            if cf_host not in cur_hosts:
+                cur_hosts.append(cf_host)
+                _write_env_updates({"SOLARPV_ALLOWED_HOSTS": ",".join(cur_hosts)})
+            env = dict(os.environ)
+            env["TUNNEL_TOKEN"] = cf_token
+            proc = subprocess.Popen(
+                [cf_bin, "tunnel", "--protocol", "http2", "run", "--no-autoupdate"],
+                cwd=str(repo_root), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                creationflags=no_win,
+            )
+            public_url = f"https://{cf_host}"
+            tunnel_state.update({"active": True, "mode": "named", "url": public_url, "error": "", "proc": proc})
+            request.app.state.tunnel_procs = [p for p in getattr(request.app.state, "tunnel_procs", []) if p is not None and p.poll() is None] + [proc]
+
+            def _named_reader() -> None:
+                last_lines: list[str] = []
+                if proc.stdout is not None:
+                    try:
+                        for line in proc.stdout:
+                            s = line.strip()
+                            if s:
+                                last_lines = (last_lines + [s])[-5:]
+                    finally:
+                        try:
+                            proc.stdout.close()
+                        except OSError:
+                            logging.getLogger(__name__).debug("cloudflared stdout pipe already closed")
+                        try:
+                            proc.wait(timeout=2.0)
+                        except (OSError, subprocess.TimeoutExpired):
+                            logging.getLogger(__name__).debug("cloudflared wait after stdout EOF timed out or skipped")
+                if proc.poll() is not None and tunnel_state.get("proc") is proc:
+                    tunnel_state.update({
+                        "active": False,
+                        "error": f"cloudflared exited (code {proc.returncode}). {' | '.join(last_lines[-2:])}".strip(),
+                    })
+
+            threading.Thread(target=_named_reader, name="solarpv-docker-cf-named", daemon=True).start()
+            return {"ok": True, "active": True, "mode": "named", "url": public_url, "message": f"Started Cloudflare Named Tunnel ({public_url})."}
+
+        allowed_mail = _validate_allowed_mail(str(body.get("tunnel_allowed_mail") if "tunnel_allowed_mail" in body else parsed.get("SOLARPV_DOCKER_TUNNEL_ALLOWED_MAIL", "")))
+        cmd = [cf_bin, "tunnel", "--protocol", "http2", "--url", f"http://127.0.0.1:{port}", "--no-autoupdate"]
+        if allowed_mail:
+            cmd.extend(["--allowed-mail", allowed_mail])
         proc = subprocess.Popen(
-            [cf_bin, "tunnel", "--url", f"http://127.0.0.1:{port}", "--no-autoupdate"],
-            cwd=str(repo_root), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            cmd, cwd=str(repo_root), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            creationflags=no_win,
         )
-        tunnel_state.update({"active": True, "url": "", "error": "", "proc": proc})
+        tunnel_state.update({"active": True, "mode": "quick", "url": "", "error": "", "proc": proc})
+        request.app.state.tunnel_procs = [p for p in getattr(request.app.state, "tunnel_procs", []) if p is not None and p.poll() is None] + [proc]
 
         def _reader() -> None:
             pattern = re.compile(r"https://[a-zA-Z0-9.-]+\.trycloudflare\.com")
+            last_lines: list[str] = []
             if proc.stdout is None:
                 return
-            for line in proc.stdout:
-                m = pattern.search(line)
-                if m:
-                    public_url = m.group(0)
-                    tunnel_state["url"] = public_url
-                    host = urllib.parse.urlsplit(public_url).hostname or ""
-                    if host:
-                        cur = _parse_env_file(repo_root / ".env").get("SOLARPV_ALLOWED_HOSTS", "localhost,127.0.0.1")
-                        hosts = [h.strip() for h in cur.split(",") if h.strip()]
-                        if host not in hosts:
-                            hosts.append(host)
-                            _write_env_updates({"SOLARPV_ALLOWED_HOSTS": ",".join(hosts)})
-                if proc.poll() is not None:
-                    break
-            if proc.poll() is not None and not tunnel_state["url"]:
-                tunnel_state.update({"active": False, "error": "cloudflared exited before producing a tunnel URL."})
+            try:
+                for line in proc.stdout:
+                    s = line.strip()
+                    if s:
+                        last_lines = (last_lines + [s])[-5:]
+                    m = pattern.search(line)
+                    if m:
+                        public_url = m.group(0)
+                        tunnel_state["url"] = public_url
+                        host = urllib.parse.urlsplit(public_url).hostname or ""
+                        if host:
+                            cur = _parse_env_file(repo_root / ".env").get("SOLARPV_ALLOWED_HOSTS", "localhost,127.0.0.1")
+                            hosts = [h.strip() for h in cur.split(",") if h.strip()]
+                            if host not in hosts:
+                                hosts.append(host)
+                                _write_env_updates({"SOLARPV_ALLOWED_HOSTS": ",".join(hosts)})
+            finally:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    logging.getLogger(__name__).debug("cloudflared stdout pipe already closed")
+                try:
+                    proc.wait(timeout=2.0)
+                except (OSError, subprocess.TimeoutExpired):
+                    logging.getLogger(__name__).debug("cloudflared wait after stdout EOF timed out or skipped")
+            if proc.poll() is not None and tunnel_state.get("proc") is proc and not tunnel_state["url"]:
+                tunnel_state.update({
+                    "active": False,
+                    "error": f"cloudflared exited before producing a tunnel URL. {' | '.join(last_lines[-2:])}".strip(),
+                })
 
         threading.Thread(target=_reader, name="solarpv-cloudflared", daemon=True).start()
-        return {"ok": True, "active": True, "url": tunnel_state["url"], "message": "Starting Cloudflare Quick Tunnel…"}
+        return {"ok": True, "active": True, "mode": "quick", "url": tunnel_state["url"], "message": "Starting Cloudflare Quick Tunnel…"}
 
     @router.post("/api/v1/system/docker-host/tunnel/stop")
     def stop_docker_tunnel() -> dict[str, Any]:
@@ -1332,14 +2010,345 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         if deploy_mode != "desktop":
             raise HTTPException(status_code=403, detail="Quick tunnel is only available in local desktop mode.")
         proc = tunnel_state.get("proc")
-        if proc is not None and proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except Exception:
-                proc.kill()
+        if proc is not None:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    proc.kill()
+            # Reader thread owns closing proc.stdout on EOF after terminate()
         tunnel_state.update({"active": False, "url": "", "error": "", "proc": None})
         return {"ok": True, "active": False}
+
+    # ── HR-92-LOCAL-TUNNEL: Separate Local Desktop Cloudflare Tunnel (no Docker, no open ports) ──
+    def _local_tunnel_payload(request: Request, cfg: dict[str, Any]) -> dict[str, Any]:
+        detected_port = int(getattr(request.app.state, "local_port", None) or request.url.port or 8765)
+        proc = local_tunnel_state.get("proc")
+        running = bool(local_tunnel_state["active"] and proc is not None and proc.poll() is None)
+        live_url = local_tunnel_state["url"] if running else ""
+        cfg_port = int(cfg.get("port") or detected_port)
+        mode = str(cfg.get("mode") or "quick").strip().lower()
+        if mode not in {"quick", "named"}:
+            mode = "quick"
+        hostname = str(cfg.get("hostname") or "").strip()
+        protocol = str(cfg.get("protocol") or "http2").strip().lower()
+        if protocol not in {"http2", "auto", "quic"}:
+            protocol = "http2"
+        access_token = str(cfg.get("access_token") or "").strip()
+        require_token = bool(cfg.get("require_token", True))
+        mcp_target = live_url or (f"https://{hostname}" if (mode == "named" and hostname) else f"http://127.0.0.1:{cfg_port}")
+        magic_login_url = (f"{live_url}/#access_token={access_token}" if (live_url and require_token and access_token) else live_url)
+        return {
+            "available": bool(_find_cloudflared()),
+            "installing": bool(tunnel_state["installing"]),
+            "active": running,
+            "mode": local_tunnel_state.get("mode") if running else mode,
+            "configured_mode": mode,
+            "protocol": protocol,
+            "port": cfg_port,
+            "detected_port": detected_port,
+            "port_matches_detected": (cfg_port == detected_port),
+            "hostname": hostname,
+            "token_configured": bool(str(cfg.get("tunnel_token") or "").strip()),
+            "token_masked": _mask_secret(str(cfg.get("tunnel_token") or "")),
+            "allowed_mail": str(cfg.get("allowed_mail") or ""),
+            "require_token": require_token,
+            "access_token": access_token,
+            "url": live_url,
+            "magic_login_url": magic_login_url,
+            "named_origin_hint": f"http://127.0.0.1:{detected_port} (or http://localhost:{detected_port})",
+            "error": local_tunnel_state.get("error", ""),
+            "antigravity_mcp_json": _build_antigravity_mcp_json(mcp_target, access_token, require_token),
+        }
+
+    @router.get("/api/v1/system/local-tunnel")
+    def get_local_tunnel_status(request: Request) -> dict[str, Any]:
+        """Inspect Local Desktop Cloudflare Tunnel status and saved settings."""
+        if deploy_mode != "desktop":
+            raise HTTPException(status_code=403, detail="Local Desktop tunnel is only available in local desktop mode.")
+        detected_port = int(getattr(request.app.state, "local_port", None) or request.url.port or 8765)
+        cfg = _load_local_tunnel_config(detected_port)
+        return _local_tunnel_payload(request, cfg)
+
+    @router.post("/api/v1/system/local-tunnel/config")
+    def save_local_tunnel_config(request: Request, payload: dict[str, Any]) -> dict[str, Any]:
+        """Save Local Desktop Cloudflare Tunnel configuration into local_tunnel_config.json."""
+        if deploy_mode != "desktop":
+            raise HTTPException(status_code=403, detail="Local Desktop tunnel is only available in local desktop mode.")
+        detected_port = int(getattr(request.app.state, "local_port", None) or request.url.port or 8765)
+        cfg = _load_local_tunnel_config(detected_port)
+        mode = str(payload.get("mode", cfg.get("mode", "quick"))).strip().lower()
+        if mode not in {"quick", "named"}:
+            raise HTTPException(status_code=422, detail="Tunnel mode must be 'quick' or 'named'.")
+        port_raw = str(payload.get("port", cfg.get("port", detected_port))).strip()
+        try:
+            port_num = int(port_raw)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="Local port must be an integer between 1 and 65535.") from exc
+        if not 1 <= port_num <= 65535:
+            raise HTTPException(status_code=422, detail="Local port must be between 1 and 65535.")
+        hostname = _validate_tunnel_hostname(str(payload.get("hostname", cfg.get("hostname", ""))))
+        allowed_mail = _validate_allowed_mail(str(payload.get("allowed_mail", cfg.get("allowed_mail", ""))))
+        require_token = bool(payload.get("require_token", cfg.get("require_token", True)))
+        protocol = str(payload.get("protocol", cfg.get("protocol", "http2"))).strip().lower()
+        if protocol not in {"http2", "auto", "quic"}:
+            protocol = "http2"
+        cfg["mode"] = mode
+        cfg["port"] = port_num
+        cfg["custom_port"] = (port_num != detected_port)
+        cfg["protocol"] = protocol
+        cfg["hostname"] = hostname
+        cfg["allowed_mail"] = allowed_mail
+        cfg["require_token"] = require_token
+        if payload.get("tunnel_token") is not None and str(payload.get("tunnel_token")).strip() != "":
+            raw_tok = str(payload.get("tunnel_token")).strip()
+            if any(c in raw_tok for c in ("\n", "\r", "\x00", " ")):
+                raise HTTPException(status_code=422, detail="Cloudflare tunnel token must not contain whitespace or newlines.")
+            cfg["tunnel_token"] = raw_tok
+        elif payload.get("clear_tunnel_token"):
+            cfg["tunnel_token"] = ""
+        _save_local_tunnel_config(cfg)
+        proc = local_tunnel_state.get("proc")
+        proc_alive = bool(local_tunnel_state["active"] and proc is not None and proc.poll() is None)
+        active_hosts = set()
+        if proc_alive and local_tunnel_state.get("hostname"):
+            active_hosts.add(str(local_tunnel_state["hostname"]).casefold())
+        if hostname:
+            active_hosts.add(hostname.casefold())
+        _sync_local_tunnel_gate(
+            request.app.state, active=bool(proc_alive or active_hosts), hosts=active_hosts,
+            require_token=require_token, token=str(cfg.get("access_token") or ""), proc=(proc if proc_alive else None),
+        )
+        return {"ok": True, **_local_tunnel_payload(request, cfg)}
+
+    @router.post("/api/v1/system/local-tunnel/rotate-token")
+    def rotate_local_tunnel_token(request: Request) -> dict[str, Any]:
+        """Generate a fresh 48-char Remote Access Token for the Local Desktop tunnel."""
+        if deploy_mode != "desktop":
+            raise HTTPException(status_code=403, detail="Local Desktop tunnel is only available in local desktop mode.")
+        import secrets
+        detected_port = int(getattr(request.app.state, "local_port", None) or request.url.port or 8765)
+        cfg = _load_local_tunnel_config(detected_port)
+        cfg["access_token"] = secrets.token_hex(24)
+        _save_local_tunnel_config(cfg)
+        proc = local_tunnel_state.get("proc")
+        if local_tunnel_state["active"] and proc is not None and proc.poll() is None:
+            active_hosts = {str(local_tunnel_state["hostname"]).casefold()} if local_tunnel_state.get("hostname") else set()
+            _sync_local_tunnel_gate(
+                request.app.state, active=True, hosts=active_hosts,
+                require_token=bool(cfg.get("require_token", True)), token=cfg["access_token"], proc=proc,
+            )
+        return {"ok": True, "message": "Rotated Local Desktop tunnel access token.", **_local_tunnel_payload(request, cfg)}
+
+    @router.post("/api/v1/system/local-tunnel/start")
+    def start_local_tunnel(request: Request, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Start a Cloudflare Quick or Named Tunnel pointing directly at this PC's local desktop backend."""
+        if deploy_mode != "desktop":
+            raise HTTPException(status_code=403, detail="Local Desktop tunnel is only available in local desktop mode.")
+        import threading
+        import urllib.parse
+        from ..bundle_paths import windows_no_window_flags
+        cf_bin = _find_cloudflared()
+        if not cf_bin:
+            raise HTTPException(status_code=503, detail="cloudflared CLI was not found. Click Install cloudflared first.")
+        detected_port = int(getattr(request.app.state, "local_port", None) or request.url.port or 8765)
+        cfg = _load_local_tunnel_config(detected_port)
+        body = payload if isinstance(payload, dict) else {}
+        if local_tunnel_state["proc"] is not None and local_tunnel_state["proc"].poll() is None:
+            return {"ok": True, "message": "Local Desktop tunnel is already running.", **_local_tunnel_payload(request, cfg)}
+        mode = str(body.get("mode", cfg.get("mode", "quick"))).strip().lower()
+        if mode not in {"quick", "named"}:
+            raise HTTPException(status_code=422, detail="Tunnel mode must be 'quick' or 'named'.")
+        import socket as _lt_sock
+        req_port_raw = body.get("port")
+        port_num = int(req_port_raw or cfg.get("port") or detected_port)
+        if not 1 <= port_num <= 65535:
+            raise HTTPException(status_code=422, detail="Local port must be between 1 and 65535.")
+        # HR-76-CF-PORT-AUTOSYNC: If a stale port (e.g. 8765 after port-hop to 8766) is not listening locally
+        # while detected_port IS listening, automatically heal to detected_port so cloudflared never hits ECONNREFUSED!
+        def _is_local_port_open(p_chk: int) -> bool:
+            for fam, addr in ((_lt_sock.AF_INET, ("127.0.0.1", p_chk)), *(((_lt_sock.AF_INET6, ("::1", p_chk)),) if getattr(_lt_sock, "has_ipv6", False) else ())):
+                s_chk = None
+                try:
+                    s_chk = _lt_sock.socket(fam, _lt_sock.SOCK_STREAM)
+                    s_chk.settimeout(0.15)
+                    if s_chk.connect_ex(addr) == 0:
+                        return True
+                except OSError:
+                    logging.getLogger(__name__).debug("Local tunnel port probe skipped for %s", addr)
+                finally:
+                    if s_chk is not None:
+                        try:
+                            s_chk.close()
+                        except OSError:
+                            logging.getLogger(__name__).debug("Port probe socket close skipped")
+            return False
+
+        if port_num != detected_port and not _is_local_port_open(port_num) and _is_local_port_open(detected_port):
+            port_num = detected_port
+        protocol = str(body.get("protocol", cfg.get("protocol", "http2"))).strip().lower()
+        if protocol not in {"http2", "auto", "quic"}:
+            protocol = "http2"
+        proto_args = ["--protocol", protocol] if protocol in {"http2", "quic"} else []
+        require_token = bool(body.get("require_token", cfg.get("require_token", True)))
+        access_token = str(cfg.get("access_token") or "").strip()
+        no_win = windows_no_window_flags()
+
+        if mode == "named":
+            cf_host = _validate_tunnel_hostname(str(body.get("hostname", cfg.get("hostname", ""))))
+            cf_token = str(body.get("tunnel_token") or cfg.get("tunnel_token") or "").strip()
+            if not cf_host or not cf_token:
+                raise HTTPException(status_code=422, detail="Named Tunnel requires both a Named Tunnel Hostname and a Cloudflare Tunnel Token.")
+            cfg.update({"mode": "named", "port": port_num, "custom_port": (port_num != detected_port), "protocol": protocol, "hostname": cf_host, "tunnel_token": cf_token, "require_token": require_token})
+            _save_local_tunnel_config(cfg)
+            env = dict(os.environ)
+            env["TUNNEL_TOKEN"] = cf_token
+            proc = subprocess.Popen(
+                [cf_bin, "tunnel", *proto_args, "run", "--no-autoupdate"],
+                cwd=str(app_home), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                creationflags=no_win,
+            )
+            public_url = f"https://{cf_host}"
+            local_tunnel_state.update({
+                "active": True, "mode": "named", "url": public_url, "hostname": cf_host,
+                "port": port_num, "error": "", "proc": proc,
+            })
+            _sync_local_tunnel_gate(
+                request.app.state, active=True, hosts={cf_host},
+                require_token=require_token, token=access_token, proc=proc,
+            )
+
+            def _local_named_reader() -> None:
+                last_lines: list[str] = []
+                if proc.stdout is not None:
+                    try:
+                        for line in proc.stdout:
+                            s = line.strip()
+                            if s:
+                                last_lines = (last_lines + [s])[-5:]
+                    finally:
+                        try:
+                            proc.stdout.close()
+                        except OSError:
+                            logging.getLogger(__name__).debug("cloudflared stdout pipe already closed")
+                        try:
+                            proc.wait(timeout=2.0)
+                        except (OSError, subprocess.TimeoutExpired):
+                            logging.getLogger(__name__).debug("cloudflared wait after stdout EOF timed out or skipped")
+                if proc.poll() is not None and local_tunnel_state.get("proc") is proc:
+                    local_tunnel_state.update({
+                        "active": False, "url": "", "hostname": "", "proc": None,
+                        "error": f"cloudflared exited (code {proc.returncode}). {' | '.join(last_lines[-2:])}".strip(),
+                    })
+                    _sync_local_tunnel_gate(request.app.state, active=False, hosts=set(), require_token=True, token="", proc=None)
+
+            threading.Thread(target=_local_named_reader, name="solarpv-local-cf-named", daemon=True).start()
+            return {"ok": True, "message": f"Started Local Desktop Named Tunnel ({public_url}).", **_local_tunnel_payload(request, cfg)}
+
+        allowed_mail = _validate_allowed_mail(str(body.get("allowed_mail", cfg.get("allowed_mail", ""))))
+        cfg.update({"mode": "quick", "port": port_num, "custom_port": (port_num != detected_port), "protocol": protocol, "allowed_mail": allowed_mail, "require_token": require_token})
+        _save_local_tunnel_config(cfg)
+        cmd = [cf_bin, "tunnel", *proto_args, "--url", f"http://127.0.0.1:{port_num}", "--no-autoupdate"]
+        if allowed_mail:
+            cmd.extend(["--allowed-mail", allowed_mail])
+        proc = subprocess.Popen(
+            cmd, cwd=str(app_home), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            creationflags=no_win,
+        )
+        local_tunnel_state.update({
+            "active": True, "mode": "quick", "url": "", "hostname": "", "port": port_num, "error": "", "proc": proc,
+        })
+        _sync_local_tunnel_gate(
+            request.app.state, active=False, hosts=set(),
+            require_token=require_token, token=access_token, proc=proc,
+        )
+
+        def _local_quick_reader() -> None:
+            pattern = re.compile(r"https://[a-zA-Z0-9.-]+\.trycloudflare\.com")
+            last_lines: list[str] = []
+            if proc.stdout is not None:
+                try:
+                    for line in proc.stdout:
+                        s = line.strip()
+                        if s:
+                            last_lines = (last_lines + [s])[-5:]
+                        m = pattern.search(line)
+                        if m:
+                            public_url = m.group(0)
+                            host = (urllib.parse.urlsplit(public_url).hostname or "").casefold()
+                            local_tunnel_state["url"] = public_url
+                            local_tunnel_state["hostname"] = host
+                            if host:
+                                _sync_local_tunnel_gate(
+                                    request.app.state, active=True, hosts={host},
+                                    require_token=require_token, token=access_token, proc=proc,
+                                )
+                finally:
+                    try:
+                        proc.stdout.close()
+                    except OSError:
+                        logging.getLogger(__name__).debug("cloudflared stdout pipe already closed")
+                    try:
+                        proc.wait(timeout=2.0)
+                    except (OSError, subprocess.TimeoutExpired):
+                        logging.getLogger(__name__).debug("cloudflared wait after stdout EOF timed out or skipped")
+            if proc.poll() is not None and local_tunnel_state.get("proc") is proc:
+                had_url = bool(local_tunnel_state.get("url"))
+                local_tunnel_state.update({
+                    "active": False, "url": "", "hostname": "", "proc": None,
+                    "error": ("" if had_url else f"cloudflared exited before producing a tunnel URL. {' | '.join(last_lines[-2:])}".strip()),
+                })
+                _sync_local_tunnel_gate(request.app.state, active=False, hosts=set(), require_token=True, token="", proc=None)
+
+        threading.Thread(target=_local_quick_reader, name="solarpv-local-cf-quick", daemon=True).start()
+        return {"ok": True, "message": f"Starting Local Desktop Quick Tunnel for 127.0.0.1:{port_num}…", **_local_tunnel_payload(request, cfg)}
+
+    @router.post("/api/v1/system/local-tunnel/stop")
+    def stop_local_tunnel(request: Request) -> dict[str, Any]:
+        """Stop the Local Desktop Cloudflare Tunnel and immediately revoke remote host access."""
+        if deploy_mode != "desktop":
+            raise HTTPException(status_code=403, detail="Local Desktop tunnel is only available in local desktop mode.")
+        proc = local_tunnel_state.get("proc")
+        if proc is not None:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    proc.kill()
+            # Reader thread drains & closes proc.stdout on EOF; avoid concurrent file-object close races.
+        local_tunnel_state.update({"active": False, "url": "", "hostname": "", "error": "", "proc": None})
+        detected_port_stop = int(getattr(request.app.state, "local_port", None) or request.url.port or 8765)
+        cfg_stop = _load_local_tunnel_config(detected_port_stop)
+        saved_hn_stop = str(cfg_stop.get("hostname") or "").strip().casefold()
+        _sync_local_tunnel_gate(
+            request.app.state,
+            active=bool(saved_hn_stop),
+            hosts=({saved_hn_stop} if saved_hn_stop else set()),
+            require_token=bool(cfg_stop.get("require_token", True)),
+            token=str(cfg_stop.get("access_token") or ""),
+            proc=None,
+        )
+        detected_port = int(getattr(request.app.state, "local_port", None) or request.url.port or 8765)
+        cfg = _load_local_tunnel_config(detected_port)
+        return {"ok": True, "message": "Stopped Local Desktop tunnel.", **_local_tunnel_payload(request, cfg)}
+
+    # ── HR-92-RUN-STOP-ALERTS: Single-query active & recently stopped runs feed ──
+    @router.get("/api/v1/system/run-alerts")
+    def get_run_alerts(limit: int = 20) -> dict[str, Any]:
+        """Return active and recently stopped runs in 1 lightweight SQLite query for UI stop notifications."""
+        from .. import email_delivery as _mail
+        rows = store.list_recent_job_alerts(limit=limit)
+        active = [r for r in rows if r.get("status") in {"queued", "running"}]
+        recent_stopped = [r for r in rows if r.get("status") in {"completed", "failed", "cancelled", "interrupted"}]
+        return {
+            "active": active,
+            "recent_stopped": recent_stopped,
+            "jobs": rows,
+            "email_enabled": bool(_mail.enabled(app_home)),
+            "email_configured": bool(_mail.configured(app_home)),
+        }
 
 
     @router.get("/api/v1/system/folder-map")
@@ -1382,6 +2391,59 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"Could not open folder in file manager: {exc}") from exc
         return {"opened": True, "path": str(resolved_dir)}
+
+    @router.get("/api/v1/system/worker-logs/download", response_model=None)
+    def download_worker_log_file(kind: str = "detect"):
+        """Download full redacted worker or missed-issue diagnostics log as a .log attachment."""
+        from fastapi.responses import Response
+        from ..diagnostics import _read_log_tail
+
+        log_root = app_home / "logs"
+        try:
+            if log_root.exists():
+                reject_linked_path_components(app_home, log_root, label="Worker log directory")
+        except PathBoundaryError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+        norm_k = str(kind or "detect").strip().lower()
+        target_file: Path | None = None
+        dl_name = f"{norm_k}_worker.log"
+        if norm_k == "missed":
+            cand = log_root / "missed_detections_diagnostics.log"
+            dl_name = "missed_detections_diagnostics.log"
+            if is_regular_nonsymlink_file(cand):
+                target_file = cand
+        elif norm_k == "detect":
+            inf_dir = log_root / "inference_workers"
+            dl_name = "persistent_inference_worker.log"
+            if is_real_directory(inf_dir):
+                cands = sorted(
+                    (p for p in inf_dir.glob("*.log") if is_regular_nonsymlink_file(p)),
+                    key=lambda p: p.stat().st_mtime if p.exists() else 0.0,
+                    reverse=True,
+                )
+                if cands:
+                    target_file = cands[0]
+        else:
+            dl_name = "training_worker.log"
+            if is_real_directory(log_root):
+                cands = sorted(
+                    (p for p in log_root.glob("training_*.log") if is_regular_nonsymlink_file(p)),
+                    key=lambda p: p.stat().st_mtime if p.exists() else 0.0,
+                    reverse=True,
+                )
+                if cands:
+                    target_file = cands[0]
+
+        if target_file is not None:
+            payload_bytes = _read_log_tail(target_file, app_home)
+        else:
+            payload_bytes = f"(No {norm_k} log entries recorded on disk yet.)\n".encode("utf-8")
+        return Response(
+            content=payload_bytes,
+            media_type="text/plain; charset=utf-8",
+            headers={"Cache-Control": "no-store", "Content-Disposition": f'attachment; filename="{dl_name}"'},
+        )
 
     @router.get("/api/v1/system/worker-logs")
     def get_worker_logs(kind: str = "train", tail: int = 120) -> dict[str, Any]:
@@ -1445,7 +2507,7 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
                 if is_regular_nonsymlink_file(active_cand) and active_cand.suffix.lower() == ".onnx":
                     return active_cand.resolve()
         except Exception:
-            pass
+            logging.getLogger(__name__).debug("Non-fatal fallback path at line 1542", exc_info=True)
         try:
             proj = store.ensure_default_project()
             rows = store.list_project_records(proj["id"], "models")
@@ -1456,7 +2518,7 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
                     if is_regular_nonsymlink_file(reg_cand) and reg_cand.suffix.lower() == ".onnx":
                         return reg_cand.resolve()
         except Exception:
-            pass
+            logging.getLogger(__name__).debug("Non-fatal fallback path at line 1553", exc_info=True)
         weights_cfg = str(settings.get().get("PATHS", {}).get("WeightsFolder", "") or "").strip()
         search_dirs: list[Path] = ([Path(weights_cfg).expanduser()] if weights_cfg else []) + [
             app_home / "models", app_home / "weights", app_home / "runs", repo_root / "models",
@@ -1591,6 +2653,12 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         return {"ok": True, "enabled": startup_cmd.is_file()}
 
 
+    @router.get("/api/v1/system/gpu-status")
+    def get_live_gpu_vram_status() -> dict[str, Any]:
+        """Check live CUDA availability, VRAM total/allocated/free, and GPU utilization %."""
+        from ..mcp_vlm_eval import collect_gpu_status
+        return collect_gpu_status(store=store)
+
     @router.get("/api/v1/system/torch-status")
     def get_torch_accelerator_status() -> dict[str, Any]:
         """Inspect installed PyTorch / TorchVision / CUDA versions and detected NVIDIA driver channel."""
@@ -1604,7 +2672,7 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
             if info["cuda_available"]:
                 info["gpu_name"] = str(torch.cuda.get_device_name(0))
         except Exception:
-            pass
+            logging.getLogger(__name__).debug("Non-fatal fallback path at line 1701", exc_info=True)
         try:
             import install_torch as _it
             drv = _it.detect_driver()
@@ -1612,7 +2680,7 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
             info["nvidia_smi_summary"] = (drv or "").splitlines()[0] if drv else None
             info["recommended_channel"] = ch
         except Exception:
-            pass
+            logging.getLogger(__name__).debug("Non-fatal fallback path at line 1709", exc_info=True)
         return info
 
     @router.post("/api/v1/system/install-torch")
@@ -1624,7 +2692,7 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         from ..bundle_paths import windows_no_window_flags
         body = payload or {}
         channel = str(body.get("channel") or "auto").strip().lower()
-        if channel not in {"auto", "cpu", "cu126", "cu128", "cu130"}:
+        if channel not in {"auto", "cpu", "cu126", "cu128", "cu130", "cu132"}:
             raise HTTPException(status_code=422, detail="Unsupported PyTorch channel.")
         verify_only = bool(body.get("verify_only", False))
         script = repo_root / "install_torch.py"
@@ -1650,8 +2718,9 @@ def build_router(*, settings: SettingsStore, store: SQLiteStore, app_home: Path,
         """Run thermoai.deployment.run_preflight() directly from the UI without CLI commands."""
         from ..deployment import run_preflight
         profile = str((payload or {}).get("profile") or "auto").strip()
-        if profile not in {"auto", "cpu", "cu126", "cu128", "cu130"}:
+        if profile not in {"auto", "cpu", "cu126", "cu128", "cu130", "cu132"}:
             profile = "auto"
-        return run_preflight(app_root=repo_root, app_home=app_home)
+        is_desktop = (deploy_mode == "desktop")
+        return run_preflight(app_root=repo_root, app_home=app_home, create_directories=is_desktop, skip_pip_check=(not is_desktop))
 
     return router

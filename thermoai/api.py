@@ -17,7 +17,8 @@ import uuid
 import time
 import asyncio
 import math
-from contextlib import asynccontextmanager, contextmanager
+import hmac
+from contextlib import asynccontextmanager, contextmanager, AsyncExitStack
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 from . import __version__
@@ -61,7 +62,15 @@ if initial:
     opts["initialdir"] = initial
 if kind == "zip":
     opts["filetypes"] = [("ZIP archives", "*.zip"), ("All files", "*.*")]
-sel = filedialog.askdirectory(**opts) if kind == "dir" else filedialog.askopenfilename(**opts)
+elif kind == "files":
+    opts["filetypes"] = [("Orthomosaic / Raster", "*.tif *.tiff *.btf *.mbtiles"), ("All files", "*.*")]
+if kind == "dir":
+    sel = filedialog.askdirectory(**opts)
+elif kind == "files":
+    picked = filedialog.askopenfilenames(**opts) if hasattr(filedialog, "askopenfilenames") else filedialog.askopenfilename(**opts)
+    sel = "\n".join(str(x) for x in picked if x) if isinstance(picked, (list, tuple)) else str(picked or "")
+else:
+    sel = filedialog.askopenfilename(**opts)
 root.destroy()
 sys.stdout.write("\n" + json.dumps({"path": sel or ""}) + "\n")
 """
@@ -122,8 +131,14 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         from .worker_runtime import create_inference_runtime
         return create_inference_runtime(database_path)
 
-    from fastapi import FastAPI, HTTPException, Query, Request
-    from fastapi.responses import FileResponse, JSONResponse, Response  # fix: missing imports (v2.9.67.2)
+    from fastapi import Body, FastAPI, HTTPException, Query, Request
+    from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
+    globals().setdefault("Request", Request)
+    globals().setdefault("Response", Response)
+    globals().setdefault("FileResponse", FileResponse)
+    globals().setdefault("JSONResponse", JSONResponse)
+    globals().setdefault("Query", Query)
+    globals().setdefault("Body", Body)
     from starlette.requests import ClientDisconnect
 
     def _bind_fastapi_request_type(handler):
@@ -249,10 +264,25 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         return catalog
 
     # In-process daemon jobs cannot be resumed safely after a service restart.
-    # Mark them interrupted durably; their completed results remain retrievable.
-    recovered_jobs = store.recover_interrupted_jobs(
-        preserve_queued_inference=(inference_dispatch_mode == "external")
-    ) if recover_jobs else 0
+    # HR-93-SQLITE-NONBLOCKING-STARTUP: Bound startup recovery wait to 3s and never crash
+    # app boot if another process temporarily holds a SQLite write lock; defer to the reaper.
+    deferred_job_recovery = False
+    recovered_jobs = 0
+    if recover_jobs:
+        try:
+            recovered_jobs = store.recover_interrupted_jobs(
+                preserve_queued_inference=(inference_dispatch_mode == "external"),
+                timeout_ms=3000,
+            )
+        except Exception as _rec_exc:
+            if "locked" in str(_rec_exc).lower() or "busy" in str(_rec_exc).lower():
+                deferred_job_recovery = True
+                logging.warning(
+                    "HR-93-SQLITE-NONBLOCKING-STARTUP: SQLite write lock busy during startup job recovery; "
+                    "continuing startup immediately and retrying in background worker reaper."
+                )
+            else:
+                raise
     # Temporary compatibility host while worker execution closures are being moved
     # into framework-independent application services. It does not build ASGI routes.
     from .raster_cache import RasterCacheLifecycle
@@ -261,6 +291,15 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
     @asynccontextmanager
     async def app_lifespan(live_app):
         """Own application-level background worker cleanup using FastAPI lifespan."""
+        # HR-91-SERVER-RESPONSIVENESS: Raise AnyIO sync-route threadpool from 40 to 96 threads
+        # so background polling or long scan/export calls never starve UI button clicks.
+        try:
+            import anyio
+            limiter = anyio.to_thread.current_default_thread_limiter()
+            if getattr(limiter, "total_tokens", 0) < 96:
+                limiter.total_tokens = 96
+        except Exception:
+            logging.getLogger(__name__).debug("Could not tune AnyIO threadpool limiter", exc_info=True)
         email_stop = threading.Event()
         def email_loop():
             from .email_delivery import process_one
@@ -293,7 +332,16 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             retention_thread = threading.Thread(target=retention_loop, daemon=True, name="retention-sweep")
             retention_thread.start()
         try:
-            yield
+            async with AsyncExitStack() as stack:
+                if deploy_mode == "desktop":
+                    try:
+                        from .embedded_mcp import embedded_mcp_lifespan
+                        await stack.enter_async_context(embedded_mcp_lifespan(live_app))
+                    except ImportError:
+                        logging.getLogger(__name__).info("Optional MCP SDK is unavailable")
+                    except Exception:
+                        logging.getLogger(__name__).exception("Embedded MCP startup failed; retaining the desktop API")
+                yield
         finally:
             import asyncio
             retention_stop.set()
@@ -302,6 +350,12 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             email_stop.set()
             await asyncio.to_thread(email_thread.join, 2)
             await asyncio.to_thread(raster_cache.close)
+            test_runner_svc = getattr(live_app.state, "test_runner_service", None)
+            if test_runner_svc is not None:
+                test_runner_svc.shutdown()
+            scheduler_service = getattr(live_app.state, "training_scheduler_service", None)
+            if scheduler_service is not None:
+                scheduler_service.shutdown()
             dataset_service = getattr(live_app.state, "dataset_job_service", None)
             if dataset_service is not None:
                 dataset_service.shutdown()
@@ -331,8 +385,99 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 )
             finally:
                 live_app.state.inference_worker_process = None
+            # HR-92-LOCAL-TUNNEL: Terminate any active cloudflared child processes on shutdown.
+            try:
+                lt_lock = getattr(live_app.state, "local_tunnel_lock", None)
+                lt_gate = getattr(live_app.state, "local_tunnel_gate", None)
+                procs_to_stop = []
+                if lt_lock is not None and isinstance(lt_gate, dict):
+                    with lt_lock:
+                        if lt_gate.get("proc") is not None:
+                            procs_to_stop.append(lt_gate["proc"])
+                        lt_gate["active"] = False
+                        lt_gate["hosts"] = set()
+                        lt_gate["proc"] = None
+                for extra_proc in list(getattr(live_app.state, "tunnel_procs", []) or []):
+                    if extra_proc is not None and extra_proc not in procs_to_stop:
+                        procs_to_stop.append(extra_proc)
+                for proc in procs_to_stop:
+                    try:
+                        if proc.poll() is None:
+                            proc.terminate()
+                            proc.wait(timeout=3)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            logging.getLogger(__name__).debug("Tunnel child force-kill skipped", exc_info=True)
+            except Exception:
+                logging.getLogger(__name__).debug("Tunnel cleanup on shutdown skipped", exc_info=True)
 
-    app = FastAPI(title="Solar PV Thermography Detection App", version=__version__, lifespan=app_lifespan)
+    expose_docs = (deploy_mode != "hosted") or (os.environ.get("SOLARPV_ENABLE_HOSTED_DOCS", "").strip() == "1")
+    app = FastAPI(
+        title="HelioRise — Solar PV Thermography Workstation",
+        version=__version__,
+        lifespan=app_lifespan,
+        docs_url=("/docs" if expose_docs else None),
+        redoc_url=("/redoc" if expose_docs else None),
+        openapi_url=("/openapi.json" if expose_docs else None),
+    )
+    app.state.local_port = 8765
+    app.state.local_tunnel_lock = threading.Lock()
+    _init_lt_hosts: set[str] = set()
+    _init_lt_req_tok = True
+    _init_lt_tok = ""
+    _init_lt_allow_ext = True
+    if deploy_mode == "desktop":
+        try:
+            import secrets as _lt_secrets
+            _lt_cfg_file = app_home / "local_tunnel_config.json"
+            _lt_doc: dict[str, Any] = {}
+            if _lt_cfg_file.is_file() and not is_link_or_reparse_point(_lt_cfg_file):
+                _parsed_lt = json.loads(_lt_cfg_file.read_text(encoding="utf-8"))
+                if isinstance(_parsed_lt, dict):
+                    _lt_doc = _parsed_lt
+            if len(str(_lt_doc.get("access_token") or "").strip()) < 32:
+                _lt_doc["access_token"] = _lt_secrets.token_hex(24)
+                _lt_cfg_file.parent.mkdir(parents=True, exist_ok=True)
+                _lt_cfg_file.write_text(json.dumps(_lt_doc, indent=2) + "\n", encoding="utf-8")
+            _init_lt_tok = str(_lt_doc.get("access_token") or "").strip()
+            _init_lt_req_tok = bool(_lt_doc.get("require_token", True))
+            _init_lt_allow_ext = bool(_lt_doc.get("allow_external_cloudflared", True))
+            _saved_hn = str(_lt_doc.get("hostname") or "").strip().casefold()
+            if _saved_hn:
+                _init_lt_hosts.add(_saved_hn)
+        except Exception:
+            logging.getLogger(__name__).debug("Initial local_tunnel_config.json hydration skipped", exc_info=True)
+    app.state.local_tunnel_gate = {
+        "active": bool(_init_lt_hosts),
+        "hosts": _init_lt_hosts,
+        "require_token": _init_lt_req_tok,
+        "token": _init_lt_tok,
+        "allow_external_cloudflared": _init_lt_allow_ext,
+        "proc": None,
+    }
+    app.state.tunnel_procs = []
+    try:
+        from starlette.middleware.gzip import GZipMiddleware
+
+        class _SSESafeGZipMiddleware:
+            """Apply GZip compression while bypassing SSE event-streams so Starlette never buffers or hangs them."""
+            def __init__(self, asgi_app, *, minimum_size: int = 2048, compresslevel: int = 4):
+                self._raw = asgi_app
+                self._gzip = GZipMiddleware(asgi_app, minimum_size=minimum_size, compresslevel=compresslevel)
+
+            async def __call__(self, scope, receive, send):
+                if scope.get("type") == "http":
+                    path_s = str(scope.get("path") or "")
+                    if path_s.endswith("/events/stream"):
+                        await self._raw(scope, receive, send)
+                        return
+                await self._gzip(scope, receive, send)
+
+        app.add_middleware(_SSESafeGZipMiddleware, minimum_size=2048, compresslevel=4)
+    except Exception:
+        logging.getLogger(__name__).debug("Non-fatal fallback at line 346", exc_info=True)
     from .auth import (
         AuthError,
         SlidingWindowRateLimiter,
@@ -363,20 +508,116 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         except ValueError:
             request_host, request_port = None, None
 
+        via_local_tunnel = False
+        lt_require_token = True
+        lt_token = ""
+        lt_hosts: set[str] = set()
+        req_host_cf = request_host.casefold() if isinstance(request_host, str) else None
         if deploy_mode == "desktop":
             allowed_hosts = {"127.0.0.1", "localhost", "::1", "testserver"}
-            if request_host not in allowed_hosts:
-                return Response(content='{"detail":"This application accepts local requests only."}',
-                                status_code=400, media_type="application/json")
-        elif request_host not in hosted_allowed_hosts and request_host not in {"127.0.0.1", "localhost", "::1"}:
+            if req_host_cf not in allowed_hosts:
+                peer_ip = (request.client.host if request.client else "") or ""
+                has_cf_edge_hdr = bool(request.headers.get("cf-ray") or request.headers.get("cf-connecting-ip") or request.headers.get("cf-visitor"))
+                is_trycf_domain = bool(req_host_cf and req_host_cf.endswith(".trycloudflare.com") and len(req_host_cf) > len(".trycloudflare.com"))
+                with app.state.local_tunnel_lock:
+                    gate = app.state.local_tunnel_gate
+                    gate_hosts = set(gate.get("hosts", set()))
+                    gate_tok = str(gate.get("token") or "")
+                    gate_req_tok = bool(gate.get("require_token", True))
+                    allow_ext_cf = bool(gate.get("allow_external_cloudflared", True))
+                    if gate.get("active") and req_host_cf and req_host_cf in gate_hosts:
+                        via_local_tunnel = True
+                        lt_require_token = gate_req_tok
+                        lt_token = gate_tok
+                        lt_hosts = gate_hosts
+                    elif (
+                        allow_ext_cf
+                        and req_host_cf
+                        and peer_ip in {"127.0.0.1", "::1"}
+                        and has_cf_edge_hdr
+                        and (req_host_cf in gate_hosts or is_trycf_domain)
+                        and (bool(gate_tok) or not gate_req_tok)
+                    ):
+                        # HR-76-CF-EXTERNAL-DAEMON: Permit user-launched local cloudflared / Windows service
+                        # tunneling to loopback while strictly enforcing the local_tunnel_config.json Bearer token!
+                        via_local_tunnel = True
+                        lt_require_token = True if is_trycf_domain and not gate.get("active") else gate_req_tok
+                        lt_token = gate_tok
+                        lt_hosts = gate_hosts | {req_host_cf}
+                if not via_local_tunnel:
+                    return Response(content='{"detail":"This application accepts local requests only."}',
+                                    status_code=400, media_type="application/json")
+        elif req_host_cf not in hosted_allowed_hosts and req_host_cf not in {"127.0.0.1", "localhost", "::1"}:
             return Response(content='{"detail":"Host is not allowed by hosted deployment configuration."}',
                             status_code=400, media_type="application/json")
 
         path = request.url.path
+        if path.rstrip("/") == "/mcp":
+            if deploy_mode != "desktop":
+                return JSONResponse({"detail": "Embedded desktop MCP is not enabled in hosted mode."}, status_code=404)
+            from .embedded_mcp import remote_mcp_status
+            with app.state.local_tunnel_lock:
+                mcp_token = str(app.state.local_tunnel_gate.get("token") or "")
+            mcp_status = remote_mcp_status(request.headers.get("authorization", ""), mcp_token, settings.get())
+            if mcp_status != 200:
+                detail = "A valid MCP bearer token is required." if mcp_status == 401 else "Remote full source access must be explicitly enabled in local MCP settings."
+                return JSONResponse({"detail": detail}, status_code=mcp_status,
+                                    headers={"WWW-Authenticate": "Bearer"} if mcp_status == 401 else {})
         public_health = (
             path in {"/api/v1/health", "/api/v1/healthz", "/api/v1/readyz"}
             or (request.method.upper() == "GET" and path == "/api/v1/system/email/gmail/callback")
         )
+        if via_local_tunnel and path.startswith("/api/v1/") and not public_health:
+            if lt_require_token or path == "/api/v1/workspace/browse" or path.startswith(("/api/v1/system/mcp-source/", "/api/v1/system/mcp-data/")):
+                authorization = request.headers.get("authorization", "")
+                scheme, _, supplied = authorization.partition(" ")
+                supplied_clean = supplied.strip()
+                if scheme.casefold() != "bearer" or not lt_token or not hmac.compare_digest(supplied_clean, lt_token):
+                    return Response(
+                        content='{"detail":"A valid local tunnel Bearer token is required."}',
+                        status_code=401,
+                        media_type="application/json",
+                        headers={"WWW-Authenticate": "Bearer"},
+                    )
+            if (
+                path == "/api/v1/system/local-tunnel"
+                or path.startswith("/api/v1/system/local-tunnel/")
+                or path == "/api/v1/system/docker-host"
+                or path.startswith("/api/v1/system/docker-host/")
+                or path in {
+                    "/api/v1/system/install-torch",
+                    "/api/v1/system/preflight",
+                    "/api/v1/system/open-folder",
+                    "/api/v1/system/folder-path",
+                    "/api/v1/system/folder-map",
+                    "/api/v1/system/app-update/apply",
+                    "/api/v1/system/startup",
+                    "/api/v1/system/mcp",
+                    "/api/v1/browse",
+                    "/api/v1/backup/restore",
+                }
+                or path in {"/api/v1/system/mcp/auto-configure", "/api/v1/system/mcp/verify"}
+                or (
+                    (path.startswith("/api/v1/system/mcp-data/") or path.startswith("/api/v1/system/mcp-source/"))
+                    and not (
+                        str((settings.get().get("AI_COPILOT") or {}).get("McpAutoApproveMode") or "").strip().casefold() == "full"
+                        and bool((settings.get().get("AI_COPILOT") or {}).get("McpAllowRemoteAutoApprove", False))
+                    )
+                )
+                or (
+                    (path.startswith("/api/v1/system/test-runner/") or path.startswith("/api/v1/tests/"))
+                    and not (
+                        str((settings.get().get("AI_COPILOT") or {}).get("McpAutoApproveMode") or "").strip().casefold() == "full"
+                        and bool((settings.get().get("AI_COPILOT") or {}).get("McpAllowRemoteAutoApprove", False))
+                    )
+                )
+                or path.startswith("/api/v1/system/setup/components")
+            ):
+                return Response(
+                    content='{"detail":"Host administration endpoints are restricted to local loopback access."}',
+                    status_code=403,
+                    media_type="application/json",
+                )
         if deploy_mode == "hosted" and path.startswith("/api/v1/") and not public_health:
             client_ip = request.client.host if request.client else None
             authorization = request.headers.get("authorization", "")
@@ -415,7 +656,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         # Authorize hosted callers before reporting disabled feature availability.
         # This prevents a disabled endpoint from bypassing the usual API auth check.
         if not ai_copilot_enabled and path.startswith("/api/v1/train/ai/"):
-            return Response(content='{"detail":"AI Co-Pilot is disabled for this deployment."}',
+            return Response(content='{"detail":"AI Advisor is disabled for this deployment."}',
                             status_code=404, media_type="application/json")
         if not external_client_api_enabled and path.startswith("/api/v1/plugin/"):
             return Response(content='{"detail":"External client integration API is disabled for this deployment."}',
@@ -428,7 +669,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             from pathlib import PureWindowsPath
             from urllib.parse import urlsplit as _urlsplit
             path_keys = {"path", "root", "asset", "asset_path", "source", "source_path", "source_root",
-                         "dataset", "dataset_path", "folder", "folder_path", "directory",
+                         "dataset", "dataset_path", "dataset_parent", "folder", "folder_path", "directory",
                          "directory_path", "orthomosaic", "orthomosaic_path", "module_footprints_path",
                          "image_path", "weights_path", "data_yaml", "data_yaml_path", "out_dir"}
 
@@ -545,6 +786,61 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 return Response(content=json.dumps({"detail": str(exc)}), status_code=403,
                                 media_type="application/json")
 
+        is_mcp_client_req = request.headers.get("x-solarpv-mcp-client", "").strip() == "1"
+        if is_mcp_client_req and path.startswith("/api/v1/") and not public_health:
+            from .mcp_data_access import validate_mcp_request_parent_folder_jail
+            mcp_json_payload: Any = None
+            try:
+                content_type_m = request.headers.get("content-type", "").split(";", 1)[0].strip().casefold()
+                route_path_m = path.rstrip("/")
+                raw_body_route_m = (
+                    route_path_m in {"/api/v1/backup/restore", "/api/v1/train/ai/attachments", "/api/v1/vlm/attachments", "/api/v1/plugin/upload"}
+                    or (request.method.upper() == "PUT" and route_path_m.startswith("/api/v1/uploads/chunked/") and len(route_path_m.split("/")) == 7)
+                )
+                is_json_m = content_type_m == "application/json" or content_type_m.endswith("+json") or (not content_type_m and not raw_body_route_m)
+                if request.method.upper() in {"POST", "PUT", "PATCH"} and is_json_m:
+                    if hasattr(request, "_body") and request._body is not None:
+                        raw_b = bytes(request._body)
+                    else:
+                        max_jb = 16 * 1024 * 1024
+                        buf_m = bytearray()
+                        async for ch_m in request.stream():
+                            if len(buf_m) + len(ch_m) > max_jb:
+                                return Response(content='{"detail":"JSON request exceeds 16 MiB."}', status_code=413, media_type="application/json")
+                            buf_m.extend(ch_m)
+                        raw_b = bytes(buf_m)
+                        orig_recv_m = request._receive
+                        replayed_m = False
+
+                        async def _replay_mcp_body_once():
+                            nonlocal replayed_m
+                            if not replayed_m:
+                                replayed_m = True
+                                return {"type": "http.request", "body": raw_b, "more_body": False}
+                            return await orig_recv_m()
+
+                        request._body = raw_b
+                        request._receive = _replay_mcp_body_once
+                    if raw_b:
+                        try:
+                            mcp_json_payload = json.loads(raw_b.decode("utf-8"))
+                        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+                            return Response(content='{"detail":"Invalid JSON request."}', status_code=400, media_type="application/json")
+                validate_mcp_request_parent_folder_jail(
+                    app_home=app_home,
+                    app_root=Path(__file__).resolve().parents[1],
+                    settings_dict=settings.get(),
+                    method=request.method,
+                    route_path=path,
+                    query_items=list(request.query_params.multi_items()),
+                    json_payload=mcp_json_payload,
+                    hosted_data_root=hosted_data_root,
+                )
+            except ClientDisconnect:
+                return Response(content='{"detail":"Client disconnected while sending the request body."}', status_code=400, media_type="application/json")
+            except (PermissionError, PathBoundaryError, ValueError) as exc:
+                return Response(content=json.dumps({"detail": str(exc)}), status_code=403, media_type="application/json")
+
         origin = request.headers.get("origin")
         if origin and request.method.upper() in {"POST", "PUT", "PATCH", "DELETE"}:
             try:
@@ -555,9 +851,26 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 parsed_origin, origin_scheme, origin_port = None, "", None
             origin_host = parsed_origin.hostname.casefold() if parsed_origin and parsed_origin.hostname else None
             request_scheme = str(request.url.scheme or "").casefold()
+            if via_local_tunnel:
+                peer_host = request.client.host if request.client else ""
+                xfp = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().casefold()
+                if not xfp:
+                    cf_vis = request.headers.get("cf-visitor", "").strip()
+                    if cf_vis:
+                        try:
+                            vis_scheme = str(json.loads(cf_vis).get("scheme") or "").strip().casefold()
+                            if vis_scheme in {"http", "https"}:
+                                xfp = vis_scheme
+                        except (ValueError, TypeError, AttributeError):
+                            logging.getLogger(__name__).debug("Malformed Cf-Visitor header ignored")
+                if peer_host in {"127.0.0.1", "::1", "testclient"} and xfp in {"http", "https"}:
+                    request_scheme = xfp
             expected_port = request_port or (443 if request_scheme == "https" else 80)
-            allowed_origin_host = request_host in ({"127.0.0.1", "localhost", "::1", "testserver"}
-                                                   if deploy_mode == "desktop" else hosted_allowed_hosts)
+            allowed_origin_host = (
+                (req_host_cf in lt_hosts) if via_local_tunnel
+                else req_host_cf in ({"127.0.0.1", "localhost", "::1", "testserver"}
+                                     if deploy_mode == "desktop" else hosted_allowed_hosts)
+            )
             # An origin is the (scheme, host, port) tuple. Checking only host/port
             # would permit a forged cross-scheme Origin when an explicit port makes
             # the numeric ports match (for example http://host:443 -> https://host).
@@ -570,7 +883,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             )
             if (not origin_shape_valid or origin_scheme not in {"http", "https"}
                     or origin_scheme != request_scheme
-                    or not allowed_origin_host or origin_host != request_host or origin_port != expected_port):
+                    or not allowed_origin_host or origin_host != req_host_cf or origin_port != expected_port):
                 return Response(content='{"detail":"Cross-origin requests are not permitted."}',
                                 status_code=403, media_type="application/json")
 
@@ -613,8 +926,10 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         @app.middleware("http")
         async def enforce_inference_only_boundary(request: Request, call_next):
             p = request.url.path.rstrip("/")
-            if any(p == pref or p.startswith(pref + "/") or p.startswith("/api/v1/annotation/export") for pref in ("/api/v1/train", "/api/v1/dataset", "/api/v1/labels")) and not (p.startswith("/api/v1/train/jobs/") and p.endswith("/detect")):
+            if (any(p == pref or p.startswith(pref + "/") or p.startswith("/api/v1/annotation/export") for pref in ("/api/v1/train", "/api/v1/dataset", "/api/v1/labels", "/api/v1/model/export-onnx", "/api/v1/vlm/export-sft-rag", "/api/v1/vlm/sft-packages")) or p == "/api/v1/model/export-onnx-zip") and not (p.startswith("/api/v1/train/jobs/") and p.endswith("/detect")):
                 return JSONResponse(status_code=403, content={"detail": "Training and dataset-authoring endpoints are disabled in standalone inference-only deployment (SOLARPV_INFERENCE_ONLY=1)."})
+            if (p == "/api/v1/system/logs" or p.startswith("/api/v1/system/logs/")) and os.environ.get("SOLARPV_ALLOW_INFERENCE_ONLY_LOGS", "0").strip() != "1":
+                return JSONResponse(status_code=403, content={"detail": "System log endpoints are disabled in standalone inference-only deployment unless SOLARPV_ALLOW_INFERENCE_ONLY_LOGS=1."})
             return await call_next(request)
     app.state.inference_dispatch_mode = inference_dispatch_mode
     app.state.ai_copilot_enabled = ai_copilot_enabled
@@ -677,9 +992,9 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
     app.state.training_executor = None
     app.state.training_run_lock = threading.Lock()
     try:
-        configured_cancel_grace = float(os.environ.get("SOLARPV_WORKER_CANCEL_GRACE_SECONDS", "120"))
+        configured_cancel_grace = float(os.environ.get("SOLARPV_WORKER_CANCEL_GRACE_SECONDS", "15"))
     except (TypeError, ValueError):
-        configured_cancel_grace = 120.0
+        configured_cancel_grace = 15.0
     # Keep the deadline finite and bounded; a minimum of one second still allows
     # an explicitly configured short grace period in automated recovery checks.
     app.state.worker_cancel_grace_seconds = max(1.0, min(3600.0, configured_cancel_grace))
@@ -710,6 +1025,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             snapshot = dict(app.state.training_snapshot)
         job_id = getattr(app.state, "active_training_job_id", None)
         job = store.get_job_status(job_id) if job_id else None
+        terminal_transition = False
         if job is None or job.get("kind") != "training" or job.get("status") not in {"queued", "running", "cancelling"}:
             latest = store.get_latest_active_job_status("training")
             if latest:
@@ -718,6 +1034,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 job = store.get_job_status(job_id)
             elif job_id and job is not None and job.get("status") in {"completed", "failed", "cancelled", "interrupted"}:
                 app.state.active_training_job_id = None
+                terminal_transition = True
         if job and job.get("kind") == "training":
             progress = job.get("progress") or {}
             raw_phase = str(job.get("phase") or "")
@@ -740,6 +1057,18 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 "run_id": job.get("run_id"),
                 "error": job.get("error"),
             }
+            if terminal_transition:
+                with app.state.training_snapshot_lock:
+                    app.state.training_snapshot.update(snapshot)
+        elif str(snapshot.get("status") or "").strip().lower() in {"queued", "preparing", "running", "paused", "cancelling"}:
+            # HR-77-04: Never return a stale active in-memory snapshot when SQLite reports no active training job.
+            snapshot["status"] = "idle"
+            snapshot["phase"] = None
+            snapshot["job_id"] = None
+            with app.state.training_snapshot_lock:
+                app.state.training_snapshot["status"] = "idle"
+                app.state.training_snapshot["phase"] = None
+                app.state.training_snapshot["job_id"] = None
         return snapshot
 
     def installation_path_state_files() -> tuple[Path, Path]:
@@ -889,6 +1218,10 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         refresh_detection_module_association=refresh_detection_module_association,
         hosted_data_root=hosted_data_root if deploy_mode == "hosted" else None,
         upload_root=upload_root,
+        settings=settings,
+        ui_state=ui_state,
+        inference_dispatch_mode=inference_dispatch_mode,
+        pump_inference_queue=lambda: getattr(app.state, "pump_local_inference_queue", lambda: None)(),
     ))
 
     def negative_sample_store():
@@ -948,7 +1281,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                             fallback["multiple_module_dimensions"] = "true" if multiple else "false"
                             fallback["module_dimensions_json"] = json.dumps(rows)
                 except (ValueError, TypeError, json.JSONDecodeError):
-                    pass
+                    logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 968")
         merged = sanitize_ui_context(fallback)
         merged.update(live)
         if "conf" not in merged and det_settings.get("Conf") is not None:
@@ -987,6 +1320,41 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         return {"conversation_id": normalized_id, "messages": store.get_ai_chat_messages(normalized_id, limit=48),
                 "retention": {"max_messages": 100, "max_age_days": 90}}
 
+    @app.post("/api/v1/train/ai/conversation/{conversation_id}/clear")
+    def clear_ai_training_conversation(conversation_id: str) -> dict[str, Any]:
+        """Clear persisted AI Advisor conversation messages and any pending actions for that session."""
+        from .ai_copilot import clear_pending_actions_for_conversation
+        try:
+            normalized_id = str(uuid.UUID(conversation_id))
+        except (TypeError, ValueError, AttributeError) as exc:
+            raise HTTPException(status_code=422, detail="Invalid AI conversation identifier.") from exc
+        deleted_messages = store.clear_ai_chat_messages(normalized_id)
+        discarded_actions = clear_pending_actions_for_conversation(normalized_id, ledger=ai_action_ledger)
+        sweep_copilot_attachments(force=True)
+        return {
+            "cleared": True,
+            "conversation_id": normalized_id,
+            "deleted_messages": deleted_messages,
+            "discarded_actions": discarded_actions,
+        }
+
+
+    @app.get("/api/v1/vlm/crop-preview")
+    def get_vlm_visual_cue_crop_preview(job_id: str, detection_id: str, multiview: bool = True) -> Response:
+        """Render a beginner-friendly visual-cue thermal crop (with dashed target OBB, corner ticks, and ΔT HUD) for VLM Review."""
+        from .vlm_review import VLMReviewError
+        from .vlm_service import render_vlm_visual_cue_crop_jpeg
+        try:
+            jpg_bytes = render_vlm_visual_cue_crop_jpeg(
+                store=store,
+                job_id=str(job_id or "").strip(),
+                detection_id=str(detection_id or "").strip(),
+                include_multiview=bool(multiview),
+                hosted_data_root=(hosted_data_root if deploy_mode == "hosted" else None),
+            )
+            return Response(content=jpg_bytes, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=30"})
+        except VLMReviewError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.get("/api/v1/vlm/status")
     def get_standalone_vlm_status() -> dict[str, Any]:
@@ -1072,8 +1440,8 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         except AIProviderError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
-    @app.get("/api/v1/jobs/{job_id}/log")
-    def download_any_job_log(job_id: str):  # fix: local-import Response annotation broke OpenAPI schema
+    @app.get("/api/v1/jobs/{job_id}/log", response_model=None)
+    def download_any_job_log(job_id: str):
         """Download complete persisted event timeline, status, and worker log tail for any Detect/Batch/Dataset/Training job."""
         safe_jid = str(job_id or "").strip()
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", safe_jid):
@@ -1087,21 +1455,159 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         except Exception:
             events = []
         lines = [
-            f"=== SolarPV Job Execution Log ({safe_jid}) ===",
+            f"=== HelioRise Job Execution Log ({safe_jid}) ===",
             f"Kind: {job_doc.get('kind')} | Status: {job_doc.get('status')} | Phase: {job_doc.get('phase')}",
             f"Message: {job_doc.get('message')}",
         ]
-        if job_doc.get("error"):
-            lines.append(f"Error: {json.dumps(job_doc.get('error'), ensure_ascii=False)}")
-        if job_doc.get("progress"):
-            lines.append(f"Progress: {json.dumps(job_doc.get('progress'), ensure_ascii=False)}")
-        lines.append("\n--- Persisted Event Timeline ---")
+        # HR-89-HUMAN-JOB-LOGS: Format job logs as readable text lines instead of raw JSON blobs.
+        err_val = job_doc.get("error")
+        if err_val:
+            if isinstance(err_val, dict):
+                err_txt = f"{err_val.get('type') or 'Error'}: {err_val.get('message') or err_val.get('detail') or str(err_val)}"
+            else:
+                err_txt = str(err_val)
+            lines.append(f"Error: {err_txt}")
+        prog_val = job_doc.get("progress")
+        if isinstance(prog_val, dict) and prog_val:
+            p_parts = []
+            if prog_val.get("stage"):
+                p_parts.append(f"stage={prog_val['stage']}")
+            if prog_val.get("current") is not None and prog_val.get("total"):
+                p_parts.append(f"{prog_val['current']}/{prog_val['total']}")
+            if prog_val.get("percent") is not None:
+                p_parts.append(f"{round(float(prog_val['percent']))}%")
+            if p_parts:
+                lines.append("Progress: " + " | ".join(p_parts))
+        full_job = store.get_job(safe_jid) or {}
+        res_obj = full_job.get("result") if isinstance(full_job.get("result"), dict) else {}
+        if res_obj:
+            def _md_tiles(rec: dict[str, Any]) -> int:
+                sub = rec.get("result") if isinstance(rec.get("result"), dict) else rec
+                val = rec.get("tiles_written")
+                if val is None:
+                    val = sub.get("tiles_written")
+                if val is None:
+                    val = sub.get("tiles")
+                if val is None:
+                    val = rec.get("tiles")
+                if isinstance(val, list):
+                    return len(val)
+                try:
+                    return int(val or 0)
+                except (TypeError, ValueError):
+                    return 0
+
+            def _md_labels(rec: dict[str, Any]) -> int:
+                sub = rec.get("result") if isinstance(rec.get("result"), dict) else rec
+                val = rec.get("label_instances_written")
+                if val is None:
+                    val = sub.get("label_instances_written")
+                if val is None:
+                    val = sub.get("positive_label_instances")
+                if val is None:
+                    val = sub.get("labels")
+                if val is None:
+                    val = rec.get("labels")
+                try:
+                    return int(val or 0)
+                except (TypeError, ValueError):
+                    return 0
+
+            def _md_label_name(rec: dict[str, Any], sub: dict[str, Any]) -> str:
+                raw_nm = rec.get("dataset_name") or rec.get("relative_folder")
+                if raw_nm:
+                    return str(raw_nm)
+                ds_p = sub.get("dataset_dir") or rec.get("dataset_dir")
+                if ds_p:
+                    return Path(str(ds_p)).name or str(ds_p)
+                src_p = rec.get("tif_path") or rec.get("source_folder")
+                if src_p:
+                    return Path(str(src_p)).name or str(src_p)
+                return "dataset"
+
+            ds_raw = res_obj.get("datasets") if isinstance(res_obj.get("datasets"), list) else []
+            built_list = [
+                item for item in ds_raw
+                if isinstance(item, dict) and str(item.get("status") or "completed").lower() == "completed"
+            ]
+            ds_failed = [
+                item for item in ds_raw
+                if isinstance(item, dict) and str(item.get("status") or "").lower() == "failed"
+            ]
+            ds_skipped = [
+                item for item in ds_raw
+                if isinstance(item, dict) and str(item.get("status") or "").lower() == "skipped"
+            ]
+            failed_list = ds_failed + (res_obj.get("failed_folders") if isinstance(res_obj.get("failed_folders"), list) else [])
+            skipped_list = ds_skipped + (res_obj.get("skipped_folders") if isinstance(res_obj.get("skipped_folders"), list) else [])
+            if built_list or failed_list or skipped_list:
+                tot_tiles = int(res_obj.get("tiles_written")) if res_obj.get("tiles_written") is not None else sum(_md_tiles(it) for it in built_list)
+                tot_labels = int(res_obj.get("label_instances_written")) if res_obj.get("label_instances_written") is not None else sum(_md_labels(it) for it in built_list)
+                lines.append(
+                    f"\n--- Make Data Summary (built={len(built_list)}, tiles={tot_tiles}, labels={tot_labels}, failed={len(failed_list)}, skipped={len(skipped_list)}) ---"
+                )
+                for item in built_list:
+                    r_sub = item.get("result") if isinstance(item.get("result"), dict) else item
+                    nm = _md_label_name(item, r_sub)
+                    out_dir_str = r_sub.get("dataset_dir") or item.get("dataset_dir")
+                    lines.append(
+                        f"  [OK] {nm} — {_md_tiles(item)} tile(s), {_md_labels(item)} label(s)"
+                        + (f" -> {out_dir_str}" if out_dir_str else "")
+                    )
+                for f_item in failed_list:
+                    f_src = f_item.get("relative_folder") or f_item.get("tif_path") or f_item.get("source_folder") or f_item.get("folder") or "folder"
+                    lines.append(f"  [FAILED] {f_src} — {f_item.get('error') or f_item.get('reason') or 'unknown error'}")
+                for s_item in skipped_list:
+                    s_src = s_item.get("relative_folder") or s_item.get("tif_path") or s_item.get("source_folder") or s_item.get("folder") or "folder"
+                    lines.append(f"  [SKIPPED] {s_src} — {s_item.get('reason') or 'skipped'}")
+            elif res_obj.get("dataset_dir") or res_obj.get("tiles_written") is not None or res_obj.get("tiles") is not None:
+                lines.append(
+                    f"\n--- Make Data Summary (built=1, tiles={_md_tiles(res_obj)}, labels={_md_labels(res_obj)}) ---"
+                )
+                lines.append(
+                    f"  [OK] {_md_label_name(res_obj, res_obj)} — {_md_tiles(res_obj)} tile(s), {_md_labels(res_obj)} label(s)"
+                    + (f" -> {res_obj.get('dataset_dir')}" if res_obj.get("dataset_dir") else "")
+                )
+        lines.append("\n--- Event Timeline ---")
         for ev in events:
-            lines.append(f"[{ev.get('created_at') or ''}] {ev.get('event_type') or ev.get('status') or 'event'}: {json.dumps(ev.get('payload') or ev, ensure_ascii=False)}")
+            ts = str(ev.get("created_at") or "").replace("T", " ").split("+")[0][:19]
+            pl = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
+            st_lbl = str(ev.get("status") or pl.get("status") or ev.get("event_type") or "event").upper()
+            ph_lbl = str(ev.get("phase") or pl.get("phase") or "").strip()
+            msg_txt = str(ev.get("message") or pl.get("message") or "").strip()
+            pr_sub = pl.get("progress") if isinstance(pl.get("progress"), dict) else {}
+            pct_str = f" ({round(float(pr_sub['percent']))}%)" if pr_sub.get("percent") is not None else ""
+            cnt_str = f" [{pr_sub['current']}/{pr_sub['total']}]" if (pr_sub.get("current") is not None and pr_sub.get("total")) else ""
+            phase_tag = f"/{ph_lbl}" if ph_lbl and ph_lbl.lower() != st_lbl.lower() else ""
+            lines.append(f"[{ts}] [{st_lbl}{phase_tag}]{cnt_str}{pct_str} {msg_txt}".rstrip())
         w_log = app_home / "logs" / f"training_worker_{safe_jid}.log"
         if is_regular_nonsymlink_file(w_log):
             lines.append("\n--- Worker Subprocess Log ---")
             lines.append(w_log.read_text(encoding="utf-8", errors="replace")[-512000:])
+        if str(job_doc.get("kind") or "") == "inference":
+            inf_log = app_home / "logs" / "inference_workers" / "persistent_worker.log"
+            if is_regular_nonsymlink_file(inf_log):
+                lines.append("\n--- Persistent Inference Worker Log (Tail) ---")
+                lines.append(inf_log.read_text(encoding="utf-8", errors="replace")[-128000:])
+            missed_jsonl = app_home / "logs" / "missed_detections_diagnostics.jsonl"
+            if is_regular_nonsymlink_file(missed_jsonl):
+                m_entries = []
+                for raw_ln in missed_jsonl.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if not raw_ln.strip():
+                        continue
+                    try:
+                        rec = json.loads(raw_ln)
+                        if isinstance(rec, dict) and str(rec.get("job_id") or "") == safe_jid:
+                            m_entries.append(rec)
+                    except Exception:
+                        continue
+                lines.append(f"\n--- Added / Imported Missed-Issue Diagnostics ({len(m_entries)}) ---")
+                for rec in m_entries:
+                    lines.append(
+                        f"[{rec.get('recorded_utc') or rec.get('diagnosed_at_utc') or ''}] {rec.get('detection_id')} | "
+                        f"class={rec.get('class_name')} | origin={rec.get('origin')} | "
+                        f"reason={rec.get('reason_code')}: {rec.get('reason_summary') or rec.get('summary') or rec.get('reason_label') or ''}"
+                    )
         body_bytes = ("\n".join(lines) + "\n").encode("utf-8")
         fname = f"{job_doc.get('kind') or 'job'}_{safe_jid[:12]}.log"
         return Response(
@@ -1121,15 +1627,15 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                     items.append({"name": p.name, "scope": "logs", "size_bytes": int(st_p.st_size), "download_url": f"/api/v1/system/logs/download?name={p.name}"})
         return {"logs": items[:100]}
 
-    @app.get("/api/v1/system/logs/download")
+    @app.get("/api/v1/system/logs/download", response_model=None)
     def download_system_log_file(name: str = Query(..., min_length=1, max_length=200)):
         if Path(name).name != name or Path(name).suffix.lower() not in {".log", ".txt"}:
             raise HTTPException(status_code=422, detail="Invalid log file name.")
         logs_root = (app_home / "logs").resolve()
         try:
             target = resolve_within_root(logs_root, name, label="System log file", must_exist=True)
-        except PathBoundaryError as exc:  # fix: missing/unsafe log returned HTTP 500
-            raise HTTPException(status_code=404, detail="Log file not found.") from exc
+        except (PathBoundaryError, FileNotFoundError, OSError):
+            raise HTTPException(status_code=404, detail="Log file not found.")
         if not is_regular_nonsymlink_file(target):
             raise HTTPException(status_code=404, detail="Log file not found.")
         return FileResponse(target, media_type="text/plain; charset=utf-8", filename=target.name, headers={"Cache-Control": "no-store"})
@@ -1138,7 +1644,12 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
     def execute_standalone_vlm_action_route(request: AICopilotActionRequest) -> dict[str, Any]:
         """Execute an operator-approved VLM Review action from the dedicated VLM ledger."""
         from .vlm_review import VLMReviewError
-        from .vlm_service import append_vlm_conversation_message, consume_vlm_pending_action, execute_vlm_approved_action
+        from .vlm_service import (
+            append_vlm_conversation_message,
+            consume_vlm_pending_action,
+            execute_vlm_approved_action,
+            release_vlm_pending_action,
+        )
 
         if request.confirmed is not True:
             raise HTTPException(status_code=400, detail="Explicit approval is required.")
@@ -1158,15 +1669,23 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 vlm_review_ledger=vlm_review_ledger,
                 refresh_detection_module_association=refresh_detection_module_association,
             )
-            append_vlm_conversation_message(
-                vlm_review_ledger.path,
-                request.conversation_id,
-                "assistant",
-                f"Applied VLM action: {tool_name_vlm}",
-            )
-            return {"tool": tool_name_vlm, "result": result}
         except (ValueError, VLMReviewError) as exc:
+            release_vlm_pending_action(
+                vlm_review_ledger.path, token=request.action_token, conversation_id=request.conversation_id
+            )
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except Exception:
+            release_vlm_pending_action(
+                vlm_review_ledger.path, token=request.action_token, conversation_id=request.conversation_id
+            )
+            raise
+        append_vlm_conversation_message(
+            vlm_review_ledger.path,
+            request.conversation_id,
+            "assistant",
+            f"Applied VLM action: {tool_name_vlm}",
+        )
+        return {"tool": tool_name_vlm, "result": result}
 
     @app.post("/api/v1/vlm/actions/decline")
     def decline_standalone_vlm_action_route(request: AICopilotDeclineRequest) -> dict[str, Any]:
@@ -1207,7 +1726,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         user_text = submitted_messages[-1]["content"]
         attachment_ids = list(dict.fromkeys(request.attachment_ids))
         if any(not re.fullmatch(r"[0-9a-f]{32}", item) for item in attachment_ids):
-            raise HTTPException(status_code=422, detail="Invalid Co-Pilot attachment ID.")
+            raise HTTPException(status_code=422, detail="Invalid AI Advisor attachment ID.")
         attachment_root = app_home / "cache" / "ai_attachments"
         attachment_parts: list[dict[str, Any]] = []
         attachment_descriptions: list[str] = []
@@ -1218,7 +1737,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                     meta = json.loads(stream.read(8192).decode("utf-8"))
                 extension = str(meta.get("suffix", ""))
                 image_path = attachment_root / f"{attachment_id}{extension}"
-                if extension not in {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".btf"}:
+                if extension not in {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".btf", ".mbtiles"}:
                     raise ValueError("Unsupported attachment type")
                 reject_linked_path_components(app_home, image_path, label="Co-Pilot attachment")
                 attachment_descriptions.append(f"{attachment_id}: {str(meta.get('name', 'image'))[:160]} ({int(meta.get('size', 0))} bytes)")
@@ -1236,9 +1755,9 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                             "url": "data:image/jpeg;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")}})
                     except Exception:
                         # Large/unsupported raster formats remain usable for detection tools; omit vision preview.
-                        pass
+                        logging.getLogger(__name__).debug("Non-fatal fallback at line 1280", exc_info=True)
             except (OSError, ValueError, TypeError, json.JSONDecodeError, UnicodeDecodeError) as exc:
-                raise HTTPException(status_code=404, detail=f"Co-Pilot attachment is missing or invalid: {exc}") from exc
+                raise HTTPException(status_code=404, detail=f"AI Advisor attachment is missing or invalid: {exc}") from exc
         if attachment_ids:
             messages[-1]["content"] = [{"type": "text", "text": messages[-1]["content"] +
                                         "\n\nAttachments available to inspect and detect: " + "; ".join(attachment_descriptions)},
@@ -1250,7 +1769,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             chat_target = "vlm" if (ui_context.get("subtab") == "vlm" or ui_context.get("vlm_sidebar") == "true") else "copilot"
             if chat_target == "vlm":
                 system = {"role": "system", "content": (
-                    "You are the SolarPV VLM Detection Auditor & Reviewer working directly with the operator to audit YOLO26-OBB detections. "
+                    "You are the HelioRise VLM Detection Auditor & Reviewer working directly with the operator to audit YOLO26-OBB detections. "
                     "Your role is to inspect detections needing review visually via 20%-padded thermal crops + calibrated Delta-T and IEC TS 62446-3 / Site RAG rules, verify whether each detection is an accurate defect, misclassified defect, or false positive, and stage the operator's audit decisions. "
                     "By default, ONLY audit detections with review_status='needs_review' (pass review_status='needs_review' to list_detections, and do not re-audit already confirmed or rejected detections unless the operator explicitly names a single detection ID or asks to re-check all statuses). "
                     "Always inspect real run state first: use list_detections (paginated via next_cursor) and analyze_detection_patterns (1–100 exact detection IDs, processed in batches of at most 16 padded crops; never request full orthomosaics or whole tiles). "
@@ -1264,9 +1783,9 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 )}
             else:
                 system = {"role": "system", "content": (
-                    "You are SolarPV Co-Pilot. Use tools for real app state and actions; never claim an action happened "
+                    "You are HelioRise AI Advisor. Use tools for real app state, standard and sequential training metrics (list_training_runs, get_training_metrics, get_live_training_metrics), concrete 24GB-VRAM run-settings recommendations (recommend_training_settings), and actions; never claim an action happened "
                     "unless its tool result confirms it. Read-only tools execute immediately. For every state-changing "
-                    "tool, SolarPV asks the operator to confirm before execution. Never invent IDs, paths, classes, "
+                    "tool, HelioRise asks the operator to confirm before execution. Never invent IDs, paths, classes, "
                     "or results. Valid settings sections are TRAINING, DETECTION, AI_COPILOT, VLM, GENERAL, PATHS, and UI; "
                     "use list_settings or get_setting with section only (omit key) to inspect all settings in a section "
                     "(e.g. TRAINING keys include Variant, BaseModel, RunName, Epochs, Batch, LR0, Patience, Optimizer, Device). "
@@ -1344,7 +1863,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                             round_read_outputs.append({"tool": name, "result": value})
                         else:
                             if conversation_id is None:
-                                raise ValueError("State-changing actions require a saved Co-Pilot conversation. Start a conversation and retry.")
+                                raise ValueError("State-changing actions require a saved AI Advisor conversation. Start a conversation and retry.")
                             if name == "batch_reclassify_detections":
                                 from .vlm_review import VLMReviewError
                                 try:
@@ -1432,7 +1951,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                     f"{int(res.get('matches_count') or 0)} high-confidence matches and "
                     f"{int(res.get('uncertain_count') or 0)} uncertain cases."
                 )
-        return "\n".join(lines) if lines else "Here is the requested SolarPV data."
+        return "\n".join(lines) if lines else "Here is the requested HelioRise data."
 
     def validate_vlm_evidence_sources(detections: list[dict[str, Any]]) -> None:
         """Check persisted evidence paths before crop reads or provider transmission."""
@@ -1483,7 +2002,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         if name == "list_jobs":
             jobs = []
             for project in store.list_projects():
-                jobs.extend(store.list_project_records(project["id"], "jobs"))
+                jobs.extend(store.list_jobs(project["id"], limit=30, include_large_results=False) if hasattr(store, "list_jobs") else store.list_project_records(project["id"], "jobs"))
             jobs.sort(key=lambda item: str(item.get("updated_at", "")), reverse=True)
             return [{"job_id": item.get("id"), "kind": item.get("kind"), "status": item.get("status"),
                      "phase": item.get("phase"), "message": item.get("message"),
@@ -1647,6 +2166,153 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 return vlm_out
             except VLMReviewError as exc:
                 raise ValueError(str(exc)) from exc
+        if name == "list_training_runs":
+            from .training import list_training_runs
+            mode_f = str(arguments.get("mode") or "all").strip().casefold()
+            lim = max(1, min(60, int(arguments.get("limit") or 25)))
+            runs_dir = resolve_configured_runs_dir((settings.get().get("TRAINING") or {}).get("RunsDir"))
+            snap = get_training_snapshot() or {}
+            act_st = str(snap.get("status") or "").strip().lower()
+            act_name = str(snap.get("run_name") or "").strip() or None if act_st in {"queued", "preparing", "running", "paused", "cancelling"} else None
+            all_runs = list_training_runs(runs_dir, limit=lim, active_run_name=act_name, active_status=act_st if act_name else None)
+            if mode_f == "sequential":
+                all_runs = [r for r in all_runs if bool(r.get("is_sequential"))]
+            elif mode_f == "standard":
+                all_runs = [r for r in all_runs if not bool(r.get("is_sequential"))]
+            return {"mode": mode_f, "count": len(all_runs), "runs": all_runs}
+        if name == "get_live_training_metrics":
+            from .training import TrainingDataError, read_run_metrics
+            snap = get_training_snapshot() or {}
+            rdir = snap.get("run_dir")
+            if not rdir:
+                return snap
+            try:
+                m_doc = read_run_metrics(rdir)
+            except (TrainingDataError, OSError):
+                m_doc = {"run_name": snap.get("run_name"), "metrics_available": False}
+            return {**snap, "metrics": m_doc}
+        if name == "get_training_metrics":
+            from .training import TrainingDataError, read_run_metrics
+            rname = str(arguments.get("run_name") or "").strip()
+            if not rname or Path(rname).name != rname:
+                raise ValueError("Provide a valid run_name from list_training_runs.")
+            runs_root = Path(resolve_configured_runs_dir((settings.get().get("TRAINING") or {}).get("RunsDir"))).resolve(strict=True)
+            cand_dir = resolve_within_root(runs_root, rname, label="Training run", must_exist=False)
+            if cand_dir.parent != runs_root or not cand_dir.is_dir():
+                raise ValueError(f"Training run {rname!r} was not found.")
+            max_ep = max(1, min(100, int(arguments.get("max_epochs") or 60)))
+            st_filter = arguments.get("stage_index")
+            m_doc = read_run_metrics(cand_dir)
+            if isinstance(m_doc.get("rows"), list) and len(m_doc["rows"]) > max_ep:
+                m_doc["rows"] = m_doc["rows"][-max_ep:]
+            if st_filter is not None and isinstance(m_doc.get("stages"), list):
+                st_int = int(st_filter)
+                m_doc["stages"] = [
+                    s for pos_i, s in enumerate(m_doc["stages"], start=1)
+                    if int(s.get("index") or pos_i) == st_int or pos_i == st_int
+                ]
+            if isinstance(m_doc.get("classwise"), dict) and isinstance(m_doc["classwise"].get("classes"), list):
+                m_doc["classwise"]["active_classes_only"] = [
+                    c for c in m_doc["classwise"]["classes"]
+                    if int(c.get("instances") or 0) > 0 and not c.get("consolidated_into")
+                ]
+            return m_doc
+        if name == "recommend_training_settings":
+            from .ai_training import summarize_dataset, summarize_training_sources
+            saved_tr = dict((settings.get() or {}).get("TRAINING") or {})
+            saved_paths = dict((settings.get() or {}).get("PATHS") or {})
+            goal = str(arguments.get("run_goal") or ("fine_tune" if saved_tr.get("FineTune") else "fresh_model")).strip()
+            saved_ui_vals = (ui_state.get() or {}) if ui_state is not None else {}
+            raw_yaml = str(arguments.get("data_yaml") or saved_ui_vals.get("dataYaml") or "").strip()
+            raw_parent = str(arguments.get("dataset_parent") or saved_ui_vals.get("datasetParent") or saved_paths.get("TrainingInputFolder") or "").strip()
+            ds_summary: dict[str, Any] = {}
+            source_desc = "unscanned"
+            if raw_yaml:
+                yp = Path(raw_yaml).expanduser()
+                if hosted_data_root is not None:
+                    yp = resolve_within_root(hosted_data_root, yp, label="data_yaml", must_exist=True)
+                ds_summary = summarize_dataset(yp, allowed_root=hosted_data_root)
+                source_desc = yp.parent.name
+            elif raw_parent:
+                pp = Path(raw_parent).expanduser()
+                if hosted_data_root is not None:
+                    pp = resolve_within_root(hosted_data_root, pp, label="dataset_parent", must_exist=True)
+                if pp.is_dir():
+                    neg_imgs = negative_sample_store().collect_images()
+                    ds_summary = summarize_training_sources(
+                        pp, allowed_root=hosted_data_root,
+                        split_strategy="image", validation_fraction=0.2, negative_samples=neg_imgs,
+                    )
+                    source_desc = pp.name
+            vram_gib = 0.0
+            gpu_name = "CPU / undetected"
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    props = torch.cuda.get_device_properties(0)
+                    vram_gib = round(float(props.total_memory) / (1024 ** 3), 1)
+                    gpu_name = str(props.name)
+            except Exception:
+                logging.getLogger(__name__).debug("Non-fatal fallback at line 1778", exc_info=True)
+            train_imgs = int(ds_summary.get("train_image_count") or 0)
+            val_imgs = int(ds_summary.get("validation_image_count") or 0)
+            total_imgs = train_imgs + val_imgs
+            cls_counts = ds_summary.get("class_instance_counts") if isinstance(ds_summary.get("class_instance_counts"), list) else []
+            nonzero_cls = [int(c) for c in cls_counts if int(c or 0) > 0]
+            imbalance_ratio = round(max(nonzero_cls) / max(1, min(nonzero_cls)), 1) if len(nonzero_cls) >= 2 else 1.0
+            rec_imgsz = 1024
+            rec_variant = "yolo26m-obb.pt" if vram_gib >= 15.0 or vram_gib == 0.0 else "yolo26s-obb.pt"
+            if vram_gib >= 20.0:
+                rec_batch = 16 if rec_imgsz >= 1024 else 24
+            elif vram_gib >= 11.0:
+                rec_batch = 8
+            else:
+                rec_batch = 8 if vram_gib == 0.0 else 4
+            if goal == "fine_tune":
+                rec_epochs, rec_lr0, rec_patience, rec_mosaic, rec_close = 30, 0.0005, 10, 0.25, 5
+            else:
+                rec_epochs = 150 if total_imgs < 1500 else (120 if total_imgs < 5000 else 100)
+                rec_lr0, rec_patience, rec_mosaic, rec_close = 0.002, 30, 0.5, 15
+            use_seq = bool(goal == "sequential_rare_classes" or (imbalance_ratio >= 25.0 and len(nonzero_cls) >= 3))
+            warnings_out: list[str] = []
+            if total_imgs and total_imgs < 80:
+                warnings_out.append(f"Small positive tile count ({total_imgs} tiles); consider harvesting additional Missed/TP tiles or keeping Patience={rec_patience}.")
+            if imbalance_ratio >= 20.0:
+                warnings_out.append(f"High class imbalance ({imbalance_ratio}:1 across {len(nonzero_cls)} active classes); Sequential Class Fine-Tuning or 2.0x missed-issue harvesting can help rare classes.")
+            return {
+                "source": source_desc,
+                "gpu_detected": gpu_name,
+                "vram_gib": vram_gib or "24.0 (target profile)",
+                "dataset_summary": {
+                    "total_positive_tiles": total_imgs,
+                    "active_class_count": len(nonzero_cls),
+                    "total_instances": sum(nonzero_cls),
+                    "imbalance_ratio": imbalance_ratio,
+                },
+                "recommended_settings": {
+                    "Variant": rec_variant,
+                    "FineTune": goal == "fine_tune",
+                    "Epochs": rec_epochs,
+                    "Patience": rec_patience,
+                    "Batch": rec_batch,
+                    "ImgSz_W": rec_imgsz,
+                    "ImgSz_H": rec_imgsz,
+                    "Optimizer": "AdamW",
+                    "LR0": rec_lr0,
+                    "Cos_LR": True,
+                    "AMP": True,
+                    "Mosaic": rec_mosaic,
+                    "Close_Mosaic": rec_close,
+                    "Degrees": 0.0,
+                    "HSV_H": 0.0,
+                    "HSV_S": 0.0,
+                    "HSV_V": 0.2,
+                    "SplitStrategy": "testing_dataset",
+                    "Sequential_Class_Finetuning": use_seq,
+                },
+                "current_training_settings": {k: saved_tr.get(k) for k in ("Variant", "FineTune", "Epochs", "Batch", "Optimizer", "LR0", "Patience", "Mosaic")},
+                "warnings": warnings_out,
+            }
         raise ValueError("This read tool is not available.")
 
     def copilot_action_summary(name: str, arguments: dict[str, Any], inherited_fields: list[str] | None = None) -> str:
@@ -1692,10 +2358,10 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             return (f"Save visual pattern '{pattern_name}' with {example_count} reference crop(s) "
                     f"to the project memory for job {str(arguments.get('job_id') or '')[:128]}. Approval required.")
         suffix = f" (inherited from UI: {', '.join(inherited_fields)})" if inherited_fields else ""
-        return labels.get(name, "Approve SolarPV action") + suffix + ": " + json.dumps(arguments, ensure_ascii=False)[:1200]
+        return labels.get(name, "Approve HelioRise action") + suffix + ": " + json.dumps(arguments, ensure_ascii=False)[:1200]
 
     def execute_copilot_action(name: str, arguments: dict[str, Any], *, conversation_id: str | None = None) -> Any:
-        if inference_only_mode and name in {"start_training", "train_from_make_data_job", "start_make_data", "start_make_data_folder"}:
+        if inference_only_mode and name in {"start_training", "train_from_make_data_job", "start_make_data", "start_batch_make_data", "start_make_data_folder"}:
             raise ValueError("Training disabled in inference-only deployment.")
         from .ai_copilot import resolve_setting_key, resolve_setting_section, sanitize_settings_section_values
         if name == "change_setting":
@@ -1741,7 +2407,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 if selected:
                     inputs_parent = app_home / "cache" / "ai_detection_inputs"
                     if is_link_or_reparse_point(app_home / "cache") or is_link_or_reparse_point(inputs_parent):
-                        raise ValueError("Co-Pilot detection input folder is unsafe.")
+                        raise ValueError("AI Advisor detection input folder is unsafe.")
                     candidate_root = inputs_parent / uuid.uuid4().hex
                     reject_linked_path_components(app_home, candidate_root, label="Co-Pilot detection input")
                     candidate_root.mkdir(parents=True, exist_ok=False)
@@ -1754,13 +2420,13 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                         with open_regular_file_verified(meta_path) as stream:
                             metadata = json.loads(stream.read(8192).decode("utf-8"))
                         suffix = str(metadata.get("suffix", "")).casefold()
-                        if suffix not in {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".btf"}:
+                        if suffix not in {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".btf", ".mbtiles"}:
                             raise ValueError("Unsupported image attachment for detection.")
                         source = app_home / "cache" / "ai_attachments" / f"{attachment_id}{suffix}"
                         target = staged_root / (str(attachment_id) + suffix)
                         copy_regular_file_verified(source, target, max_bytes=512 * 1024 * 1024)
                         paths.append(target)
-                    if len(paths) == 1 and paths[0].suffix.casefold() in {".tif", ".tiff", ".btf"}:
+                    if len(paths) == 1 and paths[0].suffix.casefold() in {".tif", ".tiff", ".btf", ".mbtiles"}:
                         mode, asset_path, raw_folder_path = "orthomosaic_only", str(paths[0]), None
                     else:
                         mode, asset_path, raw_folder_path = "standalone_thermal_batch", None, str(staged_root)
@@ -1937,7 +2603,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                         detection_id=det_id_val,
                     )
                 except Exception:
-                    pass
+                    logging.getLogger(__name__).debug("Non-fatal fallback at line 2128", exc_info=True)
 
         if name == "remove_detection":
             job_id_rm = str(arguments.get("job_id", ""))
@@ -2165,22 +2831,25 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
 
     @app.post("/api/v1/train/ai/actions/execute")
     def execute_copilot_action_route(request: AICopilotActionRequest) -> dict[str, Any]:
-        from .ai_copilot import consume_pending_action
+        from .ai_copilot import consume_pending_action, finalize_pending_action, release_pending_action
         if request.confirmed is not True:
             raise HTTPException(status_code=400, detail="Explicit approval is required.")
         pending = consume_pending_action(request.action_token, ledger=ai_action_ledger,
                                          conversation_id=request.conversation_id)
         if pending is None:
-            raise HTTPException(status_code=404, detail="Action expired or was already used. Ask the Co-Pilot again.")
+            raise HTTPException(status_code=404, detail="Action expired or was already used. Ask AI Advisor again.")
         name, arguments = pending
         try:
             result = execute_copilot_action(name, arguments, conversation_id=request.conversation_id)
+            finalize_pending_action(request.action_token, ledger=ai_action_ledger, conversation_id=request.conversation_id)
             store.append_ai_chat_message(request.conversation_id, "assistant",
                 "Approved action result: " + name + " — " + json.dumps(result, ensure_ascii=False)[:6000])
             return {"tool": name, "result": result}
         except HTTPException:
+            release_pending_action(request.action_token, ledger=ai_action_ledger, conversation_id=request.conversation_id)
             raise
         except Exception as exc:
+            release_pending_action(request.action_token, ledger=ai_action_ledger, conversation_id=request.conversation_id)
             raise HTTPException(status_code=422, detail=f"Could not complete {name}: {exc}") from exc
 
     @app.post("/api/v1/train/ai/actions/decline")
@@ -2198,7 +2867,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         from .ai_training import AITrainingError, request_experiment_plan, summarize_dataset, summarize_training_sources
 
         default_project = store.ensure_default_project()
-        if request.project_id != default_project["id"]:
+        if request.project_id and request.project_id != default_project["id"]:
             raise HTTPException(status_code=422, detail="AI experiment planning currently supports the default training project only.")
         if bool(request.data_yaml) == bool(request.dataset_parent):
             raise HTTPException(status_code=422, detail="Provide exactly one source data.yaml or dataset parent folder.")
@@ -2406,13 +3075,34 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         from .ai_training import AITrainingError, create_training_recommendation
 
         default_project = store.ensure_default_project()
-        if request.project_id != default_project["id"]:
+        if request.project_id and request.project_id != default_project["id"]:
             raise HTTPException(status_code=422, detail="AI training guidance currently supports the default training project only.")
         try:
-            data_yaml = Path(request.data_yaml).expanduser().resolve(strict=True)
-            summary, recommendation = create_training_recommendation(
-                data_yaml, request.current_config, allowed_root=hosted_data_root,
-            )
+            saved_rec_source: dict[str, Any]
+            if request.data_yaml and str(request.data_yaml).strip():
+                data_yaml = Path(str(request.data_yaml)).expanduser().resolve(strict=True)
+                summary, recommendation = create_training_recommendation(
+                    data_yaml, request.current_config, allowed_root=hosted_data_root,
+                )
+                saved_rec_source = {"data_yaml": str(data_yaml)}
+            elif request.dataset_parent and str(request.dataset_parent).strip():
+                from .ai_training import request_recommendation, summarize_training_sources, validate_recommendation
+                parent_dir = Path(str(request.dataset_parent)).expanduser().resolve(strict=True)
+                neg_samples = negative_sample_store().collect_images()
+                summary = summarize_training_sources(
+                    parent_dir, allowed_root=hosted_data_root,
+                    validation_fraction=0.2, split_strategy="image", split_seed=42,
+                    negative_samples=neg_samples,
+                )
+                recommendation = validate_recommendation(request_recommendation(summary, request.current_config))
+                saved_rec_source = {
+                    "dataset_parent": str(parent_dir),
+                    "validation_fraction": 0.2,
+                    "split_seed": 42,
+                    "split_strategy": "image",
+                }
+            else:
+                raise AITrainingError("Provide either data_yaml or dataset_parent.")
             from .ai_provider import configured_providers
             providers = configured_providers()
             active_model = os.environ.get("SOLARPV_AI_MODEL", "").strip() or (providers[0].model if providers else "")
@@ -2420,7 +3110,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             record = store.create_ai_training_recommendation(
                 recommendation_id, default_project["id"], summary["dataset_fingerprint"],
                 "openai-compatible", active_model,
-                {"data_yaml": str(data_yaml), "configuration": recommendation, "dataset_summary": summary},
+                {**saved_rec_source, "configuration": recommendation, "dataset_summary": summary},
             )
         except AITrainingError as exc:
             status = 503 if "SOLARPV_AI_API_KEY" in str(exc) or "provider failed" in str(exc) else 422
@@ -2570,25 +3260,126 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         from .training_preflight import run_production_training_preflight
         saved_tr = (settings.get() or {}).get("TRAINING") or {}
         ds_parent, d_yaml, val_dir = request.dataset_parent, request.data_yaml, request.validation_dataset_dir
+        _pf_cache_root = (app_home / "cache" / "datasets").resolve()
+        _d_yaml_in_app_cache = False
+        if not d_yaml and request.prepared_dataset_dir:
+            try:
+                reject_linked_path_components(_pf_cache_root, Path(request.prepared_dataset_dir).expanduser(), label="Preflight prepared dataset")
+                _pf_cand_dir = resolve_within_root(_pf_cache_root, Path(request.prepared_dataset_dir).expanduser(), label="Preflight prepared dataset", must_exist=True)
+                if (_pf_cand_dir / "data.yaml").is_file() and (_pf_cand_dir / "supervision_manifest.json").is_file():
+                    d_yaml = str((_pf_cand_dir / "data.yaml").resolve())
+                    _d_yaml_in_app_cache = True
+            except Exception:
+                logging.getLogger(__name__).debug("Preflight prepared_dataset_dir lookup ignored", exc_info=True)
+        elif d_yaml:
+            try:
+                reject_linked_path_components(_pf_cache_root, Path(d_yaml).expanduser(), label="Preflight cached yaml")
+                _pf_cached_yaml = resolve_within_root(_pf_cache_root, Path(d_yaml).expanduser(), label="Preflight cached yaml", must_exist=True)
+                if _pf_cached_yaml.is_file() and _pf_cached_yaml.name.casefold() == "data.yaml":
+                    d_yaml = str(_pf_cached_yaml)
+                    _d_yaml_in_app_cache = True
+            except Exception:
+                _d_yaml_in_app_cache = False
         if hosted_data_root is not None:
-            if ds_parent: ds_parent = str(resolve_within_root(hosted_data_root, Path(ds_parent).expanduser(), label="Preflight dataset", must_exist=True))
-            if d_yaml: d_yaml = str(resolve_within_root(hosted_data_root, Path(d_yaml).expanduser(), label="Preflight yaml", must_exist=True))
-            if val_dir: val_dir = str(resolve_within_root(hosted_data_root, Path(val_dir).expanduser(), label="Preflight val", must_exist=True))
-        return run_production_training_preflight(app_home=app_home, dataset_parent=ds_parent, data_yaml=d_yaml, variant=str(request.variant or saved_tr.get("Variant") or "yolo26m-obb"), requested_device=str(saved_tr.get("Device") or "auto"), split_strategy=str(request.split_strategy or "image"), validation_fraction=float(request.validation_fraction or 0.2), technology_filter=str(request.technology_filter or "all"), validation_dataset_dir=val_dir, base_weights=(str(saved_tr.get("BaseModel") or "").strip() if saved_tr.get("FineTune") else None), finetune_mode=bool(saved_tr.get("FineTune")))
+            try:
+                if ds_parent:
+                    reject_linked_path_components(hosted_data_root, Path(ds_parent).expanduser(), label="Preflight dataset")
+                    ds_parent = str(resolve_within_root(hosted_data_root, Path(ds_parent).expanduser(), label="Preflight dataset", must_exist=True))
+                if d_yaml and not _d_yaml_in_app_cache:
+                    reject_linked_path_components(hosted_data_root, Path(d_yaml).expanduser(), label="Preflight yaml")
+                    d_yaml = str(resolve_within_root(hosted_data_root, Path(d_yaml).expanduser(), label="Preflight yaml", must_exist=True))
+                if val_dir:
+                    reject_linked_path_components(hosted_data_root, Path(val_dir).expanduser(), label="Preflight val")
+                    val_dir = str(resolve_within_root(hosted_data_root, Path(val_dir).expanduser(), label="Preflight val", must_exist=True))
+            except (PathBoundaryError, OSError, RuntimeError, ValueError) as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+        pf_neg_samples = None
+        pf_review_yamls: list[Path] | None = None
+        try:
+            pf_neg_samples = negative_sample_store().collect_images()
+            if getattr(request, "include_reviewed_missed_issues", False):
+                from .annotation import list_deduplicated_review_dataset_yamls
+                proj = store.ensure_default_project()
+                pf_review_yamls = list_deduplicated_review_dataset_yamls(app_home, proj["id"])
+        except Exception:
+            logging.getLogger(__name__).debug("Preflight optional feedback/negatives probe warning", exc_info=True)
+        eff_preflight_dev = str(saved_tr.get("TrainDevice") or "").strip()
+        if not eff_preflight_dev or eff_preflight_dev.lower() == "auto":
+            eff_preflight_dev = str(saved_tr.get("Device") or "auto")
+        return run_production_training_preflight(app_home=app_home, dataset_parent=ds_parent, data_yaml=d_yaml, variant=str(request.variant or saved_tr.get("Variant") or "yolo26m-obb"), requested_device=eff_preflight_dev, split_strategy=str(request.split_strategy or "image"), validation_fraction=float(request.validation_fraction or 0.2), technology_filter=str(request.technology_filter or "all"), validation_dataset_dir=val_dir, base_weights=(str(saved_tr.get("BaseModel") or "").strip() if saved_tr.get("FineTune") else None), finetune_mode=bool(saved_tr.get("FineTune")), negative_samples=pf_neg_samples, training_only_yamls=pf_review_yamls, include_grayscale_mirrors=bool(getattr(request, "include_grayscale_mirrors", False)))
+
+    _train_prepare_lock = threading.Lock()
+    _train_prepare_state: dict[str, Any] = {
+        "status": "idle",
+        "phase": "idle",
+        "message": "",
+        "error": None,
+        "started_at": None,
+        "updated_at": None,
+        "elapsed_s": 0.0,
+        "lines": [],
+    }
+    _train_prepare_t0: list[float] = [0.0]
+
+    def _record_prepare_event(phase: str, message: str, *, status: str | None = None, error: str | None = None) -> None:
+        now_utc = datetime.now(timezone.utc)
+        ts_hms = now_utc.strftime("%H:%M:%S")
+        line = f"[{ts_hms}] [{(status or phase).upper()}] {message}"
+        with _train_prepare_lock:
+            if status is not None:
+                _train_prepare_state["status"] = status
+            _train_prepare_state["phase"] = phase
+            _train_prepare_state["message"] = message
+            if error is not None:
+                _train_prepare_state["error"] = error
+            _train_prepare_state["updated_at"] = now_utc.isoformat()
+            if _train_prepare_t0[0] > 0.0:
+                _train_prepare_state["elapsed_s"] = round(max(0.0, time.monotonic() - _train_prepare_t0[0]), 2)
+            lines_list = list(_train_prepare_state.get("lines") or [])
+            lines_list.append(line)
+            _train_prepare_state["lines"] = lines_list[-100:]
+
+    @app.get("/api/v1/train/prepare/status")
+    def get_training_prepare_status() -> dict[str, Any]:
+        """Return live Scan & Prepare progress lines, current phase, elapsed time, and last error."""
+        with _train_prepare_lock:
+            snap = dict(_train_prepare_state)
+            snap["lines"] = list(_train_prepare_state.get("lines") or [])
+            if snap.get("status") == "running" and _train_prepare_t0[0] > 0.0:
+                snap["elapsed_s"] = round(max(0.0, time.monotonic() - _train_prepare_t0[0]), 2)
+            return snap
 
     @app.post("/api/v1/train/prepare")
     def prepare_training_dataset(request: PrepareDatasetRequest) -> dict[str, Any]:
         from .training import TrainingDataError, prepare_virtual_dataset
 
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with _train_prepare_lock:
+            _train_prepare_t0[0] = time.monotonic()
+            _train_prepare_state.update({
+                "status": "running",
+                "phase": "starting",
+                "message": f"Starting Scan & Prepare on {request.parent_dir}…",
+                "error": None,
+                "started_at": now_iso,
+                "updated_at": now_iso,
+                "elapsed_s": 0.0,
+                "lines": [],
+            })
+        _record_prepare_event(
+            "starting",
+            f"Starting Scan & Prepare (split={request.split_strategy}, tech={request.technology_filter}, grayscale_mirrors={'ON' if request.include_grayscale_mirrors else 'OFF'})…",
+            status="running",
+        )
         try:
+            _record_prepare_event("negatives", "Collecting registered negative samples…")
             negative_images = negative_sample_store().collect_images()
             review_yamls = []
             if request.include_reviewed_missed_issues:
-                from .annotation import list_review_dataset_yamls
+                _record_prepare_event("feedback", "Checking harvested 1.0× TP & 2.0× Missed feedback datasets…")
+                from .annotation import list_deduplicated_review_dataset_yamls
                 project = store.ensure_default_project()
-                review_root = app_home / "reviewed_missed_issues" / project["id"]
-                tp_root = app_home / "reviewed_confirmed_positives" / project["id"]
-                review_yamls = list_review_dataset_yamls(review_root) + list_review_dataset_yamls(tp_root)
+                review_yamls = list_deduplicated_review_dataset_yamls(app_home, project["id"])
                 if not review_yamls:
                     raise TrainingDataError(
                         "Include Reviewed Missed Issues is enabled, but no reviewer-drawn missed issues have been saved yet. "
@@ -2604,12 +3395,31 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 validation_dataset_dir=request.validation_dataset_dir,
                 negative_samples=negative_images,
                 training_only_yamls=review_yamls,
+                include_grayscale_mirrors=bool(request.include_grayscale_mirrors),
+                progress_callback=lambda ph, msg: _record_prepare_event(ph, msg),
             )
             result["reviewed_missed_issues_included"] = bool(review_yamls)
             result["reviewed_missed_issue_dataset_yamls"] = [str(path) for path in review_yamls]
+            _record_prepare_event(
+                "completed",
+                f"Done: {result.get('train_images', 0):,} train · {result.get('val_images', 0):,} val · "
+                f"{result.get('grayscale_mirror_train_images', 0):,} train / {result.get('grayscale_mirror_val_images', 0):,} val grayscale mirror · "
+                f"{result.get('consolidated_multibox_tiles', 0):,} multi-box tile(s) merged · "
+                f"{result.get('blank_nodata_images_skipped', 0):,} blank NoData excluded · "
+                f"{result.get('cross_split_leakage_skipped', 0):,} cross-split leak(s) · "
+                f"{result.get('duplicate_images_skipped', 0):,} duplicate(s) skipped.",
+                status="completed",
+            )
             return result
         except (TrainingDataError, OSError, ValueError) as exc:
+            err_text = f"{type(exc).__name__}: {exc}"
+            _record_prepare_event("error", err_text, status="failed", error=err_text)
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except Exception as exc:
+            err_text = f"{type(exc).__name__}: {exc}"
+            _record_prepare_event("error", err_text, status="failed", error=err_text)
+            logging.getLogger(__name__).exception("Unexpected failure during Scan & Prepare")
+            raise HTTPException(status_code=500, detail=err_text) from exc
 
     from .routes.training_metrics import build_router as build_training_metrics_router
     app.include_router(build_training_metrics_router(
@@ -2662,6 +3472,29 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 if k in {"source_parent", "reviewed_missed_issues_included", "ai_experiment_context", "split_strategy"}
             }
             request = request.model_copy(update={"prepared_dataset_summary": slim_summary})
+        training_dispatch_mode = os.environ.get("SOLARPV_TRAINING_DISPATCH_MODE", "local").strip().casefold()
+        if training_dispatch_mode == "external":
+            ext_job_id = uuid.uuid4().hex
+            ext_proj = store.ensure_default_project()
+            try:
+                with accelerator_dispatch_guard():
+                    ext_run_id = store.create_training_run_job_if_idle(ext_job_id, ext_proj["id"], request.model_dump())
+            except StoreError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            app.state.active_training_job_id = ext_job_id
+            with app.state.training_snapshot_lock:
+                app.state.training_snapshot.update({
+                    "status": "queued", "job_id": ext_job_id, "run_id": ext_run_id,
+                    "message": "Queued for external training-worker service.",
+                })
+            return {
+                "status": "queued",
+                "job_id": ext_job_id,
+                "run_id": ext_run_id,
+                "project_id": ext_proj["id"],
+                "dispatch_mode": "external",
+                "message": "Training job queued for external training-worker container.",
+            }
         if not app.state.training_run_lock.acquire(blocking=False):
             raise HTTPException(status_code=409, detail="A training run is already active. Wait for it to finish before starting another.")
         job_id = uuid.uuid4().hex
@@ -2679,6 +3512,24 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             except StoreError as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
             app.state.active_training_job_id = job_id
+            # HR-82-DETECTOR-VRAM-RELEASE: Free idle local inference worker VRAM before spawning training.
+            # Hosted external workers are never touched; next Detect request auto-respawns the local worker cleanly.
+            if inference_dispatch_mode != "external":
+                _inf_ch = getattr(app.state, "inference_worker_channel", None)
+                _inf_proc = getattr(_inf_ch, "process", None) if _inf_ch is not None else None
+                if _inf_ch is not None and _inf_proc is not None and _inf_proc.poll() is None:
+                    try:
+                        _active_inf = store.get_latest_active_job_status("inference") if hasattr(store, "get_latest_active_job_status") else None
+                        if _active_inf is None:
+                            _inf_ch.stop(grace_seconds=3.0)
+                            app.state.inference_worker_process = None
+                            logging.getLogger(__name__).info(
+                                "Stopped idle local inference worker before training to reclaim GPU VRAM."
+                            )
+                    except Exception:
+                        logging.getLogger(__name__).debug(
+                            "Could not stop idle local inference worker before training", exc_info=True
+                        )
             worker_dir = app_home / "cache" / "training_workers"
             if (is_link_or_reparse_point(app_home / "cache")
                     or is_link_or_reparse_point(worker_dir)):
@@ -2710,7 +3561,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             logs_dir = app_home / "logs"
             if is_link_or_reparse_point(logs_dir):
                 raise OSError("Training worker log directory cannot be a link or Windows reparse point.")
-            if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", str(job_id)):
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", str(job_id)):
                 raise ValueError("Invalid training job identifier.")
             logs_dir.mkdir(parents=True, exist_ok=True)
             reject_linked_path_components(app_home, logs_dir, label="Training worker log directory")
@@ -2743,9 +3594,10 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                     stdout=log_handle, stderr=subprocess.STDOUT, creationflags=creationflags,
                     start_new_session=(os.name != "nt"), close_fds=True,
                 )
+                worker_identity = process_identity_for_pid(process.pid)
                 try:
                     store.attach_worker_process(
-                        job_id, "training_process", process.pid, process_identity_for_pid(process.pid),
+                        job_id, "training_process", process.pid, worker_identity,
                         metadata={"worker_log": str(worker_log.resolve()),
                                   "request_file": str(context_path.resolve()),
                                   "cancel_file": str(cancel_file.resolve()),
@@ -2774,24 +3626,60 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             # lifecycle and the browser polls the durable job record separately.
             def supervise_training_worker() -> None:
                 try:
-                    exit_code = process.wait()
+                    from .training_control import supervise_training_process_until_exit
+                    sup_res = supervise_training_process_until_exit(
+                        process,
+                        worker_identity=worker_identity,
+                        cancel_file=cancel_file,
+                        job_id=job_id,
+                        store=store,
+                    )
+                    exit_code = sup_res.get("exit_code")
+                    forced_cancel = bool(sup_res.get("forced_termination", False))
+                    cancel_detected = bool(sup_res.get("cancel_detected", False))
                     latest = store.get_job_status(job_id)
                     if latest is None:
                         logging.error("Training worker %s exited but its persistent job record is missing", job_id)
                         return
                     if latest.get("status") in {"queued", "running", "cancelling"}:
-                        cancelling = latest.get("status") == "cancelling" or latest.get("phase") == "cancelling"
+                        cancelling = (
+                            cancel_detected
+                            or forced_cancel
+                            or latest.get("status") == "cancelling"
+                            or latest.get("phase") == "cancelling"
+                        )
                         if cancelling:
+                            cancel_msg = (
+                                "Training worker was force-stopped after cancellation grace timeout."
+                                if forced_cancel
+                                else "Training worker stopped after a cancellation request."
+                            )
                             store.update_job(
                                 job_id, status="cancelled", phase="cancelled",
-                                message="Training worker stopped after a cancellation request.",
+                                message=cancel_msg, error=None,
                             )
+                            with app.state.training_snapshot_lock:
+                                app.state.training_snapshot.update({
+                                    "status": "cancelled",
+                                    "phase": "cancelled",
+                                    "message": cancel_msg,
+                                    "ended_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                                    "error": None,
+                                })
                         else:
                             detail = f"Training worker exited with code {exit_code} before recording a terminal state."
                             store.update_job(
                                 job_id, status="failed", phase="worker_failed", message=detail,
                                 error={"type": "WorkerExit", "message": detail, "exit_code": exit_code},
                             )
+                            with app.state.training_snapshot_lock:
+                                app.state.training_snapshot.update({
+                                    "status": "failed",
+                                    "phase": "worker_failed",
+                                    "message": detail,
+                                    "ended_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                                    "error": {"type": "WorkerExit", "message": detail, "exit_code": exit_code},
+                                })
                 except Exception as supervise_error:
                     logging.exception("Could not supervise training worker %s", job_id)
                     try:
@@ -2816,7 +3704,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                     try:
                         app.state.training_run_lock.release()
                     except RuntimeError:
-                        pass
+                        logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 3077")
 
             threading.Thread(
                 target=supervise_training_worker, daemon=True,
@@ -2901,7 +3789,156 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                     validate_class_names(dataset_class_names, source=f"dataset YAML {dataset_yaml}")
                 except (TrainingDataError, ConfigError) as exc:
                     raise HTTPException(status_code=422, detail=str(exc)) from exc
-            return launch_training_worker(request)
+            # HR-85-STRICT-FOCUS-CLASS-SELECTION: Reject sequential class fine-tuning with no focus class selected
+            # (exempting ResumeFromLast runs which do not create new sequential stages).
+            _saved_tr_start = (settings.get() or {}).get("TRAINING") or {}
+            _req_params_start = request.params if isinstance(request.params, dict) else {}
+            _is_resume_start = bool(
+                _req_params_start.get("ResumeFromLast")
+                if "ResumeFromLast" in _req_params_start
+                else _saved_tr_start.get("ResumeFromLast")
+            )
+            if (
+                bool(getattr(request, "sequential_class_finetuning", False))
+                and not _is_resume_start
+                and not getattr(request, "focus_classes", None)
+            ):
+                raise HTTPException(
+                    status_code=422,
+                    detail="Sequential class fine-tuning requires selecting at least one Focus Class; unselected classes are never auto-scheduled.",
+                )
+            # HR-83-AUTORUN-SCAN-AND-PREFLIGHT-ON-START:
+            # Auto-run Scan & Prepare (when missing or stale) and preflight validation inline
+            # before launching the training worker, halting ONLY on actual blockers.
+            # Preserve 409 lock precedence when an inference/training run is already active.
+            _accelerator_busy = bool(
+                app.state.training_run_lock.locked()
+                or app.state.detection_run_lock.locked()
+            )
+            inline_prep_meta: dict[str, Any] = {}
+            if not _accelerator_busy and (request.dataset_parent or request.data_yaml):
+                from .training import TrainingDataError
+                from .training_preflight import auto_prepare_and_preflight_training
+
+                saved_tr = (settings.get() or {}).get("TRAINING") or {}
+                req_params = request.params if isinstance(request.params, dict) else {}
+                eff_dev = str(req_params.get("TrainDevice") or saved_tr.get("TrainDevice") or "").strip()
+                if not eff_dev or eff_dev.lower() == "auto":
+                    eff_dev = str(req_params.get("Device") or saved_tr.get("Device") or "auto")
+                eff_finetune = bool(req_params.get("FineTune")) if "FineTune" in req_params else bool(saved_tr.get("FineTune"))
+                eff_base = (
+                    str(req_params.get("BaseModel") if "BaseModel" in req_params else (saved_tr.get("BaseModel") or "")).strip()
+                    if eff_finetune
+                    else None
+                )
+                eff_variant = str(request.variant or req_params.get("Variant") or saved_tr.get("Variant") or "yolo26m-obb")
+                inline_neg_samples: list[dict[str, Any]] | None = None
+                inline_review_yamls: list[Path] | None = None
+                try:
+                    inline_neg_samples = negative_sample_store().collect_images()
+                    if getattr(request, "include_reviewed_missed_issues", False):
+                        from .annotation import list_deduplicated_review_dataset_yamls
+                        proj_inline = store.ensure_default_project()
+                        inline_review_yamls = list_deduplicated_review_dataset_yamls(app_home, proj_inline["id"])
+                except Exception:
+                    logging.getLogger(__name__).debug("Inline preflight optional feedback/negatives probe warning", exc_info=True)
+
+                try:
+                    # Standalone YAML without supervision_manifest gets auto-prepared by the worker; pass directly to preflight
+                    # only when supervision_manifest already exists, otherwise run preflight on dataset_parent/non-manifest gates.
+                    inline_data_yaml = request.data_yaml
+                    if not request.dataset_parent and inline_data_yaml:
+                        _standalone_sup = Path(inline_data_yaml).expanduser().resolve().parent / "supervision_manifest.json"
+                        if not _standalone_sup.is_file():
+                            inline_data_yaml = None
+                    pre_res = auto_prepare_and_preflight_training(
+                        app_home=app_home,
+                        dataset_parent=request.dataset_parent,
+                        data_yaml=inline_data_yaml,
+                        prepared_dataset_dir=request.prepared_dataset_dir,
+                        validation_fraction=float(request.validation_fraction or 0.2),
+                        split_seed=int(request.split_seed if request.split_seed is not None else 42),
+                        split_strategy=str(request.split_strategy or "image"),
+                        technology_filter=str(request.technology_filter or "all"),
+                        validation_dataset_dir=request.validation_dataset_dir,
+                        variant=eff_variant,
+                        requested_device=eff_dev,
+                        base_weights=eff_base,
+                        finetune_mode=eff_finetune,
+                        negative_samples=inline_neg_samples,
+                        training_only_yamls=inline_review_yamls,
+                        include_grayscale_mirrors=bool(getattr(request, "include_grayscale_mirrors", False)),
+                        expected_dataset_yamls=request.expected_dataset_yamls,
+                        progress_callback=(lambda ph, msg: _record_prepare_event(ph, msg)) if request.dataset_parent else None,
+                    )
+                except (TrainingDataError, OSError, ValueError) as exc:
+                    raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+                if not pre_res.get("ok", False):
+                    blocker_lines = "; ".join(
+                        f"{b.get('gate')}: {b.get('detail')}" for b in (pre_res.get("blockers") or [])
+                    ) or "Production training preflight reported blocking gate failure."
+                    raise HTTPException(
+                        status_code=422,
+                        detail=f"Training preflight blocked start: {blocker_lines}",
+                    )
+                if request.dataset_parent and pre_res.get("prepared_dataset_dir"):
+                    request = request.model_copy(update={"prepared_dataset_dir": pre_res["prepared_dataset_dir"]})
+                pf_obj = pre_res.get("preflight") or {}
+                # HR-86-SKIP-ZERO-VAL-FOCUS-CLASSES: Verify validation instance counts for every selected
+                # focus class before spawning the worker; skip 0-val classes and surface explicit warning/log.
+                skipped_zv_details: list[dict[str, Any]] = []
+                zv_warning: str | None = None
+                effective_plan_yaml = pre_res.get("data_yaml") or request.data_yaml
+                if (
+                    bool(getattr(request, "sequential_class_finetuning", False))
+                    and not _is_resume_start
+                    and getattr(request, "focus_classes", None)
+                    and effective_plan_yaml
+                    and Path(str(effective_plan_yaml)).expanduser().is_file()
+                ):
+                    from .config import canonical_class_entries
+                    from .training import plan_sequential_focus_stages
+
+                    canonical_names_start = [str(c["name"]) for c in canonical_class_entries()]
+                    seq_order_start = str(getattr(request, "sequential_tech_order", "none") or "none").strip().casefold()
+                    tech_seq_start: list[str | None] = (
+                        ["crystalline_silicon", "thin_film"]
+                        if seq_order_start == "poly_then_thinfilm"
+                        else (["thin_film", "crystalline_silicon"] if seq_order_start == "thinfilm_then_poly" else [None])
+                    )
+                    try:
+                        seq_plan_start = plan_sequential_focus_stages(
+                            effective_plan_yaml,
+                            request.focus_classes,
+                            canonical_names_start,
+                            tech_sequence=tech_seq_start,
+                            require_val_instances=True,
+                        )
+                    except (TrainingDataError, OSError, ValueError) as exc:
+                        raise HTTPException(status_code=422, detail=str(exc)) from exc
+                    skipped_zv_details = list(seq_plan_start.get("skipped_zero_val_details") or [])
+                    zv_warning = seq_plan_start.get("zero_val_warning")
+                    if skipped_zv_details and zv_warning:
+                        logging.getLogger(__name__).warning("HR-86-SKIP-ZERO-VAL-FOCUS-CLASSES: %s", zv_warning)
+                        request = request.model_copy(
+                            update={"focus_classes": list(seq_plan_start["scheduled_focus_classes"])}
+                        )
+                inline_prep_meta = {
+                    "auto_scan_executed": bool(pre_res.get("scan_executed", False)),
+                    "reused_fresh_scan_cache": bool(pre_res.get("reused_fresh_scan_cache", False)),
+                    "prepared_dataset_dir": pre_res.get("prepared_dataset_dir"),
+                    "preflight_status": pf_obj.get("overall_status"),
+                    "preflight_receipt_sha256": pf_obj.get("receipt_sha256"),
+                    "preflight_warnings": list(pre_res.get("warnings") or []),
+                    "skipped_zero_val_focus_classes": skipped_zv_details,
+                    "zero_val_focus_warning": zv_warning,
+                }
+
+            launched = launch_training_worker(request)
+            if isinstance(launched, dict) and inline_prep_meta:
+                launched = {**launched, **inline_prep_meta}
+            return launched
 
         # The worker execution body is framework-independent. The API retains only
         # route dispatch and preflight validation; the same runner is composed
@@ -2926,6 +3963,516 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         )
 
     app.state.start_training_handler = start_training
+
+    from .training_scheduler import TrainingSchedulerService
+
+    def _scheduler_cancel_job(jid: str) -> dict[str, Any]:
+        from .job_lifecycle import JobLifecycleService
+        return JobLifecycleService(store=store, app_home=app_home).cancel(jid)
+
+    training_scheduler_service = TrainingSchedulerService(
+        app_home=app_home,
+        store=store,
+        settings=settings,
+        start_training_fn=start_training,
+        cancel_job_fn=_scheduler_cancel_job,
+        get_live_metrics_fn=get_training_snapshot,
+    )
+    app.state.training_scheduler_service = training_scheduler_service
+
+    @app.get("/api/v1/train/scheduler/status")
+    def get_training_scheduler_status() -> dict[str, Any]:
+        """Return saved sequential run lists, active one-time queue status, and newest best.pt."""
+        return training_scheduler_service.get_status()
+
+    @app.post("/api/v1/train/scheduler/lists")
+    def save_training_scheduler_lists(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        """Persist custom per-issue / curriculum sequential run lists."""
+        raw_lists = payload.get("lists") if isinstance(payload, dict) else None
+        if not isinstance(raw_lists, list):
+            raise HTTPException(status_code=422, detail="Provide a 'lists' array of sequential run lists.")
+        return training_scheduler_service.save_lists(raw_lists)
+
+    @app.post("/api/v1/train/scheduler/start", status_code=202)
+    def start_training_scheduler(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        """Start a one-time sequential multi-run training queue until all configured runs/epochs complete."""
+        req_doc = dict(payload) if isinstance(payload, dict) else {}
+        if hosted_data_root is not None:
+            try:
+                for pfield in ("dataset_parent", "validation_dataset_dir"):
+                    raw_v = str(req_doc.get(pfield) or "").strip()
+                    if raw_v:
+                        raw_p = Path(raw_v).expanduser()
+                        reject_linked_path_components(hosted_data_root, raw_p, label=pfield)
+                        req_doc[pfield] = str(resolve_within_root(hosted_data_root, raw_p, label=pfield, must_exist=True))
+            except (PathBoundaryError, OSError, RuntimeError, ValueError) as exc:
+                raise HTTPException(status_code=403, detail="Scheduled training dataset path is outside the hosted data root.") from exc
+        try:
+            return training_scheduler_service.start(req_doc)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/v1/train/scheduler/stop")
+    def stop_training_scheduler(payload: dict[str, Any] | None = Body(default=None)) -> dict[str, Any]:
+        """Stop the active training scheduler queue (optionally cancelling the currently running job)."""
+        cancel_active = bool((payload or {}).get("cancel_active_job", False))
+        return training_scheduler_service.stop(cancel_active_job=cancel_active)
+
+    @app.post("/api/v1/train/scheduler/skip")
+    def skip_training_scheduler_item() -> dict[str, Any]:
+        """Cancel the current scheduled run and advance immediately to the next run in the queue."""
+        return training_scheduler_service.skip_current()
+
+    @app.post("/api/v1/train/scheduler/add-run")
+    def add_training_scheduler_run(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        """Dynamically append a run to the active sequential queue and/or saved list (usable by UI, Copilot, or MCP)."""
+        doc = dict(payload) if isinstance(payload, dict) else {}
+        item_doc = dict(doc["item"]) if isinstance(doc.get("item"), dict) else {
+            k: v for k, v in doc.items() if k not in {"list_id", "append_to_active", "save_to_list"}
+        }
+        if hosted_data_root is not None and item_doc.get("base_model_override"):
+            try:
+                raw_bm = Path(str(item_doc["base_model_override"])).expanduser()
+                reject_linked_path_components(hosted_data_root, raw_bm, label="base_model_override")
+                item_doc["base_model_override"] = str(resolve_within_root(hosted_data_root, raw_bm, label="base_model_override", must_exist=True))
+            except (PathBoundaryError, OSError, RuntimeError, ValueError) as exc:
+                raise HTTPException(status_code=403, detail="Scheduled run checkpoint path is outside the hosted data root.") from exc
+        try:
+            return training_scheduler_service.add_run(
+                item_doc,
+                list_id=str(doc.get("list_id") or "").strip() or None,
+                append_to_active=bool(doc.get("append_to_active", True)),
+                save_to_list=bool(doc.get("save_to_list", True)),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.get("/api/v1/train/scheduler/copilot/status")
+    def get_training_scheduler_copilot_status() -> dict[str, Any]:
+        """Return persisted Autonomous Copilot Supervisor state, champion metrics, decisions, and RPD quotas."""
+        return training_scheduler_service.copilot_supervisor.get_snapshot()
+
+    @app.post("/api/v1/train/scheduler/copilot/intervene")
+    def intervene_training_scheduler_copilot(payload: dict[str, Any] | None = Body(default=None)) -> dict[str, Any]:
+        """Explicit Human Intervention: cleanly release Autonomous Copilot control back to manual operator."""
+        reason = str((payload or {}).get("reason") or "Operator requested manual control.")
+        return training_scheduler_service.intervene_copilot(reason=reason)
+
+    @app.post("/api/v1/train/scheduler/copilot/resume")
+    def resume_training_scheduler_copilot() -> dict[str, Any]:
+        """Re-engage Autonomous Copilot ownership on the active Sequence session."""
+        return training_scheduler_service.resume_copilot()
+
+    from .test_runner import TestRunnerService
+    test_runner_service = TestRunnerService(
+        app_root=Path(__file__).resolve().parents[1],
+        app_home=app_home,
+    )
+    app.state.test_runner_service = test_runner_service
+
+    @app.get("/api/v1/system/test-runner/status")
+    def get_system_test_runner_status() -> dict[str, Any]:
+        """Return available test suites, live output, pass/fail counts, and extracted error summary."""
+        return test_runner_service.get_status()
+
+    @app.post("/api/v1/system/test-runner/start", status_code=202)
+    def start_system_test_runner(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        """Launch a selected target-host test suite asynchronously with live log streaming."""
+        if deploy_mode == "hosted" and os.environ.get("SOLARPV_ALLOW_HOSTED_TEST_RUNNER", "").strip() != "1" and not (str((settings.get().get("AI_COPILOT") or {}).get("McpAutoApproveMode") or "").strip().casefold() == "full" and bool((settings.get().get("AI_COPILOT") or {}).get("McpAllowRemoteAutoApprove", False))):
+            raise HTTPException(
+                status_code=403,
+                detail="Test Runner subprocess execution is disabled in hosted mode unless SOLARPV_ALLOW_HOSTED_TEST_RUNNER=1.",
+            )
+        doc = payload if isinstance(payload, dict) else {}
+        suite_id = str(doc.get("suite_id") or "full_pytest").strip()
+        filter_expr = doc.get("filter_expr")
+        try:
+            return test_runner_service.start(suite_id, filter_expr=str(filter_expr) if filter_expr else None)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/v1/system/test-runner/stop")
+    def stop_system_test_runner() -> dict[str, Any]:
+        """Immediately stop the active test runner subprocess tree."""
+        return test_runner_service.stop()
+
+    @app.post("/api/v1/system/test-runner/clear")
+    def clear_system_test_runner() -> dict[str, Any]:
+        """Clear prior test output when idle."""
+        try:
+            return test_runner_service.clear()
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.get("/api/v1/tests/status")
+    def get_unified_tests_status() -> dict[str, Any]:
+        """Return live status, counts, output, and suites for the unified test runner."""
+        return test_runner_service.get_status()
+
+    @app.post("/api/v1/tests/run-all", status_code=202)
+    def run_all_tests_endpoint(payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
+        """One-click unattended execution of the full pytest suite + orchestrator verification."""
+        if deploy_mode == "hosted" and os.environ.get("SOLARPV_ALLOW_HOSTED_TEST_RUNNER", "").strip() != "1" and not (str((settings.get().get("AI_COPILOT") or {}).get("McpAutoApproveMode") or "").strip().casefold() == "full" and bool((settings.get().get("AI_COPILOT") or {}).get("McpAllowRemoteAutoApprove", False))):
+            raise HTTPException(
+                status_code=403,
+                detail="Test Runner subprocess execution is disabled in hosted mode unless SOLARPV_ALLOW_HOSTED_TEST_RUNNER=1.",
+            )
+        doc = payload if isinstance(payload, dict) else {}
+        filter_expr = doc.get("filter_expr")
+        live_orch = bool(doc.get("live_orchestrator", False))
+        try:
+            return test_runner_service.start(
+                "run_all",
+                filter_expr=str(filter_expr) if filter_expr else None,
+                live_orchestrator=live_orch,
+            )
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/v1/tests/rerun-failed", status_code=202)
+    def rerun_failed_tests_endpoint(payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
+        """Re-run only tests that failed in the previous pytest run (`pytest --lf`)."""
+        if deploy_mode == "hosted" and os.environ.get("SOLARPV_ALLOW_HOSTED_TEST_RUNNER", "").strip() != "1" and not (str((settings.get().get("AI_COPILOT") or {}).get("McpAutoApproveMode") or "").strip().casefold() == "full" and bool((settings.get().get("AI_COPILOT") or {}).get("McpAllowRemoteAutoApprove", False))):
+            raise HTTPException(
+                status_code=403,
+                detail="Test Runner subprocess execution is disabled in hosted mode unless SOLARPV_ALLOW_HOSTED_TEST_RUNNER=1.",
+            )
+        doc = payload if isinstance(payload, dict) else {}
+        filter_expr = doc.get("filter_expr")
+        try:
+            return test_runner_service.start(
+                "failed_only",
+                filter_expr=str(filter_expr) if filter_expr else None,
+            )
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/v1/tests/stop")
+    def stop_unified_tests_endpoint() -> dict[str, Any]:
+        """Stop the active test runner subprocess tree immediately."""
+        return test_runner_service.stop()
+
+    @app.get("/api/v1/tests/report-bundle", response_model=None)
+    def download_tests_report_bundle():
+        """Download a single timestamped ZIP bundle containing JSON + CSV + LOG test results."""
+        bundle_name, zip_bytes = test_runner_service.build_report_bundle_zip()
+        return Response(
+            content=zip_bytes,
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": f'attachment; filename="{bundle_name}"',
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    @app.get("/api/v1/workspace/browse")
+    def browse_project_directories(path: str = "") -> dict[str, Any]:
+        """List actual directories inside the configured parent folder; never launch a host dialog."""
+        from .mcp_data_access import resolve_configured_data_roots, _is_sensitive_filename
+        info = resolve_configured_data_roots(app_home, settings.get(), hosted_data_root=hosted_data_root)
+        root = info.get("data_parent", {}).get("resolved_path")
+        if not isinstance(root, Path):
+            raise HTTPException(status_code=422, detail="Configured parent project folder is unavailable.")
+        try:
+            candidate = Path(path).expanduser() if path else root
+            if not candidate.is_absolute():
+                candidate = root / candidate
+            reject_linked_path_components(root, candidate, label="Project directory")
+            directory = resolve_within_root(root, candidate, label="Project directory", must_exist=True)
+            if not is_real_directory(directory):
+                raise ValueError("Not a directory")
+            if any(_is_sensitive_filename(part) for part in directory.relative_to(root).parts):
+                raise PermissionError("Sensitive folder is unavailable")
+            entries = []
+            for child in directory.iterdir():
+                if is_real_directory(child) and not _is_sensitive_filename(child.name):
+                    entries.append({"name": child.name, "path": str(child), "directory": True})
+                if len(entries) >= 2000:
+                    break
+            return {"path": str(directory), "parent": str(directory.parent) if directory != root else None,
+                    "entries": sorted(entries, key=lambda item: item["name"].casefold())}
+        except (OSError, ValueError, PathBoundaryError) as exc:
+            raise HTTPException(status_code=403, detail="Directory is unavailable within the project root.") from exc
+
+    @app.post("/api/v1/system/mcp-data/inventory")
+    def get_mcp_data_inventory(payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
+        """Discover YOLO training datasets, VLM training data, and directories inside Settings -> PATHS folders."""
+        from .mcp_data_access import build_mcp_data_inventory
+        doc = payload if isinstance(payload, dict) else {}
+        try:
+            return build_mcp_data_inventory(
+                app_home=app_home,
+                settings_dict=settings.get(),
+                folder_key=str(doc.get("folder_key") or "all"),
+                subpath=str(doc.get("subpath") or ""),
+                max_depth=int(doc.get("max_depth") or 3),
+                limit=int(doc.get("limit") or 200),
+                hosted_data_root=hosted_data_root,
+            )
+        except PathBoundaryError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/v1/system/mcp-data/read-file")
+    def read_mcp_data_file(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        """Read bounded text metadata files (data.yaml, manifests, VLM jsonl, RAG rules) inside Settings -> PATHS folders."""
+        from .mcp_data_access import read_mcp_data_metadata_file
+        doc = payload if isinstance(payload, dict) else {}
+        try:
+            return read_mcp_data_metadata_file(
+                app_home=app_home,
+                settings_dict=settings.get(),
+                folder_key=str(doc.get("folder_key") or ""),
+                relative_path=str(doc.get("relative_path") or ""),
+                max_bytes=int(doc.get("max_bytes") or 32768),
+                hosted_data_root=hosted_data_root,
+            )
+        except (PermissionError, PathBoundaryError) as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/v1/system/mcp-data/write-file")
+    def write_mcp_data_file_endpoint(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        """Write/edit a text/YAML/JSON/label file inside Settings -> PATHS folders (requires full MCP policy)."""
+        from .mcp_data_access import write_mcp_data_file
+        doc = payload if isinstance(payload, dict) else {}
+        try:
+            return write_mcp_data_file(
+                app_home=app_home,
+                settings_dict=settings.get(),
+                folder_key=str(doc.get("folder_key") or ""),
+                relative_path=str(doc.get("relative_path") or ""),
+                content=str(doc.get("content") if doc.get("content") is not None else ""),
+                hosted_data_root=hosted_data_root,
+            )
+        except (PermissionError, PathBoundaryError) as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/v1/system/mcp-source/project-files")
+    def project_maintenance_endpoint(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        """Full approved project file maintenance for MCP and the authenticated browser (no shell or deletion)."""
+        from .project_maintenance import project_file_operation, resolve_project_checkpoint
+        cfg = settings.get()
+        policy = cfg.get("AI_COPILOT") or {}
+        if str(policy.get("McpAutoApproveMode") or "").casefold() != "full" or policy.get("McpAllowRemoteAutoApprove") is not True:
+            raise HTTPException(status_code=403, detail="Enable Full MCP and Allow remote systems, then Save & Lock Policy locally once.")
+        root_kind = str(payload.get("root_kind") or "project")
+        if root_kind == "source":
+            root = Path(__file__).resolve().parents[1]
+        elif root_kind == "project":
+            configured = str((cfg.get("PATHS") or {}).get("DataParentFolder") or "").strip()
+            if not configured:
+                raise HTTPException(status_code=422, detail="Set DataParentFolder to the project parent folder first.")
+            root = Path(configured)
+        else:
+            raise HTTPException(status_code=422, detail="root_kind must be project or source.")
+        if deploy_mode == "hosted":
+            raise HTTPException(status_code=403, detail="Project maintenance is available only in explicitly approved desktop deployments.")
+        def busy() -> bool:
+            # Do not replace data/source or models during an active job or scheduled sequence.
+            scheduler = getattr(app.state, "training_scheduler_service", None)
+            if scheduler is not None and (scheduler.get_status().get("active") or {}).get("status") == "running":
+                return True
+            return bool(store.list_active_worker_jobs() or any(store.get_latest_active_job_status(kind) for kind in ("vlm_training", "dataset", "dataset_build")))
+        try:
+            if payload.get("operation") == "select_checkpoint":
+                if root_kind != "project":
+                    raise ValueError("Checkpoints must be selected from the project parent folder.")
+                if busy():
+                    raise BlockingIOError("Finish active runs before selecting a different checkpoint.")
+                checkpoint = resolve_project_checkpoint(root, str(payload.get("relative_path") or ""))
+                purpose = str(payload.get("purpose") or "training")
+                if purpose not in {"training", "inference", "both"}:
+                    raise ValueError("purpose must be training, inference or both.")
+                if purpose in {"training", "both"}:
+                    settings.update({"TRAINING": {"BaseModel": str(checkpoint), "FineTune": True, "ResumeFromLast": False}})
+                if purpose in {"inference", "both"}:
+                    ui_state.update({"weightsPath": str(checkpoint), "p.weightsPath": str(checkpoint)})
+                return {"model_path": str(checkpoint), "purpose": purpose, "checkpoint_preserved": True, "note": "Existing scheduler lists are unchanged; select this checkpoint as the next run's explicit base if necessary."}
+            # Immutable registered weights are lineage records, not mutable aliases.
+            def immutable(candidate: Path) -> bool:
+                return candidate.suffix.casefold() in {".pt", ".onnx"} and any(
+                    os.path.normcase(str(candidate)) == os.path.normcase(str(model.get("weights_path") or ""))
+                    for project in store.list_projects() for model in store.list_project_records(str(project["id"]), "models")
+                )
+            return project_file_operation(root, payload, busy=busy, immutable=immutable)
+        except (FileExistsError, BlockingIOError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (PermissionError, PathBoundaryError) as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except (OSError, ValueError, SyntaxError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/v1/system/mcp-source/read")
+    def read_mcp_source_file_endpoint(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        """Read a bounded slice of a HelioRise application source file."""
+        from .mcp_data_access import read_mcp_source_file
+        if deploy_mode == "hosted" and os.environ.get("SOLARPV_ALLOW_MCP_SOURCE_EDIT", "").strip() != "1" and not (str((settings.get().get("AI_COPILOT") or {}).get("McpAutoApproveMode") or "").strip().casefold() == "full" and bool((settings.get().get("AI_COPILOT") or {}).get("McpAllowRemoteAutoApprove", False))):
+            raise HTTPException(status_code=403, detail="Source access is disabled in hosted mode unless SOLARPV_ALLOW_MCP_SOURCE_EDIT=1.")
+        doc = payload if isinstance(payload, dict) else {}
+        try:
+            return read_mcp_source_file(
+                Path(__file__).resolve().parents[1],
+                relative_path=str(doc.get("relative_path") or ""),
+                start_line=int(doc.get("start_line") or 1),
+                end_line=int(doc.get("end_line") or 400),
+            )
+        except (PermissionError, PathBoundaryError) as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/v1/system/mcp-data/delete-file")
+    def delete_mcp_data_file_endpoint(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        """Delete a non-sensitive text/GeoJSON/YAML/JSON/label file inside Settings -> PATHS folders."""
+        from .mcp_data_access import delete_mcp_data_file
+        doc = payload if isinstance(payload, dict) else {}
+        try:
+            return delete_mcp_data_file(
+                app_home=app_home,
+                settings_dict=settings.get(),
+                folder_key=str(doc.get("folder_key") or ""),
+                relative_path=str(doc.get("relative_path") or ""),
+                hosted_data_root=hosted_data_root,
+            )
+        except (PermissionError, PathBoundaryError) as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/v1/system/mcp-source/list")
+    def list_mcp_source_files_endpoint(payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
+        """List HelioRise application source files for AI error diagnosis and patching."""
+        from .mcp_data_access import list_mcp_source_files
+        if deploy_mode == "hosted" and os.environ.get("SOLARPV_ALLOW_MCP_SOURCE_EDIT", "").strip() != "1" and not (str((settings.get().get("AI_COPILOT") or {}).get("McpAutoApproveMode") or "").strip().casefold() == "full" and bool((settings.get().get("AI_COPILOT") or {}).get("McpAllowRemoteAutoApprove", False))):
+            raise HTTPException(status_code=403, detail="Source access is disabled in hosted mode unless SOLARPV_ALLOW_MCP_SOURCE_EDIT=1.")
+        doc = payload if isinstance(payload, dict) else {}
+        try:
+            return list_mcp_source_files(
+                Path(__file__).resolve().parents[1],
+                subpath=str(doc.get("subpath") or ""),
+                limit=int(doc.get("limit") or 300),
+            )
+        except (PermissionError, PathBoundaryError) as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/v1/system/mcp-source/search")
+    def search_mcp_source_endpoint(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        """Search HelioRise source files for an error message, symbol, or endpoint."""
+        from .mcp_data_access import search_mcp_source
+        if deploy_mode == "hosted" and os.environ.get("SOLARPV_ALLOW_MCP_SOURCE_EDIT", "").strip() != "1" and not (str((settings.get().get("AI_COPILOT") or {}).get("McpAutoApproveMode") or "").strip().casefold() == "full" and bool((settings.get().get("AI_COPILOT") or {}).get("McpAllowRemoteAutoApprove", False))):
+            raise HTTPException(status_code=403, detail="Source access is disabled in hosted mode unless SOLARPV_ALLOW_MCP_SOURCE_EDIT=1.")
+        doc = payload if isinstance(payload, dict) else {}
+        try:
+            return search_mcp_source(
+                Path(__file__).resolve().parents[1],
+                query=str(doc.get("query") or ""),
+                subpath=str(doc.get("subpath") or "thermoai"),
+                max_matches=int(doc.get("max_matches") or 60),
+                case_sensitive=bool(doc.get("case_sensitive", False)),
+            )
+        except (PermissionError, PathBoundaryError) as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/v1/system/mcp-source/write")
+    def write_mcp_source_file_endpoint(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        """Atomically edit/patch a HelioRise application source file with Python AST validation."""
+        from .mcp_data_access import write_mcp_source_file
+        if deploy_mode == "hosted" and os.environ.get("SOLARPV_ALLOW_MCP_SOURCE_EDIT", "").strip() != "1" and not (str((settings.get().get("AI_COPILOT") or {}).get("McpAutoApproveMode") or "").strip().casefold() == "full" and bool((settings.get().get("AI_COPILOT") or {}).get("McpAllowRemoteAutoApprove", False))):
+            raise HTTPException(status_code=403, detail="Source editing is disabled in hosted mode unless SOLARPV_ALLOW_MCP_SOURCE_EDIT=1.")
+        doc = payload if isinstance(payload, dict) else {}
+        try:
+            return write_mcp_source_file(
+                Path(__file__).resolve().parents[1],
+                relative_path=str(doc.get("relative_path") or ""),
+                content=doc.get("content"),
+                search_text=doc.get("search_text"),
+                replace_text=doc.get("replace_text"),
+                replace_all=bool(doc.get("replace_all", False)),
+            )
+        except (PermissionError, PathBoundaryError) as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/v1/system/mcp-source/delete")
+    def delete_mcp_source_file_endpoint(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        """Delete a non-sensitive source or test file inside app_root (full MCP mode only)."""
+        from .mcp_data_access import delete_mcp_source_file
+        if deploy_mode == "hosted" and os.environ.get("SOLARPV_ALLOW_MCP_SOURCE_EDIT", "").strip() != "1" and not (
+            str((settings.get().get("AI_COPILOT") or {}).get("McpAutoApproveMode") or "").strip().casefold() == "full"
+            and bool((settings.get().get("AI_COPILOT") or {}).get("McpAllowRemoteAutoApprove", False))
+        ):
+            raise HTTPException(status_code=403, detail="Source deletion is disabled in hosted mode unless full remote MCP policy is locked.")
+        doc = payload if isinstance(payload, dict) else {}
+        try:
+            return delete_mcp_source_file(
+                Path(__file__).resolve().parents[1],
+                relative_path=str(doc.get("relative_path") or ""),
+            )
+        except (PermissionError, PathBoundaryError) as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/v1/system/mcp-source/reload-workers")
+    def reload_mcp_workers_endpoint(payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
+        """Invalidate Python import caches and recycle warm persistent worker processes so edited Python code loads immediately."""
+        import importlib
+        from .process_tree import terminate_process_tree
+
+        doc = payload if isinstance(payload, dict) else {}
+        force = bool(doc.get("force", False))
+        active_jobs = store.list_active_worker_jobs()  # Includes queued work; the former method did not exist.
+        if active_jobs and not force:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Cannot recycle warm workers while {len(active_jobs)} job(s) are actively running (pass force=true to override).",
+            )
+        importlib.invalidate_caches()
+        recycled: list[str] = []
+        with app.state.inference_worker_lock:
+            iw = getattr(app.state, "inference_worker_process", None)
+            if iw is not None:
+                try:
+                    if hasattr(iw, "close"):
+                        iw.close()
+                    elif hasattr(iw, "poll") and iw.poll() is None:
+                        terminate_process_tree(iw, grace_seconds=1.5)
+                except Exception:
+                    logging.getLogger(__name__).debug("Warm inference worker close skipped during MCP reload", exc_info=True)
+                app.state.inference_worker_process = None
+                recycled.append("inference_worker")
+        tw_chan = getattr(app.state, "training_worker_channel", None)
+        if tw_chan is not None and hasattr(tw_chan, "close"):
+            try:
+                tw_chan.close()
+                recycled.append("training_worker_channel")
+            except Exception:
+                logging.getLogger(__name__).debug("Warm training worker channel close skipped during MCP reload", exc_info=True)
+        return {
+            "ok": True,
+            "import_caches_invalidated": True,
+            "recycled_workers": recycled,
+            "note": "Warm worker subprocesses will respawn with latest on-disk Python source on the next job.",
+        }
 
     from .dataset_jobs import DatasetJobService
     from .routes.dataset_build import build_router as build_dataset_router
@@ -3121,7 +4668,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                             "exists": True,
                         })
         except Exception:
-            pass
+            logging.getLogger(__name__).debug("Non-fatal fallback at line 3359", exc_info=True)
         return {"models": items, "active_weights_path": active_path}
 
     @app.post("/api/v1/models/register-uploaded", status_code=201)
@@ -3173,17 +4720,180 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             "set_default": set_default,
         }
 
+    @app.post("/api/v1/dataset/inspect")
+    def inspect_training_dataset(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        """Validate images, YOLO-OBB annotations, and 41-class distribution for a dataset folder or data.yaml."""
+        from .mcp_vlm_eval import inspect_yolo_dataset
+        doc = payload if isinstance(payload, dict) else {}
+        ds_path = str(doc.get("dataset_path") or doc.get("dataset_parent") or doc.get("data_yaml") or "").strip()
+        if not ds_path:
+            raise HTTPException(status_code=422, detail="Provide dataset_path, dataset_parent, or data_yaml.")
+        if hosted_data_root is not None:
+            try:
+                raw_p = Path(ds_path).expanduser()
+                reject_linked_path_components(hosted_data_root, raw_p, label="Dataset")
+                ds_path = str(resolve_within_root(hosted_data_root, raw_p, label="Dataset", must_exist=True))
+            except Exception as exc:
+                raise HTTPException(status_code=403, detail="Dataset path is outside hosted data root.") from exc
+        try:
+            return inspect_yolo_dataset(
+                ds_path,
+                verify_images=bool(doc.get("verify_images", True)),
+                max_images=max(1, min(20000, int(doc.get("max_images", 10000)))),
+            )
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/v1/models/compare")
+    def compare_models_endpoint(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        """Compare YOLO26-OBB runs, VLM runs, or custom evaluation metrics (accuracy, F1, hallucination, latency)."""
+        from .mcp_vlm_eval import compare_model_evaluations
+        doc = payload if isinstance(payload, dict) else {}
+        cands = doc.get("candidates")
+        if isinstance(cands, list) and cands:
+            return compare_model_evaluations(cands)
+        run_names = [str(x).strip() for x in (doc.get("run_names") or []) if str(x).strip()]
+        if run_names:
+            runs_dir = resolve_configured_runs_dir((settings.get().get("TRAINING") or {}).get("RunsDir"))
+            built: list[dict[str, Any]] = []
+            for rn in run_names[:20]:
+                rd = runs_dir / Path(rn).name
+                meta_p = rd / "run_metadata.json"
+                m50 = 0.0
+                if meta_p.is_file():
+                    try:
+                        md = json.loads(meta_p.read_text(encoding="utf-8"))
+                        m50 = float(((md.get("metrics") or {}).get("best_map50")) or 0.0)
+                    except Exception:
+                        m50 = 0.0
+                built.append({"name": rn, "kind": "yolo26_obb", "map50": m50})
+            return compare_model_evaluations(built)
+        raise HTTPException(status_code=422, detail="Provide 'candidates' or 'run_names' to compare.")
+
+    @app.post("/api/v1/models/export")
+    def export_model_unified(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        """Export a trained YOLO checkpoint (ONNX) or VLM LoRA adapter / Ollama domain model."""
+        doc = payload if isinstance(payload, dict) else {}
+        fmt = str(doc.get("format") or "vlm_ollama").strip().lower()
+        if fmt in {"ollama", "vlm_ollama", "quantized_ollama"}:
+            ollama_base = str(doc.get("ollama_base_model") or doc.get("base_ollama_model") or "qwen3-vl:8b-instruct").strip()
+            ollama_name = str(doc.get("ollama_model_name") or doc.get("output_model_name") or "solarpv-qwen3vl").strip()
+            return vlm_training_manager.build_ollama_domain_model({
+                "ollama_base_model": ollama_base,
+                "ollama_model_name": ollama_name,
+                "auto_activate_in_settings": bool(doc.get("auto_activate_in_settings", False)),
+                "project_id": doc.get("project_id"),
+                "scope_job_id": doc.get("scope_job_id"),
+            })
+        if fmt in {"vlm_lora", "vlm_adapter", "adapter"}:
+            st = vlm_training_manager.get_status(project_id=doc.get("project_id"), scope_job_id=doc.get("scope_job_id"))
+            return {"ok": True, "format": "vlm_lora_adapter", "vlm_status": st}
+        if fmt == "onnx":
+            from .yolo26_obb import YOLO26OBBConfig, YOLO26OBBModel
+            mpath = str(doc.get("model_path") or doc.get("weights_path") or "").strip()
+            if not mpath:
+                raise HTTPException(status_code=422, detail="Provide model_path (or weights_path) for ONNX export.")
+            src_pt = Path(mpath).expanduser()
+            if is_link_or_reparse_point(src_pt) or not src_pt.is_file() or src_pt.suffix.lower() != ".pt":
+                raise HTTPException(status_code=422, detail=f"ONNX source weights must be a regular .pt file: {mpath}")
+            if hosted_data_root is not None:
+                try:
+                    reject_linked_path_components(hosted_data_root, src_pt, label="ONNX source weights")
+                    src_pt = resolve_within_root(hosted_data_root, src_pt, label="ONNX source weights", must_exist=True)
+                except PathBoundaryError as exc:
+                    raise HTTPException(status_code=403, detail=str(exc)) from exc
+            out_dir_raw = str(doc.get("output_dir") or "").strip()
+            out_dir = Path(out_dir_raw).expanduser() if out_dir_raw else src_pt.parent
+            if hosted_data_root is not None:
+                try:
+                    reject_linked_path_components(hosted_data_root, out_dir, label="ONNX output dir")
+                    out_dir = resolve_within_root(hosted_data_root, out_dir, label="ONNX output dir", must_exist=False)
+                except PathBoundaryError as exc:
+                    raise HTTPException(status_code=403, detail=str(exc)) from exc
+            out_dir.mkdir(parents=True, exist_ok=True)
+            imgsz_val = max(64, int(doc.get("imgsz", 1024)))
+            target_onnx = out_dir / f"{src_pt.stem}.onnx"
+            if target_onnx.exists() or is_link_or_reparse_point(target_onnx):
+                raise HTTPException(status_code=409, detail=f"ONNX target already exists: {target_onnx}")
+            cfg = YOLO26OBBConfig(imgsz=imgsz_val, device="cpu")
+            exporter = YOLO26OBBModel(cfg)
+            exporter.build_model(weights=src_pt.resolve())
+            meta = exporter.export_onnx(target_onnx, opset=max(12, min(21, int(doc.get("opset", 17)))))
+            return {"ok": True, "format": "onnx", "onnx_path": str(target_onnx), "sha256": getattr(meta, "sha256", None)}
+        raise HTTPException(status_code=422, detail=f"Unsupported export format: {fmt!r}")
+
+    @app.post("/api/v1/models/register", status_code=201)
+    def register_model_unified(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        """Register a trained VLM (Ollama/LoRA) or YOLO checkpoint in SolarPV and optionally activate it."""
+        doc = payload if isinstance(payload, dict) else {}
+        kind = str(doc.get("kind") or "vlm").strip().lower()
+        name = str(doc.get("name") or "").strip()
+        if not name:
+            raise HTTPException(status_code=422, detail="Provide model 'name'.")
+        activate = bool(doc.get("activate", True))
+        if kind == "vlm":
+            provider = str(doc.get("provider") or "local").strip().lower()
+            base_url = str(doc.get("base_url") or "http://127.0.0.1:11434/v1").strip()
+            updated_settings = None
+            if activate:
+                updated_settings = settings.update({
+                    "VLM": {
+                        "Provider": provider,
+                        "Model": name,
+                        "BaseUrl": base_url,
+                    }
+                })
+            return {
+                "ok": True,
+                "kind": "vlm",
+                "registered_model": name,
+                "provider": provider,
+                "base_url": base_url,
+                "activated": activate,
+                "settings_updated": bool(updated_settings),
+            }
+        model_path = str(doc.get("model_path") or "").strip()
+        if not model_path:
+            raise HTTPException(status_code=422, detail="Provide 'model_path' when registering a YOLO model.")
+        mp = Path(model_path).expanduser()
+        if is_link_or_reparse_point(mp) or not mp.is_file() or mp.suffix.lower() not in {".pt", ".onnx"}:
+            raise HTTPException(status_code=422, detail=f"Model file must be an existing .pt or .onnx file: {model_path}")
+        if hosted_data_root is not None:
+            try:
+                reject_linked_path_components(hosted_data_root, mp, label="Model weights")
+                mp = resolve_within_root(hosted_data_root, mp, label="Model weights", must_exist=True)
+            except PathBoundaryError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+        resolved_mp = mp.resolve()
+        proj = store.ensure_default_project()
+        mid = store.register_model_version(
+            proj["id"], name, resolved_mp,
+            framework=str(doc.get("framework") or "ultralytics-yolo26-obb"),
+            variant=str(doc.get("variant") or "yolo26m-obb"),
+            metadata={"registered_via": "mcp_register_model"},
+        )
+        if activate:
+            ui_state.update({"weightsPath": str(resolved_mp), "p.weightsPath": str(resolved_mp)})
+        return {"ok": True, "kind": "yolo", "model_id": mid, "name": name, "model_path": str(resolved_mp), "activated": activate}
+
     @app.post("/api/v1/models/active")
     def set_active_model(payload: dict[str, Any]) -> dict[str, Any]:
         """Set the active default YOLO26-OBB model for detections."""
-        raw_path = str((payload or {}).get("weights_path") or "").strip()
+        raw_path = str((payload or {}).get("weights_path") or (payload or {}).get("model_path") or "").strip()
         if not raw_path:
             raise HTTPException(status_code=422, detail="weights_path is required.")
         candidate = Path(raw_path).expanduser()
         if is_link_or_reparse_point(candidate) or not candidate.is_file() or candidate.suffix.lower() not in {".pt", ".onnx"}:
             raise HTTPException(status_code=422, detail=f"Model file does not exist or is not .pt/.onnx: {candidate}")
-        ui_state.update({"weightsPath": str(candidate), "p.weightsPath": str(candidate)})
-        return {"active_weights_path": str(candidate)}
+        if hosted_data_root is not None:
+            try:
+                reject_linked_path_components(hosted_data_root, candidate, label="Active weights")
+                candidate = resolve_within_root(hosted_data_root, candidate, label="Active weights", must_exist=True)
+            except PathBoundaryError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+        resolved_cand = candidate.resolve()
+        ui_state.update({"weightsPath": str(resolved_cand), "p.weightsPath": str(resolved_cand)})
+        return {"active_weights_path": str(resolved_cand)}
 
     @app.post("/api/v1/detect", status_code=202)
     def run_detection(request: DetectRequest) -> dict[str, Any]:
@@ -3333,7 +5043,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                     if not is_link_or_reparse_point(candidate) and candidate.is_file() and candidate.suffix.lower() in {".pt", ".onnx"}:
                         return str(candidate)
             except Exception:
-                pass
+                logging.getLogger(__name__).debug("Non-fatal fallback at line 3571", exc_info=True)
             try:
                 wf_raw = str(((settings.get() or {}).get("PATHS") or {}).get("WeightsFolder") or "").strip()
                 if wf_raw:
@@ -3349,7 +5059,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                         if cands:
                             return str(cands[0].resolve())
             except Exception:
-                pass
+                logging.getLogger(__name__).debug("Non-fatal fallback at line 3587", exc_info=True)
             return None
 
         resolved_weights_input = str(request.weights_path or "").strip() or _resolve_active_model_path()
@@ -3430,8 +5140,27 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                     "phase": existing["phase"] if existing else "queued",
                     "worker_mode": "external_polling", "duplicate": duplicate,
                     "gsd_comparison": gsd_comparison}
-        import subprocess
-        import sys
+        dispatch_owner = uuid.uuid4().hex
+        if not store.claim_worker_job(job_id, dispatch_owner, kind="inference"):
+            raise HTTPException(status_code=409, detail="Could not atomically claim this inference job; another accelerator job may be active.")
+        try:
+            process = _dispatch_claimed_job_to_local_worker(job_id, dispatch_owner)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Could not start/dispatch inference worker: {exc}") from exc
+        latest_job = store.get_job_status(job_id) or {}
+        return {
+            "job_id": job_id, "run_id": run_id, "project_id": project["id"], "model_id": model_id,
+            "worker_pid": process.pid, "status": latest_job.get("status", "running"),
+            "phase": latest_job.get("phase"), "worker_mode": "persistent_headless",
+            "gsd_comparison": gsd_comparison,
+        }
+
+    _queue_pump_guard = threading.Lock()
+
+    def _dispatch_claimed_job_to_local_worker(claimed_jid: str, dispatch_owner: str) -> Any:
+        """Single shared local headless inference worker launcher & supervisor (zero duplicate implementations)."""
         worker_log_dir = app_home / "logs" / "inference_workers"
         try:
             if is_link_or_reparse_point(app_home / "logs") or is_link_or_reparse_point(worker_log_dir):
@@ -3440,157 +5169,161 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             worker_log_dir.mkdir(parents=True, exist_ok=True)
             reject_linked_path_components(app_home, worker_log_dir, label="Inference worker log directory")
         except (OSError, PathBoundaryError) as exc:
-            store.update_job(job_id, status="failed", phase="worker_log_path_failed",
-                             message="Could not create a safe inference worker log directory.",
-                             error={"type": type(exc).__name__, "message": str(exc)})
-            raise HTTPException(status_code=500, detail=f"Could not create inference worker log directory: {exc}") from exc
-
-        # The worker is persistent for the lifetime of this API process. Its own
-        # framework-independent runtime owns the adapter cache, so ONNX/PyTorch model
-        # initialization is paid only for the first job after worker startup.
+            store.update_job(
+                claimed_jid, dispatch_owner=dispatch_owner, status="failed", phase="worker_log_path_failed",
+                message="Could not create a safe inference worker log directory.",
+                error={"type": type(exc).__name__, "message": str(exc)},
+            )
+            raise
         worker_log_path = worker_log_dir / "persistent_worker.log"
         if is_link_or_reparse_point(worker_log_path):
-            store.update_job(job_id, status="failed", phase="worker_log_path_failed",
-                             message="Inference worker log path is unsafe.", error={"type": "unsafe_log_path"})
-            raise HTTPException(status_code=500, detail="Inference worker log path is a link or Windows reparse point.")
-        from .bundle_paths import executable_dir, is_frozen_exe
+            store.update_job(
+                claimed_jid, dispatch_owner=dispatch_owner, status="failed", phase="worker_log_path_failed",
+                message="Inference worker log path is unsafe.", error={"type": "unsafe_log_path"},
+            )
+            raise OSError("Inference worker log path is a link or Windows reparse point.")
 
+        from .bundle_paths import executable_dir, is_frozen_exe
         worker_env = os.environ.copy()
         if is_frozen_exe():
-            package_root = str(executable_dir())
-            infer_worker_cmd = [
-                sys.executable, "--internal-inference-worker",
-                "--database", str(database_path), "--serve",
-            ]
+            pkg_root = str(executable_dir())
+            infer_cmd = [sys.executable, "--internal-inference-worker", "--database", str(database_path), "--serve"]
         else:
-            package_root = str(Path(__file__).resolve().parent.parent)
-            existing_pythonpath = worker_env.get("PYTHONPATH", "")
-            worker_env["PYTHONPATH"] = package_root + (os.pathsep + existing_pythonpath if existing_pythonpath else "")
-            infer_worker_cmd = [
-                sys.executable, "-m", "thermoai.inference_worker",
-                "--database", str(database_path), "--serve",
-            ]
-        creationflags = (
-            getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-            if os.name == "nt" else 0
-        )
+            pkg_root = str(Path(__file__).resolve().parent.parent)
+            existing_pp = worker_env.get("PYTHONPATH", "")
+            worker_env["PYTHONPATH"] = pkg_root + (os.pathsep + existing_pp if existing_pp else "")
+            infer_cmd = [sys.executable, "-m", "thermoai.inference_worker", "--database", str(database_path), "--serve"]
+        cflags = (getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)) if os.name == "nt" else 0
 
-        def start_persistent_inference_worker():
-            """Start a headless serial worker whose stdin accepts persisted job ids."""
-            with worker_log_path.open("ab") as worker_log:
-                child = subprocess.Popen(
-                    infer_worker_cmd,
-                    cwd=package_root, env=worker_env, stdin=subprocess.PIPE,
-                    stdout=worker_log, stderr=subprocess.STDOUT, close_fds=True,
-                    creationflags=creationflags, start_new_session=(os.name != "nt"),
+        worker_env["PYTHONUNBUFFERED"] = "1"
+
+        def _start_worker():
+            with worker_log_path.open("ab") as wlog:
+                try:
+                    banner = f"[{datetime.now(timezone.utc).isoformat(timespec='seconds')}] [worker] Launching persistent inference worker ({' '.join(str(x) for x in infer_cmd[:3])})\n"
+                    wlog.write(banner.encode("utf-8", errors="replace"))
+                    wlog.flush()
+                except OSError:
+                    logging.getLogger(__name__).debug("Could not write worker startup banner", exc_info=True)
+                return subprocess.Popen(
+                    infer_cmd, cwd=pkg_root, env=worker_env, stdin=subprocess.PIPE,
+                    stdout=wlog, stderr=subprocess.STDOUT, close_fds=True,
+                    creationflags=cflags, start_new_session=(os.name != "nt"),
                     text=True, encoding="utf-8", bufsize=1,
                 )
-            return child
 
         channel = getattr(app.state, "inference_worker_channel", None)
         if channel is None:
-            channel = PersistentWorkerChannel(start_persistent_inference_worker,
-                                              lock=app.state.inference_worker_lock)
+            channel = PersistentWorkerChannel(_start_worker, lock=app.state.inference_worker_lock)
             app.state.inference_worker_channel = channel
 
-        dispatch_owner = uuid.uuid4().hex
         try:
-            if not store.claim_worker_job(job_id, dispatch_owner, kind="inference"):
-                raise HTTPException(status_code=409, detail="Could not atomically claim this inference job; another accelerator job may be active.")
-            def attach_before_dispatch(worker_process: Any) -> None:
-                # Persist the PID and creation identity before the command reaches
-                # the warm worker, closing the API-crash window between dispatch and attach.
-                worker_identity = process_identity_for_pid(worker_process.pid)
-                if not worker_identity:
+            def _attach_before_send(wproc: Any) -> None:
+                w_ident = process_identity_for_pid(wproc.pid)
+                if not w_ident:
                     raise RuntimeError("Could not verify the inference worker process identity before dispatch.")
                 store.attach_worker_process(
-                    job_id, "inference_process", worker_process.pid, worker_identity,
-                    metadata={"worker_log": str(worker_log_path), "worker_mode": "persistent_headless",
-                              "cancel_file": str(app_home / "cache" / "inference_workers" / f"{job_id}.cancel")},
+                    claimed_jid, "inference_process", wproc.pid, w_ident,
+                    metadata={
+                        "worker_log": str(worker_log_path),
+                        "worker_mode": "persistent_headless",
+                        "cancel_file": str(app_home / "cache" / "inference_workers" / f"{claimed_jid}.cancel"),
+                    },
                     dispatch_owner=dispatch_owner,
                 )
 
-            process = channel.dispatch(job_id, dispatch_owner=dispatch_owner,
-                                       before_send=attach_before_dispatch)
-            app.state.inference_worker_process = process
+            proc = channel.dispatch(claimed_jid, dispatch_owner=dispatch_owner, before_send=_attach_before_send)
+            app.state.inference_worker_process = proc
         except (OSError, BrokenPipeError, WorkerDispatchError, RuntimeError, StoreError) as exc:
-            # A broken warm process is discarded. The active job is not silently
-            # retried: the supervisor will persist a clear start/dispatch failure.
-            failed_worker = channel.process
-            if failed_worker is not None:
-                channel.discard(failed_worker)
+            fw = channel.process
+            if fw is not None:
+                channel.discard(fw)
             app.state.inference_worker_process = None
-            store.update_job(job_id, dispatch_owner=dispatch_owner, status="failed", phase="worker_start_failed",
-                             message="Could not dispatch the job to the persistent inference worker.",
-                             error={"type": type(exc).__name__, "message": str(exc)})
-            raise HTTPException(status_code=500, detail=f"Could not start/dispatch inference worker: {exc}") from exc
+            store.update_job(
+                claimed_jid, dispatch_owner=dispatch_owner, status="failed", phase="worker_start_failed",
+                message="Could not dispatch the job to the persistent inference worker.",
+                error={"type": type(exc).__name__, "message": str(exc)},
+            )
+            raise
 
         with app.state.inference_processes_lock:
-            app.state.inference_processes[job_id] = process
+            app.state.inference_processes[claimed_jid] = proc
 
-        def supervise_inference_worker() -> None:
+        def _supervise() -> None:
             try:
-                last_heartbeat = time.monotonic()
+                last_hb = time.monotonic()
                 while True:
-                    if time.monotonic() - last_heartbeat >= 3.0:
-                        if not store.heartbeat_worker_claim(job_id, dispatch_owner):
-                            logging.warning("Inference worker claim was lost for job %s; supervisor stopped writing.", job_id)
+                    if time.monotonic() - last_hb >= 3.0:
+                        if not store.heartbeat_worker_claim(claimed_jid, dispatch_owner):
+                            logging.warning("Inference worker claim was lost for job %s; supervisor stopped writing.", claimed_jid)
                             break
-                        last_heartbeat = time.monotonic()
-                    latest = store.get_job_status(job_id)
+                        last_hb = time.monotonic()
+                    latest = store.get_job_status(claimed_jid)
                     if latest is None or latest.get("status") not in {"queued", "running"}:
                         break
-                    exit_code = process.poll()
-                    if exit_code is not None:
-                        cancelling = latest.get("phase") == "cancelling"
+                    ec = proc.poll()
+                    if ec is not None:
+                        canc = latest.get("phase") == "cancelling"
                         store.update_job(
-                            job_id, dispatch_owner=dispatch_owner,
-                            status="cancelled" if cancelling else "failed",
-                            phase="cancelled" if cancelling else "worker_exit",
-                            message=("Inference worker exited after a cancellation request." if cancelling else
-                                     f"Persistent inference worker exited unexpectedly with code {exit_code}."),
-                            error=None if cancelling else {"type": "worker_exit", "exit_code": exit_code,
-                                                             "log_path": str(worker_log_path)},
+                            claimed_jid, dispatch_owner=dispatch_owner,
+                            status="cancelled" if canc else "failed",
+                            phase="cancelled" if canc else "worker_exit",
+                            message=("Inference worker exited after a cancellation request." if canc else f"Persistent inference worker exited unexpectedly with code {ec}."),
+                            error=None if canc else {"type": "worker_exit", "exit_code": ec, "log_path": str(worker_log_path)},
                         )
                         break
                     time.sleep(0.25)
             except Exception:
-                logging.exception("Could not supervise persistent inference worker job %s", job_id)
+                logging.exception("Could not supervise persistent inference worker job %s", claimed_jid)
                 try:
-                    latest = store.get_job_status(job_id)
+                    latest = store.get_job_status(claimed_jid)
                     if latest and latest.get("status") in {"queued", "running"}:
-                        store.update_job(job_id, dispatch_owner=dispatch_owner,
-                                         status="failed", phase="worker_supervision_failed",
-                                         message="Inference worker supervision failed.",
-                                         error={"type": "worker_supervision_failed",
-                                                "log_path": str(worker_log_path)})
+                        store.update_job(
+                            claimed_jid, dispatch_owner=dispatch_owner,
+                            status="failed", phase="worker_supervision_failed",
+                            message="Inference worker supervision failed.",
+                            error={"type": "worker_supervision_failed", "log_path": str(worker_log_path)},
+                        )
                 except Exception:
-                    logging.exception("Could not persist inference worker supervision failure for %s", job_id)
+                    logging.exception("Could not persist inference worker supervision failure for %s", claimed_jid)
             finally:
-                cancel_file = app_home / "cache" / "inference_workers" / f"{job_id}.cancel"
+                cf = app_home / "cache" / "inference_workers" / f"{claimed_jid}.cancel"
                 try:
-                    if not is_link_or_reparse_point(cancel_file) and is_regular_nonsymlink_file(cancel_file):
-                        cancel_file.unlink(missing_ok=True)
+                    if not is_link_or_reparse_point(cf) and is_regular_nonsymlink_file(cf):
+                        cf.unlink(missing_ok=True)
                 except OSError:
-                    logging.warning("Could not remove inference cancellation marker for %s", job_id, exc_info=True)
+                    logging.warning("Could not remove inference cancellation marker for %s", claimed_jid, exc_info=True)
                 with app.state.inference_processes_lock:
-                    app.state.inference_processes.pop(job_id, None)
-                # A dead process must not remain cached; a live one stays warm for
-                # the next job and is closed by the app shutdown hook.
-                if process.poll() is not None:
-                    channel.clear_if_exited(process)
-                    if app.state.inference_worker_process is process:
+                    app.state.inference_processes.pop(claimed_jid, None)
+                if proc.poll() is not None:
+                    channel.clear_if_exited(proc)
+                    if app.state.inference_worker_process is proc:
                         app.state.inference_worker_process = None
+                _pump_local_inference_queue()
 
-        threading.Thread(target=supervise_inference_worker, daemon=True,
-                         name=f"inference-supervisor-{job_id[:8]}").start()
-        # The worker may claim, start, or even finish before this HTTP response
-        # is assembled; report the durable state rather than a stale queued default.
-        latest_job = store.get_job_status(job_id) or {}
-        return {"job_id": job_id, "run_id": run_id, "project_id": project["id"], "model_id": model_id,
-                "worker_pid": process.pid, "status": latest_job.get("status", "running"),
-                "phase": latest_job.get("phase"), "worker_mode": "persistent_headless",
-                "gsd_comparison": gsd_comparison}
+        threading.Thread(target=_supervise, daemon=True, name=f"inference-supervisor-{claimed_jid[:8]}").start()
+        return proc
+
+    def _pump_local_inference_queue() -> dict[str, Any] | None:
+        """Claim and dispatch the oldest queued SQLite inference job via the shared worker helper."""
+        if inference_dispatch_mode == "external":
+            return None
+        if not _queue_pump_guard.acquire(blocking=False):
+            return None
+        try:
+            dispatch_owner = uuid.uuid4().hex
+            claimed_jid = store.claim_queued_worker_job("inference", dispatch_owner)
+            if not claimed_jid:
+                return None
+            proc = _dispatch_claimed_job_to_local_worker(claimed_jid, dispatch_owner)
+            return {"job_id": claimed_jid, "worker_pid": proc.pid}
+        except Exception:
+            logging.exception("Failed to pump queued inference job to local worker")
+            return None
+        finally:
+            _queue_pump_guard.release()
+
+    app.state.pump_local_inference_queue = _pump_local_inference_queue
 
     from .routes.detection_exports import build_router as build_detection_exports_router
     app.include_router(build_detection_exports_router(store=store, app_home=app_home, state=app.state))
@@ -3613,6 +5346,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
     # Jobs retained across an API restart no longer have their original
     # supervisor thread. Reap stale child identities periodically so a worker
     # that crashes later cannot reserve the accelerator forever.
+    app.state.deferred_job_recovery = deferred_job_recovery
     app.state.worker_reaper_stop = threading.Event()
     if recover_jobs:
         def reap_retained_workers() -> None:
@@ -3620,6 +5354,21 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 if not database_path.parent.exists():
                     break
                 try:
+                    if getattr(app.state, "deferred_job_recovery", False):
+                        try:
+                            n_rec = store.recover_interrupted_jobs(
+                                preserve_queued_inference=(inference_dispatch_mode == "external"),
+                                timeout_ms=2000,
+                            )
+                            app.state.deferred_job_recovery = False
+                            if n_rec:
+                                logging.info("Completed deferred startup recovery for %d interrupted job(s).", n_rec)
+                        except Exception as _def_exc:
+                            if "locked" in str(_def_exc).lower() or "busy" in str(_def_exc).lower():
+                                logging.debug("Deferred startup recovery still waiting on SQLite lock.")
+                            else:
+                                logging.exception("Deferred startup recovery failed")
+                                app.state.deferred_job_recovery = False
                     active_workers = store.list_active_worker_jobs()
                     for worker in active_workers:
                         # Do not use the API container's PID namespace to retire an
@@ -3653,7 +5402,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                         if (worker.get("kind") in {"training", "inference"}
                                 and str(latest.get("phase", "")).casefold() == "cancelling"
                                 and current_identity == expected_identity):
-                            cancel_requested = worker.get("cancel_requested_utc")
+                            cancel_requested = worker.get("cancel_requested_utc") or (latest.get("progress") or {}).get("cancel_requested_utc") or latest.get("updated_at")
                             try:
                                 requested_at = datetime.fromisoformat(
                                     str(cancel_requested).replace("Z", "+00:00")
@@ -3736,8 +5485,23 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                             )
                             logging.warning("Reaped retained %s worker for job %s (pid=%s)",
                                             worker.get("kind"), worker["job_id"], pid)
+                            try:
+                                from . import email_delivery as _mail
+                                if _mail.enabled(app_home) and _mail.configured(app_home):
+                                    _mail.enqueue_run_stopped(
+                                        app_home,
+                                        str(worker["job_id"]),
+                                        kind=str(worker.get("kind") or "job"),
+                                        status="cancelled" if cancelled else "failed",
+                                        run_name=str((latest.get("progress") or {}).get("run_name") or ""),
+                                        message=message,
+                                    )
+                            except Exception:
+                                logging.getLogger(__name__).debug("Run-stopped email alert skipped in reaper", exc_info=True)
                         except Exception:
                             logging.exception("Could not persist retained worker loss for job %s", worker["job_id"])
+                    if inference_dispatch_mode != "external":
+                        _pump_local_inference_queue()
                 except Exception:
                     logging.exception("Retained worker reaper iteration failed")
 
@@ -3778,5 +5542,10 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
 
     app.state.run_retention_sweep = run_retention_sweep
     app.state.managed_retention_report = {"status": "scheduled", "removed_count": 0}
+    if deploy_mode == "desktop":
+        from starlette.routing import Route
+        from .embedded_mcp import EmbeddedMCPRoute
+        app.state.embedded_mcp_http = None
+        app.router.routes.insert(0, Route("/mcp", EmbeddedMCPRoute(app), methods=["GET", "POST", "DELETE"]))
 
     return app

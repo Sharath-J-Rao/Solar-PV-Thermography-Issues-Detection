@@ -4,6 +4,7 @@ Label lines are ``class x1 y1 x2 y2 x3 y3 x4 y4`` with every coordinate normalis
 Opening a dataset is read-only. Explicit label edits retain the existing backup policy.
 """
 from __future__ import annotations
+import logging
 
 import json
 import re
@@ -23,7 +24,7 @@ if TYPE_CHECKING:
     from fastapi import APIRouter
 from pydantic import BaseModel, Field
 
-from .filesystem import PathBoundaryError, resolve_within_root
+from .filesystem import PathBoundaryError, is_link_or_reparse_point, is_regular_nonsymlink_file, reject_linked_path_components, resolve_within_root
 
 IMG_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff", ".btf"}
 BACKUP_DIR = "_label_backups"
@@ -126,7 +127,7 @@ def _parse_simple_data_yaml_fallback(raw_text: str) -> dict[str, Any]:
     return out
 
 
-def _read_class_labels(root: Path) -> tuple[dict[int, str], dict[int, str], dict[int, str]]:
+def _read_class_labels(root: Path, *, allowed_root: Path | None = None) -> tuple[dict[int, str], dict[int, str], dict[int, str]]:
     """Resolve every YOLO index directly from config/classes.json; ignore all legacy sidecars."""
     from .config import DEFAULT_CLASSES_PATH, load_class_map
 
@@ -142,8 +143,17 @@ def _read_class_labels(root: Path) -> tuple[dict[int, str], dict[int, str], dict
     colors = {index: str(item["color"]) for index, item in enumerate(ordered)}
 
     # A dataset YAML is allowed to describe the canonical class order, never override it.
-    for yaml_path in (root / "data.yaml", root.parent / "data.yaml"):
-        if not yaml_path.is_file():
+    candidate_yamls: list[Path] = [root / "data.yaml"]
+    if allowed_root is None:
+        candidate_yamls.append(root.parent / "data.yaml")
+    else:
+        try:
+            root.parent.resolve(strict=False).relative_to(allowed_root.resolve(strict=False))
+            candidate_yamls.append(root.parent / "data.yaml")
+        except ValueError:
+            logging.getLogger(__name__).debug("root.parent is outside allowed_root; skipping parent data.yaml")
+    for yaml_path in candidate_yamls:
+        if is_link_or_reparse_point(yaml_path) or not is_regular_nonsymlink_file(yaml_path):
             continue
         try:
             raw_yaml_text = yaml_path.read_text(encoding="utf-8-sig")
@@ -194,16 +204,36 @@ def _label_path_for(root: Path, image: Path) -> Path:
     parts = list(rel.parts)
     for i, p in enumerate(parts[:-1]):
         if p.lower() == "images":
-            parts[i] = "labels"
+            parent_dir = root / Path(*parts[:i]) if i > 0 else root
+            lbl_dir_name = "labels"
+            if parent_dir.is_dir() and not (parent_dir / "labels").exists():
+                try:
+                    for entry in parent_dir.iterdir():
+                        if entry.name.casefold() == "labels" and entry.is_dir():
+                            lbl_dir_name = entry.name
+                            break
+                except OSError:
+                    logging.getLogger(__name__).debug("Case-insensitive labels dir probe skipped")
+            parts[i] = lbl_dir_name
             break
     else:
         parts = ["labels", *parts]
-    return (root / Path(*parts)).with_suffix(".txt")
+    cand = (root / Path(*parts)).with_suffix(".txt")
+    if not cand.exists() and cand.parent.is_dir():
+        want_cf = cand.name.casefold()
+        try:
+            for sib in cand.parent.iterdir():
+                if sib.name.casefold() == want_cf and sib.is_file():
+                    return sib
+        except OSError:
+            logging.getLogger(__name__).debug("Case-insensitive label file probe skipped")
+    return cand
 
 
 def _ensure_within_root(root: Path, path: Path, *, label: str = "Path") -> Path:
     """Resolve a path and reject symlink escapes from the selected dataset root."""
     try:
+        reject_linked_path_components(root, path, label=label)
         return resolve_within_root(root, path, label=label, must_exist=False)
     except PathBoundaryError as exc:
         detail = str(exc)
@@ -214,35 +244,67 @@ def _ensure_within_root(root: Path, path: Path, *, label: str = "Path") -> Path:
 
 def _safe_label_path(root: Path, image: Path) -> Path:
     """Resolve the paired label path without following a dataset symlink outside root."""
-    return _ensure_within_root(root, _label_path_for(root, image), label="Label path")
+    lab = _ensure_within_root(root, _label_path_for(root, image), label="Label path")
+    if is_link_or_reparse_point(lab):
+        raise LabelError(f"Label path cannot be a symbolic link or reparse point: {lab}")
+    return lab
 
 
 def scan_dataset(root: Path) -> list[tuple[Path, Path]]:
-    root = root.expanduser().resolve()
-    img_root = root / "images" if (root / "images").is_dir() else root
+    raw_root = Path(root).expanduser()
+    if is_link_or_reparse_point(raw_root):
+        raise LabelError(f"Dataset root cannot be a symbolic link or reparse point: {raw_root}")
+    root = raw_root.resolve()
+    img_root = root / "images" if (root / "images").is_dir() and not is_link_or_reparse_point(root / "images") else root
+    discovered_images: list[Path] = []
+    for cur_dir, dirnames, filenames in os.walk(img_root, followlinks=False):
+        cur_p = Path(cur_dir)
+        dirnames[:] = sorted(
+            d for d in dirnames
+            if d != BACKUP_DIR and not is_link_or_reparse_point(cur_p / d)
+        )
+        for fn in filenames:
+            cand = cur_p / fn
+            if cand.suffix.lower() not in IMG_EXTS or BACKUP_DIR in cand.parts:
+                continue
+            if is_link_or_reparse_point(cand):
+                continue
+            discovered_images.append(cand)
     pairs: list[tuple[Path, Path]] = []
-    for image in sorted(p for p in img_root.rglob("*") if p.suffix.lower() in IMG_EXTS and BACKUP_DIR not in p.parts):
-        # Do not ingest symlinked files or directories: cleanup can edit labels in place.
-        if image.is_symlink():
-            continue
+    for image in sorted(discovered_images):
         _ensure_within_root(root, image, label="Image path")
-        pairs.append((image, _safe_label_path(root, image)))
+        try:
+            lab_p = _safe_label_path(root, image)
+        except LabelError:
+            continue
+        pairs.append((image, lab_p))
     return pairs
 
 
 def _safe(root: str, rel: str, *, allowed_root: Path | None = None) -> tuple[Path, Path]:
     try:
-        r = Path(root).expanduser().resolve(strict=True)
-        if not r.is_dir():
-            raise LabelError(f"Dataset root not found: {r}")
+        raw_r = Path(root).expanduser()
+        if is_link_or_reparse_point(raw_r):
+            raise LabelError("Dataset root cannot be a symbolic link or reparse point")
         if allowed_root is not None:
             boundary = allowed_root.expanduser().resolve(strict=True)
             try:
-                r.relative_to(boundary)
-            except ValueError as exc:
+                reject_linked_path_components(boundary, raw_r, label="Dataset root")
+                r = resolve_within_root(boundary, raw_r, label="Dataset root", must_exist=True)
+            except PathBoundaryError as exc:
                 raise LabelError("Hosted Label Inspector roots must remain inside SOLARPV_DATA_ROOT") from exc
+        else:
+            r = raw_r.resolve(strict=True)
+        if not r.is_dir():
+            raise LabelError(f"Dataset root not found: {r}")
+        cand_rel = r / rel
+        reject_linked_path_components(r, cand_rel, label="Dataset path")
         p = resolve_within_root(r, rel, label="Dataset path", must_exist=False)
+        if is_link_or_reparse_point(p):
+            raise LabelError("Dataset target path cannot be a symbolic link or reparse point")
         return r, p
+    except LabelError:
+        raise
     except PathBoundaryError as exc:
         raise LabelError(str(exc)) from exc
     except (OSError, RuntimeError) as exc:
@@ -272,7 +334,8 @@ def audit_dataset_labels_for_ground(
     import base64
     import numpy as np
     from PIL import Image, ImageDraw
-    from .ai_provider import chat, configured_providers, configured_vlm_only_providers
+    from .ai_provider import chat, configured_vlm_only_providers
+    from .vlm_review import strip_vlm_thinking_blocks
 
     raw_r = Path(root_path).expanduser()
     if allowed_root is not None:
@@ -286,14 +349,15 @@ def audit_dataset_labels_for_ground(
 
     pairs = scan_dataset(r)
     try:
-        names, display_names, _ = _read_class_labels(r)
+        names, display_names, _ = _read_class_labels(r, allowed_root=allowed_root)
     except Exception:
         from .config import canonical_class_entries
         _entries = canonical_class_entries()
         names = {int(c["model_index"]): str(c["name"]) for c in _entries}
         display_names = {int(c["model_index"]): str(c["display_name"]) for c in _entries}
-    vlm_ready = bool(use_vlm and (configured_vlm_only_providers() or configured_providers()))
-    vlm_target = "vlm_strict" if configured_vlm_only_providers() else "copilot"
+    # HR-78-VLM-STRICT-ISOLATION: Never fall back from VLM vision crops to text-only AI Co-Pilot provider.
+    vlm_ready = bool(use_vlm and configured_vlm_only_providers())
+    vlm_target = "vlm_strict"
 
     flagged: list[dict[str, Any]] = []
     checked_images = 0
@@ -386,7 +450,7 @@ def audit_dataset_labels_for_ground(
                         temperature=0.0,
                         target=vlm_target,
                     )
-                    raw_content = str(resp.get("content") or "").strip()
+                    raw_content = strip_vlm_thinking_blocks(str(resp.get("content") or "")).strip()
                     m_j = re.search(r"\{.*\}", raw_content, flags=re.S)
                     parsed_j = json.loads(m_j.group(0)) if m_j else {}
                     if not isinstance(parsed_j.get("covers_ground"), bool):
@@ -403,7 +467,7 @@ def audit_dataset_labels_for_ground(
                         })
                         continue
                 except Exception:
-                    pass
+                    logging.getLogger(__name__).debug("Non-fatal fallback at line 406", exc_info=True)
 
             if heuristic_suspect:
                 flagged.append({
@@ -444,7 +508,7 @@ def build_router(*, allowed_root: str | Path | None = None) -> "APIRouter":
     def open_dataset(req: OpenRequest) -> dict[str, Any]:
         try:
             root, _ = safe(req.root, ".")
-            names, display_names, colors = _read_class_labels(root)
+            names, display_names, colors = _read_class_labels(root, allowed_root=boundary)
             nc = len(names) or None
             # Inspect invalid labels without modifying any source files.
             pairs = scan_dataset(root)
@@ -498,7 +562,7 @@ def build_router(*, allowed_root: str | Path | None = None) -> "APIRouter":
         try:
             r, p = safe(root, rel)
             lab = _safe_label_path(r, p)
-            names, display_names, _ = _read_class_labels(r)
+            names, display_names, _ = _read_class_labels(r, allowed_root=boundary)
             text = lab.read_text(encoding="utf-8", errors="replace") if lab.is_file() else ""
             boxes, errors = parse_label_text(text, len(names) or None)
             return {"image": rel, "label_path": lab.relative_to(r).as_posix(), "exists": lab.is_file(),
@@ -511,17 +575,17 @@ def build_router(*, allowed_root: str | Path | None = None) -> "APIRouter":
     def save_label(req: SaveRequest) -> dict[str, Any]:
         try:
             r, p = safe(req.root, req.image)
-            names = _read_names(r)
+            names = _read_class_labels(r, allowed_root=boundary)[0]
             boxes, errors = parse_label_text(req.text, len(names) or None)
             if errors:
                 raise LabelError("Not saved. " + "; ".join(errors[:5]) + (" ..." if len(errors) > 5 else ""))
-            if p.suffix.lower() not in IMG_EXTS or not p.is_file():
-                raise LabelError("The selected image no longer exists in the dataset")
-            lab = _safe_label_path(r, p)
-            backup = None
-            key = (str(r), lab.relative_to(r).as_posix())
-            # Protect the check-copy-register sequence from concurrent reviewer requests.
+            # A second save or clear must not race the backup, publication or removal.
             with _BACKUP_LOCK:
+                if p.suffix.lower() not in IMG_EXTS or not p.is_file():
+                    raise LabelError("The selected image no longer exists in the dataset")
+                lab = _safe_label_path(r, p)
+                backup = None
+                key = (str(r), lab.relative_to(r).as_posix())
                 if lab.is_file() and key not in _backed_up:
                     backup_root = _ensure_within_root(r, r / BACKUP_DIR, label="Label backup path")
                     dest = backup_root / _SESSION_TS / lab.relative_to(r)
@@ -531,54 +595,56 @@ def build_router(*, allowed_root: str | Path | None = None) -> "APIRouter":
                     _backed_up.add(key)
                     backup = dest.relative_to(r).as_posix()
 
-            if not boxes:
-                # An intentionally cleared annotation is not a background training example.
-                # Back up the image and sidecars first, then remove the image, label and sidecars.
-                backup_root = _ensure_within_root(r, r / BACKUP_DIR, label="Label backup path")
-                image_rel = p.relative_to(r).as_posix()
-                image_backup_dest = backup_root / _SESSION_TS / p.relative_to(r)
-                _ensure_within_root(r, image_backup_dest.parent, label="Image backup destination")
-                image_backup_dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(p, image_backup_dest)
-                image_backup = image_backup_dest.relative_to(r).as_posix()
+                if not boxes:
+                    # An intentionally cleared annotation is not a background training example.
+                    # Back up the image and sidecars first, then remove the image, label and sidecars.
+                    backup_root = _ensure_within_root(r, r / BACKUP_DIR, label="Label backup path")
+                    image_rel = p.relative_to(r).as_posix()
+                    image_backup_dest = backup_root / _SESSION_TS / p.relative_to(r)
+                    _ensure_within_root(r, image_backup_dest.parent, label="Image backup destination")
+                    image_backup_dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(p, image_backup_dest)
+                    image_backup = image_backup_dest.relative_to(r).as_posix()
 
-                candidate_sidecars: list[Path] = [
-                    p.with_name(p.name + ".aux.xml"),
-                    *(p.with_suffix(suffix) for suffix in (".pgw", ".wld", ".prj", ".tfw", ".jgw", ".aux.xml")),
-                ]
-                seen_sidecars: set[Path] = set()
-                removed_sidecars: list[str] = []
-                for sidecar in candidate_sidecars:
-                    if sidecar in seen_sidecars or sidecar == p or not sidecar.is_file() or sidecar.is_symlink():
-                        continue
-                    seen_sidecars.add(sidecar)
-                    _ensure_within_root(r, sidecar, label="Sidecar path")
-                    sc_backup = backup_root / _SESSION_TS / sidecar.relative_to(r)
-                    _ensure_within_root(r, sc_backup.parent, label="Sidecar backup destination")
-                    sc_backup.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(sidecar, sc_backup)
-                    sidecar.unlink()
-                    removed_sidecars.append(sidecar.relative_to(r).as_posix())
+                    candidate_sidecars: list[Path] = [
+                        p.with_name(p.name + ".aux.xml"),
+                        *(p.with_suffix(suffix) for suffix in (".pgw", ".wld", ".prj", ".tfw", ".jgw", ".aux.xml")),
+                    ]
+                    seen_sidecars: set[Path] = set()
+                    removed_sidecars: list[str] = []
+                    for sidecar in candidate_sidecars:
+                        if sidecar in seen_sidecars or sidecar == p or is_link_or_reparse_point(sidecar) or not is_regular_nonsymlink_file(sidecar):
+                            continue
+                        seen_sidecars.add(sidecar)
+                        _ensure_within_root(r, sidecar, label="Sidecar path")
+                        sc_backup = backup_root / _SESSION_TS / sidecar.relative_to(r)
+                        _ensure_within_root(r, sc_backup.parent, label="Sidecar backup destination")
+                        sc_backup.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(sidecar, sc_backup)
+                        sidecar.unlink()
+                        removed_sidecars.append(sidecar.relative_to(r).as_posix())
 
-                lab_removed = lab.is_file()
-                if lab_removed:
-                    lab.unlink()
-                p.unlink()
-                return {"saved": True, "deleted": True, "deleted_image": image_rel,
-                        "image_backup": image_backup,
-                        "label_path": lab.relative_to(r).as_posix(), "label_removed": lab_removed,
-                        "boxes": 0, "backup": backup, "deleted_sidecars": removed_sidecars}
+                    lab_removed = lab.is_file()
+                    if lab_removed:
+                        lab.unlink()
+                    p.unlink()
+                    return {"saved": True, "deleted": True, "deleted_image": image_rel,
+                            "image_backup": image_backup,
+                            "label_path": lab.relative_to(r).as_posix(), "label_removed": lab_removed,
+                            "boxes": 0, "backup": backup, "deleted_sidecars": removed_sidecars}
 
-            lab.parent.mkdir(parents=True, exist_ok=True)
-            body = "\n".join(f"{b['cls']} " + " ".join(f"{c:.6f}" for pt in b["points"] for c in pt) for b in boxes)
-            tmp_lab = lab.with_name(f".{lab.name}.{uuid.uuid4().hex}.tmp")
-            try:
-                tmp_lab.write_text(body + "\n", encoding="utf-8")
-                os.replace(tmp_lab, lab)
-            finally:
-                tmp_lab.unlink(missing_ok=True)
-            return {"saved": True, "deleted": False, "label_path": lab.relative_to(r).as_posix(),
-                    "boxes": len(boxes), "backup": backup}
+                lab.parent.mkdir(parents=True, exist_ok=True)
+                body = "\n".join(f"{b['cls']} " + " ".join(f"{c:.6f}" for pt in b["points"] for c in pt) for b in boxes)
+                tmp_lab = lab.with_name(f".{lab.name}.{uuid.uuid4().hex}.tmp")
+                try:
+                    if is_link_or_reparse_point(lab):
+                        raise LabelError("Refusing to overwrite a linked label file.")
+                    tmp_lab.write_text(body + "\n", encoding="utf-8")
+                    os.replace(tmp_lab, lab)
+                finally:
+                    tmp_lab.unlink(missing_ok=True)
+                return {"saved": True, "deleted": False, "label_path": lab.relative_to(r).as_posix(),
+                        "boxes": len(boxes), "backup": backup}
         except LabelError as exc:
             raise fail(exc) from exc
 
@@ -588,7 +654,10 @@ def build_router(*, allowed_root: str | Path | None = None) -> "APIRouter":
         raw_root = str((payload or {}).get("root") or "").strip()
         if not raw_root:
             raise HTTPException(status_code=422, detail="Provide a dataset root folder path first.")
-        max_imgs = int((payload or {}).get("max_images") or 30)
+        try:
+            max_imgs = int((payload or {}).get("max_images") or 30)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail="max_images must be an integer between 1 and 200.") from exc
         use_vlm = bool((payload or {}).get("use_vlm", True))
         try:
             return audit_dataset_labels_for_ground(raw_root, max_images=max_imgs, use_vlm=use_vlm, allowed_root=boundary)
@@ -604,13 +673,12 @@ def build_router(*, allowed_root: str | Path | None = None) -> "APIRouter":
         if not raw_root:
             raise HTTPException(status_code=422, detail="Provide a dataset root folder path first.")
         try:
-            r_dir = Path(raw_root).expanduser().resolve(strict=True)
-            if boundary is not None:
-                from .filesystem import resolve_within_root
-                r_dir = resolve_within_root(boundary, r_dir, label="Label cleanup root", must_exist=True)
+            r_dir, _ = safe(raw_root, ".")
             pairs = scan_dataset(r_dir)
             yaml_p = r_dir / "data.yaml"
-            return clean_out_of_bounds_pairs(r_dir, pairs, yaml_path=yaml_p if yaml_p.is_file() else None)
+            return clean_out_of_bounds_pairs(
+                r_dir, pairs, yaml_path=yaml_p if (not is_link_or_reparse_point(yaml_p) and is_regular_nonsymlink_file(yaml_p)) else None
+            )
         except Exception as exc:
             raise fail(exc) from exc
 

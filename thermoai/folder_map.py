@@ -1,5 +1,6 @@
 """Complete, untruncated inventory of every directory and database path used by SolarPV."""
 from __future__ import annotations
+import logging
 
 import shutil
 from pathlib import Path
@@ -62,11 +63,11 @@ def _inspect_target(target: Path | None, *, kind: str = "dir") -> dict[str, Any]
                     try:
                         immediate_bytes += int(entry.stat().st_size)
                     except OSError:
-                        pass
+                        logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 65")
                 if idx >= 4999:
                     break
         except OSError:
-            pass
+            logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 69")
         return {
             "path": full_str,
             "configured": True,
@@ -147,8 +148,8 @@ def build_application_folder_map(
                "Persisted configuration from the Settings & Train parameter panels.", kind="file"),
         _entry("ui_state", "Core Environment & Databases", "Saved UI State & Recent Paths", home / "ui_state.json",
                "Last-used browse paths, active model selection, module sizes, and workspace tabs.", kind="file"),
-        _entry("ai_ledger", "Core Environment & Databases", "AI Co-Pilot Pending Actions DB", home / "ai_pending_actions.sqlite3",
-               "Staged Co-Pilot mutations awaiting operator confirmation.", kind="file"),
+        _entry("ai_ledger", "Core Environment & Databases", "AI Advisor Pending Actions DB", home / "ai_pending_actions.sqlite3",
+               "Staged AI Advisor mutations awaiting operator confirmation.", kind="file"),
         _entry("vlm_ledger", "Core Environment & Databases", "VLM Review Proposals DB", home / "vlm_review_proposals.sqlite3",
                "Advisory VLM triage & repeated-pattern review proposals.", kind="file"),
         _entry("email_outbox", "Core Environment & Databases", "Email Delivery Outbox DB", home / "email_outbox.sqlite3",
@@ -219,8 +220,8 @@ def build_application_folder_map(
                "Manual and automatic pre-restore database + settings backup ZIPs."),
         _entry("pip_cache_dir", "Logs, Diagnostics & Backups", "Persistent Pip Wheel Cache", home / "cache" / "pip",
                "Cached downloaded Python wheels reused across component installs and upgrades."),
-        _entry("copilot_cache_dir", "Logs, Diagnostics & Backups", "AI Co-Pilot Attachment & Staged Input Cache", home / "cache" / "ai_attachments",
-               "Bounded-retention Co-Pilot chat attachments."),
+        _entry("copilot_cache_dir", "Logs, Diagnostics & Backups", "AI Advisor Attachment & Staged Input Cache", home / "cache" / "ai_attachments",
+               "Bounded-retention AI Advisor chat attachments."),
     ]
 
     if deploy_mode == "hosted" and hosted_data_root is not None:

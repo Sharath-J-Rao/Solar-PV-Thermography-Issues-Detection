@@ -117,6 +117,25 @@ def validate_manifest_payload(
                     f"Supervision group {group_id!r} class names do not match its class-index mask"
                 )
 
+    # HR-87-STAGE-FOCUS-ISOLATION-AND-LOSS-MASK: Validate optional stage focus isolation contract.
+    stage_focus_class = manifest.get("stage_focus_class")
+    stage_focus_groups = manifest.get("stage_focus_groups")
+    if stage_focus_class is not None:
+        if isinstance(stage_focus_class, bool) or not isinstance(stage_focus_class, int) or not 0 <= stage_focus_class < class_count:
+            raise SupervisionManifestError(f"Invalid stage_focus_class {stage_focus_class!r} in supervision manifest")
+    if stage_focus_groups is not None:
+        if stage_focus_class is None:
+            raise SupervisionManifestError("Supervision manifest defines stage_focus_groups without stage_focus_class")
+        if not isinstance(stage_focus_groups, list):
+            raise SupervisionManifestError("Supervision manifest 'stage_focus_groups' must be a list when present")
+        for fg_id in stage_focus_groups:
+            if not isinstance(fg_id, str) or fg_id not in group_masks:
+                raise SupervisionManifestError(f"stage_focus_groups references unknown supervision group {fg_id!r}")
+            if group_masks[fg_id] != [stage_focus_class]:
+                raise SupervisionManifestError(
+                    f"Focus stage group {fg_id!r} must isolate mask strictly to [{stage_focus_class}], found {group_masks[fg_id]!r}"
+                )
+
     referenced_groups = set(image_groups.values())
     if not referenced_groups:
         raise SupervisionManifestError("No training images are assigned to supervision groups")
@@ -147,14 +166,16 @@ def load_manifest_file(
 
 def validate_training_artifacts(data_yaml_path: str | Path) -> tuple[dict[str, Any], dict[str, Any], Path]:
     """Validate dataset YAML and referenced manifest before starting Ultralytics."""
-    try:
-        import yaml
-    except ImportError as exc:  # pragma: no cover - declared runtime dependency
-        raise SupervisionManifestError("PyYAML is required to validate training dataset metadata") from exc
-
     data_path = Path(data_yaml_path).expanduser().resolve()
     try:
+        import yaml
         data_config = yaml.safe_load(data_path.read_text(encoding="utf-8-sig"))
+    except ImportError:
+        try:
+            from .training import _safe_yaml_load
+            data_config = _safe_yaml_load(data_path)
+        except Exception as exc:
+            raise SupervisionManifestError(f"Cannot read prepared training data.yaml {data_path}: {exc}") from exc
     except Exception as exc:
         raise SupervisionManifestError(f"Cannot read prepared training data.yaml {data_path}: {exc}") from exc
     if not isinstance(data_config, dict):

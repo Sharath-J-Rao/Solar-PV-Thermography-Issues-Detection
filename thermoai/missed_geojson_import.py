@@ -1,10 +1,13 @@
 """Diff an external manual QC GeoJSON against active orthomosaic detections and import only missed issues."""
 from __future__ import annotations
+import logging
 
 import hashlib
 import json
 import math
+import os
 import re
+import shutil
 from pathlib import Path
 from typing import Any, Callable
 
@@ -14,8 +17,9 @@ from shapely import make_valid
 from shapely.geometry import Polygon, box, shape
 from shapely.ops import unary_union
 from .obb import _spatial_candidates, _spatial_index
+from .detection_metrics import score_issue_detections
 
-from .annotation import export_reviewed_missed_issues_batch
+from .annotation import export_reviewed_missed_issues_batch, purge_reviewed_exports_for_asset
 from .config import canonical_class_entries, canonical_class_taxonomy
 from .dataset_builder import _geojson_crs, _polygon_parts
 from .filesystem import is_link_or_reparse_point, is_regular_nonsymlink_file
@@ -26,6 +30,68 @@ from .store import SQLiteStore
 
 class MissedGeoJSONImportError(ValueError):
     """Raised when an external manual GeoJSON cannot be safely projected or diffed."""
+
+
+def _round_geojson_coords_recursive(coords: Any, precision: int = 6) -> Any:
+    if isinstance(coords, (list, tuple)):
+        if coords and isinstance(coords[0], (int, float)):
+            return [round(float(v), precision) for v in coords[:2]]
+        return [_round_geojson_coords_recursive(item, precision) for item in coords]
+    return coords
+
+
+def compute_geojson_issues_sha256(
+    *,
+    geojson_path: str | Path | None = None,
+    geojson_data: dict[str, Any] | None = None,
+) -> str | None:
+    """Compute a deterministic SHA-256 over the canonical issue features of a GeoJSON layer.
+
+    Same orthomosaic/site name with DIFFERENT issues yields a distinct hash; identical issues
+    yield the same hash regardless of whitespace or JSON key ordering.
+    """
+    doc = geojson_data
+    raw_bytes: bytes | None = None
+    if doc is None and geojson_path and str(geojson_path).strip():
+        gp = Path(str(geojson_path).strip()).expanduser()
+        if is_link_or_reparse_point(gp) or not gp.is_file():
+            return None
+        try:
+            raw_bytes = gp.read_bytes()
+            doc = json.loads(raw_bytes.decode("utf-8-sig"))
+        except Exception:
+            return hashlib.sha256(raw_bytes).hexdigest() if raw_bytes else None
+    if not isinstance(doc, dict) or not isinstance(doc.get("features"), list):
+        return hashlib.sha256(raw_bytes).hexdigest() if raw_bytes else None
+
+    canonical_rows: list[str] = []
+    class_keys = (
+        "class_index", "model_index", "class_id", "class_name", "class",
+        "category", "defect_type", "anomaly_type", "issue_type", "type", "label", "name",
+        "excluded", "review_status", "status",
+    )
+    for feat in doc["features"]:
+        if not isinstance(feat, dict):
+            continue
+        geom = feat.get("geometry")
+        if not isinstance(geom, dict) or not geom.get("type"):
+            continue
+        props = feat.get("properties") if isinstance(feat.get("properties"), dict) else {}
+        cls_sig = {k: props[k] for k in class_keys if k in props and props[k] is not None}
+        canonical_rows.append(
+            json.dumps(
+                [str(geom.get("type")), _round_geojson_coords_recursive(geom.get("coordinates")), cls_sig],
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+        )
+    canonical_rows.sort()
+    h = hashlib.sha256()
+    h.update(f"heliorise-issues-v1:{len(canonical_rows)}:".encode("utf-8"))
+    for r_str in canonical_rows:
+        h.update(r_str.encode("utf-8"))
+        h.update(b"\n")
+    return h.hexdigest()
 
 
 _LAYOUT_SKIP_CLASS_NAMES: frozenset[str] = frozenset({
@@ -120,7 +186,7 @@ def _resolve_feature_class(
                         return None, "layout"
                     return entry, None
             except (TypeError, ValueError):
-                pass
+                logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 124")
 
     if raw_cid not in (None, "") and not isinstance(raw_cid, bool):
         try:
@@ -131,7 +197,7 @@ def _resolve_feature_class(
                     return None, "layout"
                 return entry, None
         except (TypeError, ValueError):
-            pass
+            logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 135")
 
     if use_default_for_unclassified and default_class_index is not None and int(default_class_index) in by_index:
         entry = by_index[int(default_class_index)]
@@ -261,6 +327,141 @@ def _first_sample_coord(features: list[Any]) -> tuple[float, float] | None:
     return None
 
 
+def _exterior_pixels(cand_bg: np.ndarray) -> np.ndarray:
+    """Return just the four-connected border component, retaining interior extremes."""
+    try:
+        import cv2
+    except ImportError:
+        return _exterior_pixels_python(cand_bg)
+    # Join all edge seeds with a temporary one-pixel ring. Flood in native code.
+    padded = np.pad(cand_bg.astype(np.uint8), 1, constant_values=1)
+    cv2.floodFill(padded, None, (0, 0), 2, flags=4)
+    return padded[1:-1, 1:-1] == 2
+
+
+def _exterior_pixels_python(cand_bg: np.ndarray) -> np.ndarray:
+    """Fallback for installations without the optional image extra."""
+    from collections import deque as _deque
+    mh, mw = cand_bg.shape
+    visited = np.zeros((mh, mw), dtype=bool)
+    q: _deque[tuple[int, int]] = _deque()
+    for bx in range(mw):
+        if cand_bg[0, bx] and not visited[0, bx]:
+            visited[0, bx] = True
+            q.append((0, bx))
+        if cand_bg[mh - 1, bx] and not visited[mh - 1, bx]:
+            visited[mh - 1, bx] = True
+            q.append((mh - 1, bx))
+    for by in range(mh):
+        if cand_bg[by, 0] and not visited[by, 0]:
+            visited[by, 0] = True
+            q.append((by, 0))
+        if cand_bg[by, mw - 1] and not visited[by, mw - 1]:
+            visited[by, mw - 1] = True
+            q.append((by, mw - 1))
+    while q:
+        cy, cx = q.popleft()
+        if cy > 0 and cand_bg[cy - 1, cx] and not visited[cy - 1, cx]:
+            visited[cy - 1, cx] = True
+            q.append((cy - 1, cx))
+        if cy + 1 < mh and cand_bg[cy + 1, cx] and not visited[cy + 1, cx]:
+            visited[cy + 1, cx] = True
+            q.append((cy + 1, cx))
+        if cx > 0 and cand_bg[cy, cx - 1] and not visited[cy, cx - 1]:
+            visited[cy, cx - 1] = True
+            q.append((cy, cx - 1))
+        if cx + 1 < mw and cand_bg[cy, cx + 1] and not visited[cy, cx + 1]:
+            visited[cy, cx + 1] = True
+            q.append((cy, cx + 1))
+    return visited
+
+
+def _purge_auto_hard_negatives_for_asset(
+    app_home: Path,
+    asset_path: str | Path,
+    *,
+    issues_sha256: str | None = None,
+) -> int:
+    """Remove prior auto-penalized `fp_*` hard-negative folders belonging to `asset_path` before a re-run."""
+    # HR-60-RERUN-REPLACE: Deregister and delete superseded auto-penalized hard negatives for the same orthomosaic.
+    from .negative_samples import NegativeSampleStore
+
+    hn_root = Path(app_home).expanduser().resolve() / "negative_samples" / "hard_negatives"
+    if not hn_root.is_dir():
+        return 0
+    norm_ap = str(Path(str(asset_path)).expanduser().resolve(strict=False)).replace("\\", "/").casefold()
+    neg_store_path = Path(app_home).expanduser().resolve() / "negative_samples" / "negative_samples.json"
+    neg_store = NegativeSampleStore(neg_store_path) if neg_store_path.is_file() else None
+    removed_folders = 0
+    for fp_dir in sorted(hn_root.glob("*/fp_*")):
+        if not fp_dir.is_dir() or is_link_or_reparse_point(fp_dir):
+            continue
+        mf_path = fp_dir / "hard_negative_manifest.json"
+        if not mf_path.is_file() or is_link_or_reparse_point(mf_path):
+            continue
+        try:
+            doc = json.loads(mf_path.read_text(encoding="utf-8"))
+            imgs = [im for im in (doc.get("images") or []) if isinstance(im, dict)]
+            if not imgs:
+                continue
+            matches = [
+                im for im in imgs
+                if str(Path(str(im.get("source_asset") or "")).expanduser().resolve(strict=False)).replace("\\", "/").casefold() == norm_ap
+            ]
+            doc_issue_sha = str(doc.get("issues_sha256") or "").strip().lower()
+            want_issue_sha = str(issues_sha256 or "").strip().lower()
+            issues_compatible = (not want_issue_sha) or (not doc_issue_sha) or (doc_issue_sha == want_issue_sha)
+            if len(matches) == len(imgs) and issues_compatible:
+                if neg_store is not None:
+                    img_dir_cf = str((fp_dir / "images").resolve(strict=False)).replace("\\", "/").casefold()
+                    for src in list(neg_store.list_sources()):
+                        s_cf = str(Path(str(src.get("path") or "")).expanduser().resolve(strict=False)).replace("\\", "/").casefold()
+                        if s_cf == img_dir_cf and src.get("id"):
+                            neg_store.remove(str(src["id"]))
+                shutil.rmtree(fp_dir, ignore_errors=True)
+                removed_folders += 1
+        except (OSError, json.JSONDecodeError):
+            continue
+    return removed_folders
+
+
+def _export_penalties(store: SQLiteStore, run_id: str, job_id: str, ids: list[str],
+                      app_home: Path, module_type: str) -> int:
+    """Collect explicit exclusions in bounded queries and count only registered crops."""
+    from .module_types import module_type_folder_name
+    from .negative_samples import NegativeSampleStore, export_excluded_detection_crops
+
+    records = []
+    for offset in range(0, len(ids), 250):
+        records.extend(store.list_detections_by_ids(run_id, ids[offset:offset + 250]))
+    if len(records) != len(ids):
+        raise MissedGeoJSONImportError("The selection changed during hard-negative export.")
+    tech = module_type if module_type in {"crystalline_silicon", "thin_film", "other"} else "other"
+    digest = hashlib.sha256(json.dumps([job_id, sorted(ids)]).encode()).hexdigest()[:16]
+    root = app_home / "negative_samples"
+    folder = root / "hard_negatives" / module_type_folder_name(tech) / f"fp_{run_id[:12]}_{digest}"
+    manifest = folder / "hard_negative_manifest.json"
+    if is_link_or_reparse_point(folder) or is_link_or_reparse_point(manifest):
+        raise MissedGeoJSONImportError("Invalid hard-negative folder or manifest.")
+    if folder.exists():
+        saved = json.loads(manifest.read_text(encoding="utf-8"))
+        exported = saved["images"]
+        if saved["run_id"] != run_id:
+            raise MissedGeoJSONImportError("Hard-negative manifest belongs to another run.")
+    else:
+        exported = export_excluded_detection_crops(
+            records, folder, run_id=run_id, module_type=tech
+        )["exported"]
+    if {row["detection_id"] for row in exported} != set(ids):
+        raise MissedGeoJSONImportError(f"Only {len(exported)} of {len(ids)} hard-negative crops were exported.")
+    for row in exported:
+        crop = folder / row["crop"]
+        if crop.parent != folder / "images" or not is_regular_nonsymlink_file(crop):
+            raise MissedGeoJSONImportError("Missing or invalid hard-negative crop.")
+    NegativeSampleStore(root / "negative_samples.json").add_folder(str(folder / "images"), "normal_pv")
+    return len(exported)
+
+
 def import_missed_issues_from_geojson(
     *,
     store: SQLiteStore,
@@ -280,6 +481,7 @@ def import_missed_issues_from_geojson(
     reward_matched_positives: bool = True,
     penalize_unmatched_false_positives: bool = False,
     exclude_hotspots_from_2x_weight: bool = True,
+    _batch_in_progress: bool = False,
     overlap_iou_threshold: float = 0.20,
     containment_threshold: float = 0.45,
     min_area_px: float = 4.0,
@@ -288,8 +490,18 @@ def import_missed_issues_from_geojson(
     """Compare an external manual GeoJSON against active detections on an orthomosaic and import only missed issues."""
     from .geo import coerce_affine as _coerce_affine
 
+    # HR-60-SAME-CLS: Never auto-penalize unmatched YOLO boxes as 2.0x hard negatives when strict same-class matching is on.
+    if match_same_class_only:
+        penalize_unmatched_false_positives = False
+
     job = store.get_job_summary(job_id)
-    if job is None or job.get("kind") != "inference" or job.get("status") != "completed" or not job.get("run_id"):
+    comparing = bool(_batch_in_progress and job and job.get("status") == "running"
+                     and job.get("phase") == "geojson_compare")
+    replace_asset_feedback = bool(_batch_in_progress or replace_existing)
+    id_scope = "asset_latest" if replace_asset_feedback else str(job_id)
+    if not job or job.get("kind") != "inference" or not job.get("run_id") or (
+        job.get("status") != "completed" and not comparing
+    ):
         raise MissedGeoJSONImportError("Select a completed orthomosaic inference run before importing missed issues.")
     run_id = str(job["run_id"])
     result = job.get("result") or {}
@@ -305,7 +517,9 @@ def import_missed_issues_from_geojson(
                     break
             except (OSError, RuntimeError):
                 continue
-    if source_asset is None:
+        if source_asset is None:
+            raise MissedGeoJSONImportError("The selected orthomosaic does not belong to this inference run.")
+    else:
         source_asset = next((item for item in assets if item.get("coordinate_space") == "georeferenced"), None)
     if source_asset is None:
         raise MissedGeoJSONImportError("This inference run has no georeferenced orthomosaic asset to align GeoJSON coordinates against.")
@@ -341,8 +555,11 @@ def import_missed_issues_from_geojson(
     if not isinstance(doc, dict) or not isinstance(doc.get("features"), list):
         raise MissedGeoJSONImportError("GeoJSON must be a FeatureCollection containing a 'features' list.")
     features = doc["features"]
-    if not features:
+    if not features and not _batch_in_progress:
         raise MissedGeoJSONImportError("The supplied GeoJSON contains 0 features.")
+    issues_sha256 = compute_geojson_issues_sha256(geojson_data=doc)
+    if replace_asset_feedback and issues_sha256:
+        id_scope = f"issues_{issues_sha256[:16]}"
     if len(features) > 100000:
         raise MissedGeoJSONImportError("GeoJSON exceeds the 100,000-feature safety limit.")
 
@@ -367,9 +584,11 @@ def import_missed_issues_from_geojson(
         except Exception:
             input_crs = CRS.from_epsg(4326)
 
+    from .geo import create_accurate_transformer as _create_accurate_transformer
+
     source_transform = _coerce_affine(source_asset["transform"][:6])
     inverse_transform = ~source_transform
-    transformer = Transformer.from_crs(input_crs, raster_crs, always_xy=True)
+    transformer = _create_accurate_transformer(input_crs, raster_crs)
 
     raw_mod_type = (job.get("request") or {}).get("module_type") or result.get("module_type") or "other"
     try:
@@ -390,13 +609,15 @@ def import_missed_issues_from_geojson(
         cleared_before_import = int(cleared_res.get("cleared_count") or 0)
         proj_for_clear = str(job.get("project_id") or "")
         if proj_for_clear:
-            from .annotation import delete_reviewed_missed_issue, remove_confirmed_positive_feedback_for_detection
-            tp_clear_root = app_home / "reviewed_confirmed_positives" / proj_for_clear
-            missed_clear_root = app_home / "reviewed_missed_issues" / proj_for_clear
-            for cid in cleared_res.get("cleared_ids") or []:
-                delete_reviewed_missed_issue(output_root=missed_clear_root, annotation_id=str(cid))
-                remove_confirmed_positive_feedback_for_detection(
-                    tp_clear_root, job_id=job_id, detection_id=str(cid), asset_path=ortho_path
+            from .annotation import delete_reviewed_exports_bulk, remove_confirmed_positive_feedback_bulk
+            cleared_ids = [str(cid) for cid in (cleared_res.get("cleared_ids") or []) if str(cid or "").strip()]
+            if cleared_ids:
+                tp_clear_root = app_home / "reviewed_confirmed_positives" / proj_for_clear
+                missed_clear_root = app_home / "reviewed_missed_issues" / proj_for_clear
+                delete_reviewed_exports_bulk(output_root=missed_clear_root, annotation_ids=cleared_ids)
+                delete_reviewed_exports_bulk(output_root=tp_clear_root, annotation_ids=cleared_ids)
+                remove_confirmed_positive_feedback_bulk(
+                    tp_clear_root, job_id=job_id, detection_ids=cleared_ids, asset_path=ortho_path
                 )
 
     # Load all active non-rejected existing detections on this orthomosaic
@@ -469,10 +690,26 @@ def import_missed_issues_from_geojson(
             import rasterio
             from rasterio.enums import Resampling
             with rasterio.open(ortho_path) as _mds:
-                mw = min(int(_mds.width), 2048)
-                mh = min(int(_mds.height), 2048)
+                mw = min(int(_mds.width), 1024)
+                mh = min(int(_mds.height), 1024)
                 if mw >= 8 and mh >= 8:
-                    ortho_nodata_mask_2d = (_mds.dataset_mask(out_shape=(mh, mw), resampling=Resampling.nearest) > 0)
+                    mask_2d = (_mds.dataset_mask(out_shape=(mh, mw), resampling=Resampling.nearest) > 0)
+                    if bool(np.all(mask_2d)) and int(_mds.count) >= 1:
+                        band_idxs = list(range(1, min(int(_mds.count), 3) + 1))
+                        ov_bands = _mds.read(indexes=band_idxs, out_shape=(len(band_idxs), mh, mw), resampling=Resampling.nearest)
+                        if ov_bands.dtype == np.uint8:
+                            is_black = np.all(ov_bands <= 1, axis=0)
+                            is_white = np.all(ov_bands >= 254, axis=0)
+                            for cand_bg in (is_black, is_white):
+                                border_hits = (
+                                    int(cand_bg[0, :].sum()) + int(cand_bg[-1, :].sum())
+                                    + int(cand_bg[:, 0].sum()) + int(cand_bg[:, -1].sum())
+                                )
+                                if border_hits >= max(16, (mw + mh) // 5):
+                                    visited = _exterior_pixels(cand_bg)
+                                    if int(visited.sum()) < int(0.95 * mh * mw):
+                                        mask_2d = mask_2d & (~visited)
+                    ortho_nodata_mask_2d = mask_2d
                     ortho_mask_sx = float(mw) / float(width)
                     ortho_mask_sy = float(mh) / float(height)
         except Exception:
@@ -480,6 +717,8 @@ def import_missed_issues_from_geojson(
 
     missed_candidates: list[dict[str, Any]] = []
     imported_comp_polys: list[tuple[Polygon, int]] = []
+    scoring_refs: list[tuple[Polygon, int]] = []
+    scoring_seen: set[tuple[int, bytes]] = set()
 
     for feat_no, feature in enumerate(features, start=1):
         if not isinstance(feature, dict):
@@ -540,16 +779,27 @@ def import_missed_issues_from_geojson(
 
         for part in parts:
             try:
-                xy = [(float(pt[0]), float(pt[1])) for pt in part.exterior.coords]
-                if input_crs != raster_crs:
-                    xs, ys = transformer.transform([p[0] for p in xy], [p[1] for p in xy], errcheck=True)
-                else:
-                    xs, ys = [p[0] for p in xy], [p[1] for p in xy]
-                px_ring = [inverse_transform * (float(x), float(y)) for x, y in zip(xs, ys)]
-                if not all(math.isfinite(x) and math.isfinite(y) for x, y in px_ring):
+                def _ring_to_px(coords_seq: Any) -> list[tuple[float, float]] | None:
+                    r_xy = [(float(pt[0]), float(pt[1])) for pt in coords_seq]
+                    if input_crs != raster_crs:
+                        r_xs, r_ys = transformer.transform([p[0] for p in r_xy], [p[1] for p in r_xy], errcheck=True)
+                    else:
+                        r_xs, r_ys = [p[0] for p in r_xy], [p[1] for p in r_xy]
+                    r_px = [(inverse_transform @ (float(x), float(y)) if hasattr(inverse_transform, '__matmul__') else inverse_transform * (float(x), float(y))) for x, y in zip(r_xs, r_ys)]
+                    if not r_px or not all(math.isfinite(x) and math.isfinite(y) for x, y in r_px):
+                        return None
+                    return r_px
+
+                px_ring = _ring_to_px(part.exterior.coords)
+                if px_ring is None:
                     skipped_outside_or_invalid += 1
                     continue
-                px_poly = Polygon(px_ring)
+                px_holes: list[list[tuple[float, float]]] = []
+                for interior in part.interiors:
+                    h_px = _ring_to_px(interior.coords)
+                    if h_px is not None and len(h_px) >= 4:
+                        px_holes.append(h_px)
+                px_poly = Polygon(px_ring, px_holes)
                 if not px_poly.is_valid:
                     px_poly = make_valid(px_poly)
             except Exception:
@@ -589,6 +839,13 @@ def import_missed_issues_from_geojson(
                 if comp_poly is None:
                     skipped_outside_or_invalid += 1
                     continue
+
+                # Count eligible reference issues independently of review containment,
+                # class relaxation, union coverage and the feedback export policy.
+                ref_key = (cls_idx, comp_poly.normalize().wkb)
+                if ref_key not in scoring_seen:
+                    scoring_refs.append((comp_poly, cls_idx))
+                    scoring_seen.add(ref_key)
 
                 # 1. Check against active existing detections on this orthomosaic
                 already_hit = False
@@ -666,8 +923,11 @@ def import_missed_issues_from_geojson(
                                     matched_model_row = existing_det_rows[h_i]
                                     best_cls_name = str(existing_det_rows[h_i].get("class_display_name") or existing_det_rows[h_i].get("class_name") or best_cls_name)
                         rounded_sig_m = [[round(pt[0], 1), round(pt[1], 1)] for pt in obb_pts]
+                        # HR-85-MANUAL-ID-COLLISION: Always include job_id in SQLite detection IDs
+                        # so re-running the same orthomosaic + GeoJSON never collides with an older run's PK,
+                        # while keeping `identity_scope=id_scope` for on-disk training feedback deduplication.
                         mdigest = hashlib.sha256(
-                            json.dumps([job_id, str(ortho_path), "matched", cls_idx, rounded_sig_m], separators=(",", ":")).encode("utf-8")
+                            json.dumps([str(job_id), id_scope, str(ortho_path), "matched", cls_idx, rounded_sig_m], separators=(",", ":")).encode("utf-8")
                         ).hexdigest()[:16]
                         conf_tag = f" · YOLO conf={best_conf:.2f} ({best_cls_name})" if best_conf > 0 else ""
                         matched_note = (f"[Detected by Model{conf_tag}] " + (raw_notes if raw_notes else f"Reference issue from {source_label}"))[:1000]
@@ -710,7 +970,7 @@ def import_missed_issues_from_geojson(
                 imported_comp_polys.append((comp_poly, cls_idx))
                 rounded_sig = [[round(pt[0], 1), round(pt[1], 1)] for pt in obb_pts]
                 stable_digest = hashlib.sha256(
-                    json.dumps([job_id, str(ortho_path), cls_idx, rounded_sig], separators=(",", ":")).encode("utf-8")
+                    json.dumps([str(job_id), id_scope, str(ortho_path), cls_idx, rounded_sig], separators=(",", ":")).encode("utf-8")
                 ).hexdigest()[:16]
                 ann_id = f"man-geo-{stable_digest}"
                 train_obb = _training_tile_obb_for_polygon(obb_pts, width, height)
@@ -726,8 +986,18 @@ def import_missed_issues_from_geojson(
                     "consolidated_for_thermal": was_consolidated_for_thermal,
                 })
 
-    context = store.get_review_asset_context(job_id, ortho_path)
+    context = store.get_review_asset_context(job_id, ortho_path, _batch_in_progress=comparing)
     output_root = app_home / "reviewed_missed_issues" / context["project_id"]
+    tp_project_root = app_home / "reviewed_confirmed_positives" / context["project_id"]
+    if replace_asset_feedback:
+        asset_sha = str((source_asset or {}).get("sha256") or "").strip() or None
+        purge_reviewed_exports_for_asset(
+            output_root=output_root, asset_path=ortho_path, asset_sha256=asset_sha, issues_sha256=issues_sha256
+        )
+        purge_reviewed_exports_for_asset(
+            output_root=tp_project_root, asset_path=ortho_path, asset_sha256=asset_sha, issues_sha256=issues_sha256
+        )
+        _purge_auto_hard_negatives_for_asset(app_home, ortho_path, issues_sha256=issues_sha256)
     taxonomy = canonical_class_taxonomy()
 
     imported_ids: list[str] = []
@@ -752,6 +1022,10 @@ def import_missed_issues_from_geojson(
             job_id=job_id,
             taxonomy=taxonomy,
             oversample_missed=True,
+            module_type=norm_mod_type,
+            consolidate_classes=req_consolidate,
+            identity_scope=id_scope,
+            issues_sha256=issues_sha256,
         ) if missed_2x_items else []
         tp_1x_root_for_hotspots = app_home / "reviewed_confirmed_positives" / context["project_id"]
         batch_saved_1x = export_reviewed_missed_issues_batch(
@@ -762,6 +1036,10 @@ def import_missed_issues_from_geojson(
             job_id=job_id,
             taxonomy=taxonomy,
             oversample_missed=False,
+            module_type=norm_mod_type,
+            consolidate_classes=req_consolidate,
+            identity_scope=id_scope,
+            issues_sha256=issues_sha256,
         ) if missed_1x_hotspot_items else []
         batch_saved = [*batch_saved_2x, *batch_saved_1x]
         saved_by_ann = {rec["annotation_id"]: rec for rec in batch_saved}
@@ -808,10 +1086,22 @@ def import_missed_issues_from_geojson(
         raw_folder_cfg = str((full_job.get("request") or {}).get("raw_folder_path") or "").strip()
         if raw_folder_cfg:
             rf_path = Path(raw_folder_cfg).expanduser()
-            if rf_path.is_dir():
-                for rp in rf_path.rglob("*"):
-                    if rp.suffix.lower() in {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp", ".webp"} and rp.is_file():
-                        local_raw_by_name.setdefault(rp.name.casefold(), rp)
+            if not is_link_or_reparse_point(rf_path) and rf_path.is_dir():
+                _raw_seen = 0
+                for _cur_r, _dirs_r, _files_r in os.walk(rf_path, topdown=True, followlinks=False):
+                    _cur_p = Path(_cur_r)
+                    _dirs_r[:] = [d for d in _dirs_r if not d.startswith(".") and not is_link_or_reparse_point(_cur_p / d)]
+                    for _fn_r in _files_r:
+                        if Path(_fn_r).suffix.lower() not in {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp", ".webp"}:
+                            continue
+                        _rp = _cur_p / _fn_r
+                        if is_regular_nonsymlink_file(_rp):
+                            local_raw_by_name.setdefault(_fn_r.casefold(), _rp)
+                            _raw_seen += 1
+                            if _raw_seen >= 20000:
+                                break
+                    if _raw_seen >= 20000:
+                        break
 
         # Strictly measure temperatures ONLY from raw thermal images OR an explicitly provided Thermal Reflectance Map
         eff_refl_path = str(
@@ -835,148 +1125,216 @@ def import_missed_issues_from_geojson(
                     ortho_height=height,
                 )
             except Exception:
+                logging.getLogger(__name__).debug("Reflectance temperature lookup skipped during GeoJSON import", exc_info=True)
                 refl_measured_list = []
 
-        for cand_i, cand in enumerate(missed_candidates):
-            ann_id = cand["annotation_id"]
-            saved_rec = saved_by_ann.get(ann_id)
-            if saved_rec is None:
+        # HR-63-BATCH-PERF: Open one shared window reader & precompute detection geometry once across all missed candidates.
+        from contextlib import ExitStack as _DiagExitStack
+        from .config import load_class_map as _load_diag_cmap
+        from .missed_diagnostics import append_missed_diagnostic_logs_batch, diagnose_missed_issue
+        from .tiling import make_tile_windows as _make_diag_windows
+
+        _diag_req = (full_job.get("request") or {}) if isinstance(full_job.get("request"), dict) else {}
+        _tp_str = str(_diag_req.get("tile_profile") or "1024x1024").lower()
+        try:
+            _d_tw, _d_th = (max(64, int(x)) for x in _tp_str.split("x", 1))
+        except Exception:
+            _d_tw, _d_th = 1024, 1024
+        _d_ov = float(_diag_req.get("overlap") if _diag_req.get("overlap") is not None else 0.20)
+        if _d_ov > 1.0:
+            _d_ov /= 100.0
+        _diag_windows = _make_diag_windows(width, height, overlap_fraction=_d_ov, tile_width=_d_tw, tile_height=_d_th) if (width > _d_tw or height > _d_th) else []
+        _diag_model_entries: list[tuple[str, dict[str, Any], Polygon, tuple[float, float, float, float], float]] = []
+        for _er in existing_rows:
+            _er_id = str(_er.get("id") or "")
+            if not _er_id or _er_id.startswith("man-"):
                 continue
-            cls_entry = cand["class_entry"]
-            c_props = cand.get("properties") or {}
-            extra_meas: dict[str, Any] = {"imported_from_geojson": True, "model_matched": False, "geojson_match_state": "missed_by_model", "original_geojson_class": cand.get("original_geojson_class"), "consolidated_for_thermal": bool(cand.get("consolidated_for_thermal"))}
-            for src_k, dst_k in (
-                ("temperature_max", "t_max_c"), ("t_max_c", "t_max_c"), ("max_temp", "t_max_c"), ("max", "t_max_c"),
-                ("temperature_min", "t_min_c"), ("t_min_c", "t_min_c"), ("min_temp", "t_min_c"), ("min", "t_min_c"),
-                ("temperature_difference", "delta_t_c"), ("delta_t_c", "delta_t_c"), ("delta_temp", "delta_t_c"), ("delta", "delta_t_c"),
-            ):
-                val_t = c_props.get(src_k)
-                if val_t is not None and dst_k not in extra_meas:
-                    try:
-                        fv = float(val_t)
-                        if math.isfinite(fv):
-                            extra_meas[dst_k] = fv
-                    except (TypeError, ValueError):
-                        pass
-
-            near_paths_out: list[str] = []
-            near_markers_out: list[dict[str, Any]] = []
-            if registered_frames:
+            _er_pts = ((_er.get("geometry") or {}).get("polygon") if isinstance(_er.get("geometry"), dict) else None) or _er.get("polygon")
+            if isinstance(_er_pts, list) and len(_er_pts) >= 3:
                 try:
-                    from .inference import project_ortho_box_to_nearest_raw_frames
-                    p_paths, p_markers = project_ortho_box_to_nearest_raw_frames(cand["polygon"], registered_frames, top_k=4)
-                    near_paths_out = list(p_paths)
-                    near_markers_out = list(p_markers)
+                    _erp = Polygon(_er_pts)
+                    if _erp.is_valid and _erp.area > 0:
+                        _diag_model_entries.append((_er_id, _er, _erp, _erp.bounds, float(_erp.area)))
                 except Exception:
-                    pass
-            if not near_markers_out and local_raw_by_name:
-                from urllib.parse import unquote
-                for att in list(c_props.get("attachments") or []) + list(c_props.get("raw_images") or []):
-                    if not isinstance(att, dict):
-                        continue
-                    loc = att.get("location")
-                    px_loc = [float(loc[0]), float(loc[1])] if (isinstance(loc, (list, tuple)) and len(loc) == 2 and (loc[0] or loc[1])) else None
-                    if px_loc is None:
-                        continue
-                    raw_key = ""
-                    if isinstance(att.get("service"), dict):
-                        raw_key = str(att["service"].get("key") or "")
-                    if not raw_key and att.get("src"):
-                        raw_key = unquote(str(att["src"]))
-                    bname = Path(raw_key.split("&")[0].replace("\\", "/")).name.casefold()
-                    matched_local = local_raw_by_name.get(bname)
-                    if matched_local is not None and str(matched_local) not in near_paths_out:
-                        iw, ih = 640, 512
-                        try:
-                            from PIL import Image
-                            with Image.open(matched_local) as im_chk:
-                                iw, ih = im_chk.size
-                        except Exception:
-                            pass
-                        near_paths_out.append(str(matched_local))
-                        near_markers_out.append({
-                            "image_path": str(matched_local),
-                            "image_name": matched_local.name,
-                            "marker_px": px_loc,
-                            "image_size": [iw, ih],
-                            "inside_frame": True,
-                        })
-                        if len(near_markers_out) >= 4:
-                            break
-            if near_paths_out:
-                extra_meas["nearest_raw_images"] = near_paths_out
-            if near_markers_out:
-                extra_meas["raw_image_markers"] = near_markers_out
-            # Measure from raw thermal frames first when available; fall back to explicit Reflectance Map when provided
-            if near_markers_out and "t_max_c" not in extra_meas:
-                try:
-                    from .radiometry import is_mechanical_zero_class, measure_raw_frame_temperatures, mechanical_zero_measurement, reconcile_multiframe_glare_temperatures
-                    if is_mechanical_zero_class(cand["class_index"]):
-                        extra_meas.update(mechanical_zero_measurement())
-                    else:
-                        raw_views_tm = []
-                        for pm in near_markers_out[:2]:
-                            if pm.get("inside_frame") and pm.get("image_path") and (pm.get("polygon_px") or pm.get("marker_px")):
-                                poly_q = pm.get("polygon_px")
-                                if not poly_q and pm.get("marker_px"):
-                                    mx_p, my_p = float(pm["marker_px"][0]), float(pm["marker_px"][1])
-                                    poly_q = [[mx_p - 8, my_p - 8], [mx_p + 8, my_p - 8], [mx_p + 8, my_p + 8], [mx_p - 8, my_p + 8]]
-                                tm_r = measure_raw_frame_temperatures(pm["image_path"], [{"class_index": cand["class_index"], "polygon_px": poly_q}])
-                                if tm_r and tm_r[0] and tm_r[0].get("t_max_c") is not None:
-                                    raw_views_tm.append(tm_r[0])
-                        if raw_views_tm:
-                            extra_meas.update(reconcile_multiframe_glare_temperatures(raw_views_tm))
-                except Exception:
-                    pass
-            if cand_i < len(refl_measured_list) and refl_measured_list[cand_i]:
-                for tk, tv in refl_measured_list[cand_i].items():
-                    if tk not in extra_meas or extra_meas[tk] is None:
-                        extra_meas[tk] = tv
-
+                    continue
+        _deferred_diag_logs: list[dict[str, Any]] = []
+        _bulk_missed_db_items: list[dict[str, Any]] = []
+        with _DiagExitStack() as _diag_stack:
+            _diag_reader: tuple[Any, Any, Any] | None = None
             try:
-                from .missed_diagnostics import diagnose_missed_issue
-                extra_meas["missed_diagnosis"] = diagnose_missed_issue(
-                    app_home=app_home,
-                    store=store,
-                    job_id=job_id,
-                    detection_id=ann_id,
-                    asset_path=ortho_path,
-                    polygon=cand["polygon"],
-                    class_index=int(cand["class_index"]),
-                    class_name=str(cls_entry["name"]),
-                    origin="geojson_imported",
-                    near_markers=near_markers_out,
-                    probe_model=False,
-                )
+                from .ingest import inspect_asset as _insp_diag
+                from .inference import _open_asset_window_reader as _open_diag_rw
+                _d_info = _insp_diag(ortho_path, calculate_hash=False)
+                _d_rw, _d_vr = _diag_stack.enter_context(_open_diag_rw(ortho_path, _d_info))
+                _diag_reader = (_d_info, _d_rw, _d_vr)
             except Exception:
-                pass
-
-            store.record_reviewed_missed_issue(
-                job_id=job_id,
-                asset_id=context["asset_id"],
-                dataset_id=(dataset_id_1x if (exclude_hotspots_from_2x_weight and str(cls_entry["name"]) == "hotspot" and dataset_id_1x) else dataset_id),
-                annotation_id=ann_id,
-                model_index=int(cand["class_index"]),
-                class_id=int(cls_entry["class_id"]),
-                class_name=str(cls_entry["name"]),
-                class_display_name=str(cls_entry["display_name"]),
-                polygon=cand["polygon"],
-                coordinate_space="georeferenced",
-                width=width,
-                height=height,
-                sample_image_path=saved_rec["image_path"],
-                sample_label_path=saved_rec["label_path"],
-                notes=cand["notes"],
-                review_status="confirmed",
-                extra_measurement=extra_meas,
+                _diag_reader = None
+            _diag_model_spatial = (
+                _spatial_index([entry[2] for entry in _diag_model_entries])
+                if _diag_model_entries
+                else (None, {}, {}, None)
             )
-            if callable(refresh_detection_module_association):
-                try:
-                    refresh_detection_module_association(job_id, ann_id)
-                except Exception:
-                    pass
-            imported_ids.append(ann_id)
+            _shared_diag_ctx: dict[str, Any] = {
+                "cmap": _load_diag_cmap(),
+                "job": job,
+                "windows": _diag_windows,
+                "model_det_entries": _diag_model_entries,
+                "model_det_spatial": _diag_model_spatial,
+                "preopened_reader": _diag_reader,
+                "deferred_logs": _deferred_diag_logs,
+            }
 
+            for cand_i, cand in enumerate(missed_candidates):
+                ann_id = cand["annotation_id"]
+                saved_rec = saved_by_ann.get(ann_id)
+                if saved_rec is None:
+                    continue
+                cls_entry = cand["class_entry"]
+                c_props = cand.get("properties") or {}
+                extra_meas: dict[str, Any] = {"imported_from_geojson": True, "model_matched": False, "geojson_match_state": "missed_by_model", "original_geojson_class": cand.get("original_geojson_class"), "consolidated_for_thermal": bool(cand.get("consolidated_for_thermal"))}
+                for src_k, dst_k in (
+                    ("temperature_max", "t_max_c"), ("t_max_c", "t_max_c"), ("max_temp", "t_max_c"), ("max", "t_max_c"),
+                    ("temperature_min", "t_min_c"), ("t_min_c", "t_min_c"), ("min_temp", "t_min_c"), ("min", "t_min_c"),
+                    ("temperature_difference", "delta_t_c"), ("delta_t_c", "delta_t_c"), ("delta_temp", "delta_t_c"), ("delta", "delta_t_c"),
+                ):
+                    val_t = c_props.get(src_k)
+                    if val_t is not None and dst_k not in extra_meas:
+                        try:
+                            fv = float(val_t)
+                            if math.isfinite(fv):
+                                extra_meas[dst_k] = fv
+                        except (TypeError, ValueError):
+                            logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 974")
+
+                near_paths_out: list[str] = []
+                near_markers_out: list[dict[str, Any]] = []
+                if registered_frames:
+                    try:
+                        from .inference import project_ortho_box_to_nearest_raw_frames
+                        p_paths, p_markers = project_ortho_box_to_nearest_raw_frames(cand["polygon"], registered_frames, top_k=4)
+                        near_paths_out = list(p_paths)
+                        near_markers_out = list(p_markers)
+                    except Exception:
+                        logging.getLogger(__name__).debug("Non-fatal fallback at line 984", exc_info=True)
+                if not near_markers_out and local_raw_by_name:
+                    from urllib.parse import unquote
+                    for att in list(c_props.get("attachments") or []) + list(c_props.get("raw_images") or []):
+                        if not isinstance(att, dict):
+                            continue
+                        loc = att.get("location")
+                        px_loc = [float(loc[0]), float(loc[1])] if (isinstance(loc, (list, tuple)) and len(loc) == 2 and (loc[0] or loc[1])) else None
+                        if px_loc is None:
+                            continue
+                        raw_key = ""
+                        if isinstance(att.get("service"), dict):
+                            raw_key = str(att["service"].get("key") or "")
+                        if not raw_key and att.get("src"):
+                            raw_key = unquote(str(att["src"]))
+                        bname = Path(raw_key.split("&")[0].replace("\\", "/")).name.casefold()
+                        matched_local = local_raw_by_name.get(bname)
+                        if matched_local is not None and str(matched_local) not in near_paths_out:
+                            iw, ih = 640, 512
+                            try:
+                                from PIL import Image
+                                with Image.open(matched_local) as im_chk:
+                                    iw, ih = im_chk.size
+                            except Exception:
+                                logging.getLogger(__name__).debug("Non-fatal fallback at line 1008", exc_info=True)
+                            near_paths_out.append(str(matched_local))
+                            near_markers_out.append({
+                                "image_path": str(matched_local),
+                                "image_name": matched_local.name,
+                                "marker_px": px_loc,
+                                "image_size": [iw, ih],
+                                "inside_frame": True,
+                            })
+                            if len(near_markers_out) >= 4:
+                                break
+                if near_paths_out:
+                    extra_meas["nearest_raw_images"] = near_paths_out
+                if near_markers_out:
+                    extra_meas["raw_image_markers"] = near_markers_out
+                # Measure from raw thermal frames first when available; fall back to explicit Reflectance Map when provided
+                if near_markers_out and "t_max_c" not in extra_meas:
+                    try:
+                        from .radiometry import is_mechanical_zero_class, measure_raw_frame_temperatures, mechanical_zero_measurement, reconcile_multiframe_glare_temperatures
+                        if is_mechanical_zero_class(cand["class_index"]):
+                            extra_meas.update(mechanical_zero_measurement())
+                        else:
+                            raw_views_tm = []
+                            for pm in near_markers_out[:2]:
+                                if pm.get("inside_frame") and pm.get("image_path") and (pm.get("polygon_px") or pm.get("marker_px")):
+                                    poly_q = pm.get("polygon_px")
+                                    if not poly_q and pm.get("marker_px"):
+                                        mx_p, my_p = float(pm["marker_px"][0]), float(pm["marker_px"][1])
+                                        poly_q = [[mx_p - 8, my_p - 8], [mx_p + 8, my_p - 8], [mx_p + 8, my_p + 8], [mx_p - 8, my_p + 8]]
+                                    tm_r = measure_raw_frame_temperatures(pm["image_path"], [{"class_index": cand["class_index"], "polygon_px": poly_q}])
+                                    if tm_r and tm_r[0] and tm_r[0].get("t_max_c") is not None:
+                                        raw_views_tm.append(tm_r[0])
+                            if raw_views_tm:
+                                extra_meas.update(reconcile_multiframe_glare_temperatures(raw_views_tm))
+                    except Exception:
+                        logging.getLogger(__name__).debug("Non-fatal fallback at line 1043", exc_info=True)
+                if cand_i < len(refl_measured_list) and refl_measured_list[cand_i]:
+                    for tk, tv in refl_measured_list[cand_i].items():
+                        if tk not in extra_meas or extra_meas[tk] is None:
+                            extra_meas[tk] = tv
+
+                try:
+                    from .missed_diagnostics import diagnose_missed_issue
+                    extra_meas["missed_diagnosis"] = diagnose_missed_issue(
+                        app_home=app_home,
+                        store=store,
+                        job_id=job_id,
+                        detection_id=ann_id,
+                        asset_path=ortho_path,
+                        polygon=cand["polygon"],
+                        class_index=int(cand["class_index"]),
+                        class_name=str(cls_entry["name"]),
+                        origin="geojson_imported",
+                        near_markers=near_markers_out,
+                        probe_model=False,
+                    )
+                except Exception:
+                    logging.getLogger(__name__).debug("Non-fatal fallback at line 1065", exc_info=True)
+
+                _bulk_missed_db_items.append({
+                    "dataset_id": (dataset_id_1x if (exclude_hotspots_from_2x_weight and str(cls_entry["name"]) == "hotspot" and dataset_id_1x) else dataset_id),
+                    "annotation_id": ann_id,
+                    "model_index": int(cand["class_index"]),
+                    "class_id": int(cls_entry["class_id"]),
+                    "class_name": str(cls_entry["name"]),
+                    "class_display_name": str(cls_entry["display_name"]),
+                    "polygon": cand["polygon"],
+                    "coordinate_space": "georeferenced",
+                    "width": width,
+                    "height": height,
+                    "sample_image_path": saved_rec["image_path"],
+                    "sample_label_path": saved_rec["label_path"],
+                    "notes": cand["notes"],
+                    "review_status": "confirmed",
+                    "extra_measurement": extra_meas,
+                })
+                imported_ids.append(ann_id)
+        if _deferred_diag_logs:
+            append_missed_diagnostic_logs_batch(app_home, _deferred_diag_logs)
+        if _bulk_missed_db_items:
+            if hasattr(store, "record_reviewed_missed_issues_bulk"):
+                store.record_reviewed_missed_issues_bulk(
+                    job_id=job_id,
+                    asset_id=context["asset_id"],
+                    items=_bulk_missed_db_items,
+                    _batch_in_progress=comparing,
+                )
+            else:
+                for _it in _bulk_missed_db_items:
+                    store.record_reviewed_missed_issue(_batch_in_progress=comparing, job_id=job_id, asset_id=context["asset_id"], **_it)
+            if callable(refresh_detection_module_association):
+                for _aid in imported_ids:
+                    try:
+                        refresh_detection_module_association(job_id, _aid)
+                    except Exception:
+                        logging.getLogger(__name__).debug("Module association refresh skipped for %s", _aid, exc_info=True)
     matched_geojson_imported_ids: list[str] = []
     retired_raw_model_count = 0
     if review_geojson_only:
@@ -991,6 +1349,10 @@ def import_missed_issues_from_geojson(
                 job_id=job_id,
                 taxonomy=taxonomy,
                 oversample_missed=False,
+                module_type=norm_mod_type,
+                consolidate_classes=req_consolidate,
+                identity_scope=id_scope,
+            issues_sha256=issues_sha256,
             )
             tp_saved_map = {rec["annotation_id"]: rec for rec in tp_geo_saved}
             tp_ds_id = store.register_dataset(
@@ -1006,6 +1368,7 @@ def import_missed_issues_from_geojson(
                     "taxonomy_hash": taxonomy["hash"],
                 },
             )
+            _bulk_matched_tp_items: list[dict[str, Any]] = []
             for m_item in matched_geojson_review_items:
                 m_ann_id = m_item["annotation_id"]
                 m_saved = tp_saved_map.get(m_ann_id)
@@ -1037,7 +1400,7 @@ def import_missed_issues_from_geojson(
                             if math.isfinite(fv):
                                 m_meas[dst_k] = fv
                         except (TypeError, ValueError):
-                            pass
+                            logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 1157")
                 if "t_max_c" not in m_meas:
                     try:
                         m_job_doc = store.get_job(job_id) or {}
@@ -1057,36 +1420,51 @@ def import_missed_issues_from_geojson(
                             if tm_m and tm_m[0]:
                                 m_meas.update(tm_m[0])
                     except Exception:
-                        pass
-                store.record_reviewed_missed_issue(
-                    job_id=job_id,
-                    asset_id=context["asset_id"],
-                    dataset_id=tp_ds_id,
-                    annotation_id=m_ann_id,
-                    model_index=int(m_item["class_index"]),
-                    class_id=int(m_cls_entry["class_id"]),
-                    class_name=str(m_cls_entry["name"]),
-                    class_display_name=str(m_cls_entry["display_name"]),
-                    polygon=m_item["polygon"],
-                    coordinate_space="georeferenced",
-                    width=width,
-                    height=height,
-                    sample_image_path=m_saved["image_path"],
-                    sample_label_path=m_saved["label_path"],
-                    notes=m_item["notes"],
-                    review_status="confirmed",
-                    extra_measurement=m_meas,
-                )
+                        logging.getLogger(__name__).debug("Non-fatal fallback at line 1176", exc_info=True)
+                _bulk_matched_tp_items.append({
+                    "dataset_id": tp_ds_id,
+                    "annotation_id": m_ann_id,
+                    "model_index": int(m_item["class_index"]),
+                    "class_id": int(m_cls_entry["class_id"]),
+                    "class_name": str(m_cls_entry["name"]),
+                    "class_display_name": str(m_cls_entry["display_name"]),
+                    "polygon": m_item["polygon"],
+                    "coordinate_space": "georeferenced",
+                    "width": width,
+                    "height": height,
+                    "sample_image_path": m_saved["image_path"],
+                    "sample_label_path": m_saved["label_path"],
+                    "notes": m_item["notes"],
+                    "review_status": "confirmed",
+                    "extra_measurement": m_meas,
+                })
                 matched_geojson_imported_ids.append(m_ann_id)
-        # Retire raw model predictions from this Batch review canvas WITHOUT penalizing unmatched ones as false positives!
-        for ex_row in existing_rows:
-            ex_id = str(ex_row.get("id") or "")
-            if ex_id and not ex_id.startswith("man-"):
-                try:
-                    store.retire_detection(job_id, ex_id)
+            if _bulk_matched_tp_items:
+                if hasattr(store, "record_reviewed_missed_issues_bulk"):
+                    store.record_reviewed_missed_issues_bulk(
+                        job_id=job_id,
+                        asset_id=context["asset_id"],
+                        items=_bulk_matched_tp_items,
+                        _batch_in_progress=comparing,
+                    )
+                else:
+                    for _mit in _bulk_matched_tp_items:
+                        store.record_reviewed_missed_issue(_batch_in_progress=comparing, job_id=job_id, asset_id=context["asset_id"], **_mit)
+        # Retire raw model predictions from this Batch review canvas in ONE bulk SQLite transaction!
+        _raw_ids_to_retire = [
+            str(ex_row.get("id") or "")
+            for ex_row in existing_rows
+            if str(ex_row.get("id") or "") and not str(ex_row.get("id") or "").startswith("man-")
+        ]
+        if _raw_ids_to_retire:
+            if hasattr(store, "retire_detections_bulk"):
+                retired_raw_model_count += store.retire_detections_bulk(
+                    job_id, _raw_ids_to_retire, _batch_in_progress=comparing
+                )
+            else:
+                for _ex_id in _raw_ids_to_retire:
+                    store.retire_detection(job_id, _ex_id, _batch_in_progress=comparing)
                     retired_raw_model_count += 1
-                except Exception:
-                    pass
 
     # 3. Auto-grade matched True Positives (1.0x positive feedback) & unmatched False Positives (2.0x hard negatives)
     confirmed_true_positive_count = 0
@@ -1104,7 +1482,7 @@ def import_missed_issues_from_geojson(
                     {"status": "rejected", "notes": "[Ignored redundant sub-module box inside String Hot / CB Offline]"},
                 )
             except Exception:
-                pass
+                logging.getLogger(__name__).debug("Non-fatal fallback at line 1221", exc_info=True)
 
     if review_geojson_only:
         confirmed_true_positive_count = len(matched_geojson_imported_ids)
@@ -1124,12 +1502,12 @@ def import_missed_issues_from_geojson(
                     store.review_detection(m_id, {"status": "confirmed", "notes": new_note})
                 confirmed_true_positive_count += 1
             except Exception:
-                pass
+                logging.getLogger(__name__).debug("Non-fatal fallback at line 1241", exc_info=True)
             if not m_id.startswith("man-"):
                 m_pts = (m_row.get("geometry") or {}).get("polygon") or []
                 m_cls = int(m_row.get("model_index", m_row.get("class_index", 0)))
                 if len(m_pts) == 4 and m_cls in by_index:
-                    tp_hash = hashlib.sha256(f"{job_id}|{ortho_path}|{m_id}".encode("utf-8")).hexdigest()[:16]
+                    tp_hash = hashlib.sha256(f"{job_id}|{id_scope}|{ortho_path}|{m_id}".encode("utf-8")).hexdigest()[:16]
                     tp_export_items.append({
                         "annotation_id": f"tp-geo-{tp_hash}",
                         "class_index": m_cls,
@@ -1149,6 +1527,10 @@ def import_missed_issues_from_geojson(
                     job_id=job_id,
                     taxonomy=taxonomy,
                     oversample_missed=False,
+                    module_type=norm_mod_type,
+                    consolidate_classes=req_consolidate,
+                    identity_scope=id_scope,
+            issues_sha256=issues_sha256,
                 )
                 if tp_saved:
                     tp_sample_count = int(tp_saved[-1].get("sample_count", len(tp_saved)))
@@ -1166,7 +1548,7 @@ def import_missed_issues_from_geojson(
                         },
                     )
             except Exception:
-                pass
+                logging.getLogger(__name__).debug("Non-fatal fallback at line 1285", exc_info=True)
 
     if penalize_unmatched_false_positives and (not review_geojson_only) and existing_det_rows:
         fp_ids_to_export: list[str] = []
@@ -1176,40 +1558,23 @@ def import_missed_issues_from_geojson(
             e_id = str(e_row.get("id") or "")
             if not e_id or e_id.startswith("man-") or bool(e_row.get("manual")):
                 continue
-            try:
-                store.review_detection(
-                    e_id,
-                    {"status": "rejected", "notes": f"[Unmatched false positive vs {source_label} — 2.0x hard negative]"},
-                )
-                store.set_detection_excluded(e_id, True)
-                fp_ids_to_export.append(e_id)
-            except Exception:
-                pass
+            store.review_detection(
+                e_id,
+                {"status": "rejected", "notes": f"[Unmatched false positive vs {source_label} — 2.0x hard negative]"},
+            )
+            store.set_detection_excluded(e_id, True)
+            fp_ids_to_export.append(e_id)
         if fp_ids_to_export:
-            try:
-                from .module_types import module_type_folder_name
-                from .negative_samples import NegativeSampleStore, export_excluded_detection_crops
+            penalized_false_positive_count = _export_penalties(
+                store, run_id, job_id, fp_ids_to_export, app_home, norm_mod_type
+            )
 
-                eff_tech = norm_mod_type if norm_mod_type in {"crystalline_silicon", "thin_film", "other"} else "other"
-                folder_slug = module_type_folder_name(eff_tech)
-                hn_dir = (
-                    app_home / "negative_samples" / "hard_negatives" / folder_slug
-                    / f"fp_{run_id[:12]}_{hashlib.sha256((job_id + str(len(fp_ids_to_export))).encode('utf-8')).hexdigest()[:8]}"
-                )
-                fp_records = store.list_detections_by_ids(run_id, fp_ids_to_export)
-                if not hn_dir.exists() and fp_records:
-                    hn_res = export_excluded_detection_crops(
-                        fp_records, hn_dir, run_id=run_id, module_type=eff_tech
-                    )
-                    if int(hn_res.get("exported_count") or 0) > 0:
-                        neg_store = NegativeSampleStore(app_home / "negative_samples" / "negative_samples.json")
-                        neg_store.add_folder(str(hn_dir / "images"), "normal_pv")
-                        penalized_false_positive_count = int(hn_res["exported_count"])
-                if penalized_false_positive_count == 0:
-                    penalized_false_positive_count = len(fp_ids_to_export)
-            except Exception:
-                penalized_false_positive_count = len(fp_ids_to_export)
-
+    if not comparing:
+        raw_j = store.get_raw_job_result(job_id)
+        if isinstance(raw_j, dict) and isinstance(raw_j.get("result"), dict):
+            upd_res = dict(raw_j["result"])
+            upd_res["detection_count"] = upd_res["persisted_detection_count"] = store.active_detection_count(run_id)
+            store.update_job(job_id, result=upd_res)
     return {
         "status": "completed",
         "job_id": job_id,
@@ -1218,6 +1583,11 @@ def import_missed_issues_from_geojson(
         "orthomosaic_crs": raster_crs.to_string(),
         "total_geojson_features": len(features),
         "existing_active_detections": len(existing_polys),
+        "strict_detection_metrics": score_issue_detections(
+            scoring_refs,
+            ((poly, cls, float(row.get("confidence") or 0.0))
+             for poly, cls, row in zip(existing_polys, existing_classes, existing_det_rows)),
+        ),
         "cleared_existing_count": cleared_before_import,
         "imported_missed_count": len(imported_ids),
         "exclude_hotspots_from_2x_weight": bool(exclude_hotspots_from_2x_weight),
@@ -1233,6 +1603,7 @@ def import_missed_issues_from_geojson(
         "penalized_false_positive_count": penalized_false_positive_count,
         "ignored_nested_in_string_count": ignored_nested_in_string_count,
         "duplicate_in_geojson_skipped": skipped_duplicate_in_geojson,
+        "issues_sha256": issues_sha256,
         "layout_features_skipped": skipped_layout,
         "excluded_or_rejected_skipped": skipped_excluded_or_rejected,
         "unclassified_skipped": skipped_unclassified,

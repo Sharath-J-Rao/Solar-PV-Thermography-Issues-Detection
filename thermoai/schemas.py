@@ -32,14 +32,15 @@ class ReviewDecisionRequest(BaseModel):
 
 class AITrainingRecommendationRequest(BaseModel):
     """Request bounded AI training guidance for one selected project dataset."""
-    project_id: str = Field(min_length=1, max_length=128)
-    data_yaml: str = Field(min_length=1, max_length=4096)
+    project_id: str | None = Field(default=None, max_length=128)
+    data_yaml: str | None = Field(default=None, max_length=4096)
+    dataset_parent: str | None = Field(default=None, max_length=4096)
     current_config: dict[str, Any] = Field(default_factory=dict)
 
 
 class AITrainingExperimentPlanRequest(BaseModel):
     """Request a bounded set of independently approved training experiments."""
-    project_id: str = Field(min_length=1, max_length=128)
+    project_id: str | None = Field(default=None, max_length=128)
     data_yaml: str | None = Field(default=None, max_length=4096)
     dataset_parent: str | None = Field(default=None, max_length=4096)
     current_config: dict[str, Any] = Field(default_factory=dict)
@@ -51,6 +52,7 @@ class AITrainingExperimentPlanRequest(BaseModel):
     focus_classes: list[int] | None = None
     focus_replay_fraction: float = Field(default=0.0, ge=0.0, le=0.5)
     include_reviewed_missed_issues: bool = False
+    include_grayscale_mirrors: bool = False
     previous_comparison: dict[str, Any] | None = None
 
 
@@ -107,6 +109,7 @@ class PrepareDatasetRequest(BaseModel):
     focus_classes: list[int] | None = None
     focus_replay_fraction: float = Field(default=0.0, ge=0.0, le=0.5)
     include_reviewed_missed_issues: bool = False
+    include_grayscale_mirrors: bool = False
 
 
 class ReviewedMissedIssueRequest(BaseModel):
@@ -168,8 +171,10 @@ class CheckIssueInRawImagesRequest(BaseModel):
 
 
 class BatchDetectDiscoverRequest(BaseModel):
-    source_root: str = Field(min_length=1, max_length=1024)
+    source_root: str = Field(min_length=1, max_length=4096)
     module_type: str | None = Field(default=None, max_length=64)
+    master_geojson_path: str | None = Field(default=None, max_length=4096)
+    selected_tif_paths: list[str] | None = Field(default=None, max_length=2000)
 
 
 class OpenFolderRequest(BaseModel):
@@ -276,6 +281,9 @@ class MakeDatasetFolderRequest(BaseModel):
     # Optional fallback for incoming folders that do not encode technology in
     # their path. Explicit poly/thin_film path markers are detected automatically.
     module_type: str | None = Field(default=None, max_length=40)
+    master_geojson_path: str | None = Field(default=None, max_length=4096)
+    allow_folder_master_geojson: bool = True
+    selected_tif_paths: list[str] | None = Field(default=None, max_length=2000)
 
 
 class ModuleFootprintsInspectRequest(BaseModel):
@@ -338,6 +346,18 @@ class DetectRequest(BaseModel):
     iou: float = Field(default=0.45, ge=0.05, le=1.0)
     class_agnostic_nms: bool = True
     consolidate_technology_classes: bool = True
+    filter_untrained_classes: bool = True
+    model_classes: list[int] | None = Field(default=None, min_length=1, max_length=41)
+
+    @field_validator("model_classes", mode="before")
+    @classmethod
+    def _check_model_classes(cls, value):
+        if value is not None and (not isinstance(value, list) or any(
+            type(i) is not int or not 0 <= i < 41 for i in value
+        )):
+            raise ValueError("Choose model class indices from 0 through 40")
+        return value
+
     thermal_contrast_normalization: bool = False
     thermal_contrast_method: str = Field(default="none", pattern="^(none|auto|clahe|wallis|both)$")
     thermal_contrast_tables_only: bool = False
@@ -347,9 +367,13 @@ class DetectRequest(BaseModel):
     multi_view_verification: bool = True
     multi_view_min_frames: int = Field(default=3, ge=2, le=6)
     force_grayscale: bool = False
+    grayscale_fallback: bool = True
     hybrid_missed_defect_pipeline: bool = True
     pass2_conf_floor: float = Field(default=0.12, ge=0.03, le=0.50)
     pass2_min_delta_t_c: float = Field(default=2.5, ge=0.5, le=30.0)
+    hybrid_in_memory_loader: bool | None = None
+    hybrid_max_ram_mb: int | None = Field(default=None, ge=128, le=16384)
+    fast_batch_export: bool | None = None
 
 
 class GeoJSONDetectionInput(BaseModel):
@@ -379,7 +403,7 @@ class ExportONNXRequest(BaseModel):
 
 
 class BrowseRequest(BaseModel):
-    kind: str = Field(default="file", pattern="^(file|dir|zip)$")
+    kind: str = Field(default="file", pattern="^(file|files|dir|zip)$")
     title: str = Field(default="Select path")
     initial_dir: str = Field(default="", max_length=1024)
 
@@ -418,6 +442,7 @@ class VLMTrainConfigRequest(BaseModel):
     val_size: float = Field(default=0.10, ge=0.0, le=0.40)
     auto_merge_lora: bool = True
     output_dir: str | None = Field(default=None, max_length=1024)
+    resume_from_checkpoint: str | None = Field(default=None, max_length=1024)
 
 
 class VLMOllamaBuildRequest(BaseModel):

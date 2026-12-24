@@ -1,4 +1,3 @@
-import os
 from pathlib import Path
 
 import numpy as np
@@ -309,8 +308,6 @@ def test_freeze_bn_stats_switches_batchnorm_layers_to_eval() -> None:
     assert net[0].training is True
     assert net[1].training is False
     assert net[2].training is False
-
-
 
 
 @pytest.mark.parametrize("enabled,epoch,ignored", [(False, 2, False), (True, 1, False), (True, 2, True)])

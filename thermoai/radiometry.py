@@ -1,5 +1,6 @@
 """Traceable thermal measurements with conservative calibration/normalisation gates."""
 from __future__ import annotations
+import logging
 
 import math
 from dataclasses import dataclass, asdict
@@ -230,7 +231,7 @@ def _find_dji_irp_executable(explicit_path: str | Path | None = None) -> Path | 
                     try:
                         cand.chmod(cand.stat().st_mode | 0o111)
                     except OSError:
-                        pass
+                        logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 233")
                 return cand
     which_hit = shutil.which("dji_irp.exe") if os.name == "nt" else shutil.which("dji_irp")
     if which_hit:
@@ -318,7 +319,14 @@ def _extract_dji_celsius_via_irp_cli(image_path: Path, irp: Path) -> np.ndarray 
                 raw_data = np.fromfile(raw_i16, dtype=np.int16)
                 for (rh, rw) in candidate_shapes:
                     if raw_data.size == rh * rw:
-                        return raw_data.reshape((rh, rw)).astype(np.float32) / 10.0
+                        arr_i16 = raw_data.reshape((rh, rw)).astype(np.float32) / 10.0
+                        arr_i16[(arr_i16 <= -95.0) | (arr_i16 >= 650.0)] = np.nan
+                        fin_i16 = arr_i16[np.isfinite(arr_i16)]
+                        if fin_i16.size >= 16 and (
+                            float(np.max(fin_i16)) - float(np.min(fin_i16)) > 1e-4
+                            or float(np.max(np.abs(fin_i16))) > 1e-3
+                        ):
+                            return arr_i16
     except Exception:
         return None
     return None
@@ -435,7 +443,7 @@ def is_mechanical_zero_class(class_index: int | None = None, class_name: str | N
             if int(class_index) in MECHANICAL_ZERO_CLASS_INDICES:
                 return True
         except (TypeError, ValueError):
-            pass
+            logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 438")
     return False
 
 
@@ -857,25 +865,37 @@ def reconcile_multiframe_glare_temperatures(
     if len(valid) == 1:
         return dict(valid[0])
 
-    # Sort by t_max_c ascending so valid[0] is the lower-peak view and valid[-1] is the highest-peak view
+    # Sort by t_max_c ascending: ordered[-1] is the hottest view and ordered[-2] is the second-hottest view!
+    # Comparing ordered[-1] against ordered[-2] (rather than ordered[0]) prevents 1 oblique/edge cold view from
+    # falsely rejecting 2+ consistent hot views on a genuine multi-angle defect (HR-67-RAD-01).
     ordered = sorted(valid, key=lambda m: float(m.get("t_max_c") or 0.0))
-    low_m, high_m = ordered[0], ordered[-1]
+    second_m, high_m = ordered[-2], ordered[-1]
     t_high = float(high_m.get("t_max_c") or 0.0)
-    t_low = float(low_m.get("t_max_c") or 0.0)
+    t_second = float(second_m.get("t_max_c") or 0.0)
     dt_high = float(high_m.get("delta_t_c") or 0.0)
-    dt_low = float(low_m.get("delta_t_c") or 0.0)
+    dt_second = float(second_m.get("delta_t_c") or 0.0)
 
-    # If one frame has an extreme single-view spike (> 6°C hotter AND > 1.6x delta) compared to the
-    # second nearest view of the exact same cell/module, reject the specular glare view!
-    if (t_high - t_low) > 6.0 and dt_high > max(4.0, 1.6 * max(0.5, dt_low)):
-        chosen = dict(low_m)
-        chosen["measurement_quality"] = f"{low_m.get('measurement_quality', 'valid')}_multiview_glare_rejected"
+    # If the single hottest frame spikes > 6°C hotter AND > 1.6x delta above the second-hottest view,
+    # discard that specular-glare outlier and reconcile across the remaining clean view(s).
+    if (t_high - t_second) > 6.0 and dt_high > max(4.0, 1.6 * max(0.5, dt_second)):
+        clean_views = ordered[:-1]
+        if len(clean_views) == 1:
+            chosen = dict(clean_views[0])
+            chosen["measurement_quality"] = f"{clean_views[0].get('measurement_quality', 'valid')}_multiview_glare_rejected"
+            return chosen
+        avg_min_clean = round(sum(float(m.get("t_min_c") or 0.0) for m in clean_views) / len(clean_views), 2)
+        med_max_clean = round(float(np.median([float(m.get("t_max_c") or 0.0) for m in clean_views])), 2)
+        chosen = dict(clean_views[-1])
+        chosen["t_max_c"] = med_max_clean
+        chosen["t_min_c"] = avg_min_clean
+        chosen["t_ref_c"] = avg_min_clean
+        chosen["delta_t_c"] = round(med_max_clean - avg_min_clean, 2)
+        chosen["measurement_quality"] = f"{clean_views[-1].get('measurement_quality', 'valid')}_multiview_glare_rejected"
         return chosen
 
-    # Otherwise both views agree on a genuine thermal anomaly: average/stabilize healthy peer min & take consistent peak
-    avg_min = round(sum(float(m.get("t_min_c") or 0.0) for m in valid) / len(valid), 2)
-    # Use median/consensus peak across views so transient noise cannot inflate max
-    med_max = round(float(np.median([float(m.get("t_max_c") or 0.0) for m in valid])), 2)
+    # Otherwise views agree on a genuine thermal anomaly: stabilize healthy peer min & take median peak
+    avg_min = round(sum(float(m.get("t_min_c") or 0.0) for m in ordered) / len(ordered), 2)
+    med_max = round(float(np.median([float(m.get("t_max_c") or 0.0) for m in ordered])), 2)
     chosen = dict(high_m)
     chosen["t_max_c"] = med_max
     chosen["t_min_c"] = avg_min
@@ -971,6 +991,8 @@ def measure_reflectance_map_temperatures(
     ortho_width: int | None = None,
     ortho_height: int | None = None,
     context_radius_px: int = 1800,
+    progress_callback: Any | None = None,
+    cancel_check: Any | None = None,
 ) -> list[dict[str, object]]:
     """Measure calibrated °C temperatures strictly from an explicitly provided Thermal Reflectance Map GeoTIFF.
 
@@ -1060,6 +1082,9 @@ def measure_reflectance_map_temperatures(
                 and len(ortho_transform) >= 6
                 and refl_transform is not None
                 and not refl_transform.is_degenerate
+                # Rasterio uses the identity matrix for an ungeoreferenced TIFF.
+                # The visual map's CRS alone does not place the thermal pixels in world space.
+                and not (refl_crs is None and refl_transform.is_identity)
                 and (bool(refl_crs) or bool(ortho_crs))
             )
             crs_transformer = None
@@ -1111,7 +1136,68 @@ def measure_reflectance_map_temperatures(
                 else:
                     parsed_items.append((ci, cn, _map_poly_to_refl(arr_p)))
 
+            # HR-66-RADIOMETRY-STRTREE: Build spatial index over non-mechanical detections ONCE (O(N log N) vs O(N^2))
+            # and optionally preload compact reflectance rasters (<=256 MB as float32) to avoid N repeated ds.read() calls.
+            from PIL import Image as _PilImg, ImageDraw as _PilDraw
+            non_mech_polys: list[np.ndarray] = []
+            non_mech_bounds: list[tuple[float, float, float, float]] = []
+            shp_neighbor_boxes: list[Any] = []
+            try:
+                from shapely.geometry import box as _rad_box
+                from .obb import _spatial_candidates as _rad_cands, _spatial_index as _rad_idx
+                _has_rad_spatial = True
+            except Exception:
+                _rad_box = None  # type: ignore[assignment]
+                _rad_cands = None  # type: ignore[assignment]
+                _rad_idx = None  # type: ignore[assignment]
+                _has_rad_spatial = False
+
+            for oci, ocn, opoly in parsed_items:
+                if opoly is None or is_mechanical_zero_class(oci, ocn):
+                    continue
+                ox0, oy0 = float(np.min(opoly[:, 0])), float(np.min(opoly[:, 1]))
+                ox1, oy1 = float(np.max(opoly[:, 0])), float(np.max(opoly[:, 1]))
+                non_mech_polys.append(opoly)
+                non_mech_bounds.append((ox0, oy0, ox1, oy1))
+                if _has_rad_spatial and _rad_box is not None:
+                    shp_neighbor_boxes.append(_rad_box(ox0, oy0, max(ox0 + 1e-6, ox1), max(oy0 + 1e-6, oy1)))
+
+            rad_tree, rad_id_map, rad_wkb_map, rad_tree_idx = (
+                _rad_idx(shp_neighbor_boxes)
+                if (_has_rad_spatial and _rad_idx is not None and len(shp_neighbor_boxes) >= 8)
+                else (None, {}, {}, None)
+            )
+
+            full_celsius_cache: np.ndarray | None = None
+            if len(parsed_items) >= 4 and (W * H * 4) <= (256 * 1024 * 1024):
+                try:
+                    raw_full = ds.read(chosen_bidx)
+                    c_full = _convert_raster_window_to_celsius(
+                        np.asarray(raw_full),
+                        nodata_val=b_nodata,
+                        scale=b_scale,
+                        offset=b_offset,
+                        unit=b_unit,
+                        tags_low=tags_low,
+                    )
+                    del raw_full
+                    if c_full is not None and alpha_bidx is not None:
+                        a_full = ds.read(alpha_bidx)
+                        c_full[np.asarray(a_full) <= 0] = np.nan
+                        del a_full
+                    full_celsius_cache = c_full
+                except MemoryError:
+                    full_celsius_cache = None
+
+            total_items = len(parsed_items)
             for idx_d, (ci, cn, poly) in enumerate(parsed_items):
+                if callable(cancel_check) and (idx_d & 15) == 0:
+                    cancel_check()
+                if callable(progress_callback) and (idx_d == 0 or (idx_d + 1) == total_items or ((idx_d + 1) % 25) == 0):
+                    try:
+                        progress_callback(idx_d + 1, total_items)
+                    except Exception:
+                        logging.getLogger(__name__).debug("Radiometry progress callback error ignored", exc_info=True)
                 if is_mechanical_zero_class(ci, cn):
                     out[idx_d] = mechanical_zero_measurement()
                     continue
@@ -1138,39 +1224,66 @@ def measure_reflectance_map_temperatures(
                 oh = max(8, int(round(wh * ds_scale)))
                 sx = float(ow) / float(ww)
                 sy = float(oh) / float(wh)
-                raw_win = ds.read(
-                    chosen_bidx,
-                    window=Window(wx0, wy0, ww, wh),
-                    out_shape=(oh, ow),
-                    resampling=Resampling.bilinear,
-                )
-                c_win = _convert_raster_window_to_celsius(
-                    np.asarray(raw_win),
-                    nodata_val=b_nodata,
-                    scale=b_scale,
-                    offset=b_offset,
-                    unit=b_unit,
-                    tags_low=tags_low,
-                )
-                if c_win is None:
-                    continue
-                if alpha_bidx is not None:
-                    alpha_win = ds.read(
-                        alpha_bidx,
+
+                if full_celsius_cache is not None:
+                    sub_c = full_celsius_cache[wy0:wy1, wx0:wx1]
+                    if ow == ww and oh == wh:
+                        c_win = sub_c.copy()
+                    else:
+                        # NaN-safe normalized bilinear resize so nodata/alpha borders never poison adjacent panel pixels
+                        fin_sub = np.isfinite(sub_c)
+                        val_zero = np.where(fin_sub, sub_c, 0.0).astype(np.float32)
+                        w_sub = fin_sub.astype(np.float32)
+                        try:
+                            import cv2 as _rad_cv2
+                            num_r = _rad_cv2.resize(val_zero, (ow, oh), interpolation=_rad_cv2.INTER_LINEAR)
+                            den_r = _rad_cv2.resize(w_sub, (ow, oh), interpolation=_rad_cv2.INTER_LINEAR)
+                        except Exception:
+                            num_r = np.asarray(_PilImg.fromarray(val_zero, mode="F").resize((ow, oh), _PilImg.Resampling.BILINEAR), dtype=np.float32)
+                            den_r = np.asarray(_PilImg.fromarray(w_sub, mode="F").resize((ow, oh), _PilImg.Resampling.BILINEAR), dtype=np.float32)
+                        c_win = np.where(den_r > 0.25, num_r / np.maximum(den_r, 1e-6), np.nan).astype(np.float32)
+                else:
+                    raw_win = ds.read(
+                        chosen_bidx,
                         window=Window(wx0, wy0, ww, wh),
                         out_shape=(oh, ow),
-                        resampling=Resampling.nearest,
+                        resampling=Resampling.bilinear,
                     )
-                    c_win[np.asarray(alpha_win) <= 0] = np.nan
+                    c_win = _convert_raster_window_to_celsius(
+                        np.asarray(raw_win),
+                        nodata_val=b_nodata,
+                        scale=b_scale,
+                        offset=b_offset,
+                        unit=b_unit,
+                        tags_low=tags_low,
+                    )
+                    if c_win is None:
+                        continue
+                    if alpha_bidx is not None:
+                        alpha_win = ds.read(
+                            alpha_bidx,
+                            window=Window(wx0, wy0, ww, wh),
+                            out_shape=(oh, ow),
+                            resampling=Resampling.nearest,
+                        )
+                        c_win[np.asarray(alpha_win) <= 0] = np.nan
 
-                win_dets_mask = np.zeros((oh, ow), dtype=bool)
-                for oci, ocn, opoly in parsed_items:
-                    if opoly is None or is_mechanical_zero_class(oci, ocn):
+                # Rasterize all intersecting neighbor detections onto ONE shared PIL canvas (no per-neighbor mask allocation)
+                if rad_tree is not None and _rad_box is not None and _rad_cands is not None:
+                    cand_nbrs = _rad_cands(rad_tree, rad_id_map, rad_wkb_map, rad_tree_idx, _rad_box(wx0, wy0, wx1, wy1), len(non_mech_polys))
+                else:
+                    cand_nbrs = range(len(non_mech_polys))
+                mask_canvas = _PilImg.new("L", (ow, oh), 0)
+                draw_canvas = _PilDraw.Draw(mask_canvas)
+                for n_idx in cand_nbrs:
+                    ox0, oy0, ox1, oy1 = non_mech_bounds[n_idx]
+                    if ox1 < wx0 or ox0 > wx1 or oy1 < wy0 or oy0 > wy1:
                         continue
-                    if np.max(opoly[:, 0]) < wx0 or np.min(opoly[:, 0]) > wx1 or np.max(opoly[:, 1]) < wy0 or np.min(opoly[:, 1]) > wy1:
-                        continue
-                    loc_o = np.column_stack([(opoly[:, 0] - wx0) * sx, (opoly[:, 1] - wy0) * sy])
-                    win_dets_mask |= polygon_mask((oh, ow), loc_o)
+                    opoly = non_mech_polys[n_idx]
+                    pts_loc = [(float((pt[0] - wx0) * sx), float((pt[1] - wy0) * sy)) for pt in opoly]
+                    if len(pts_loc) >= 3:
+                        draw_canvas.polygon(pts_loc, outline=1, fill=1)
+                win_dets_mask = np.asarray(mask_canvas, dtype=bool)
 
                 loc_p = np.column_stack([(poly[:, 0] - wx0) * sx, (poly[:, 1] - wy0) * sy])
                 core_p = chamfered_core_polygon(loc_p, edge_inset=0.14, corner_chamfer=0.28, min_half_span_px=1.5)

@@ -1,5 +1,6 @@
 """Low-overhead, batch-level training telemetry written beside the run artifacts."""
 from __future__ import annotations
+import logging
 
 import json
 import math
@@ -63,14 +64,23 @@ def _atomic_write_json(target: Path, payload: dict[str, Any], *, prefix: str) ->
             stream.write(encoded)
         if is_link_or_reparse_point(temporary):
             raise OSError("Metrics temp file became a link or reparse point.")
-        os.replace(temporary, target)
+        # HR-87-OVERNIGHT-STABILITY: Retry transient Windows WinError 5/32 locks when UI polls live metrics.
+        import time as _time
+        for _attempt in range(6):
+            try:
+                os.replace(temporary, target)
+                break
+            except PermissionError:
+                if _attempt >= 5:
+                    raise
+                _time.sleep(0.05 * (_attempt + 1))
     finally:
         if descriptor >= 0:
             os.close(descriptor)
         try:
             temporary.unlink(missing_ok=True)
         except OSError:
-            pass
+            logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 73")
 
 
 def write_live_batch_metrics(
@@ -78,6 +88,8 @@ def write_live_batch_metrics(
     run_dir: str | Path | None = None,
     *,
     stage_info: dict[str, Any] | None = None,
+    batch_override: int | None = None,
+    batches_override: int | None = None,
 ) -> dict[str, Any] | None:
     """Atomically publish the latest batch's moving loss and optimizer learning rates."""
     raw_dir = run_dir or getattr(trainer, "save_dir", None)
@@ -87,15 +99,43 @@ def write_live_batch_metrics(
     target = folder / "live_metrics.json"
 
     epoch = max(1, int(getattr(trainer, "epoch", 0) or 0) + 1)
-    batch_index = getattr(trainer, "batch_i", None)
-    batch = max(0, int(batch_index) + 1) if batch_index is not None else 0
-    batches = max(0, int(getattr(trainer, "nb", 0) or 0))
+    if batch_override is not None:
+        batch = max(0, int(batch_override))
+    else:
+        batch_index = getattr(trainer, "batch_i", None)
+        batch = max(0, int(batch_index) + 1) if batch_index is not None else 0
+    raw_nb = batches_override if batches_override is not None else getattr(trainer, "nb", None)
+    if not raw_nb:
+        t_loader = getattr(trainer, "train_loader", None)
+        if t_loader is not None:
+            try:
+                raw_nb = len(t_loader)
+            except Exception:
+                raw_nb = 0
+    batches = max(0, int(raw_nb or 0))
     if batches:
         batch = min(batch, batches)
     epochs = max(0, int(getattr(trainer, "epochs", 0) or 0))
-    losses = _named_values(getattr(trainer, "loss_names", None), getattr(trainer, "tloss", None), "loss")
+    losses: dict[str, float] = {}
+    # At batch == 0 (on_train_epoch_start), trainer.tloss holds the previous epoch's CUDA tensor;
+    # skip reading it so epoch start neither flashes stale Epoch N-1 losses nor triggers a D2H sync.
+    tloss_val = None if batch == 0 else getattr(trainer, "tloss", None)
+    label_loss_fn = getattr(trainer, "label_loss_items", None)
+    if tloss_val is not None and callable(label_loss_fn):
+        try:
+            labeled = label_loss_fn(tloss_val, prefix="train")
+            if isinstance(labeled, dict):
+                for k, v in labeled.items():
+                    nums = _plain_numbers(v)
+                    if nums and math.isfinite(nums[0]):
+                        losses[str(k)] = nums[0]
+        except Exception:
+            losses = {}
+    fallback_names = getattr(trainer, "loss_names", None) or ("box_loss", "cls_loss", "dfl_loss", "angle_loss")
     if not losses:
-        losses = _named_values(getattr(trainer, "loss_names", None), getattr(trainer, "loss_items", None), "loss")
+        losses = _named_values(fallback_names, tloss_val, "loss")
+    if not losses and batch > 0:
+        losses = _named_values(fallback_names, getattr(trainer, "loss_items", None), "loss")
     learning_rates = _named_values(
         list((getattr(trainer, "lr", None) or {}).keys()),
         list((getattr(trainer, "lr", None) or {}).values()),
@@ -103,6 +143,13 @@ def write_live_batch_metrics(
     )
     if epochs > 0:
         epoch = min(epoch, epochs)
+    branch_telemetry: dict[str, Any] | None = None
+    if batch > 0:
+        model_obj = getattr(trainer, "model", None)
+        base_m = getattr(model_obj, "module", model_obj) if model_obj is not None else None
+        raw_bt = getattr(base_m, "_last_branch_loss_telemetry", None)
+        if isinstance(raw_bt, dict):
+            branch_telemetry = dict(raw_bt)
     payload: dict[str, Any] = {
         "epoch": epoch,
         "epochs": epochs,
@@ -112,6 +159,7 @@ def write_live_batch_metrics(
         "losses": losses,
         "learning_rates": learning_rates,
         "updated_utc": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+        **({"branch_losses": branch_telemetry} if branch_telemetry is not None else {}),
     }
     if isinstance(stage_info, dict) and stage_info:
         payload["stage"] = dict(stage_info)
@@ -326,6 +374,7 @@ def extract_classwise_metrics(source: Any, *, epoch: int | None = None) -> dict[
         "classes": rows,
         "summary_all": summarize_classwise_rows(evaluated_rows),
         "summary_active": summarize_classwise_rows(active_rows),
+        "validation_mask": getattr(validator, "_last_val_mask_filter_summary", None),
     }
 
 
@@ -365,14 +414,25 @@ def write_classwise_metrics(
     *,
     stage_info: dict[str, Any] | None = None,
     epoch: int | None = None,
+    technology_filter: str | None = None,
+    extracted_payload: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """Atomically write classwise_metrics.json beside the run artifacts."""
+    """Atomically write classwise_metrics.json beside the run artifacts with optional technology consolidation."""
     raw_dir = run_dir or getattr(trainer, "save_dir", None)
     if not raw_dir:
         return None
-    payload = extract_classwise_metrics(trainer, epoch=epoch)
+    payload = dict(extracted_payload) if isinstance(extracted_payload, dict) else extract_classwise_metrics(trainer, epoch=epoch)
     if payload is None:
         return None
+    if technology_filter and isinstance(payload.get("classes"), list):
+        from .module_types import consolidate_classwise_rows_for_technology
+        c_rows = consolidate_classwise_rows_for_technology(payload["classes"], str(technology_filter))
+        eval_r = [r for r in c_rows if r.get("map50") is not None and not r.get("consolidated_into")]
+        act_r = [r for r in eval_r if int(r.get("instances") or 0) > 0]
+        payload["technology_filter"] = str(technology_filter)
+        payload["classes"] = c_rows
+        payload["summary_all"] = summarize_classwise_rows(eval_r)
+        payload["summary_active"] = summarize_classwise_rows(act_r)
     if isinstance(stage_info, dict) and stage_info:
         payload["stage"] = dict(stage_info)
     folder = Path(raw_dir).expanduser().absolute()

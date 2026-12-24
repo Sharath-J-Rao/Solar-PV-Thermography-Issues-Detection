@@ -40,13 +40,15 @@ MODULE_TYPE_EXCLUDED_CLASS_NAMES = {
 
 # Technology-specific class consolidation rules (enabled by default in Make Dataset and Detection):
 # - Poly / crystalline_silicon -> 'hotspot' (index 1), mapping vegetation, dirt, shadow, cracked_modules,
-#   suspected_soiling, single_cell_hotspot, multicell_hotspot, suspected_hotspot,
-#   shade_induced_module_short_circuit, and junction_box_hot to 'hotspot' (with zero cell_failure / cell-hot classes in Poly).
+#   potential_induced_degradation ('Suspected Crack Module' / visual crack on Poly), suspected_soiling,
+#   single_cell_hotspot, multicell_hotspot, suspected_hotspot, shade_induced_module_short_circuit,
+#   and junction_box_hot to 'hotspot' (with zero cell_failure / cell-hot classes in Poly).
 # - Thin-film -> 'cell_failure' (index 21, 'Cell Failure'), mapping vegetation, dirt, shadow,
 #   cracked_modules, suspected_hotspot, full_interior_cell_hot, partial_interior_cell_hot,
 #   full_edge_cell_hot, and partial_edge_cell_hot to 'cell_failure'.
-# - Suspected Crack Module / PID ('potential_induced_degradation', index 7) and Coldspot ('coldspot', index 27)
-#   are intentionally NOT consolidated in either technology.
+# - Suspected Crack Module / PID ('potential_induced_degradation', index 7) is a standalone active class
+#   ONLY in Thin-film (and Mixed/Other), while consolidating to 'hotspot' in Poly / crystalline_silicon.
+# - Coldspot ('coldspot', index 27) remains separate in both technologies.
 POLY_CONSOLIDATED_TARGET_CLASS = "hotspot"
 POLY_CONSOLIDATED_SOURCE_CLASSES: frozenset[str] = frozenset({
     "suspected_soiling",
@@ -57,6 +59,7 @@ POLY_CONSOLIDATED_SOURCE_CLASSES: frozenset[str] = frozenset({
     "shadow",
     "suspected_hotspot",
     "cracked_modules",
+    "potential_induced_degradation",
     "shade_induced_module_short_circuit",
     "junction_box_hot",
 })
@@ -75,8 +78,12 @@ THIN_FILM_CONSOLIDATED_SOURCE_CLASSES: frozenset[str] = frozenset({
 })
 
 
-
-ALL_STAGE1_REMAPPED_SOURCE_CLASSES: frozenset[str] = POLY_CONSOLIDATED_SOURCE_CLASSES | THIN_FILM_CONSOLIDATED_SOURCE_CLASSES
+# Classes that are never a primary Stage-1 target in EITHER Poly or Thin-Film (remapped or excluded in both).
+# Excludes 'potential_induced_degradation' so Thin-Film and combined 'all' runs keep Suspected Crack Module active.
+ALL_STAGE1_REMAPPED_SOURCE_CLASSES: frozenset[str] = (
+    (POLY_CONSOLIDATED_SOURCE_CLASSES | MODULE_TYPE_EXCLUDED_CLASS_NAMES["crystalline_silicon"])
+    & (THIN_FILM_CONSOLIDATED_SOURCE_CLASSES | MODULE_TYPE_EXCLUDED_CLASS_NAMES["thin_film"])
+) - {POLY_CONSOLIDATED_TARGET_CLASS, THIN_FILM_CONSOLIDATED_TARGET_CLASS}
 POLY_ONLY_REMAPPED_SOURCE_CLASSES: frozenset[str] = POLY_CONSOLIDATED_SOURCE_CLASSES - THIN_FILM_CONSOLIDATED_SOURCE_CLASSES
 THIN_FILM_ONLY_REMAPPED_SOURCE_CLASSES: frozenset[str] = THIN_FILM_CONSOLIDATED_SOURCE_CLASSES - POLY_CONSOLIDATED_SOURCE_CLASSES
 
@@ -200,6 +207,8 @@ def consolidate_focus_class_indices(
 def consolidate_classwise_rows_for_technology(
     rows: list[dict[str, Any]],
     module_type: str | None,
+    *,
+    _source_override: frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Roll up any remapped source classes into their unified target class (hotspot or cell_failure) for Metrics."""
     if not rows:
@@ -207,11 +216,19 @@ def consolidate_classwise_rows_for_technology(
     if module_type in {"other", "mixed"}:
         return rows
     if module_type not in {"crystalline_silicon", "thin_film"}:
-        # Even in combined 'all' technology runs, unambiguous Poly-only remapped classes belong to hotspot
-        # and Thin-Film-only remapped classes belong to cell_failure, and shared visual remapped classes roll into hotspot if present.
-        out_all = consolidate_classwise_rows_for_technology(rows, "crystalline_silicon")
-        return consolidate_classwise_rows_for_technology(out_all, "thin_film")
+        # In combined 'all' technology runs, roll up only classes that are universally non-primary across both
+        # technologies (preserving Thin-Film's standalone 'potential_induced_degradation' / Suspected Crack Module row).
+        poly_all_sources = POLY_CONSOLIDATED_SOURCE_CLASSES & ALL_STAGE1_REMAPPED_SOURCE_CLASSES
+        tf_all_sources = THIN_FILM_CONSOLIDATED_SOURCE_CLASSES & ALL_STAGE1_REMAPPED_SOURCE_CLASSES
+        out_all = consolidate_classwise_rows_for_technology(
+            rows, "crystalline_silicon", _source_override=poly_all_sources
+        )
+        return consolidate_classwise_rows_for_technology(
+            out_all, "thin_film", _source_override=tf_all_sources
+        )
     target_name, source_names = resolve_technology_class_consolidation(module_type)
+    if _source_override is not None:
+        source_names = _source_override
     if not target_name or not source_names:
         return rows
     target_row: dict[str, Any] | None = None
@@ -223,6 +240,9 @@ def consolidate_classwise_rows_for_technology(
             target_row = dict(r)
             kept_rows.append(target_row)
         elif cname in source_names:
+            if r.get("consolidated_into") and int(r.get("instances") or 0) <= 0:
+                kept_rows.append(dict(r))
+                continue
             if int(r.get("instances") or 0) > 0:
                 donor_rows.append(r)
             zeroed = dict(r)

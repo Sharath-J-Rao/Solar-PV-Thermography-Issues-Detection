@@ -16,7 +16,7 @@ import errno
 import logging
 import threading
 from datetime import datetime, timedelta, timezone
-from typing import Iterator, Any
+from typing import Iterator, Any, Sequence
 
 
 SCHEMA_VERSION = 13
@@ -62,12 +62,18 @@ def process_identity_for_pid(pid: int | str | None) -> str | None:
                 ctypes.POINTER(_FileTime), ctypes.POINTER(_FileTime),
             ]
             kernel32.GetProcessTimes.restype = wintypes.BOOL
+            kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            kernel32.GetExitCodeProcess.restype = wintypes.BOOL
             kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
             kernel32.CloseHandle.restype = wintypes.BOOL
             handle = kernel32.OpenProcess(0x1000, False, process_id)  # PROCESS_QUERY_LIMITED_INFORMATION
             if not handle:
                 return None
             try:
+                exit_code = wintypes.DWORD(0)
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)) and int(exit_code.value) != 259:
+                    # STILL_ACTIVE == 259; a zombie process whose handle is still open has already exited.
+                    return None
                 created, exited, kernel_time, user_time = (_FileTime() for _ in range(4))
                 if not kernel32.GetProcessTimes(
                     handle, ctypes.byref(created), ctypes.byref(exited),
@@ -264,7 +270,7 @@ def _load(value: str | None, default: Any = None) -> Any:
 
 
 class SQLiteStore:
-    def __init__(self, path: str | Path, *, busy_timeout_ms: int = 60000):
+    def __init__(self, path: str | Path, *, busy_timeout_ms: int = 30000):
         self.path = Path(path)
         self.busy_timeout_ms = int(busy_timeout_ms)
         if self.busy_timeout_ms < 1:
@@ -281,6 +287,8 @@ class SQLiteStore:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        conn.execute("PRAGMA cache_size=-16384")
         conn.execute(f"PRAGMA busy_timeout={self.busy_timeout_ms}")
         return conn
 
@@ -288,8 +296,66 @@ class SQLiteStore:
         """Create legacy tables if needed and apply forward-only migrations."""
         v1_checksum = hashlib.sha256(_SCHEMA_V1.encode("utf-8")).hexdigest()
         v2_checksum = hashlib.sha256(_MIGRATION_V2.encode("utf-8")).hexdigest()
+        expected_checksums = {
+            1: v1_checksum,
+            2: v2_checksum,
+            3: hashlib.sha256(_MIGRATION_V3.encode("utf-8")).hexdigest(),
+            4: hashlib.sha256(_MIGRATION_V4.encode("utf-8")).hexdigest(),
+            5: hashlib.sha256(_MIGRATION_V5.encode("utf-8")).hexdigest(),
+            6: hashlib.sha256(_MIGRATION_V6.encode("utf-8")).hexdigest(),
+            7: hashlib.sha256(_MIGRATION_V7.encode("utf-8")).hexdigest(),
+            8: hashlib.sha256(_MIGRATION_V8.encode("utf-8")).hexdigest(),
+            9: hashlib.sha256(_MIGRATION_V9.encode("utf-8")).hexdigest(),
+            10: hashlib.sha256(_MIGRATION_V10.encode("utf-8")).hexdigest(),
+            11: hashlib.sha256(_MIGRATION_V11.encode("utf-8")).hexdigest(),
+            12: hashlib.sha256(_MIGRATION_V12.encode("utf-8")).hexdigest(),
+            13: hashlib.sha256(_MIGRATION_V13.encode("utf-8")).hexdigest(),
+        }
+        required_indexes = {
+            "idx_exports_job_id",
+            "idx_exports_run_id",
+            "idx_review_annotations_job_id",
+            "idx_review_annotations_run_id",
+            "idx_jobs_run_id",
+            "idx_jobs_project_kind_status",
+            "idx_review_events_detection_id",
+        }
         with closing(self.connect()) as conn, conn:
-            conn.execute("PRAGMA journal_mode=WAL")
+            # HR-93-SQLITE-LOCK-FREE-INIT: On an already-migrated WAL database, verify
+            # checksums and indexes with pure SELECTs so startup never acquires a write lock.
+            try:
+                cur_mode = str((conn.execute("PRAGMA journal_mode").fetchone() or [""])[0] or "").strip().lower()
+                mig_tbl = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
+                ).fetchone()
+                if cur_mode == "wal" and mig_tbl is not None:
+                    applied_map = {
+                        int(r["id"]): str(r["checksum"])
+                        for r in conn.execute("SELECT id, checksum FROM schema_migrations").fetchall()
+                    }
+                    for mid, exp_cs in expected_checksums.items():
+                        if mid in applied_map and applied_map[mid] != exp_cs:
+                            if mid == 1:
+                                raise StoreError("Original schema migration checksum mismatch; database was modified unexpectedly")
+                            raise StoreError(f"Schema migration v{mid} checksum mismatch; refusing to change an applied migration")
+                    if all(mid in applied_map for mid in expected_checksums):
+                        existing_idx = {
+                            str(r[0])
+                            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+                        }
+                        rd_row = conn.execute(
+                            "SELECT sql FROM sqlite_master WHERE type='table' AND name='run_datasets'"
+                        ).fetchone()
+                        rd_ok = bool(rd_row and rd_row["sql"] and "reviewed_confirmed_positives" in str(rd_row["sql"]))
+                        if required_indexes.issubset(existing_idx) and rd_ok:
+                            return
+            except StoreError:
+                raise
+            except sqlite3.OperationalError:
+                logging.getLogger(__name__).debug("Fast-path read-only schema check fell back to full migration path", exc_info=True)
+            cur_mode = str((conn.execute("PRAGMA journal_mode").fetchone() or [""])[0] or "").strip().lower()
+            if cur_mode != "wal":
+                conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(_SCHEMA_V1)
             applied_v1 = conn.execute("SELECT checksum FROM schema_migrations WHERE id=1").fetchone()
             if applied_v1 and applied_v1["checksum"] != v1_checksum:
@@ -379,6 +445,60 @@ class SQLiteStore:
                 raise StoreError("Schema migration v13 checksum mismatch; refusing to change an applied migration")
             if not applied_v13:
                 self._apply_v13(conn, migration_record=(13, v13_checksum))
+
+            # HR-66-INDEXED-BULK-CLEANUP: Ensure FK & historical cleanup indexes exist idempotently
+            # without altering schema_migrations version 13 (preserves full backup/restore compatibility).
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_exports_job_id ON exports(job_id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_exports_run_id ON exports(run_id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_review_annotations_job_id ON review_annotations(job_id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_review_annotations_run_id ON review_annotations(run_id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_run_id ON jobs(run_id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_project_kind_status ON jobs(project_id,kind,status)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_review_events_detection_id ON review_events(detection_id)")
+            conn.commit()
+            self._ensure_run_datasets_lineage_roles(conn)
+
+    @staticmethod
+    def _ensure_run_datasets_lineage_roles(conn: sqlite3.Connection) -> None:
+        """Idempotently widen run_datasets.role CHECK constraint to include reviewed_confirmed_positives."""
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='run_datasets'"
+        ).fetchone()
+        if row is None or not row["sql"] or "reviewed_confirmed_positives" in str(row["sql"]):
+            return
+        if conn.in_transaction:
+            conn.commit()
+        conn.execute("PRAGMA foreign_keys=OFF")
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute("DROP TABLE IF EXISTS run_datasets_v73_new")
+                conn.execute("""CREATE TABLE run_datasets_v73_new (
+                    run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+                    dataset_id TEXT NOT NULL REFERENCES datasets(id) ON DELETE CASCADE,
+                    role TEXT NOT NULL CHECK(role IN (
+                        'training','validation','source',
+                        'reviewed_missed_issues','reviewed_confirmed_positives',
+                        'negative_samples','model_dataset'
+                    )),
+                    metadata_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY(run_id,dataset_id,role)
+                )""")
+                conn.execute(
+                    "INSERT INTO run_datasets_v73_new(run_id,dataset_id,role,metadata_json,created_at) "
+                    "SELECT run_id,dataset_id,role,metadata_json,created_at FROM run_datasets"
+                )
+                conn.execute("DROP TABLE run_datasets")
+                conn.execute("ALTER TABLE run_datasets_v73_new RENAME TO run_datasets")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_run_datasets_dataset ON run_datasets(dataset_id,created_at)")
+                conn.commit()
+            except Exception:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
+        finally:
+            conn.execute("PRAGMA foreign_keys=ON")
 
     @staticmethod
     def _apply_v9(conn: sqlite3.Connection, migration_record: tuple[int, str] | None = None) -> None:
@@ -546,6 +666,15 @@ class SQLiteStore:
                 (conversation, int(limit)),
             ).fetchall()
         return [{"role": str(row["role"]), "content": str(row["content"])} for row in reversed(rows)]
+
+    def clear_ai_chat_messages(self, conversation_id: str) -> int:
+        """Delete all stored AI Advisor chat messages for one conversation."""
+        conversation = str(conversation_id).strip()
+        if not conversation or len(conversation) > 64:
+            raise ValueError("Invalid AI conversation identifier.")
+        with self.transaction() as conn:
+            cur = conn.execute("DELETE FROM ai_chat_messages WHERE conversation_id=?", (conversation,))
+            return int(cur.rowcount or 0)
 
     def create_ai_training_recommendation(
         self, recommendation_id: str, project_id: str, dataset_fingerprint: str,
@@ -833,7 +962,7 @@ class SQLiteStore:
             conn.execute("""CREATE TABLE IF NOT EXISTS run_datasets (
                 run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
                 dataset_id TEXT NOT NULL REFERENCES datasets(id) ON DELETE CASCADE,
-                role TEXT NOT NULL CHECK(role IN ('training','validation','source','reviewed_missed_issues','negative_samples','model_dataset')),
+                role TEXT NOT NULL CHECK(role IN ('training','validation','source','reviewed_missed_issues','reviewed_confirmed_positives','negative_samples','model_dataset')),
                 metadata_json TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 PRIMARY KEY(run_id,dataset_id,role)
@@ -968,7 +1097,7 @@ class SQLiteStore:
                 )
 
     @contextmanager
-    def transaction(self) -> Iterator[sqlite3.Connection]:
+    def transaction(self, *, timeout_ms: int | None = None, max_attempts: int = 3) -> Iterator[sqlite3.Connection]:
         # Prevent a restore from replacing the database while an application write
         # transaction is active, and prevent new writes during the replacement.
         # Reuse an active transaction connection on the same thread so nested
@@ -980,14 +1109,18 @@ class SQLiteStore:
                 yield existing
                 return
             conn = self.connect()
+            if timeout_ms is not None and int(timeout_ms) > 0:
+                conn.execute(f"PRAGMA busy_timeout={int(timeout_ms)}")
             self._tx_local.conn = conn
+            attempts = max(1, int(max_attempts))
             try:
-                for attempt in range(4):
+                for attempt in range(attempts):
                     try:
                         conn.execute("BEGIN IMMEDIATE")
                         break
                     except sqlite3.OperationalError as exc:
-                        if "locked" not in str(exc).lower() or attempt == 3:
+                        err_low = str(exc).lower()
+                        if ("locked" not in err_low and "busy" not in err_low) or attempt == attempts - 1:
                             raise
                         time.sleep(0.15 * (2 ** attempt))
                 yield conn
@@ -1087,7 +1220,7 @@ class SQLiteStore:
                          metadata: dict[str, Any] | None = None, connection: sqlite3.Connection | None = None) -> None:
         """Attach a dataset to a run with a validated, queryable lineage role."""
         allowed_roles = {"training", "validation", "source", "reviewed_missed_issues",
-                         "negative_samples", "model_dataset"}
+                         "reviewed_confirmed_positives", "negative_samples", "model_dataset"}
         if role not in allowed_roles:
             raise ValueError(f"Unsupported run/dataset lineage role: {role}")
         now = _now()
@@ -1232,6 +1365,8 @@ class SQLiteStore:
             if output_path is not None:
                 fields.append("output_path=?")
                 values.append(str(Path(output_path).expanduser().resolve()))
+            if not set(fields).issubset({"model_id=?", "updated_at=?", "output_path=?"}):
+                raise StoreError("Disallowed column assignment in update_run_model")
             values.append(run_id)
             conn.execute(f"UPDATE runs SET {','.join(fields)} WHERE id=?", values)
 
@@ -1320,18 +1455,23 @@ class SQLiteStore:
                 if row["run_id"]:
                     candidate_run_ids.add(str(row["run_id"]))
 
-            for jid in removed_ids:
-                conn.execute("DELETE FROM jobs WHERE id=?", (jid,))
+            for b_start in range(0, len(removed_ids), 200):
+                chunk_ids = removed_ids[b_start:b_start + 200]
+                ph = ",".join("?" for _ in chunk_ids)
+                conn.execute(f"DELETE FROM jobs WHERE id IN ({ph})", chunk_ids)
             removed_runs = 0
-            for rid in candidate_run_ids:
-                still_used = conn.execute("SELECT 1 FROM jobs WHERE run_id=? LIMIT 1", (rid,)).fetchone()
-                has_annot = conn.execute("SELECT 1 FROM review_annotations WHERE run_id=? LIMIT 1", (rid,)).fetchone()
-                if not still_used and not has_annot:
-                    cur = conn.execute(
-                        "DELETE FROM runs WHERE id=? AND mode!='training' AND status NOT IN ('queued','running')",
-                        (rid,),
-                    )
-                    removed_runs += int(cur.rowcount or 0)
+            cand_run_list = sorted(candidate_run_ids)
+            for b_start in range(0, len(cand_run_list), 200):
+                chunk_rids = cand_run_list[b_start:b_start + 200]
+                ph_r = ",".join("?" for _ in chunk_rids)
+                cur = conn.execute(
+                    f"DELETE FROM runs WHERE id IN ({ph_r}) AND mode!='training' "
+                    "AND status NOT IN ('queued','running') "
+                    "AND NOT EXISTS (SELECT 1 FROM jobs WHERE jobs.run_id = runs.id) "
+                    "AND NOT EXISTS (SELECT 1 FROM review_annotations WHERE review_annotations.run_id = runs.id)",
+                    chunk_rids,
+                )
+                removed_runs += int(cur.rowcount or 0)
 
         return {
             "removed_job_ids": removed_ids,
@@ -1342,11 +1482,348 @@ class SQLiteStore:
             "skipped_protected": skipped_protected,
         }
 
-    def list_jobs(self, project_id: str, *, limit: int = 50) -> list[dict[str, Any]]:
-        """Return up to ``limit`` persisted jobs for ``project_id`` ordered most-recent first."""
-        rows = self.list_project_records(project_id, "jobs")
-        rows.sort(key=lambda item: str(item.get("updated_at") or item.get("created_at") or ""), reverse=True)
-        return rows[: max(1, int(limit))]
+    def list_completed_batch_jobs_by_asset(self, project_id: str) -> dict[str, list[dict[str, Any]]]:
+        """Return completed inference jobs indexed by normalized asset_path (newest first) for skip-if-done checks."""
+        by_asset: dict[str, list[dict[str, Any]]] = {}
+        with self.transaction() as conn:
+            rows = conn.execute(
+                "SELECT j.id AS job_id, j.run_id AS run_id, j.request_json AS req_json, "
+                "j.result_json AS res_json, r.config_json AS cfg_json "
+                "FROM jobs AS j LEFT JOIN runs AS r ON r.id = j.run_id "
+                "WHERE j.project_id=? AND j.kind IN ('inference','detection','detect') "
+                "AND lower(COALESCE(j.status, ''))='completed' "
+                "ORDER BY COALESCE(j.updated_at, j.created_at) DESC",
+                (str(project_id),),
+            ).fetchall()
+        for row in rows:
+            jid = str(row["job_id"] or "").strip()
+            rid = str(row["run_id"] or "").strip()
+            if not jid or not rid:
+                continue
+            req_doc = _load(row["req_json"], {})
+            cfg_doc = _load(row["cfg_json"], {})
+            res_doc = _load(row["res_json"], {})
+            if not isinstance(req_doc, dict):
+                req_doc = {}
+            if not isinstance(cfg_doc, dict):
+                cfg_doc = {}
+            if not isinstance(res_doc, dict):
+                res_doc = {}
+            doc = req_doc if req_doc else cfg_doc
+            cand_ap = str(doc.get("asset_path") or cfg_doc.get("asset_path") or "").strip()
+            if not cand_ap:
+                assets_res = res_doc.get("assets")
+                if isinstance(assets_res, list) and assets_res and isinstance(assets_res[0], dict):
+                    cand_ap = str(assets_res[0].get("asset_path") or assets_res[0].get("path") or "").strip()
+            if not cand_ap:
+                continue
+            norm_ap = str(Path(cand_ap).expanduser().resolve(strict=False)).replace("\\", "/").casefold()
+            cmp_sum = res_doc.get("batch_geojson_compare_summary")
+            if not isinstance(cmp_sum, dict):
+                cmp_sum = {}
+            bgc = doc.get("batch_geojson_compare")
+            if not isinstance(bgc, dict):
+                bgc = cfg_doc.get("batch_geojson_compare") if isinstance(cfg_doc.get("batch_geojson_compare"), dict) else {}
+            img_zip = res_doc.get("image_detection_zip")
+            storage_name = str(img_zip.get("storage_name") or "").strip() if isinstance(img_zip, dict) else ""
+            iss_sha = str(
+                cmp_sum.get("issues_sha256")
+                or doc.get("issues_sha256")
+                or bgc.get("issues_sha256")
+                or cfg_doc.get("issues_sha256")
+                or ""
+            ).strip().lower()
+            has_geo = bool(
+                cmp_sum.get("geojson_path")
+                or bgc.get("geojson_path")
+                or doc.get("batch_reference_geojson")
+                or iss_sha
+            )
+            by_asset.setdefault(norm_ap, []).append({
+                "job_id": jid,
+                "run_id": rid,
+                "batch_reuse_key": doc.get("batch_reuse_key") or cfg_doc.get("batch_reuse_key"),
+                "issues_sha256": iss_sha,
+                "has_geojson": has_geo,
+                "storage_name": storage_name,
+                "weights_path": str(doc.get("weights_path") or cfg_doc.get("weights_path") or "").strip(),
+            })
+        return by_asset
+
+    def supersede_prior_batch_runs_for_asset(
+        self,
+        project_id: str,
+        asset_path: str | Path,
+        *,
+        keep_run_id: str,
+        keep_job_id: str,
+        exports_dir: Path | None = None,
+        keep_export_path: Path | None = None,
+        issues_sha256: str | None = None,
+    ) -> dict[str, Any]:
+        """Remove finished prior batch runs, jobs, detections, and stale export rows for the same orthomosaic."""
+        # HR-60-RERUN-REPLACE: Ensure re-running batch detection on an orthomosaic replaces prior batch outputs cleanly.
+        norm_target = str(Path(str(asset_path)).expanduser().resolve(strict=False)).replace("\\", "/").casefold()
+        keep_exp_resolved = keep_export_path.resolve(strict=False) if keep_export_path is not None else None
+        exp_root_resolved = exports_dir.resolve(strict=False) if exports_dir is not None else None
+
+        stale_export_paths: list[Path] = []
+        removed_job_ids: list[str] = []
+        removed_run_ids: list[str] = []
+        with self.transaction() as conn:
+            rows = conn.execute(
+                "SELECT j.id AS job_id, j.run_id AS run_id, j.status AS status, j.request_json AS req_json, "
+                "r.config_json AS cfg_json "
+                "FROM jobs AS j LEFT JOIN runs AS r ON r.id = j.run_id "
+                "WHERE j.project_id=? AND j.kind IN ('inference','detection','detect')",
+                (str(project_id),),
+            ).fetchall()
+            for row in rows:
+                jid = str(row["job_id"] or "")
+                rid = str(row["run_id"] or "")
+                st = str(row["status"] or "").lower()
+                if not jid or jid == str(keep_job_id) or rid == str(keep_run_id):
+                    continue
+                if st in {"queued", "running", "cancelling"}:
+                    continue
+                req_doc = _load(row["req_json"], {})
+                cfg_doc = _load(row["cfg_json"], {})
+                doc = req_doc if isinstance(req_doc, dict) and req_doc else (cfg_doc if isinstance(cfg_doc, dict) else {})
+                is_batch = bool(
+                    doc.get("batch_id")
+                    or ("batch_reference_geojson" in doc)
+                    or ("batch_geojson_compare" in doc)
+                )
+                if not is_batch:
+                    continue
+                cand_ap = str(doc.get("asset_path") or "").strip()
+                if not cand_ap:
+                    continue
+                cand_norm = str(Path(cand_ap).expanduser().resolve(strict=False)).replace("\\", "/").casefold()
+                if cand_norm != norm_target:
+                    continue
+                want_iss = str(issues_sha256 or "").strip().lower()
+                cand_iss = str(
+                    doc.get("issues_sha256")
+                    or (doc.get("batch_geojson_compare") or {}).get("issues_sha256")
+                    or ""
+                ).strip().lower()
+                if want_iss and cand_iss and cand_iss != want_iss:
+                    continue
+                removed_job_ids.append(jid)
+                if rid:
+                    removed_run_ids.append(rid)
+
+            if removed_job_ids:
+                for b_start in range(0, len(removed_job_ids), 200):
+                    chunk = removed_job_ids[b_start:b_start + 200]
+                    ph = ",".join("?" for _ in chunk)
+                    exp_rows = conn.execute(f"SELECT path FROM exports WHERE job_id IN ({ph})", chunk).fetchall()
+                    for er in exp_rows:
+                        if er["path"]:
+                            stale_export_paths.append(Path(str(er["path"])))
+                    conn.execute(f"DELETE FROM exports WHERE job_id IN ({ph})", chunk)
+                    conn.execute(f"DELETE FROM review_annotations WHERE job_id IN ({ph})", chunk)
+                    conn.execute(f"DELETE FROM jobs WHERE id IN ({ph})", chunk)
+            if removed_run_ids:
+                uniq_rids = sorted(set(removed_run_ids))
+                for b_start in range(0, len(uniq_rids), 200):
+                    chunk_r = uniq_rids[b_start:b_start + 200]
+                    ph_r = ",".join("?" for _ in chunk_r)
+                    exp_rows_r = conn.execute(f"SELECT path FROM exports WHERE run_id IN ({ph_r})", chunk_r).fetchall()
+                    for er in exp_rows_r:
+                        if er["path"]:
+                            stale_export_paths.append(Path(str(er["path"])))
+                    conn.execute(f"DELETE FROM exports WHERE run_id IN ({ph_r})", chunk_r)
+                    conn.execute(f"DELETE FROM review_annotations WHERE run_id IN ({ph_r})", chunk_r)
+                    conn.execute(
+                        f"DELETE FROM runs WHERE id IN ({ph_r}) AND status NOT IN ('queued','running') "
+                        "AND NOT EXISTS (SELECT 1 FROM jobs WHERE jobs.run_id = runs.id)",
+                        chunk_r,
+                    )
+
+        unlinked_files = 0
+        for sp in stale_export_paths:
+            try:
+                sp_res = sp.resolve(strict=False)
+                if keep_exp_resolved is not None and sp_res == keep_exp_resolved:
+                    continue
+                if exp_root_resolved is not None and exp_root_resolved not in sp_res.parents:
+                    continue
+                if sp_res.is_file() and not sp_res.is_symlink():
+                    sp_res.unlink(missing_ok=True)
+                    unlinked_files += 1
+            except OSError:
+                continue
+        return {
+            "superseded_jobs": len(removed_job_ids),
+            "superseded_runs": len(set(removed_run_ids)),
+            "unlinked_exports": unlinked_files,
+        }
+
+    def clear_queued_inference_jobs(self, project_id: str | None = None) -> dict[str, Any]:
+        """Atomically cancel all unclaimed queued inference jobs (optionally scoped to one project)."""
+        # HR-62-BATCH-QUEUE-CLEAR: Drain pending queued inference jobs cleanly before worker dispatch.
+        with closing(self.connect()) as conn:
+            if project_id and str(project_id).strip():
+                rows = conn.execute(
+                    "SELECT id FROM jobs WHERE project_id=? AND kind='inference' AND status='queued' AND phase='queued' "
+                    "ORDER BY created_at, rowid",
+                    (str(project_id).strip(),),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id FROM jobs WHERE kind='inference' AND status='queued' AND phase='queued' "
+                    "ORDER BY created_at, rowid"
+                ).fetchall()
+        cancelled_ids: list[str] = []
+        for r in rows:
+            jid = str(r["id"] or "")
+            if jid and self.cancel_queued_job(jid):
+                cancelled_ids.append(jid)
+        return {
+            "cancelled_job_ids": cancelled_ids,
+            "cancelled_count": len(cancelled_ids),
+        }
+
+    def cancel_queued_job(self, job_id: str) -> bool:
+        """Atomically cancel any unclaimed queued job (training, inference, or dataset) and release its run slot."""
+        now = _now()
+        with self.transaction() as conn:
+            row = conn.execute(
+                "SELECT id, run_id, kind, status, phase, progress_json FROM jobs "
+                "WHERE id=? AND kind IN ('training','inference','dataset') AND status='queued' AND phase='queued'",
+                (str(job_id),),
+            ).fetchone()
+            if row is None:
+                return False
+            prog = _load(row["progress_json"], {})
+            if isinstance(prog, dict) and (prog.get("dispatch_owner") or prog.get("worker_pid")):
+                return False
+            msg = f"{str(row['kind']).capitalize()} cancelled before worker dispatch."
+            cur = conn.execute(
+                "UPDATE jobs SET status='cancelled', phase='cancelled', message=?, updated_at=?, ended_at=? "
+                "WHERE id=? AND status='queued' AND phase='queued'",
+                (msg, now, now, str(job_id)),
+            )
+            if int(cur.rowcount or 0) != 1:
+                return False
+            if row["run_id"]:
+                conn.execute(
+                    "UPDATE runs SET status='cancelled', updated_at=? WHERE id=?",
+                    (now, str(row["run_id"])),
+                )
+            self._append_job_event(
+                conn, str(job_id), "status_changed", "cancelled", "cancelled",
+                msg, {"kind": row["kind"], "cancelled_before_claim": True}, created_at=now,
+            )
+            return True
+
+    def list_jobs(self, project_id: str, *, limit: int = 50, include_large_results: bool = False) -> list[dict[str, Any]]:
+        """Return up to ``limit`` persisted jobs for ``project_id`` via O(limit) SQL pagination."""
+        cap = max(1, min(1000, int(limit)))
+        with closing(self.connect()) as conn:
+            if conn.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone() is None:
+                raise StoreError(f"Unknown project: {project_id}")
+            res_expr = "result_json" if include_large_results else "CASE WHEN LENGTH(result_json) <= 262144 THEN result_json ELSE NULL END AS result_json"
+            rows = conn.execute(
+                f"SELECT id, project_id, run_id, kind, status, phase, message, "
+                f"progress_json, request_json, {res_expr}, error_json, created_at, updated_at "
+                "FROM jobs WHERE project_id=? "
+                "ORDER BY COALESCE(updated_at, created_at) DESC, created_at DESC LIMIT ?",
+                (project_id, cap),
+            ).fetchall()
+        output: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            item["progress"] = _load(item.pop("progress_json", None), {})
+            item["request"] = _load(item.pop("request_json", None), {})
+            item["result"] = _load(item.pop("result_json", None))
+            item["error"] = _load(item.pop("error_json", None))
+            output.append(item)
+        return output
+
+    def list_jobs_for_retention(self, project_id: str) -> list[dict[str, Any]]:
+        """Return job metadata & file-path references for retention sweeps without hydrating huge detection arrays."""
+        with closing(self.connect()) as conn:
+            if conn.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone() is None:
+                raise StoreError(f"Unknown project: {project_id}")
+            try:
+                rows = conn.execute(
+                    "SELECT id, project_id, run_id, kind, status, phase, request_json, progress_json, "
+                    "CASE "
+                    "  WHEN result_json IS NULL OR result_json = '' THEN NULL "
+                    "  WHEN LENGTH(result_json) <= 32768 THEN result_json "
+                    "  WHEN json_valid(result_json) THEN json_object("
+                    "    'asset_path', json_extract(result_json, '$.asset_path'),"
+                    "    'raw_folder_path', json_extract(result_json, '$.raw_folder_path'),"
+                    "    'review_image_zip_task', json_extract(result_json, '$.review_image_zip_task'),"
+                    "    'image_detection_evidence_ref', json_extract(result_json, '$.image_detection_evidence_ref'),"
+                    "    'image_detection_zip', json_extract(result_json, '$.image_detection_zip'),"
+                    "    'image_zip_source_root', json_extract(result_json, '$.image_zip_source_root'),"
+                    "    'asset_paths', (SELECT json_group_array(json_extract(value, '$.asset_path')) "
+                    "                    FROM json_each(jobs.result_json, '$.assets') "
+                    "                    WHERE json_extract(value, '$.asset_path') IS NOT NULL)"
+                    "  ) "
+                    "  ELSE result_json "
+                    "END AS slim_result_json "
+                    "FROM jobs WHERE project_id=? ORDER BY created_at DESC",
+                    (project_id,),
+                ).fetchall()
+            except sqlite3.OperationalError:
+                logging.getLogger(__name__).debug("SQLite JSON1 unavailable in list_jobs_for_retention; using standard query")
+                return self.list_project_records(project_id, "jobs")
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            req = _load(row["request_json"], {})
+            prog = _load(row["progress_json"], {})
+            res = _load(row["slim_result_json"]) if row["slim_result_json"] else None
+            out.append({
+                "id": str(row["id"]),
+                "project_id": str(row["project_id"]),
+                "run_id": row["run_id"],
+                "kind": str(row["kind"] or ""),
+                "status": str(row["status"] or ""),
+                "phase": str(row["phase"] or ""),
+                "request": req if isinstance(req, dict) else {},
+                "progress": prog if isinstance(prog, dict) else {},
+                "result": res,
+            })
+        return out
+
+    def list_retryable_job_dataset_refs(
+        self,
+        project_id: str,
+        *,
+        exclude_job_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return lightweight request/progress dicts ONLY for retryable/active jobs without SELECT * or result_json."""
+        with closing(self.connect()) as conn:
+            if conn.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone() is None:
+                raise StoreError(f"Unknown project: {project_id}")
+            if exclude_job_id:
+                rows = conn.execute(
+                    "SELECT id, status, request_json, progress_json FROM jobs "
+                    "WHERE project_id=? AND status IN ('queued','running','cancelling','interrupted') AND id!=?",
+                    (project_id, str(exclude_job_id)),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id, status, request_json, progress_json FROM jobs "
+                    "WHERE project_id=? AND status IN ('queued','running','cancelling','interrupted')",
+                    (project_id,),
+                ).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            req = _load(row["request_json"], {})
+            prog = _load(row["progress_json"], {})
+            out.append({
+                "id": str(row["id"]),
+                "status": str(row["status"] or ""),
+                "request": req if isinstance(req, dict) else {},
+                "progress": prog if isinstance(prog, dict) else {},
+            })
+        return out
 
     def list_project_records(self, project_id: str, record_type: str, *, connection: sqlite3.Connection | None = None) -> list[dict[str, Any]]:
         """List project datasets, model versions, jobs, runs or exports with decoded metadata."""
@@ -1372,6 +1849,8 @@ class SQLiteStore:
                     "WHERE r.project_id=? ORDER BY rd.created_at DESC", (project_id,)
                 ).fetchall()
             else:
+                if table not in {"assets", "datasets", "model_versions", "jobs", "runs", "exports"}:
+                    raise ValueError(f"Disallowed project record table: {table}")
                 rows = conn.execute(f"SELECT * FROM {table} WHERE project_id=? ORDER BY created_at DESC", (project_id,)).fetchall()
                 if record_type == "runs" and rows:
                     run_det_counts = {
@@ -1416,13 +1895,23 @@ class SQLiteStore:
             ).fetchone()
             if project is None:
                 raise StoreError(f"Unknown project: {project_id}")
+            c_row = conn.execute(
+                "SELECT "
+                "(SELECT COUNT(*) FROM assets WHERE project_id=?) AS assets_c, "
+                "(SELECT COUNT(*) FROM datasets WHERE project_id=?) AS datasets_c, "
+                "(SELECT COUNT(*) FROM model_versions WHERE project_id=?) AS models_c, "
+                "(SELECT COUNT(*) FROM runs WHERE project_id=?) AS runs_c, "
+                "(SELECT COUNT(*) FROM jobs WHERE project_id=?) AS jobs_c, "
+                "(SELECT COUNT(*) FROM exports WHERE project_id=?) AS exports_c",
+                (project_id, project_id, project_id, project_id, project_id, project_id),
+            ).fetchone()
             counts = {
-                "assets": int(conn.execute("SELECT COUNT(*) FROM assets WHERE project_id=?", (project_id,)).fetchone()[0]),
-                "datasets": int(conn.execute("SELECT COUNT(*) FROM datasets WHERE project_id=?", (project_id,)).fetchone()[0]),
-                "models": int(conn.execute("SELECT COUNT(*) FROM model_versions WHERE project_id=?", (project_id,)).fetchone()[0]),
-                "runs": int(conn.execute("SELECT COUNT(*) FROM runs WHERE project_id=?", (project_id,)).fetchone()[0]),
-                "jobs": int(conn.execute("SELECT COUNT(*) FROM jobs WHERE project_id=?", (project_id,)).fetchone()[0]),
-                "exports": int(conn.execute("SELECT COUNT(*) FROM exports WHERE project_id=?", (project_id,)).fetchone()[0]),
+                "assets": int(c_row["assets_c"]),
+                "datasets": int(c_row["datasets_c"]),
+                "models": int(c_row["models_c"]),
+                "runs": int(c_row["runs_c"]),
+                "jobs": int(c_row["jobs_c"]),
+                "exports": int(c_row["exports_c"]),
             }
             jobs_by_status = {
                 str(row["status"]): int(row["total"])
@@ -1847,7 +2336,12 @@ class SQLiteStore:
             # Legacy callers and administrative updates retain their existing API.
             if dispatch_owner is not None:
                 progress = _load(current["progress_json"], {})
-                if (not dispatch_owner or current["status"] != "running"
+                same_completed_owner_refresh = (
+                    current["status"] == "completed"
+                    and str(updates.get("status", "completed")) == "completed"
+                    and set(updates.keys()).issubset({"status", "phase", "message", "result"})
+                )
+                if (not dispatch_owner or (current["status"] != "running" and not same_completed_owner_refresh)
                         or not isinstance(progress, dict)
                         or progress.get("dispatch_owner") != dispatch_owner):
                     raise StoreError(f"Worker claim is no longer active for job {job_id}")
@@ -1891,6 +2385,9 @@ class SQLiteStore:
                 fields["started_at"] = now
             if new_status in terminal_statuses:
                 fields["ended_at"] = current["ended_at"] or now
+            _allowed_job_cols = {"updated_at", "progress_json", "result_json", "error_json", "status", "phase", "message", "started_at", "ended_at"}
+            if not set(fields).issubset(_allowed_job_cols):
+                raise StoreError(f"Disallowed job update column: {sorted(set(fields) - _allowed_job_cols)}")
             assignments = ",".join(f"{name}=?" for name in fields)
             conn.execute(f"UPDATE jobs SET {assignments} WHERE id=?", (*fields.values(), job_id))
 
@@ -1903,6 +2400,8 @@ class SQLiteStore:
                 if "error" in updates:
                     run_fields.append("error_json=?")
                     run_values.append(_json(updates["error"]) if updates["error"] is not None else None)
+                if not set(run_fields).issubset({"updated_at=?", "status=?", "error_json=?"}):
+                    raise StoreError("Disallowed run update column")
                 run_values.append(current["run_id"])
                 conn.execute(f"UPDATE runs SET {','.join(run_fields)} WHERE id=?", run_values)
 
@@ -2298,40 +2797,59 @@ class SQLiteStore:
                 return True
             return False
 
-    def recover_interrupted_jobs(self, *, preserve_queued_inference: bool = False) -> int:
-        """Recover abandoned local jobs, retaining external inference queues when requested."""
-        now = _now()
-        interrupted = []
-        with self.transaction() as conn:
-            rows = conn.execute(
+    def recover_interrupted_jobs(
+        self,
+        *,
+        preserve_queued_inference: bool = False,
+        timeout_ms: int | None = None,
+    ) -> int:
+        """Recover abandoned local jobs using read-first inspection so healthy/idle startups never block on a write lock."""
+        def _is_interrupted_candidate(row: sqlite3.Row) -> bool:
+            if (preserve_queued_inference and row["kind"] == "inference"
+                    and row["status"] == "queued"):
+                return False
+            progress = _load(row["progress_json"], {})
+            # Independent workers may live in another PID namespace.
+            # Only their supervisor may retire a durable dispatch claim.
+            if isinstance(progress, dict) and progress.get("dispatch_owner"):
+                return False
+            worker_type = str(progress.get("worker_type", "")) if isinstance(progress, dict) else ""
+            worker_pid = progress.get("worker_pid") if isinstance(progress, dict) else None
+            worker_identity = progress.get("worker_identity") if isinstance(progress, dict) else None
+            # Only preserve a worker when the current OS creation identity matches
+            # the exact identity recorded at spawn time. Legacy PID-only records are
+            # conservatively interrupted instead of risking a false live-job claim.
+            if worker_type in {"training_process", "inference_process", "dataset_process"} and isinstance(worker_identity, str) and worker_identity:
+                current_identity = process_identity_for_pid(worker_pid)
+                if current_identity and current_identity == worker_identity:
+                    return False
+            return True
+
+        # Phase 1: Pure read-only scan (never blocks on WAL writers or takes BEGIN IMMEDIATE).
+        with closing(self.connect()) as read_conn:
+            active_rows = read_conn.execute(
                 "SELECT id,run_id,kind,status,progress_json FROM jobs WHERE status IN ('queued','running')"
             ).fetchall()
+        candidate_ids = [str(r["id"]) for r in active_rows if _is_interrupted_candidate(r)]
+        if not candidate_ids:
+            return 0
+
+        # Phase 2: Acquire write lock ONLY when abandoned jobs actually exist, and re-verify inside the tx.
+        now = _now()
+        interrupted: list[sqlite3.Row] = []
+        tx_kwargs: dict[str, Any] = {}
+        if timeout_ms is not None:
+            tx_kwargs = {"timeout_ms": int(timeout_ms), "max_attempts": 1}
+        with self.transaction(**tx_kwargs) as conn:
+            placeholders = ",".join("?" for _ in candidate_ids)
+            rows = conn.execute(
+                f"SELECT id,run_id,kind,status,progress_json FROM jobs "
+                f"WHERE id IN ({placeholders}) AND status IN ('queued','running')",
+                tuple(candidate_ids),
+            ).fetchall()
             for row in rows:
-                if (preserve_queued_inference and row["kind"] == "inference"
-                        and row["status"] == "queued"):
-                    continue
-                progress = _load(row["progress_json"], {})
-                # Independent workers may live in another PID namespace.
-                # Only their supervisor may retire a durable dispatch claim.
-                if isinstance(progress, dict) and progress.get("dispatch_owner"):
-                    continue
-                worker_type = str(progress.get("worker_type", "")) if isinstance(progress, dict) else ""
-                worker_pid = progress.get("worker_pid") if isinstance(progress, dict) else None
-                worker_identity = progress.get("worker_identity") if isinstance(progress, dict) else None
-                # Only a process whose OS creation identity still matches the
-                # persisted worker may survive an API restart. This prevents a
-                # recycled PID from making an abandoned job appear active.
-                # A PID alone is not a process identity: Windows/Linux can recycle it.
-                # Only preserve a worker when the current OS creation identity matches
-                # the exact identity recorded at spawn time. Legacy PID-only records are
-                # conservatively interrupted instead of risking a false live-job claim.
-                keep_live_worker = False
-                if worker_type in {"training_process", "inference_process", "dataset_process"} and isinstance(worker_identity, str) and worker_identity:
-                    current_identity = process_identity_for_pid(worker_pid)
-                    keep_live_worker = bool(current_identity and current_identity == worker_identity)
-                if keep_live_worker:
-                    continue
-                interrupted.append(row)
+                if _is_interrupted_candidate(row):
+                    interrupted.append(row)
             for row in interrupted:
                 conn.execute(
                     "UPDATE jobs SET status='interrupted',phase='interrupted',"
@@ -2375,14 +2893,140 @@ class SQLiteStore:
         return output
 
     def get_latest_active_job_status(self, kind: str) -> dict[str, Any] | None:
-        """Return only the lightweight status of the newest active job."""
-        with closing(self.connect()) as conn, conn:
+        """Return only the lightweight status of the newest active job in a single SQLite query."""
+        with closing(self.connect()) as conn:
             row = conn.execute(
-                "SELECT id FROM jobs WHERE kind=? AND status IN ('queued','running') "
+                "SELECT id,run_id,project_id,kind,status,phase,message,progress_json,error_json,"
+                "created_at,updated_at,started_at,ended_at FROM jobs "
+                "WHERE kind=? AND status IN ('queued','running') "
                 "ORDER BY created_at DESC LIMIT 1",
                 (str(kind),),
             ).fetchone()
-        return self.get_job_status(str(row["id"])) if row else None
+        if row is None:
+            return None
+        return {
+            "job_id": row["id"],
+            "run_id": row["run_id"],
+            "project_id": row["project_id"],
+            "kind": row["kind"],
+            "status": row["status"],
+            "phase": row["phase"],
+            "message": row["message"],
+            "progress": _load(row["progress_json"], {}),
+            "error": _load(row["error_json"]),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "started_at": row["started_at"],
+            "ended_at": row["ended_at"],
+        }
+
+    def list_recent_job_alerts(self, limit: int = 20) -> list[dict[str, Any]]:
+        """Return active plus recently stopped jobs in 1 lightweight SQLite query (no result_json hydration)."""
+        cap = max(1, min(100, int(limit or 20)))
+        with closing(self.connect()) as conn:
+            rows = conn.execute(
+                "SELECT id,run_id,project_id,kind,status,phase,message,progress_json,error_json,"
+                "CASE WHEN LENGTH(request_json) <= 65536 THEN request_json ELSE NULL END AS req_json,"
+                "created_at,updated_at,started_at,ended_at FROM jobs "
+                "ORDER BY CASE WHEN status IN ('queued','running') THEN 0 ELSE 1 END ASC, "
+                "COALESCE(updated_at, ended_at, created_at) DESC LIMIT ?",
+                (cap,),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            prog = _load(row["progress_json"], {})
+            if not isinstance(prog, dict):
+                prog = {}
+            params = _load(row["req_json"], {}) if row["req_json"] else {}
+            if not isinstance(params, dict):
+                params = {}
+            err = _load(row["error_json"])
+            run_name = str(
+                prog.get("run_name")
+                or params.get("run_name")
+                or params.get("name")
+                or ""
+            ).strip()
+            out.append({
+                "job_id": str(row["id"]),
+                "run_id": row["run_id"],
+                "project_id": row["project_id"],
+                "kind": str(row["kind"] or ""),
+                "status": str(row["status"] or ""),
+                "phase": str(row["phase"] or ""),
+                "message": str(row["message"] or ""),
+                "run_name": run_name,
+                "progress": {
+                    k: prog[k] for k in ("percent", "epoch", "epochs", "stage", "run_name") if k in prog
+                },
+                "error": err,
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+                "started_at": row["started_at"],
+                "ended_at": row["ended_at"],
+            })
+        return out
+
+    def get_jobs_batch_summary(self, job_ids: Sequence[str]) -> dict[str, dict[str, Any]]:
+        """Fetch lightweight batch-status fields for many job IDs in 1 query (no detection row rehydration)."""
+        clean_ids = list(dict.fromkeys(str(jid).strip() for jid in job_ids if jid and str(jid).strip()))
+        if not clean_ids:
+            return {}
+        out: dict[str, dict[str, Any]] = {}
+        missing_count_run_ids: dict[str, str] = {}
+        with closing(self.connect()) as conn:
+            for start in range(0, len(clean_ids), 250):
+                chunk = clean_ids[start:start + 250]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"SELECT id,run_id,status,phase,message,progress_json,error_json,"
+                    f"CASE WHEN LENGTH(result_json) <= 524288 THEN result_json ELSE NULL END AS result_json "
+                    f"FROM jobs WHERE id IN ({placeholders})",
+                    tuple(chunk),
+                ).fetchall()
+                for row in rows:
+                    jid = str(row["id"])
+                    res_doc = _load(row["result_json"]) if row["result_json"] else {}
+                    if not isinstance(res_doc, dict):
+                        res_doc = {}
+                    slim_res: dict[str, Any] = {}
+                    for k in (
+                        "app_version", "detection_count",
+                        "batch_geojson_compare_summary", "batch_geojson_compare_error",
+                        "image_detection_zip_path", "image_detection_zip_error",
+                    ):
+                        if k in res_doc:
+                            slim_res[k] = res_doc[k]
+                    st_low = str(row["status"] or "").lower()
+                    if st_low == "completed" and slim_res.get("detection_count") is None and row["run_id"]:
+                        missing_count_run_ids[str(row["run_id"])] = jid
+                    out[jid] = {
+                        "id": jid,
+                        "run_id": row["run_id"],
+                        "status": row["status"],
+                        "phase": row["phase"],
+                        "message": row["message"],
+                        "progress": _load(row["progress_json"], {}),
+                        "error": _load(row["error_json"]),
+                        "result": slim_res,
+                    }
+            if missing_count_run_ids:
+                rids = list(missing_count_run_ids.keys())
+                counts_by_run: dict[str, int] = {rid: 0 for rid in rids}
+                for start in range(0, len(rids), 250):
+                    rchunk = rids[start:start + 250]
+                    rph = ",".join("?" for _ in rchunk)
+                    for crow in conn.execute(
+                        f"SELECT run_id, COUNT(*) AS cnt FROM detections "
+                        f"WHERE run_id IN ({rph}) AND retired_at IS NULL AND COALESCE(excluded, 0) = 0 "
+                        f"GROUP BY run_id",
+                        tuple(rchunk),
+                    ).fetchall():
+                        counts_by_run[str(crow["run_id"])] = int(crow["cnt"] or 0)
+                for rid, jid in missing_count_run_ids.items():
+                    if jid in out:
+                        out[jid]["result"]["detection_count"] = counts_by_run.get(rid, 0)
+        return out
 
     def get_latest_active_job(self, kind: str) -> dict[str, Any] | None:
         """Return the newest queued/running job of the requested worker kind."""
@@ -2631,16 +3275,16 @@ class SQLiteStore:
                         "source_frame_aliases": list(detection.get("source_frame_aliases") or []),
                         "consensus_frame_count": int(detection.get("consensus_frame_count") or 0),
                         "consensus_promoted": bool(detection.get("consensus_promoted", False)),
-                        "t_max_c": detection.get("t_max_c"),
-                        "t_min_c": detection.get("t_min_c"),
-                        "t_mean_c": detection.get("t_mean_c"),
+                        "t_max_c": detection.get("t_max_c") if detection.get("t_max_c") is not None else ((detection.get("extra_measurement") or {}).get("t_max_c") if isinstance(detection.get("extra_measurement"), dict) else None),
+                        "t_min_c": detection.get("t_min_c") if detection.get("t_min_c") is not None else ((detection.get("extra_measurement") or {}).get("t_min_c") if isinstance(detection.get("extra_measurement"), dict) else None),
+                        "t_mean_c": detection.get("t_mean_c") if detection.get("t_mean_c") is not None else ((detection.get("extra_measurement") or {}).get("t_mean_c") if isinstance(detection.get("extra_measurement"), dict) else None),
                         "nearest_raw_images": list(detection.get("nearest_raw_images") or []),
                         "raw_image_markers": list(detection.get("raw_image_markers") or []),
-                        "t_hot_statistic_c": detection.get("t_hot_statistic_c"),
-                        "t_ref_c": detection.get("t_ref_c"),
-                        "delta_t_c": detection.get("delta_t_c"),
-                        "measurement_state": detection.get("measurement_state"),
-                        "measurement_quality": detection.get("measurement_quality"),
+                        "t_hot_statistic_c": detection.get("t_hot_statistic_c") if detection.get("t_hot_statistic_c") is not None else ((detection.get("extra_measurement") or {}).get("t_hot_statistic_c") if isinstance(detection.get("extra_measurement"), dict) else None),
+                        "t_ref_c": detection.get("t_ref_c") if detection.get("t_ref_c") is not None else ((detection.get("extra_measurement") or {}).get("t_ref_c") if isinstance(detection.get("extra_measurement"), dict) else None),
+                        "delta_t_c": detection.get("delta_t_c") if detection.get("delta_t_c") is not None else ((detection.get("extra_measurement") or {}).get("delta_t_c") if isinstance(detection.get("extra_measurement"), dict) else None),
+                        "measurement_state": detection.get("measurement_state") or ((detection.get("extra_measurement") or {}).get("measurement_state") if isinstance(detection.get("extra_measurement"), dict) else None),
+                        "measurement_quality": detection.get("measurement_quality") or ((detection.get("extra_measurement") or {}).get("measurement_quality") if isinstance(detection.get("extra_measurement"), dict) else None),
                         "source_type": asset.get("source_type"),
                         "coordinate_space": asset.get("coordinate_space"),
                         "registration_method": asset.get("registration_method"),
@@ -2707,12 +3351,19 @@ class SQLiteStore:
             )
         return saved
 
-    def get_review_asset_context(self, job_id: str, asset_path: str | Path) -> dict[str, Any]:
+    @staticmethod
+    def _review_ready(job: Any, batch: bool) -> bool:
+        """Only the automatic comparison step may write before terminal success."""
+        if batch:
+            return job["status"] == "running" and job["phase"] == "geojson_compare"
+        return job["status"] == "completed"
+
+    def get_review_asset_context(self, job_id: str, asset_path: str | Path, *, _batch_in_progress: bool = False) -> dict[str, Any]:
         """Verify that a source image belongs to a completed inference job."""
         job = self.get_job(job_id)
         if not job or job.get("kind") != "inference":
             raise StoreError("The supplied job is not an inference job")
-        if job.get("status") != "completed" or not job.get("run_id"):
+        if not self._review_ready(job, _batch_in_progress) or not job.get("run_id"):
             raise StoreError("Missed-issue annotations can only be saved after inference has completed")
         target = Path(asset_path).expanduser().resolve(strict=True)
         with closing(self.connect()) as conn, conn:
@@ -2772,12 +3423,13 @@ class SQLiteStore:
             return True
 
     def record_reviewed_missed_issue(
-        self, *, job_id: str, asset_id: str, dataset_id: str, annotation_id: str,
+        self, *, job_id: str, asset_id: str, dataset_id: str | None, annotation_id: str,
         model_index: int, class_id: int, class_name: str, class_display_name: str,
         polygon: list[list[float]], coordinate_space: str, width: int, height: int,
-        sample_image_path: str | Path, sample_label_path: str | Path, notes: str = "",
+        sample_image_path: str | Path = "", sample_label_path: str | Path = "", notes: str = "",
         review_status: str = "confirmed",
         extra_measurement: dict[str, Any] | None = None,
+        _batch_in_progress: bool = False,
     ) -> dict[str, Any]:
         """Persist one reviewer-created missed issue and expose it in the inference result."""
         if not 0 <= int(model_index) <= 40:
@@ -2794,12 +3446,13 @@ class SQLiteStore:
             tag = f"[Why missed: {diag_info['reason_label']}]"
             notes = (f"{str(notes or '').strip()} {tag}".strip())[:1000]
         now = _now()
-        sample_image = str(Path(sample_image_path).resolve())
-        sample_label = str(Path(sample_label_path).resolve())
+        sample_image = str(Path(sample_image_path).resolve()) if str(sample_image_path or "").strip() else ""
+        sample_label = str(Path(sample_label_path).resolve()) if str(sample_label_path or "").strip() else ""
+        eff_dataset_id = str(dataset_id).strip() if dataset_id is not None and str(dataset_id).strip() else None
         record_id = str(uuid.uuid4())
         with self.transaction() as conn:
             job = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
-            if job is None or job["kind"] != "inference" or job["status"] != "completed" or not job["run_id"]:
+            if job is None or job["kind"] != "inference" or not self._review_ready(job, _batch_in_progress) or not job["run_id"]:
                 raise StoreError("The inference job is not complete or is no longer available")
             run_id, project_id = job["run_id"], job["project_id"]
             linked = conn.execute(
@@ -2807,17 +3460,18 @@ class SQLiteStore:
             ).fetchone()
             if linked is None:
                 raise StoreError("The selected source asset is not linked to this inference run")
-            dataset = conn.execute(
-                "SELECT id FROM datasets WHERE id=? AND project_id=?", (dataset_id, project_id)
-            ).fetchone()
-            if dataset is None:
-                raise StoreError("The reviewed missed-issues dataset is not registered in this project")
-            conn.execute(
-                "INSERT INTO run_datasets(run_id,dataset_id,role,metadata_json,created_at) VALUES(?,?,?,?,?) "
-                "ON CONFLICT(run_id,dataset_id,role) DO UPDATE SET metadata_json=excluded.metadata_json",
-                (run_id, dataset_id, "reviewed_missed_issues",
-                 _json({"source_job_id": job_id, "training_only": True}), now),
-            )
+            if eff_dataset_id is not None:
+                dataset = conn.execute(
+                    "SELECT id FROM datasets WHERE id=? AND project_id=?", (eff_dataset_id, project_id)
+                ).fetchone()
+                if dataset is None:
+                    raise StoreError("The reviewed missed-issues dataset is not registered in this project")
+                conn.execute(
+                    "INSERT INTO run_datasets(run_id,dataset_id,role,metadata_json,created_at) VALUES(?,?,?,?,?) "
+                    "ON CONFLICT(run_id,dataset_id,role) DO UPDATE SET metadata_json=excluded.metadata_json",
+                    (run_id, eff_dataset_id, "reviewed_missed_issues",
+                     _json({"source_job_id": job_id, "training_only": True}), now),
+                )
 
             existing = conn.execute(
                 "SELECT * FROM review_annotations WHERE job_id=? AND asset_id=? AND client_annotation_id=?",
@@ -2845,14 +3499,14 @@ class SQLiteStore:
                     and str(existing["sample_label_path"]) == sample_label
                     and str(existing["notes"]) == str(notes or "")
                     and str(existing["review_status"]) == effective_status
-                    and str(existing["dataset_id"]) == str(dataset_id)
+                    and existing["dataset_id"] == eff_dataset_id
                 )
                 if not unchanged_existing:
                     conn.execute(
                         "UPDATE review_annotations SET dataset_id=?,model_index=?,class_id=?,source_polygon_json=?,"
                         "coordinate_space=?,source_width=?,source_height=?,sample_image_path=?,sample_label_path=?,"
                         "notes=?,review_status=?,updated_at=? WHERE id=?",
-                        (dataset_id, int(model_index), int(class_id), _json(polygon), coordinate_space,
+                        (eff_dataset_id, int(model_index), int(class_id), _json(polygon), coordinate_space,
                          int(width), int(height), sample_image, sample_label, str(notes or ""), effective_status, now, record_id),
                     )
                     action = "update_missed_issue_training_sample"
@@ -2863,7 +3517,7 @@ class SQLiteStore:
                     "model_index,class_id,source_polygon_json,coordinate_space,source_width,source_height,"
                     "sample_image_path,sample_label_path,notes,review_status,created_at,updated_at) "
                     "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (record_id, project_id, run_id, job_id, asset_id, dataset_id, annotation_id,
+                    (record_id, project_id, run_id, job_id, asset_id, eff_dataset_id, annotation_id,
                      int(model_index), int(class_id), _json(polygon), coordinate_space, int(width), int(height),
                      sample_image, sample_label, str(notes or ""), effective_status, now, now),
                 )
@@ -2969,6 +3623,301 @@ class SQLiteStore:
                 "run_id": run_id, "project_id": project_id, "asset_id": asset_id,
                 "dataset_id": dataset_id, "sample_image_path": sample_image,
                 "sample_label_path": sample_label, "status": effective_status, "updated_at": now}
+
+    def record_reviewed_missed_issues_bulk(
+        self,
+        *,
+        job_id: str,
+        asset_id: str,
+        items: list[dict[str, Any]],
+        _batch_in_progress: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Persist a batch of GeoJSON-imported missed or matched issues in a single SQLite transaction."""
+        # HR-63-BATCH-PERF: Collapses hundreds of per-feature SQLite fsync commits & result_json rewrites into 1 commit.
+        if not items:
+            return []
+        now = _now()
+        out_records: list[dict[str, Any]] = []
+        with self.transaction() as conn:
+            job = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+            if job is None or job["kind"] != "inference" or not self._review_ready(job, _batch_in_progress) or not job["run_id"]:
+                raise StoreError("The inference job is not complete or is no longer available")
+            run_id, project_id = str(job["run_id"]), str(job["project_id"])
+            linked = conn.execute(
+                "SELECT 1 FROM run_assets WHERE run_id=? AND asset_id=? AND retired_at IS NULL", (run_id, asset_id)
+            ).fetchone()
+            if linked is None:
+                raise StoreError("The selected source asset is not linked to this inference run")
+            asset_path_row = conn.execute("SELECT path FROM assets WHERE id=?", (asset_id,)).fetchone()
+            result = _load(job["result_json"], {})
+            assets = result.get("assets") if isinstance(result, dict) else None
+            if not isinstance(assets, list) or asset_path_row is None:
+                raise StoreError("The completed inference result no longer contains its source assets")
+            target_path = str(Path(asset_path_row["path"]).expanduser().resolve())
+            target_asset = None
+            for a_item in assets:
+                raw_item_path = str(a_item.get("asset_path") or a_item.get("path") or "").strip()
+                if not raw_item_path:
+                    continue
+                try:
+                    if str(Path(raw_item_path).expanduser().resolve()) == target_path:
+                        target_asset = a_item
+                        break
+                except (OSError, RuntimeError):
+                    continue
+            if target_asset is None:
+                raise StoreError("The selected image is missing from the completed inference result")
+
+            verified_datasets: set[str] = set()
+            is_compacted = bool(result.get("detections_compacted") is True)
+            det_list_ref = None if is_compacted else target_asset.setdefault("detections", [])
+            det_index_by_id = (
+                {str(d.get("id")): idx for idx, d in enumerate(det_list_ref) if isinstance(d, dict) and d.get("id")}
+                if det_list_ref is not None else {}
+            )
+
+            for entry in items:
+                model_index = int(entry["model_index"])
+                class_id = int(entry["class_id"])
+                class_name = str(entry["class_name"])
+                class_display_name = str(entry["class_display_name"])
+                polygon = entry["polygon"]
+                coordinate_space = str(entry["coordinate_space"])
+                width = int(entry["width"])
+                height = int(entry["height"])
+                annotation_id = str(entry["annotation_id"])
+                dataset_id = str(entry["dataset_id"])
+                notes = str(entry.get("notes") or "")
+                review_status = str(entry.get("review_status") or "confirmed")
+                extra_measurement = entry.get("extra_measurement")
+                if not 0 <= model_index <= 40:
+                    raise StoreError("Missed-issue class index is outside the canonical 41-class range")
+                if len(polygon) != 4 or width < 1 or height < 1:
+                    raise StoreError("Missed-issue OBB or source-image dimensions are invalid")
+                effective_status = (
+                    review_status if review_status in {"confirmed", "needs_review", "rejected", "unclassified"} else "confirmed"
+                )
+                diag_info = (extra_measurement or {}).get("missed_diagnosis") if isinstance(extra_measurement, dict) else None
+                if isinstance(diag_info, dict) and diag_info.get("reason_label") and "[Why missed:" not in notes:
+                    notes = (f"{notes.strip()} [Why missed: {diag_info['reason_label']}]".strip())[:1000]
+                sample_image = str(Path(entry["sample_image_path"]).resolve())
+                sample_label = str(Path(entry["sample_label_path"]).resolve())
+
+                if dataset_id not in verified_datasets:
+                    ds_row = conn.execute(
+                        "SELECT id FROM datasets WHERE id=? AND project_id=?", (dataset_id, project_id)
+                    ).fetchone()
+                    if ds_row is None:
+                        raise StoreError("The reviewed missed-issues dataset is not registered in this project")
+                    conn.execute(
+                        "INSERT INTO run_datasets(run_id,dataset_id,role,metadata_json,created_at) VALUES(?,?,?,?,?) "
+                        "ON CONFLICT(run_id,dataset_id,role) DO UPDATE SET metadata_json=excluded.metadata_json",
+                        (run_id, dataset_id, "reviewed_missed_issues",
+                         _json({"source_job_id": job_id, "training_only": True}), now),
+                    )
+                    verified_datasets.add(dataset_id)
+
+                record_id = str(uuid.uuid4())
+                existing = conn.execute(
+                    "SELECT * FROM review_annotations WHERE job_id=? AND asset_id=? AND client_annotation_id=?",
+                    (job_id, asset_id, annotation_id),
+                ).fetchone()
+                unchanged_existing = False
+                if existing:
+                    record_id = str(existing["id"])
+                    old_value = {
+                        "model_index": existing["model_index"],
+                        "class_id": existing["class_id"],
+                        "source_polygon": _load(existing["source_polygon_json"], []),
+                        "notes": existing["notes"],
+                        "sample_image_path": existing["sample_image_path"],
+                        "sample_label_path": existing["sample_label_path"],
+                    }
+                    unchanged_existing = (
+                        int(existing["model_index"]) == model_index
+                        and int(existing["class_id"]) == class_id
+                        and old_value["source_polygon"] == polygon
+                        and str(existing["coordinate_space"]) == coordinate_space
+                        and int(existing["source_width"]) == width
+                        and int(existing["source_height"]) == height
+                        and str(existing["sample_image_path"]) == sample_image
+                        and str(existing["sample_label_path"]) == sample_label
+                        and str(existing["notes"]) == notes
+                        and str(existing["review_status"]) == effective_status
+                        and str(existing["dataset_id"]) == dataset_id
+                    )
+                    if not unchanged_existing:
+                        conn.execute(
+                            "UPDATE review_annotations SET dataset_id=?,model_index=?,class_id=?,source_polygon_json=?,"
+                            "coordinate_space=?,source_width=?,source_height=?,sample_image_path=?,sample_label_path=?,"
+                            "notes=?,review_status=?,updated_at=? WHERE id=?",
+                            (dataset_id, model_index, class_id, _json(polygon), coordinate_space,
+                             width, height, sample_image, sample_label, notes, effective_status, now, record_id),
+                        )
+                        action = "update_missed_issue_training_sample"
+                else:
+                    old_value = None
+                    conn.execute(
+                        "INSERT INTO review_annotations(id,project_id,run_id,job_id,asset_id,dataset_id,client_annotation_id,"
+                        "model_index,class_id,source_polygon_json,coordinate_space,source_width,source_height,"
+                        "sample_image_path,sample_label_path,notes,review_status,created_at,updated_at) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (record_id, project_id, run_id, job_id, asset_id, dataset_id, annotation_id,
+                         model_index, class_id, _json(polygon), coordinate_space, width, height,
+                         sample_image, sample_label, notes, effective_status, now, now),
+                    )
+                    action = "add_missed_issue_training_sample"
+
+                geometry = {"polygon": polygon, "coordinate_space": coordinate_space, "width": width, "height": height}
+                prev_det_row = conn.execute(
+                    "SELECT run_id, measurement_json FROM detections WHERE id=?", (annotation_id,)
+                ).fetchone()
+                if prev_det_row and str(prev_det_row["run_id"]) != run_id:
+                    raise StoreError("The manual annotation identifier is already used by another inference run")
+                prev_meas = _load(prev_det_row["measurement_json"], {}) if prev_det_row else {}
+                measurement = {
+                    **(prev_meas if isinstance(prev_meas, dict) else {}),
+                    **(extra_measurement if isinstance(extra_measurement, dict) else {}),
+                    "detection_source": "reviewer_manual",
+                    "reviewed_missed_issue": True,
+                    "edited": bool(existing and not unchanged_existing),
+                    "sample_image_path": sample_image,
+                    "sample_label_path": sample_label,
+                }
+                conn.execute(
+                    "INSERT INTO detections(id,run_id,asset_id,model_index,class_id,confidence,geometry_json,"
+                    "measurement_json,notes,review_status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?) "
+                    "ON CONFLICT(id) DO UPDATE SET asset_id=excluded.asset_id,model_index=excluded.model_index,"
+                    "class_id=excluded.class_id,confidence=excluded.confidence,geometry_json=excluded.geometry_json,"
+                    "measurement_json=excluded.measurement_json,notes=excluded.notes,review_status=excluded.review_status,"
+                    "retired_at=NULL,excluded_at=NULL",
+                    (annotation_id, run_id, asset_id, model_index, class_id, 1.0,
+                     _json(geometry), _json(measurement), notes, effective_status, now),
+                )
+                if det_list_ref is not None:
+                    detection_payload = {
+                        "id": annotation_id, "class_index": model_index, "class_id": class_id,
+                        "class_name": class_name,
+                        "class_display_name": ("Suspected Crack Module" if class_name == "potential_induced_degradation" else class_display_name),
+                        "confidence": 1.0, "polygon": polygon, "review_status": effective_status,
+                        "notes": notes, "detection_source": "reviewer_manual",
+                        "source_image": Path(target_path).name, "manual": True, "saved_to_training": True,
+                        "nearest_raw_images": list(measurement.get("nearest_raw_images") or []),
+                        "raw_image_markers": list(measurement.get("raw_image_markers") or []),
+                        "t_max_c": measurement.get("t_max_c"),
+                        "t_min_c": measurement.get("t_min_c"),
+                        "t_mean_c": measurement.get("t_mean_c"),
+                        "delta_t_c": measurement.get("delta_t_c"),
+                    }
+                    prev_i = det_index_by_id.get(annotation_id)
+                    if prev_i is None:
+                        det_index_by_id[annotation_id] = len(det_list_ref)
+                        det_list_ref.append(detection_payload)
+                    else:
+                        det_list_ref[prev_i] = detection_payload
+                if not unchanged_existing:
+                    new_value = {"model_index": model_index, "class_id": class_id,
+                                 "source_polygon": polygon, "sample_image_path": sample_image,
+                                 "sample_label_path": sample_label, "notes": notes}
+                    conn.execute(
+                        "INSERT INTO review_annotation_events(id,annotation_id,action,old_value_json,new_value_json,created_at) "
+                        "VALUES(?,?,?,?,?,?)",
+                        (str(uuid.uuid4()), record_id, action, _json(old_value) if old_value is not None else None,
+                         _json(new_value), now),
+                    )
+                out_records.append({
+                    "notes": notes, "id": record_id, "detection_id": annotation_id, "job_id": job_id,
+                    "run_id": run_id, "project_id": project_id, "asset_id": asset_id,
+                    "dataset_id": dataset_id, "sample_image_path": sample_image,
+                    "sample_label_path": sample_label, "status": effective_status, "updated_at": now,
+                })
+
+            if is_compacted:
+                target_asset.pop("detections", None)
+                count = conn.execute(
+                    "SELECT COUNT(*) FROM detections WHERE run_id=? AND asset_id=? AND retired_at IS NULL",
+                    (run_id, asset_id),
+                ).fetchone()[0]
+                target_asset["detection_count"] = int(count)
+            elif det_list_ref is not None:
+                target_asset["detection_count"] = len(det_list_ref)
+            conn.execute("UPDATE jobs SET result_json=?,updated_at=? WHERE id=?", (_json(result), now, job_id))
+        return out_records
+
+    def retire_detections_bulk(
+        self,
+        job_id: str,
+        detection_ids: list[str],
+        *,
+        _batch_in_progress: bool = False,
+    ) -> int:
+        """Retire multiple detections in one SQLite transaction and update `result_json` once."""
+        clean_ids = [str(x).strip() for x in detection_ids if str(x or "").strip()]
+        if not clean_ids:
+            return 0
+        now = _now()
+        retired_total = 0
+        with self.transaction() as conn:
+            job = conn.execute(
+                "SELECT id,project_id,run_id,kind,status,phase,result_json FROM jobs WHERE id=?", (job_id,)
+            ).fetchone()
+            if job is None or job["kind"] != "inference" or not self._review_ready(job, _batch_in_progress) or not job["run_id"]:
+                raise StoreError("Detection deletion requires a completed inference job")
+            run_id = str(job["run_id"])
+            for b_start in range(0, len(clean_ids), 200):
+                chunk = clean_ids[b_start:b_start + 200]
+                ph = ",".join("?" for _ in chunk)
+                conn.execute(
+                    f"DELETE FROM review_annotations WHERE job_id=? AND client_annotation_id IN ({ph})",
+                    [job_id, *chunk],
+                )
+                active_rows = conn.execute(
+                    f"SELECT id FROM detections WHERE run_id=? AND retired_at IS NULL AND id IN ({ph})",
+                    [run_id, *chunk],
+                ).fetchall()
+                if active_rows:
+                    act_ids = [str(r["id"]) for r in active_rows]
+                    ph_a = ",".join("?" for _ in act_ids)
+                    conn.execute(
+                        f"UPDATE detections SET retired_at=?,excluded_at=COALESCE(excluded_at,?) WHERE run_id=? AND id IN ({ph_a})",
+                        [now, now, run_id, *act_ids],
+                    )
+                    conn.executemany(
+                        "INSERT INTO review_events(id,detection_id,action,old_value_json,new_value_json,created_at) VALUES(?,?,?,?,?,?)",
+                        [(str(uuid.uuid4()), did, "delete_detection", _json({"retired_at": None}), _json({"retired_at": now}), now) for did in act_ids],
+                    )
+                    retired_total += len(act_ids)
+
+            result = _load(job["result_json"], {})
+            if isinstance(result, dict):
+                id_set = set(clean_ids)
+                changed = False
+                for coll_key in ("assets", "image_detection_assets"):
+                    coll = result.get(coll_key)
+                    if not isinstance(coll, list):
+                        continue
+                    for asset_item in coll:
+                        if not isinstance(asset_item, dict):
+                            continue
+                        dets_list = asset_item.get("detections")
+                        if isinstance(dets_list, list):
+                            filtered = [d for d in dets_list if not (isinstance(d, dict) and str(d.get("id")) in id_set)]
+                            if len(filtered) != len(dets_list):
+                                asset_item["detections"] = filtered
+                                asset_item["detection_count"] = len(filtered)
+                                changed = True
+                if result.get("detections_compacted") is True and isinstance(result.get("assets"), list):
+                    for asset_item in result["assets"]:
+                        if isinstance(asset_item, dict) and asset_item.get("asset_id"):
+                            cnt = conn.execute(
+                                "SELECT COUNT(*) FROM detections WHERE run_id=? AND asset_id=? AND retired_at IS NULL",
+                                (run_id, str(asset_item["asset_id"])),
+                            ).fetchone()[0]
+                            asset_item["detection_count"] = int(cnt)
+                            changed = True
+                if changed:
+                    conn.execute("UPDATE jobs SET result_json=?,updated_at=? WHERE id=?", (_json(result), now, job_id))
+        return retired_total
 
     def clear_all_detections(self, job_id: str, *, asset_path: str | None = None) -> dict[str, Any]:
         """Retire all active detections (model & manual) on a completed inference job (or one asset) so a clean GeoJSON can be imported."""
@@ -3113,14 +4062,14 @@ class SQLiteStore:
                 conn.execute("UPDATE jobs SET result_json=?,updated_at=? WHERE id=?", (_json(result), now, job_id))
         return {"job_id": job_id, "run_id": run_id, "updated_count": updated_count, "reflectance_map_path": reflectance_map_path}
 
-    def retire_detection(self, job_id: str, detection_id: str) -> dict[str, Any]:
+    def retire_detection(self, job_id: str, detection_id: str, *, _batch_in_progress: bool = False) -> dict[str, Any]:
         """Permanently retire a reviewer-deleted detection (manual or model) from an inference job."""
         now = _now()
         with self.transaction() as conn:
             job = conn.execute(
-                "SELECT id,project_id,run_id,kind,status,result_json FROM jobs WHERE id=?", (job_id,)
+                "SELECT id,project_id,run_id,kind,status,phase,result_json FROM jobs WHERE id=?", (job_id,)
             ).fetchone()
-            if job is None or job["kind"] != "inference" or job["status"] != "completed" or not job["run_id"]:
+            if job is None or job["kind"] != "inference" or not self._review_ready(job, _batch_in_progress) or not job["run_id"]:
                 raise StoreError("Detection deletion requires a completed inference job")
             run_id = str(job["run_id"])
             project_id = str(job["project_id"])
@@ -3806,6 +4755,107 @@ class SQLiteStore:
         return {"detection_id": detection_id, "undone_event_id": target["id"],
                 "undone_action": action, "restored": restored, "updated_at": now}
 
+    def count_active_detections(self, run_id: str, *, include_excluded: bool = False) -> int:
+        """Fast SQL COUNT(*) for active (non-retired) detections on a run."""
+        with closing(self.connect()) as conn:
+            if include_excluded:
+                row = conn.execute(
+                    "SELECT COUNT(*) FROM detections WHERE run_id=? AND retired_at IS NULL",
+                    (str(run_id),),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT COUNT(*) FROM detections WHERE run_id=? AND retired_at IS NULL AND excluded_at IS NULL",
+                    (str(run_id),),
+                ).fetchone()
+        return int(row[0] or 0) if row else 0
+
+    def bulk_review_detections(
+        self,
+        job_id: str,
+        detection_ids: list[str],
+        *,
+        status: str,
+        excluded: bool,
+        notes: str = "",
+    ) -> dict[str, Any]:
+        """Persist bulk review status + exclusion for up to 50,000 detections in ONE SQLite transaction."""
+        clean_ids = list(dict.fromkeys(str(x).strip() for x in detection_ids if str(x or "").strip()))
+        if not clean_ids:
+            return {"updated_ids": [], "updated_count": 0, "skipped_count": 0}
+        now = _now()
+        new_excl_at = now if excluded else None
+        updated_ids: list[str] = []
+        with self.transaction() as conn:
+            job = conn.execute(
+                "SELECT id,run_id,kind,result_json FROM jobs WHERE id=?", (job_id,)
+            ).fetchone()
+            if job is None or job["kind"] != "inference" or not job["run_id"]:
+                raise StoreError(f"Unknown inference job: {job_id}")
+            run_id = str(job["run_id"])
+            for b_start in range(0, len(clean_ids), 200):
+                chunk = clean_ids[b_start:b_start + 200]
+                ph = ",".join("?" for _ in chunk)
+                active_rows = conn.execute(
+                    f"SELECT id,review_status,notes,excluded_at FROM detections "
+                    f"WHERE run_id=? AND retired_at IS NULL AND id IN ({ph})",
+                    [run_id, *chunk],
+                ).fetchall()
+                if not active_rows:
+                    continue
+                act_ids = [str(r["id"]) for r in active_rows]
+                ph_a = ",".join("?" for _ in act_ids)
+                conn.execute(
+                    f"UPDATE detections SET review_status=?,notes=?,excluded_at=? "
+                    f"WHERE run_id=? AND id IN ({ph_a})",
+                    [status, notes, new_excl_at, run_id, *act_ids],
+                )
+                conn.executemany(
+                    "INSERT INTO review_events(id,detection_id,action,old_value_json,new_value_json,created_at) "
+                    "VALUES(?,?,?,?,?,?)",
+                    [
+                        (
+                            str(uuid.uuid4()),
+                            str(r["id"]),
+                            "bulk_review_decision",
+                            _json({"review_status": r["review_status"], "notes": r["notes"], "excluded_at": r["excluded_at"]}),
+                            _json({"review_status": status, "notes": notes, "excluded": bool(excluded), "excluded_at": new_excl_at}),
+                            now,
+                        )
+                        for r in active_rows
+                    ],
+                )
+                updated_ids.extend(act_ids)
+
+            if updated_ids:
+                result = _load(job["result_json"], {})
+                if isinstance(result, dict):
+                    upd_set = set(updated_ids)
+                    changed_json = False
+                    for coll_key in ("assets", "image_detection_assets"):
+                        coll = result.get(coll_key)
+                        if not isinstance(coll, list):
+                            continue
+                        for asset_item in coll:
+                            if not isinstance(asset_item, dict):
+                                continue
+                            dets_list = asset_item.get("detections")
+                            if isinstance(dets_list, list):
+                                for d in dets_list:
+                                    if isinstance(d, dict) and str(d.get("id") or "") in upd_set:
+                                        d["review_status"] = status
+                                        d["notes"] = notes
+                                        d["excluded"] = bool(excluded)
+                                        d["excluded_at"] = new_excl_at
+                                        changed_json = True
+                    if changed_json:
+                        conn.execute("UPDATE jobs SET result_json=?,updated_at=? WHERE id=?", (_json(result), now, job_id))
+        return {
+            "updated_ids": updated_ids,
+            "updated_count": len(updated_ids),
+            "skipped_count": max(0, len(clean_ids) - len(updated_ids)),
+        }
+
     def review_detection(self, detection_id: str, decision: dict[str, Any]) -> dict[str, Any]:
         """Persist the review status and notes, with an immutable audit event."""
         now = _now()
@@ -3936,6 +4986,10 @@ class SQLiteStore:
             measurement = _load(row["measurement_json"], {})
             measurement = measurement if isinstance(measurement, dict) else {}
             provenance = measurement.get("provenance") if isinstance(measurement.get("provenance"), dict) else {}
+            prov_extra = provenance.get("extra_measurement") if isinstance(provenance.get("extra_measurement"), dict) else {}
+            for _tk in ("t_max_c", "t_min_c", "t_mean_c", "t_hot_statistic_c", "t_ref_c", "delta_t_c", "measurement_state", "measurement_quality"):
+                if measurement.get(_tk) is None and prov_extra.get(_tk) is not None:
+                    measurement[_tk] = prov_extra[_tk]
             model_index = int(row["model_index"])
             class_info = class_map.model_by_index.get(model_index) if class_map else None
             output.append({
@@ -4008,6 +5062,14 @@ class SQLiteStore:
             return None
         return {"asset_id": row["id"], "asset_path": row["path"], "kind": row["kind"],
                 "metadata": _load(row["metadata_json"], {})}
+
+    def active_detection_count(self, run_id: str) -> int:
+        """Count active rows without materializing geometry or imposing a page limit."""
+        with closing(self.connect()) as conn:
+            return int(conn.execute(
+                "SELECT COUNT(*) FROM detections WHERE run_id=? AND retired_at IS NULL AND excluded_at IS NULL",
+                (run_id,),
+            ).fetchone()[0])
 
     def list_detections(
         self, run_id: str, *, limit: int = 50000, include_retired: bool = False,
@@ -4116,10 +5178,20 @@ class SQLiteStore:
                 "LEFT JOIN assets a ON a.id=d.asset_id WHERE " + where +
                 " AND d.excluded_at IS NULL GROUP BY d.review_status ORDER BY d.review_status", params
             ).fetchall()
+            # HR-80-CLASSWISE-STORE: Single-pass per-class confidence stats, histogram buckets, & review counts.
             class_rows = conn.execute(
-                "SELECT d.model_index,d.class_id,COUNT(*) AS count FROM detections d "
+                "SELECT d.model_index, d.class_id, COUNT(*) AS count, "
+                "SUM(CASE WHEN d.review_status='confirmed' THEN 1 ELSE 0 END) AS confirmed_count, "
+                "SUM(CASE WHEN d.review_status='needs_review' OR d.review_status IS NULL THEN 1 ELSE 0 END) AS needs_review_count, "
+                "SUM(CASE WHEN d.review_status='rejected' THEN 1 ELSE 0 END) AS rejected_count, "
+                "MIN(d.confidence) AS min_conf, AVG(d.confidence) AS avg_conf, MAX(d.confidence) AS max_conf, "
+                "SUM(CASE WHEN d.confidence < 0.15 THEN 1 ELSE 0 END) AS conf_lt_15, "
+                "SUM(CASE WHEN d.confidence >= 0.15 AND d.confidence < 0.25 THEN 1 ELSE 0 END) AS conf_15_25, "
+                "SUM(CASE WHEN d.confidence >= 0.25 AND d.confidence < 0.50 THEN 1 ELSE 0 END) AS conf_25_50, "
+                "SUM(CASE WHEN d.confidence >= 0.50 THEN 1 ELSE 0 END) AS conf_ge_50 "
+                "FROM detections d "
                 "LEFT JOIN assets a ON a.id=d.asset_id WHERE " + where +
-                " AND d.excluded_at IS NULL GROUP BY d.model_index,d.class_id ORDER BY d.model_index", params
+                " AND d.excluded_at IS NULL GROUP BY d.model_index,d.class_id ORDER BY count DESC, d.model_index ASC", params
             ).fetchall()
             asset_rows = conn.execute(
                 "SELECT a.id AS asset_id,a.path AS asset_path,COUNT(*) AS count "
@@ -4134,7 +5206,23 @@ class SQLiteStore:
             "excluded_count": int(totals["excluded_count"] or 0),
             "status_counts": {str(row["review_status"]): int(row["count"]) for row in status_rows},
             "class_counts": [
-                {"model_index": int(row["model_index"]), "class_id": int(row["class_id"]), "count": int(row["count"])}
+                {
+                    "model_index": int(row["model_index"]),
+                    "class_id": int(row["class_id"]),
+                    "count": int(row["count"]),
+                    "confirmed_count": int(row["confirmed_count"] or 0),
+                    "needs_review_count": int(row["needs_review_count"] or 0),
+                    "rejected_count": int(row["rejected_count"] or 0),
+                    "min_confidence": round(float(row["min_conf"]), 4) if row["min_conf"] is not None else None,
+                    "avg_confidence": round(float(row["avg_conf"]), 4) if row["avg_conf"] is not None else None,
+                    "max_confidence": round(float(row["max_conf"]), 4) if row["max_conf"] is not None else None,
+                    "confidence_buckets": {
+                        "lt_15": int(row["conf_lt_15"] or 0),
+                        "15_25": int(row["conf_15_25"] or 0),
+                        "25_50": int(row["conf_25_50"] or 0),
+                        "ge_50": int(row["conf_ge_50"] or 0),
+                    },
+                }
                 for row in class_rows
             ],
             "asset_counts": [
@@ -4142,6 +5230,110 @@ class SQLiteStore:
                 for row in asset_rows
             ],
         }
+
+    def get_multi_run_classwise_summary(self, run_ids: Sequence[str]) -> dict[str, Any]:
+        """Aggregate per-class counts, confidence stats, and per-run breakdown across multiple inference runs."""
+        clean_ids = list(dict.fromkeys(str(rid).strip() for rid in (run_ids or []) if str(rid or "").strip()))
+        if not clean_ids:
+            return {"class_counts": [], "by_run": {}}
+        agg_by_cls: dict[int, dict[str, Any]] = {}
+        by_run: dict[str, list[dict[str, Any]]] = {}
+        with closing(self.connect()) as conn:
+            for start_i in range(0, len(clean_ids), 400):
+                chunk = clean_ids[start_i:start_i + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"SELECT d.run_id, d.model_index, d.class_id, COUNT(*) AS count, "
+                    f"SUM(CASE WHEN d.review_status='confirmed' THEN 1 ELSE 0 END) AS confirmed_count, "
+                    f"SUM(CASE WHEN d.review_status='needs_review' OR d.review_status IS NULL THEN 1 ELSE 0 END) AS needs_review_count, "
+                    f"SUM(CASE WHEN d.review_status='rejected' THEN 1 ELSE 0 END) AS rejected_count, "
+                    f"MIN(d.confidence) AS min_conf, AVG(d.confidence) AS avg_conf, MAX(d.confidence) AS max_conf, "
+                    f"SUM(d.confidence) AS sum_conf, COUNT(d.confidence) AS conf_n, "
+                    f"SUM(CASE WHEN d.confidence < 0.15 THEN 1 ELSE 0 END) AS conf_lt_15, "
+                    f"SUM(CASE WHEN d.confidence >= 0.15 AND d.confidence < 0.25 THEN 1 ELSE 0 END) AS conf_15_25, "
+                    f"SUM(CASE WHEN d.confidence >= 0.25 AND d.confidence < 0.50 THEN 1 ELSE 0 END) AS conf_25_50, "
+                    f"SUM(CASE WHEN d.confidence >= 0.50 THEN 1 ELSE 0 END) AS conf_ge_50 "
+                    f"FROM detections d "
+                    f"WHERE d.run_id IN ({placeholders}) AND d.retired_at IS NULL AND d.excluded_at IS NULL "
+                    f"GROUP BY d.run_id, d.model_index, d.class_id",
+                    chunk,
+                ).fetchall()
+                for row in rows:
+                    rid = str(row["run_id"])
+                    midx = int(row["model_index"])
+                    cid = int(row["class_id"])
+                    cnt = int(row["count"] or 0)
+                    avg_c = round(float(row["avg_conf"]), 4) if row["avg_conf"] is not None else None
+                    by_run.setdefault(rid, []).append({
+                        "model_index": midx,
+                        "class_id": cid,
+                        "count": cnt,
+                        "confirmed_count": int(row["confirmed_count"] or 0),
+                        "needs_review_count": int(row["needs_review_count"] or 0),
+                        "rejected_count": int(row["rejected_count"] or 0),
+                        "min_confidence": round(float(row["min_conf"]), 4) if row["min_conf"] is not None else None,
+                        "avg_confidence": avg_c,
+                        "max_confidence": round(float(row["max_conf"]), 4) if row["max_conf"] is not None else None,
+                    })
+                    cur = agg_by_cls.get(midx)
+                    if cur is None:
+                        cur = {
+                            "model_index": midx,
+                            "class_id": cid,
+                            "count": 0,
+                            "run_count": 0,
+                            "confirmed_count": 0,
+                            "needs_review_count": 0,
+                            "rejected_count": 0,
+                            "_min_conf": None,
+                            "_max_conf": None,
+                            "_sum_conf": 0.0,
+                            "_conf_n": 0,
+                            "confidence_buckets": {"lt_15": 0, "15_25": 0, "25_50": 0, "ge_50": 0},
+                            "runs": [],
+                        }
+                        agg_by_cls[midx] = cur
+                    cur["count"] += cnt
+                    cur["run_count"] += 1
+                    cur["confirmed_count"] += int(row["confirmed_count"] or 0)
+                    cur["needs_review_count"] += int(row["needs_review_count"] or 0)
+                    cur["rejected_count"] += int(row["rejected_count"] or 0)
+                    if row["min_conf"] is not None:
+                        mv = float(row["min_conf"])
+                        cur["_min_conf"] = mv if cur["_min_conf"] is None else min(cur["_min_conf"], mv)
+                    if row["max_conf"] is not None:
+                        xv = float(row["max_conf"])
+                        cur["_max_conf"] = xv if cur["_max_conf"] is None else max(cur["_max_conf"], xv)
+                    cur["_sum_conf"] += float(row["sum_conf"] or 0.0)
+                    cur["_conf_n"] += int(row["conf_n"] or 0)
+                    cur["confidence_buckets"]["lt_15"] += int(row["conf_lt_15"] or 0)
+                    cur["confidence_buckets"]["15_25"] += int(row["conf_15_25"] or 0)
+                    cur["confidence_buckets"]["25_50"] += int(row["conf_25_50"] or 0)
+                    cur["confidence_buckets"]["ge_50"] += int(row["conf_ge_50"] or 0)
+                    cur["runs"].append({
+                        "run_id": rid,
+                        "count": cnt,
+                        "confirmed_count": int(row["confirmed_count"] or 0),
+                        "needs_review_count": int(row["needs_review_count"] or 0),
+                        "rejected_count": int(row["rejected_count"] or 0),
+                        "avg_confidence": avg_c,
+                    })
+
+        out_classes: list[dict[str, Any]] = []
+        for cur in agg_by_cls.values():
+            conf_n = int(cur.pop("_conf_n") or 0)
+            sum_c = float(cur.pop("_sum_conf") or 0.0)
+            min_c = cur.pop("_min_conf")
+            max_c = cur.pop("_max_conf")
+            cur["min_confidence"] = round(float(min_c), 4) if min_c is not None else None
+            cur["avg_confidence"] = round(sum_c / conf_n, 4) if conf_n > 0 else None
+            cur["max_confidence"] = round(float(max_c), 4) if max_c is not None else None
+            cur["runs"].sort(key=lambda r: (-int(r["count"]), str(r["run_id"])))
+            out_classes.append(cur)
+        out_classes.sort(key=lambda c: (-int(c["count"]), int(c["model_index"])))
+        for rid_k in by_run:
+            by_run[rid_k].sort(key=lambda c: (-int(c["count"]), int(c["model_index"])))
+        return {"class_counts": out_classes, "by_run": by_run}
 
     def list_detections_page(
         self, run_id: str, *, limit: int = 500, cursor: str | None = None,
@@ -4192,7 +5384,8 @@ class SQLiteStore:
             base_params.append(float(min_confidence))
         if search and str(search).strip():
             needle = str(search).strip().casefold()
-            like_pat = f"%{needle}%"
+            escaped_needle = needle.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            like_pat = f"%{escaped_needle}%"
             matched_indices: list[int] = []
             try:
                 from .config import inference_display_name, load_class_map
@@ -4204,12 +5397,12 @@ class SQLiteStore:
                     ):
                         matched_indices.append(int(idx))
             except Exception:
-                pass
+                logging.getLogger(__name__).debug("Non-fatal fallback at line 4230", exc_info=True)
             or_clauses = [
-                "LOWER(d.id) LIKE ?",
-                "LOWER(CAST(d.class_id AS TEXT)) LIKE ?",
-                "LOWER(COALESCE(d.notes, '')) LIKE ?",
-                "LOWER(COALESCE(d.measurement_json, '')) LIKE ?",
+                "LOWER(d.id) LIKE ? ESCAPE '\\'",
+                "LOWER(CAST(d.class_id AS TEXT)) LIKE ? ESCAPE '\\'",
+                "LOWER(COALESCE(d.notes, '')) LIKE ? ESCAPE '\\'",
+                "LOWER(COALESCE(d.measurement_json, '')) LIKE ? ESCAPE '\\'",
             ]
             or_params: list[Any] = [like_pat, like_pat, like_pat, like_pat]
             if matched_indices:
@@ -4316,7 +5509,7 @@ class SQLiteStore:
         with self.maintenance_lock:
             source = self.connect()
             try:
-                target = sqlite3.connect(dest)
+                target = sqlite3.connect(dest, timeout=30.0)
                 try:
                     source.backup(target)
                     target.commit()
@@ -4324,10 +5517,67 @@ class SQLiteStore:
                     target.close()
             finally:
                 source.close()
-            check = sqlite3.connect(dest)
+            check = sqlite3.connect(dest, timeout=30.0)
             try:
                 result = check.execute("PRAGMA integrity_check").fetchone()[0]
                 if result != "ok":
                     raise StoreError(f"Backup integrity check failed: {result}")
             finally:
                 check.close()
+
+    def get_database_storage_stats(self) -> dict[str, Any]:
+        """Return live byte sizes and freelist reclaimable space for this SQLite database."""
+        def _safe_size(p: Path) -> int:
+            try:
+                return int(p.stat().st_size) if p.is_file() and not p.is_symlink() else 0
+            except OSError:
+                return 0
+
+        main_bytes = _safe_size(self.path)
+        wal_bytes = _safe_size(Path(str(self.path) + "-wal"))
+        shm_bytes = _safe_size(Path(str(self.path) + "-shm"))
+        page_size = 0
+        page_count = 0
+        freelist_count = 0
+        try:
+            with closing(self.connect()) as conn:
+                page_size = int(conn.execute("PRAGMA page_size").fetchone()[0] or 0)
+                page_count = int(conn.execute("PRAGMA page_count").fetchone()[0] or 0)
+                freelist_count = int(conn.execute("PRAGMA freelist_count").fetchone()[0] or 0)
+        except Exception:
+            logging.getLogger(__name__).debug("SQLite pragma storage probe skipped", exc_info=True)
+        reclaimable_bytes = max(0, freelist_count * page_size)
+        return {
+            "path": str(self.path),
+            "main_bytes": main_bytes,
+            "wal_bytes": wal_bytes,
+            "shm_bytes": shm_bytes,
+            "total_bytes": main_bytes + wal_bytes + shm_bytes,
+            "page_size": page_size,
+            "page_count": page_count,
+            "freelist_count": freelist_count,
+            "reclaimable_bytes": reclaimable_bytes,
+        }
+
+    def vacuum_and_checkpoint(self) -> dict[str, Any]:
+        """Run WAL TRUNCATE checkpoint, PRAGMA optimize, and VACUUM under maintenance_lock."""
+        with self.maintenance_lock:
+            before = self.get_database_storage_stats()
+            conn = sqlite3.connect(self.path, timeout=self.busy_timeout_ms / 1000.0, isolation_level=None)
+            try:
+                conn.execute(f"PRAGMA busy_timeout={self.busy_timeout_ms}")
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                conn.execute("PRAGMA optimize")
+                conn.execute("VACUUM")
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            finally:
+                conn.close()
+            after = self.get_database_storage_stats()
+        reclaimed = max(0, int(before["total_bytes"]) - int(after["total_bytes"]))
+        wal_reclaimed = max(0, int(before["wal_bytes"]) - int(after["wal_bytes"]))
+        return {
+            "before": before,
+            "after": after,
+            "reclaimed_bytes": reclaimed,
+            "wal_reclaimed_bytes": wal_reclaimed,
+        }

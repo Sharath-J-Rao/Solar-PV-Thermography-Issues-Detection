@@ -1,3 +1,266 @@
+## Handover (`v2.9.68.10` / `cp0126`) — 2026-12-24
+- **Archive:** `HelioRise_v2.9.68.10_cp0126.zip` (parent `HelioRise_v2.9.68.10_cp0125.zip`, SHA-256 `a0e2661f72257636dc2b0164dfc1e92d732ff39e149bd84c4fc0998be010e305`)
+- **Completed (`HR-126`):** Audited parent-folder boundary isolation for `full` MCP mode and closed a desktop-mode escape vector where `solarpv_api_request`, `solarpv_update_settings` (`PATHS.*`), or path-accepting routes (`/api/v1/dataset/inspect`, `/api/v1/train`, `/api/v1/detect`, `/api/v1/browse`) could previously reach outside `DataParentFolder`. Added `X-SolarPV-MCP-Client: 1` + `validate_mcp_request_parent_folder_jail()` across all `/api/v1/*` routes (`111/111` checks PASS, `0` failed).
+- **Next resume target:** Reply `continue` for Consecutive Clean Audit Pass #1 (`HR-127`) or extract `HelioRise_v2.9.68.10_cp0126.zip` on WS14 and run **Run Tests → Run All Tests**.
+
+## Handover (`v2.9.68.10` / `cp0125`) — 2026-12-24
+- **Archive:** `HelioRise_v2.9.68.10_cp0125.zip` (parent `HelioRise_v2.9.68.10_cp0124.zip`, SHA-256 `6adea7ad733f517fb49d3c6a4d76982ed3a5a1b4f105f339e6683361e2cac159`)
+- **Completed (`HR-125`):** Verified all dynamic SQL clauses (`store.py`, `dataset_index.py`, `backup.py`, `annotation.py`) and `Popen` pipe lifecycles (`vlm_trainer.py` `-O`-safe stdout guard), and closed 5 subtle full-mode MCP gaps (`_is_sensitive_source_path` unblocking `thermoai/secret_store.py` & `.env.example`, 8 MiB `index.html` edit/search cap + `replace_all`, `solarpv_delete_source_file`, `solarpv_reload_workers` hot worker recycle, 300s long-op MCP timeouts, and hosted `full + allow_remote` unlock -> `98` total MCP tools, `94/94` valid MCP->API links, `110/110` checks PASS, `0` failed).
+- **Next resume target:** Reply `continue` for Consecutive Clean Audit Pass #1 (`HR-126`: full sweep across remaining installers/Docker/routes/training/inference/exports/UI) or run **Run Tests → Run All Tests** on Windows WS14.
+
+## Handover (`v2.9.68.10` / `cp0124`) — 2026-12-24
+- **Archive:** `HelioRise_v2.9.68.10_cp0124.zip` (parent `HelioRise_v2.9.68.10_cp0123.zip`, SHA-256 `ffe667dcf5fbd1cebeffe3a7aefc068847dc0b77bc76965c84dd849af6957771`)
+- **Completed (`HR-124`):** Whole-codebase cross-layer contract audit across all 136 prod Python modules, 290 routes, 96 MCP tools, and `SETTINGS` schemas. Caught & fixed 8 live runtime bugs (`resolve_configured_runs_dir`, Ollama export keys, `export_model_to_onnx` `ImportError`, invalid `INFERENCE` settings section, `set_active_model` `weights_path` mismatch, feedback `pools[]` silent `"all"` clear, `get_worker_logs` `tail=`, and `get_training_log` `text/plain` crash). Verified `107/107` checks PASS (`0` failed, `0` broken MCP->API links).
+- **Next resume target:** Reply `continue` for consecutive clean audit pass #2 (`HR-125`: `store.py` & `dataset_index.py` dynamic SQL verification + remaining module sweep), or run **Run Tests → Run All Tests** on Windows WS14.
+
+## Handover (`v2.9.68.10` / `cp0123`) — 2026-12-24
+- **Archive:** `HelioRise_v2.9.68.10_cp0123.zip` (parent `HelioRise_v2.9.68.10_cp0122.zip`, SHA-256 `24a1b677567623edf868fae1583b2aee52b1162865cb9719a17abe6297b58cdb`)
+- **Completed (`HR-123`):** Closed the final gaps for autonomous parent-folder data access and error self-healing by ChatGPT / Antigravity / Codex: added `.geojson`/`.kml`/`.xml`/`.tsv`/`.py` data access + `solarpv_delete_data_file`, added `solarpv_list_source_files` + `solarpv_search_source` + `solarpv_get_system_logs` + `solarpv_get_worker_logs` + `solarpv_get_training_log` (`96` total MCP tools), unlocked `/api/v1/tests/*` over authenticated tunnels when `full + allow_remote` is server-locked, and added Antigravity `"serverUrl"` remote config metadata. Verified `102/102` sandbox checks PASS (`0` failed).
+- **Next resume target:** Extract `HelioRise_v2.9.68.10_cp0123.zip` on WS14, configure `DataParentFolder`, lock `Auto-approve all tools (full)` (+ `Allow remote systems` for ChatGPT HTTPS `/mcp`), and click **Run Tests → Run All Tests**.
+
+## Handover (`v2.9.68.10` / `cp0122`) — 2026-12-24
+- **Archive:** `HelioRise_v2.9.68.10_cp0122.zip` (parent `HelioRise_v2.9.68.10_cp0121.zip`, SHA-256 `9a80276f52ae5d591adeb5fecf42872ca8283fd9a8fc642b96b6119208a1f714`)
+- **Completed (`HR-122`):** Fixed critical `SolarPVApiClient.request()` `PUT`/`PATCH` and `?` query-param bugs plus `_sanitize_run_item()` `poly`/`thinfilm` alias normalization; added full-mode-only (`_require_full_connector_mode()`) zero-intervention edit/write MCP tools (`solarpv_api_request`, `solarpv_write_data_file`, `solarpv_read_source_file`, `solarpv_edit_source_file` with Python `ast.parse()` guard, `solarpv_apply_settings_preset`, `solarpv_delete_training_run` -> `90` total MCP tools); added Codex `~/.codex/config.toml` auto-configuration + **Copy Codex TOML** UI button; verified `100/100` sandbox checks PASS (`0` failed).
+- **Next resume target:** Extract `HelioRise_v2.9.68.10_cp0122.zip` on WS14, select **Auto-approve all tools (full)** -> **Save & Lock Policy** -> **Auto-configure local hosts** (Antigravity + Codex), and click **Run Tests → Run All Tests**.
+
+## Handover (`v2.9.68.10` / `cp0121`) — 2026-12-24
+- **Archive:** `HelioRise_v2.9.68.10_cp0121.zip` (parent `HelioRise_v2.9.68.10_cp0120.zip`, SHA-256 `f9a180a37139b4dcc1853143ea95049e0c1fba58f2495961902dc06fa6c3b008`)
+- **Completed (`HR-121`):** Fixed `TrainingExecutionError: Unknown training setting: Lr0` (`training_scheduler.py` + `training_job_runner.py` case/arg canonicalization + tech alias normalization), added server-locked **Save & Lock Policy** (`POST /api/v1/system/mcp/policy`) + **Allow remote systems (LAN / Tunnel / ChatGPT)** toggle so remote MCP clients can execute tools without local-only Accept buttons, and exposed 16 new full-webapp control/edit MCP tools (`84` total). Verified `98/98` sandbox checks PASS (`0` failed).
+- **Next resume target:** Test on WS14 (click **Save & Lock Policy** with **Auto-approve all tools (full)** + **Allow remote systems**, start Sequential Train, and run **Run All Tests**) or reply `continue` for `HR-122` deep Train/Sequential UI control audit.
+
+## Handover (`v2.9.68.10` / `cp0120`) — 2026-12-24
+- **Archive:** `HelioRise_v2.9.68.10_cp0120.zip` (parent `HelioRise_v2.9.68.10_cp0119.zip`, SHA-256 `04fe3024e1b3795e092e0c51879424af36dfc40a66fe4f7820c56e0b64008bb1`)
+- **Completed (`HR-120`):** Implemented dynamic sequential queue run addition (`TrainingSchedulerService.add_run()` + dynamic `_run_loop()` + `POST /api/v1/train/scheduler/add-run`), exposed all 4 sequential scheduler MCP tools (`solarpv_add_scheduler_run`, `solarpv_start_training_scheduler`, `solarpv_stop_training_scheduler`, `solarpv_skip_scheduler_run` -> `68` total MCP tools), added ChatGPT Developer Mode / Codex Streamable HTTP (`/mcp`, `--stateless-http`) and SSE transports with fail-closed remote-bind protection and graceful non-elicitation error guidance, updated `docs/MCP_COPILOT.md` and `tests/test_mcp_server.py`, and verified `96/96` sandbox checks PASS (`0` failed).
+- **Next resume target:** Extract `HelioRise_v2.9.68.10_cp0120.zip` on Windows WS14 (`HR-WS14-BOOT` + `HR-P1`–`HR-P4`), click **Run Tests → Run All Tests**, and connect ChatGPT / Claude / Cursor via MCP.
+
+## Handover (`v2.9.68.10` / `cp0119`) — 2026-12-24
+- **Archive:** `HelioRise_v2.9.68.10_cp0119.zip` (parent `HelioRise_v2.9.68.10_cp0118.zip`, SHA-256 `11c28e254d7cbfd55a496c0ee857ea2fecd454c79c85085c16c000d9c8cd139e`)
+- **Completed (`HR-119`):** Audited all 13 requested executable MCP tools against `cp0118` (5 exposed, 8 missing/partial), created `thermoai/mcp_vlm_eval.py` + 7 REST endpoints (`/api/v1/system/gpu-status`, `/api/v1/dataset/inspect`, `/api/v1/train/vlm/prepare-from-yolo`, `/api/v1/train/vlm/evaluate`, `/api/v1/models/compare`, `/api/v1/models/export`, `/api/v1/models/register`), exposed all 12 new MCP tools (`64` total) in `thermoai/mcp_server.py`, added `resume_from_checkpoint` + full LoRA hyperparameters to `solarpv_start_vlm_training`, synced `tests/test_mcp_server.py`, and verified `94/94` sandbox checks PASS (`0` failed).
+- **Next resume target:** Extract `HelioRise_v2.9.68.10_cp0119.zip` on Windows WS14 (`HR-WS14-BOOT` + `HR-P1`–`HR-P4`), click **Run Tests → Run All Tests**, and verify live GPU/MCP/Sequence execution.
+
+## Handover (`v2.9.68.10` / `cp0118`) — 2026-12-24
+- **Archive:** `HelioRise_v2.9.68.10_cp0118.zip` (parent `HelioRise_v2.9.68.10_cp0117.zip`, SHA-256 `5fc7a13440abffdee0f15347861565fd6138f868bbfc454ed0d6cf214d20ed18`)
+- **Completed (`HR-118`):** Completed Part 3 (`thermoai/copilot_sequence_supervisor.py` + `training_scheduler.py` + `api.py` + `index.html` + `SolarPV.spec`): automatic zero-click Copilot takeover on Sequence-tab start, persistent `run_ledger.json`, schema-validated bounded lifecycle actions across `poly -> thin_film`, `<= 2` polls/min + daily Gemini Helium / Flash Lite RPD quotas, live banner, and explicit **Human Intervention — Take Manual Control** button. All 3 Parts of `gemini-code-1798083422023.md` are now complete offline (`92/92` checks PASS, `0` failed).
+- **Next resume target:** Run **Run Tests → Run All Tests** on Windows WS14 target workstation (`HR-WS14-BOOT` + `HR-P1`–`HR-P4`) to verify 0 failed / 0 errors across the full wheelhouse & 24 GB CUDA GPU suite.
+
+## Handover (`v2.9.68.10` / `cp0117`) — 2026-12-24
+- **Archive:** `HelioRise_v2.9.68.10_cp0117.zip` (parent `HelioRise_v2.9.68.10_cp0116.zip`, SHA-256 `9fd5d5b823a3612e6db90bd0356939dd10c0a1fd986e01f88591c5f590b3cf21`)
+- **Completed (`HR-117`):** Fixed `cp0116`'s offline affine/YAML/AssetInspection test fixture (`0` failed) and completed Part 2: one-click **"Run All Tests"** UI button + `POST /api/v1/tests/run-all`, `POST /api/v1/tests/rerun-failed`, `GET /api/v1/tests/status`, `POST /api/v1/tests/stop`, `GET /api/v1/tests/report-bundle` (`JSON`+`CSV`+`.log` timestamped ZIP), unified CLI `python -m thermoai.test_runner --run-all`, and `SOLARPV_MUTEX_NAMESPACE` isolation. Verified `90/90` sandbox checks PASS (`0` failed).
+- **Next resume target:** `HR-118` — Implement Part 3: Full Autonomous Copilot Supervisor takeover on Sequence-tab training start across `poly` -> `thin_film` (persisted in SQLite / `run_ledger.json`, `<= 2` polls/min, Gemini Helium / Flash Lite RPD budget tracking, live banner, and explicit **Human Intervention** handoff button).
+
+## Handover (`v2.9.68.10` / `cp0116`) — 2026-12-24
+- **Archive:** `HelioRise_v2.9.68.10_cp0116.zip` (parent `HelioRise_v2.9.68.10_cp0115.zip`, SHA-256 `a3d99340bd28b66e6d2e98479f9212f223c7c9de257c7106c2894cb4ba1e5003`)
+- **Completed (`HR-116`):** Closed the remaining 4 Windows-specific Part 1 pytest failure groups (`dataset_builder.py` zero-filled synthetic GeoTIFF tiles vs black NoData collar, `WinError 1314` NTFS junction fallback in 5 security tests, `Install_Application_Source.ps1` top-level `docs/` publishing, and `Run_Installer_Locked.ps1` `SOLARPV_MUTEX_NAMESPACE` test isolation). All 15/15 root causes of the 116 WS14 pytest failures are now closed! Verified `87/87` sandbox checks PASS (`0` failed).
+- **Next resume target:** `HR-117` — Implement Part 2 (`POST /api/v1/tests/run-all` + one-click **"Run All Tests"** UI/CLI bundle export) and Part 3 (Autonomous Copilot takeover on Sequence-tab start across `poly` -> `thin_film` with `<= 2` polls/min and explicit **Human Intervention** button).
+
+## Cycle 167 Handover (`v2.9.68.10` / `cp0114`) — 2026-12-24
+- **Archive:** `HelioRise_v2.9.68.10_cp0114.zip` (parent `HelioRise_v2.9.68.10_cp0113.zip`, SHA-256 `e52c0a775f4e149db6d5cea5dbcfcd877a82fa9e2a6745f95261ed4602b0b45b`)
+- **Completed:** Fixed WS14 pytest `SOLARPV_HOME` inheritance leak (`thermoai/test_runner.py` + `tests/conftest.py`), put `short test summary info` first in `extract_error_summary()`, and aligned `test_pycolmap_is_last_fallback_and_cannot_bypass_quality_gate` with HR-92 `CardinalRot` (`182/182` green, `0` failed).
+- **Next resume target:** Extract `HelioRise_v2.9.68.10_cp0114.zip` on WS14, click **Run Tests → Full Pytest Suite**, and paste any remaining failures from **Copy Errors Only**.
+
+## Cycle 166 Handover (`v2.9.68.10` / `cp0113`) — 2026-12-24
+- **Archive:** `HelioRise_v2.9.68.10_cp0113.zip` (parent `HelioRise_v2.9.68.10_cp0112.zip`, SHA-256 `f0256a16d868d7c5c6f08169708576a80ba11942d5c66f1a612483bfde81faaa`)
+- **Completed:** Audited recent changes (`cp0105`–`cp0112`), fixed 15 missing inline CSS utilities (`HR-113-MISSING-INLINE-CSS-UTILITIES`), restored 1-click Full Log download in `3. Run Console` + `Escape`-close/Refresh in `TestRunnerWindow` (`HR-113-TRAIN-SETUP-CONSOLE-LOG-BUTTONS`), and documented exact framework footprint (`Pydantic`=YES, `Unsloth`=YES optional VLM LoRA, `LangChain`/`LlamaIndex`/`Pydantic AI`=NO) — **`181/181` green, `0` failed**.
+- **Next resume target:** Extract `HelioRise_v2.9.68.10_cp0113.zip` on WS14, click **Run Tests** in the top bar, and paste any failures from **Copy Errors Only**.
+
+## Cycle 164 Handover (`v2.9.68.10` / `cp0111`) — 2026-12-24
+- **Archive:** `HelioRise_v2.9.68.10_cp0111.zip` (parent `HelioRise_v2.9.68.9_cp0110.zip`, SHA-256 `aae20e0d3255d874501c898ae4e5ce31cce97d50ec46c8186187eb0f6c575a4d`)
+- **Completed:** Incremented version to `2.9.68.10`, fixed Windows zombie-PID & Cancel/Force-Stop bug (`store.py`, `process_tree.py`, `job_lifecycle.py`), added copyable terminal force-close command note below Cancel in `3. Run Console`, included `tests/` in `Install_Application_Source.ps1`, and added auto-install of `pytest`/`httpx`/`ruff`/`mypy` in `TestRunnerService` (`179/179` green, `0` failed).
+- **Next resume target:** Extract `HelioRise_v2.9.68.10_cp0111.zip` on WS14, click **Run Tests** in the top bar, and paste any failures from **Copy Errors Only**.
+
+## Cycle 163 Handover (`v2.9.68.9` / `cp0110`) — 2026-12-24
+- **Archive:** `HelioRise_v2.9.68.9_cp0110.zip` (parent `HelioRise_v2.9.68.9_cp0109.zip`, SHA-256 `0b7070127cabd11c63bd047c7885ae137bf26495c96ae3e7c4e2ca073d924457`)
+- **Completed:** Full security audit & hardening across auth/JWT (`alg=none`/HMAC confusion), RBAC (13 GET leaks), hosted docs/test-runner/tunnel/path-jail boundaries, AI provider cloud-metadata SSRF, VLM log `..` traversal, desktop export symlink check, and QGIS image-only + `nosniff` downloads (`177/177` green, `0` failed across all `57` suites).
+- **Next resume target:** Extract `HelioRise_v2.9.68.9_cp0110.zip` on WS14, run **Run Tests** (Full Pytest, GPU/CUDA, Ruff/Mypy), and paste any failures from **Copy Errors Only**.
+
+## Cycle 162 Handover (`v2.9.68.9` / `cp0109`) — 2026-12-24
+- **Archive:** `HelioRise_v2.9.68.9_cp0109.zip` (parent `HelioRise_v2.9.68.9_cp0108.zip`, SHA-256 `f8a936947a1090e7c25e5d6ccada62518007fc16cedacd2ee654d5cd00e0b1c3`)
+- **Completed:** Closed `cp0108` `post_terminal_cleanup`, tightened cancel grace (`5.0s`/`15s`), removed panel 0 from Setup & Run, added **Run Tests** window (`TestRunnerService` + `?window=test_runner` pop-out + **Copy Errors Only**), exposed `DataParentFolder`, `VlmTrainingDataFolder` & loopback AFK `McpUnattendedLocalAutoApprove` in Settings + 9 MCP tools (data inspection + AFK VLM training), accelerated Windows launcher startup & fixed checkpoint marker, and expanded mypy/ruff to 28 modules (`174/174` green, `0` failed).
+- **Next resume target:** Extract `HelioRise_v2.9.68.9_cp0109.zip` on WS14, set **Parent data folder** & **AFK MCP mode** in Settings, click **Run Tests**, and paste any copied errors from **Copy Errors Only**.
+
+## Cycle 161 Handover (`v2.9.68.9` / `cp0108`) — 2026-12-24
+- **Archive:** `HelioRise_v2.9.68.9_cp0108.zip` (parent `HelioRise_v2.9.68.9_cp0107.zip`, SHA-256 `9ed0cc803184192f0fb7e5846e8a83f57ccd0b9a55ebfeb1d3a4d989eb182a57`)
+- **Completed:** Fixed P0 post-epoch PyTorch/Ultralytics Windows hang (`final_eval` non-blocking DataLoader teardown, `MPLBACKEND=Agg`, `os._exit(rc)`), supervisor post-terminal reaping & repeat-click Force Stop, and Run Scheduler CSS `.lg:col-span-4/.lg:col-span-8` + `runs/obb` `best.pt` discovery (`171/171` green, `0` failed).
+- **Next resume target:** Extract `HelioRise_v2.9.68.9_cp0108.zip` on WS14 Windows GPU workstation to verify clean 10-epoch training completion, Cancel clearance, Run Scheduler layout, and `pytest -q`.
+
+## Cycle 159 Handover (`v2.9.68.9` / `cp0106`) — 2026-12-24
+- **Archive:** `HelioRise_v2.9.68.9_cp0106.zip` (parent `HelioRise_v2.9.68.9_cp0105.zip`, SHA-256 `e1a1699cc0eefcef3415f9d60f369fe6127e3d287c100d697009de63428ef214`)
+- **Completed:** Full audit closure + maintainability quick wins (`HR-106-RATE-LIMITER-TRUE-LRU`, `HR-106-SHARED-HELPER-CONSOLIDATION`, `HR-106-CI-MYPY-RUFF-EXPANSION`) — **`169/169` green, `0` failed** across all `54` suites.
+- **Next resume target:** Windows WS14 GPU workstation acceptance (`pytest -q`, live Option 2/3 export, `Edsan 2A2B-S08` Make Data, `Train → Run Scheduler`), or optional `M-03`/`M-01` structural extraction.
+
+## Cycle 158 Handover (`v2.9.68.9` / `cp0105`) — 2026-12-24
+- **Archive:** `HelioRise_v2.9.68.9_cp0105.zip` (parent `HelioRise_v2.9.68.9_cp0104.zip`, SHA-256 `d0cb08913b79f6bb40b5fbc3677e3cbeaf798e6a6c9b7aeeef7e7c35832ed921`)
+- **Completed:** Audited recent 8 checkpoints (`cp0096`–`cp0104`) for duplications, under-implementations, missing wiring, and regressions; resolved `HR-105-SCHEDULER-UI-DIRTY-STATE-AND-CONFIG-PARITY`, `HR-105-DEDUP-CONSOLIDATION-SPEED-AND-POST-HARVEST`, and `HR-105-EXPORT-HANDLE-SAFETY-AND-INFRAME-MARKERS` (`167/167` green, `0` failed).
+- **Next resume target:** Windows WS14 GPU workstation acceptance (`pytest -q`, Option 2/3 export, `Edsan 2A2B-S08` Make Data, `Train → Run Scheduler`).
+
+## Cycle 157 Handover (`v2.9.68.9` / `cp0104`) — 2026-12-24
+- **Archive:** `HelioRise_v2.9.68.9_cp0104.zip` (parent `HelioRise_v2.9.68.9_cp0103.zip`, SHA-256 `674cb03d16515890f029706677af79d44353200571fbcc070e9f45023bfd650c`)
+- **Completed:** Whole-repo zero-F821 audit (fixed 9 production `NameError` bugs across `api.py`, `job_lifecycle.py`, `missed_geojson_import.py`, `routes/qgis_plugin.py`), GeoJSON hole preservation, and verification of all historical PDF audit items (`165/165` green, `0` failed).
+- **Next resume target:** Windows WS14 GPU workstation acceptance (`pytest -q`, Option 2/3 export, `Edsan 2A2B-S08` Make Data, `Train → Run Scheduler`).
+
+## Cycle 156 Handover (`v2.9.68.9` / `cp0103`) — 2026-12-24
+- **Archive:** `HelioRise_v2.9.68.9_cp0103.zip` (parent `HelioRise_v2.9.68.9_cp0102.zip`, SHA-256 `067b8e9b14b3d38fbed04c28ed48b9a320a0fe01a60f208b5e845842929f6d4c`)
+- **Completed:** Post-change regression audit of `cp0098`–`cp0102` (`HR-103-EXIF-INTEROP-NESTING`, `HR-103-BATCH-EXPORT-NO-FULL-ORTHO`, `HR-103-DEDUP-ALL-SCAN-AND-START-PATHS`, `HR-103-SCHEDULER-RBAC-VALIDATION-AND-UI`) — **`164/164` green, `0` failed**.
+- **Next resume target (`cp0104`):** Deep audit of `thermoai/missed_geojson_import.py` edge cases, plus WS14 GPU hardware acceptance.
+
+## Cycle 154 Handover (`v2.9.68.9` / `cp0101`) — 2026-12-24
+- **Archive:** `HelioRise_v2.9.68.9_cp0101.zip` (parent `HelioRise_v2.9.68.8_cp0100.zip`, SHA-256 `0db91a06c4fc30f607ab895666db62c1d9da6c00e0da38fe83c6989a73c59caa`)
+- **Completed:** `HR-101-JPEG-OVERSIZED-CAMERA-METADATA`, `HR-101-FAST-SMALL-IMAGE-ANNOTATE`, `HR-101-ISSUE-CROP-AND-NEAREST-RAW-MARKERS-NO-FULL-ORTHO`, and consolidated version bump `2.9.68.8` → `2.9.68.9` (`163/163` green, `0` failed).
+- **Next resume target (`cp0102`):** Deep audit of `thermoai/missed_geojson_import.py` edge cases, plus WS14 GPU hardware acceptance.
+
+## Cycle 153 Handover (`v2.9.68.8` / `cp0100`) — 2026-12-24
+- **Archive:** `HelioRise_v2.9.68.8_cp0100.zip` (parent `HelioRise_v2.9.68.8_cp0099.zip`, SHA-256 `309776eea9305d5c85b2a04421691e60a89b435741d013c0869117568e68cdd5`)
+- **Completed:** `HR-99-TRAIN-RUN-SCHEDULER-SUBTAB` — removed `Sequential technology curriculum (Poly → Thin-Film)` from `Setup & Run` and added `Train → Run Scheduler` subtab + `TrainingSchedulerService` (`161/161` green, `0` failed).
+- **Next resume target (`cp0101`):** Deep line-by-line audit of `thermoai/routes/detection_exports.py` & `thermoai/missed_geojson_import.py`, plus WS14 GPU hardware acceptance.
+
+## Cycle 151 Handover (`v2.9.68.8` / `cp0098`) — 2026-12-24
+- **Archive:** `HelioRise_v2.9.68.8_cp0098.zip` (parent `HelioRise_v2.9.68.8_cp0097.zip`, SHA-256 `aaf74b205c5c8d29fc2c2823ca78108bd0dfe746c628eca88c25ac94b322f53f`)
+- **Completed:** `HR-98-DATASET-VALUE-RANGE-UNBOUND` (fixes `value_range` `UnboundLocalError`), `HR-98-DEDUP-KEEP-LATEST` (keep-latest dedup attached to Scan & Prepare + Run Batch & Add Missed), and `HR-98-CP0097-TEST-CLOSURE` (`159/159` green, `0` failed).
+- **Next resume target (`cp0099`):** Implement `HR-99-TRAIN-RUN-SCHEDULER-SUBTAB` (remove `Sequential technology curriculum` from `Setup & Run` and add dedicated `Train -> Run Scheduler` subtab with per-issue run lists, automatic `best.pt` chaining, and stuck-run auto-stop & advance).
+
+## Cycle 150 Handover (`v2.9.68.8` / `cp0097`) — 2026-12-24
+- **Archive:** `HelioRise_v2.9.68.8_cp0097.zip` (parent `HelioRise_v2.9.68.7_cp0096.zip`, SHA-256 `f3c310b36201700bcdf399da58852eda0836345a8d3ec6ef9d51a7434f64348f`)
+- **Completed:** Validated all 16 `cp0081`–`cp0096` checkpoints + 31 earlier suites, resolved 4 audit findings (`HR-97-SILENT-EXCEPT-AND-EXEC-REGRESSION`, `HR-97-GRAYSCALE-FALLBACK-RESET-AND-FAST-COLOR-CHECK`, `HR-97-LIGHTGLUE-CACHE-ATOMIC-TUPLE-AND-INFLIGHT-BOUND`, `HR-97-YAML-FAST-PEEK-ESCAPED-QUOTE-AND-THREAD-INIT`), and incremented version `2.9.68.7` → `2.9.68.8`.
+- **Next resume target:** Run WS14 GPU workstation `pytest -q` & 2,121-image live timing, or audit `thermoai/routes/detection_exports.py` & `thermoai/missed_geojson_import.py` (`cp0098`).
+
+## Cycle 149 Handover (`v2.9.68.7` / `cp0096`) — 2026-12-23
+- **Archive:** `HelioRise_v2.9.68.7_cp0096.zip` (parent `HelioRise_v2.9.68.7_cp0095.zip`, SHA-256 `0c9268c88cd7793aa7e2fc94a1a35ab2487d3670f10eaf2491b8c2354d3d1378`)
+- **Completed (`HR-96-SINGLE-OPEN-RAW-DECODE-AND-FAST-CARDINAL-ROT`):** Audited full end-to-end parallelism across Option 2, Option 3, and Training Scan & Prepare; removed remaining serial/duplicate raw decode overhead (single-open `_prepare_full_image()`, zero per-frame `Path.resolve()`, parallel anomaly copy, `max_dim=1280`, and yaw-aware orthogonal LightGlue pruning) (`50/50` checks PASS, `0` failed, including corrupt-JPEG & unapproved-root negative cases plus 180° homography guards).
+- **Next resume target:** Extract `HelioRise_v2.9.68.7_cp0096.zip` on WS14 GPU workstation, run `pytest -q`, and measure live 2,121-image Option 2/3 & 8,505-dataset Scan & Prepare wall-clock timings (or reply `continue` for `detection_exports.py` & `missed_geojson_import.py` deep audit).
+
+## Cycle 148 Handover (`v2.9.68.7` / `cp0095`) — 2026-12-23
+- **Archive:** `HelioRise_v2.9.68.7_cp0095.zip` (parent `HelioRise_v2.9.68.7_cp0094.zip`, SHA-256 `80c03c99c0e14d5a5b6e3af2ffd8b62e722023f27e0e371fa8c6600bd3bebdad`)
+- **Completed (`HR-95-FAST-8K-DATASET-DISCOVER-FILTER-TECH`):** Fixed both the 71.77s `[DISCOVER]` stall (3× sequential YAML reads -> 1× parallel `_inspect_grayscale_mirror_once`) and the silent `[FILTER_TECH]` hang on 8,505 datasets (pure-Python PyYAML GIL contention + zero progress -> cached `_fast_peek_yaml_metadata`, `CSafeLoader`, chunked parallel filter with 0.45s live progress, and parallel blank-NoData screening) (`45/45` checks PASS, `0` failed).
+- **Next resume target:** Extract `HelioRise_v2.9.68.7_cp0095.zip` on WS14 GPU workstation, run `pytest -q`, and re-test Scan & Prepare on the 8,505-dataset folder (or reply `continue` for `detection_exports.py` & `missed_geojson_import.py` deep audit).
+
+## Cycle 147 Handover (`v2.9.68.7` / `cp0094`) — 2026-12-23
+- **Archive:** `HelioRise_v2.9.68.7_cp0094.zip` (parent `HelioRise_v2.9.68.7_cp0093.zip`, SHA-256 `4d97ba059ee63b4df366f25c8c83ad32377194f4aa0f8a8be224c7b93e7bafb1`)
+- **Completed (`HR-94-TRUE-PARALLEL-REGISTRATION`):** Eliminated the 3 remaining parallelization bottlenecks in Option 2 registration: single-flight crop cache deduplication (verified with 6-thread barrier test), LightGlue CPU prep/postprocess moved outside `_LIGHTGLUE_LOCK`, and continuous `FIRST_COMPLETED` sliding-window scheduling across up to 8 workers (`43/43` checks PASS, `0` failed).
+- **Next resume target:** Extract `HelioRise_v2.9.68.7_cp0094.zip` on WS14 GPU workstation, run `pytest -q`, and benchmark Option 2 parallel registration (or reply `continue` for `detection_exports.py` & `missed_geojson_import.py` deep audit).
+
+## Cycle 146 Handover (`v2.9.68.7` / `cp0093`) — 2026-12-23
+- **Archive:** `HelioRise_v2.9.68.7_cp0093.zip` (parent `HelioRise_v2.9.68.7_cp0092.zip`, SHA-256 `7600ebca6f6b501fee1a7c76e7a89a371fbc091f6e83c8b23cd7c01623cb1304`)
+- **Completed (`HR-93-OPT2-FAST-REGISTRATION-CACHE`):** Resolved the 45-minute Option 2 registration bottleneck: 1× ortho SIFT + shared `ortho_lg_cache` across rotations, 1280px/2048-kp ALIKED with exact coordinate rescaling, 512px snapped spatial crop+feature cache across overlapping frames, pose-bounded overview skip, and smart PyCOLMAP gating when LightGlue is present (`44/44` checks PASS, `0` failed, including 180° return-pass homography accuracy tests).
+- **Next resume target:** Extract `HelioRise_v2.9.68.7_cp0093.zip` on WS14 GPU workstation, run `pytest -q`, and benchmark Option 2 on the 2,121-frame site (or reply `continue` for `detection_exports.py` & `missed_geojson_import.py` deep audit).
+
+## Cycle 145 Handover (`v2.9.68.7` / `cp0092`) — 2026-12-23
+- **Archive:** `HelioRise_v2.9.68.7_cp0092.zip` (parent `HelioRise_v2.9.68.7_cp0091.zip`, SHA-256 `a9799ee5a8fe384df0ff69d8a543f14aebac5afc10b7baddd322c2fa3b82ed6d`)
+- **Completed (`HR-92-PYCOLMAP-PER-IMAGE-AND-OPT2-CANCEL-SPEED`):** Fixed root cause of 10s/frame (4.6h on 1,653 frames) Option 2 registration stall in `heliorise_d9e7a172c0a94b51b7df994c_all.log`: `CameraMode.PER_IMAGE` (eliminating `CAMERA_SINGLE_DIM_ERROR`), bounded COLMAP threads/features, skipped unused support images when SfM is off, `CardinalRot` before PyCOLMAP, `allow_pycolmap=False` on wide/overview fallbacks, EXIF pose cache, and Option 2 wave-based cancellation (`39/39` checks PASS, `0` failed).
+- **Next resume target:** Extract `HelioRise_v2.9.68.7_cp0092.zip` on WS14 GPU workstation, run `pytest -q`, and re-run Option 2 on the 2,121-frame site (or reply `continue` for `detection_exports.py` & `missed_geojson_import.py` deep audit).
+
+## Cycle 144 Handover (`v2.9.68.7` / `cp0091`) — 2026-12-23
+- **Archive:** `HelioRise_v2.9.68.7_cp0091.zip` (parent `HelioRise_v2.9.68.7_cp0090.zip`, SHA-256 `5f8b25dadf1dbe71ad49947549d62f46f5a49fc4d07928fabd4ead00efd17c36`)
+- **Completed (`HR-91-DETECT-BATCH-LOGS-CLEAR-MAP-REFRESH-ISOLATION-AND-OPT23`):** Fixed Detection/Batch live logs & empty Worker Console, durable Clear cursor watermark, Map Canvas stale orthomosaic & vector refresh, strict Batch-vs-Detection training-feedback isolation (`is_batch_training_feedback_job()`, nullable `dataset_id` for fresh-site manual boxes, no Batch auto-hijack), and Option 2/3 speed parity (`38/38` checks PASS, `0` failed).
+- **Next resume target:** Extract `HelioRise_v2.9.68.7_cp0091.zip` on WS14 GPU workstation, run `pytest -q`, and verify live logs/Clear, Map Canvas refresh, Batch vs Detection isolation, and Option 1/2/3 timing.
+
+## Cycle 143 Handover (`v2.9.68.7` / `cp0090`) — 2026-12-23
+- **Archive:** `HelioRise_v2.9.68.7_cp0090.zip` (parent `HelioRise_v2.9.68.7_cp0089.zip`, SHA-256 `712f00003a7525dc5280db5953015ae13a9caef0f4ae249a996d1d19959cb57b`)
+- **Completed (`HR-90-TRAINING-CANCEL-UNSTUCK`):** Fixed all 6 root causes of training cancellation hanging the backend: immediate `TrainingCancelled(BaseException)` abort out of Ultralytics batch/val loops, bounded supervisor watchdog with `terminate_process_tree()` escalation and lock/snapshot release, pre-training/pre-replay-bank cancel checks, dead-worker orphan cancel recovery, Windows exit-thread hang guard, and UI `"cancelling"` re-attach/retry (`35/35` checks PASS, `0` failed).
+- **Next resume target:** Extract `HelioRise_v2.9.68.7_cp0090.zip` on WS14 GPU workstation, run `pytest -q`, and smoke-test live training Start -> Cancel (or reply `continue` for `HR-P2-DETECTION-ROUTES-AUDIT`).
+
+## Cycle 142 Handover (`v2.9.68.7` / `cp0089`) — 2026-12-23
+- **Archive:** `HelioRise_v2.9.68.7_cp0089.zip` (parent `HelioRise_v2.9.68.7_cp0088.zip`, SHA-256 `181ff18841809e4c0e5c15b17960829fb31553fb7fd130f6b43d5c395b39f82d`)
+- **Completed (Increment 9 / Final User Increment — Grayscale Validation & Robust Grayscale Detection Fallback `HR-89`):** `HR-89-GRAYSCALE-VALIDATION-AND-FALLBACK-PARITY` — Leak-free grayscale validation across all 3 split strategies (`source_folder`, `image`, `testing_dataset`), full `force_grayscale=True` parity across all 5 inference paths, and automatic `grayscale_fallback=True` when paletted detection yields 0 hits (`39/39` checks PASS, `0` failed across all 9 increments `cp0081`–`cp0089`).
+- **Next resume target (WS14 Hardware Acceptance):** Extract `HelioRise_v2.9.68.7_cp0089.zip` on WS14 GPU workstation, run `pytest -q`, and launch training/detection with grayscale validation enabled.
+
+## Cycle 141 Handover (`v2.9.68.7` / `cp0088`) — 2026-12-23
+- **Archive:** `HelioRise_v2.9.68.7_cp0088.zip` (parent `HelioRise_v2.9.68.7_cp0087.zip`, SHA-256 `a627e48a9ebdc9da73e73ed0aef35a753ea047d2a1e7743d02e79cf349effa9f`)
+- **Completed (Increment 8 — Hide Absent Layout Classes & Block Untrained Firing `HR-88`):** `HR-88-UNTRAINED-LAYOUT-CLASSES-UI-AND-INFERENCE-GUARD` — Hidden non-defect layout/component classes (`Modules`, `Strings`, `Combiner Boxes`, `Inverters`, `Table`, `Homerun`, `Train Boundary`) in default Focus Classes picker; closed ONNX metadata sidecar, standalone dormant-row detection, Pass-2 `allowed_output_classes`, sequential `run_metadata.json` trained-class accuracy, and missing `import math` in `thermoai/inference.py` (`31/31` checks PASS, `0` failed).
+- **Next resume target (Increment 9 — `cp0089` Final User Increment):** `HR-89-GRAYSCALE-VALIDATION-AND-FALLBACK-PARITY` — Enable validation on grayscale data alongside paletted data (zero train/val leakage) and ensure robust grayscale detection fallback for raw grayscale imagery.
+
+## Cycle 140 Handover (`v2.9.68.7` / `cp0087`) — 2026-12-23
+- **Archive:** `HelioRise_v2.9.68.7_cp0087.zip` (parent `HelioRise_v2.9.68.7_cp0086.zip`, SHA-256 `3ed00abbc7ecb5285e84012e881f013ed35874c9b988607a54c23545d17c0cfc`)
+- **Completed (Increment 7 — Isolate Stage Focus Data & Block Cross-Class Leakage `HR-87`):** `HR-87-STAGE-FOCUS-ISOLATION-AND-LOSS-MASK` — Focus-tile label isolation + dedicated `[target_class_index]` supervision groups + distinct replay groups + pre-BCE stage-focus loss masking in `thermoai/folder_supervision.py` + `validate_manifest_payload()` enforcement (`27/27` checks PASS, `0` failed).
+- **Next resume target (Increment 8 — `cp0088`):** `HR-88-UNTRAINED-LAYOUT-CLASSES-UI-AND-INFERENCE-GUARD` — Remove absent layout/equipment classes (`Modules`, `Strings`, `Combiner Boxes`, `Inverters`, `Table`, `Homerun`) from default Focus Classes picker and harden untrained-class suppression during detection so untrained classes never fire.
+
+## Cycle 139 Handover (`v2.9.68.7` / `cp0086`) — 2026-12-23
+- **Archive:** `HelioRise_v2.9.68.7_cp0086.zip` (parent `HelioRise_v2.9.68.7_cp0085.zip`, SHA-256 `93e510291de3afa5210ee72370a4a79b8adc225f8a2b1e5a659553259235d3ea`)
+- **Completed (Increment 6 — Skip 0-Val Focus Classes `HR-86` + Audit of `cp0081`–`cp0085`):** `HR-86-SKIP-ZERO-VAL-FOCUS-CLASSES`, `HR-86-AUDIT-CP81-CP85-FIXES` — Pre-staging 0-val focus-class verification/skipping with clear UI amber banner/toast/Run Console warning + API & worker log entries, plus 5 confirmed audit bug fixes across `cp0081`–`cp0085` (`29/29` checks PASS, `0` failed).
+- **Next resume target (Increment 7 — `cp0087`):** `HR-87-STAGE-FOCUS-ISOLATION-AND-LOSS-MASK` — Isolate stage focus data (target-class images + configured replay subset for recall retention) and verify/mask classification loss in `thermoai/folder_supervision.py` so unselected classes do not train or drift on another class's focus tiles.
+
+## Cycle 138 Handover (`v2.9.68.7` / `cp0085`) — 2026-12-23
+- **Archive:** `HelioRise_v2.9.68.7_cp0085.zip` (parent `HelioRise_v2.9.68.7_cp0084.zip`, SHA-256 `920c1904c4385646e7ff09eae1a395de1a46385707e22eebc65259655222d481`)
+- **Completed (Increment 5 — Strict Focus-Class Selection `HR-85`):** `HR-85-STRICT-FOCUS-CLASS-SELECTION` — Implemented `plan_sequential_focus_stages()` strictly honoring user-selected `focus_classes` (zero auto-scheduling of unselected classes, `consolidation_epochs=0` default on focus runs, HTTP 422 / UI guard when empty) (`26/26` checks PASS, `0` failed).
+- **Next resume target (Increment 6 — `cp0086`):** `HR-86-SKIP-ZERO-VAL-FOCUS-CLASSES` — Before staging, verify validation instance counts for every selected focus class; skip any class with `0` validation instances and surface a clear UI warning and log entry naming the skipped class(es).
+
+## Cycle 137 Handover (`v2.9.68.7` / `cp0084`) — 2026-12-23
+- **Archive:** `HelioRise_v2.9.68.7_cp0084.zip` (parent `HelioRise_v2.9.68.7_cp0083.zip`, SHA-256 `268e9acec378b55c1de4d60120d6b8eb753938a815a1c69c43d6937a0774cc7b`)
+- **Completed (Increment 4 — Sequential Picker Train & Val Counts `HR-84`):** `HR-84-SEQUENTIAL-PICKER-TRAIN-VAL-COUNTS` — Exposed exact per-class train/val instance counts by name & ID in `dataset_manifest.json` + `/api/v1/train/prepare` + cache reuse, and rendered exact `(X train, Y val)` counts beside each class button in `Train -> Setup & Run` Focus Classes picker (`22/22` checks PASS, `0` failed).
+- **Next resume target (Increment 5 — `cp0085`):** `HR-85-STRICT-FOCUS-CLASS-SELECTION` — Restrict sequential stage generation exclusively to the exact focus class(es) selected by the user; never auto-schedule unselected classes.
+
+## Cycle 136 Handover (`v2.9.68.7` / `cp0083`) — 2026-12-23
+- **Archive:** `HelioRise_v2.9.68.7_cp0083.zip` (parent `HelioRise_v2.9.68.7_cp0082.zip`, SHA-256 `f9b7b05909244415ec3e680e48c2dae6475b4f81c83cf3a3625dfc5749e194be`)
+- **Completed (Increment 3 — Auto-Run Scan & Preflight on Start Training `HR-83`):** `HR-83-AUTORUN-SCAN-AND-PREFLIGHT-ON-START` — Implemented `auto_prepare_and_preflight_training()` with exact cache-freshness matching, explicit `blockers` vs non-blocking notices, inline wiring in `POST /api/v1/train` (with 409 lock precedence) and `TrainSetupView.handleStart()` (`20/20` checks PASS, `0` failed).
+- **Next resume target (Increment 4 — `cp0084`):** `HR-84-SEQUENTIAL-PICKER-TRAIN-VAL-COUNTS` — Render exact `train` and `val` instance counts beside each class in `Train -> Setup & Run` Focus Classes picker from the scan manifest (e.g., `Hotspot (1,913 train, 741 val)`).
+
+## Cycle 135 Handover (`v2.9.68.7` / `cp0082`) — 2026-12-23
+- **Archive:** `HelioRise_v2.9.68.7_cp0082.zip` (parent `HelioRise_v2.9.68.7_cp0081.zip`, SHA-256 `9b5a4b7e632596483274800d7e9055ee77b4fef27c95afb2685004996fa02511`)
+- **Completed (Increment 2 — Audit & Resolve Duplicate Handling `HR-89`):** `HR-89-AUDIT-DUPLICATE-HANDLING` — Pre-split blank NoData exclusion (fixing the `cp0080` 2-vs-3 blank-tile test failure), separated `cross_split_leakage_skipped` vs `blank_nodata_images_skipped` metrics across manifest/API/UI, hardened multi-box `.txt` + `known_active_classes`/`known_absent_classes` consolidation, fixed `_read_split_image_paths()` YAML loader parity, and hardened `update_replay_bank()` (`16/16` checks PASS, `0` failed).
+- **Next resume target (Increment 3 — `cp0083`):** `HR-83-AUTORUN-SCAN-AND-PREFLIGHT-ON-START` — Update Start Training (UI + backend training launch) to automatically run Scan & Prepare when missing/stale and preflight validation inline before launching the training worker, halting only on actual blockers.
+
+## Cycle 134 Handover (`v2.9.68.7` / `cp0081`) — 2026-12-23
+- **Archive:** `HelioRise_v2.9.68.7_cp0081.zip` (parent `HelioRise_v2.9.68.7_cp0080.zip`, SHA-256 `cfda3d16c8cd9c78f514b178eb22f46487c8a5a8e539a80c34b489402c961abe`)
+- **Completed (Increment 1 — Defer VLM Macro Scanner `HR-98`):** `HR-98-DEFER-VLM-MACRO-SCANNER` — Moved the 5-class string/tracker/combiner-box VLM Macro Scanner into Deferred Future-Version Tasks in `PENDING_TASKS.md`, verified zero macro-scanner code/routes/UI controls exist in the codebase (`3/3` guard tests PASS), and did not touch Increment 2 (`thermoai/training.py`).
+- **Baseline probe note for Increment 2:** Re-running `test_v2_9_68_7_dedup_feedback_merge_and_blank_tile_audit.py` on unmodified `cp0080` code returned `FAIL` (`only 2 of 3 blank tiles excluded before assertion — exact target to audit & fix in cp0082 HR-89`).
+- **Next resume target (Increment 2 — `cp0082`):** `HR-89-AUDIT-DUPLICATE-HANDLING` — Audit & fix Scan & Prepare duplicate handling (`.txt` + `known_active_classes` multi-box merge and all-black NoData tile exclusion including `_gray` mirrors from cross-site/cross-split leakage counts).
+
+## Cycle 132 Handover (`v2.9.68.7` / `cp0079`) — 2026-12-22
+- **Archive:** `HelioRise_v2.9.68.7_cp0079.zip` (parent `HelioRise_v2.9.68.6_cp0078.zip`, SHA-256 `ad6c745c4b32ba87c5ac2bdc58fc66e37d4a6f5405d90e63eab6b2914a9df452`)
+- **Completed (Increment 1 — Bug Fixes First):** `HR-79-DEDUP-FEEDBACK-MERGE`, `HR-79-BLANK-NODATA-SKIP`, `HR-79-MAKEDATA-SPARSE-COLLAR-AND-BLANK-TILE-GUARD`, `HR-79-STORE-EMAIL-TEMP-PARITY`
+- **Next resume target (Increment 2 — Feature Addition `cp0080`):** Implement `thermoai/vlm_macro_scan.py` (5-class String/Tracker/Combiner Box Offline VLM Macro Scanner with `run_assets JOIN assets` fallback in `_resolve_target_asset_for_job()`), `ai_provider.chat(..., json_mode=True)`, `store.record_vlm_macro_detections()`, `/api/v1/vlm/scan-macro`, and UI `Scan Macro` button + `preview_data_url` approval card.
+
+## Cycle 131 Handover (`v2.9.68.6` / `cp0078`) — 2026-12-23
+- **Archive:** `HelioRise_v2.9.68.6_cp0078.zip` (parent `HelioRise_v2.9.68.5_cp0077.zip`, SHA-256 `457700bfb5e6b975ded8ee51ae5034b18fb410a7b8b4a9bcfb64acfe9c94c20f`)
+- **Completed:** `HR-78-UPLOAD-ZIP-SYMLINK-AND-PT-MAGIC`, `HR-78-EMAIL-ZIP-JAIL-AND-TEMP-HYDRATION`, `HR-78-LABELINSPECTOR-VLM-ISOLATION-AND-LINK-GUARDS`
+- **Next resume target:** Line-by-line walkthrough of `thermoai/routes/detection_actions.py`, `thermoai/routes/detection_exports.py`, and `thermoai/missed_geojson_import.py`, plus WS14 hardware acceptance (`pytest -q`).
+
+## Cycle 130 Handover (`v2.9.68.5` / `cp0077`) — 2026-12-22
+- **Archive:** `HelioRise_v2.9.68.5_cp0077.zip` (parent `HelioRise_v2.9.68.4_cp0076.zip`, SHA-256 `49816b5d2d23572ded8b6a572fbb09efea32e6b6e814469ba03fbca344b7c862`)
+- **Completed:** `HR-77-VLM-MATH-IMPORT`, `HR-77-COPILOT-LEDGER-RELEASE-AND-PARENT-LINK`, `HR-77-QGIS-FEEDBACK-SYNC`, `HR-77-MCP-MULTI-TIF-AND-PAUSE-PHASE`
+- **Next resume target:** Line-by-line audit of `thermoai/routes/chunked_uploads.py`, `thermoai/email_delivery.py`, and `thermoai/labelinspector.py`, plus WS14 hardware acceptance (`pytest -q`).
+
+## Cycle 122 Handover (`v2.9.68.0` / `cp0069`) — 2026-12-22
+- **Archive:** `HelioRise_v2.9.68.0_cp0069.zip` (parent `HelioRise_v2.9.67.99_cp0068.zip`, SHA-256 `a59aa24c13325ef0c5239f748cd40442bdf98f91d576b3ee261c9580825cff59`)
+- **Completed:** `HR-69-MAKEDATA-RAM-PRELOAD`, `HR-69-MAKEDATA-VEC-GRID`, `HR-69-MAKEDATA-GEOJSON-FAST`, `HR-69-MAKEDATA-FAST-IO-GRAY`
+- **Next resume target:** WS14 multi-GB Make Dataset + GPU training + `pytest -q` verification, and line-by-line walkthrough of `thermoai/export.py` and `thermoai/missed_geojson_import.py`.
+
+## Cycle 120 Handover (`v2.9.67.99` / `cp0067`) — 2026-12-22
+- **Archive:** `HelioRise_v2.9.67.99_cp0067.zip` (parent `HelioRise_v2.9.67.99_cp0066.zip`, SHA-256 `8ea57ebb43a13fc7ff0ccccb1222319b34ce83d0bcc8b6ef91fa07fb1dbd3b4e`)
+- **Completed:** `HR-67-RAD-01`, `HR-67-RAD-02`, `HR-67-FLIR-01`, `HR-67-VLM-01`
+- **Next resume target:** Line-by-line walkthrough of `thermoai/export.py`, `thermoai/missed_geojson_import.py`, and `thermoai/vlm_review.py`.
+
+## Cycle 119 Handover (`v2.9.67.99` / `cp0066`) — 2026-12-22
+- **Archive:** `HelioRise_v2.9.67.99_cp0066.zip` (parent `HelioRise_v2.9.67.98_cp0065.zip`, SHA-256 `08d4d8cc3e27c59d0dabba4663e3bc6e6ee7e27bb299f2d7f4dcbe24c114eb4b`)
+- **Completed:** `HR-99-INFER-PASS2-CLASS-FILTER`, `HR-99-OPT3-MULTIVIEW-HOMOGRAPHY-GUARD`, `HR-99-RETENTION-FAST-JSON1`, `HR-99-INFER-ZIP-WARN-AND-RUN-STOP-PARITY`, `HR-99-TENANT-ALLOWLIST-ISOLATION`
+- **Next resume target:** Line-by-line walkthrough of `thermoai/radiometry.py`, `thermoai/flir_radiometry.py`, and `thermoai/vlm_service.py`.
+
+## Cycle 115 Handover (`v2.9.67.96` / `cp0062`) — 2026-12-22
+- **Archive:** `HelioRise_v2.9.67.96_cp0062.zip` (parent `HelioRise_v2.9.67.95_cp0061.zip`, SHA-256 `951c9f2be73c6619a5ae0b9e03e5aacedc5d57c158a41f5b386b6c4d71618768`)
+- **Completed:** `HR-96-FAST-CACHE-CLEANUP`, `HR-96-NONBLOCKING-DATALOADER-TEARDOWN`, `HR-96-SNAPSHOT-BEFORE-CLEANUP`
+- **Next resume target:** Line-by-line walkthrough of `thermoai/inference.py` and `thermoai/missed_geojson_import.py`, plus WS14 GPU training & `pytest -q` verification.
+
+## Cycle 114 Handover (`v2.9.67.95` / `cp0061`) — 2026-12-22
+- **Archive:** `HelioRise_v2.9.67.95_cp0061.zip` (parent `HelioRise_v2.9.67.94_cp0060.zip`, SHA-256 `7d46a0da553c8b7e2fc4dea1bf5001579ee388ea6bf7b2fe3cb153585ecb0d1c`)
+- **Completed:** `HR-95-P1-REGISTRATION-GATES`, `HR-95-P2-GEO-EXPORT-AND-REVIEW-GUARDS`, `HR-95-HOST-ADMIN-RBAC-AND-TUNNEL-BOUNDARY`
+- **Next resume target:** Line-by-line walkthrough of `thermoai/inference.py`, `thermoai/missed_geojson_import.py`, and `thermoai/folder_supervision.py`.
+
+## Cycle 113 Handover (`v2.9.67.94` / `cp0060`) — 2026-12-22
+- **Archive:** `HelioRise_v2.9.67.94_cp0060.zip` (parent `HelioRise_v2.9.67.93_cp0059.zip`, SHA-256 `b8a10d1bedf29d47b16653a622d0cae61a176a598be9a1d1003def3ef96ba30f`)
+- **Completed:** `HR-94-TORCH-CLI-CONTRACT`, `HR-94-VLM-TORCH-RC`, `HR-94-RAG-HARDENING`, `HR-94-LOCAL-TUNNEL-SECURITY`, `HR-94-AUTH-IMG-RELOAD`, `HR-94-SILENT-EXCEPT-ZERO`, `HR-94-RELEASE-RECORDS-SYNC`
+- **Next resume target:** `thermoai/plugins/raw_frame_registration.py` (`HR-P1`) and `thermoai/inference.py` / `thermoai/export.py` (`HR-P2`).
+
+# HelioRise 2.9.67.22 · Cycle 41
+
+Audit in progress on codex/solar-pv-2.9.67.22. Local 2.9.67.21 superseded GitHub 8198e6a. Sync commit 1ba6c92 preserved the repository README structure and GitHub-only checks. Corrections 1496543 and 8e91d57. [CI](https://github.com/Sharath-J-Rao/Solar-PV-Thermography-Issues-Detection/actions/runs/50568946645) and [security](https://github.com/Sharath-J-Rao/Solar-PV-Thermography-Issues-Detection/actions/runs/50568946692) passed.
+
+Windows Python 3.10 CPU suite passed 728 with 24 skipped, zero failed, 406 warnings. Rasterio emitted a Windows native diagnostic during initialization although raster checks and pytest finished successfully. Investigate that environment before deployment. Ruff and scoped mypy passed. Review displayed actual raster pixels in headless Chrome. High zoom and rapid site switching need separate verification.
+
+Two real surveys produced 58 valid polygons, 63 tiles and 105 overlapping OBB labels. Training preparation split 50/13 with no shared file hashes. This does not measure spatial independence or accuracy. Known crops from three mosaics registered with SIFT within 0.012 px forward and rounded to zero reverse error. Eight of 12 original drone frames registered and returned within 0.776 px. Four were rejected. Absolute alignment needs independent checks. The mixed-folder regression passed for Make Data and batch. See the [field supplement](HelioRise_changes_2.9.67.22.md#field-verification-supplement--20-december-2026).
+
+Local median timings on equal outputs were 884.4 to 2.526 ms for a 1024-square collar mask (five runs), 300.28 to 2.46 ms for 600 exact pairs (three runs, sequential lookup comparison). No GPU benchmark.
+
+Next inspect thermoai/plugins/raw_frame_registration.py and the Review tile lifecycle in thermoai/web/index.html. Verify camera-frame registration, manual edits, zoom and reload on matching surveys. CUDA training, real inference, external delivery and two clean whole-application passes remain pending. Automated checks do not establish line-by-line coverage.
+
 ## Latest Checkpoint — 2026-12-19 (SolarPV v2.9.59)
 - **Application version:** `2.9.59` (`BUILD_INFO_v2.9.59.json`).
 - **Current audit cycle:** Cycle 26 (Helium Enterprise Engineering UI/UX implementation with 100% component preservation + Cycle 25–26 security, training data-integrity, hosted thumbnail auth, and cache retention fixes completed, followed by two consecutive clean whole-codebase static/symtable/security/integration audit passes across all 264 Python files, JSON schemas, PowerShell/Batch scripts, Docker configs, and UI HTML/JS).
@@ -1360,3 +1623,66 @@ MCP compatibility checks and targeted repair: aa96bb7, dfab65e, cd3a8bf, 26c3561
 ## 2026-12-19 — v2.9.67.2 24GB GPU Two-Stage YOLO26m + Qwen3-VL-8B/32B Release, Make Data Fix, Live Metrics Sync, QGIS Select-All & Universal Log/VLM Downloads
 - **Current application version:** `2.9.67.2`
 - **Delivered archive:** `SolarPV_v2_9_67_2.zip`
+
+
+## 2026-12-19 — v2.9.67.3 Startup `Query` / `FileResponse` / `JSONResponse` Hotfix & Live `create_app()` Verification
+- **Current application version:** `2.9.67.3`
+- **Delivered archive:** `SolarPV_v2_9_67_3.zip`
+
+
+## 2026-12-19 — v2.9.67.4 Cycle 36 Audit Closure (VLM Model-First Loop, Unlimited Bulk Review, Persistent VLM State & Make Data Warning)
+- **Current application version:** `2.9.67.4`
+- **Delivered archive:** `SolarPV_v2_9_67_4.zip`
+
+
+## 2026-12-19 — v2.9.67.7 Cycle 37 Full Audit Limitation & Regression Closure
+- **Current application version:** `2.9.67.7`
+- **Delivered archive:** `SolarPV_v2_9_67_7.zip`
+
+
+## 2026-12-20 — v2.9.67.13 & v2.9.67.14 Cycle 38 Increments 1–2 (Save-All Sync, RGB Removal, Logs, 24GB GPU Batching, Master GeoJSON Collar Guard, Inference-Only Make-Data Parallelism & Parallel Train Scan)
+- **Current application version:** `2.9.67.14`
+- **Delivered archive:** `SolarPV_v2_9_67_14.zip`
+- **Current audit cycle:** Cycle 38 (Increment 2 of 4 completed).
+- **Completed in Increment 1 (`v2.9.67.13`) & Increment 2 (`v2.9.67.14`):**
+  1. `ProtectedImg` recursion fix, OpenAPI log route annotation fix (`404` on missing log), Exports button unsplicing, restored `Select All [S]` bulk toolbar actions, RGB training preset & `+ RGB classes` removal, orthomosaic pin marker removal, Save-All `deleted: true` retirement + `sync_confirmed_positive_feedback_for_detection()` (`1.0x` pool copy), `viewLog()` `res.content` fix, and full inference/missed job-log download.
+  2. `YOLO26OBBAdapter.predict_batch()` `torch.inference_mode()` + multi-GPU FP16, `resolve_vram_aware_batch_size()` (`8 -> 24` on `>=20 GiB` CUDA GPUs, max `64`), `1 GiB` tile prefetch buffer, batched + ONNX-capable `run_batch_folder_detect_and_compare()`, Master GeoJSON projected-CRS + exterior border-collar flood masking, Make-Data `HTTP 409` block during active `training` while allowing throttled parallelism during `inference`, and parallel pruned `discover_dataset_yamls()` + `_load_source()` label scanning.
+- **Verification summary:** Source-code verified (`268` Python files passed `ast.parse` and `symtable` lexical-scope check with `0` undefined symbols; targeted unit tests executed on collar flood-masking, parallel YAML discovery, and VRAM batch resolver). Live FastAPI/CUDA 24 GB runtime acceptance pending on target workstation.
+- **Next exact implementation (Increment 3 — `v2.9.67.15`):** Replace FastAPI in-process thread in `/api/v1/detect/batch-folder-job` (`thermoai/routes/detection_actions.py`) and browser `for`-loop in `DetectPage.runBatchDetectAndCompare()` (`thermoai/web/index.html`) with durable SQLite queued `inference` jobs drained by `thermoai.inference_worker` (`local` subprocess or `external` `--poll-queue` worker) with post-inference GeoJSON auto-grading in `InferenceJobRunner`, plus non-unmounting workspace tab persistence so switching tabs or refreshing never drops live progress.
+
+
+## 2026-12-20 — v2.9.67.15 Cycle 38 Increment 3 (Decoupled SQLite Worker Batch Queue & Non-Unmounting Tab/Refresh Persistence)
+- **Current application version:** `2.9.67.15` (Increment 3 of 4 completed).
+- **Delivered archive:** `SolarPV_v2_9_67_15.zip`
+- **Next exact implementation (Increment 4 — `v2.9.67.16`):** Native XYZ tile pyramid streaming (`/api/v1/runs/{run_id}/tiles/...`) + bilinear high-res GeoTIFF overviews with crisp SVG overlays, `open_manual_workspace` asset-link fix, full version synchronization, and test-suite fixture alignment.
+
+
+## 2026-12-20 — v2.9.67.16 Cycle 38 Increment 4 Complete (Native XYZ Tile Streaming, Bilinear Thermal Overviews, Manual Workspace Asset Link & Full Version/Test Sync)
+- **Current application version:** `2.9.67.16` (Cycle 38 Increment 4 of 4 completed).
+- **Delivered archive:** `SolarPV_v2_9_67_16.zip`
+- **Verification summary:** Source-verified across all 268 Python files (`ast.parse`, `symtable`, undefined-name analyzer = 0 errors), balanced JS lexer on React UI bundle, `test_detection_review_ui.py` all 6 test functions executed & passed, `enhance_display_rgb_uint8` dark-thermal stretch test passed, `open_manual_workspace` -> `run_assets` link smoke test passed, and `run_preflight` (`application_tree`, `version_consistency`, `class_taxonomy` = passed). Physical 24 GB CUDA GPU & live ASGI workstation verification remain pending on the target Windows host.
+
+
+## 2026-12-20 — v2.9.67.17 Cycle 39 Full Extracted Audit, Deduplication, RBAC & Regression Closure
+- **Current application version:** `2.9.67.17`
+- **Delivered archive:** `SolarPV_v2_9_67_17.zip`
+
+
+## 2026-12-20 — v2.9.67.18 Harvested Feedback Supervision Mask Parity & Make Dataset Master-GeoJSON Closure
+- **Current application version:** `2.9.67.18`
+- **Delivered archive:** `SolarPV_v2_9_67_18.zip`
+
+
+## 2026-12-20 — v2.9.67.19 Review Raw-Frame Inspector Live Ortho↔Raw UI Wiring Closure
+- **Current application version:** `2.9.67.19`
+- **Delivered archive:** `SolarPV_v2_9_67_19.zip`
+
+
+## 2026-12-20 — v2.9.67.20 AI Advisor Rebranding, 41-Tool MCP Expansion with Sequential Metrics, and 24GB Run Settings Recommender
+- **Current application version:** `2.9.67.20`
+- **Delivered archive:** `SolarPV_v2_9_67_20.zip`
+
+
+## 2026-12-20 — v2.9.67.21 Cycle 40 Sidebar VLM/Advisor Fix, MCP Connector Status & `mcp>=1.30.0` Security Floor
+- **Current application version:** `2.9.67.21`
+- **Delivered archive:** `SolarPV_v2_9_67_21.zip`

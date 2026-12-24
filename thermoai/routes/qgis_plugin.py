@@ -8,6 +8,7 @@ any core SolarPV detection, review, training, or export workflow.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -632,41 +633,81 @@ def build_qgis_plugin_router(
             if is_link_or_reparse_point(candidate) or not is_regular_nonsymlink_file(candidate):
                 raise HTTPException(status_code=404, detail="Asset file not found on disk.")
             resolved = candidate.resolve(strict=True)
-        return FileResponse(path=resolved, filename=resolved.name)
+        if resolved.suffix.lower() not in {".tif", ".tiff", ".png", ".jpg", ".jpeg", ".bmp", ".webp"}:
+            raise HTTPException(status_code=403, detail="Only supported raster/image asset files may be downloaded.")
+        return FileResponse(
+            path=resolved,
+            filename=resolved.name,
+            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+        )
 
     @router.post("/detections/{detection_id}/review")
     def plugin_review_detection(detection_id: str, request: PluginReviewRequest) -> dict[str, Any]:
         """Receive approval, rejection, exclusion, or undo actions from QGIS."""
         action = str(request.action or "").strip().lower()
         notes = str(request.notes or "")
+        def _sync_plugin_feedback(ctx_doc: dict[str, Any] | None, *, target_status: str | None, is_excluded: bool) -> None:
+            if not ctx_doc or not ctx_doc.get("project_id") or not ctx_doc.get("job_id"):
+                return
+            jid_s = str(ctx_doc["job_id"])
+            pid_s = str(ctx_doc["project_id"])
+            tp_dir = app_home / "reviewed_confirmed_positives" / pid_s
+            if is_excluded or target_status == "rejected":
+                try:
+                    from ..annotation import remove_confirmed_positive_feedback_for_detection
+                    remove_confirmed_positive_feedback_for_detection(
+                        tp_dir, job_id=jid_s, detection_id=detection_id, asset_path=ctx_doc.get("asset_path"),
+                    )
+                except Exception:
+                    logging.getLogger(__name__).debug("Plugin TP feedback cleanup skipped", exc_info=True)
+                try:
+                    from ..negative_samples import sync_reviewer_hard_negative_crop
+                    sync_reviewer_hard_negative_crop(store=store, app_home=app_home, job_id=jid_s, detection_id=detection_id)
+                except Exception:
+                    logging.getLogger(__name__).debug("Plugin hard-negative sync skipped", exc_info=True)
+            else:
+                try:
+                    from ..negative_samples import remove_reviewer_hard_negative_crop
+                    remove_reviewer_hard_negative_crop(store=store, app_home=app_home, job_id=jid_s, detection_id=detection_id)
+                except Exception:
+                    logging.getLogger(__name__).debug("Plugin hard-negative cleanup skipped", exc_info=True)
+                if target_status == "confirmed":
+                    try:
+                        from ..annotation import sync_confirmed_positive_feedback_for_detection
+                        sync_confirmed_positive_feedback_for_detection(
+                            store=store, app_home=app_home, job_id=jid_s, detection_id=detection_id,
+                        )
+                    except Exception:
+                        logging.getLogger(__name__).debug("Plugin TP feedback export skipped", exc_info=True)
+                else:
+                    try:
+                        from ..annotation import remove_confirmed_positive_feedback_for_detection
+                        remove_confirmed_positive_feedback_for_detection(
+                            tp_dir, job_id=jid_s, detection_id=detection_id, asset_path=ctx_doc.get("asset_path"),
+                        )
+                    except Exception:
+                        logging.getLogger(__name__).debug("Plugin TP feedback clear skipped", exc_info=True)
+
         try:
             if action in {"approve", "approved", "confirm", "confirmed"}:
-                return store.review_detection(detection_id, {"status": "confirmed", "notes": notes})
+                ctx = store.get_detection_inference_context(detection_id)
+                res = store.review_detection(detection_id, {"status": "confirmed", "notes": notes})
+                _sync_plugin_feedback(ctx, target_status="confirmed", is_excluded=bool(res.get("excluded")))
+                return res
             if action in {"reject", "rejected"}:
                 ctx = store.get_detection_inference_context(detection_id)
                 res = store.review_detection(detection_id, {"status": "rejected", "notes": notes})
-                if ctx and ctx.get("project_id") and ctx.get("job_id"):
-                    from ..annotation import remove_confirmed_positive_feedback_for_detection
-                    remove_confirmed_positive_feedback_for_detection(
-                        app_home / "reviewed_confirmed_positives" / str(ctx["project_id"]),
-                        job_id=str(ctx["job_id"]),
-                        detection_id=detection_id,
-                        asset_path=ctx.get("asset_path"),
-                    )
+                _sync_plugin_feedback(ctx, target_status="rejected", is_excluded=bool(res.get("excluded")))
                 return res
             if action in {"needs_review", "unclassified"}:
-                return store.review_detection(detection_id, {"status": action, "notes": notes})
+                ctx = store.get_detection_inference_context(detection_id)
+                res = store.review_detection(detection_id, {"status": action, "notes": notes})
+                _sync_plugin_feedback(ctx, target_status=action, is_excluded=bool(res.get("excluded")))
+                return res
             if action == "exclude":
                 ctx = store.get_detection_inference_context(detection_id)
                 res = store.set_detection_excluded(detection_id, True)
-                if ctx and ctx.get("project_id") and ctx.get("job_id"):
-                    from ..annotation import remove_confirmed_positive_feedback_for_detection
-                    remove_confirmed_positive_feedback_for_detection(
-                        app_home / "reviewed_confirmed_positives" / str(ctx["project_id"]),
-                        job_id=str(ctx["job_id"]),
-                        detection_id=detection_id,
-                        asset_path=ctx.get("asset_path"),
-                    )
+                _sync_plugin_feedback(ctx, target_status=str(res.get("review_status") or ""), is_excluded=True)
                 return res
             if action == "undo":
                 context = store.get_detection_inference_context(detection_id)
@@ -680,6 +721,11 @@ def build_qgis_plugin_router(
                         restored["class_name"] = entry["name"]
                         restored["class_display_name"] = inference_display_name(entry)
                         result["restored"] = restored
+                _sync_plugin_feedback(
+                    context,
+                    target_status=str(restored.get("review_status") or ""),
+                    is_excluded=bool(restored.get("excluded")),
+                )
                 if context and callable(refresh_detection_module_association):
                     association = refresh_detection_module_association(context["job_id"], detection_id)
                     if association is not None:

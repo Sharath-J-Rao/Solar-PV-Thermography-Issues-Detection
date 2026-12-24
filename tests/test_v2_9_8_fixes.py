@@ -4,22 +4,11 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import yaml
 from fastapi.testclient import TestClient
 
 from thermoai.api import create_app
-from thermoai.config import canonical_class_entries
-from thermoai.training import prepare_virtual_dataset, read_run_metrics
-from thermoai.training_live_metrics import extract_classwise_metrics, write_live_batch_metrics
-from thermoai.ui import render_ui_html
-
-
-def test_ui_includes_focus_catalog_and_download_log_button() -> None:
-    html = render_ui_html()
-    assert "getFocusClassCatalog" in html
-    assert "btnDownloadTrainingLog" in html
-    assert "downloadTrainingLog()" in html
-    assert "onTechnologyFilterChanged()" in html
+from thermoai.training import read_run_metrics
+from thermoai.training_live_metrics import write_live_batch_metrics
 
 
 def test_sequential_stage_metrics_aggregate_and_clamp_epoch(tmp_path: Path) -> None:

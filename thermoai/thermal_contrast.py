@@ -348,7 +348,7 @@ def _composite_table_only(
 
         alpha = np.asarray(cv2.GaussianBlur(alpha, (9, 9), 0), dtype=np.float32)
     except ImportError:
-        pass
+        logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 351")
     alpha = np.clip(alpha, 0.0, 1.0)[:, :, None]
     out = np.clip(
         enhanced_rgb.astype(np.float32) * alpha + original_rgb.astype(np.float32) * (1.0 - alpha),

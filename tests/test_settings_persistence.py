@@ -50,13 +50,6 @@ def test_ui_state_api_survives_app_restart(tmp_path: Path) -> None:
         assert restored.json()["values"] == {"tab": "detection", "theme": "light"}
 
 
-def test_settings_ui_contains_application_folder_control(tmp_path: Path) -> None:
-    with TestClient(create_app(tmp_path / "app.sqlite3")) as client:
-        html = client.get("/").text
-        assert "Application data &amp; environment folder" in html
-        assert "changeApplicationFolder()" in html
-
-
 def test_ui_state_sendbeacon_post_is_accepted(tmp_path: Path) -> None:
     with TestClient(create_app(tmp_path / "app.sqlite3")) as client:
         response = client.post("/api/v1/ui-state", json={"values": {"tab": "training", "theme": "dark"}})
@@ -103,12 +96,6 @@ def test_launcher_uses_validating_path_resolver_and_version_scoped_state() -> No
     assert 'GetFullPath($candidate)' in resolver
     assert "rejects relative CMD output" in resolver
     assert "candidate -notmatch" in resolver
-
-def test_ui_store_uses_persistent_cache_before_localstorage() -> None:
-    # The UI is a packaged static asset; ui.py only loads it at runtime.
-    ui_source = (Path(__file__).parents[1] / "thermoai" / "web" / "index.html").read_text(encoding="utf-8")
-    assert 'Object.prototype.hasOwnProperty.call(UI_STATE_CACHE, k)' in ui_source
-    assert "navigator.sendBeacon('/api/v1/ui-state', body)" in ui_source
 
 
 def test_ui_state_structurally_invalid_json_is_preserved(tmp_path: Path) -> None:

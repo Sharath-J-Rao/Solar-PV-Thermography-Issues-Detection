@@ -1,5 +1,6 @@
 """Repeatable clean-install preflight for local Solar PV deployments."""
 from __future__ import annotations
+import logging
 
 import argparse
 import importlib
@@ -18,6 +19,279 @@ from . import __version__
 from .bundle_paths import bundle_root, is_frozen_exe
 from .filesystem import (PathBoundaryError, is_link_or_reparse_point, is_real_directory,
                          reject_linked_path_components)
+
+
+import re
+
+_PIP_CONFLICT_LINE_RE = re.compile(
+    r"^([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\s+\S+\s+(?:has requirement|requires)\s+(.+?)"
+    r"(?:,\s+(?:but you have\s+.+|which is not installed)\.?|\s+which is incompatible\.?)$"
+)
+_PIP_CONFLICT_SUBJECT_RE = re.compile(
+    r"^([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\s+\S+\s+(?:has requirement|requires)\s+.+$"
+)
+
+CORE_RUNTIME_EXTRAS: frozenset[str] = frozenset({"raster", "image", "inference", "cuda", "directml"})
+
+
+def canonicalize_distribution_name(name: str) -> str:
+    """Normalize a Python distribution name per PEP 503."""
+    return re.sub(r"[-_.]+", "-", str(name or "").strip()).lower()
+
+
+def _parse_pyproject_dependency_groups(pyproject: Path) -> tuple[list[str], dict[str, list[str]]]:
+    """Parse `[project].dependencies` and `[project.optional-dependencies]` with stdlib fallback."""
+    if not pyproject.is_file():
+        return [], {}
+    py_text = pyproject.read_text(encoding="utf-8")
+    tomllib_mod = None
+    try:
+        if sys.version_info >= (3, 11):
+            import tomllib as tomllib_mod  # type: ignore[no-redef]
+        else:
+            import tomli as tomllib_mod  # type: ignore[no-redef]
+    except ImportError:
+        tomllib_mod = None
+
+    if tomllib_mod is not None:
+        project_meta = tomllib_mod.loads(py_text).get("project", {})
+        base_deps = [str(x) for x in (project_meta.get("dependencies") or [])]
+        opt_raw = project_meta.get("optional-dependencies") or {}
+        opt_deps = {str(k).strip().lower(): [str(v) for v in (vals or [])] for k, vals in opt_raw.items()}
+        return base_deps, opt_deps
+
+    base_deps = []
+    opt_deps = {}
+    section = ""
+    in_base_deps = False
+    for raw_ln in py_text.splitlines():
+        stripped = raw_ln.split("#", 1)[0].strip()
+        if not stripped:
+            continue
+        if stripped.startswith("[") and stripped.endswith("]"):
+            section = stripped
+            in_base_deps = False
+            continue
+        if section == "[project]":
+            if stripped.startswith("dependencies"):
+                in_base_deps = True
+            if in_base_deps:
+                for qm in re.finditer(r'"([^"]+)"', stripped):
+                    base_deps.append(qm.group(1).strip())
+                if "]" in stripped:
+                    in_base_deps = False
+        elif section == "[project.optional-dependencies]" and "=" in stripped:
+            g_name, rhs = stripped.split("=", 1)
+            g_key = g_name.strip().lower()
+            opt_deps[g_key] = [qm.group(1).strip() for qm in re.finditer(r'"([^"]+)"', rhs)]
+    return base_deps, opt_deps
+
+
+def heliorise_managed_distributions(
+    app_root: str | Path | None = None,
+    *,
+    extras: set[str] | frozenset[str] | None = None,
+) -> set[str]:
+    """Return PEP 503 distribution names owned or transitively required by HelioRise (scoped to `extras` when given)."""
+    import importlib.metadata as importlib_metadata
+    from packaging.requirements import Requirement
+
+    root = Path(app_root).expanduser().resolve(strict=False) if app_root is not None else bundle_root()
+    pyproject = root / "pyproject.toml"
+    selected_extras = {e.strip().lower() for e in extras if e and e.strip()} if extras is not None else None
+
+    managed: set[str] = {"drone-thermoai-engine"}
+    if selected_extras is None or "localization" in selected_extras:
+        managed.add("lightglue")
+    queue: list[tuple[str, frozenset[str]]] = [("drone-thermoai-engine", frozenset(selected_extras or ()))]
+
+    try:
+        base_deps, opt_deps = _parse_pyproject_dependency_groups(pyproject)
+        raw_reqs = list(base_deps)
+        for group_name, group_reqs in opt_deps.items():
+            if group_name in {"test", "quality"}:
+                continue
+            if selected_extras is not None and group_name not in selected_extras:
+                continue
+            raw_reqs.extend(group_reqs)
+        for raw_req in raw_reqs:
+            req = Requirement(str(raw_req))
+            if req.marker is not None and not req.marker.evaluate({"extra": ""}):
+                continue
+            norm = canonicalize_distribution_name(req.name)
+            req_extras = frozenset(canonicalize_distribution_name(e) for e in req.extras)
+            managed.add(norm)
+            queue.append((norm, req_extras))
+    except Exception:
+        logging.getLogger(__name__).debug("Non-fatal fallback at line 125", exc_info=True)
+
+    visited: set[tuple[str, frozenset[str]]] = set()
+    while queue:
+        dist_name, active_extras = queue.pop()
+        state = (dist_name, active_extras)
+        if state in visited:
+            continue
+        visited.add(state)
+        try:
+            dist_reqs = importlib_metadata.requires(dist_name) or []
+        except importlib_metadata.PackageNotFoundError:
+            continue
+        for req_text in dist_reqs:
+            try:
+                req = Requirement(req_text)
+            except Exception:
+                continue
+            if req.marker is not None:
+                envs = [{"extra": ""}] + [{"extra": ex} for ex in active_extras]
+                if not any(req.marker.evaluate(env) for env in envs):
+                    continue
+            child_norm = canonicalize_distribution_name(req.name)
+            child_extras = frozenset(canonicalize_distribution_name(e) for e in req.extras)
+            managed.add(child_norm)
+            if (child_norm, child_extras) not in visited:
+                queue.append((child_norm, child_extras))
+    return managed
+
+
+def extract_pip_conflict_remediations(
+    output: str,
+    *,
+    target_distributions: set[str],
+) -> list[str]:
+    """Extract validated PEP 508 requirement strings needed to repair broken HelioRise packages."""
+    from packaging.requirements import Requirement
+
+    target_norm = {canonicalize_distribution_name(n) for n in target_distributions}
+    specs: list[str] = []
+    seen_specs: set[str] = set()
+    for raw_ln in (output or "").splitlines():
+        line = raw_ln.strip()
+        if not line or line.startswith("[notice]"):
+            continue
+        m = _PIP_CONFLICT_LINE_RE.match(line)
+        if m is None:
+            continue
+        subject = canonicalize_distribution_name(m.group(1))
+        if subject not in target_norm:
+            continue
+        req_str = m.group(2).strip().rstrip(".")
+        try:
+            req = Requirement(req_str)
+        except Exception:
+            continue
+        if req.url:
+            continue
+        if req.marker is not None and not req.marker.evaluate({"extra": ""}):
+            continue
+        extras_suffix = ("[" + ",".join(sorted(req.extras)) + "]") if req.extras else ""
+        clean_spec = f"{req.name}{extras_suffix}{req.specifier}"
+        if clean_spec not in seen_specs:
+            seen_specs.add(clean_spec)
+            specs.append(clean_spec)
+    return specs
+
+
+def evaluate_pip_check_output(
+    returncode: int,
+    output: str,
+    *,
+    managed_distributions: set[str],
+    advisory_distributions: set[str] | None = None,
+) -> tuple[bool, str]:
+    """Fail on conflicts in `managed_distributions`; log advisory optional/3rd-party conflicts."""
+    lines = [
+        ln.strip()
+        for ln in (output or "").splitlines()
+        if ln.strip()
+        and not ln.lstrip().startswith("[notice]")
+        and not ln.lstrip().casefold().startswith(("warning:", "deprecation:"))
+    ]
+    if returncode == 0:
+        return True, (lines[0] if lines else "No broken requirements found.")
+
+    managed_norm = {canonicalize_distribution_name(n) for n in managed_distributions}
+    advisory_norm = {canonicalize_distribution_name(n) for n in (advisory_distributions or set())} - managed_norm
+    blocking: list[str] = []
+    advisory_notes: list[str] = []
+    ignored_external: list[str] = []
+    for line in lines:
+        if line.casefold().startswith("no broken requirements found"):
+            continue
+        match = _PIP_CONFLICT_SUBJECT_RE.match(line)
+        if match is None:
+            blocking.append(line)
+            continue
+        subject_pkg = canonicalize_distribution_name(match.group(1))
+        if subject_pkg in managed_norm:
+            blocking.append(line)
+        elif subject_pkg in advisory_norm:
+            advisory_notes.append(line)
+        else:
+            ignored_external.append(line)
+
+    if blocking:
+        return False, "; ".join(blocking)
+    notes: list[str] = []
+    if advisory_notes:
+        notes.append("non-blocking optional extra conflict(s): " + "; ".join(advisory_notes))
+    if ignored_external:
+        notes.append("ignored unrelated third-party metadata conflict(s): " + "; ".join(ignored_external))
+    if notes:
+        return True, "HelioRise runtime dependencies consistent; " + " | ".join(notes)
+    return False, ("; ".join(lines) or f"pip check exited with code {returncode}")
+
+
+def check_pip_consistency(
+    app_root: str | Path | None = None,
+    *,
+    extras: set[str] | frozenset[str] | None = None,
+    heal: bool = False,
+) -> tuple[bool, str]:
+    """Run `python -m pip check` scoped to HelioRise's active dependency graph, optionally self-healing stale pins."""
+    all_heliorise = heliorise_managed_distributions(app_root, extras=None)
+    blocking_managed = (
+        heliorise_managed_distributions(app_root, extras=extras)
+        if extras is not None
+        else all_heliorise
+    )
+    advisory_optional = all_heliorise - blocking_managed
+
+    pip_check = subprocess.run(
+        [sys.executable, "-m", "pip", "check"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    combined = "\n".join(part for part in (pip_check.stdout, pip_check.stderr) if part)
+    if heal and pip_check.returncode != 0:
+        repair_specs = extract_pip_conflict_remediations(combined, target_distributions=all_heliorise)
+        if repair_specs:
+            heal_cmd = [
+                sys.executable, "-m", "pip", "install", "--upgrade",
+                "--disable-pip-version-check", "--no-input",
+            ]
+            cache_dir = os.environ.get("PIP_CACHE_DIR", "").strip()
+            if cache_dir:
+                Path(cache_dir).mkdir(parents=True, exist_ok=True)
+                heal_cmd.extend(["--cache-dir", cache_dir])
+            heal_cmd.extend(repair_specs)
+            subprocess.run(heal_cmd, capture_output=True, text=True, timeout=300, check=False)
+            pip_check = subprocess.run(
+                [sys.executable, "-m", "pip", "check"],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            combined = "\n".join(part for part in (pip_check.stdout, pip_check.stderr) if part)
+
+    return evaluate_pip_check_output(
+        pip_check.returncode,
+        combined,
+        managed_distributions=blocking_managed,
+        advisory_distributions=advisory_optional,
+    )
 
 
 @dataclass(frozen=True)
@@ -59,7 +333,7 @@ def run_preflight(app_root: str | Path, app_home: str | Path, *, create_director
                       "Launch_Solar_PV_Thermography_Detection_App.bat",
                       "Install_Training_Components.bat", "Install_Advanced_Localization_Components.bat",
                       "Install_Module_Vector_Components.bat", "Install_ONNX_DirectML_Components.bat",
-                      "Install_ONNX_CUDA_Components.bat", "Ensure_Application_Directories.ps1",
+                      "Install_ONNX_CUDA_Components.bat", "Install_VLM_LoRA_Components.bat", "Ensure_Application_Directories.ps1",
                       "install_torch.py"]
     frozen = is_frozen_exe()
     if frozen:
@@ -78,7 +352,8 @@ def run_preflight(app_root: str | Path, app_home: str | Path, *, create_director
                          "Install_Training_Components.bat",
                          "Install_Advanced_Localization_Components.bat",
                          "Install_Module_Vector_Components.bat", "Install_ONNX_DirectML_Components.bat",
-                         "Install_ONNX_CUDA_Components.bat", "Install_MCP_Components.bat"]
+                         "Install_ONNX_CUDA_Components.bat", "Install_MCP_Components.bat", "Install_VLM_LoRA_Components.bat",
+                         "Build_Windows_EXE.bat", "Update_Hosted_Docker.bat"]
         if os.name != "nt":
             version_files = [item for item in version_files if not item.endswith((".bat", ".ps1"))]
         mismatched = []
@@ -107,10 +382,8 @@ def run_preflight(app_root: str | Path, app_home: str | Path, *, create_director
         add("pip_dependency_consistency", True, "Verified by launcher pip check prior to preflight", required=False)
     else:
         try:
-            pip_check = subprocess.run([sys.executable, "-m", "pip", "check"],
-                                       capture_output=True, text=True, timeout=60, check=False)
-            add("pip_dependency_consistency", pip_check.returncode == 0,
-                (pip_check.stdout or pip_check.stderr).strip() or "pip check passed")
+            pip_ok, pip_detail = check_pip_consistency(root, extras=CORE_RUNTIME_EXTRAS)
+            add("pip_dependency_consistency", pip_ok, pip_detail)
         except (OSError, subprocess.TimeoutExpired) as exc:
             add("pip_dependency_consistency", False, f"{type(exc).__name__}: {exc}")
 
@@ -122,10 +395,28 @@ def run_preflight(app_root: str | Path, app_home: str | Path, *, create_director
     }
     for module, distribution in imports.items():
         try:
-            importlib.import_module(module)
-            add(f"import_{module}", True, f"{distribution} import succeeded")
+            mod_obj = importlib.import_module(module)
+            mod_loc = getattr(mod_obj, "__file__", None) or ""
+            extra_dll_note = ""
+            if module == "rasterio" and mod_loc:
+                libs_dir = Path(mod_loc).resolve().parent.parent / "rasterio.libs"
+                if libs_dir.is_dir():
+                    extra_dll_note = f" (libs={libs_dir})"
+            add(f"import_{module}", True, f"{distribution} import succeeded{extra_dll_note}")
         except Exception as exc:
-            add(f"import_{module}", False, f"{distribution}: {type(exc).__name__}: {exc}")
+            dll_hint = ""
+            err_path = getattr(exc, "path", None) or getattr(exc, "filename", None)
+            if err_path:
+                dll_hint += f" [dll_path={err_path}]"
+            try:
+                spec_probe = importlib.util.find_spec(module)
+                if spec_probe and spec_probe.origin:
+                    sp_parent = Path(spec_probe.origin).resolve().parent.parent
+                    cand_libs = sp_parent / f"{module}.libs"
+                    dll_hint += f" [origin={spec_probe.origin}" + (f", libs_dir={cand_libs}" if cand_libs.is_dir() else "") + "]"
+            except Exception:
+                logging.getLogger(__name__).debug("Non-fatal fallback at line 416", exc_info=True)
+            add(f"import_{module}", False, f"{distribution}: {type(exc).__name__}: {exc}{dll_hint}")
 
     # The persistent folders must be real directories, not linked escapes.
     directory_names = ("data", "runs", "models", "logs", "cache")
@@ -167,7 +458,7 @@ def run_preflight(app_root: str | Path, app_home: str | Path, *, create_director
             raise OSError("application data root is not a real directory")
         with tempfile.TemporaryDirectory(prefix="solarpv-sqlite-check-", dir=home) as folder:
             db_path = Path(folder) / "preflight.sqlite3"
-            connection = sqlite3.connect(db_path)
+            connection = sqlite3.connect(db_path, timeout=30.0)
             try:
                 connection.execute("CREATE TABLE smoke_test (id INTEGER PRIMARY KEY, value TEXT NOT NULL)")
                 connection.execute("INSERT INTO smoke_test(value) VALUES('ok')")
@@ -272,7 +563,23 @@ def main(argv: list[str] | None = None) -> int:
                         help="Also build/run Docker, verify non-root /data writes and named-volume persistence (implies --runtime)")
     parser.add_argument("--skip-pip-check", action="store_true",
                         help="Skip redundant subprocess pip check when caller already verified pip consistency")
+    parser.add_argument("--pip-check-only", action="store_true",
+                        help="Verify HelioRise pip dependency consistency without failing on unrelated third-party packages")
+    parser.add_argument("--extras", default="",
+                        help="Comma-separated HelioRise optional extras that must pass pip check (default: all managed)")
+    parser.add_argument("--heal", action="store_true",
+                        help="Automatically upgrade stale transitive packages required by installed HelioRise components")
     args = parser.parse_args(argv)
+    if args.pip_check_only:
+        parsed_extras = {e.strip().lower() for e in str(args.extras or "").split(",") if e.strip()} if str(args.extras or "").strip() else None
+        try:
+            ok, detail = check_pip_consistency(args.app_root, extras=parsed_extras, heal=bool(args.heal))
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            print(f"HelioRise pip check failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+            return 1
+        stream = sys.stdout if ok else sys.stderr
+        print(detail, file=stream)
+        return 0 if ok else 1
     report = run_preflight(args.app_root, args.app_home, skip_pip_check=args.skip_pip_check)
     if args.runtime or args.docker:
         from .runtime_acceptance import run_runtime_acceptance

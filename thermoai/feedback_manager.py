@@ -86,6 +86,7 @@ def _read_review_index_items(root: Path, bucket: str, weight_label: str) -> list
             "class_name": str(cls_used.get("class_name") or f"class_{r['class_index']}"),
             "class_display_name": str(cls_used.get("class_display_name") or cls_used.get("class_name") or f"Class {r['class_index']}"),
             "source_asset": Path(str(doc.get("asset_path") or "")).name or "orthomosaic",
+            "source_path": str(doc.get("asset_path") or ""),
             "image_path": img_path,
             "created_utc": str(r["created_utc"] or doc.get("created_utc") or ""),
         })
@@ -157,14 +158,89 @@ def list_harvested_feedback(
             if len(selected) >= cap:
                 break
 
+    # HR-77-08: Group harvested items by source orthomosaic so users can audit which TIFs are already in Review feedback.
+    site_map: dict[str, dict[str, Any]] = {}
+    for b_key, pool in (("missed_2x", missed_items), ("confirmed_tp_1x", tp_items), ("hard_negative_2x", hn_items)):
+        for it in pool:
+            s_name = str(it.get("source_asset") or "orthomosaic")
+            s_path = str(it.get("source_path") or "")
+            rec = site_map.get(s_name)
+            if rec is None:
+                rec = {
+                    "source_asset": s_name,
+                    "source_path": s_path,
+                    "missed_2x": 0,
+                    "confirmed_tp_1x": 0,
+                    "hard_negative_2x": 0,
+                    "total": 0,
+                }
+                site_map[s_name] = rec
+            elif not rec["source_path"] and s_path:
+                rec["source_path"] = s_path
+            rec[b_key] += 1
+            rec["total"] += 1
+    sites_summary = sorted(site_map.values(), key=lambda x: (-int(x["total"]), str(x["source_asset"]).casefold()))
+
+    total_all = len(missed_items) + len(tp_items) + len(hn_items)
+    cls_map: dict[str, dict[str, Any]] = {}
+    for b_key, pool in (("missed_2x", missed_items), ("confirmed_tp_1x", tp_items), ("hard_negative_2x", hn_items)):
+        for it in pool:
+            cname = str(it.get("class_name") or f"class_{it.get('class_index', -1)}")
+            cidx = int(it.get("class_index", -1))
+            cdisp = str(it.get("class_display_name") or cname)
+            s_name = str(it.get("source_asset") or "orthomosaic")
+            s_path = str(it.get("source_path") or "")
+            crec = cls_map.get(cname)
+            if crec is None:
+                crec = {
+                    "class_index": cidx,
+                    "class_name": cname,
+                    "class_display_name": cdisp,
+                    "missed_2x": 0,
+                    "confirmed_tp_1x": 0,
+                    "hard_negative_2x": 0,
+                    "total": 0,
+                    "share_pct": 0.0,
+                    "_sites": {},
+                }
+                cls_map[cname] = crec
+            crec[b_key] += 1
+            crec["total"] += 1
+            cs_map = crec["_sites"]
+            srec = cs_map.get(s_name)
+            if srec is None:
+                srec = {
+                    "source_asset": s_name,
+                    "source_path": s_path,
+                    "missed_2x": 0,
+                    "confirmed_tp_1x": 0,
+                    "hard_negative_2x": 0,
+                    "total": 0,
+                }
+                cs_map[s_name] = srec
+            elif not srec["source_path"] and s_path:
+                srec["source_path"] = s_path
+            srec[b_key] += 1
+            srec["total"] += 1
+    classes_summary: list[dict[str, Any]] = []
+    for crec in cls_map.values():
+        site_list = sorted(crec.pop("_sites").values(), key=lambda x: (-int(x["total"]), str(x["source_asset"]).casefold()))
+        crec["site_count"] = len(site_list)
+        crec["sites"] = site_list
+        crec["share_pct"] = round((int(crec["total"]) / max(1, total_all)) * 100.0, 1) if total_all > 0 else 0.0
+        classes_summary.append(crec)
+    classes_summary.sort(key=lambda x: (-int(x["total"]), int(x["class_index"]), str(x["class_name"]).casefold()))
+
     return {
         "project_id": pid,
         "counts": {
             "missed_2x": len(missed_items),
             "confirmed_tp_1x": len(tp_items),
             "hard_negative_2x": len(hn_items),
-            "total": len(missed_items) + len(tp_items) + len(hn_items),
+            "total": total_all,
         },
+        "classes": classes_summary,
+        "sites": sites_summary,
         "folders": {
             "missed_2x": str(missed_root),
             "confirmed_tp_1x": str(tp_root),
@@ -248,6 +324,55 @@ def delete_single_feedback_item(
     raise ValueError(f"Unknown feedback bucket: {bucket!r}")
 
 
+def delete_feedback_by_class(
+    *,
+    app_home: Path,
+    project_id: str,
+    class_name: str,
+    bucket: str | None = None,
+) -> dict[str, Any]:
+    """Delete all harvested feedback items for a single defect class across Missed 2x / Confirmed TP 1x (or Hard Neg)."""
+    pid = _validate_project_id(project_id)
+    home = Path(app_home).expanduser().resolve(strict=True)
+    target_cls = str(class_name or "").strip()
+    if not target_cls:
+        raise ValueError("Provide a valid class_name to delete.")
+    norm_b = str(bucket or "").strip().casefold()
+    if norm_b and norm_b not in {"all", "missed_2x", "confirmed_tp_1x", "hard_negative_2x"}:
+        raise ValueError(f"Unknown feedback bucket: {bucket!r}")
+
+    removed = 0
+    if target_cls == "hard_negative" and norm_b in {"", "all", "hard_negative_2x"}:
+        before_hn = len(list_harvested_feedback(app_home=home, project_id=pid, bucket="hard_negative_2x", limit=1000).get("items") or [])
+        clear_harvested_feedback(app_home=home, project_id=pid, target="hard_negative_2x")
+        removed += before_hn
+    else:
+        from .annotation import delete_reviewed_exports_bulk
+        for b_key, parent_dir in (("missed_2x", "reviewed_missed_issues"), ("confirmed_tp_1x", "reviewed_confirmed_positives")):
+            if norm_b and norm_b not in {"all", b_key}:
+                continue
+            root = _safe_project_feedback_dir(home, parent_dir, pid)
+            if not root.exists():
+                continue
+            matched_ids = [
+                it["item_id"]
+                for it in _read_review_index_items(root, b_key, "")
+                if str(it.get("class_name") or "").casefold() == target_cls.casefold()
+            ]
+            if matched_ids:
+                delete_reviewed_exports_bulk(output_root=root, annotation_ids=matched_ids)
+                removed += len(matched_ids)
+
+    after = list_harvested_feedback(app_home=home, project_id=pid, limit=300)
+    return {
+        "class_name": target_cls,
+        "deleted_count": removed,
+        "counts": after["counts"],
+        "classes": after["classes"],
+        "sites": after["sites"],
+    }
+
+
 def clear_harvested_feedback(
     *,
     app_home: Path,
@@ -290,3 +415,82 @@ def clear_harvested_feedback(
 
     after = list_harvested_feedback(app_home=home, project_id=pid, limit=50)
     return {"cleared": cleared_buckets, "counts": after["counts"]}
+
+
+def clear_all_reviewed_data(*, app_home: Path, project_id: str, dry_run: bool = False) -> dict[str, Any]:
+    """Safely purge all harvested feedback pools for a project with a JSON deletion receipt."""
+    import json as _json
+    from datetime import datetime, timezone
+    from .filesystem import is_link_or_reparse_point
+
+    bucket_dirs = {
+        "missed_2x": "reviewed_missed_issues",
+        "confirmed_tp_1x": "reviewed_confirmed_positives",
+    }
+    removed_counts: dict[str, int] = {}
+    removed_dirs: list[str] = []
+    info_all = list_harvested_feedback(app_home=app_home, project_id=project_id, limit=100000)
+    counts_all = info_all.get("counts") or {}
+    for b in ("missed_2x", "confirmed_tp_1x", "hard_negative_2x"):
+        removed_counts[b] = int(counts_all.get(b, 0) or 0)
+    for b, parent_dir in bucket_dirs.items():
+        b_dir = _safe_project_feedback_dir(app_home, parent_dir, project_id)
+        if b_dir.exists() and not is_link_or_reparse_point(b_dir):
+            removed_dirs.append(str(b_dir))
+    if not dry_run:
+        clear_harvested_feedback(app_home=app_home, project_id=project_id, target="all")
+
+    receipt_dir = Path(app_home).expanduser().resolve() / "logs" / "feedback_purge_receipts"
+    receipt_path: str | None = None
+    if not dry_run:
+        receipt_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+        rp = receipt_dir / f"purge_{project_id}_{stamp}.json"
+        payload = {
+            "project_id": project_id,
+            "purged_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "removed_counts": removed_counts,
+            "removed_dirs": removed_dirs,
+        }
+        rp.write_text(_json.dumps(payload, indent=2), encoding="utf-8")
+        receipt_path = str(rp)
+
+    return {
+        "dry_run": bool(dry_run),
+        "project_id": project_id,
+        "removed_counts": removed_counts,
+        "total_removed": sum(removed_counts.values()),
+        "receipt_path": receipt_path,
+    }
+
+
+def record_option2_raw_miss_routing(
+    *,
+    app_home: Path,
+    project_id: str,
+    detection_id: str,
+    raw_image_path: str,
+    class_name: str,
+    crop_path: str | None = None,
+) -> dict[str, Any]:
+    """Persist explicit Option 2 raw-image miss provenance under logs/option2_raw_miss_routing.jsonl."""
+    import json as _json
+    from datetime import datetime, timezone
+
+    out_dir = Path(app_home).expanduser().resolve() / "logs"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ledger = out_dir / "option2_raw_miss_routing.jsonl"
+    record = {
+        "recorded_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "project_id": str(project_id),
+        "detection_id": str(detection_id),
+        "miss_scope": "raw_images_not_detected",
+        "source_asset": Path(str(raw_image_path)).name or "raw_frame",
+        "raw_image_path": str(raw_image_path),
+        "crop_path": str(crop_path) if crop_path else None,
+        "class_name": str(class_name),
+        "retraining_pool": "missed_2x",
+    }
+    with ledger.open("a", encoding="utf-8") as fh:
+        fh.write(_json.dumps(record) + "\n")
+    return record

@@ -7,10 +7,12 @@ Completely independent from AI Co-Pilot:
   directly to multimodal vision models (including local Ollama `qwen2.5vl:7b`) without requiring OpenAI function calling.
 """
 from __future__ import annotations
+import logging
 
 import base64
 from datetime import datetime, timedelta, timezone
 import json
+import math
 import re
 import sqlite3
 from typing import Any, Callable
@@ -23,7 +25,7 @@ from .filesystem import is_link_or_reparse_point, is_regular_nonsymlink_file
 from .hybrid_pipeline import HybridRAGStore
 from .module_types import resolve_technology_class_consolidation
 from .schemas import DetectionEditRequest
-from .vlm_review import DEFAULT_VLM_MAX_PIXELS, VLMReviewError, VLMReviewLedger, analyze_detection_patterns, encode_crop_jpeg_bytes, parse_qwen_bbox_2d, qwen_bbox_2d_to_asset_geometry, resize_pil_dynamic_qwen_vl, strip_vlm_thinking_blocks
+from .vlm_review import DEFAULT_VLM_MAX_PIXELS, VLMReviewError, VLMReviewLedger, analyze_detection_patterns, encode_crop_jpeg_bytes, parse_qwen_bbox_2d, qwen_bbox_2d_to_asset_geometry, resize_pil_dynamic_qwen_vl, resolve_qwen_patch_multiple, strip_vlm_thinking_blocks
 
 
 def _ensure_vlm_tables(db_path: Path) -> None:
@@ -196,6 +198,25 @@ def consume_vlm_pending_action(db_path: Path, *, token: str, conversation_id: st
         conn.close()
 
 
+def release_vlm_pending_action(db_path: Path, *, token: str, conversation_id: str) -> bool:
+    """Clear consumed_at when an approved VLM action fails execution so the operator can fix and retry."""
+    _ensure_vlm_tables(db_path)
+    cid = _canon_uuid(conversation_id)
+    clean_tok = str(token or "").strip()
+    if not re.fullmatch(r"[0-9a-f]{32}", clean_tok):
+        return False
+    conn = sqlite3.connect(db_path, timeout=10.0)
+    try:
+        cur = conn.execute(
+            "UPDATE vlm_pending_actions SET consumed_at=NULL WHERE token=? AND conversation_id=? AND consumed_at IS NOT NULL",
+            (clean_tok, cid),
+        )
+        conn.commit()
+        return bool(cur.rowcount)
+    finally:
+        conn.close()
+
+
 def decline_vlm_pending_action(db_path: Path, *, token: str, conversation_id: str) -> bool:
     _ensure_vlm_tables(db_path)
     cid = _canon_uuid(conversation_id)
@@ -320,18 +341,50 @@ def _active_vlm_vision_prefs() -> tuple[bool, int, bool, str]:
         return True, DEFAULT_VLM_MAX_PIXELS, True, ""
 
 
+def _extract_balanced_json_dict(candidate: str) -> dict[str, Any] | None:
+    """Parse a JSON dict even when nested braces or trailing text appear inside a fenced block."""
+    start = candidate.find("{")
+    if start == -1:
+        return None
+    depth = 0
+    in_str = False
+    esc = False
+    for idx in range(start, len(candidate)):
+        ch = candidate[idx]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                try:
+                    parsed = json.loads(candidate[start:idx + 1])
+                    if isinstance(parsed, dict):
+                        return parsed
+                except json.JSONDecodeError:
+                    return None
+    return None
+
+
 def _parse_optional_vlm_json_block(raw_text: str) -> tuple[str, dict[str, Any]]:
     """Extract optional trailing ```json ... ``` audit block while stripping Qwen3-VL <think> blocks."""
+    # HR-60-VLM: Match full fenced block and use balanced-brace extraction so nested JSON dicts/arrays never truncate.
     text = strip_vlm_thinking_blocks(raw_text)
-    fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL | re.IGNORECASE)
-    if fenced:
-        try:
-            obj = json.loads(fenced.group(1))
+    fenced_matches = list(re.finditer(r"```(?:json)?\s*([\s\S]*?)\s*```", text, flags=re.IGNORECASE))
+    for fenced in reversed(fenced_matches):
+        obj = _extract_balanced_json_dict(fenced.group(1))
+        if isinstance(obj, dict):
             clean_prose = (text[:fenced.start()] + text[fenced.end():]).strip()
-            if isinstance(obj, dict):
-                return clean_prose or str(obj.get("analysis") or obj.get("explanation") or text), obj
-        except Exception:
-            pass
+            return clean_prose or str(obj.get("analysis") or obj.get("explanation") or text), obj
     if text.startswith("{") and text.endswith("}"):
         try:
             obj = json.loads(text)
@@ -339,15 +392,50 @@ def _parse_optional_vlm_json_block(raw_text: str) -> tuple[str, dict[str, Any]]:
                 prose = str(obj.get("analysis") or obj.get("reply") or obj.get("explanation") or "").strip()
                 return prose or text, obj
         except Exception:
-            pass
+            logging.getLogger(__name__).debug("Non-fatal fallback path at line 342", exc_info=True)
     return text, {}
 
 
+_VALID_VLM_REVIEW_STATUSES = frozenset({"confirmed", "rejected", "needs_review"})
+
+
+def _fast_job_meta(store: Any, job_id: str) -> dict[str, Any] | None:
+    if not job_id:
+        return None
+    if hasattr(store, "get_job_summary"):
+        doc = store.get_job_summary(job_id)
+        if doc:
+            return doc
+    return store.get_job(job_id) if hasattr(store, "get_job") else None
+
+
 def _lookup_detections_by_ids(store: Any, run_id: str, det_ids: list[str]) -> list[dict[str, Any]]:
+    """Deduplicate, strip, and chunk detection IDs (<=250) so store.list_detections_by_ids never raises StoreError on duplicates/>250 IDs."""
+    ordered_unique = list(dict.fromkeys(str(x).strip() for x in det_ids if str(x or "").strip()))
+    if not ordered_unique:
+        return []
     if hasattr(store, "list_detections_by_ids"):
-        return list(store.list_detections_by_ids(run_id, det_ids))
-    want = set(det_ids)
-    return [r for r in store.list_detections(run_id, limit=5000, include_excluded=True) if str(r.get("id")) in want]
+        found: list[dict[str, Any]] = []
+        for offset in range(0, len(ordered_unique), 250):
+            found.extend(store.list_detections_by_ids(run_id, ordered_unique[offset : offset + 250]))
+        return found
+    want = set(ordered_unique)
+    return [r for r in store.list_detections(run_id, limit=50000, include_excluded=True) if str(r.get("id")) in want]
+
+
+def _job_excluded_classes(job_meta: dict[str, Any] | None) -> tuple[str, frozenset[str]]:
+    from .module_types import MODULE_TYPE_EXCLUDED_CLASS_NAMES, normalize_module_type
+    j_req = ((job_meta or {}).get("request") or {}) if isinstance((job_meta or {}).get("request"), dict) else {}
+    j_res = ((job_meta or {}).get("result") or {}) if isinstance((job_meta or {}).get("result"), dict) else {}
+    raw_mt = str(j_req.get("module_type") or j_res.get("module_type") or "").strip()
+    norm_mt = "other"
+    if raw_mt:
+        try:
+            norm_mt = normalize_module_type(raw_mt, allow_mixed=True)
+        except ValueError:
+            norm_mt = "other"
+    excl = MODULE_TYPE_EXCLUDED_CLASS_NAMES.get(norm_mt, frozenset()) if norm_mt in {"crystalline_silicon", "thin_film"} else frozenset()
+    return norm_mt, excl
 
 
 def execute_vlm_approved_action(
@@ -365,13 +453,12 @@ def execute_vlm_approved_action(
     assoc_cb = refresh_detection_module_association or (lambda *_: None)
 
     if name == "refine_detection_bbox":
-        from .routes.detection_actions import edit_detection_action
         job_id = str(arguments.get("job_id") or "")
         detection_id = str(arguments.get("detection_id") or "")
         new_poly = arguments.get("polygon")
         if not isinstance(new_poly, list) or len(new_poly) < 3:
             raise VLMReviewError("Valid bbox_2d polygon is required for box refinement.")
-        job = store.get_job(job_id) or store.get_job_summary(job_id)
+        job = _fast_job_meta(store, job_id)
         if not job or not job.get("run_id"):
             raise VLMReviewError("Inference job not found.")
         rows = _lookup_detections_by_ids(store, str(job["run_id"]), [detection_id])
@@ -382,6 +469,10 @@ def execute_vlm_approved_action(
         class_item = cmap.model_by_index.get(class_index)
         if not class_item:
             raise VLMReviewError(f"Class index {class_index} is outside the 41-class taxonomy.")
+        norm_mt_ref, excl_ref = _job_excluded_classes(job)
+        if str(class_item["name"]) in excl_ref:
+            raise VLMReviewError(f"Class '{class_item['display_name']}' is not applicable to {norm_mt_ref} PV modules.")
+        from .routes.detection_actions import edit_detection_action
         edited = edit_detection_action(
             store, job_id, detection_id,
             DetectionEditRequest(asset_path=str(row.get("asset_path") or ""), class_index=class_index, polygon=new_poly),
@@ -394,17 +485,19 @@ def execute_vlm_approved_action(
         return {"job_id": job_id, "detection_id": detection_id, "class_index": class_index, "class_name": class_item["name"], "polygon": new_poly, "bbox_2d": arguments.get("bbox_2d"), "review_status": status or edited.get("review_status")}
 
     if name == "reclassify_detection":
-        from .routes.detection_actions import edit_detection_action
-
         job_id = str(arguments.get("job_id") or "")
         detection_id = str(arguments.get("detection_id") or "")
         class_index = int(arguments.get("class_index", 0))
         class_item = cmap.model_by_index.get(class_index)
         if not class_item:
             raise VLMReviewError(f"Class index {class_index} is outside the 41-class taxonomy.")
-        job = store.get_job(job_id) or store.get_job_summary(job_id)
+        job = _fast_job_meta(store, job_id)
         if not job or not job.get("run_id"):
             raise VLMReviewError("Inference job not found.")
+        norm_mt_rec, excl_rec = _job_excluded_classes(job)
+        if str(class_item["name"]) in excl_rec:
+            raise VLMReviewError(f"Class '{class_item['display_name']}' is not applicable to {norm_mt_rec} PV modules.")
+        from .routes.detection_actions import edit_detection_action
         rows = _lookup_detections_by_ids(store, str(job["run_id"]), [detection_id])
         if not rows:
             raise VLMReviewError(f"Detection {detection_id} is no longer available.")
@@ -432,55 +525,103 @@ def execute_vlm_approved_action(
         }
 
     if name == "review_detection":
-        job_id = str(arguments.get("job_id") or "")
-        detection_id = str(arguments.get("detection_id") or "")
-        status = str(arguments.get("status") or "confirmed")
+        job_id = str(arguments.get("job_id") or "").strip()
+        detection_id = str(arguments.get("detection_id") or "").strip()
+        status = str(arguments.get("status") or "confirmed").strip().casefold()
+        if status not in _VALID_VLM_REVIEW_STATUSES:
+            raise VLMReviewError(f"Unsupported review status {status!r}; expected confirmed, rejected, or needs_review.")
+        j_meta = _fast_job_meta(store, job_id)
+        if not j_meta or not j_meta.get("run_id"):
+            raise VLMReviewError("Inference job not found.")
+        owned = _lookup_detections_by_ids(store, str(j_meta["run_id"]), [detection_id])
+        if not owned:
+            raise VLMReviewError(f"Detection {detection_id} does not belong to inference job {job_id}.")
+        owned_row = owned[0]
         notes = str(arguments.get("notes") or "").strip()[:1000]
         exclude = bool(arguments.get("exclude", False))
         res = store.review_detection(detection_id, {"status": status, "notes": notes})
         if exclude:
             store.set_detection_excluded(detection_id, True)
+        elif "exclude" in arguments and arguments.get("exclude") is False and owned_row.get("excluded"):
+            store.set_detection_excluded(detection_id, False)
         if exclude or status == "rejected":
             try:
                 from .annotation import remove_confirmed_positive_feedback_for_detection
-                j_meta = store.get_job_summary(job_id) or {}
                 if j_meta.get("project_id"):
                     remove_confirmed_positive_feedback_for_detection(
                         app_home / "reviewed_confirmed_positives" / str(j_meta["project_id"]),
                         job_id=job_id,
                         detection_id=detection_id,
+                        asset_path=owned_row.get("asset_path"),
                     )
             except Exception:
-                pass
+                logging.getLogger(__name__).debug("Non-fatal TP feedback cleanup skipped", exc_info=True)
+            try:
+                from .negative_samples import sync_reviewer_hard_negative_crop
+                sync_reviewer_hard_negative_crop(store=store, app_home=app_home, job_id=job_id, detection_id=detection_id)
+            except Exception:
+                logging.getLogger(__name__).debug("Non-fatal hard-negative sync skipped", exc_info=True)
+        elif status in {"confirmed", "needs_review"} and not exclude:
+            try:
+                from .negative_samples import remove_reviewer_hard_negative_crop
+                remove_reviewer_hard_negative_crop(store=store, app_home=app_home, job_id=job_id, detection_id=detection_id)
+            except Exception:
+                logging.getLogger(__name__).debug("Non-fatal hard-negative cleanup skipped", exc_info=True)
         return {**res, "job_id": job_id, "status": status, "excluded": exclude}
 
     if name == "batch_review_detections":
-        job_id = str(arguments.get("job_id") or "")
+        job_id = str(arguments.get("job_id") or "").strip()
         decisions = arguments.get("decisions") or []
+        j_meta = _fast_job_meta(store, job_id)
+        if not j_meta or not j_meta.get("run_id"):
+            raise VLMReviewError("Inference job not found.")
+        run_id_chk = str(j_meta["run_id"])
+        cand_dids = [str(item.get("detection_id") or "").strip() for item in decisions if isinstance(item, dict) and str(item.get("detection_id") or "").strip()]
+        owned_by_id = {str(r.get("id")): r for r in _lookup_detections_by_ids(store, run_id_chk, cand_dids)} if cand_dids else {}
         confirmed = rejected = excluded = updated = 0
         for item in decisions:
-            did = str(item.get("detection_id") or "")
-            st = str(item.get("status") or "needs_review")
+            if not isinstance(item, dict):
+                continue
+            did = str(item.get("detection_id") or "").strip()
+            st = str(item.get("status") or "needs_review").strip().casefold()
             nt = str(item.get("notes") or "").strip()
             ex = bool(item.get("exclude", False))
             if not did:
                 continue
+            if st not in _VALID_VLM_REVIEW_STATUSES:
+                raise VLMReviewError(f"Unsupported batch review status {st!r} for detection {did}.")
+            owned_row = owned_by_id.get(did)
+            if owned_row is None:
+                raise VLMReviewError(f"Detection {did} does not belong to inference job {job_id}.")
             store.review_detection(did, {"status": st, "notes": nt[:1000]})
             if ex:
                 store.set_detection_excluded(did, True)
                 excluded += 1
+            elif "exclude" in item and item.get("exclude") is False and owned_row.get("excluded"):
+                store.set_detection_excluded(did, False)
             if ex or st == "rejected":
                 try:
                     from .annotation import remove_confirmed_positive_feedback_for_detection
-                    j_meta = store.get_job_summary(job_id) or {}
                     if j_meta.get("project_id"):
                         remove_confirmed_positive_feedback_for_detection(
                             app_home / "reviewed_confirmed_positives" / str(j_meta["project_id"]),
                             job_id=job_id,
                             detection_id=did,
+                            asset_path=owned_row.get("asset_path"),
                         )
                 except Exception:
-                    pass
+                    logging.getLogger(__name__).debug("Non-fatal batch TP feedback cleanup skipped", exc_info=True)
+                try:
+                    from .negative_samples import sync_reviewer_hard_negative_crop
+                    sync_reviewer_hard_negative_crop(store=store, app_home=app_home, job_id=job_id, detection_id=did)
+                except Exception:
+                    logging.getLogger(__name__).debug("Non-fatal batch hard-negative sync skipped", exc_info=True)
+            elif st in {"confirmed", "needs_review"} and not ex:
+                try:
+                    from .negative_samples import remove_reviewer_hard_negative_crop
+                    remove_reviewer_hard_negative_crop(store=store, app_home=app_home, job_id=job_id, detection_id=did)
+                except Exception:
+                    logging.getLogger(__name__).debug("Non-fatal batch hard-negative cleanup skipped", exc_info=True)
             if st == "confirmed":
                 confirmed += 1
             elif st == "rejected":
@@ -495,30 +636,53 @@ def execute_vlm_approved_action(
         }
 
     if name == "batch_reclassify_detections":
+        from .module_types import MODULE_TYPE_EXCLUDED_CLASS_NAMES, consolidate_class_index_for_technology, normalize_module_type
+
         job_id = str(arguments.get("job_id") or "")
         proposal_id = str(arguments.get("proposal_id") or "")
         changes = list(arguments.get("changes") or [])
         rationale = str(arguments.get("rationale") or "VLM batch reclassification")
+        j_meta = _fast_job_meta(store, job_id) or {}
+        j_req = (j_meta.get("request") or {}) if isinstance(j_meta.get("request"), dict) else {}
+        j_res = (j_meta.get("result") or {}) if isinstance(j_meta.get("result"), dict) else {}
+        raw_mt = str(j_req.get("module_type") or j_res.get("module_type") or "").strip()
+        do_cons = bool(j_req.get("consolidate_technology_classes", True))
+        norm_mt = "other"
+        if raw_mt:
+            try:
+                norm_mt = normalize_module_type(raw_mt, allow_mixed=True)
+            except ValueError:
+                norm_mt = "other"
+        excl_names = MODULE_TYPE_EXCLUDED_CLASS_NAMES.get(norm_mt, frozenset()) if norm_mt in {"crystalline_silicon", "thin_film"} else frozenset()
+
         vlm_review_ledger.consume(conversation_id=conversation_id, job_id=job_id, proposal_id=proposal_id, changes=changes)
         try:
             enriched = []
             for ch in changes:
-                ci = int(ch["class_index"])
+                raw_ci = int(ch["class_index"])
+                if raw_ci not in cmap.model_by_index:
+                    raise VLMReviewError(f"Class index {raw_ci} is outside the 41-class taxonomy.")
+                raw_entry = cmap.model_by_index[raw_ci]
+                if str(raw_entry["name"]) in excl_names:
+                    raise VLMReviewError(f"Class '{raw_entry['display_name']}' is not applicable to {norm_mt} PV modules.")
+                ci = consolidate_class_index_for_technology(raw_ci, norm_mt, consolidate=do_cons, class_map=cmap)
                 entry = cmap.model_by_index[ci]
                 enriched.append({
                     "detection_id": str(ch["detection_id"]),
                     "class_index": ci,
                     "class_id": int(entry["class_id"]),
+                    "class_name": str(entry["name"]),
+                    "class_display_name": inference_display_name(entry),
                     "expected_class_index": int(ch["expected_class_index"]),
                 })
-            return store.batch_reclassify_detections(job_id, enriched, notes=rationale)
+            return store.batch_reclassify_detections(job_id, enriched, rationale=rationale)
         except Exception:
             vlm_review_ledger.release_consumed(proposal_id, conversation_id=conversation_id, job_id=job_id)
             raise
 
     if name == "save_visual_pattern":
         job_id = str(arguments.get("job_id") or "")
-        job = store.get_job(job_id) or store.get_job_summary(job_id)
+        job = _fast_job_meta(store, job_id)
         if not job or not job.get("run_id"):
             raise VLMReviewError("Select a completed inference job before saving a visual pattern.")
         project_id = str(job.get("project_id") or (store.ensure_default_project() or {}).get("id") or "default")
@@ -554,7 +718,7 @@ def execute_vlm_approved_action(
                     standard="VLM Memory",
                 )
             except Exception:
-                pass
+                logging.getLogger(__name__).debug("Non-fatal fallback path at line 557", exc_info=True)
         return saved_pat
 
     raise VLMReviewError(f"Unsupported VLM action: {name}")
@@ -574,7 +738,7 @@ def build_multiview_vlm_composite_jpeg(
             with Image.open(BytesIO(ortho_crop_bytes)) as im_o:
                 panels.append(("ORTHO CROP", im_o.convert("RGB")))
         except Exception:
-            pass
+            logging.getLogger(__name__).debug("Non-fatal fallback path at line 577", exc_info=True)
 
     for idx_m, m in enumerate(list(raw_markers or [])[:2], start=1):
         if not isinstance(m, dict):
@@ -598,13 +762,15 @@ def build_multiview_vlm_composite_jpeg(
             with Image.open(BytesIO(raw_jpg)) as im_r:
                 panels.append((f"RAW VIEW #{idx_m} ({rp.name[:18]})", im_r.convert("RGB")))
         except Exception:
+            logging.getLogger(__name__).debug("Raw view crop omitted in VLM composite", exc_info=True)
             continue
 
     if len(panels) <= 1:
         return ortho_crop_bytes
 
-    target_h = 384
     header_h = 24
+    footer_h = 22
+    target_h = 384
     gap = 8
     resized: list[tuple[str, Image.Image]] = []
     for title, pim in panels:
@@ -613,20 +779,153 @@ def build_multiview_vlm_composite_jpeg(
         nw = max(32, int(round(w * scale)))
         resized.append((title, pim.resize((nw, target_h), Image.Resampling.LANCZOS)))
 
-    total_w = sum(im.size[0] for _, im in resized) + gap * (len(resized) - 1)
-    canvas = Image.new("RGB", (total_w, target_h + header_h), (14, 18, 30))
+    total_w = max(500, sum(im.size[0] for _, im in resized) + gap * (len(resized) - 1))
+    canvas = Image.new("RGB", (total_w, header_h + target_h + footer_h), (14, 18, 30))
     draw = ImageDraw.Draw(canvas)
     x_cur = 0
-    for title, pim in resized:
+    for idx_p, (title, pim) in enumerate(resized):
         pw = pim.size[0]
-        draw.rectangle([x_cur, 0, x_cur + pw - 1, header_h - 1], fill=(22, 33, 62))
-        draw.text((x_cur + 6, 4), title, fill=(0, 212, 221))
+        hdr_fill = (16, 48, 68) if idx_p == 0 else (38, 28, 64)
+        hdr_text_col = (56, 239, 255) if idx_p == 0 else (216, 180, 254)
+        draw.rectangle([x_cur, 0, x_cur + pw - 1, header_h - 1], fill=hdr_fill)
+        draw.text((x_cur + 6, 5), title, fill=hdr_text_col)
         canvas.paste(pim, (x_cur, header_h))
+        draw.rectangle([x_cur, header_h, x_cur + pw - 1, header_h + target_h - 1], outline=hdr_text_col, width=1)
         x_cur += pw + gap
 
+    fy0 = header_h + target_h
+    draw.rectangle([0, fy0, total_w - 1, fy0 + footer_h - 1], fill=(19, 25, 40))
+    draw.text(
+        (8, fy0 + 4),
+        "VISUAL CUE: Hot in ALL views = True PV Fault | Hot in ONLY 1 angle & vanishes in others = Sun Glare (Reject)",
+        fill=(251, 191, 36),
+    )
+
     out = BytesIO()
-    canvas.save(out, format="JPEG", quality=84, optimize=True)
+    canvas.save(out, format="JPEG", quality=85, optimize=True)
     return out.getvalue()
+
+
+def _iec_severity_cue_label(delta_t_c: Any) -> tuple[str, tuple[int, int, int]]:
+    """Return beginner-readable IEC TS 62446-3 severity visual cue label and RGB badge color."""
+    try:
+        if delta_t_c is None or delta_t_c == "":
+            return ("Delta-T: Uncalibrated (Visual Pattern Check)", (148, 163, 184))
+        dt = float(delta_t_c)
+        if not math.isfinite(dt):
+            return ("Delta-T: Uncalibrated (Visual Pattern Check)", (148, 163, 184))
+        if dt >= 40.0:
+            return (f"Delta-T {dt:+.1f}C -> IEC Sev 3 (URGENT >40C)", (239, 68, 68))
+        if dt >= 10.0:
+            return (f"Delta-T {dt:+.1f}C -> IEC Sev 2 (Action 10-40C)", (245, 158, 11))
+        return (f"Delta-T {dt:+.1f}C -> IEC Sev 1 (Monitor <10C)", (16, 185, 129))
+    except (TypeError, ValueError):
+        return ("Delta-T: Uncalibrated", (148, 163, 184))
+
+
+def render_vlm_visual_cue_crop_jpeg(
+    *,
+    store: Any,
+    job_id: str,
+    detection_id: str,
+    include_multiview: bool = True,
+    hosted_data_root: Path | None = None,
+) -> bytes:
+    """Render an annotated visual-cue JPEG crop with OBB outline, corner L-brackets, reticle, and IEC ΔT HUD."""
+    from io import BytesIO
+    from PIL import Image, ImageDraw
+    from .filesystem import reject_linked_path_components, resolve_within_root
+
+    j_meta = _fast_job_meta(store, job_id)
+    if not j_meta or not j_meta.get("run_id"):
+        raise VLMReviewError("Inference job not found.")
+    rows = _lookup_detections_by_ids(store, str(j_meta["run_id"]), [detection_id])
+    if not rows:
+        raise VLMReviewError(f"Detection {detection_id} not found in job {job_id}.")
+    row = rows[0]
+    ap_raw = str(row.get("asset_path") or "").strip()
+    if not ap_raw:
+        raise VLMReviewError("Detection source image path is unavailable.")
+    ap = Path(ap_raw).expanduser()
+    if hosted_data_root is not None:
+        reject_linked_path_components(hosted_data_root, ap, label="VLM preview asset")
+        ap = resolve_within_root(hosted_data_root, ap, label="VLM preview asset", must_exist=True)
+    if not ap.is_file():
+        raise VLMReviewError("Detection source image is not accessible on disk.")
+
+    geom = row.get("geometry") if isinstance(row.get("geometry"), dict) else {}
+    poly = geom.get("polygon") or row.get("polygon") or []
+    if not isinstance(poly, list) or len(poly) < 3:
+        raise VLMReviewError("Detection has no valid polygon geometry.")
+
+    jpg_bytes, c_bounds = encode_crop_jpeg_bytes(ap, {"polygon": poly}, dynamic_resolution=False)
+    with Image.open(BytesIO(jpg_bytes)) as base_im:
+        im = base_im.convert("RGB")
+
+    # Map asset polygon into the rendered crop image coordinates
+    el, et, er, eb = c_bounds.effective_window
+    ew = max(1.0, float(er - el))
+    eh = max(1.0, float(eb - et))
+    iw, ih = im.size
+    if max(iw, ih) < 240:
+        scale_up = min(3.0, 280.0 / float(max(1, max(iw, ih))))
+        im = im.resize((max(64, int(round(iw * scale_up))), max(64, int(round(ih * scale_up)))), Image.Resampling.NEAREST)
+        iw, ih = im.size
+
+    pts_crop = [
+        (
+            max(1.0, min(float(iw - 2), ((float(pt[0]) - el) / ew) * iw)),
+            max(1.0, min(float(ih - 2), ((float(pt[1]) - et) / eh) * ih)),
+        )
+        for pt in poly if isinstance(pt, (list, tuple)) and len(pt) >= 2
+    ]
+    draw = ImageDraw.Draw(im)
+    if len(pts_crop) >= 3:
+        # Draw target OBB outline + bright corner L-ticks + subtle center crosshair
+        closed_pts = [*pts_crop, pts_crop[0]]
+        draw.line(closed_pts, fill=(0, 240, 255), width=2)
+        bx0 = min(p[0] for p in pts_crop)
+        by0 = min(p[1] for p in pts_crop)
+        bx1 = max(p[0] for p in pts_crop)
+        by1 = max(p[1] for p in pts_crop)
+        tick = max(5, int(round(min(iw, ih) * 0.05)))
+        for cx_t, cy_t, dx_t, dy_t in ((bx0, by0, 1, 1), (bx1, by0, -1, 1), (bx1, by1, -1, -1), (bx0, by1, 1, -1)):
+            draw.line([(cx_t, cy_t), (cx_t + dx_t * tick, cy_t)], fill=(250, 204, 21), width=2)
+            draw.line([(cx_t, cy_t), (cx_t, cy_t + dy_t * tick)], fill=(250, 204, 21), width=2)
+        mcx = sum(p[0] for p in pts_crop) / len(pts_crop)
+        mcy = sum(p[1] for p in pts_crop) / len(pts_crop)
+        draw.ellipse([mcx - 2, mcy - 2, mcx + 2, mcy + 2], fill=(250, 204, 21))
+
+    cmap = load_class_map()
+    c_idx = int(row.get("model_index", row.get("class_index", 0)) or 0)
+    c_entry = cmap.model_by_index.get(c_idx, {})
+    disp_cls = inference_display_name(c_entry) if c_entry else str(row.get("class_name") or f"Class {c_idx}")
+    conf_pct = f"{round(float(row.get('confidence') or 0.0) * 100)}%"
+    sev_txt, sev_rgb = _iec_severity_cue_label(row.get("delta_t_c"))
+
+    hud_top_h = 24
+    hud_bot_h = 22
+    hud_w = max(iw, 300)
+    framed = Image.new("RGB", (hud_w, ih + hud_top_h + hud_bot_h), (13, 18, 30))
+    fdraw = ImageDraw.Draw(framed)
+    fdraw.rectangle([0, 0, hud_w - 1, hud_top_h - 1], fill=(20, 30, 52))
+    fdraw.text((6, 5), f"{disp_cls} ({conf_pct})", fill=(56, 239, 255))
+    framed.paste(im, ((hud_w - iw) // 2, hud_top_h))
+    by_bar = hud_top_h + ih
+    fdraw.rectangle([0, by_bar, hud_w - 1, by_bar + hud_bot_h - 1], fill=(20, 26, 42))
+    fdraw.ellipse([6, by_bar + 6, 14, by_bar + 14], fill=sev_rgb)
+    fdraw.text((19, by_bar + 4), sev_txt[:46], fill=sev_rgb)
+
+    out_b = BytesIO()
+    framed.save(out_b, format="JPEG", quality=86, optimize=True)
+    cue_single_jpg = out_b.getvalue()
+
+    raw_markers = row.get("raw_image_markers") if isinstance(row.get("raw_image_markers"), list) else []
+    if include_multiview and raw_markers:
+        mv = build_multiview_vlm_composite_jpeg(cue_single_jpg, raw_markers)
+        if mv:
+            return mv
+    return cue_single_jpg
 
 
 def _normalize_uploaded_vlm_images(
@@ -764,7 +1063,7 @@ def handle_standalone_vlm_chat(
 
     project = store.ensure_default_project()
     project_id = str(project.get("id") or "default")
-    job = (store.get_job(job_id) or store.get_job_summary(job_id)) if job_id else None
+    job = (_fast_job_meta(store, job_id)) if job_id else None
     run_id = str(job["run_id"]) if (job and job.get("run_id")) else ""
     if job and job.get("project_id"):
         project_id = str(job["project_id"])
@@ -900,8 +1199,11 @@ def handle_standalone_vlm_chat(
     taught_class_entry = resolve_mentioned_class(user_msg, module_type=module_type or None) if (is_teaching_assertion or wants_save_memory) else None
 
     dyn_res_pref, max_px_pref, enable_bbox2d_pref, _cmp_pref = _active_vlm_vision_prefs()
+    active_patch_mult = resolve_qwen_patch_multiple(providers[0].model if providers else None)
     crop_data_uri: str | None = None
     focused_crop_bounds = None
+    focused_poly_ref: list[list[float]] | None = None
+    is_multiview_composite = False
     crop_meta_line = "No single detection is currently focused on the canvas."
     cur_cls_idx = -1
     cur_cls_name = ""
@@ -916,11 +1218,25 @@ def handle_standalone_vlm_chat(
         ap = str(focused_row.get("asset_path") or "").strip()
         raw_markers_focus = focused_row.get("raw_image_markers") if isinstance(focused_row.get("raw_image_markers"), list) else []
         if ap and Path(ap).is_file() and len(poly) >= 3:
+            focused_poly_ref = [[float(p[0]), float(p[1])] for p in poly if isinstance(p, (list, tuple)) and len(p) >= 2]
             try:
-                jpg_bytes, focused_crop_bounds = encode_crop_jpeg_bytes(Path(ap), {"polygon": poly}, dynamic_resolution=dyn_res_pref, max_pixels=max_px_pref)
-                merged_jpg = jpg_bytes if norm_mode == "refine_bbox" else (build_multiview_vlm_composite_jpeg(jpg_bytes, raw_markers_focus) or jpg_bytes)
+                jpg_bytes, focused_crop_bounds = encode_crop_jpeg_bytes(
+                    Path(ap),
+                    {"polygon": poly},
+                    dynamic_resolution=dyn_res_pref,
+                    max_pixels=max_px_pref,
+                    patch_multiple=active_patch_mult,
+                )
+                if norm_mode == "refine_bbox":
+                    merged_jpg = jpg_bytes
+                    is_multiview_composite = False
+                else:
+                    mv_jpg = build_multiview_vlm_composite_jpeg(jpg_bytes, raw_markers_focus)
+                    is_multiview_composite = bool(mv_jpg is not None and mv_jpg is not jpg_bytes)
+                    merged_jpg = mv_jpg or jpg_bytes
                 crop_data_uri = "data:image/jpeg;base64," + base64.b64encode(merged_jpg).decode("ascii")
             except Exception:
+                logging.getLogger(__name__).debug("Focused VLM crop encoding skipped", exc_info=True)
                 crop_data_uri = None
         dt_v = focused_row.get("delta_t_c")
         tmax_v = focused_row.get("t_max_c")
@@ -1009,11 +1325,20 @@ def handle_standalone_vlm_chat(
     bbox2d_grounding = None
     if parsed_bbox2d is not None:
         audit_json["bbox_2d"] = parsed_bbox2d
-        if focused_crop_bounds is not None:
+        audit_json["bbox_2d_coordinate_space"] = "multiview_3panel_composite" if is_multiview_composite else "single_crop_0_1000"
+        if focused_crop_bounds is not None and not is_multiview_composite:
             try:
-                bbox2d_grounding = qwen_bbox_2d_to_asset_geometry(parsed_bbox2d, focused_crop_bounds)
+                bbox2d_grounding = qwen_bbox_2d_to_asset_geometry(
+                    parsed_bbox2d,
+                    focused_crop_bounds,
+                    dynamic_resolution=dyn_res_pref,
+                    max_pixels=max_px_pref,
+                    patch_multiple=active_patch_mult,
+                    reference_polygon=focused_poly_ref,
+                )
                 audit_json["asset_polygon"] = bbox2d_grounding["polygon"]
             except Exception:
+                logging.getLogger(__name__).debug("VLM bbox_2d grounding fallback", exc_info=True)
                 bbox2d_grounding = None
     wants_bbox_refine = norm_mode == "refine_bbox" or any(tok in low_msg for tok in ("bbox_2d", "tighten box", "refine box", "localize", "bounding box"))
     pending_actions = []
@@ -1024,7 +1349,7 @@ def handle_standalone_vlm_chat(
         pattern_desc = str(audit_json.get("pattern_summary") or prose_reply or user_msg).strip()[:500]
 
         effective_target_entry = taught_class_entry
-        if effective_target_entry is None and norm_mode in {"fix_label", "audit_focused"} and vlm_verdict == "reclassify":
+        if effective_target_entry is None and norm_mode in {"fix_label", "audit_focused", "review", "chat"} and vlm_verdict == "reclassify":
             effective_target_entry = vlm_suggested_entry
 
         if effective_target_entry is not None and int(effective_target_entry["model_index"]) != cur_cls_idx:
@@ -1042,7 +1367,7 @@ def handle_standalone_vlm_chat(
                     "notes": f"[VLM] Reclassified to {t_disp}: {pattern_desc}"[:300],
                 },
             ))
-        elif wants_reject or (norm_mode == "fix_label" and vlm_verdict == "false_positive"):
+        elif wants_reject or (norm_mode in {"fix_label", "audit_focused", "review"} and vlm_verdict == "false_positive"):
             pending_actions.append(stage_vlm_pending_action(
                 db_path,
                 conversation_id=cid,
@@ -1121,6 +1446,8 @@ def handle_standalone_vlm_chat(
         "provider": llm_res.get("provider"),
         "model": llm_res.get("model"),
         "fallback_used": bool(llm_res.get("fallback")),
+        "latency_ms": llm_res.get("latency_ms"),
+        "usage": llm_res.get("usage") or {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
         "pending_actions": pending_actions,
         "tool_results": [],
     }
@@ -1138,7 +1465,7 @@ def compare_vlm_models_on_target(
     sample_limit: int = 4,
     instruction: str = "",
 ) -> dict[str, Any]:
-    """Run an A/B side-by-side benchmark (e.g. Qwen3-VL-8B-Instruct vs Qwen3-VL-32B-Instruct) on real site crops."""
+    """Run an A/B side-by-side benchmark (model-first order to prevent Ollama VRAM thrashing)."""
     import time as _time
 
     providers = configured_vlm_only_providers()
@@ -1154,7 +1481,7 @@ def compare_vlm_models_on_target(
     targets: list[dict[str, Any]] = []
     module_type = "crystalline_silicon"
     if job_id:
-        job = store.get_job(job_id) or store.get_job_summary(job_id)
+        job = _fast_job_meta(store, job_id)
         if job and job.get("run_id"):
             module_type = str(((job.get("request") or {}).get("module_type")) or ((job.get("result") or {}).get("module_type")) or "crystalline_silicon")
             run_id = str(job["run_id"])
@@ -1184,12 +1511,9 @@ def compare_vlm_models_on_target(
         '{"verdict":"accurate"|"reclassify"|"false_positive"|"uncertain","suggested_class":"<canonical_class_name>","bbox_2d":[x1,y1,x2,y2]|null,"confidence":0.0-1.0,"pattern_summary":"<1 sentence>"}. '
         f"Canonical 41 classes: {', '.join(allowed_names)}."
     )
-    comparisons: list[dict[str, Any]] = []
-    totals: dict[str, dict[str, Any]] = {
-        eff_a: {"latency_ms_sum": 0, "calls": 0, "errors": 0, "human_agreements": 0, "human_labeled": 0, "bbox_emitted": 0},
-        eff_b: {"latency_ms_sum": 0, "calls": 0, "errors": 0, "human_agreements": 0, "human_labeled": 0, "bbox_emitted": 0},
-    }
-    agree_count = 0
+
+    # Pre-encode all crops once before invoking models
+    prepared_crops: list[dict[str, Any]] = []
     for row in targets:
         did = str(row.get("id") or "")
         c_idx = int(row.get("model_index", row.get("class_index", 0)))
@@ -1206,43 +1530,75 @@ def compare_vlm_models_on_target(
         human_st = str(row.get("review_status") or "needs_review")
         is_human_fp = bool(row.get("excluded")) or human_st == "rejected"
         is_human_tp = (not is_human_fp) and human_st == "confirmed"
-        per_model: dict[str, Any] = {}
-        for m_tag in (eff_a, eff_b):
+        prepared_crops.append({
+            "did": did, "cur_name": cur_name, "data_uri": data_uri, "u_prompt": u_prompt,
+            "human_st": human_st, "is_human_fp": is_human_fp, "is_human_tp": is_human_tp,
+            "results": {},
+        })
+
+    totals: dict[str, dict[str, Any]] = {
+        eff_a: {"latency_ms_sum": 0, "calls": 0, "errors": 0, "human_agreements": 0, "human_labeled": 0, "bbox_emitted": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+        eff_b: {"latency_ms_sum": 0, "calls": 0, "errors": 0, "human_agreements": 0, "human_labeled": 0, "bbox_emitted": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+    }
+
+    # Model-first outer loop: evaluate ALL crops on Model A, then ALL crops on Model B (at most 1 VRAM swap!)
+    for m_tag in (eff_a, eff_b):
+        for item in prepared_crops:
             t_start = _time.monotonic()
             try:
                 res = chat(
-                    [{"role": "system", "content": sys_prompt}, {"role": "user", "content": [{"type": "text", "text": u_prompt}, {"type": "image_url", "image_url": {"url": data_uri}}]}],
+                    [{"role": "system", "content": sys_prompt}, {"role": "user", "content": [{"type": "text", "text": item["u_prompt"]}, {"type": "image_url", "image_url": {"url": item["data_uri"]}}]}],
                     tools=None, max_tokens=700, temperature=0.1, target="vlm_strict", model_override=m_tag,
                 )
                 lat_ms = int((_time.monotonic() - t_start) * 1000)
                 prose, aj = _parse_optional_vlm_json_block(str(res.get("content") or ""))
                 bb = parse_qwen_bbox_2d(aj.get("bbox_2d"))
                 verdict = str(aj.get("verdict") or "uncertain").strip().casefold()
-                sug_cls = str(aj.get("suggested_class") or cur_name).strip()
+                sug_cls = str(aj.get("suggested_class") or item["cur_name"]).strip()
                 resolved_sug = resolve_mentioned_class(sug_cls, module_type=module_type)
-                canon_sug = str(resolved_sug["name"]) if resolved_sug else (cur_name if verdict == "accurate" else sug_cls)
+                canon_sug = str(resolved_sug["name"]) if resolved_sug else (item["cur_name"] if verdict == "accurate" else sug_cls)
+                u_doc = res.get("usage") if isinstance(res.get("usage"), dict) else {}
+                p_tok = int(u_doc.get("prompt_tokens") or 0)
+                c_tok = int(u_doc.get("completion_tokens") or 0)
+                t_tok = int(u_doc.get("total_tokens") or (p_tok + c_tok))
                 totals[m_tag]["latency_ms_sum"] += lat_ms
                 totals[m_tag]["calls"] += 1
+                totals[m_tag]["prompt_tokens"] += p_tok
+                totals[m_tag]["completion_tokens"] += c_tok
+                totals[m_tag]["total_tokens"] += t_tok
                 if bb is not None:
                     totals[m_tag]["bbox_emitted"] += 1
-                if is_human_fp or is_human_tp:
+                if item["is_human_fp"] or item["is_human_tp"]:
                     totals[m_tag]["human_labeled"] += 1
-                    if (is_human_fp and verdict == "false_positive") or (is_human_tp and verdict in {"accurate", "reclassify"} and canon_sug == cur_name):
+                    if (item["is_human_fp"] and verdict == "false_positive") or (item["is_human_tp"] and verdict in {"accurate", "reclassify"} and canon_sug == item["cur_name"]):
                         totals[m_tag]["human_agreements"] += 1
-                per_model[m_tag] = {
+                item["results"][m_tag] = {
                     "ok": True, "latency_ms": lat_ms, "verdict": verdict, "suggested_class": canon_sug,
                     "confidence": aj.get("confidence"), "bbox_2d": bb,
+                    "usage": {"prompt_tokens": p_tok, "completion_tokens": c_tok, "total_tokens": t_tok},
                     "summary": str(aj.get("pattern_summary") or prose)[:260],
                 }
             except Exception as exc:
                 lat_ms = int((_time.monotonic() - t_start) * 1000)
                 totals[m_tag]["errors"] += 1
-                per_model[m_tag] = {"ok": False, "latency_ms": lat_ms, "error": str(exc)[:240]}
-        ma, mb = per_model.get(eff_a, {}), per_model.get(eff_b, {})
+                item["results"][m_tag] = {"ok": False, "latency_ms": lat_ms, "error": str(exc)[:240]}
+
+    comparisons: list[dict[str, Any]] = []
+    agree_count = 0
+    for item in prepared_crops:
+        ma = item["results"].get(eff_a, {})
+        mb = item["results"].get(eff_b, {})
         models_agree = bool(ma.get("ok") and mb.get("ok") and ma.get("verdict") == mb.get("verdict") and ma.get("suggested_class") == mb.get("suggested_class"))
         if models_agree:
             agree_count += 1
-        comparisons.append({"detection_id": did, "current_class": cur_name, "human_review_status": "rejected_fp" if is_human_fp else human_st, "models_agree": models_agree, "model_a": ma, "model_b": mb})
+        comparisons.append({
+            "detection_id": item["did"],
+            "current_class": item["cur_name"],
+            "human_review_status": "rejected_fp" if item["is_human_fp"] else item["human_st"],
+            "models_agree": models_agree,
+            "model_a": ma,
+            "model_b": mb,
+        })
 
     def _sum_m(tag: str) -> dict[str, Any]:
         t = totals[tag]
@@ -1251,8 +1607,20 @@ def compare_vlm_models_on_target(
         return {
             "model": tag, "completed_crops": int(t["calls"]), "errors": int(t["errors"]),
             "avg_latency_ms": round(t["latency_ms_sum"] / calls) if t["calls"] else None,
+            "prompt_tokens": int(t["prompt_tokens"]),
+            "completion_tokens": int(t["completion_tokens"]),
+            "total_tokens": int(t["total_tokens"]),
+            "avg_tokens_per_crop": round(t["total_tokens"] / calls, 1) if t["calls"] else 0.0,
             "bbox_2d_emission_rate": round(t["bbox_emitted"] / calls, 3) if t["calls"] else 0.0,
             "human_qa_agreement": (f"{t['human_agreements']}/{hl} ({round(100.0 * t['human_agreements'] / hl, 1)}%)" if hl > 0 else "Unreviewed sample"),
         }
 
-    return {"job_id": job_id, "model_a": _sum_m(eff_a), "model_b": _sum_m(eff_b), "crop_count": len(comparisons), "inter_model_agreement_count": agree_count, "comparisons": comparisons}
+    return {
+        "job_id": job_id,
+        "execution_order": "model_first_no_vram_thrash",
+        "model_a": _sum_m(eff_a),
+        "model_b": _sum_m(eff_b),
+        "crop_count": len(comparisons),
+        "inter_model_agreement_count": agree_count,
+        "comparisons": comparisons,
+    }

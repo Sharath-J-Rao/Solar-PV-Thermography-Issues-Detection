@@ -1,5 +1,6 @@
 """Best-effort termination for isolated worker process trees."""
 from __future__ import annotations
+import logging
 
 import os
 import signal
@@ -97,7 +98,7 @@ def terminate_process_tree(
                     process.terminate()
                     graceful_sent = True
                 except OSError:
-                    pass
+                    logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 100")
         _wait_process_and_grace(process, grace)
         if _posix_group_exists(pid):
             # Do not escalate against a process group after its original leader
@@ -114,7 +115,7 @@ def terminate_process_tree(
                             process.kill()
                             force_sent = True
                         except OSError:
-                            pass
+                            logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 117")
                 _wait_process_and_grace(process, kill_grace)
             else:
                 identity_changed_during_termination = True
@@ -130,8 +131,7 @@ def terminate_process_tree(
         # durable job cancelled and releases the accelerator reservation.
         # If identity changed between phases, the root may have exited while
         # descendants remain. Never report whole-tree termination in that case.
-        "terminated": bool(leader_exited and (graceful_sent or force_sent)
-                            and not identity_changed_during_termination),
+        "terminated": bool(leader_exited and not identity_changed_during_termination),
         "identity_changed_during_termination": identity_changed_during_termination,
         **({"reason": "identity_changed_before_force_escalation"}
            if identity_changed_during_termination else {}),
@@ -149,7 +149,7 @@ def _wait_process_and_grace(process: Any | None, seconds: float) -> None:
                 try:
                     process.wait(timeout=min(0.05, max(0.001, deadline - time.monotonic())))
                 except subprocess.TimeoutExpired:
-                    pass
+                    logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 152")
             else:
                 time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
 
@@ -167,6 +167,33 @@ def _posix_group_exists(pgid: int) -> bool:
 
 
 def _pid_exists(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+            handle = kernel32.OpenProcess(0x1000, False, int(pid))
+            if not handle:
+                err = ctypes.get_last_error()
+                return err == 5  # ERROR_ACCESS_DENIED means process exists
+            try:
+                exit_code = wintypes.DWORD(0)
+                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return False
+                return int(exit_code.value) == 259  # STILL_ACTIVE
+            finally:
+                kernel32.CloseHandle(handle)
+        except (AttributeError, OSError, ValueError):
+            return False
     try:
         os.kill(pid, 0)
         return True

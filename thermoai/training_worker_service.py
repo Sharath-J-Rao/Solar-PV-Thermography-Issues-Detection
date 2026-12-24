@@ -189,9 +189,12 @@ class TrainingWorkerService:
                     ),
                 )
         except BaseException as exc:
+            from .training_control import TrainingCancelled
+            cancel_p = Path(self.context.cancel_file).expanduser()
+            cancelled_by_marker = isinstance(exc, TrainingCancelled) or (
+                isinstance(exc, KeyboardInterrupt) and is_regular_nonsymlink_file(cancel_p)
+            )
             try:
-                cancel_p = Path(self.context.cancel_file).expanduser()
-                cancelled_by_marker = isinstance(exc, KeyboardInterrupt) and is_regular_nonsymlink_file(cancel_p)
                 self.store.update_job(
                     self.context.job_id,
                     status="cancelled" if cancelled_by_marker else "failed",
@@ -205,6 +208,9 @@ class TrainingWorkerService:
                 )
             except Exception:
                 traceback.print_exc()
+            if cancelled_by_marker:
+                print("Training worker stopped cleanly after cancellation.", flush=True)
+                return 0
             print(f"TRAINING WORKER FAILED: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
             return 1
         finally:

@@ -24,13 +24,25 @@ class TrainRequest(BaseModel):
     replay_mix_fraction: float = Field(default=0.0, ge=0.0, le=0.30)
     replay_source_dir: str | None = Field(default=None, max_length=4096)
     freeze_bn_stats: bool = False
+    val_period: int | None = Field(default=None, ge=1, le=50)
+    cuda_fast_kernels: bool = False
+    one_cycle_lr: bool = False
+    one_cycle_pct_start: float = Field(default=0.25, ge=0.05, le=0.50)
     sequential_class_finetuning: bool = False
+    sequential_tech_order: str = Field(default="none", pattern="^(none|poly_then_thinfilm|thinfilm_then_poly)$")
+    sequential_stage_epochs: int | None = Field(default=None, ge=1, le=500)
+    sequential_consolidation_epochs: int | None = Field(default=None, ge=0, le=500)
+    sequential_stage_lr0: float | None = Field(default=None, gt=0.0, le=1.0)
+    sequential_consolidation_lr0: float | None = Field(default=None, gt=0.0, le=1.0)
+    sequential_stage_freeze: int | None = Field(default=None, ge=0, le=500)
     se_attention: bool = False
     nwd_loss: bool = False
     thermal_aug: bool = False
+    hotspot_mining: bool = False
     incomplete_label_ignore: bool = False
     incomplete_label_warmup_epochs: int | None = Field(default=None, ge=0, le=200)
     include_reviewed_missed_issues: bool = False
+    include_grayscale_mirrors: bool = False
     variant: str | None = None
     epochs: int | None = Field(default=None, ge=1, le=2000)
     batch: int | None = Field(default=None, ge=1, le=512)

@@ -38,6 +38,8 @@ hiddenimports = [
     "run_training_worker",
     "onnx_provider_parity",
     "deployment_preflight",
+    "install_torch",
+    "tifffile",
     "cryptography",
     "cryptography.fernet",
     "jwt",

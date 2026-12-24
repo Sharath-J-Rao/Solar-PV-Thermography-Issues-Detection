@@ -112,7 +112,6 @@ def test_inference_requires_a_source_and_confirmation(tmp_path):
     assert len(opener.requests) == 1
 
 
-
 def test_pause_and_resume_require_confirmation_and_use_validated_job_ids(tmp_path):
     opener = _Opener([
         {"job_id": "train-1", "status": "pause_requested", "message": "Pause requested."},
@@ -170,8 +169,6 @@ def test_api_response_size_is_bounded(tmp_path):
     service, _ = _service(tmp_path, opener=HugeOpener())
     with pytest.raises(MCPServiceError, match="size limit"):
         service.health()
-
-
 
 
 def test_copilot_chat_uses_conversation_bound_api_actions_and_never_returns_tokens(tmp_path):
@@ -347,6 +344,7 @@ async def test_official_mcp_protocol_lists_and_calls_allowlisted_tools(tmp_path)
         tools = await session.list_tools()
         names = {tool.name for tool in tools.tools}
         assert names == {
+            "solarpv_get_mcp_policy", "solarpv_get_saved_workspace_status",
             "solarpv_health", "solarpv_list_projects", "solarpv_get_project_summary",
             "solarpv_get_accelerator_queue", "solarpv_head_object",
             "solarpv_list_datasets", "solarpv_list_jobs",
@@ -363,6 +361,65 @@ async def test_official_mcp_protocol_lists_and_calls_allowlisted_tools(tmp_path)
             "solarpv_start_make_data", "solarpv_start_batch_make_data",
             "solarpv_train_from_make_data_job", "solarpv_detect_from_training_job",
             "solarpv_compare_ai_experiments",
+            "solarpv_get_active_batch_folder_job", "solarpv_get_batch_folder_job_status",
+            "solarpv_start_batch_folder_detection", "solarpv_cancel_batch_folder_job",
+            "solarpv_bulk_review_detections", "solarpv_get_missed_diagnostics_log",
+            "solarpv_get_vlm_training_status",
+            "solarpv_browse_configured_data_folder",
+            "solarpv_build_vlm_ollama_model",
+            "solarpv_cancel_vlm_training",
+            "solarpv_get_training_and_vlm_data_inventory",
+            "solarpv_get_vlm_learning_insights",
+            "solarpv_install_vlm_lora_deps",
+            "solarpv_prepare_vlm_training",
+            "solarpv_read_data_metadata_file",
+            "solarpv_start_vlm_training",
+            "solarpv_get_gpu_status",
+            "solarpv_inspect_dataset",
+            "solarpv_prepare_vlm_dataset",
+            "solarpv_get_training_status",
+            "solarpv_stop_training",
+            "solarpv_resume_training",
+            "solarpv_test_model",
+            "solarpv_compare_models",
+            "solarpv_export_model",
+            "solarpv_register_model",
+            "solarpv_get_scheduler_status",
+            "solarpv_intervene_scheduler_copilot",
+            "solarpv_add_scheduler_run",
+            "solarpv_start_training_scheduler",
+            "solarpv_stop_training_scheduler",
+            "solarpv_skip_scheduler_run",
+            "solarpv_get_settings",
+            "solarpv_update_settings",
+            "solarpv_get_ui_state",
+            "solarpv_update_ui_state",
+            "solarpv_create_project",
+            "solarpv_list_models",
+            "solarpv_set_active_model",
+            "solarpv_save_scheduler_lists",
+            "solarpv_resume_scheduler_copilot",
+            "solarpv_list_vlm_rag_rules",
+            "solarpv_save_vlm_rag_rule",
+            "solarpv_delete_vlm_rag_rule",
+            "solarpv_list_training_feedback",
+            "solarpv_clear_training_feedback",
+            "solarpv_run_all_tests",
+            "solarpv_get_test_runner_status",
+            "solarpv_api_request",
+            "solarpv_write_data_file",
+            "solarpv_read_source_file",
+            "solarpv_edit_source_file",
+            "solarpv_apply_settings_preset",
+            "solarpv_delete_training_run",
+            "solarpv_delete_data_file",
+            "solarpv_list_source_files",
+            "solarpv_search_source",
+            "solarpv_get_system_logs",
+            "solarpv_get_worker_logs",
+            "solarpv_get_training_log",
+            "solarpv_delete_source_file",
+            "solarpv_reload_workers",
         }
         training_tool = next(tool for tool in tools.tools if tool.name == "solarpv_start_training")
         assert "confirmed" not in training_tool.inputSchema["properties"]

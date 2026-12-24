@@ -1,5 +1,6 @@
 """Persistent registry for background-only images shared by all training runs."""
 from __future__ import annotations
+import logging
 
 import hashlib
 import json
@@ -13,9 +14,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from .training import IMAGE_EXTENSIONS, EXCLUDED_DIRS
+from .training import IMAGE_EXTENSIONS, EXCLUDED_DIRS, validate_negative_scope
 
-NEGATIVE_SOURCE_EXTENSIONS = IMAGE_EXTENSIONS | {".btf"}
+NEGATIVE_SOURCE_EXTENSIONS = IMAGE_EXTENSIONS | {".btf", ".mbtiles"}
 
 NEGATIVE_COUNT_CACHE_TTL = timedelta(minutes=10)
 
@@ -31,25 +32,73 @@ NEGATIVE_CATEGORIES = {
 
 
 def _iter_images(folder: Path):
-    """Yield supported images recursively without entering cache, model or hidden folders."""
-    for current, dirs, files in os.walk(folder, followlinks=False):
-        dirs[:] = [name for name in dirs if name.lower() not in EXCLUDED_DIRS and not name.startswith(".")]
-        current_path = Path(current)
-        for name in files:
-            candidate = current_path / name
-            if candidate.suffix.lower() in IMAGE_EXTENSIONS and not candidate.is_symlink():
-                yield candidate.resolve()
+    """Yield supported images recursively via os.scandir without per-file resolve() syscalls."""
+    root_resolved = Path(folder).expanduser().resolve()
+    stack: list[str] = [str(root_resolved)]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                subdirs: list[str] = []
+                for entry in entries:
+                    try:
+                        name = entry.name
+                        if entry.is_dir(follow_symlinks=False):
+                            if not name.startswith(".") and name.lower() not in EXCLUDED_DIRS:
+                                subdirs.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False):
+                            dot = name.rfind(".")
+                            if dot != -1 and name[dot:].lower() in IMAGE_EXTENSIONS:
+                                yield Path(entry.path)
+                    except OSError:
+                        continue
+                if subdirs:
+                    subdirs.sort(reverse=True)
+                    stack.extend(subdirs)
+        except OSError:
+            continue
 
 
 def _validate_crop_bounds(x: int, y: int, width: int, height: int, image_width: int, image_height: int) -> tuple[int, int, int, int]:
-    """Validate and clip no coordinates: selected crop must be fully inside its source image."""
-    values = (int(x), int(y), int(width), int(height))
-    x, y, width, height = values
+    """Validate crop selection: allows edge overhang (zero-padded automatically during read) if overlapping the source."""
+    x, y, width, height = int(x), int(y), int(width), int(height)
     if width < 16 or height < 16:
         raise ValueError("The selected negative region must be at least 16 × 16 pixels")
-    if x < 0 or y < 0 or x + width > image_width or y + height > image_height:
-        raise ValueError("The selected crop extends outside the source image")
+    ix0, iy0 = max(0, x), max(0, y)
+    ix1, iy1 = min(int(image_width), x + width), min(int(image_height), y + height)
+    if ix1 <= ix0 or iy1 <= iy0:
+        raise ValueError("The selected crop does not overlap the source image")
     return x, y, width, height
+
+
+def _expand_edge_crop_box(
+    xs: list[float], ys: list[float], pad_x: int, pad_y: int, image_width: int, image_height: int, min_side: int = 16
+) -> tuple[int, int, int, int]:
+    """Compute a padded crop box around (xs, ys); if clamping to an edge leaves < min_side, expand with zero-padding."""
+    import math as _m
+    raw_l = int(_m.floor(min(xs) - pad_x))
+    raw_t = int(_m.floor(min(ys) - pad_y))
+    raw_r = int(_m.ceil(max(xs) + pad_x))
+    raw_b = int(_m.ceil(max(ys) + pad_y))
+    left = max(0, raw_l)
+    top = max(0, raw_t)
+    right = min(int(image_width), raw_r)
+    bottom = min(int(image_height), raw_b)
+    if right <= left or bottom <= top:
+        raise ValueError("Detection polygon does not overlap the source image")
+    if right - left < min_side:
+        need = min_side - (right - left)
+        add_l = need // 2
+        add_r = need - add_l
+        left -= add_l
+        right += add_r
+    if bottom - top < min_side:
+        need = min_side - (bottom - top)
+        add_t = need // 2
+        add_b = need - add_t
+        top -= add_t
+        bottom += add_b
+    return left, top, right, bottom
 
 
 def _raster_preview(path: Path, max_side: int = 2400) -> tuple[str, int, int, bool, dict[str, Any] | None]:
@@ -112,7 +161,7 @@ def preview_negative_source(path_value: str) -> dict[str, Any]:
     source = Path(path_value).expanduser().resolve(strict=True)
     if not source.is_file() or source.suffix.lower() not in NEGATIVE_SOURCE_EXTENSIONS:
         raise ValueError(f"Unsupported or missing image: {source}")
-    if source.suffix.lower() in {".tif", ".tiff", ".btf"}:
+    if source.suffix.lower() in {".tif", ".tiff", ".btf", ".mbtiles"}:
         try:
             import math
             data_uri, width, height, is_georeferenced, geo_ref = _raster_preview(source)
@@ -121,7 +170,7 @@ def preview_negative_source(path_value: str) -> dict[str, Any]:
                     "is_orthomosaic": is_georeferenced, "preview_kind": "raster",
                     "geo_ref": geo_ref, "max_zoom": max_zoom, "tile_size": 256}
         except ImportError:
-            pass
+            logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 124")
     try:
         from PIL import Image
     except ImportError as exc:
@@ -163,7 +212,7 @@ def render_negative_raster_tile(path_value: str, z: int, x: int, y: int, *, allo
         source = resolve_within_root(boundary, raw_src, label="Negative-sample raster", must_exist=True)
     else:
         source = raw_src.resolve(strict=True)
-    if not is_regular_nonsymlink_file(source) or source.suffix.lower() not in {".tif", ".tiff", ".btf"}:
+    if not is_regular_nonsymlink_file(source) or source.suffix.lower() not in {".tif", ".tiff", ".btf", ".mbtiles"}:
         raise ValueError(f"Unsupported raster for tiled preview: {source}")
     if not 0 <= z <= 24:
         raise ValueError("Tile zoom is outside the supported range.")
@@ -258,7 +307,7 @@ class NegativeSampleStore:
             try:
                 temporary.unlink(missing_ok=True)
             except OSError:
-                pass
+                logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 261")
 
     def list_sources(self, *, refresh_counts: bool = False) -> list[dict[str, Any]]:
         """Return registered sources using manifest-cached counts for ordinary settings reads.
@@ -278,7 +327,7 @@ class NegativeSampleStore:
                 if cached_at.tzinfo is None:
                     cached_at = cached_at.replace(tzinfo=timezone.utc)
             except (TypeError, ValueError):
-                pass
+                logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 281")
             cached_count = item.get("image_count")
             fresh = (
                 not refresh_counts and isinstance(cached_count, int) and cached_count >= 0
@@ -299,7 +348,16 @@ class NegativeSampleStore:
             self._write(sources)
         return result
 
-    def add_folder(self, folder_value: str, category: str) -> dict[str, Any]:
+    def add_folder(
+        self,
+        folder_value: str,
+        category: str,
+        *,
+        hard_negative: bool = False,
+        negative_weight: float | None = None,
+        negative_class_indices: list[int] | None = None,
+        asset_path: str | None = None,
+    ) -> dict[str, Any]:
         if category not in NEGATIVE_CATEGORIES:
             raise ValueError(f"Unsupported negative-sample category: {category}")
         folder = Path(folder_value).expanduser().resolve()
@@ -311,26 +369,51 @@ class NegativeSampleStore:
         image_count = sum(1 for _ in _iter_images(folder))
         if image_count == 0:
             raise ValueError(f"No supported images were found in: {folder}")
+        clean_cls_indices: list[int] | None = None
+        if negative_class_indices is not None:
+            from .config import load_class_map
+            clean_cls_indices = validate_negative_scope(negative_class_indices, len(load_class_map().model_by_index))
         normalized = str(folder).casefold()
         sources = self._read()
         for item in sources:
             if str(item.get("path", "")).casefold() == normalized:
+                if asset_path:
+                    item["asset_path"] = asset_path
                 item["category"] = category
                 item["id"] = hashlib.sha256((normalized + "|" + category).encode("utf-8")).hexdigest()[:16]
                 item["image_count"] = image_count
                 item["count_scanned_utc"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                if hard_negative:
+                    item["hard_negative"] = True
+                if negative_weight is not None:
+                    item["negative_weight"] = float(negative_weight)
+                if clean_cls_indices is not None:
+                    item["negative_class_indices"] = clean_cls_indices
                 self._write(sources)
                 return {"id": item["id"], "path": str(folder), "category": category,
                         "category_label": NEGATIVE_CATEGORIES[category], "image_count": image_count,
+                        "negative_class_indices": clean_cls_indices,
                         "already_registered": True}
         source_id = hashlib.sha256((normalized + "|" + category).encode("utf-8")).hexdigest()[:16]
         scanned_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        sources.append({"id": source_id, "path": str(folder), "category": category,
-                        "added_utc": scanned_at, "image_count": image_count,
-                        "count_scanned_utc": scanned_at})
+        entry: dict[str, Any] = {
+            "id": source_id, "path": str(folder), "category": category,
+            "added_utc": scanned_at, "image_count": image_count,
+            "count_scanned_utc": scanned_at,
+        }
+        if asset_path:
+            entry["asset_path"] = asset_path
+        if hard_negative:
+            entry["hard_negative"] = True
+        if negative_weight is not None:
+            entry["negative_weight"] = float(negative_weight)
+        if clean_cls_indices is not None:
+            entry["negative_class_indices"] = clean_cls_indices
+        sources.append(entry)
         self._write(sources)
         return {"id": source_id, "path": str(folder), "category": category,
                 "category_label": NEGATIVE_CATEGORIES[category], "image_count": image_count,
+                "negative_class_indices": clean_cls_indices,
                 "already_registered": False}
 
     def clip_region(
@@ -355,7 +438,7 @@ class NegativeSampleStore:
         saved: list[dict[str, Any]] = []
         georeferenced = False
 
-        if source.suffix.lower() in {".tif", ".tiff", ".btf"}:
+        if source.suffix.lower() in {".tif", ".tiff", ".btf", ".mbtiles"}:
             # Raster negatives must use the same global display normalization as
             # positive PNG tiles; raw uint16/float32 TIFFs create a training shortcut.
             from PIL import Image
@@ -421,7 +504,7 @@ class NegativeSampleStore:
             "tiled": len(saved) > 1 or bool(tile_orthomosaic or georeferenced),
             "tile_size": {"width": tile_width, "height": tile_height}, "overlap": float(overlap),
             "georeferenced_source": georeferenced, "saved_images": saved,
-            "source_normalization": "shared_asset_percentile_rgb_uint8" if source.suffix.lower() in {".tif", ".tiff", ".btf"} else "decoded_rgb_png",
+            "source_normalization": "shared_asset_percentile_rgb_uint8" if source.suffix.lower() in {".tif", ".tiff", ".btf", ".mbtiles"} else "decoded_rgb_png",
             "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
         manifest_path = self.path.parent / "clipped_samples.json"
@@ -434,7 +517,7 @@ class NegativeSampleStore:
             os.replace(temporary, manifest_path)
         except (OSError, json.JSONDecodeError, TypeError):
             # The images and registry are authoritative; metadata is supplementary.
-            pass
+            logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 437")
         return {"clip_id": clip_id, "source_image": str(source), "category": category,
                 "saved_count": len(saved), "saved_images": saved, "output_folder": str(output_dir),
                 "registered_source": registration, "tiled": record["tiled"],
@@ -449,24 +532,45 @@ class NegativeSampleStore:
         self._write(retained)
         return True
 
-    def collect_images(self) -> list[dict[str, str]]:
-        """Return a deduplicated list of source image paths and their background category."""
-        output: list[dict[str, str]] = []
+    def collect_images(self) -> list[dict[str, Any]]:
+        """Return a deduplicated list of source image paths and their background category / class-scoped mask."""
+        output: list[dict[str, Any]] = []
         seen: set[str] = set()
+        from .config import load_class_map
+        class_count = len(load_class_map().model_by_index)
         for item in self._read():
             folder = Path(str(item.get("path", ""))).expanduser()
             if not folder.is_dir():
                 raise ValueError(f"Registered negative-sample folder is missing: {folder}")
             category = str(item.get("category", "other"))
             is_hard = bool(item.get("hard_negative")) or ("hard_negatives" in {p.casefold() for p in folder.parts})
+            raw_cls_idx = item.get("negative_class_indices")
+            cls_idx_list = validate_negative_scope(raw_cls_idx, class_count)
+            if "reviewer_verified_fp" in folder.parts and not cls_idx_list:
+                logging.warning("Skipping legacy reviewer crops with no class scope. Re-review these examples in %s", folder)
+                continue
+            meta_path = folder.parent / "class_only_negative_manifest.json"
+            meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
+            allowed = {Path(p).name for p in meta.get("images", [])}
+            if meta and (not cls_idx_list or cls_idx_list != meta.get("negative_class_indices")):
+                raise ValueError(f"Conflicting negative class scope in {meta_path}")
+            neg_w = item.get("negative_weight")
             for image_path in _iter_images(folder):
+                if meta and image_path.name not in allowed:
+                    continue
                 key = str(image_path).casefold()
                 if key in seen:
                     continue
                 seen.add(key)
-                rec_out: dict[str, str] = {"path": str(image_path), "category": category, "source": str(folder)}
+                rec_out: dict[str, Any] = {"path": str(image_path), "category": category, "source": str(folder)}
+                if item.get("asset_path") or meta.get("asset_path"):
+                    rec_out["asset_path"] = item.get("asset_path") or meta["asset_path"]
                 if is_hard:
                     rec_out["hard_negative"] = "1"
+                if cls_idx_list:
+                    rec_out["negative_class_indices"] = cls_idx_list
+                if neg_w is not None:
+                    rec_out["negative_weight"] = float(neg_w)
                 output.append(rec_out)
         return output
 
@@ -521,7 +625,7 @@ def export_excluded_detection_crops(
             source_crs = None
             source_transform = None
             crop_window_px = None
-            if asset.suffix.lower() in {".tif", ".tiff", ".btf"}:
+            if asset.suffix.lower() in {".tif", ".tiff", ".btf", ".mbtiles"}:
                 from PIL import Image
                 if coordinate_space not in {"georeferenced", "image_pixels"}:
                     raise ValueError("Unsupported coordinate space; refusing to guess crop coordinates")
@@ -534,18 +638,13 @@ def export_excluded_detection_crops(
                     info = inspect_asset(asset, calculate_hash=False)
                     source_crs = info.crs
                     source_transform = list(info.transform) if info.transform else None
-                    left = max(0, int(math.floor(min(px) - pad_x)))
-                    top = max(0, int(math.floor(min(py) - pad_y)))
-                    right = min(info.width, int(math.ceil(max(px) + pad_x)))
-                    bottom = min(info.height, int(math.ceil(max(py) + pad_y)))
-                    if right - left < 16 or bottom - top < 16:
-                        raise ValueError("Detection crop is smaller than 16 pixels")
+                    left, top, right, bottom = _expand_edge_crop_box(px, py, pad_x, pad_y, info.width, info.height, min_side=16)
                     crop_window_px = [left, top, right - left, bottom - top]
                     with _open_asset_window_reader(asset, info) as (read_window, value_range):
                         data, valid = read_window(left, top, right - left, bottom - top)
                     rgb = _to_rgb_uint8(data, valid, value_range=value_range, channel_first=True)
                 except Exception as raster_exc:
-                    if "smaller than 16 pixels" in str(raster_exc):
+                    if "does not overlap" in str(raster_exc):
                         raise
                     import numpy as np
                     import tifffile
@@ -554,14 +653,18 @@ def export_excluded_detection_crops(
                     if arr_t.ndim == 3 and arr_t.shape[0] in (1, 3, 4) and arr_t.shape[2] not in (1, 3, 4):
                         arr_t = np.moveaxis(arr_t, 0, 2)
                     th, tw = int(arr_t.shape[0]), int(arr_t.shape[1])
-                    left = max(0, int(math.floor(min(px) - pad_x)))
-                    top = max(0, int(math.floor(min(py) - pad_y)))
-                    right = min(tw, int(math.ceil(max(px) + pad_x)))
-                    bottom = min(th, int(math.ceil(max(py) + pad_y)))
-                    if right - left < 16 or bottom - top < 16:
-                        raise ValueError("Detection crop is smaller than 16 pixels") from raster_exc
+                    left, top, right, bottom = _expand_edge_crop_box(px, py, pad_x, pad_y, tw, th, min_side=16)
                     crop_window_px = [left, top, right - left, bottom - top]
-                    sub_t = arr_t[top:bottom, left:right]
+                    cw, ch = right - left, bottom - top
+                    ix0, iy0 = max(0, left), max(0, top)
+                    ix1, iy1 = min(tw, right), min(th, bottom)
+                    if ix0 == left and iy0 == top and ix1 == right and iy1 == bottom:
+                        sub_t = arr_t[top:bottom, left:right]
+                    else:
+                        out_shape = (ch, cw) if arr_t.ndim == 2 else (ch, cw, arr_t.shape[2])
+                        sub_t = np.zeros(out_shape, dtype=arr_t.dtype)
+                        dx, dy = ix0 - left, iy0 - top
+                        sub_t[dy:dy + (iy1 - iy0), dx:dx + (ix1 - ix0)] = arr_t[iy0:iy1, ix0:ix1]
                     if sub_t.ndim == 2:
                         g8 = sub_t if sub_t.dtype == np.uint8 else _scale_channel(sub_t)
                         rgb = np.repeat(g8[:, :, None], 3, axis=2)
@@ -580,12 +683,7 @@ def export_excluded_detection_crops(
                 with Image.open(asset) as image:
                     pad_x = max(8, int((max(xs) - min(xs)) * padding_fraction))
                     pad_y = max(8, int((max(ys) - min(ys)) * padding_fraction))
-                    left = max(0, int(math.floor(min(xs) - pad_x)))
-                    top = max(0, int(math.floor(min(ys) - pad_y)))
-                    right = min(image.width, int(math.ceil(max(xs) + pad_x)))
-                    bottom = min(image.height, int(math.ceil(max(ys) + pad_y)))
-                    if right - left < 16 or bottom - top < 16:
-                        raise ValueError("Detection crop is smaller than 16 pixels")
+                    left, top, right, bottom = _expand_edge_crop_box(xs, ys, pad_x, pad_y, image.width, image.height, min_side=16)
                     crop_window_px = [left, top, right - left, bottom - top]
                     crop = image.crop((left, top, right, bottom))
                     if crop.mode == "RGBA":
@@ -598,7 +696,7 @@ def export_excluded_detection_crops(
                 "review_status": record.get("review_status"), "notes": record.get("notes", ""),
                 "coordinate_space": coordinate_space, "crop_window_px": crop_window_px,
                 "source_crs": source_crs, "source_transform": source_transform,
-                "normalization": "shared_asset_percentile_rgb_uint8" if source_crs is not None or asset.suffix.lower() in {".tif", ".tiff", ".btf"} else "decoded_rgb_png",
+                "normalization": "shared_asset_percentile_rgb_uint8" if source_crs is not None or asset.suffix.lower() in {".tif", ".tiff", ".btf", ".mbtiles"} else "decoded_rgb_png",
             })
         except Exception as exc:
             skipped.append({"detection_id": detection_id, "reason": f"{type(exc).__name__}: {exc}"})
@@ -661,6 +759,15 @@ def sync_reviewer_hard_negative_crop(
     folder_slug = module_type_folder_name(eff_tech)
 
     pool_dir = Path(app_home) / "negative_samples" / "hard_negatives" / folder_slug / "reviewer_verified_fp"
+    from .config import load_class_map
+    idx = rec.get("model_index", rec.get("class_index"))
+    if type(idx) is not int or idx not in load_class_map().model_by_index:
+        return False
+    if not rec.get("asset_path"):
+        return False
+    source_path = str(Path(str(rec["asset_path"])).resolve())
+    source_key = hashlib.sha256(source_path.casefold().encode("utf-8")).hexdigest()[:16]
+    pool_dir = pool_dir / f"c{idx}_{source_key}"
     images_dir = pool_dir / "images"
     images_dir.mkdir(parents=True, exist_ok=True)
 
@@ -681,7 +788,8 @@ def sync_reviewer_hard_negative_crop(
             shutil.rmtree(tmp_stage, ignore_errors=True)
 
     neg_store = NegativeSampleStore(Path(app_home) / "negative_samples" / "negative_samples.json")
-    neg_store.add_folder(str(images_dir), "normal_pv")
+    neg_store.add_folder(str(images_dir), "normal_pv", hard_negative=True, negative_weight=2.0,
+                         negative_class_indices=[idx], asset_path=source_path)
     return True
 
 
@@ -896,4 +1004,184 @@ def import_negative_samples_from_geojson(
         "output_folder": str(out_dir),
         "registered_source": reg,
         "sources": neg_store.list_sources(refresh_counts=True),
+    }
+
+
+def export_class_only_negative_tiles(
+    *,
+    store: Any,
+    app_home: str | Path,
+    job_id: str,
+    class_indices: list[int],
+    asset_path: str | Path | None = None,
+    max_tiles: int = 32,
+    negative_weight: float = 2.0,
+    retire_from_review: bool = True,
+    tile_size: int = 1024,
+) -> dict[str, Any]:
+    """Export 1024x1024 tiles where selected false classes fired into a class-scoped 2.0x negative pool.
+
+    Only the selected `class_indices` are activated as absent (with `negative_weight` BCE penalty) in
+    `supervision_manifest.json`; all other defect classes inside the same tiles are masked as unknown
+    so genuine defects (e.g. Hotspots, Module Hot, String Hot) are never penalized.
+    """
+    import re
+    from .annotation import _render_tile_png_with_reader
+    from .config import load_class_map
+    from .ingest import inspect_asset
+    from .inference import _open_asset_window_reader
+    from .tiling import make_tile_windows
+
+    cmap = load_class_map()
+    valid_indices = sorted({
+        int(c) for c in (class_indices or [])
+        if not isinstance(c, bool) and int(c) in cmap.model_by_index
+    })
+    if not valid_indices:
+        raise ValueError("Select at least one valid class index to send as class-only 2.0x negative feedback.")
+
+    job = store.get_job_summary(job_id)
+    if job is None or job.get("kind") != "inference" or not job.get("run_id"):
+        raise ValueError("Class-only 2.0x negative feedback requires an inference job.")
+    run_id = str(job["run_id"])
+    req_doc = job.get("request") if isinstance(job.get("request"), dict) else {}
+    res_doc = job.get("result") if isinstance(job.get("result"), dict) else {}
+
+    resolved_asset_str = str(asset_path or "").strip()
+    if not resolved_asset_str:
+        assets_list = res_doc.get("assets") or []
+        if assets_list and isinstance(assets_list[0], dict):
+            resolved_asset_str = str(assets_list[0].get("asset_path") or assets_list[0].get("path") or "").strip()
+    if not resolved_asset_str:
+        resolved_asset_str = str(req_doc.get("asset_path") or "").strip()
+    if not resolved_asset_str:
+        raise ValueError("Could not resolve source orthomosaic/image path for this run.")
+
+    source = Path(resolved_asset_str).expanduser().resolve(strict=True)
+    info = inspect_asset(str(source), calculate_hash=False)
+    W, H = int(info.width), int(info.height)
+
+    valid_set = set(valid_indices)
+    norm_src_cf = str(source).replace("\\", "/").casefold()
+    raw_run_rows = store.list_detections(
+        run_id, limit=-1, include_retired=False, include_excluded=True
+    )
+    all_rows = [
+        r for r in raw_run_rows
+        if not r.get("asset_path")
+        or str(Path(str(r["asset_path"])).expanduser().resolve(strict=False)).replace("\\", "/").casefold() == norm_src_cf
+    ]
+    matching_rows: list[dict[str, Any]] = []
+    matching_ids: list[str] = []
+    for row in all_rows:
+        c_idx = int(row.get("model_index", row.get("class_index", -1)))
+        if c_idx in valid_set:
+            if row.get("review_status") in {"approved", "confirmed"} or row.get("manual"):
+                raise ValueError("Selected class has confirmed or manual detections. Reject individual false boxes instead.")
+            matching_rows.append(row)
+            rid = str(row.get("id") or "").strip()
+            if rid:
+                matching_ids.append(rid)
+
+    if not matching_rows:
+        raise ValueError("No active detections on this run match the selected false classes.")
+
+    tw = min(int(tile_size), max(64, W))
+    th = min(int(tile_size), max(64, H))
+    windows = make_tile_windows(W, H, overlap_fraction=0.10, tile_width=tw, tile_height=th)
+
+    tile_hits: dict[int, int] = {}
+    for row in matching_rows:
+        pts = ((row.get("geometry") or {}).get("polygon") if isinstance(row.get("geometry"), dict) else None) or row.get("polygon") or []
+        if not isinstance(pts, list) or len(pts) < 3:
+            continue
+        try:
+            cx = sum(float(p[0]) for p in pts) / len(pts)
+            cy = sum(float(p[1]) for p in pts) / len(pts)
+        except (TypeError, ValueError, IndexError):
+            continue
+        for w_idx, win in enumerate(windows):
+            if win.x_off <= cx <= (win.x_off + win.width) and win.y_off <= cy <= (win.y_off + win.height):
+                tile_hits[w_idx] = tile_hits.get(w_idx, 0) + 1
+                break
+
+    cap_tiles = max(1, min(128, int(max_tiles or 32)))
+    ranked_tile_indices = [idx for idx, _ in sorted(tile_hits.items(), key=lambda kv: (-kv[1], kv[0]))[:cap_tiles]]
+    if not ranked_tile_indices:
+        raise ValueError("No selected false detections could be located on this image.")
+
+    cls_sig = "_".join(str(c) for c in valid_indices)
+    cls_hash = hashlib.sha256(f"{source.resolve()}|{cls_sig}".encode("utf-8")).hexdigest()[:10]
+    safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", source.stem)[:24] or "site"
+    home = Path(app_home).expanduser().resolve()
+    out_parent = home / "negative_samples" / "class_only_2x" / f"{safe_stem}_{cls_hash}"
+    out_images = out_parent / "images"
+    out_images.mkdir(parents=True, exist_ok=True)
+
+    exported_files: list[str] = []
+    with _open_asset_window_reader(source, info) as (read_window, value_range):
+        for rank_i, w_idx in enumerate(ranked_tile_indices):
+            win = windows[w_idx]
+            png_bytes = _render_tile_png_with_reader(info, win, read_window, value_range)
+            if not png_bytes:
+                continue
+            out_png = out_images / f"clsneg2x_{rank_i:03d}_{win.tile_id}.png"
+            out_png.write_bytes(png_bytes)
+            exported_files.append(str(out_png.resolve()))
+
+    if not exported_files:
+        raise ValueError("Could not render any valid tiles for the selected false classes.")
+
+    class_names = [
+        str(cmap.model_by_index[c].get("display_name") or cmap.model_by_index[c].get("name"))
+        for c in valid_indices
+    ]
+    eff_weight = max(1.0, min(10.0, float(negative_weight or 2.0)))
+    manifest_doc = {
+        "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "purpose": "class_only_2x_negative_feedback",
+        "job_id": str(job_id),
+        "run_id": run_id,
+        "asset_path": str(source),
+        "negative_class_indices": valid_indices,
+        "negative_class_names": class_names,
+        "negative_weight": eff_weight,
+        "tile_count": len(exported_files),
+        "false_box_count": len(matching_rows),
+        "images": exported_files,
+    }
+    (out_parent / "class_only_negative_manifest.json").write_text(
+        json.dumps(manifest_doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+
+    neg_store = NegativeSampleStore(home / "negative_samples" / "negative_samples.json")
+    reg_info = neg_store.add_folder(
+        str(out_images),
+        "other",
+        hard_negative=True,
+        negative_weight=eff_weight,
+        negative_class_indices=valid_indices,
+    )
+
+    retired_count = 0
+    if retire_from_review and matching_ids:
+        if hasattr(store, "retire_detections_bulk"):
+            retired_count = int(store.retire_detections_bulk(job_id, matching_ids))
+        else:
+            for mid in matching_ids:
+                store.retire_detection(job_id, mid)
+                retired_count += 1
+
+    return {
+        "status": "exported",
+        "job_id": str(job_id),
+        "run_id": run_id,
+        "class_indices": valid_indices,
+        "class_names": class_names,
+        "negative_weight": eff_weight,
+        "tiles_exported": len(exported_files),
+        "false_box_count": len(matching_rows),
+        "retired_count": retired_count,
+        "folder": str(out_images),
+        "source_id": reg_info.get("id"),
     }

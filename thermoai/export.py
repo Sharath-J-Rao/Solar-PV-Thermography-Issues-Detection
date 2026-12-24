@@ -47,6 +47,14 @@ class ExportResult:
     payload: dict[str, Any]
 
 
+def _safe_csv_cell(value: Any) -> Any:
+    """Neutralize spreadsheet formula/DDE execution on untrusted string fields while keeping typed numbers intact."""
+    if not isinstance(value, str):
+        return value
+    if value.startswith(("\t", "\r", "\n", "=", "+", "-", "@", "|")) or value.lstrip(" \t\r\n").startswith(("=", "+", "-", "@", "|")):
+        return "'" + value
+    return value
+
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     from .filesystem import is_link_or_reparse_point
 
@@ -104,13 +112,16 @@ def build_inference_kml(
     *,
     class_map: ClassMap | None = None,
     metadata: dict[str, Any] | None = None,
-    document_name: str = "SolarPV Reviewed Detections",
+    document_name: str = "HelioRise Reviewed Detections",
 ) -> str:
     """Build an OGC KML 2.2 document in WGS84 (`EPSG:4326`) from georeferenced orthomosaic detections."""
-    import xml.etree.ElementTree as _ET
-
     cmap = class_map or load_class_map(DEFAULT_CLASSES_PATH)
     geojson_fc = build_inference_geojson(assets, class_map=cmap, metadata=metadata)
+    return _kml_from_geojson(geojson_fc, document_name, cmap)
+
+
+def _kml_from_geojson(geojson_fc: dict[str, Any], document_name: str, cmap: ClassMap) -> str:
+    import xml.etree.ElementTree as _ET
     features = list(geojson_fc.get("features") or [])
     meta = dict(geojson_fc.get("metadata") or {})
 
@@ -118,9 +129,9 @@ def build_inference_kml(
     _ET.register_namespace("", kml_ns)
     root = _ET.Element(f"{{{kml_ns}}}kml")
     doc = _ET.SubElement(root, f"{{{kml_ns}}}Document")
-    _ET.SubElement(doc, f"{{{kml_ns}}}name").text = str(document_name or "SolarPV Reviewed Detections")
+    _ET.SubElement(doc, f"{{{kml_ns}}}name").text = str(document_name or "HelioRise Reviewed Detections")
     _ET.SubElement(doc, f"{{{kml_ns}}}description").text = (
-        f"SolarPV WGS84 KML export (profile={meta.get('profile')}, "
+        f"HelioRise WGS84 KML export (profile={meta.get('profile')}, "
         f"orthomosaic_crs={meta.get('orthomosaic_crs')}, features={len(features)})."
     )
 
@@ -140,7 +151,7 @@ def build_inference_kml(
     ext_keys = (
         "detection_id", "class_id", "class_name", "class_display_name", "model_index",
         "confidence", "review_status", "t_max_c", "t_min_c", "t_mean_c", "t_ref_c",
-        "delta_t_c", "measurement_state", "area_m2", "area_crs", "module_id",
+        "delta_t_c", "measurement_state", "area_m2", "area_crs", "geometry_source_crs", "module_id",
         "source_image", "detection_source", "missed_reason_code", "missed_reason",
     )
     for feat in features:
@@ -183,6 +194,12 @@ def build_inference_kml(
         lr = _ET.SubElement(ob, f"{{{kml_ns}}}LinearRing")
         coord_tokens = [f"{float(pt[0]):.8f},{float(pt[1]):.8f},0" for pt in outer_ring if len(pt) >= 2]
         _ET.SubElement(lr, f"{{{kml_ns}}}coordinates").text = " ".join(coord_tokens)
+        for inner_ring in rings[1:]:
+            if isinstance(inner_ring, (list, tuple)) and len(inner_ring) >= 4:
+                ib = _ET.SubElement(poly_el, f"{{{kml_ns}}}innerBoundaryIs")
+                ilr = _ET.SubElement(ib, f"{{{kml_ns}}}LinearRing")
+                inner_tokens = [f"{float(pt[0]):.8f},{float(pt[1]):.8f},0" for pt in inner_ring if len(pt) >= 2]
+                _ET.SubElement(ilr, f"{{{kml_ns}}}coordinates").text = " ".join(inner_tokens)
 
     xml_bytes = _ET.tostring(root, encoding="utf-8", xml_declaration=True)
     return xml_bytes.decode("utf-8") + "\n"
@@ -243,17 +260,29 @@ def build_inference_geojson(
                         for x, y in pixel_points
                     ]
                 map_points = [(a * x + b * y + c, d * x + e * y + f) for x, y in pixel_points]
-                lon_lat = [transformer.transform(x, y) for x, y in map_points]
+                lon_lat = [transformer.transform(x, y, errcheck=True) for x, y in map_points]
                 if not all(math.isfinite(v) for point in lon_lat for v in point):
                     raise ExportError("CRS conversion produced non-finite longitude/latitude coordinates.")
                 if any(not (-180.0 <= lon <= 180.0 and -90.0 <= lat <= 90.0) for lon, lat in lon_lat):
                     raise ExportError("CRS conversion produced coordinates outside valid WGS84 bounds.")
-                polygon = Polygon(lon_lat)
+                hole_map_rings: list[list[tuple[float, float]]] = []
+                hole_lon_lats: list[list[tuple[float, float]]] = []
+                for raw_hole in (detection.get("interior_rings") or detection.get("holes") or []):
+                    if isinstance(raw_hole, (list, tuple)) and len(raw_hole) >= 3:
+                        h_px = [(float(hp[0]), float(hp[1])) for hp in raw_hole]
+                        if width > 0 and height > 0:
+                            h_px = [(min(float(width), max(0.0, hx)), min(float(height), max(0.0, hy))) for hx, hy in h_px]
+                        h_map = [(a * hx + b * hy + c, d * hx + e * hy + f) for hx, hy in h_px]
+                        hole_map_rings.append(h_map)
+                        hole_lon_lats.append([transformer.transform(hx, hy, errcheck=True) for hx, hy in h_map])
+                polygon = Polygon(lon_lat, holes=hole_lon_lats) if hole_lon_lats else Polygon(lon_lat)
                 if polygon.is_empty or not polygon.is_valid or polygon.area <= 0:
                     raise ExportError("Detection polygon is invalid after geographic conversion.")
-                # RFC 7946 right-hand rule: exterior rings counter-clockwise.
+                # RFC 7946 right-hand rule: exterior rings counter-clockwise, interior rings clockwise.
                 polygon = orient(polygon, sign=1.0)
-                ring = [[float(x), float(y)] for x, y in polygon.exterior.coords]
+                geojson_rings = [[[float(x), float(y)] for x, y in polygon.exterior.coords]]
+                for int_ring in polygon.interiors:
+                    geojson_rings.append([[float(x), float(y)] for x, y in int_ring.coords])
                 detection_id = str(detection.get("id") or f"det-{len(features) + 1:06d}")
                 review_status = str(detection.get("review_status", "needs_review"))
                 valid_m_states = {"radiometric_calibrated", "palette_calibrated", "relative_only", "raw_dn", "mechanical_zero", "unavailable"}
@@ -269,7 +298,7 @@ def build_inference_geojson(
                 area_m2 = None
                 area_crs = None
                 try:
-                    area_m2 = polygon_area_m2(map_points, source_crs.to_string())
+                    area_m2 = polygon_area_m2(map_points, source_crs.to_string(), holes=hole_map_rings or None)
                     area_crs = source_crs.to_string()
                 except Exception:
                     # Geometry remains exportable when area is undefined for its CRS.
@@ -340,6 +369,7 @@ def build_inference_geojson(
                         for m in (detection.get("raw_image_markers") or [])[:2]
                         if isinstance(m, dict)
                     ],
+                    "issue_crop_image": detection.get("issue_crop_image"),
                     "issue_marked_images": list(detection.get("issue_marked_images") or []),
                     "issue_marked_image_1": (
                         (detection.get("issue_marked_images") or [None])[0]
@@ -355,6 +385,7 @@ def build_inference_geojson(
                     "irradiance_w_m2": None,
                     "area_m2": area_m2,
                     "area_crs": area_crs,
+                    "geometry_source_crs": source_crs.to_string(),
                     "source_type": str(asset.get("source_type") or "orthomosaic"),
                     "source_frame": str(detection.get("source_image") or source_name),
                 }
@@ -391,7 +422,7 @@ def build_inference_geojson(
                 features.append({
                     "type": "Feature",
                     "id": detection_id,
-                    "geometry": {"type": "Polygon", "coordinates": [ring]},
+                    "geometry": {"type": "Polygon", "coordinates": geojson_rings},
                     "properties": properties,
                 })
             except ExportError:
@@ -400,12 +431,14 @@ def build_inference_geojson(
                 raise ExportError(f"Could not export detection {detection.get('id', '[unknown]')}: {exc}") from exc
 
     ortho_crs_list = sorted({
-        str(a.get("crs") or "").strip()
+        CRS.from_user_input(a.get("crs") or a.get("crs_wkt")).to_string()
         for a in assets
-        if isinstance(a, dict) and str(a.get("crs") or "").strip()
+        if isinstance(a, dict) and (str(a.get("crs") or "").strip() or str(a.get("crs_wkt") or "").strip())
     })
+    from . import __version__ as _export_app_version
     metadata_payload = {
         "schema_version": "1.0.0",
+        "app_version": _export_app_version,
         "geojson_crs": "EPSG:4326",
         "orthomosaic_crs": ortho_crs_list[0] if len(ortho_crs_list) == 1 else (ortho_crs_list or None),
         "run_id": "",
@@ -704,6 +737,17 @@ def _read_tiff_metadata_with_tifffile(path: Path) -> dict[str, Any]:
 
 def _read_embedded_image_metadata(path: Path) -> dict[str, Any]:
     """Read camera metadata, with a GDAL fallback for unsupported TIFF containers."""
+    if path.suffix.lower() == ".mbtiles":
+        try:
+            import rasterio
+            with rasterio.open(path) as dataset:
+                domains = {"default": dataset.tags()}
+                for namespace in dataset.tag_namespaces():
+                    domains[namespace] = dataset.tags(ns=namespace)
+            return {"exif": {}, "xmp": {}, "gdal": domains, "container_info": {"driver": "MBTiles", "metadata_reader": "rasterio"}}
+        except Exception:
+            logging.getLogger(__name__).debug("MBTiles rasterio metadata read skipped", exc_info=True)
+            return {"exif": {}, "xmp": {}, "gdal": {}, "container_info": {"driver": "MBTiles"}}
     if path.suffix.lower() in {".tif", ".tiff", ".btf", ".bigtiff"}:
         is_bigtiff_container = path.suffix.lower() in {".btf", ".bigtiff"}
         try:
@@ -843,6 +887,116 @@ def _read_pillow_metadata(path: Path) -> dict[str, Any]:
         }
 
 
+def _fit_exif_for_jpeg_segment(
+    exif_bytes: bytes,
+    *,
+    max_payload: int = 65_533,
+) -> tuple[bytes, bool, set[int]]:
+    """Ensure an EXIF APP1 payload fits inside the 65,533-byte JPEG metadata segment limit.
+
+    Normal EXIF payloads are returned byte-for-byte unchanged. Oversized camera EXIF blocks
+    (common on DJI/FLIR R-JPEGs with huge MakerNote/thumbnail blobs) are compacted while
+    strictly preserving GPS IFD (34853) and standard camera tags.
+    Returns (app1_payload_with_exif_header, was_trimmed, dropped_tag_ids).
+    """
+    if not exif_bytes:
+        return b"", False, set()
+    raw_payload = exif_bytes if exif_bytes.startswith(b"Exif\x00\x00") else b"Exif\x00\x00" + exif_bytes
+    if len(raw_payload) <= max_payload:
+        return raw_payload, False, set()
+
+    from PIL import Image
+
+    src_exif = Image.Exif()
+    try:
+        src_exif.load(raw_payload)
+    except Exception:
+        # Unparseable oversized EXIF blob: omit cleanly rather than crashing export.
+        logging.getLogger(__name__).warning("Oversized unparseable EXIF (%d bytes) omitted for JPEG segment compliance.", len(raw_payload))
+        return b"", True, set()
+
+    def _build_subset(*, drop_tags: set[int], max_blob_bytes: int | None, essential_only: bool) -> tuple[bytes, set[int]]:
+        essential_main = {270, 271, 272, 274, 282, 283, 296, 305, 306, 315}
+        essential_exif = {33434, 33437, 34855, 36864, 36867, 36868, 37377, 37378, 37386, 40961, 40962, 40963, 41989, 42035, 42036}
+        out = Image.Exif()
+        dropped: set[int] = set()
+
+        def _val_size(val: Any) -> int:
+            if isinstance(val, (bytes, bytearray)):
+                return len(val)
+            if isinstance(val, str):
+                return len(val.encode("utf-8", errors="replace"))
+            return 0
+
+        for tag_id, val in src_exif.items():
+            tid = int(tag_id)
+            if tid in {34665, 34853, 40965}:
+                continue
+            if tid in drop_tags or (essential_only and tid not in essential_main) or (max_blob_bytes is not None and _val_size(val) > max_blob_bytes):
+                dropped.add(tid)
+                continue
+            out[tid] = val
+
+        # Preserve InteropIFD (40965) properly nested inside ExifIFD (34665), NOT at root IFD0!
+        cleaned_interop: dict[int, Any] = {}
+        try:
+            raw_interop = dict(src_exif.get_ifd(40965) or {})
+        except Exception:
+            raw_interop = {}
+        for i_tid, i_val in raw_interop.items():
+            itid = int(i_tid)
+            if itid in drop_tags or (max_blob_bytes is not None and _val_size(i_val) > max_blob_bytes):
+                dropped.add(itid)
+                continue
+            cleaned_interop[itid] = i_val
+
+        for sub_ifd_id in (34665, 34853):
+            try:
+                sub = dict(src_exif.get_ifd(sub_ifd_id) or {})
+            except Exception:
+                sub = {}
+            if not sub and not (sub_ifd_id == 34665 and cleaned_interop):
+                continue
+            cleaned_sub: dict[int, Any] = {}
+            for s_tid, s_val in sub.items():
+                stid = int(s_tid)
+                if sub_ifd_id == 34853:
+                    # NEVER drop GPS IFD tags!
+                    cleaned_sub[stid] = s_val
+                    continue
+                if stid == 40965 and sub_ifd_id == 34665:
+                    continue
+                if stid in drop_tags or (essential_only and sub_ifd_id == 34665 and stid not in essential_exif) or (max_blob_bytes is not None and _val_size(s_val) > max_blob_bytes):
+                    dropped.add(stid)
+                    continue
+                cleaned_sub[stid] = s_val
+            if sub_ifd_id == 34665 and cleaned_interop:
+                cleaned_sub[40965] = cleaned_interop
+            if cleaned_sub:
+                out[sub_ifd_id] = cleaned_sub
+
+        raw_out = out.tobytes()
+        payload_out = raw_out if raw_out.startswith(b"Exif\x00\x00") else b"Exif\x00\x00" + raw_out
+        return payload_out, dropped
+
+    # Stage 1: Re-serialize without IFD1 thumbnail (frequently >30 KiB on DJI/FLIR cameras)
+    cand1, drop1 = _build_subset(drop_tags=set(), max_blob_bytes=None, essential_only=False)
+    if len(cand1) <= max_payload:
+        return cand1, True, drop1
+
+    # Stage 2: Drop bulky vendor MakerNote (37500), UserComment (37510), PrintIM (50341), and >4 KiB non-GPS blobs
+    cand2, drop2 = _build_subset(drop_tags={37500, 37510, 50341, 700, 34377, 37724}, max_blob_bytes=4096, essential_only=False)
+    if len(cand2) <= max_payload:
+        return cand2, True, drop2
+
+    # Stage 3: Preserve 100% of GPS IFD + core camera identity/exposure tags
+    cand3, drop3 = _build_subset(drop_tags={37500, 37510, 50341, 700, 34377, 37724}, max_blob_bytes=1024, essential_only=True)
+    if len(cand3) <= max_payload:
+        return cand3, True, drop3
+
+    return b"", True, drop3
+
+
 def _review_overlay_color(status: str) -> tuple[int, int, int]:
     """Return high-contrast outline colors reflecting the current review decision."""
     return {
@@ -862,50 +1016,144 @@ def render_single_issue_marked_jpeg(
     *,
     output_path: Path | None = None,
     rgb_cache: dict[str, tuple[Any, bytes | None]] | None = None,
+    crop_to_strip: bool | None = None,
+    strip_size: int = 512,
+    preopened_reader: tuple[Any, Any, Any] | None = None,
 ) -> bytes:
-    """Render ONLY a crisp, compact GPS bullseye location pin marker (no bounding box) on an untouched raw frame."""
+    """Render a crisp GPS bullseye location pin marker on either a bounded 512x512 strip or full raw frame."""
     from io import BytesIO
     import math
+    import numpy as np
     from PIL import Image, ImageDraw
-    from .ingest import inspect_asset
+    from .ingest import IngestError, inspect_asset
     from .inference import _open_asset_window_reader, _to_rgb_uint8
+
+    # HR-60-EXPORT-WIN: Default crop_to_strip=True for centered 512x512 defect strips while allowing
+    # crop_to_strip=False on Option 2/3 raw thermal frames (preserving full camera FOV & EXIF).
+    do_strip = True if crop_to_strip is None else bool(crop_to_strip)
+    crop_size = 512
+    if strip_size and int(strip_size) != 512:
+        crop_size = max(64, int(strip_size))
+    half_c = crop_size // 2
+
+    def _resolve_anchor(img_w: int, img_h: int) -> tuple[float, float]:
+        mk = detection.get("marker_px")
+        poly = detection.get("polygon_px") or detection.get("polygon") or []
+        pts = [(float(p[0]), float(p[1])) for p in poly if isinstance(p, (list, tuple)) and len(p) >= 2]
+        if isinstance(mk, (list, tuple)) and len(mk) >= 2 and all(math.isfinite(float(v)) for v in mk[:2]):
+            ax, ay = float(mk[0]), float(mk[1])
+        elif len(pts) >= 3:
+            ax = sum(p[0] for p in pts) / len(pts)
+            ay = sum(p[1] for p in pts) / len(pts)
+        else:
+            ax, ay = img_w * 0.5, img_h * 0.5
+        ax = max(2.0, min(float(max(2, img_w - 2)), ax))
+        ay = max(2.0, min(float(max(2, img_h - 2)), ay))
+        return ax, ay
+
+    def _pil_from_any_tiff(p: Path) -> Any:
+        with Image.open(p) as t_src:
+            if t_src.mode in {"I", "F"} or t_src.mode.startswith("I;16"):
+                f_arr = np.asarray(t_src, dtype=np.float32)
+                finite = f_arr[np.isfinite(f_arr)]
+                if finite.size > 0:
+                    lo, hi = float(np.percentile(finite, 2.0)), float(np.percentile(finite, 98.0))
+                    scaled = np.clip((f_arr - lo) / max(1e-5, hi - lo) * 255.0, 0.0, 255.0).astype(np.uint8)
+                else:
+                    scaled = np.zeros(f_arr.shape, dtype=np.uint8)
+                return Image.fromarray(scaled, mode="L").convert("RGB")
+            return t_src.convert("RGB")
 
     cache_key = str(source_path.resolve())
     exif_bytes: bytes | None = None
-    if rgb_cache is not None and cache_key in rgb_cache:
-        base_img, exif_bytes = rgb_cache[cache_key]
-        canvas = base_img.copy()
-    else:
-        if source_path.suffix.casefold() in {".tif", ".tiff", ".btf"}:
+    is_tiff = source_path.suffix.casefold() in {".tif", ".tiff", ".btf", ".mbtiles"}
+
+    used_windowed_raster = False
+    if do_strip and preopened_reader is not None:
+        # HR-63-BATCH-PERF: Reuse caller-owned open window reader across all detections on an orthomosaic (0 re-opens).
+        p_info, p_read_win, p_val_range = preopened_reader
+        w, h = int(p_info.width), int(p_info.height)
+        cx, cy = _resolve_anchor(w, h)
+        left = int(round(cx)) - half_c
+        top = int(round(cy)) - half_c
+        src_left = max(0, left)
+        src_top = max(0, top)
+        src_right = min(w, left + crop_size)
+        src_bottom = min(h, top + crop_size)
+        canvas = Image.new("RGB", (crop_size, crop_size), (0, 0, 0))
+        if src_right > src_left and src_bottom > src_top:
+            raw, valid = p_read_win(src_left, src_top, src_right - src_left, src_bottom - src_top)
+            rgb = _to_rgb_uint8(raw, valid, value_range=p_val_range, channel_first=(p_info.kind == "raster"))
+            canvas.paste(Image.fromarray(rgb), (src_left - left, src_top - top))
+        pin_cx, pin_cy = cx - left, cy - top
+        ref_dim = crop_size
+        used_windowed_raster = True
+    elif is_tiff and do_strip and (rgb_cache is None or cache_key not in rgb_cache):
+        try:
+            # HR-60-EXPORT-WIN: Read ONLY the bounded 512x512 GeoTIFF window instead of decoding multi-GB rasters into RAM.
             info = inspect_asset(source_path, calculate_hash=False)
-            with _open_asset_window_reader(source_path, info) as (read_window, value_range):
-                raw, valid = read_window(0, 0, info.width, info.height)
-                rgb = _to_rgb_uint8(raw, valid, value_range=value_range, channel_first=(info.kind == "raster"))
-            base_img = Image.fromarray(rgb)
+            w, h = int(info.width), int(info.height)
+            cx, cy = _resolve_anchor(w, h)
+            left = int(round(cx)) - half_c
+            top = int(round(cy)) - half_c
+            src_left = max(0, left)
+            src_top = max(0, top)
+            src_right = min(w, left + crop_size)
+            src_bottom = min(h, top + crop_size)
+            canvas = Image.new("RGB", (crop_size, crop_size), (0, 0, 0))
+            if src_right > src_left and src_bottom > src_top:
+                win_w = src_right - src_left
+                win_h = src_bottom - src_top
+                with _open_asset_window_reader(source_path, info) as (read_window, value_range):
+                    raw, valid = read_window(src_left, src_top, win_w, win_h)
+                    rgb = _to_rgb_uint8(raw, valid, value_range=value_range, channel_first=(info.kind == "raster"))
+                canvas.paste(Image.fromarray(rgb), (src_left - left, src_top - top))
+            pin_cx, pin_cy = cx - left, cy - top
+            ref_dim = crop_size
+            used_windowed_raster = True
+        except (IngestError, ImportError):
+            used_windowed_raster = False
+
+    if not used_windowed_raster:
+        if rgb_cache is not None and cache_key in rgb_cache:
+            base_img, exif_bytes = rgb_cache[cache_key]
         else:
-            with Image.open(source_path) as src:
-                exif_bytes = src.info.get("exif")
-                base_img = src.convert("RGB")
-        if rgb_cache is not None:
-            rgb_cache[cache_key] = (base_img, exif_bytes)
-        canvas = base_img.copy()
+            if is_tiff:
+                try:
+                    info = inspect_asset(source_path, calculate_hash=False)
+                    with _open_asset_window_reader(source_path, info) as (read_window, value_range):
+                        raw, valid = read_window(0, 0, info.width, info.height)
+                        rgb = _to_rgb_uint8(raw, valid, value_range=value_range, channel_first=(info.kind == "raster"))
+                    base_img = Image.fromarray(rgb)
+                except (IngestError, ImportError):
+                    base_img = _pil_from_any_tiff(source_path)
+            else:
+                with Image.open(source_path) as src:
+                    exif_bytes = src.info.get("exif")
+                    base_img = src.convert("RGB")
+            if rgb_cache is not None:
+                rgb_cache[cache_key] = (base_img, exif_bytes)
+        w, h = base_img.size
+        cx, cy = _resolve_anchor(w, h)
+        if do_strip:
+            left = int(round(cx)) - half_c
+            top = int(round(cy)) - half_c
+            src_left = max(0, left)
+            src_top = max(0, top)
+            src_right = min(w, left + crop_size)
+            src_bottom = min(h, top + crop_size)
+            canvas = Image.new("RGB", (crop_size, crop_size), (0, 0, 0))
+            if src_right > src_left and src_bottom > src_top:
+                canvas.paste(base_img.crop((src_left, src_top, src_right, src_bottom)), (src_left - left, src_top - top))
+            pin_cx, pin_cy = cx - left, cy - top
+            ref_dim = crop_size
+        else:
+            canvas = base_img.copy()
+            pin_cx, pin_cy = cx, cy
+            ref_dim = min(w, h)
 
-    w, h = canvas.size
-    mk = detection.get("marker_px")
-    poly = detection.get("polygon_px") or detection.get("polygon") or []
-    pts = [(float(p[0]), float(p[1])) for p in poly if isinstance(p, (list, tuple)) and len(p) >= 2]
-    if isinstance(mk, (list, tuple)) and len(mk) >= 2 and all(math.isfinite(float(v)) for v in mk[:2]):
-        cx, cy = float(mk[0]), float(mk[1])
-    elif len(pts) >= 3:
-        cx = sum(p[0] for p in pts) / len(pts)
-        cy = sum(p[1] for p in pts) / len(pts)
-    else:
-        cx, cy = w * 0.5, h * 0.5
-    cx = max(2.0, min(float(w - 2), cx))
-    cy = max(2.0, min(float(h - 2), cy))
-
-    # 2x-supersampled GPS teardrop bullseye pin anchored at (cx, cy) — NO box or text clutter
-    pin_r = max(8, min(18, int(round(min(w, h) * 0.022))))
+    # Single 2x-supersampled GPS teardrop bullseye pin anchored at (pin_cx, pin_cy) — no duplicate circle overlay.
+    pin_r = max(8, min(18, int(round(ref_dim * 0.022))))
     pad = pin_r * 4
     patch_w = pad * 2
     patch_h = pad * 2
@@ -937,13 +1185,15 @@ def render_single_issue_marked_jpeg(
 
     smooth_pin = overlay.resize((patch_w, patch_h), Image.Resampling.LANCZOS)
     rgba_canvas = canvas.convert("RGBA")
-    rgba_canvas.alpha_composite(smooth_pin, dest=(int(round(cx - pad)), int(round(cy - pad * 1.45))))
+    rgba_canvas.alpha_composite(smooth_pin, dest=(int(round(pin_cx - pad)), int(round(pin_cy - pad * 1.45))))
     final_rgb = rgba_canvas.convert("RGB")
 
     buf = BytesIO()
     save_kw: dict[str, Any] = {"format": "JPEG", "quality": 93, "optimize": True}
-    if exif_bytes:
-        save_kw["exif"] = exif_bytes
+    if exif_bytes and not do_strip:
+        fitted_exif, _, _ = _fit_exif_for_jpeg_segment(exif_bytes)
+        if fitted_exif:
+            save_kw["exif"] = fitted_exif
     final_rgb.save(buf, **save_kw)
     data = buf.getvalue()
     if output_path is not None:
@@ -988,11 +1238,6 @@ def _render_annotated_image(
     # is allocated, and source-pixel OBB coordinates remain unchanged.
     source_metadata = _read_embedded_image_metadata(source_path)
     import numpy as np
-    import rasterio
-    from rasterio.enums import ColorInterp
-    from rasterio.shutil import copy as copy_raster
-    from rasterio.transform import Affine
-    from rasterio.windows import Window
 
     width, height = int(info.width), int(info.height)
     tile_size = 1024
@@ -1068,78 +1313,95 @@ def _render_annotated_image(
         temporary_root = Path(temporary_directory)
         intermediate_tiff = temporary_root / "annotated.tif"
         intermediate_jpeg = temporary_root / "annotated.jpg"
-        transform = Affine(*info.transform) if info.transform else Affine.identity()
-        profile = {
-            "driver": "GTiff", "width": width, "height": height, "count": 3,
-            "dtype": "uint8", "transform": transform, "tiled": True,
-            "blockxsize": 256, "blockysize": 256, "compress": "DEFLATE",
-            "BIGTIFF": "IF_SAFER",
-        }
-        if info.crs:
-            profile["crs"] = info.crs_wkt or info.crs
+        def _draw_records_on_canvas(canvas_im: Any, x_off: int, y_off: int, win_w: int, win_h: int, recs: list[dict[str, Any]]) -> None:
+            draw = ImageDraw.Draw(canvas_im)
+            for record in recs:
+                points = record["points"]
+                min_x = min(point[0] for point in points)
+                max_x = max(point[0] for point in points)
+                min_y = min(point[1] for point in points)
+                max_y = max(point[1] for point in points)
+                if max_x < x_off or min_x >= x_off + win_w or max_y < y_off or min_y >= y_off + win_h:
+                    continue
+                local_points = [(point[0] - x_off, point[1] - y_off) for point in points]
+                class_color = record["class_color"]
+                review_color = record["review_color"]
+                draw.line([*local_points, local_points[0]], fill=class_color, width=stroke + 3, joint="curve")
+                draw.line([*local_points, local_points[0]], fill=review_color, width=stroke, joint="curve")
+                for px, py in local_points:
+                    draw.ellipse(
+                        (px - radius, py - radius, px + radius, py + radius),
+                        fill=review_color, outline=(255, 255, 255), width=max(1, stroke // 2),
+                    )
+                if x_off <= min_x < x_off + win_w and y_off <= min_y < y_off + win_h:
+                    text_box = draw.textbbox((0, 0), record["label"], font=font)
+                    label_width = max(1, text_box[2] - text_box[0])
+                    label_height = max(1, text_box[3] - text_box[1])
+                    anchor_x = max(0, min(int(min(px for px, _ in local_points)), max(0, win_w - label_width - 12)))
+                    anchor_y = int(min(py for _, py in local_points)) - label_height - 12
+                    if anchor_y < 0:
+                        anchor_y = min(max(0, int(max(py for _, py in local_points)) + 5), max(0, win_h - label_height - 10))
+                    draw.rounded_rectangle(
+                        (anchor_x, anchor_y, anchor_x + label_width + 12, anchor_y + label_height + 10),
+                        radius=3, fill=class_color, outline=review_color, width=max(1, stroke // 2),
+                    )
+                    draw.text((anchor_x + 6, anchor_y + 4), record["label"], fill=(255, 255, 255), font=font)
 
-        # Read the asset-wide display range once; tile-local stretches would create
-        # visible seams and alter the relative thermal palette.
-        with _open_asset_window_reader(source_path, info) as (read_window, value_range):
-            with rasterio.open(intermediate_tiff, "w", **profile) as destination:
-                destination.colorinterp = (ColorInterp.red, ColorInterp.green, ColorInterp.blue)
-                for y_off in range(0, height, tile_size):
-                    tile_height = min(tile_size, height - y_off)
-                    for x_off in range(0, width, tile_size):
-                        tile_width = min(tile_size, width - x_off)
-                        raw, valid = read_window(x_off, y_off, tile_width, tile_height)
-                        rgb = _to_rgb_uint8(
-                            raw, valid, value_range=value_range,
-                            channel_first=(info.kind == "raster"),
-                        )
-                        tile = Image.fromarray(rgb)
-                        draw = ImageDraw.Draw(tile)
-                        for record in records_by_tile.get((x_off // tile_size, y_off // tile_size), ()):
-                            points = record["points"]
-                            min_x = min(point[0] for point in points)
-                            max_x = max(point[0] for point in points)
-                            min_y = min(point[1] for point in points)
-                            max_y = max(point[1] for point in points)
-                            if max_x < x_off or min_x >= x_off + tile_width or max_y < y_off or min_y >= y_off + tile_height:
-                                continue
-                            local_points = [
-                                (point[0] - x_off, point[1] - y_off) for point in points
-                            ]
-                            class_color = record["class_color"]
-                            review_color = record["review_color"]
-                            draw.line([*local_points, local_points[0]], fill=class_color, width=stroke + 3, joint="curve")
-                            draw.line([*local_points, local_points[0]], fill=review_color, width=stroke, joint="curve")
-                            for px, py in local_points:
-                                draw.ellipse(
-                                    (px - radius, py - radius, px + radius, py + radius),
-                                    fill=review_color, outline=(255, 255, 255), width=max(1, stroke // 2),
-                                )
-                            if x_off <= min_x < x_off + tile_width and y_off <= min_y < y_off + tile_height:
-                                text_box = draw.textbbox((0, 0), record["label"], font=font)
-                                label_width = max(1, text_box[2] - text_box[0])
-                                label_height = max(1, text_box[3] - text_box[1])
-                                anchor_x = max(0, min(int(min(px for px, _ in local_points)), max(0, tile_width - label_width - 12)))
-                                anchor_y = int(min(py for _, py in local_points)) - label_height - 12
-                                if anchor_y < 0:
-                                    anchor_y = min(max(0, int(max(py for _, py in local_points)) + 5), max(0, tile_height - label_height - 10))
-                                draw.rounded_rectangle(
-                                    (anchor_x, anchor_y, anchor_x + label_width + 12, anchor_y + label_height + 10),
-                                    radius=3, fill=class_color, outline=review_color, width=max(1, stroke // 2),
-                                )
-                                draw.text((anchor_x + 6, anchor_y + 4), record["label"], fill=(255, 255, 255), font=font)
-                        destination.write(
-                            np.moveaxis(np.asarray(tile, dtype=np.uint8), 2, 0),
-                            window=Window(x_off, y_off, tile_width, tile_height),
-                        )
-                        tile.close()
+        # HR-101-FAST-SMALL-IMAGE-ANNOTATE: Render standard <=4 MP camera frames directly in Pillow (10x-20x faster than
+        # temp GeoTIFF -> GDAL copy) while keeping bounded tiled rasterio streaming for large GeoTIFFs.
+        if info.kind == "image" and (width * height) <= 4_000_000:
+            with _open_asset_window_reader(source_path, info) as (read_window, value_range):
+                raw_full, valid_full = read_window(0, 0, width, height)
+                rgb_full = _to_rgb_uint8(raw_full, valid_full, value_range=value_range, channel_first=False)
+            frame_im = Image.fromarray(rgb_full, mode="RGB")
+            try:
+                _draw_records_on_canvas(frame_im, 0, 0, width, height, render_records)
+                frame_im.save(intermediate_jpeg, format="JPEG", quality=96, progressive=False)
+            finally:
+                frame_im.close()
+        else:
+            import rasterio
+            from rasterio.enums import ColorInterp
+            from rasterio.shutil import copy as copy_raster
+            from rasterio.transform import Affine
+            from rasterio.windows import Window
 
-        try:
-            copy_raster(intermediate_tiff, intermediate_jpeg, driver="JPEG", quality=96, progressive="NO")
-        except Exception as exc:
-            raise ExportError(f"GDAL could not stream the tiled annotated image to JPEG: {exc}") from exc
+            transform = Affine(*info.transform) if info.transform else Affine.identity()
+            profile = {
+                "driver": "GTiff", "width": width, "height": height, "count": 3,
+                "dtype": "uint8", "transform": transform, "tiled": True,
+                "blockxsize": 256, "blockysize": 256, "compress": "DEFLATE",
+                "BIGTIFF": "IF_SAFER",
+            }
+            if info.crs:
+                profile["crs"] = info.crs_wkt or info.crs
 
-        # JPEG APP markers are inserted as bounded byte segments; this preserves
-        # metadata without decoding the completed JPEG into another full-frame image.
+            with _open_asset_window_reader(source_path, info) as (read_window, value_range):
+                with rasterio.open(intermediate_tiff, "w", **profile) as destination:
+                    destination.colorinterp = (ColorInterp.red, ColorInterp.green, ColorInterp.blue)
+                    for y_off in range(0, height, tile_size):
+                        tile_height = min(tile_size, height - y_off)
+                        for x_off in range(0, width, tile_size):
+                            tile_width = min(tile_size, width - x_off)
+                            raw, valid = read_window(x_off, y_off, tile_width, tile_height)
+                            rgb = _to_rgb_uint8(
+                                raw, valid, value_range=value_range,
+                                channel_first=(info.kind == "raster"),
+                            )
+                            tile = Image.fromarray(rgb)
+                            _draw_records_on_canvas(tile, x_off, y_off, tile_width, tile_height, records_by_tile.get((x_off // tile_size, y_off // tile_size), ()))
+                            destination.write(
+                                np.moveaxis(np.asarray(tile, dtype=np.uint8), 2, 0),
+                                window=Window(x_off, y_off, tile_width, tile_height),
+                            )
+                            tile.close()
+            try:
+                copy_raster(intermediate_tiff, intermediate_jpeg, driver="JPEG", quality=96, progressive="NO")
+            except Exception as exc:
+                raise ExportError(f"GDAL could not stream the tiled annotated image to JPEG: {exc}") from exc
+
+        # JPEG APP markers are bounded at 65,533 bytes; compact oversized vendor EXIF blobs (while strictly keeping GPS)
+        # and safely omit oversized >64 KiB XMP APP1 blocks instead of failing the entire export!
         def jpeg_segment(marker: int, payload: bytes) -> bytes:
             if len(payload) > 65_533:
                 raise ExportError("Camera metadata is too large for a standard JPEG metadata segment.")
@@ -1147,22 +1409,36 @@ def _render_annotated_image(
 
         metadata_segments: list[bytes] = []
         exif_bytes = source_metadata.get("exif_bytes") or b""
+        exif_trimmed_for_jpeg = False
+        exif_dropped_tag_ids: set[int] = set()
+        exif_embedded_ok = False
         if exif_bytes:
-            exif_payload = exif_bytes if exif_bytes.startswith(b"Exif\x00\x00") else b"Exif\x00\x00" + exif_bytes
-            metadata_segments.append(jpeg_segment(0xE1, exif_payload))
+            fitted_exif, exif_trimmed_for_jpeg, exif_dropped_tag_ids = _fit_exif_for_jpeg_segment(exif_bytes)
+            if fitted_exif:
+                metadata_segments.append(jpeg_segment(0xE1, fitted_exif))
+                exif_embedded_ok = True
         icc_profile = source_metadata.get("icc_profile") or b""
         if icc_profile:
             chunk_size = 65_519
             chunks = [icc_profile[offset:offset + chunk_size] for offset in range(0, len(icc_profile), chunk_size)]
-            if len(chunks) > 255:
-                raise ExportError("ICC profile is too large to embed in a JPEG.")
-            metadata_segments.extend(
-                jpeg_segment(0xE2, b"ICC_PROFILE\x00" + bytes((index + 1, len(chunks))) + chunk)
-                for index, chunk in enumerate(chunks)
-            )
+            if len(chunks) <= 255:
+                metadata_segments.extend(
+                    jpeg_segment(0xE2, b"ICC_PROFILE\x00" + bytes((index + 1, len(chunks))) + chunk)
+                    for index, chunk in enumerate(chunks)
+                )
         xmp_bytes = source_metadata.get("xmp_bytes") or b""
+        xmp_omitted_oversized = False
         if xmp_bytes:
-            metadata_segments.append(jpeg_segment(0xE1, b"http://ns.adobe.com/xap/1.0/\x00" + xmp_bytes))
+            xmp_payload = b"http://ns.adobe.com/xap/1.0/\x00" + xmp_bytes
+            if len(xmp_payload) <= 65_533:
+                metadata_segments.append(jpeg_segment(0xE1, xmp_payload))
+            else:
+                xmp_omitted_oversized = True
+                logging.getLogger(__name__).warning(
+                    "Embedded XMP (%d bytes) exceeds 65,533-byte JPEG APP1 limit for %s; omitted from annotated JPEG (preserved in original/metadata).",
+                    len(xmp_payload),
+                    source_path.name,
+                )
 
         try:
             with intermediate_jpeg.open("rb") as source, output_path.open("wb") as destination:
@@ -1188,7 +1464,7 @@ def _render_annotated_image(
                             y_dpi = max(1, min(65_535, int(round(float(dpi[1])))))
                             payload = payload[:7] + b"\x01" + x_dpi.to_bytes(2, "big") + y_dpi.to_bytes(2, "big") + payload[12:]
                         except (TypeError, ValueError, OverflowError):
-                            pass
+                            logging.getLogger(__name__).debug("Handled expected non-fatal exception at line 1219")
                     destination.write(marker + length_bytes + payload)
                     marker = source.read(2)
                 destination.writelines(metadata_segments)
@@ -1210,33 +1486,46 @@ def _render_annotated_image(
     tiff_offset_tags = {256, 257, 258, 259, 262, 266, 273, 277, 278, 279, 284, 317, 320, 322, 323, 324, 325, 330, 338, 339, 513, 514}
     source_exif_tags = source_metadata["exif_tags"]
     rendered_exif_tags = rendered_metadata["exif_tags"]
+    source_exif_ifd = source_metadata["exif_ifd_tags"]
+    rendered_exif_ifd = rendered_metadata["exif_ifd_tags"]
+    source_interop = source_metadata["interop_tags"]
+    rendered_interop = rendered_metadata["interop_tags"]
     if str(source_metadata.get("format") or "").upper() in {"TIFF", "TIF"}:
         source_exif_tags = [item for item in source_exif_tags if int(item.get("tag_id", -1)) not in tiff_offset_tags]
         rendered_exif_tags = [item for item in rendered_exif_tags if int(item.get("tag_id", -1)) not in tiff_offset_tags]
+    if exif_trimmed_for_jpeg:
+        skip_ids = exif_dropped_tag_ids | {34665, 34853, 40965}
+        source_exif_tags = [item for item in source_exif_tags if int(item.get("tag_id", -1)) not in skip_ids]
+        rendered_exif_tags = [item for item in rendered_exif_tags if int(item.get("tag_id", -1)) not in skip_ids]
+        source_exif_ifd = [item for item in source_exif_ifd if int(item.get("tag_id", -1)) not in skip_ids]
+        rendered_exif_ifd = [item for item in rendered_exif_ifd if int(item.get("tag_id", -1)) not in skip_ids]
+        source_interop = [item for item in source_interop if int(item.get("tag_id", -1)) not in skip_ids]
+        rendered_interop = [item for item in rendered_interop if int(item.get("tag_id", -1)) not in skip_ids]
     compared_source = {
         "exif_tags": source_exif_tags,
-        "exif_ifd_tags": source_metadata["exif_ifd_tags"],
-        "interop_tags": source_metadata["interop_tags"],
+        "exif_ifd_tags": source_exif_ifd,
+        "interop_tags": source_interop,
         "gps_tags": source_metadata["gps_tags"],
     }
     compared_rendered = {
         "exif_tags": rendered_exif_tags,
-        "exif_ifd_tags": rendered_metadata["exif_ifd_tags"],
-        "interop_tags": rendered_metadata["interop_tags"],
+        "exif_ifd_tags": rendered_exif_ifd,
+        "interop_tags": rendered_interop,
         "gps_tags": rendered_metadata["gps_tags"],
     }
     mismatches = [field for field in compared_source if compared_source[field] != compared_rendered[field]]
-    if mismatches:
+    if exif_embedded_ok and mismatches:
         raise ExportError(
             f"Annotated image did not retain transferable EXIF/GPS values from {source_path.name}: {', '.join(mismatches)}."
         )
-    if source_metadata.get("gps_decimal") != rendered_metadata.get("gps_decimal"):
+    if exif_embedded_ok and source_metadata.get("gps_decimal") != rendered_metadata.get("gps_decimal"):
         raise ExportError(f"GPS coordinates changed in the annotated copy of {source_path.name}.")
-    if bool(source_metadata["icc_profile"]) != bool(rendered_metadata["icc_profile"]):
-        raise ExportError(f"ICC profile was lost from the annotated copy of {source_path.name}.")
-    if source_metadata["icc_profile"] and hashlib.sha256(source_metadata["icc_profile"]).digest() != hashlib.sha256(rendered_metadata["icc_profile"]).digest():
-        raise ExportError(f"ICC profile changed in the annotated copy of {source_path.name}.")
-    if xmp_bytes != rendered_metadata.get("xmp_bytes", b""):
+    if bool(source_metadata["icc_profile"]) and len(source_metadata["icc_profile"]) <= 255 * 65_519:
+        if not rendered_metadata["icc_profile"]:
+            raise ExportError(f"ICC profile was lost from the annotated copy of {source_path.name}.")
+        if hashlib.sha256(source_metadata["icc_profile"]).digest() != hashlib.sha256(rendered_metadata["icc_profile"]).digest():
+            raise ExportError(f"ICC profile changed in the annotated copy of {source_path.name}.")
+    if not xmp_omitted_oversized and xmp_bytes != rendered_metadata.get("xmp_bytes", b""):
         raise ExportError(f"Embedded XMP metadata was lost or changed in the annotated copy of {source_path.name}.")
 
     def compact_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
@@ -1272,10 +1561,12 @@ def _render_annotated_image(
         "gps_tag_count": len(source_metadata["gps_tags"]),
         "gps_decimal": source_metadata.get("gps_decimal"),
         "orientation": source_metadata.get("orientation"),
-        "exif_embedded_in_annotated_image": bool(exif_bytes),
+        "exif_embedded_in_annotated_image": bool(exif_embedded_ok),
+        "exif_oversized_blobs_trimmed": bool(exif_trimmed_for_jpeg),
         "gps_embedded_in_annotated_image": bool(source_metadata["gps_tags"] and source_metadata["gps_tags"] == rendered_metadata["gps_tags"]),
-        "icc_embedded_in_annotated_image": bool(source_metadata["icc_profile"]),
-        "xmp_embedded_in_annotated_image": bool(xmp_bytes),
+        "icc_embedded_in_annotated_image": bool(rendered_metadata["icc_profile"]),
+        "xmp_embedded_in_annotated_image": bool(xmp_bytes and not xmp_omitted_oversized),
+        "xmp_omitted_oversized_for_jpeg": bool(xmp_omitted_oversized),
         "rendered_detection_ids": rendered_detection_ids,
         "review_status_colors": {"confirmed/approved": "green", "rejected": "red",
                                   "needs_review/pending": "amber", "unclassified": "slate"},
@@ -1290,7 +1581,9 @@ def _render_annotated_image(
                 "gps_all_tags_equal": (source_metadata["gps_tags"] == rendered_metadata["gps_tags"] if not source_metadata.get("container_info", {}).get("metadata_fallback") else None),
                 "gps_latitude_longitude_equal": source_metadata.get("gps_decimal") == rendered_metadata.get("gps_decimal"),
                 "icc_profile_equal": source_metadata["icc_profile"] == rendered_metadata["icc_profile"],
-                "embedded_xmp_equal": xmp_bytes == rendered_metadata.get("xmp_bytes", b""),
+                "embedded_xmp_equal": (xmp_bytes == rendered_metadata.get("xmp_bytes", b"")) if not xmp_omitted_oversized else None,
+                "exif_oversized_blobs_trimmed": bool(exif_trimmed_for_jpeg),
+                "xmp_omitted_oversized_for_jpeg": bool(xmp_omitted_oversized),
             },
         },
     }
@@ -1532,7 +1825,8 @@ def _create_image_detection_zip_impl(
                 seen_archive_paths.add(issue_arc_key)
                 issue_disk = _render_directory.joinpath("issue_images", *PurePosixPath(issue_rel).parts)
                 render_single_issue_marked_jpeg(
-                    original_resolved, row, cmap, output_path=issue_disk, rgb_cache=raw_decode_cache
+                    original_resolved, row, cmap, output_path=issue_disk, rgb_cache=raw_decode_cache,
+                    crop_to_strip=False,
                 )
                 row["issue_annotated_image"] = f"issue_images/{issue_rel}"
                 single_issue_files.append((issue_disk, issue_arc))
@@ -1772,7 +2066,10 @@ def create_image_detection_zip(
     allowed_anomaly_output_root: str | Path | None = None,
 ) -> dict[str, Any]:
     """Public API used by the inference worker to build its downloadable image ZIP."""
+    from .filesystem import is_link_or_reparse_point
     archive_path = Path(output_path).expanduser()
+    if is_link_or_reparse_point(archive_path) or is_link_or_reparse_point(archive_path.parent):
+        raise ExportError(f"Refusing to write image-detection ZIP through a symbolic link or reparse point: {archive_path}")
     archive_path.parent.mkdir(parents=True, exist_ok=True)
     # Estimate the temporary rendered copies plus the final ZIP before starting work.
     # Originals are stored byte-for-byte and a second annotated JPEG is generated.
@@ -1785,7 +2082,7 @@ def create_image_detection_zip(
             continue
         source_candidate = Path(source_value).expanduser()
         try:
-            if source_candidate.is_file() and not source_candidate.is_symlink():
+            if not is_link_or_reparse_point(source_candidate) and source_candidate.is_file():
                 source_bytes += int(source_candidate.stat().st_size)
         except OSError:
             # The detailed source validation below reports unavailable evidence.
@@ -1828,38 +2125,58 @@ def create_orthomosaic_detection_zip(
     archive_root_name: str,
     metadata: dict[str, Any] | None = None,
     class_map: ClassMap | None = None,
+    max_crops: int | None = None,
+    include_overview: bool = False,
+    cancel_check: Any | None = None,
 ) -> dict[str, Any]:
-    """Build an atomic binary .zip package for Orthomosaic-Only and Batch inference runs."""
+    """Build an atomic binary .zip package containing per-issue crops and marked nearest raw images (not the full orthomosaic)."""
     import csv
     from io import StringIO
 
+    from .filesystem import is_link_or_reparse_point
     cmap = class_map or load_class_map()
     archive_path = Path(output_path).expanduser()
+    if is_link_or_reparse_point(archive_path) or is_link_or_reparse_point(archive_path.parent):
+        raise ExportError(f"Refusing to write orthomosaic ZIP through a symbolic link or reparse point: {archive_path}")
     archive_path.parent.mkdir(parents=True, exist_ok=True)
     safe_root = re.sub(r"[^A-Za-z0-9._ -]+", "_", str(archive_root_name or "orthomosaic_detections")).strip(" ._-")[:80] or "orthomosaic_detections"
 
     tmp_zip = archive_path.with_name(f".{archive_path.name}.{uuid.uuid4().hex[:8]}.tmp")
     total_dets = 0
     crops_written = 0
+    nearest_raw_marked_written = 0
+    omitted_crops = 0
+    omitted_overviews = 0
     overviews_written = 0
+    raw_marker_cache: dict[str, tuple[Any, bytes | None]] = {}
 
     csv_buf = StringIO()
     writer = csv.writer(csv_buf)
     writer.writerow([
         "asset_name", "detection_id", "class_index", "class_name", "class_display_name",
         "review_status", "confidence", "t_max_c", "t_min_c", "delta_t_c",
-        "module_id", "missed_reason_code", "missed_reason", "raw_present_in_images", "notes",
+        "module_id", "missed_reason_code", "missed_reason", "raw_present_in_images",
+        "issue_crop_image", "issue_marked_image", "nearest_raw_marked_images", "notes",
     ])
 
     try:
-        with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        from contextlib import ExitStack
+        from io import BytesIO as _CropBytesIO
+        from PIL import Image as _CropPILImage
+        from .ingest import inspect_asset as _inspect_zip_asset
+        from .inference import _open_asset_window_reader as _open_zip_reader, _to_rgb_uint8 as _zip_to_rgb_u8
+        from .vlm_review import encode_crop_jpeg_bytes, padded_crop_bounds, resize_pil_dynamic_qwen_vl
+
+        # HR-63-BATCH-PERF: Use compresslevel=1 (payload is pre-compressed JPEG/PNG) and open each orthomosaic
+        # reader ONCE across all 250 crops + 250 marked 512x512 strips instead of 750 separate rasterio.open() calls.
+        with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
             for a_idx, asset in enumerate(assets):
                 if not isinstance(asset, dict):
                     continue
                 ap_str = str(asset.get("asset_path") or asset.get("path") or "").strip()
                 ap = Path(ap_str).expanduser() if ap_str else None
                 asset_label = ap.name if (ap and ap.name) else f"asset_{a_idx + 1}"
-                if ap is not None and ap.is_file() and not ap.is_symlink():
+                if include_overview and ap is not None and not is_link_or_reparse_point(ap) and ap.is_file():
                     try:
                         from .annotation import render_overview_png
                         aw = max(1, int(asset.get("width") or 1024))
@@ -1868,54 +2185,178 @@ def create_orthomosaic_detection_zip(
                         zf.writestr(f"{safe_root}/overviews/{ap.stem}_overview.png", ov_png)
                         overviews_written += 1
                     except Exception:
-                        pass
+                        logging.getLogger(__name__).debug("Overview PNG omitted for %s", ap, exc_info=True)
+                        omitted_overviews += 1
+                elif include_overview:
+                    omitted_overviews += 1
 
                 dets = [d for d in (asset.get("detections") or []) if isinstance(d, dict) and not d.get("excluded")]
-                for d_idx, det in enumerate(dets):
-                    total_dets += 1
-                    c_idx = int(det.get("model_index", det.get("class_index", 0)) or 0)
-                    c_info = cmap.model_by_index.get(c_idx, {})
-                    c_name = str(c_info.get("name") or det.get("class_name") or f"class_{c_idx}")
-                    c_disp = inference_display_name(c_info) if c_info else str(det.get("class_display_name") or c_name)
-                    did = str(det.get("id") or f"det_{d_idx + 1}")
-                    meas = det.get("extra_measurement") if isinstance(det.get("extra_measurement"), dict) else {}
-                    md = det.get("missed_diagnosis") or meas.get("missed_diagnosis") or {}
-                    rc = det.get("raw_image_check") or meas.get("raw_image_check") or {}
-                    writer.writerow([
-                        asset_label,
-                        did,
-                        c_idx,
-                        c_name,
-                        c_disp,
-                        str(det.get("review_status") or "needs_review"),
-                        det.get("confidence", ""),
-                        det.get("t_max_c", meas.get("t_max_c", "")),
-                        det.get("t_min_c", meas.get("t_min_c", "")),
-                        det.get("delta_t_c", meas.get("delta_t_c", "")),
-                        det.get("module_id") or "",
-                        md.get("reason_code") or "",
-                        md.get("reason_summary") or md.get("summary") or "",
-                        rc.get("present_in_raw_images", ""),
-                        str(det.get("notes") or ""),
-                    ])
-                    if crops_written < 64 and ap is not None and ap.is_file() and not ap.is_symlink():
-                        geom = det.get("geometry") if isinstance(det.get("geometry"), dict) else {}
-                        poly = geom.get("polygon") or det.get("polygon") or []
-                        if isinstance(poly, (list, tuple)) and len(poly) >= 3:
-                            try:
-                                from .vlm_review import encode_crop_jpeg_bytes
-                                jpg_bytes, _ = encode_crop_jpeg_bytes(ap, {"polygon": poly})
-                                safe_did = re.sub(r"[^A-Za-z0-9._-]+", "_", did)[:48]
-                                zf.writestr(f"{safe_root}/crops/{crops_written + 1:03d}_{safe_did}_{c_name}.jpg", jpg_bytes)
-                                crops_written += 1
-                            except Exception:
-                                pass
+                eff_max_crops = (
+                    0
+                    if (max_crops is not None and int(max_crops) <= 0)
+                    else max(16, min(2000, int(max_crops if max_crops is not None else (os.environ.get("SOLARPV_MAX_ZIP_CROPS", "250") or "250"))))
+                )
+                with ExitStack() as reader_stack:
+                    shared_reader: tuple[Any, Any, Any] | None = None
+                    if dets and crops_written < eff_max_crops and ap is not None and not is_link_or_reparse_point(ap) and ap.is_file() and ap.suffix.casefold() not in {".fff", ".seq"}:
+                        try:
+                            z_info = _inspect_zip_asset(ap, calculate_hash=False)
+                            z_rw, z_vr = reader_stack.enter_context(_open_zip_reader(ap, z_info))
+                            shared_reader = (z_info, z_rw, z_vr)
+                        except Exception:
+                            logging.getLogger(__name__).debug("Shared crop reader fallback for %s", ap, exc_info=True)
+                            shared_reader = None
+
+                    for d_idx, det in enumerate(dets):
+                        if callable(cancel_check) and (d_idx & 15) == 0:
+                            cancel_check()
+                        total_dets += 1
+                        c_idx = int(det.get("model_index", det.get("class_index", 0)) or 0)
+                        c_info = cmap.model_by_index.get(c_idx, {})
+                        c_name = str(c_info.get("name") or det.get("class_name") or f"class_{c_idx}")
+                        c_disp = inference_display_name(c_info) if c_info else str(det.get("class_display_name") or c_name)
+                        did = str(det.get("id") or f"det_{d_idx + 1}")
+                        meas = det.get("extra_measurement") if isinstance(det.get("extra_measurement"), dict) else {}
+                        md = det.get("missed_diagnosis") or meas.get("missed_diagnosis") or {}
+                        rc = det.get("raw_image_check") or meas.get("raw_image_check") or {}
+                        crop_rel_path = ""
+                        strip_rel_path = ""
+                        near_raw_rels: list[str] = []
+                        safe_did = re.sub(r"[^A-Za-z0-9._-]+", "_", did)[:48]
+                        if crops_written < eff_max_crops and ap is not None and not is_link_or_reparse_point(ap) and ap.is_file():
+                            geom = det.get("geometry") if isinstance(det.get("geometry"), dict) else {}
+                            poly = geom.get("polygon") or det.get("polygon") or []
+                            if isinstance(poly, (list, tuple)) and len(poly) >= 3:
+                                try:
+                                    if shared_reader is not None:
+                                        s_info, s_rw, s_vr = shared_reader
+                                        cb = padded_crop_bounds([[float(p[0]), float(p[1])] for p in poly], int(s_info.width), int(s_info.height))
+                                        c_raw, c_val = s_rw(cb.left, cb.top, cb.width, cb.height)
+                                        c_rgb = _zip_to_rgb_u8(c_raw, c_val, value_range=s_vr, channel_first=(s_info.kind == "raster"))
+                                        c_im = resize_pil_dynamic_qwen_vl(_CropPILImage.fromarray(c_rgb, mode="RGB"))
+                                        c_buf = _CropBytesIO()
+                                        c_im.save(c_buf, format="JPEG", quality=82)
+                                        jpg_bytes = c_buf.getvalue()
+                                    else:
+                                        jpg_bytes, _ = encode_crop_jpeg_bytes(ap, {"polygon": poly})
+                                    crop_seq = crops_written + 1
+                                    crop_rel_path = f"crops/{crop_seq:03d}_{safe_did}_{c_name}.jpg"
+                                    zf.writestr(f"{safe_root}/{crop_rel_path}", jpg_bytes)
+                                    strip_jpg = render_single_issue_marked_jpeg(
+                                        ap,
+                                        {
+                                            "detection_id": did,
+                                            "class_index": c_idx,
+                                            "polygon_px": poly,
+                                            "marker_px": det.get("marker_px") or geom.get("marker_px"),
+                                            "t_max_c": det.get("t_max_c", meas.get("t_max_c")),
+                                            "delta_t_c": det.get("delta_t_c", meas.get("delta_t_c")),
+                                        },
+                                        cmap,
+                                        crop_to_strip=True,
+                                        strip_size=512,
+                                        preopened_reader=shared_reader,
+                                    )
+                                    strip_rel_path = f"issue_images/{crop_seq:03d}_{safe_did}_{c_name}.jpg"
+                                    zf.writestr(f"{safe_root}/{strip_rel_path}", strip_jpg)
+                                    crops_written += 1
+
+                                    # HR-101: Attach nearest raw images with the issue marker location (NOT the full orthomosaic!).
+                                    raw_markers_det = det.get("raw_image_markers") or meas.get("raw_image_markers") or []
+                                    if not raw_markers_det:
+                                        raw_paths_fallback = det.get("nearest_raw_images") or meas.get("nearest_raw_images") or []
+                                        raw_markers_det = [{"image_path": str(rp)} for rp in raw_paths_fallback[:2] if rp]
+                                    in_frame_markers = [m for m in raw_markers_det if isinstance(m, dict) and m.get("inside_frame") is not False]
+                                    ordered_markers = in_frame_markers if in_frame_markers else [m for m in raw_markers_det if isinstance(m, dict)]
+                                    for r_slot, rm in enumerate(ordered_markers[:2], start=1):
+                                        if not isinstance(rm, dict):
+                                            continue
+                                        rm_path = Path(str(rm.get("image_path") or "")).expanduser()
+                                        if is_link_or_reparse_point(rm_path) or not rm_path.is_file():
+                                            continue
+                                        try:
+                                            if len(raw_marker_cache) >= 16:
+                                                raw_marker_cache.pop(next(iter(raw_marker_cache)))
+                                            marked_raw_jpg = render_single_issue_marked_jpeg(
+                                                rm_path,
+                                                {
+                                                    "detection_id": did,
+                                                    "class_index": c_idx,
+                                                    "polygon_px": rm.get("polygon_px"),
+                                                    "marker_px": rm.get("marker_px"),
+                                                    "t_max_c": det.get("t_max_c", meas.get("t_max_c")),
+                                                    "delta_t_c": det.get("delta_t_c", meas.get("delta_t_c")),
+                                                },
+                                                cmap,
+                                                rgb_cache=raw_marker_cache,
+                                                crop_to_strip=False,
+                                            )
+                                            raw_stem_clean = re.sub(r"[^A-Za-z0-9._-]+", "_", rm_path.stem)[:48] or f"raw{r_slot}"
+                                            nr_rel = f"nearest_raw_images/{crop_seq:03d}_{safe_did}_raw{r_slot}_{raw_stem_clean}.jpg"
+                                            zf.writestr(f"{safe_root}/{nr_rel}", marked_raw_jpg)
+                                            near_raw_rels.append(nr_rel)
+                                            nearest_raw_marked_written += 1
+                                        except Exception:
+                                            logging.getLogger(__name__).debug("Nearest marked raw image omitted for %s slot %d", did, r_slot, exc_info=True)
+                                except Exception:
+                                    logging.getLogger(__name__).debug("Crop render omitted for detection %s", did, exc_info=True)
+                                    omitted_crops += 1
+                            else:
+                                omitted_crops += 1
+                        elif eff_max_crops > 0:
+                            omitted_crops += 1
+                        writer.writerow([_safe_csv_cell(value) for value in (
+                            asset_label,
+                            did,
+                            c_idx,
+                            c_name,
+                            c_disp,
+                            str(det.get("review_status") or "needs_review"),
+                            det.get("confidence", ""),
+                            det.get("t_max_c", meas.get("t_max_c", "")),
+                            det.get("t_min_c", meas.get("t_min_c", "")),
+                            det.get("delta_t_c", meas.get("delta_t_c", "")),
+                            det.get("module_id") or "",
+                            md.get("reason_code") or "",
+                            md.get("reason_summary") or md.get("summary") or "",
+                            rc.get("present_in_raw_images", ""),
+                            crop_rel_path,
+                            strip_rel_path,
+                            ";".join(near_raw_rels),
+                            str(det.get("notes") or ""),
+                        )])
 
                 # Include georeferenced WGS84 GeoJSON & KML when CRS + affine transform exist
                 if asset.get("crs") and asset.get("transform") and dets:
+                    def _enrich_zip_det(d_row: dict[str, Any]) -> dict[str, Any]:
+                        em = d_row.get("extra_measurement") if isinstance(d_row.get("extra_measurement"), dict) else {}
+                        t_mx = d_row.get("t_max_c") if d_row.get("t_max_c") is not None else em.get("t_max_c")
+                        t_mn = d_row.get("t_min_c") if d_row.get("t_min_c") is not None else em.get("t_min_c")
+                        t_me = d_row.get("t_mean_c") if d_row.get("t_mean_c") is not None else em.get("t_mean_c")
+                        t_rf = d_row.get("t_ref_c") if d_row.get("t_ref_c") is not None else em.get("t_ref_c")
+                        d_tc = d_row.get("delta_t_c") if d_row.get("delta_t_c") is not None else em.get("delta_t_c")
+                        m_st = d_row.get("measurement_state") or em.get("measurement_state") or (
+                            "radiometric_calibrated" if (t_mx is not None and not asset.get("measurement_state")) else None
+                        )
+                        return {
+                            **d_row,
+                            "class_index": int(d_row.get("model_index", d_row.get("class_index", 0)) or 0),
+                            "polygon": ((d_row.get("geometry") or {}).get("polygon") if isinstance(d_row.get("geometry"), dict) else None) or d_row.get("polygon") or [],
+                            "confidence": float(d_row.get("confidence") if d_row.get("confidence") is not None else 1.0),
+                            "t_max_c": t_mx,
+                            "t_min_c": t_mn,
+                            "t_mean_c": t_me,
+                            "t_ref_c": t_rf,
+                            "delta_t_c": d_tc,
+                            **({"measurement_state": m_st} if m_st else {}),
+                        }
+
                     geo_asset_in = {
                         "coordinate_space": "georeferenced",
                         "asset_id": str(asset.get("asset_id") or f"asset_{a_idx + 1}"),
+                        "run_id": str(asset.get("run_id") or (metadata or {}).get("run_id") or ""),
+                        "source_type": str(asset.get("source_type") or "orthomosaic"),
+                        "measurement_state": asset.get("measurement_state"),
                         "asset_path": ap_str or asset_label,
                         "crs": asset.get("crs"),
                         "crs_wkt": asset.get("crs_wkt"),
@@ -1923,29 +2364,23 @@ def create_orthomosaic_detection_zip(
                         "width": int(asset.get("width") or 1024),
                         "height": int(asset.get("height") or 1024),
                         "detections": [
-                            {
-                                **d,
-                                "class_index": int(d.get("model_index", d.get("class_index", 0)) or 0),
-                                "polygon": ((d.get("geometry") or {}).get("polygon") if isinstance(d.get("geometry"), dict) else None) or d.get("polygon") or [],
-                                "confidence": float(d.get("confidence") if d.get("confidence") is not None else 1.0),
-                            }
+                            _enrich_zip_det(d)
                             for d in dets
                             if (((d.get("geometry") or {}).get("polygon") if isinstance(d.get("geometry"), dict) else None) or d.get("polygon"))
                         ],
                     }
-                    try:
-                        gj_doc = build_inference_geojson([geo_asset_in], class_map=cmap)
-                        zf.writestr(f"{safe_root}/{Path(asset_label).stem}_detections_wgs84.geojson", json.dumps(gj_doc, indent=2, ensure_ascii=False))
-                    except Exception:
-                        pass
-                    try:
-                        kml_bytes = build_inference_kml([geo_asset_in], class_map=cmap)
-                        zf.writestr(f"{safe_root}/{Path(asset_label).stem}_detections.kml", kml_bytes)
-                    except Exception:
-                        pass
+                    gj_doc = build_inference_geojson([geo_asset_in], class_map=cmap)
+                    if len(gj_doc["features"]) != len(dets):
+                        raise ExportError(f"Incomplete geospatial output for {asset_label}")
+                    kml = _kml_from_geojson(gj_doc, "HelioRise Reviewed Detections", cmap)
+                    stem = Path(asset_label).stem
+                    zf.writestr(f"{safe_root}/{stem}_detections_wgs84.geojson", json.dumps(gj_doc, ensure_ascii=False, allow_nan=False))
+                    zf.writestr(f"{safe_root}/{stem}_detections.kml", kml)
 
             zf.writestr(f"{safe_root}/detections_summary.csv", csv_buf.getvalue())
             manifest_payload = {
+                "omitted_overviews": omitted_overviews,
+                "omitted_crops": omitted_crops,
                 "schema_version": "1.0.0",
                 "archive_kind": "orthomosaic_detection_package",
                 "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -1954,10 +2389,13 @@ def create_orthomosaic_detection_zip(
                 "detection_count": total_dets,
                 "overview_count": overviews_written,
                 "crop_count": crops_written,
+                "nearest_raw_marked_count": nearest_raw_marked_written,
                 "metadata": metadata or {},
             }
             zf.writestr(f"{safe_root}/manifest.json", json.dumps(manifest_payload, indent=2, ensure_ascii=False))
 
+        if is_link_or_reparse_point(archive_path):
+            raise ExportError(f"Refusing to overwrite linked orthomosaic ZIP target: {archive_path}")
         os.replace(tmp_zip, archive_path)
     finally:
         tmp_zip.unlink(missing_ok=True)
@@ -1967,11 +2405,12 @@ def create_orthomosaic_detection_zip(
     return {
         "file_name": f"{safe_root}.zip",
         "output_path": str(archive_path),
-        "image_count": overviews_written + crops_written,
-        "annotated_image_count": crops_written,
+        "image_count": overviews_written + crops_written + nearest_raw_marked_written,
+        "annotated_image_count": crops_written + nearest_raw_marked_written,
+        "nearest_raw_marked_count": nearest_raw_marked_written,
         "metadata_inventory_count": len(assets),
         "detection_count": total_dets,
-        "omitted_image_count": 0,
+        "omitted_image_count": omitted_overviews + omitted_crops,
         "sha256": digest,
         "file_size_bytes": fsize,
     }
@@ -1986,9 +2425,9 @@ def _sha256_stream(stream: Any) -> str:
 
 
 def _sha256_file(path: Path) -> str:
-    """Hash a file incrementally so export packaging stays memory-bounded."""
-    with path.open("rb") as stream:
-        return _sha256_stream(stream)
+    """Delegate incremental SHA-256 hashing to the canonical manifest helper."""
+    from .manifest import file_sha256
+    return file_sha256(path)
 
 
 class ExportService:
@@ -2022,7 +2461,12 @@ class ExportService:
             except Exception:
                 area_m2 = None
             wgs84_pts = polygon_to_wgs84(map_pts, crs)
-            poly = orient(Polygon(wgs84_pts), sign=1.0)
+            if any(not (math.isfinite(lon) and math.isfinite(lat) and -180.0 <= lon <= 180.0 and -90.0 <= lat <= 90.0) for lon, lat in wgs84_pts):
+                raise ExportError("CRS conversion produced coordinates outside valid WGS84 bounds.")
+            raw_poly = Polygon(wgs84_pts)
+            if raw_poly.is_empty or not raw_poly.is_valid or raw_poly.area <= 0:
+                raise ExportError("Detection polygon is invalid after geographic conversion.")
+            poly = orient(raw_poly, sign=1.0)
             ring = [[float(lon), float(lat)] for lon, lat in poly.exterior.coords]
             cls_info = self.class_map.model_class(det.class_index)
             det_id = str(getattr(det, "source_detection_id", None) or f"det-{idx:05d}")
@@ -2093,28 +2537,14 @@ class ExportService:
         output_path: str | Path | None = None,
     ) -> ExportResult:
         geo_res = self.export_geojson(result, crs=crs, transform=transform, output_path=None)
-        asset_dict = {
-            "asset_id": "asset-001",
-            "asset_path": result.asset_path,
-            "asset_name": Path(str(result.asset_path)).name,
-            "coordinate_space": result.coordinate_space,
-            "crs": crs,
-            "transform": list(geo_res.payload["metadata"].get("transform") or (
-                [float(v) for v in transform[:6]] if isinstance(transform, (list, tuple)) else [float(transform.a), float(transform.b), float(transform.c), float(transform.d), float(transform.e), float(transform.f)]
-            )),
-            "detections": [
-                {
-                    "id": str(getattr(d, "source_detection_id", None) or f"det-{i:05d}"),
-                    "class_index": int(d.class_index),
-                    "confidence": float(d.confidence),
-                    "polygon": [[float(x), float(y)] for x, y in d.polygon],
-                    "t_max_c": getattr(d, "t_max_c", None),
-                    "delta_t_c": getattr(d, "delta_t_c", None),
-                }
-                for i, d in enumerate(result.detections)
-            ],
-        }
-        kml_text = build_inference_kml([asset_dict], class_map=self.class_map)
+        for feat_k, d_obj in zip(geo_res.payload.get("features") or [], result.detections):
+            props_k = feat_k.get("properties")
+            if isinstance(props_k, dict):
+                if getattr(d_obj, "t_max_c", None) is not None and props_k.get("t_max_c") is None:
+                    props_k["t_max_c"] = float(getattr(d_obj, "t_max_c"))
+                if getattr(d_obj, "delta_t_c", None) is not None and props_k.get("delta_t_c") is None:
+                    props_k["delta_t_c"] = float(getattr(d_obj, "delta_t_c"))
+        kml_text = _kml_from_geojson(geo_res.payload, "HelioRise Reviewed Detections", self.class_map)
         out_str: str | None = None
         if output_path is not None:
             p = Path(output_path)

@@ -78,6 +78,7 @@ _THIN_FILM = {
     "partial_interior_cell_hot": ("Part of an interior cell is heated.", "Record a field-investigation subcategory and confirm against the exact thin-film module family.", "11", "The guide notes cell-hot production impact can range from 0-90% depending on the underlying cause."),
     "centre_brace_hot": ("Heating is observed on the center brace of the module.", "Inspect the central busbar and electrical connections; use qualified personnel.", "12", "The guide describes possible impact of 0-90%; site-specific confirmation is required."),
     "end_brace_hot": ("Heating is observed on the end brace of the module.", "Inspect edge-busbar electrical connections; use qualified personnel.", "12", "The guide describes possible impact of 0-90%; site-specific confirmation is required."),
+    "potential_induced_degradation": ("Edge or localized heating on thin-film modules consistent with Suspected Crack Module / PID signature.", "Inspect front/rear glass for P4 or breakage cracks and review string grounding/voltage polarity with a qualified PV engineer.", "10-16", "Production impact depends on crack severity or leakage path (0-90%); confirm visually and electrically on site."),
     "to_be_investigated": ("An unusual thermal pattern does not match the listed defect patterns.", "Record observations and investigate on site; do not force a root-cause label.", "13", "The guide describes possible impact of 0-100%; do not use this as an automatic production-loss estimate."),
     "vegetation": ("Vegetation or its shadow heats/shades part of a module.", "Verify visually and manage vegetation under site safety procedures.", "13", "The guide relates impact to shaded area; actual generation impact requires site data."),
 }
@@ -126,7 +127,7 @@ def get_defect_guidance(module_type: str, class_name: str) -> dict | None:
         priority = None
         high_voltage = name in {
             "string_failure", "module_failure", "tracker_malfunction",
-            "centre_brace_hot", "end_brace_hot",
+            "centre_brace_hot", "end_brace_hot", "potential_induced_degradation",
         }
         subcategory_info = _subcategory_payload() if name in {
             "cell_failure", "full_edge_cell_hot", "partial_edge_cell_hot", "full_interior_cell_hot",

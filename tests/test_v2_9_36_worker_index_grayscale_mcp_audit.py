@@ -26,7 +26,13 @@ def test_atomic_write_json_writes_cleanly_and_refuses_symlinks(tmp_path: Path) -
     real_target = tmp_path / "protected.json"
     real_target.write_text('{"keep": true}', encoding="utf-8")
     symlink_out = tmp_path / "exports" / "linked.geojson"
-    symlink_out.symlink_to(real_target)
+    try:
+        symlink_out.symlink_to(real_target)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:
+            raise
+        import pytest
+        pytest.skip("Windows symlink privilege unavailable")
     blocked = False
     try:
         _atomic_write_json(symlink_out, {"overwrite": True})

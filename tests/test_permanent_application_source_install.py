@@ -64,7 +64,7 @@ def test_python310_startup_compatibility_contract() -> None:
 
     assert launcher.count("sys.version_info >= (3,10)") == 2
     assert "else 'tomli'" in launcher
-    assert 'RUNTIME_DEPS_REV=8' in launcher
+    assert 'RUNTIME_DEPS_REV=9' in launcher
     assert 'sys.version_info >= (3,10)' in finder
     assert "Python310" in finder
     assert 'requires-python = ">=3.10"' in metadata

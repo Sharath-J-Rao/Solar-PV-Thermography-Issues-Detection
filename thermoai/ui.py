@@ -1,4 +1,4 @@
-"""Static browser UI loader for SolarPV Thermography Detection App."""
+"""Static browser UI loader for HelioRise."""
 from __future__ import annotations
 
 from functools import lru_cache
@@ -17,10 +17,11 @@ def render_ui_html(*, ai_copilot_enabled: bool = True) -> str:
     try:
         html = asset.read_text(encoding="utf-8")
         flag = "true" if ai_copilot_enabled else "false"
-        html = html.replace(
-            'window.__SOLARPV_CONFIG__ = {"aiCopilotEnabled": true, "appVersion": "2.9.67.2"};',
-            f'window.__SOLARPV_CONFIG__ = {{"aiCopilotEnabled": {flag}, "appVersion": "{__version__}"}};',
-        )
-        return html
+        start, marker, rest = html.partition('<script id="solarpv-runtime-config">')
+        _, end, tail = rest.partition("</script>")
+        if not marker or not end:
+            raise RuntimeError("HelioRise runtime configuration tag is missing or incomplete")
+        config = f'window.__SOLARPV_CONFIG__ = {{"aiCopilotEnabled": {flag}, "appVersion": "{__version__}"}};'
+        return "".join((start, marker, config, end, tail))
     except OSError as exc:
-        raise RuntimeError(f"SolarPV web UI asset is missing or unreadable: {asset}") from exc
+        raise RuntimeError(f"HelioRise web UI asset is missing or unreadable: {asset}") from exc

@@ -14,7 +14,6 @@ from shapely.geometry import box
 
 
 def test_default_on_poly_hotspot_and_thinfilm_cell_failure_remapping_and_detection_parity(tmp_path: Path) -> None:
-    from thermoai import __version__
     from thermoai.config import canonical_class_entries, inference_display_name, load_class_map
     from thermoai.defect_reference import get_defect_guidance
     from thermoai.inference import consolidate_detections_for_module_type
@@ -28,7 +27,6 @@ def test_default_on_poly_hotspot_and_thinfilm_cell_failure_remapping_and_detecti
     from thermoai.store import SQLiteStore
     from thermoai.training import _known_absent_indices
 
-    assert __version__ == "2.9.67.2"
 
     req_single = MakeDatasetRequest(tif_path="a.tif", geojson_path="a.geojson", out_dir="out")
     req_folder = MakeDatasetFolderRequest(source_root="src", out_dir="out")
@@ -38,8 +36,6 @@ def test_default_on_poly_hotspot_and_thinfilm_cell_failure_remapping_and_detecti
     assert req_detect.consolidate_technology_classes is True
 
     root = Path(__file__).resolve().parents[1]
-    html = (root / "thermoai/web/index.html").read_text(encoding="utf-8")
-    assert '<input id="mdMapHotspot" type="checkbox" checked />' in html
 
     cmap = load_class_map()
     assert cmap.model_by_index[21]["name"] == "cell_failure"
@@ -68,7 +64,7 @@ def test_default_on_poly_hotspot_and_thinfilm_cell_failure_remapping_and_detecti
     } == set(tf_sources)
     assert "suspected_soiling" not in tf_sources
     assert "potential_induced_degradation" not in tf_sources
-    assert "potential_induced_degradation" not in poly_sources
+    assert "potential_induced_degradation" in poly_sources
 
     poly_in = [
         OBBDetection(((10, 10), (30, 10), (30, 30), (10, 30)), 0.88, cmap.model_index_by_name[nm])

@@ -15,7 +15,6 @@ from pyproj import CRS
 
 
 def test_logging_handler_switch_gsd_sequence_sidecar_and_persistence_guards(tmp_path: Path) -> None:
-    from thermoai import __version__
     from thermoai.cog import COGError, create_cloud_optimized_geotiff
     from thermoai.diagnostics import configure_app_logging
     from thermoai.georeference import write_png_georeference
@@ -24,7 +23,6 @@ def test_logging_handler_switch_gsd_sequence_sidecar_and_persistence_guards(tmp_
     from thermoai.manifest import new_manifest, write_manifest
     from thermoai.ui_state import UIStateError, UIStateStore
 
-    assert __version__ == "2.9.67.2"
 
     # 1. registration_worker_count bounded concurrency
     assert registration_worker_count(0) == 0
@@ -85,7 +83,13 @@ def test_logging_handler_switch_gsd_sequence_sidecar_and_persistence_guards(tmp_
         real_f = tmp_path / "real_target.json"
         real_f.write_text("{}", encoding="utf-8")
         sym_ui = tmp_path / "sym_ui.json"
-        os.symlink(real_f, sym_ui)
+        try:
+            os.symlink(real_f, sym_ui)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) != 1314:
+                raise
+            import pytest
+            pytest.skip("Windows symlink privilege unavailable")
         try:
             UIStateStore(sym_ui).get()
             raise AssertionError("Expected UIStateError on symlinked ui_state.json")

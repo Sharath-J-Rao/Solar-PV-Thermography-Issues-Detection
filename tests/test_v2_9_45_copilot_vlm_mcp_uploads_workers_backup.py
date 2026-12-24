@@ -15,11 +15,9 @@ from PIL import Image
 
 
 def test_vlm_pattern_delete_cascade_and_uuid_case_canonicalization(tmp_path: Path) -> None:
-    from thermoai import __version__
     from thermoai.auth import required_role_for_request
     from thermoai.vlm_review import VLMReviewLedger
 
-    assert __version__ == "2.9.67.2"
     assert required_role_for_request("DELETE", "/api/v1/detect/job-1/vlm-patterns/" + "a" * 32) == "reviewer"
 
     img_p = tmp_path / "ref.png"
