@@ -28483,7 +28483,9 @@ function VlmDatasetView({ classes, activeJobId, vlmStatus, sftPackages, scopeJob
 		try {
 			const res = await post("/api/v1/train/vlm/prepare", {
 				scope_job_id: (scopeJobOnly && activeJobId) ? activeJobId : null,
-				include_needs_review: includeNeedsReview,
+				include_needs_review: false,
+			positive_only: true,
+			local_yolo_dataset_path: localYoloPath.trim() || null,
 				base_model: effectiveBaseModel,
 				template,
 				output_dir: outputDir.trim() || null
@@ -28621,6 +28623,7 @@ function VlmFinetuneView({ vlmStatus, activeJobId, scopeJobOnly, setScopeJobOnly
 	const [cutoffLen, setCutoffLen] = usePersistedState("vlm.ft.cutoffLen", "4096");
 	const [maxPixels, setMaxPixels] = usePersistedState("vlm.ft.maxPixels", "1048576");
 	const [loraBackend, setLoraBackend] = usePersistedState("vlm.ft.backend", "auto");
+	const [localYoloPath, setLocalYoloPath] = usePersistedState("vlm.ft.localYoloPath", "");
 	const [scheduler, setScheduler] = usePersistedState("vlm.ft.scheduler", "cosine");
 	const [warmupRatio, setWarmupRatio] = usePersistedState("vlm.ft.warmupRatio", "0.05");
 	const [valSize, setValSize] = usePersistedState("vlm.ft.valSize", "0.1");
@@ -28628,7 +28631,7 @@ function VlmFinetuneView({ vlmStatus, activeJobId, scopeJobOnly, setScopeJobOnly
 	const [busy, setBusy] = import_react.useState(false);
 
 	const jobState = vlmStatus?.job?.status || vlmStatus?.status || "idle";
-	const isRunning = ["running", "preparing", "merging"].includes(String(jobState).toLowerCase());
+	const isRunning = ["queued", "running", "preparing", "merging"].includes(String(jobState).toLowerCase());
 	const logText = Array.isArray(vlmStatus?.logs) ? vlmStatus.logs.join("\n") : (vlmStatus?.log_tail || vlmStatus?.job?.log_tail || "");
 
 	function buildConfigPayload() {
@@ -28667,10 +28670,10 @@ function VlmFinetuneView({ vlmStatus, activeJobId, scopeJobOnly, setScopeJobOnly
 		};
 	}
 
-	async function handleStart() {
+	async function handleStart(resume = false) {
 		setBusy(true);
 		try {
-			const res = await post("/api/v1/train/vlm/start", buildConfigPayload());
+			const res = resume ? await post("/api/v1/train/vlm/resume", {}) : await post("/api/v1/train/vlm/start", buildConfigPayload());
 			notify(res?.message || "VLM LoRA training started.", "ok");
 			void onRefresh();
 		} catch (err) {
@@ -28708,7 +28711,8 @@ function VlmFinetuneView({ vlmStatus, activeJobId, scopeJobOnly, setScopeJobOnly
 							h("span", { className: "rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] px-2.5 py-1 font-mono text-xs", children: `Status: ${jobState}` }),
 							isRunning
 								? jsxs(Button, { variant: "danger", size: "sm", onClick: () => void handleCancel(), children: [h(Square, { className: "h-3.5 w-3.5" }), "Cancel Run"] })
-								: jsxs(Button, { variant: "primary", size: "sm", disabled: busy, onClick: () => void handleStart(), children: [h(Play, { className: "h-3.5 w-3.5" }), busy ? "Starting…" : "Start VLM LoRA Training"] })
+								: jsxs(Button, { variant: "primary", size: "sm", disabled: busy, onClick: () => void handleStart(), children: [h(Play, { className: "h-3.5 w-3.5" }), busy ? "Starting…" : "Start VLM LoRA Training"] }),
+							!isRunning && ["interrupted", "cancelled", "failed", "detached"].includes(jobState) ? h(Button, { variant: "secondary", size: "sm", disabled: busy, onClick: () => void handleStart(true), children: "Resume checkpoint" }) : null
 						]
 					})
 				]
@@ -28809,10 +28813,14 @@ function VlmFinetuneView({ vlmStatus, activeJobId, scopeJobOnly, setScopeJobOnly
 										jsxs("div", {
 											className: "grid grid-cols-1 gap-2.5 sm:grid-cols-2 pt-1",
 											children: [
-												h(SwitchRow, { label: "Freeze vision tower", checked: freezeVision, onChange: setFreezeVision }),
+												h(Field, { label: "Local multi-site YOLO dataset (optional)", children: jsxs("div", { className: "flex gap-2", children: [
+                                    h(Input, { value: localYoloPath, onChange: e => setLocalYoloPath(e.target.value), placeholder: "Blank: reviewed inference jobs" }),
+                                    h(Button, { variant: "outline", size: "icon", onClick: () => void browseServerPath("dir", "Select multi-site YOLO dataset", localYoloPath).then(p => { if (p) setLocalYoloPath(p); }), children: h(FolderOpen,{className:"h-4 w-4"}) })
+                                ] }) }),
+                                h(SwitchRow, { label: "Freeze vision tower", checked: freezeVision, onChange: setFreezeVision }),
 												h(SwitchRow, { label: "Freeze multimodal projector", checked: freezeProjector, onChange: setFreezeProjector }),
 												h(SwitchRow, { label: "Auto-merge LoRA adapter on completion", checked: autoMerge, onChange: setAutoMerge }),
-												h(SwitchRow, { label: "Include needs_review samples", checked: includeNeedsReview, onChange: setIncludeNeedsReview })
+												h("div", { className: "text-xs text-muted-foreground", children: "Training uses human-approved positive samples only." })
 											]
 										})
 									]

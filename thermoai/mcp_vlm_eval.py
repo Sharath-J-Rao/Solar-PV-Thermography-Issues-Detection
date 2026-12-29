@@ -6,7 +6,6 @@ import logging
 import math
 import os
 from pathlib import Path
-import random
 import subprocess
 from typing import Any
 
@@ -237,146 +236,152 @@ def prepare_vlm_dataset_from_yolo_obb(
     yolo_dataset_path: str | Path,
     output_dir: str | Path,
     *,
-    max_samples_per_class: int = 200,
+    max_samples_per_class: int = 0,
     crop_padding: float = 0.25,
     image_max_side: int = 512,
     seed: int = 42,
+    val_fraction: float = 0.2,
 ) -> dict[str, Any]:
-    """Convert YOLO-OBB annotations into class-balanced ShareGPT/Qwen3-VL crop samples + dataset_info.json."""
+    """Stream all eligible YOLO annotations, or apply an explicit per-class cap, with source/site lineage."""
+    import hashlib
+    from .vlm_corpus_collector import resolve_local_site_and_scan_identity
+    from .filesystem import reject_linked_path_components
     src_raw = Path(yolo_dataset_path).expanduser()
     if is_link_or_reparse_point(src_raw):
         raise ValueError("YOLO dataset path cannot be a symbolic link or reparse point.")
-    src_root = src_raw.parent.resolve() if (src_raw.is_file() and src_raw.suffix.casefold() in {".yaml", ".yml"}) else src_raw.resolve()
+    src_root = src_raw.parent.resolve() if src_raw.is_file() and src_raw.suffix.casefold() in {".yaml", ".yml"} else src_raw.resolve()
     if not src_root.is_dir():
         raise ValueError(f"YOLO dataset directory not found: {yolo_dataset_path}")
-
-    out_root = Path(output_dir).expanduser().resolve()
-    if is_link_or_reparse_point(out_root):
+    out_raw = Path(output_dir).expanduser()
+    if is_link_or_reparse_point(out_raw):
         raise ValueError("Output directory cannot be a symbolic link or reparse point.")
+    out_root = out_raw.resolve()
+    if out_root == src_root:
+        raise ValueError("Output must be separate from source dataset.")
     crops_dir = out_root / "crops"
+    if is_link_or_reparse_point(crops_dir):
+        raise ValueError("Crop output cannot be a link.")
     crops_dir.mkdir(parents=True, exist_ok=True)
 
     cmap = load_class_map(DEFAULT_CLASSES_PATH)
     by_id = {int(k): v for k, v in cmap.model_by_index.items()}
-    cap_per_cls = max(1, min(5000, int(max_samples_per_class)))
-    pad_frac = max(0.0, min(1.0, float(crop_padding)))
+    cap = max(0, int(max_samples_per_class))
+    pad = max(0.0, min(1.0, float(crop_padding)))
     max_side = max(128, min(2048, int(image_max_side)))
-
-    # Collect all candidate (img_path, cid, normalized_box_bounds) grouped by class for balanced sampling
-    candidates_by_class: dict[int, list[tuple[Path, tuple[float, float, float, float]]]] = {}
-    for img_p in _discover_images_under(src_root, max_images=10000):
-        lbl_p = _resolve_label_path(img_p)
-        if not lbl_p.is_file() or is_link_or_reparse_point(lbl_p):
-            continue
-        for ln in lbl_p.read_text(encoding="utf-8-sig", errors="replace").splitlines():
-            toks = ln.strip().split()
-            if len(toks) not in {5, 9}:
-                continue
-            try:
-                cid = int(toks[0])
-                vals = [float(v) for v in toks[1:]]
-            except ValueError:
-                logging.getLogger(__name__).debug("Skipped item after recoverable exception at thermoai/mcp_vlm_eval.py:263", exc_info=True)
-                continue
-            if cid not in by_id or not all(math.isfinite(v) for v in vals):
-                continue
-            if len(vals) == 8:
-                xs = vals[0::2]
-                ys = vals[1::2]
-                bx0, bx1 = max(0.0, min(xs)), min(1.0, max(xs))
-                by0, by1 = max(0.0, min(ys)), min(1.0, max(ys))
-            else:
-                cx, cy, bw, bh = vals
-                bx0, bx1 = max(0.0, cx - bw / 2.0), min(1.0, cx + bw / 2.0)
-                by0, by1 = max(0.0, cy - bh / 2.0), min(1.0, cy + bh / 2.0)
-            if bx1 > bx0 and by1 > by0:
-                candidates_by_class.setdefault(cid, []).append((img_p, (bx0, by0, bx1, by1)))
-
-    rng = random.Random(int(seed))
-    records: list[dict[str, Any]] = []
-    class_counts: dict[str, int] = {}
+    class_counts, site_counts, skip_counts = {}, {}, {"missing_label": 0, "invalid_label": 0, "cap": 0, "unreadable_crop": 0, "duplicate": 0}
     sample_seq = 0
-
-    for cid in sorted(candidates_by_class):
-        pool = list(candidates_by_class[cid])
-        rng.shuffle(pool)
-        selected = pool[:cap_per_cls]
-        c_info = by_id[cid]
-        c_name = str(c_info.get("name") or f"class_{cid}")
-        c_disp = str(c_info.get("display_name") or c_name)
-        for img_p, (bx0, by0, bx1, by1) in selected:
-            try:
-                with Image.open(img_p) as im:
-                    rgb = im.convert("RGB")
-                    iw, ih = rgb.size
-                    pw = (bx1 - bx0) * iw
-                    ph = (by1 - by0) * ih
-                    x0 = max(0, int(math.floor(bx0 * iw - pw * pad_frac)))
-                    y0 = max(0, int(math.floor(by0 * ih - ph * pad_frac)))
-                    x1 = min(iw, int(math.ceil(bx1 * iw + pw * pad_frac)))
-                    y1 = min(ih, int(math.ceil(by1 * ih + ph * pad_frac)))
-                    if x1 <= x0 + 2 or y1 <= y0 + 2:
-                        continue
-                    crop = rgb.crop((x0, y0, x1, y1))
-                    if max(crop.size) > max_side:
-                        crop.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
-                    sample_seq += 1
-                    crop_name = f"s{sample_seq:06d}_c{cid:02d}_{c_name}.jpg"
-                    crop_path = crops_dir / crop_name
-                    crop.save(crop_path, format="JPEG", quality=90)
-            except Exception:
-                logger.debug("Skipped unreadable crop source %s", img_p, exc_info=True)
-                continue
-
-            assistant_json = json.dumps({
-                "decision": "confirm",
-                "class_index": cid,
-                "class_name": c_name,
-                "display_name": c_disp,
-            }, ensure_ascii=False)
-            records.append({
-                "messages": [
-                    {
-                        "role": "system",
-                        "content": "You are a Solar PV thermography anomaly classifier following the canonical 41-class IEC TS 62446-3 taxonomy.",
-                    },
-                    {
-                        "role": "user",
-                        "content": "<image>\nClassify the thermal solar PV anomaly centered in this crop and respond in JSON.",
-                    },
-                    {
-                        "role": "assistant",
-                        "content": assistant_json,
-                    },
-                ],
-                "images": [str(crop_path.resolve())],
-                "metadata": {"class_index": cid, "class_name": c_name, "source_image": img_p.name},
-            })
-            class_counts[c_name] = class_counts.get(c_name, 0) + 1
-
     jsonl_path = out_root / "vlm_yolo_sft.jsonl"
-    jsonl_path.write_text(
-        "\n".join(json.dumps(r, ensure_ascii=False) for r in records) + ("\n" if records else ""),
-        encoding="utf-8",
-    )
-    ds_info = {
-        "solarpv_yolo_vlm": {
-            "file_name": jsonl_path.name,
-            "formatting": "sharegpt",
-            "columns": {"messages": "messages", "images": "images"},
-            "tags": {"role_tag": "role", "content_tag": "content", "user_tag": "user", "assistant_tag": "assistant", "system_tag": "system"},
-        }
-    }
-    (out_root / "dataset_info.json").write_text(json.dumps(ds_info, indent=2) + "\n", encoding="utf-8")
-    return {
-        "ok": True,
-        "output_dir": str(out_root),
-        "jsonl_path": str(jsonl_path),
-        "dataset_info_path": str(out_root / "dataset_info.json"),
-        "sample_count": len(records),
-        "classes_covered": len(class_counts),
-        "class_distribution": dict(sorted(class_counts.items(), key=lambda kv: (-kv[1], kv[0]))),
-    }
+    # Write via fresh temporary file; a failed run never publishes half a manifest.
+    temp_path = out_root / ".vlm_yolo_sft.jsonl.tmp"
+    if any(is_link_or_reparse_point(x) for x in (temp_path, jsonl_path)):
+        raise ValueError("Manifest cannot be a link.")
+    with temp_path.open("w", encoding="utf-8") as output:
+        for cur, dirs, files in os.walk(src_root, followlinks=False):
+            folder = Path(cur)
+            dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not is_link_or_reparse_point(folder / d)
+                             and (folder / d).resolve() != out_root)
+            for filename in sorted(files):
+                img_p = folder / filename
+                if img_p.suffix.casefold() not in _IMG_EXTS or not is_regular_nonsymlink_file(img_p):
+                    continue
+                lbl_p = _resolve_label_path(img_p)
+                if not is_regular_nonsymlink_file(lbl_p):
+                    skip_counts["missing_label"] += 1
+                    continue
+                reject_linked_path_components(src_root, lbl_p, label="YOLO label")
+                rel = img_p.relative_to(src_root)
+                image_parts = rel.parts
+                site_parts = image_parts[:image_parts.index("images")] if "images" in image_parts else image_parts[:-1]
+                site_name = "/".join(site_parts) or src_root.name
+                ident = resolve_local_site_and_scan_identity(asset_path=img_p, site_name=site_name,
+                    project_id=str(src_root), module_type=None)
+                seen_labels = set()
+                # Each image is decoded once, and only one image is retained in RAM.
+                try:
+                    with Image.open(img_p) as im, lbl_p.open(encoding="utf-8-sig", errors="replace") as labels:
+                        rgb = im.convert("RGB")
+                        iw, ih = rgb.size
+                        for line_no, ln in enumerate(labels, 1):
+                            toks = ln.split()
+                            if not toks or toks[0].startswith("#"):
+                                continue
+                            try:
+                                cid = int(toks[0])
+                                vals = tuple(float(v) for v in toks[1:])
+                                if cid not in by_id or len(vals) not in {4, 8} or not all(math.isfinite(v) and 0 <= v <= 1 for v in vals):
+                                    raise ValueError("invalid annotation")
+                                if len(vals) == 8:
+                                    xs, ys = vals[0::2], vals[1::2]
+                                    bx0, bx1, by0, by1 = min(xs), max(xs), min(ys), max(ys)
+                                else:
+                                    cx, cy, bw, bh = vals
+                                    bx0, bx1, by0, by1 = cx-bw/2, cx+bw/2, cy-bh/2, cy+bh/2
+                                if bx1 <= bx0 or by1 <= by0 or min(bx0, by0) < 0 or max(bx1, by1) > 1:
+                                    raise ValueError("invalid bounds")
+                            except (ValueError, IndexError):
+                                skip_counts["invalid_label"] += 1
+                                continue
+                            key = (cid, vals)
+                            if key in seen_labels:
+                                skip_counts["duplicate"] += 1
+                                continue
+                            seen_labels.add(key)
+                            info = by_id[cid]
+                            c_name = str(info.get("name") or f"class_{cid}")
+                            if cap and class_counts.get(c_name, 0) >= cap:
+                                skip_counts["cap"] += 1
+                                continue
+                            pw, ph = (bx1-bx0)*iw, (by1-by0)*ih
+                            bounds = (max(0, math.floor(bx0*iw-pw*pad)), max(0, math.floor(by0*ih-ph*pad)),
+                                      min(iw, math.ceil(bx1*iw+pw*pad)), min(ih, math.ceil(by1*ih+ph*pad)))
+                            if bounds[2]-bounds[0] <= 2 or bounds[3]-bounds[1] <= 2:
+                                skip_counts["invalid_label"] += 1
+                                continue
+                            crop = rgb.crop(bounds)
+                            crop.thumbnail((max_side,max_side), Image.Resampling.LANCZOS)
+                            sample_id = hashlib.sha256(json.dumps([str(rel),cid,vals]).encode()).hexdigest()[:24]
+                            crop_path = crops_dir / f"{sample_id}_c{cid:02d}.jpg"
+                            if is_link_or_reparse_point(crop_path):
+                                raise ValueError("Linked crop target forbidden.")
+                            crop.save(crop_path, format="JPEG", quality=90)
+                            assistant = json.dumps({"decision":"confirm","class_index":cid,"class_name":c_name,
+                                "display_name":info.get("display_name",c_name)}, ensure_ascii=False)
+                            rec = {"messages":[{"role":"system","content":"Classify solar PV thermography anomalies by canonical taxonomy."},
+                                {"role":"user","content":"<image>\nClassify the thermal solar PV anomaly centered in this crop and respond in JSON."},
+                                {"role":"assistant","content":assistant}], "images":[str(crop_path.resolve())],
+                                "metadata":{"sample_id":sample_id,"class_index":cid,"class_name":c_name,
+                                    "raw_yolo_class_index":cid,"source_annotation_id":f"{lbl_p.relative_to(src_root)}:{line_no}",
+                                    "source_image":img_p.name,"original_obb":list(vals),"site_id":ident["site_id"],
+                                    "scan_id":ident["scan_id"],"technology":ident["technology"]}}
+                            output.write(json.dumps(rec,ensure_ascii=False)+"\n")
+                            sample_seq += 1
+                            class_counts[c_name] = class_counts.get(c_name,0)+1
+                            site_counts[ident["site_id"]] = site_counts.get(ident["site_id"],0)+1
+                except (OSError, Image.DecompressionBombError):
+                    skip_counts["unreadable_crop"] += 1
+    temp_path.replace(jsonl_path)
+    sites = sorted(site_counts, key=lambda sid: hashlib.sha256(f"{seed}:{sid}".encode()).hexdigest())
+    heldout = set(sites[:min(len(sites)-1, max(1,round(len(sites)*max(0.0,min(0.4,val_fraction)))))]) if len(sites)>1 and val_fraction>0 else set()
+    train_path, eval_path = out_root/"vlm_yolo_train.jsonl", out_root/"vlm_yolo_eval.jsonl"
+    if any(is_link_or_reparse_point(x) for x in (train_path,eval_path,out_root/"dataset_info.json",out_root/"site_split.json")):
+        raise ValueError("Linked dataset manifest forbidden.")
+    with jsonl_path.open(encoding="utf-8") as src, train_path.open("w",encoding="utf-8") as train, eval_path.open("w",encoding="utf-8") as val:
+        for line in src:
+            target = val if json.loads(line)["metadata"]["site_id"] in heldout else train
+            target.write(line)
+    item = {"file_name":train_path.name,"formatting":"sharegpt","columns":{"messages":"messages","images":"images"},
+            "tags":{"role_tag":"role","content_tag":"content","user_tag":"user","assistant_tag":"assistant","system_tag":"system"}}
+    ds_info = {"solarpv_yolo_vlm":item}
+    if heldout:
+        ds_info["solarpv_yolo_vlm_eval"] = {**item,"file_name":eval_path.name}
+    (out_root/"dataset_info.json").write_text(json.dumps(ds_info,indent=2)+"\n",encoding="utf-8")
+    split = {"train_site_ids":[sid for sid in sites if sid not in heldout],"val_site_ids":sorted(heldout),
+             "train_count":sum(n for sid,n in site_counts.items() if sid not in heldout),
+             "eval_count":sum(n for sid,n in site_counts.items() if sid in heldout),"leakage_verified":True}
+    (out_root/"site_split.json").write_text(json.dumps(split,indent=2)+"\n",encoding="utf-8")
+    return {"ok":True,"output_dir":str(out_root),"jsonl_path":str(jsonl_path),"dataset_info_path":str(out_root/"dataset_info.json"),
+            "sample_count":sample_seq,"classes_covered":len(class_counts),"class_distribution":class_counts,
+            "skip_counts":skip_counts,"site_split":split,"max_samples_per_class":cap}
 
 
 def evaluate_model_predictions(

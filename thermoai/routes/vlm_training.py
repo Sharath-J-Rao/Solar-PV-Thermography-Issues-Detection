@@ -51,11 +51,18 @@ def build_vlm_training_router(manager: VLMTrainingManager) -> APIRouter:
         out_dir = str(doc.get("output_dir") or "").strip()
         if not out_dir:
             out_dir = str(manager.app_home / "vlm_sft_packages" / f"yolo_vlm_{Path(src_path).stem}")
+        if getattr(manager, "hosted_data_root", None) is not None:
+            try:
+                allowed_root = manager.app_home / "vlm_sft_packages"
+                reject_linked_path_components(allowed_root, Path(out_dir), label="VLM dataset output")
+                out_dir = str(resolve_within_root(allowed_root, out_dir, label="VLM dataset output", must_exist=False))
+            except Exception as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
         try:
             return prepare_vlm_dataset_from_yolo_obb(
                 src_path,
                 out_dir,
-                max_samples_per_class=int(doc.get("max_samples_per_class", 200)),
+                max_samples_per_class=int(doc.get("max_samples_per_class", 0)),
                 crop_padding=float(doc.get("crop_padding", 0.25)),
                 image_max_side=int(doc.get("image_max_side", 512)),
                 seed=int(doc.get("seed", 42)),
@@ -83,6 +90,13 @@ def build_vlm_training_router(manager: VLMTrainingManager) -> APIRouter:
     def start_vlm_lora_training(request: VLMTrainConfigRequest) -> dict[str, Any]:
         try:
             return manager.start_lora_training(request.model_dump())
+        except VLMTrainerError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.post("/api/v1/train/vlm/resume")
+    def resume_interrupted_vlm_training() -> dict[str, Any]:
+        try:
+            return manager.start_lora_training({"resume_previous": True})
         except VLMTrainerError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 

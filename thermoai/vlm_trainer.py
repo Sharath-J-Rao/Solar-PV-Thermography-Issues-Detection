@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import threading
+import time
 import uuid
 import zipfile
 from typing import Any
@@ -370,11 +371,13 @@ class VLMTrainingManager:
         try:
             saved = json.loads(self._state_file.read_text(encoding="utf-8"))
             if isinstance(saved, dict):
-                if str(saved.get("status") or "").lower() == "running":
-                    saved["status"] = "detached"
-                    saved["message"] = (
-                        "API restarted while VLM job was running. Download VLM Log to inspect subprocess progress."
-                    )
+                if str(saved.get("status") or "").lower() in {"queued", "running"}:
+                    persisted = self.store.get_job_status(str(saved.get("job_id") or ""))
+                    if persisted and persisted.get("status") in {"completed", "failed", "cancelled", "interrupted"}:
+                        saved.update(status=persisted["status"], message=persisted.get("message") or "VLM job ended.")
+                    else:
+                        saved.update(status="detached", message="API restarted. The recorded VLM reservation remains protected; inspect the log and queue before restarting.")
+
                 for k in self._state:
                     if k in saved:
                         self._state[k] = saved[k]
@@ -610,16 +613,32 @@ class VLMTrainingManager:
         else:
             workspace_dir = (managed_vlm_root / f"qwen25vl_sft_{ts}_{uuid.uuid4().hex[:6]}").resolve(strict=False)
 
+        # A new run must never overwrite a prior adapter or best checkpoint.
+        if workspace_dir.is_dir() and any(workspace_dir.iterdir()):
+            workspace_dir = workspace_dir / f"vlm_sft_{ts}_{uuid.uuid4().hex[:6]}"
         workspace_dir.mkdir(parents=True, exist_ok=True)
         normalized_cfg = {**config, "base_model": base_model, "template": template, "lora_target": lora_target}
+        local_dataset = str(config.get("local_yolo_dataset_path") or "").strip()
+        if local_dataset:
+            source = Path(local_dataset).expanduser()
+            if self.hosted_data_root is not None:
+                reject_linked_path_components(self.hosted_data_root, source, label="Local VLM YOLO dataset")
+                source = resolve_within_root(self.hosted_data_root, source, label="Local VLM YOLO dataset", must_exist=True)
+            if is_link_or_reparse_point(source) or not source.exists():
+                raise VLMTrainerError("Local YOLO dataset path is unavailable or linked.")
+            if scope_jid:
+                raise VLMTrainerError("Choose either a local YOLO dataset or a reviewed inference job, not both.")
+            normalized_cfg["positive_only"] = True
+
 
         zip_path = export_vlm_sft_and_rag_package(
             store=self.store,
             app_home=self.app_home,
             project_id=pid,
-            job_id=scope_jid,
+            job_id="__local_yolo_source_only__" if local_dataset else scope_jid,
             include_needs_review=bool(config.get("include_needs_review", False)),
             vlm_train_params=normalized_cfg,
+            positive_only=bool(config.get("positive_only", False)),
         )
         _max_vlm_unpacked = 4 * 1024 * 1024 * 1024
         _unpacked_total = 0
@@ -647,13 +666,52 @@ class VLMTrainingManager:
                             break
                         dst_s.write(buf)
 
+        if local_dataset:
+            from .mcp_vlm_eval import prepare_vlm_dataset_from_yolo_obb
+            converted = prepare_vlm_dataset_from_yolo_obb(source, workspace_dir / "local_yolo_source",
+                max_samples_per_class=0, val_fraction=float(config.get("val_size", 0.1)), image_max_side=max(128, min(2048, int(float(config.get("image_max_pixels") or 1048576) ** 0.5))))
+            local_root = Path(converted["output_dir"])
+            train_name, eval_name = "qwen3_vl_sharegpt_sft.jsonl", "heldout_site_eval.jsonl"
+            for source_name, dest_name in (("vlm_yolo_train.jsonl", train_name), ("vlm_yolo_eval.jsonl", eval_name)):
+                with (local_root / source_name).open(encoding="utf-8") as src, (workspace_dir / dest_name).open("w", encoding="utf-8") as dest:
+                    for line in src:
+                        record = json.loads(line)
+                        user = next(m["content"] for m in record["messages"] if m["role"] == "user")
+                        assistant = next(m["content"] for m in record["messages"] if m["role"] == "assistant")
+                        paths = [Path(path).relative_to(workspace_dir).as_posix() for path in record["images"]]
+                        dest.write(json.dumps({"id":record["metadata"]["sample_id"],"images":paths,
+                            "conversations":[{"from":"human","value":user},{"from":"gpt","value":assistant}]},ensure_ascii=False)+"\n")
+            shutil.copyfile(workspace_dir / train_name, workspace_dir / "qwen2_5_vl_sharegpt_sft.jsonl")
+            shutil.copyfile(local_root / "site_split.json", workspace_dir / "site_split.json")
+            dataset_info_path = workspace_dir / "dataset_info.json"
+            dataset_info = json.loads(dataset_info_path.read_text(encoding="utf-8"))
+            if converted["site_split"]["eval_count"]:
+                dataset_info["solarpv_heldout_site_eval"] = {**dataset_info["solarpv_thermal_vlm_sft"],"file_name":eval_name}
+            dataset_info_path.write_text(json.dumps(dataset_info,indent=2),encoding="utf-8")
+            # The download must contain converted crops, not only the empty template package.
+            local_package = Path(zip_path).with_name(Path(zip_path).stem + "_local.zip")
+            with zipfile.ZipFile(local_package,"w",zipfile.ZIP_DEFLATED,compresslevel=3) as archive:
+                for name in (train_name,"qwen2_5_vl_sharegpt_sft.jsonl",eval_name,"dataset_info.json","site_split.json","train_vlm_lora.py"):
+                    member = workspace_dir / name
+                    if member.is_file(): archive.write(member,name)
+                for crop in (local_root / "crops").glob("*.jpg"):
+                    if crop.is_file() and not is_link_or_reparse_point(crop):
+                        archive.write(crop,crop.relative_to(workspace_dir).as_posix())
+                archive.write(local_root / "vlm_yolo_sft.jsonl","local_yolo_source/source_lineage.jsonl")
+            zip_path = local_package
+
         sft_jsonl = workspace_dir / "qwen2_5_vl_sharegpt_sft.jsonl"
-        sample_lines = [ln for ln in sft_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()] if sft_jsonl.is_file() else []
-        sample_count = len(sample_lines)
+        sample_count = 0
+        if sft_jsonl.is_file():
+            with sft_jsonl.open(encoding="utf-8") as source_lines:
+                sample_count = sum(1 for ln in source_lines if ln.strip())
 
         adapter_dir = workspace_dir / "adapter_output"
         merged_dir = workspace_dir / "merged_model"
-        eff_val = float(config.get("val_size", 0.10) or 0.0) if sample_count >= 10 else 0.0
+        site_split_file = workspace_dir / "site_split.json"
+        site_split = json.loads(site_split_file.read_text(encoding="utf-8")) if site_split_file.is_file() else {}
+        has_site_eval = int(site_split.get("eval_count", 0)) > 0
+        eff_val = 0.0 if normalized_cfg.get("positive_only") else float(config.get("val_size", 0.10) or 0.0) if sample_count >= 10 else 0.0
         qbit_raw = str(config.get("quantization_bit") or "none").strip().lower()
         prec_raw = str(config.get("precision") or "bf16").strip().lower()
         if prec_raw == "bf16":
@@ -703,6 +761,8 @@ class VLMTrainingManager:
         })
         if ft_type == "lora" and qbit_raw in {"4", "8"}:
             train_yaml_dict["quantization_bit"] = int(qbit_raw)
+        if has_site_eval:
+            train_yaml_dict.update(eval_dataset="solarpv_heldout_site_eval", eval_strategy="steps", eval_steps=50, per_device_eval_batch_size=1, load_best_model_at_end=True, metric_for_best_model="eval_loss", greater_is_better=False, save_total_limit=3)
         if eff_val > 0.0:
             train_yaml_dict["val_size"] = round(eff_val, 3)
             train_yaml_dict["eval_strategy"] = "steps"
@@ -731,7 +791,7 @@ class VLMTrainingManager:
         (workspace_dir / "merge_qwen3vl_lora.yaml").write_text(rendered_merge_yaml, encoding="utf-8")
 
         (workspace_dir / "vlm_studio_config.json").write_text(
-            json.dumps({**normalized_cfg, "sample_count": sample_count, "sft_zip_path": str(zip_path)}, indent=2) + "\n",
+            json.dumps({**normalized_cfg, "project_id": pid, "sample_count": sample_count, "heldout_eval_count": int(site_split.get("eval_count", 0)), "sft_zip_path": str(zip_path)}, indent=2) + "\n",
             encoding="utf-8",
         )
         return {
@@ -744,6 +804,7 @@ class VLMTrainingManager:
             "adapter_output_dir": str(adapter_dir),
             "merged_output_dir": str(merged_dir),
             "sample_count": sample_count,
+            "heldout_eval_count": int(site_split.get("eval_count", 0)),
             "template": template,
         }
 
@@ -767,21 +828,59 @@ class VLMTrainingManager:
                 terminate_process_tree(proc.pid, grace_seconds=3.0)
             raise
 
+    def _prepare_interrupted_resume(self) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Resume only the recorded interrupted local workspace with a complete checkpoint."""
+        with self._lock:
+            state = dict(self._state)
+        if state.get("kind") != "vlm_lora_sft" or state.get("status") not in {"interrupted", "cancelled", "failed", "detached"}:
+            raise VLMTrainerError("No interrupted VLM LoRA run is available to resume.")
+        prior = self.store.get_job_status(str(state.get("job_id") or ""))
+        if not prior or prior.get("status") not in {"interrupted", "cancelled", "failed"}:
+            raise VLMTrainerError("Previous VLM reservation is not terminal; stop the recorded worker safely first.")
+        ws = Path(str(state.get("workspace_dir") or ""))
+        if not ws.is_absolute() or not ws.is_dir() or is_link_or_reparse_point(ws):
+            raise VLMTrainerError("Previous VLM workspace is unavailable.")
+        if self.hosted_data_root is not None:
+            reject_linked_path_components(self.hosted_data_root, ws, label="VLM resume workspace")
+            ws = resolve_within_root(self.hosted_data_root, ws, label="VLM resume workspace", must_exist=True)
+        config_path, adapter = ws / "vlm_studio_config.json", ws / "adapter_output"
+        if is_link_or_reparse_point(config_path) or is_link_or_reparse_point(adapter) or not config_path.is_file():
+            raise VLMTrainerError("Resume lineage/configuration cannot be verified.")
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        if str(config.get("project_id") or "") != str(prior.get("project_id") or ""):
+            raise VLMTrainerError("Resume workspace project ownership does not match the previous job.")
+        checkpoints = []
+        for candidate in adapter.glob("checkpoint-*"):
+            if candidate.is_dir() and not is_link_or_reparse_point(candidate) and candidate.name[11:].isdigit():
+                required = [candidate / x for x in ("trainer_state.json", "optimizer.pt", "scheduler.pt")]
+                if all(x.is_file() and not is_link_or_reparse_point(x) for x in required):
+                    checkpoints.append((int(candidate.name[11:]),candidate))
+        if not checkpoints:
+            raise VLMTrainerError("No complete resumable checkpoint exists; previous weights are preserved.")
+        checkpoint = max(checkpoints)[1]
+        original_yaml = ws / "train_qwen25vl_lora.yaml"
+        if not original_yaml.is_file() or is_link_or_reparse_point(original_yaml):
+            raise VLMTrainerError("Original training configuration is missing.")
+        from .core.filesystem import atomic_write_text
+        resume_yaml = ws / "train_resume.yaml"
+        text = original_yaml.read_text(encoding="utf-8").replace("overwrite_output_dir: true","overwrite_output_dir: false").replace("overwrite_output_dir: True","overwrite_output_dir: False")
+        if "resume_from_checkpoint:" in text:
+            raise VLMTrainerError("Original training configuration already contains a resume override.")
+        atomic_write_text(resume_yaml, text + "\nresume_from_checkpoint: " + json.dumps(checkpoint.as_posix()) + "\n",mode=0o600)
+        config["lora_backend"] = "llamafactory"
+        return config, {"project_id": prior["project_id"], "workspace_dir":str(ws),"sft_zip_path":config.get("sft_zip_path"),
+                         "train_yaml_path":str(resume_yaml),"merge_yaml_path":str(ws/"merge_qwen25vl_lora.yaml"),
+                         "adapter_output_dir":str(adapter),"merged_output_dir":str(ws/"merged_model"),
+                         "sample_count":int(config.get("sample_count",0)),"heldout_eval_count":int(config.get("heldout_eval_count",0)),
+                         "template":config["template"]}
+
     def start_lora_training(self, config: dict[str, Any]) -> dict[str, Any]:
         """Stage workspace and launch `llamafactory-cli train` in a supervised background thread."""
         if self.hosted_mode and os.environ.get("SOLARPV_ALLOW_HOSTED_VLM_TRAINING") != "1":
             raise VLMTrainerError("Subprocess VLM LoRA training is disabled in multi-user hosted mode unless SOLARPV_ALLOW_HOSTED_VLM_TRAINING=1.")
         with self._lock:
-            if self._state.get("status") == "running" or (self._proc is not None and self._proc.poll() is None):
+            if self._state.get("status") in {"queued", "running"} or (self._proc is not None and self._proc.poll() is None):
                 raise VLMTrainerError("A VLM training or Ollama build job is already running.")
-
-        if hasattr(self.store, "list_active_jobs"):
-            active_gpu_jobs = [j for j in (self.store.list_active_jobs() or []) if j.get("kind") in {"training", "inference"}]
-            if active_gpu_jobs:
-                raise VLMTrainerError(
-                    f"Another GPU job ({active_gpu_jobs[0].get('kind')} {str(active_gpu_jobs[0].get('id'))[:8]}) is currently active. "
-                    "Wait for it to finish or pause/cancel it before starting VLM LoRA fine-tuning to prevent VRAM OOM."
-                )
 
         # PNP-02: Respect explicit Switchboard OFF state for vlm_lora_studio while preserving default behavior.
         try:
@@ -793,21 +892,27 @@ class VLMTrainingManager:
             raise
         except Exception:
             logging.getLogger(__name__).debug("ConnectorRegistry vlm_lora_studio check skipped", exc_info=True)
-        # Evict any cached multi-GB orthomosaic RAM buffer before staging VLM LoRA training.
-        try:
-            from .inference import clear_cached_in_memory_orthomosaic
-            clear_cached_in_memory_orthomosaic()
-        except Exception:
-            logging.getLogger(__name__).debug("Pre-VLM-LoRA orthomosaic RAM cache eviction skipped", exc_info=True)
-        prepared = self.prepare_workspace(config)
+        resuming = bool(config.get("resume_previous"))
+        if resuming:
+            config, prepared = self._prepare_interrupted_resume()
+        else:
+            config = {**config, "positive_only": bool(config.get("positive_only", True))}
+            prepared = self.prepare_workspace(config)
         if int(prepared["sample_count"]) < 1:
             raise VLMTrainerError(
-                "0 reviewed detections (Confirmed or Rejected/Excluded) were found to train on. "
-                "Confirm/reject detections or run Batch Folder / GeoJSON Compare first."
+                "0 eligible training samples were found. "
+                "Provide a local annotated YOLO dataset or approve positive detections first."
             )
 
         ws_dir_check = Path(prepared["workspace_dir"])
-        lora_res = resolve_lora_trainer_command(ws_dir_check, preferred_backend=str(config.get("lora_backend") or "auto"), app_home=self.app_home)
+        backend = str(config.get("lora_backend") or "auto")
+        if prepared.get("heldout_eval_count") and backend == "auto":
+            backend = "llamafactory"
+        lora_res = resolve_lora_trainer_command(ws_dir_check, preferred_backend=backend, app_home=self.app_home)
+        if resuming and lora_res["engine"] not in {"llamafactory-cli", "python -m llamafactory.cli"}:
+            raise VLMTrainerError("Resuming a checkpoint requires the original LLaMA-Factory backend.")
+        if prepared.get("heldout_eval_count") and lora_res["engine"] == "unsloth-fastvision":
+            raise VLMTrainerError("Held-out site evaluation requires LLaMA-Factory; use that backend to avoid silently skipping evaluation.")
         if lora_res["engine"] == "unsloth-fastvision" and (
             str(config.get("quantization_bit") or "none").strip() == "8"
             or str(config.get("finetuning_type") or "lora").strip() != "lora"
@@ -835,6 +940,8 @@ class VLMTrainingManager:
             str(prepared["template"]), app_home=self.app_home, python_exe=lora_res.get("python_path")
         )
         if eff_runtime_tpl != prepared["template"] and lora_res["engine"] != "unsloth-fastvision":
+            if resuming:
+                raise VLMTrainerError("The original checkpoint template is not supported by the installed backend.")
             for yf_p in (Path(prepared["train_yaml_path"]), Path(prepared["merge_yaml_path"]), ws_dir_check / "train_qwen3vl_lora.yaml", ws_dir_check / "merge_qwen3vl_lora.yaml"):
                 if yf_p.is_file():
                     yf_p.write_text(
@@ -849,12 +956,12 @@ class VLMTrainingManager:
         auto_merge = bool(config.get("auto_merge_lora", True)) and str(config.get("finetuning_type") or "lora") == "lora"
 
         with self._lock:
-            if self._state.get("status") == "running" or (self._proc is not None and self._proc.poll() is None):
+            if self._state.get("status") in {"queued", "running"} or (self._proc is not None and self._proc.poll() is None):
                 raise VLMTrainerError("A VLM job is already running.")
             # Atomic SQLite admission is authoritative across API and worker processes.
             try:
                 with self._accelerator_guard():
-                    self.store.reserve_vlm_accelerator(job_id, str(prepared["project_id"]))
+                    admission = self.store.reserve_vlm_accelerator(job_id, str(prepared["project_id"]), queue_if_busy=True)
             except Exception as exc:
                 raise VLMTrainerError(str(exc)) from exc
             self._cancel_requested = False
@@ -862,14 +969,14 @@ class VLMTrainingManager:
             self._state = {
                 "job_id": job_id,
                 "kind": "vlm_lora_sft",
-                "status": "running",
-                "message": f"Running {lora_res['engine']} ({prepared['template']}) on {prepared['sample_count']} reviewed crop(s)…",
+                "status": admission,
+                "message": "Waiting for the shared accelerator." if admission == "queued" else f"Running {lora_res['engine']} ({prepared['template']}) on {prepared['sample_count']} reviewed crop(s)…",
                 "workspace_dir": prepared["workspace_dir"],
                 "adapter_output_dir": prepared["adapter_output_dir"],
                 "merged_output_dir": prepared["merged_output_dir"] if auto_merge else None,
                 "sft_zip_path": prepared["sft_zip_path"],
                 "sample_count": prepared["sample_count"],
-                "started_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "started_at": datetime.now(timezone.utc).isoformat(timespec="seconds") if admission == "running" else None,
                 "finished_at": None,
                 "return_code": None,
                 "ollama_model_name": None,
@@ -880,6 +987,34 @@ class VLMTrainingManager:
             cmd_train = ([*lora_res["cmd_prefix"]] if is_direct_py else [*lora_res["cmd_prefix"], "train", str(prepared["train_yaml_path"])])
             rc = -1
             try:
+                # A queued VLM request owns no GPU until SQLite grants the FIFO claim.
+                while admission == "queued":
+                    with self._lock:
+                        if self._cancel_requested:
+                            self._state.update(status="cancelled", message="VLM training cancelled before dispatch.")
+                            return
+                    persisted = self.store.get_job_status(job_id)
+                    if not persisted or persisted.get("status") != "queued":
+                        raise VLMTrainerError("VLM queued reservation is no longer active.")
+                    with self._accelerator_guard():
+                        claimed = self.store.claim_vlm_accelerator(job_id)
+                    if claimed:
+                        with self._lock:
+                            self._state.update(status="running", message="VLM acquired the shared accelerator.",
+                                               started_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+                        self._persist_state()
+                        break
+                    time.sleep(0.5)
+                with self._lock:
+                    if self._cancel_requested:
+                        self._state.update(status="cancelled", message="VLM training cancelled before launch.")
+                        return
+                # Never evict an active inference job's raster cache while waiting.
+                try:
+                    from .inference import clear_cached_in_memory_orthomosaic
+                    clear_cached_in_memory_orthomosaic()
+                except Exception:
+                    logging.getLogger(__name__).debug("VLM cache eviction skipped", exc_info=True)
                 self._append_log(f"$ {' '.join(cmd_train)}", log_file)
                 if self._cancel_requested:
                     raise VLMTrainerError("Cancelled before subprocess launch.")
@@ -935,6 +1070,26 @@ class VLMTrainingManager:
                             m_proc.stdout.close()
                     rc = m_proc.wait()
 
+                if rc == 0 and not self._cancel_requested:
+                    adapter_dir = Path(prepared["adapter_output_dir"])
+                    weight_files = [p for p in adapter_dir.glob("*") if p.is_file() and
+                                    (p.name.startswith("adapter_model.") or p.name.endswith((".safetensors", ".bin")))]
+                    if not weight_files:
+                        raise VLMTrainerError("Training exited successfully but produced no model weights.")
+                    merged_dir = Path(prepared["merged_output_dir"])
+                    merged_ready = bool(auto_merge and merged_dir.is_dir() and (merged_dir / "config.json").is_file()
+                                        and any(merged_dir.glob("*.safetensors")))
+                    if auto_merge and not is_direct_py and not merged_ready:
+                        raise VLMTrainerError("LoRA merge returned successfully but standalone model weights/config are missing.")
+                    from .core.filesystem import atomic_write_json
+                    atomic_write_json(ws_dir / "training_artifact_manifest.json", {
+                        "job_id":job_id,"backend":lora_res["engine"],"template":prepared["template"],
+                        "adapter_output_dir":str(adapter_dir),"adapter_weight_files":[p.name for p in weight_files],
+                        "merged_output_dir":str(merged_dir) if merged_ready else None,
+                        "heldout_eval_count":int(prepared.get("heldout_eval_count",0)),
+                        "deployment_status":"candidate_not_promoted",
+                        "evaluation_required":True,
+                    },mode=0o600)
                 with self._lock:
                     self._proc = None
                     self._state["return_code"] = rc
@@ -946,7 +1101,7 @@ class VLMTrainingManager:
                         self._state["status"] = "completed"
                         self._state["message"] = (
                             f"VLM LoRA fine-tuning completed! Adapter saved to {prepared['adapter_output_dir']}"
-                            + (f" and merged checkpoint saved to {prepared['merged_output_dir']}." if auto_merge else ".")
+                            + (f" and merged checkpoint saved to {prepared['merged_output_dir']}." if merged_ready else ".")
                         )
                     else:
                         self._state["status"] = "failed"
@@ -1002,7 +1157,7 @@ class VLMTrainingManager:
         except Exception:
             logging.getLogger(__name__).debug("ConnectorRegistry vlm_lora_studio check skipped in build_ollama_domain_model", exc_info=True)
         with self._lock:
-            if self._state.get("status") == "running" or (self._proc is not None and self._proc.poll() is None):
+            if self._state.get("status") in {"queued", "running"} or (self._proc is not None and self._proc.poll() is None):
                 raise VLMTrainerError("A VLM training or Ollama build job is already running.")
 
         base_tag = str(request_cfg.get("ollama_base_model") or "qwen3-vl:8b-instruct").strip()
@@ -1138,7 +1293,7 @@ class VLMTrainingManager:
         if self.hosted_mode:
             raise VLMTrainerError("In-app package installation is disabled in multi-user hosted mode.")
         with self._lock:
-            if self._state.get("status") == "running" or (self._proc is not None and self._proc.poll() is None):
+            if self._state.get("status") in {"queued", "running"} or (self._proc is not None and self._proc.poll() is None):
                 raise VLMTrainerError("Another VLM job or installation is already running.")
             self._cancel_requested = False
             self._logs.clear()
@@ -1264,7 +1419,7 @@ class VLMTrainingManager:
         with self._lock:
             proc = self._proc
             if proc is None or proc.poll() is not None:
-                if self._state.get("status") == "running" and self._state.get("kind") == "vlm_lora_sft":
+                if self._state.get("status") in {"queued", "running"} and self._state.get("kind") == "vlm_lora_sft":
                     self._cancel_requested = True
                     self._state["message"] = "Cancellation requested before the next VLM subprocess starts."
                     return {**dict(self._state), "cancelled": True}

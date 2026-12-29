@@ -1,0 +1,9 @@
+{
+  "version": "2.13.0.0",
+  "checkpoint": "cp0259-v2-13-0-0-local-vlm",
+  "display_name": "HelioRise \u2014 Solar PV Thermography Workstation",
+  "package_scope": "Windows SQLite pooled-handle restore cleanup; Authoritative local prior-scan site-memory retrieval and provenance; Durable FIFO VLM/shared GPU dispatch and cancellation; Positive-only reviewed source with cursor-paged full lineage/deduplication; Site-held-out evaluation and checkpoint retention; Streaming unlimited local YOLO-to-VLM conversion; Local multi-site dataset UI/route/workspace integration; Artifact integrity gate and candidate-only manifest; Explicit interrupted LLaMA-Factory checkpoint resume",
+  "built_utc": "2026-12-29T01:51:38.927553+00:00",
+  "parent_archive": "HelioRise_v2.12.0.0_cp0258.zip",
+  "parent_sha256": "1ce33cd8cce26c950f17ac190c39d4e518cb19a18335b35bcf23008d76bf95d7"
+}

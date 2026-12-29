@@ -1,3 +1,20 @@
+# Checkpoint 259 - HelioRise v2.13.0.0 (2026-12-29)
+
+Nine local implementation units (21 across cp0258-0259):
+- Windows SQLite pooled-handle restore cleanup
+- Authoritative local prior-scan site-memory retrieval and provenance
+- Durable FIFO VLM/shared GPU dispatch and cancellation
+- Positive-only reviewed source with cursor-paged full lineage/deduplication
+- Site-held-out evaluation and checkpoint retention
+- Streaming unlimited local YOLO-to-VLM conversion
+- Local multi-site dataset UI/route/workspace integration
+- Artifact integrity gate and candidate-only manifest
+- Explicit interrupted LLaMA-Factory checkpoint resume
+
+59 targeted tests passed; Python 3.10 AST and inline Node JavaScript checks passed. Independent synthetic site reference/withdrawal, FIFO, and local two-site SFT workspace probes passed. Frozen tests unchanged. Full suite blocked locally by missing defusedxml; actual GPU training, resume, evaluation and deployment acceptance not performed. Parent CI and Security workflows were cancelled, not passed.
+
+Next: Phase 1 real model evaluation, registered deployment, rollback, restart and target-host acceptance; residual CI/audit. Phase 2 QGIS explicitly deferred by user on 2026-12-29; Phase 3 website and Phase 4 future extensions deferred. Optional previous-scan issue-vector reconciliation (all three modes; only multi-scan) to be implemented last, conservatively retaining unverified issues. HR98 remains deferred. MCP source rewrite not a priority.
+
 # Targeted verification - HelioRise v2.12.0.0 / cp0258 (2026-12-29)
 
 12 completed local implementation/fix units: raw YOLO provenance; positive corpus trust/correction withdrawal; per-asset corpus attribution; shared durable VLM accelerator admission; LoRA parameter fidelity; restrictive symlink diagnostics; Pillow constraint; Callable import; pending queue heading; disk preflight ordering; NoData validity; durable job-event ordering and terminal handshake. Trusted site-memory snapshot foundation also verified; actual retrieval, full GPU queue dispatch, live backend validation and Phase 2 remain open.

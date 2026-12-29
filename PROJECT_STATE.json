@@ -1,11 +1,11 @@
 {
   "project": "HelioRise",
-  "version": "2.12.0.0",
-  "archive_filename": "HelioRise_v2.12.0.0_cp0258.zip",
-  "parent_filename": "HelioRise_v2.11.1.1_cp0257.zip",
-  "parent_sha256": "6d5ab604b65e3249fd64e43764e6e022774e79197caa4f245acdfb79b66144b3",
-  "source_revision": "HelioRise_v2.11.1.1_cp0257.zip (SHA-256 6d5ab604b65e3249fd64e43764e6e022774e79197caa4f245acdfb79b66144b3)",
-  "last_verified_build": "HelioRise_v2.12.0.0_cp0258.zip: targeted verification only; Latest batch: 45 passed (job event, inference worker runtime, worker control). Local site-memory revision/withdrawal and equal-timestamp SQLite event ordering independent probes passed. Prior targeted batches: 35, 47 (2 skipped), 8 and 10 tests passed (overlapping suites). Full local collection blocked by absent defusedxml; rasterio DLL warning observed. Baseline GitHub Security failed and CI reported Ubuntu 15 / Windows 23 failures; residual issues and fresh CI remain open. No GPU training initiated; tests/ unchanged.",
+  "version": "2.13.0.0",
+  "archive_filename": "HelioRise_v2.13.0.0_cp0259.zip",
+  "parent_filename": "HelioRise_v2.12.0.0_cp0258.zip",
+  "parent_sha256": "1ce33cd8cce26c950f17ac190c39d4e518cb19a18335b35bcf23008d76bf95d7",
+  "source_revision": "fd4933d26dcdc219e95d75eba324ea86a0bb9a17",
+  "last_verified_build": "59 targeted tests passed; Python 3.10 AST and inline Node JavaScript checks passed. Independent synthetic site reference/withdrawal, FIFO, and local two-site SFT workspace probes passed. Frozen tests unchanged. Full suite blocked locally by missing defusedxml; actual GPU training, resume, evaluation and deployment acceptance not performed. Parent CI and Security workflows were cancelled, not passed.",
   "completed_ids": [
     "HR-22-DEP-01",
     "HR-22-DEP-02",
@@ -813,7 +813,16 @@
     "CP0258-VLM-ACCELERATOR-ADMISSION",
     "CP0258-LORA-CONFIG-FIDELITY",
     "CP0258-DATASET-REGRESSION-FIXES",
-    "CP0258-JOB-EVENT-ORDER"
+    "CP0258-JOB-EVENT-ORDER",
+    "CP0259-SQLITE-RESTORE",
+    "CP0259-SITE-RETRIEVAL",
+    "CP0259-SHARED-FIFO",
+    "CP0259-POSITIVE-SFT",
+    "CP0259-SITE-HOLDOUT",
+    "CP0259-STREAM-YOLO",
+    "CP0259-LOCAL-DATASET",
+    "CP0259-ARTIFACT-GATE",
+    "CP0259-CHECKPOINT-RESUME"
   ],
   "open_ids": [
     "DECISION-03-AUD01-POSITIVE-ONLY-VS-FROZEN-TEST",
@@ -824,17 +833,19 @@
     "PEND-08-WS14-PYTEST-CUDA-AND-LINTERS",
     "REV33-CANVAS-01-60FPS-AND-SPLIT-BUNDLE",
     "REM-01A-THIN-BAT-WRAPPERS",
-    "HR-98-DEFER-VLM-MACRO-SCANNER"
+    "HR-98-DEFER-VLM-MACRO-SCANNER",
+    "OPTIONAL-MULTI-SCAN-PREVIOUS-VECTOR-RECONCILIATION"
   ],
   "decisions": {
     "DECISION-01": "CONFIRMED (2026-12-28): Keep 8 MiB _MAX_RESPONSE_BYTES in thermoai/mcp_server.py:30 and updated tests/test_mcp_server.py:163 to 8 MiB + 1.",
     "DECISION-02": "CONFIRMED (2026-12-28): Keep SSE-first subscribeJobLifecycle in thermoai/web/index.html, updated tests/test_vlm_review_ui.py for Node 20+ SSE + polling fallback, and fixed cp0108 docstring raw-string SyntaxWarning.",
-    "MINOR_VERSION_INCREMENT": "CONFIRMED (2026-12-28): Bumped version from v2.10.0.0 to v2.11.0.0 across all active package, launcher, HTTP UA, BUILD_INFO, and tracking files."
+    "MINOR_VERSION_INCREMENT": "CONFIRMED (2026-12-28): Bumped version from v2.10.0.0 to v2.11.0.0 across all active package, launcher, HTTP UA, BUILD_INFO, and tracking files.",
+    "PHASE-2": "Deferred by user 2026-12-29"
   },
   "active_jobs": [],
   "environment_limits": [
     "Windows Python 3.10.11 workspace; full local collection blocked by missing defusedxml; live CUDA/QGIS acceptance pending; GitHub CI asynchronous."
   ],
-  "next_action": "Continue CP255-P1-U3: wire authoritative site-memory retrieval and shared queued VLM dispatch; triage remaining CI failures, then Phase 2.",
-  "checkpoint": 258
+  "next_action": "Next: Phase 1 real model evaluation, registered deployment, rollback, restart and target-host acceptance; residual CI/audit. Phase 2 QGIS explicitly deferred by user on 2026-12-29; Phase 3 website and Phase 4 future extensions deferred. Optional previous-scan issue-vector reconciliation (all three modes; only multi-scan) to be implemented last, conservatively retaining unverified issues. HR98 remains deferred. MCP source rewrite not a priority.",
+  "checkpoint": 259
 }

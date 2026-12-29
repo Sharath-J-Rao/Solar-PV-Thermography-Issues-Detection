@@ -1,6 +1,6 @@
-# PENDING_TASKS.md — HelioRise (`v2.11.1.1` / `cp0257`)
+# PENDING_TASKS.md - HelioRise (v2.13.0.0 / cp0259)
 
-## Active Sequential Implementation Queue - CP255 Master (`v2.12.0.0`)
+## Active Sequential Implementation Queue - CP255 Master (`v2.13.0.0`)
 
 > **Completed in `cp0256`–`cp0257` (`v2.11.1.1`):**
 > - **`cp0256`:** Bundled CP255 revalidation & Plug-and-Play maps; fixed `AUD-06` (VLM hierarchy whitelist), `AUD-07` (strict VLM tech normalization), and `AUD-12` (Ollama Modelfile 41-class taxonomy prompt).
@@ -11,21 +11,21 @@
 ### Priority 0 — User Decision Still Open (`tests/` Frozen Per Section 19)
 
 1. **`DECISION-03` (`AUD-01` vs Frozen `tests/test_v2_9_67_38:171`) | Legacy `VLMTrainingManager` Positive-Only Scope**
-   - **Status:** New `SiteVLMCorpusCollector` (`cp0257`) is strictly `positive_only=True` by default while legacy `VLMTrainingManager.prepare_workspace()` remains backward-compatible with frozen `test_v2_9_67_38:171`. Confirm keeping this split (recommended) or explicitly authorize updating `test_v2_9_67_38`.
+   - **Status:** New `SiteVLMCorpusCollector` (`cp0257`) is strictly `positive_only=True` by default while legacy `VLMTrainingManager.prepare_workspace()` remains backward-compatible with frozen `test_v2_9_67_38:171`. Preserved legacy direct helper and frozen test; active training requires positive-only scope.
 
 ---
 
 ### Priority 1 — Next Autonomous CP255 Implementation Units (Phase 1 -> Phase 2)
 
 2. **`CP255-P1-U3` (`cp0258` — `AUD-05`, `AUD-08`, `AUD-09`, `AUD-10`, `AUD-26`) | Pre-Consolidation Raw Class Capture, Automatic Local Site Memory & Shared Accelerator Queue for VLM Training**
-   - **First action to resume:** Resume cp0259: trusted site-memory retrieval against current authoritative review state, queued VLM dispatch, live backend validation, then remaining CI failures. cp0258 lineage and reservation admission are implemented; partial units stay open.
-3. **`CP255-P2` (`AUD-19`, Option 2 Nearest-Image/Raw-Pixel Markers/Radiometry, QGIS GeoJSON Quality Engine)**
+   - **First action to resume:** cp0259 implements retrieval and FIFO dispatch. Remaining: live backend evaluation, registered deployment/rollback and restart acceptance, CI triage.
+3. **DEFERRED (user-approved) - `CP255-P2` (`AUD-19`, Option 2 Nearest-Image/Raw-Pixel Markers/Radiometry, QGIS GeoJSON Quality Engine)**
 
 ---
 
 ### Priority 2 — Verification Sweeps & Target-Host Gates
 
-4. **`PEND-09` | Two Consecutive Post-Edit Independent Clean Verification Sweeps (`0/2` — Reset After `cp0258`)**
+4. **`PEND-09` | Two Consecutive Post-Edit Independent Clean Verification Sweeps (`0/2` — Reset After `cp0259`)**
 5. **`PEND-08` (`HR-WS14-BOOT`, `HR-P1`–`HR-P4`, `M-04`, `M-12`) | Windows WS14 Full Pytest (`271` Suites), Live Browser 1700% Canvas Check, 24 GB CUDA GPU/YOLOE Recovery Recall & Official Linters**
 6. **`REV33-CANVAS-01` (Node/npm split frontend) & `REM-01a` (thin `.bat` wrappers).**
 
@@ -34,3 +34,6 @@
 ## Deferred Future-Version Tasks (Explicitly Excluded From This Build)
 
 - **`HR-98` (`HR-98-DEFER-VLM-MACRO-SCANNER`, alias `HR-130-DEFER-VLM-MACRO-SCANNER`) | String / Tracker / Combiner-Box Offline VLM Macro Scanner — `DEFERRED (Future Version — Keep Out of This Build)`**
+
+
+Next: Phase 1 real model evaluation, registered deployment, rollback, restart and target-host acceptance; residual CI/audit. Phase 2 QGIS explicitly deferred by user on 2026-12-29; Phase 3 website and Phase 4 future extensions deferred. Optional previous-scan issue-vector reconciliation (all three modes; only multi-scan) to be implemented last, conservatively retaining unverified issues. HR98 remains deferred. MCP source rewrite not a priority.
