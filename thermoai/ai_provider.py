@@ -635,11 +635,13 @@ def _normalize_response(provider: Provider, result: dict[str, Any]) -> dict[str,
 
 def chat(messages: list[dict[str, Any]], *, tools: list[dict[str, Any]] | None = None,
          max_tokens: int = 1200, temperature: float = 0.2, target: str = "copilot",
-         timeout: float | None = None, model_override: str | None = None) -> dict[str, Any]:
+         timeout: float | None = None, model_override: str | None = None, local_only: bool = False) -> dict[str, Any]:
     """Call configured providers in order; fall back on quota or service failures."""
     norm_target = str(target or "copilot").strip().casefold()
     eff_timeout = float(timeout) if timeout is not None else (240.0 if norm_target in {"vlm", "vlm_strict"} else 90.0)
     providers = configured_providers(target=norm_target)
+    if local_only:
+        providers = [p for p in providers if urlsplit(p.base_url).hostname in {"localhost", "127.0.0.1", "::1"}]
     if model_override and str(model_override).strip() and providers:
         clean_ov = str(model_override).strip()
         providers = [Provider(p.name, p.api_key, clean_ov, p.base_url) for p in providers]

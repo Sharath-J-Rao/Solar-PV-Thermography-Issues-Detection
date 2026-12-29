@@ -265,6 +265,55 @@ def build_site_level_vlm_splits(
     }
 
 
+def retrieve_trusted_site_references(
+    store: Any, asset: dict[str, Any], detection: dict[str, Any], *,
+    project_id: str, job_id: str, module_type: str | None = None,
+    max_references: int = 2,
+) -> list[dict[str, Any]]:
+    """Retrieve earlier same-site/class human references from authoritative SQLite review state."""
+    current_path = str(asset.get("asset_path") or asset.get("path") or "")
+    current = resolve_local_site_and_scan_identity(
+        asset_path=current_path, site_name=asset.get("site_name"),
+        project_id=project_id, module_type=asset.get("module_type") or module_type,
+    )
+    if not project_id or not current_path or current["site_slug"] == "site_unnamed" or current["technology"] not in {"thin_film", "crystalline_silicon"}:
+        return []
+    # Do not read an untrusted snapshot or send cross-project imagery to a provider.
+    from .auto_vlm_review import allowed_vlm_reclassification_targets
+    from .config import load_class_map
+    children = allowed_vlm_reclassification_targets(detection.get("class_name"), technology=current["technology"])
+    indices = {int(detection.get("class_index", detection.get("model_index", -1)))}
+    if children:
+        indices.update(int(i) for i, info in load_class_map().model_by_index.items() if info["name"] in children)
+    refs = []
+    for row in store.list_trusted_site_reference_candidates(project_id, sorted(indices)):
+        path = str(row.get("asset_path") or "")
+        source_job = str(row.get("source_job_id") or "")
+        if not path or not source_job or source_job == job_id or os.path.normcase(path) == os.path.normcase(current_path):
+            continue
+        request = row.get("source_request") or {}
+        prior = resolve_local_site_and_scan_identity(
+            asset_path=path, site_name=request.get("site_name"), project_id=project_id,
+            module_type=row.get("module_technology") or request.get("module_type"),
+        )
+        if prior["site_id"] != current["site_id"] or prior["technology"] != current["technology"] or prior["scan_id"] == current["scan_id"]:
+            continue
+        # Reject ambiguous generic folder names and unrelated mounts with identical slugs.
+        if not asset.get("site_name") or not request.get("site_name"):
+            if Path(path).parent.resolve() != Path(current_path).parent.resolve():
+                continue
+        # Persisted detection polygons are source pixels, even for georeferenced assets.
+        geometry = row.get("geometry") or {}
+        poly = geometry.get("polygon")
+        if not isinstance(poly, list) or len(poly) < 3 or not is_regular_nonsymlink_file(Path(path)):
+            continue
+        refs.append({"asset_path": path, "polygon": poly, "class_name": row["class_name"],
+                     "detection_id": row["id"], "site_id": prior["site_id"], "scan_id": prior["scan_id"]})
+        if len(refs) >= max(1, min(2, int(max_references))):
+            break
+    return refs
+
+
 class SiteVLMCorpusCollector:
     """Thread-safe, idempotent, positive-only incremental multi-site VLM SFT corpus collector."""
 

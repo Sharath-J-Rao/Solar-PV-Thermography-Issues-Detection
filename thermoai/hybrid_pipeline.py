@@ -708,6 +708,7 @@ def export_vlm_sft_and_rag_package(
     job_id: str | None = None,
     include_needs_review: bool = False,
     vlm_train_params: dict[str, Any] | None = None,
+    positive_only: bool = False,
 ) -> Path:
     """Export a complete VLM Fine-Tuning (SFT LoRA) & RAG Corpus ZIP from reviewed SolarPV detections."""
     from .config import canonical_class_entries, inference_display_name
@@ -719,20 +720,21 @@ def export_vlm_sft_and_rag_package(
     taxonomy = sorted(canonical_class_entries(), key=lambda c: int(c["model_index"]))
     by_idx = {int(c["model_index"]): c for c in taxonomy}
 
+    from .vlm_corpus_collector import resolve_local_site_and_scan_identity, build_site_level_vlm_splits
     jobs_to_scan: list[dict[str, Any]] = []
     if job_id:
         j = store.get_job(job_id)
-        if j and j.get("kind") == "inference" and j.get("run_id"):
+        if j and j.get("kind") == "inference" and j.get("run_id") and (not positive_only or j.get("project_id") == project_id):
             jobs_to_scan.append(j)
     else:
-        raw_jobs = (
+        raw_jobs = store.list_completed_inference_job_refs(project_id) if positive_only else (
             store.list_jobs(project_id, limit=50)
             if hasattr(store, "list_jobs")
             else store.list_project_records(project_id, "jobs")[:50]
         )
         for j_meta in raw_jobs:
             if j_meta.get("kind") == "inference" and j_meta.get("status") == "completed" and j_meta.get("run_id"):
-                full_j = store.get_job(j_meta["id"])
+                full_j = j_meta if positive_only else store.get_job(j_meta["id"])
                 if full_j:
                     jobs_to_scan.append(full_j)
 
@@ -746,16 +748,36 @@ def export_vlm_sft_and_rag_package(
     openai_lines: list[str] = []
     rag_exemplars: list[dict[str, Any]] = []
     sample_idx = 0
+    seen_samples: set[tuple[str, str, str]] = set()
+
+    def reviewed_rows(run_id: str):
+        # Legacy export remains compatible; active positive-only training has no 10k cap.
+        if not positive_only:
+            yield from store.list_detections(run_id, limit=10000, include_retired=False, include_excluded=True)
+            return
+        cursor = None
+        while True:
+            page = store.list_detections_page(run_id, limit=500, cursor=cursor, include_retired=False, include_excluded=False)
+            items = page["items"]
+            approved = store.human_approved_detection_ids(run_id, [str(row["id"]) for row in items])
+            for row in items:
+                if row.get("review_status") in {"approved", "confirmed"} and (row.get("manual") or row["id"] in approved):
+                    yield row
+            if not page.get("has_more") or not page.get("next_cursor") or page["next_cursor"] == cursor:
+                break
+            cursor = page["next_cursor"]
+
 
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
         for job_rec in jobs_to_scan:
             run_id = str(job_rec["run_id"])
             mod_type = str((job_rec.get("request") or {}).get("module_type") or (job_rec.get("result") or {}).get("module_type") or "other")
-            rows = store.list_detections(run_id, limit=10000, include_retired=False, include_excluded=True)
-            for row in rows:
+            for row in reviewed_rows(run_id):
                 st = str(row.get("review_status") or "")
                 is_false_pos = bool(row.get("excluded")) or st == "rejected"
-                if st not in allowed_statuses and not is_false_pos:
+                if positive_only and is_false_pos:
+                    continue
+                if not positive_only and st not in allowed_statuses and not is_false_pos:
                     continue
                 ap = str(row.get("asset_path") or "").strip()
                 if not ap or not Path(ap).is_file():
@@ -764,9 +786,17 @@ def export_vlm_sft_and_rag_package(
                 poly = geom.get("polygon") or row.get("polygon") or []
                 if len(poly) < 3:
                     continue
+                ident = resolve_local_site_and_scan_identity(asset_path=ap, site_name=(job_rec.get("request") or {}).get("site_name"),
+                    project_id=project_id, module_type=row.get("module_technology") or mod_type)
+                # Same scan/geometry/class can originate from repeated inference jobs with different IDs.
+                observation = json.dumps([int(row.get("class_index", row.get("model_index", 0))), [[round(float(v), 3) for v in pt[:2]] for pt in poly]], separators=(",", ":"))
+                key = (ident["site_id"], ident["scan_id"], observation)
+                if positive_only and key in seen_samples:
+                    continue
+                seen_samples.add(key)
                 try:
                     eff_sft_px = int((vlm_train_params or {}).get("image_max_pixels") or DEFAULT_VLM_MAX_PIXELS)
-                    jpeg_bytes, bounds = encode_crop_jpeg_bytes(Path(ap), {"polygon": poly}, dynamic_resolution=True, max_pixels=eff_sft_px)
+                    jpeg_bytes, bounds = encode_crop_jpeg_bytes(Path(ap), {**geom, "polygon": poly}, dynamic_resolution=True, max_pixels=eff_sft_px)
                     raw_markers_row = row.get("raw_image_markers") if isinstance(row.get("raw_image_markers"), list) else None
                     if raw_markers_row:
                         from .vlm_service import build_multiview_vlm_composite_jpeg
@@ -832,6 +862,12 @@ def export_vlm_sft_and_rag_package(
 
                 rag_exemplars.append({
                     "sample_id": f"solarpv-{sample_idx:05d}",
+                    "site_id": ident["site_id"],
+                    "scan_id": ident["scan_id"],
+                    "technology": ident["technology"],
+                    "source_annotation_id": row.get("id"),
+                    "raw_yolo_class_index": row.get("raw_yolo_class_index"),
+                    "raw_yolo_class_name": row.get("raw_yolo_class_name"),
                     "image": img_rel,
                     "verdict": "false_positive" if is_false_pos else "confirmed_defect",
                     "class_name": c_info["name"],
@@ -844,6 +880,32 @@ def export_vlm_sft_and_rag_package(
                     "crop_bounds": [bounds.left, bounds.top, bounds.right, bounds.bottom],
                 })
 
+        dataset_info = {
+            "solarpv_thermal_vlm_sft": {"file_name": "qwen2_5_vl_sharegpt_sft.jsonl", "formatting": "sharegpt",
+                "columns": {"messages": "conversations", "images": "images"},
+                "tags": {"role_tag": "from", "content_tag": "value", "user_tag": "human", "assistant_tag": "gpt"}}
+        }
+        if positive_only:
+            val_fraction = float((vlm_train_params or {}).get("val_size", 0.10) or 0.0)
+            split = build_site_level_vlm_splits(rag_exemplars, val_fraction=val_fraction) if val_fraction > 0 else {
+                "train_samples": rag_exemplars, "val_samples": [], "train_site_ids": sorted({x["site_id"] for x in rag_exemplars}),
+                "val_site_ids": [], "leakage_verified": True, "warning": "Evaluation disabled by operator."}
+            held_out = {x["sample_id"] for x in split["val_samples"]}
+            train_lines, eval_lines, openai_train, openai_eval = [], [], [], []
+            for line, openai_line, exemplar in zip(sharegpt_lines, openai_lines, rag_exemplars):
+                is_eval = exemplar["sample_id"] in held_out
+                (eval_lines if is_eval else train_lines).append(line)
+                (openai_eval if is_eval else openai_train).append(openai_line)
+            sharegpt_lines, openai_lines = train_lines, openai_train
+            if openai_eval:
+                zf.writestr("heldout_site_openai_eval.jsonl", "\n".join(openai_eval) + "\n")
+            zf.writestr("site_sample_lineage.json", json.dumps(rag_exemplars, ensure_ascii=False))
+            rag_exemplars = [x for x in rag_exemplars if x["sample_id"] not in held_out]
+            if eval_lines:
+                zf.writestr("heldout_site_eval.jsonl", "\n".join(eval_lines) + "\n")
+                dataset_info["solarpv_heldout_site_eval"] = {**dataset_info["solarpv_thermal_vlm_sft"], "file_name": "heldout_site_eval.jsonl"}
+            zf.writestr("site_split.json", json.dumps({k:v for k,v in split.items() if k not in {"train_samples","val_samples"}} |
+                {"train_count": len(train_lines), "eval_count": len(eval_lines), "positive_only": True}, indent=2))
         sft_joined = ("\n".join(sharegpt_lines) + "\n") if sharegpt_lines else ""
         zf.writestr("qwen3_vl_sharegpt_sft.jsonl", sft_joined)
         zf.writestr("qwen2_5_vl_sharegpt_sft.jsonl", sft_joined)
@@ -859,17 +921,7 @@ def export_vlm_sft_and_rag_package(
                 "exemplars": rag_exemplars,
             }, indent=2, ensure_ascii=False) + "\n",
         )
-        zf.writestr(
-            "dataset_info.json",
-            json.dumps({
-                "solarpv_thermal_vlm_sft": {
-                    "file_name": "qwen2_5_vl_sharegpt_sft.jsonl",
-                    "formatting": "sharegpt",
-                    "columns": {"messages": "conversations", "images": "images"},
-                    "tags": {"role_tag": "from", "content_tag": "value", "user_tag": "human", "assistant_tag": "gpt"},
-                }
-            }, indent=2) + "\n",
-        )
+        zf.writestr("dataset_info.json", json.dumps(dataset_info, indent=2) + "\n")
         tp_cfg = dict(vlm_train_params or {})
         eff_model = str(tp_cfg.get("base_model") or "Qwen/Qwen3-VL-8B-Instruct").strip()
         raw_tpl = str(tp_cfg.get("template") or ("qwen3_vl" if "qwen3" in eff_model.casefold() else "qwen2_vl")).strip()

@@ -469,6 +469,8 @@ class VLMTrainConfigRequest(BaseModel):
     project_id: str | None = Field(default=None, max_length=128)
     scope_job_id: str | None = Field(default=None, max_length=128)
     include_needs_review: bool = False
+    positive_only: bool = True
+    local_yolo_dataset_path: str | None = Field(default=None, max_length=4096)
     base_model: str = Field(default="Qwen/Qwen3-VL-8B-Instruct", min_length=2, max_length=512)
     template: str = Field(default="qwen3_vl", min_length=2, max_length=64)
     lora_backend: Literal["auto", "llamafactory", "unsloth"] = "auto"

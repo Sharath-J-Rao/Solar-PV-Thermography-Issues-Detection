@@ -1179,6 +1179,12 @@ class InferenceJobRunner:
                         if raw_req_vlm.get("auto_vlm_gate_mode")
                         else str(vlm_cfg_sec.get("AutoGateMode") or getattr(request, "auto_vlm_gate_mode", "smart") or "smart")
                     )
+                    # Resolve historical examples from authoritative human-reviewed SQLite records.
+                    from .vlm_corpus_collector import retrieve_trusted_site_references
+                    site_reference_fn = lambda asset, det: retrieve_trusted_site_references(
+                        store, asset, det, project_id=project_id, job_id=job_id,
+                        module_type=getattr(request, "module_type", None),
+                    )
                     vlm_rev_summary = run_automated_vlm_review_on_assets(
                         assets,
                         auto_vlm_review=eff_auto_vlm,
@@ -1186,6 +1192,7 @@ class InferenceJobRunner:
                         min_apply_conf=float(getattr(request, "auto_vlm_min_apply_conf", 0.80) or 0.80),
                         module_type=getattr(request, "module_type", None),
                         cancel_check=lambda _cp=cancel_path: _cp.exists(),
+                        site_reference_fn=site_reference_fn if _conn_reg is None or _conn_reg.is_enabled("site_vlm_collector") else None,
                     )
                     completed_result["vlm_review_summary"] = vlm_rev_summary
                     if cancellation_requested():

@@ -218,6 +218,7 @@ def build_default_auto_vlm_verifier(
     *,
     module_type: str | None = None,
     max_candidates: int = 40,
+    site_reference_fn: Any = None,
 ) -> Any:
     """Build a fault-isolated live multimodal Gate-D VLM verifier backed by `ai_provider.chat(target='vlm_strict')`.
 
@@ -241,6 +242,22 @@ def build_default_auto_vlm_verifier(
         tech_key = normalize_vlm_technology_context(module_type)
         tech_meta = (manifest.get("technologies") or {}).get(tech_key) or {}
         crop_uris = _encode_auto_vlm_crop_data_uris(asset, det, max_raw_views=2)
+        if not crop_uris:
+            return {"vlm_action": "uncertain", "confidence": 0.0, "uncertain": True, "rationale": "Current thermal evidence unavailable"}
+        references, ref_uris = [], []
+        if site_reference_fn is not None:
+            # Historical images stay local; do not include them if any configured fallback is remote.
+            from urllib.parse import urlsplit
+            providers = ai_provider.configured_providers(target="vlm_strict")
+            if providers and all(urlsplit(p.base_url).hostname in {"localhost", "127.0.0.1", "::1"} for p in providers):
+                try:
+                    for reference in site_reference_fn(asset, det):
+                        uris = [reference["crop_uri"]] if reference.get("crop_uri") else _encode_auto_vlm_crop_data_uris(reference, reference, max_raw_views=0)
+                        if uris:
+                            references.append({key: reference[key] for key in ("class_name", "detection_id", "site_id", "scan_id")})
+                            ref_uris.append(uris[0])
+                except Exception:
+                    logging.getLogger(__name__).debug("Site reference retrieval skipped", exc_info=True)
         allowed_children = allowed_vlm_reclassification_targets(str(det.get("class_name") or ""), technology=tech_key)
         prompt_doc = {
             "technology": tech_key,
@@ -253,6 +270,7 @@ def build_default_auto_vlm_verifier(
             "delta_t_c": det.get("delta_t_c"),
             "t_max_c": det.get("t_max_c"),
             "attached_image_views": len(crop_uris),
+            "historical_reference_images": references,
             "iec_severity3_threshold_c": manifest.get("iec_62446_delta_t_severity3_c", 40.0),
             "allowed_target_classes": sorted(allowed_children) if allowed_children is not None else None,
             "reference_classes": [
@@ -265,7 +283,7 @@ def build_default_auto_vlm_verifier(
         text_prompt = json.dumps(prompt_doc, ensure_ascii=False, separators=(",", ":"))[:2500]
         if crop_uris:
             user_content: Any = [{"type": "text", "text": text_prompt}] + [
-                {"type": "image_url", "image_url": {"url": uri}} for uri in crop_uris
+                {"type": "image_url", "image_url": {"url": uri}} for uri in crop_uris + ref_uris
             ]
         else:
             user_content = text_prompt
@@ -274,7 +292,7 @@ def build_default_auto_vlm_verifier(
                 "role": "system",
                 "content": (
                     "You are HelioRise Solar PV Thermography VLM Reviewer (IEC 62446). "
-                    "Inspect the attached thermal crop(s) [ORTHO + optional RAW views] and metadata. "
+                    "Inspect the current thermal crop(s) first. Historical reference images follow the current views; they are examples, not evidence of the current defect. "
                     "Reject sun glare/soil false positives as rejected_fp; distinguish diode_failure vs substring_short_circuit. "
                     "Reply strictly with one compact JSON object: "
                     '{"vlm_action":"confirmed|reclassified|rejected_fp|uncertain","target_class_index":int_or_null,'
@@ -283,7 +301,9 @@ def build_default_auto_vlm_verifier(
             },
             {"role": "user", "content": user_content},
         ]
-        resp = ai_provider.chat(messages, max_tokens=220, temperature=0.1, target="vlm_strict", timeout=30.0)
+        # Enforce local-only at dispatch as well, even if provider configuration changes.
+        local_options = {"local_only": True} if ref_uris else {}
+        resp = ai_provider.chat(messages, max_tokens=220, temperature=0.1, target="vlm_strict", timeout=30.0, **local_options)
         raw_text = strip_vlm_thinking_blocks(str(resp.get("content") or "")).strip()
         parsed: dict[str, Any] = {}
         try:
@@ -299,6 +319,7 @@ def build_default_auto_vlm_verifier(
             return {"vlm_action": "uncertain", "confidence": 0.0, "uncertain": True, "model": str(resp.get("model") or ""), "rationale": "Unparseable VLM response"}
         parsed.setdefault("model", str(resp.get("model") or ""))
         parsed["attached_image_views"] = len(crop_uris)
+        parsed["site_reference_ids"] = [r["detection_id"] for r in references]
         return parsed
 
     return _verifier
@@ -315,6 +336,7 @@ def run_automated_vlm_review_on_assets(
     max_concurrency: int = 4,
     cancel_check: Any = None,
     enforce_hierarchy: bool = True,
+    site_reference_fn: Any = None,
 ) -> dict[str, Any]:
     """VLM-02: Preserve immutable YOLO baseline classes and run guarded auto VLM review before export.
 
@@ -378,7 +400,7 @@ def run_automated_vlm_review_on_assets(
             if not ai_provider.configured_vlm_only_providers():
                 summary["skipped_reason"] = "vlm_provider_not_configured"
                 return summary
-            vlm_verifier_fn = build_default_auto_vlm_verifier(module_type=module_type)
+            vlm_verifier_fn = build_default_auto_vlm_verifier(module_type=module_type, site_reference_fn=site_reference_fn)
         except Exception as exc:
             summary["skipped_reason"] = f"vlm_provider_check_error:{type(exc).__name__}"
             return summary
@@ -457,6 +479,8 @@ def run_automated_vlm_review_on_assets(
         det["vlm_confidence"] = round(max(0.0, min(1.0, v_conf)), 4)
         det["vlm_model"] = v_model
         det["vlm_rationale"] = v_rationale
+        if verdict.get("site_reference_ids"):
+            det["vlm_site_reference_ids"] = list(verdict["site_reference_ids"])[:2]
         summary["reviewed"] += 1
 
         orig_name = str(det.get("yolo_original_class_name") or c_name)

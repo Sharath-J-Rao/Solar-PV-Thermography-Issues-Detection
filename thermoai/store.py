@@ -362,7 +362,9 @@ class SQLiteStore:
         self.initialize()
 
     def _open_raw_connection(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.path, timeout=self.busy_timeout_ms / 1000.0)
+        # Keep each connection thread-local for queries, but permit maintenance/finalizers
+        # to close idle handles from another thread (required for Windows WAL replacement).
+        conn = sqlite3.connect(self.path, timeout=self.busy_timeout_ms / 1000.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("PRAGMA synchronous=NORMAL")
@@ -2281,8 +2283,8 @@ class SQLiteStore:
                                    {"kind": "inference", "mode": mode}, created_at=now)
             return job_id, run_id, False
 
-    def reserve_vlm_accelerator(self, job_id: str, project_id: str) -> None:
-        """Reserve the shared GPU for a locally supervised VLM process atomically."""
+    def reserve_vlm_accelerator(self, job_id: str, project_id: str, *, queue_if_busy: bool = False) -> str:
+        """Atomically admit a local VLM job into the shared single-GPU queue."""
         now = _now()
         supervisor = os.getpid()
         progress = {"worker_type": "vlm_training_process", "supervisor_pid": supervisor,
@@ -2294,17 +2296,43 @@ class SQLiteStore:
                 "SELECT id,kind FROM jobs WHERE kind IN ('training','inference','vlm_training') "
                 "AND status IN ('queued','running') ORDER BY created_at,rowid LIMIT 1"
             ).fetchone()
-            if active:
+            if active and not queue_if_busy:
                 raise StoreError(f"Accelerator is reserved by {active['kind']} job {active['id']}.")
+            if conn.execute("SELECT 1 FROM jobs WHERE kind='vlm_training' AND status IN ('queued','running')").fetchone():
+                raise StoreError("Another VLM training job is already queued or running.")
             if not conn.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
                 raise StoreError(f"Unknown project: {project_id}")
+            status, phase = ("queued", "queued") if active else ("running", "preparing")
+            message = "Waiting for the shared accelerator." if active else "VLM training reserved the shared accelerator."
             conn.execute(
                 "INSERT INTO jobs(id,project_id,kind,status,phase,message,progress_json,request_json,created_at,updated_at,started_at) "
                 "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                (job_id, project_id, "vlm_training", "running", "preparing", "VLM training reserved the shared accelerator.",
-                 _json(progress), "{}", now, now, now),
+                (job_id, project_id, "vlm_training", status, phase, message,
+                 _json(progress), "{}", now, now, now if status == "running" else None),
             )
-            self._append_job_event(conn, job_id, "created", "running", "preparing", "VLM training reserved the shared accelerator.", {"kind": "vlm_training"}, created_at=now)
+            self._append_job_event(conn, job_id, "created", status, phase, message, {"kind": "vlm_training"}, created_at=now)
+            return status
+
+    def claim_vlm_accelerator(self, job_id: str) -> bool:
+        """Claim exactly the head of the durable queue from the recorded local supervisor."""
+        now = _now()
+        with self.transaction() as conn:
+            if conn.execute("SELECT 1 FROM jobs WHERE kind IN ('inference','training','vlm_training') AND status='running' LIMIT 1").fetchone():
+                return False
+            row = conn.execute(
+                "SELECT id,kind,progress_json FROM jobs WHERE kind IN ('inference','training','vlm_training') "
+                "AND status='queued' ORDER BY created_at,rowid LIMIT 1"
+            ).fetchone()
+            if row is None or row["id"] != job_id or row["kind"] != "vlm_training":
+                return False
+            progress = _load(row["progress_json"], {})
+            if progress.get("supervisor_pid") != os.getpid() or progress.get("supervisor_identity") != process_identity_for_pid(os.getpid()):
+                raise StoreError("VLM queue claim requires its original supervisor.")
+            message = "VLM training reserved the shared accelerator."
+            conn.execute("UPDATE jobs SET status='running',phase='preparing',message=?,updated_at=?,started_at=? WHERE id=?",
+                         (message, now, now, job_id))
+            self._append_job_event(conn, job_id, "worker_claimed", "running", "preparing", message, {}, created_at=now)
+            return True
 
     def get_accelerator_queue(self, *, limit: int = 250) -> dict[str, Any]:
         """Expose bounded, ordered queue state without private job requests/paths."""
@@ -2383,6 +2411,11 @@ class SQLiteStore:
                 "SELECT 1 FROM jobs WHERE kind IN ('inference','training','vlm_training') AND status='running' LIMIT 1"
             ).fetchone():
                 return False
+            head = conn.execute(
+                "SELECT id FROM jobs WHERE kind IN ('inference','training','vlm_training') AND status='queued' ORDER BY created_at,rowid LIMIT 1"
+            ).fetchone()
+            if head is None or head["id"] != job_id:
+                return False
             row = conn.execute(
                 "SELECT run_id,progress_json FROM jobs WHERE id=? AND kind=? AND status='queued' AND phase='queued'",
                 (job_id, kind),
@@ -2450,7 +2483,7 @@ class SQLiteStore:
             # an older queued training request (or vice versa).
             row = conn.execute(
                 "SELECT id,run_id,progress_json,kind FROM jobs "
-                "WHERE kind IN ('inference','training') AND status='queued' "
+                "WHERE kind IN ('inference','training','vlm_training') AND status='queued' "
                 "AND phase='queued' ORDER BY created_at,rowid LIMIT 1"
             ).fetchone()
             if row is not None and row["kind"] != kind:
@@ -5433,6 +5466,53 @@ class SQLiteStore:
         return {"detection_id": detection_id, "status": decision["status"],
                 "notes": decision.get("notes", ""), "updated_at": now}
 
+    def list_completed_inference_job_refs(self, project_id: str) -> list[dict[str, Any]]:
+        """Read compact job identities and requests without hydrating historical detections."""
+        with closing(self.connect()) as conn:
+            rows = conn.execute("SELECT id,run_id,kind,status,project_id,request_json FROM jobs "
+                "WHERE project_id=? AND kind='inference' AND status='completed' AND run_id IS NOT NULL ORDER BY created_at,id", (project_id,)).fetchall()
+        return [{"id": r["id"], "run_id": r["run_id"], "kind": r["kind"], "status": r["status"],
+                 "project_id": r["project_id"], "request": _load(r["request_json"], {})} for r in rows]
+
+    def human_approved_detection_ids(self, run_id: str, ids: list[str]) -> set[str]:
+        """Require an explicit current positive review and its associated human review event."""
+        if not ids:
+            return set()
+        with closing(self.connect()) as conn:
+            rows = conn.execute("SELECT d.id FROM detections d WHERE d.run_id=? AND d.retired_at IS NULL "
+                "AND d.excluded_at IS NULL AND d.review_status IN ('approved','confirmed') AND d.id IN (" +
+                ",".join("?" for _ in ids) + ") AND EXISTS (SELECT 1 FROM review_events e WHERE e.detection_id=d.id "
+                "AND e.action IN ('review_decision','bulk_review_decision') AND json_valid(e.new_value_json) "
+                "AND json_extract(e.new_value_json,'$.review_status') IN ('approved','confirmed'))", (run_id, *ids)).fetchall()
+        return {str(r["id"]) for r in rows}
+
+    def list_trusted_site_reference_candidates(self, project_id: str, class_indices: list[int], *, limit: int = 200) -> list[dict[str, Any]]:
+        """Read current human-reviewed positives only, never stale snapshot paths."""
+        indices = sorted({int(i) for i in class_indices if 0 <= int(i) <= 40})
+        if not project_id or not indices:
+            return []
+        placeholders = ",".join("?" for _ in indices)
+        with closing(self.connect()) as conn:
+            rows = conn.execute(
+                "SELECT d.*,a.path AS asset_path,j.id AS source_job_id,j.request_json AS source_request_json "
+                "FROM detections d JOIN assets a ON a.id=d.asset_id "
+                "JOIN jobs j ON j.run_id=d.run_id AND j.kind='inference' AND j.status='completed' "
+                "WHERE j.project_id=? AND d.model_index IN (" + placeholders + ") "
+                "AND d.retired_at IS NULL AND d.excluded_at IS NULL "
+                "AND d.review_status IN ('approved','confirmed') "
+                "AND EXISTS (SELECT 1 FROM review_events e WHERE e.detection_id=d.id "
+                "AND e.action IN ('review_decision','bulk_review_decision') "
+                "AND json_valid(e.new_value_json) "
+                "AND json_extract(e.new_value_json,'$.review_status') IN ('approved','confirmed')) "
+                "ORDER BY d.created_at DESC,d.id DESC LIMIT ?",
+                (project_id, *indices, max(1, min(1000, int(limit)))),
+            ).fetchall()
+        output = self._serialize_detection_rows(rows)
+        for item, row in zip(output, rows):
+            item["source_job_id"] = row["source_job_id"]
+            item["source_request"] = _load(row["source_request_json"], {})
+        return output
+
     def get_detection_inference_context(self, detection_id: str) -> dict[str, Any] | None:
         """Find the inference job and source asset that own a persisted detection."""
         with closing(self.connect()) as conn, conn:
@@ -5552,7 +5632,7 @@ class SQLiteStore:
                 "class_name": class_info["name"] if class_info else f"class_{model_index}",
                 "class_display_name": inference_display_name(class_info) if class_info else f"Class {model_index}",
                 # Surface persistent raw lineage for paginated corpus and review consumers.
-                **{key: provenance[key] for key in ("raw_yolo_class_index", "raw_yolo_class_name", "module_technology") if key in provenance},
+                **{key: provenance[key] for key in ("raw_yolo_class_index", "raw_yolo_class_name", "module_technology", "vlm_site_reference_ids") if key in provenance},
                 "confidence": row["confidence"], "geometry": _load(row["geometry_json"], {}),
                 "measurement": measurement, "detection_source": measurement.get("detection_source"),
                 "source_image": measurement.get("source_image"),

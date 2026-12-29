@@ -1,11 +1,11 @@
 {
   "project": "HelioRise",
-  "version": "2.12.0.0",
-  "archive_filename": "HelioRise_v2.12.0.0_cp0258.zip",
-  "parent_filename": "HelioRise_v2.11.1.1_cp0257.zip",
-  "parent_sha256": "6d5ab604b65e3249fd64e43764e6e022774e79197caa4f245acdfb79b66144b3",
-  "source_revision": "HelioRise_v2.11.1.1_cp0257.zip (SHA-256 6d5ab604b65e3249fd64e43764e6e022774e79197caa4f245acdfb79b66144b3)",
-  "last_verified_build": "HelioRise_v2.12.0.0_cp0258.zip: targeted verification only; Latest batch: 45 passed (job event, inference worker runtime, worker control). Local site-memory revision/withdrawal and equal-timestamp SQLite event ordering independent probes passed. Prior targeted batches: 35, 47 (2 skipped), 8 and 10 tests passed (overlapping suites). Full local collection blocked by absent defusedxml; rasterio DLL warning observed. Baseline GitHub Security failed and CI reported Ubuntu 15 / Windows 23 failures; residual issues and fresh CI remain open. No GPU training initiated; tests/ unchanged.",
+  "version": "2.13.0.0",
+  "archive_filename": "HelioRise_v2.13.0.0_cp0260.zip",
+  "parent_filename": "HelioRise_v2.13.0.0_cp0259.zip",
+  "parent_sha256": "3f8f4c582d195f4d0844d6958f5558b213169cde2397ee146eb508e482e33568",
+  "source_revision": "7a74992accb0d97607015045d885a56cf4d4f0d1 + preserved main README 39a02938cbd8c63beac7660468f4071e096e5a27",
+  "last_verified_build": "# Checkpoint 260 - HelioRise v2.13.0.0 (2026-12-29)\n\nThree local corrections: local training input UI scope/payload; dataset manifest class-name mapping preserves source indices/names and avoids mislabelling; repeated dated scans group under one site, separate scan IDs and disjoint site-level validation. Preserved the newer GitHub README changes from 39a02938cbd8c63beac7660468f4071e096e5a27.\n\nVerification: 3 targeted UI/MCP tests passed; Python and JS syntax verified; synthetic 6 images, 2 sites, 3 inspections, remapped hotspot class and disjoint train/eval site grouping passed. cp0259 prior targeted suite 59 passed. Live GPU training/deployment/rollback and remote hosted acceptance NOT performed. Tests frozen.\n\nScope: user confirms multi-site local training and consolidation only; Phases 2 QGIS, 3 website, 4 future extensions deferred; optional previous-scan issue-vector reconciliation stays last. Actual model evaluation and promotion/rollback still pending. Local YOLO dataset and reviewed detections currently use separate training source choices (not one merged corpus); further cumulative consolidation remains open.",
   "completed_ids": [
     "HR-22-DEP-01",
     "HR-22-DEP-02",
@@ -813,7 +813,19 @@
     "CP0258-VLM-ACCELERATOR-ADMISSION",
     "CP0258-LORA-CONFIG-FIDELITY",
     "CP0258-DATASET-REGRESSION-FIXES",
-    "CP0258-JOB-EVENT-ORDER"
+    "CP0258-JOB-EVENT-ORDER",
+    "CP0259-SQLITE-RESTORE",
+    "CP0259-SITE-RETRIEVAL",
+    "CP0259-SHARED-FIFO",
+    "CP0259-POSITIVE-SFT",
+    "CP0259-SITE-HOLDOUT",
+    "CP0259-STREAM-YOLO",
+    "CP0259-LOCAL-DATASET",
+    "CP0259-ARTIFACT-GATE",
+    "CP0259-CHECKPOINT-RESUME",
+    "CP0260-VLM-UI-PAYLOAD",
+    "CP0260-SOURCE-TAXONOMY",
+    "CP0260-SITE-SCAN-GROUPING"
   ],
   "open_ids": [
     "DECISION-03-AUD01-POSITIVE-ONLY-VS-FROZEN-TEST",
@@ -824,17 +836,20 @@
     "PEND-08-WS14-PYTEST-CUDA-AND-LINTERS",
     "REV33-CANVAS-01-60FPS-AND-SPLIT-BUNDLE",
     "REM-01A-THIN-BAT-WRAPPERS",
-    "HR-98-DEFER-VLM-MACRO-SCANNER"
+    "HR-98-DEFER-VLM-MACRO-SCANNER",
+    "OPTIONAL-MULTI-SCAN-PREVIOUS-VECTOR-RECONCILIATION"
   ],
   "decisions": {
     "DECISION-01": "CONFIRMED (2026-12-28): Keep 8 MiB _MAX_RESPONSE_BYTES in thermoai/mcp_server.py:30 and updated tests/test_mcp_server.py:163 to 8 MiB + 1.",
     "DECISION-02": "CONFIRMED (2026-12-28): Keep SSE-first subscribeJobLifecycle in thermoai/web/index.html, updated tests/test_vlm_review_ui.py for Node 20+ SSE + polling fallback, and fixed cp0108 docstring raw-string SyntaxWarning.",
-    "MINOR_VERSION_INCREMENT": "CONFIRMED (2026-12-28): Bumped version from v2.10.0.0 to v2.11.0.0 across all active package, launcher, HTTP UA, BUILD_INFO, and tracking files."
+    "MINOR_VERSION_INCREMENT": "CONFIRMED (2026-12-28): Bumped version from v2.10.0.0 to v2.11.0.0 across all active package, launcher, HTTP UA, BUILD_INFO, and tracking files.",
+    "PHASE-2": "Deferred by user 2026-12-29",
+    "PHASES-2-4": "Deferred by user; local multi-site and consolidation prioritized"
   },
   "active_jobs": [],
   "environment_limits": [
     "Windows Python 3.10.11 workspace; full local collection blocked by missing defusedxml; live CUDA/QGIS acceptance pending; GitHub CI asynchronous."
   ],
-  "next_action": "Continue CP255-P1-U3: wire authoritative site-memory retrieval and shared queued VLM dispatch; triage remaining CI failures, then Phase 2.",
-  "checkpoint": 258
+  "next_action": "Complete Phase 1 cumulative corpus consolidation and evaluation/deployment/rollback, then optional multi-scan. Phases 2-4 deferred.",
+  "checkpoint": 260
 }

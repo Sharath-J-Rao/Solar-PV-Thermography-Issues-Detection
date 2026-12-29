@@ -439,7 +439,7 @@ def build_inference_geojson(
                     "class_name": str(class_info["name"]),
                     "model_class_name": str(class_info["name"]),
                     # Preserve original class separately from the final reviewed taxonomy.
-                    **{key: detection[key] for key in ("raw_yolo_class_index", "raw_yolo_class_name", "module_technology") if key in detection},
+                    **{key: detection[key] for key in ("raw_yolo_class_index", "raw_yolo_class_name", "module_technology", "vlm_site_reference_ids") if key in detection},
                     "model_index": class_index,
                     "class_display_name": inference_display_name(class_info),
                     "confidence": confidence,
