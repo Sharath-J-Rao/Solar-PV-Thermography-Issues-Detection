@@ -1375,6 +1375,7 @@ def import_missed_issues_from_geojson(
             scoring_refs,
             ((poly, cls, float(row.get("confidence") or 0.0))
              for poly, cls, row in zip(existing_polys, existing_classes, existing_det_rows)),
+            return_outcomes=True,
         ),
         "yoloe_recovery_metrics": _compute_yoloe_recovery_metrics_stage(
             scoring_refs,

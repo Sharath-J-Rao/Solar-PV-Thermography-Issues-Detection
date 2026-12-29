@@ -1932,8 +1932,12 @@ def prepare_virtual_dataset(
     include_grayscale_mirrors: bool = False,
     feedback_only_training: bool = False,
     progress_callback: Callable[[str, str], None] | None = None,
+    class_repeat_extra: dict[int, int] | None = None,
 ) -> dict[str, Any]:
     """Create path lists and a YOLO YAML while preserving positive source datasets.
+
+    ``class_repeat_extra`` (class index -> extra repeats) boosts reviewed missed-issue images that
+    contain a weak class, as measured by the Batch Process accuracy feedback.
 
     ``image`` preserves the existing per-folder image split. ``source_folder`` assigns each
     entire dataset folder to train or validation and protects classes that have only one source.
@@ -1943,6 +1947,7 @@ def prepare_virtual_dataset(
     """
     import time as _time_mod
     scan_t0 = _time_mod.monotonic()
+    batch_feedback_extra_repeats = 0
 
     def _emit_progress(phase: str, msg: str) -> None:
         if progress_callback is None:
@@ -2478,6 +2483,14 @@ def prepare_virtual_dataset(
         train_images.extend(training)
         if training and bool(source.get("reviewed_missed_issues", False)):
             train_images.extend(training)
+            if class_repeat_extra:
+                from .batch_feedback import extra_repeats_for_image
+                _counts = source.get("per_image_class_counts") or {}
+                for _img in training:
+                    _n = extra_repeats_for_image(class_repeat_extra, _counts.get(_img, ()))
+                    if _n:
+                        train_images.extend([_img] * _n)
+                        batch_feedback_extra_repeats += _n
         val_images.extend(validation)
         source_summaries.append({
             "dataset": str(source["dataset_dir"]),
@@ -2999,6 +3012,7 @@ def prepare_virtual_dataset(
         ),
         "training_only_images": sum(len(unique_source_images[index]) for index, source in enumerate(sources) if source.get("training_only", False)),
         "reviewed_missed_issues_images": sum(len(unique_source_images[index]) for index, source in enumerate(sources) if source.get("reviewed_missed_issues", False)),
+        "batch_feedback_extra_repeats": batch_feedback_extra_repeats,
         "confirmed_positive_feedback_images": sum(len(unique_source_images[index]) for index, source in enumerate(sources) if source.get("confirmed_positive_feedback", False)),
         "split_policy": (
             "deterministic, independently shuffled image-level split within each source dataset folder"
@@ -3159,6 +3173,7 @@ def prepare_virtual_dataset(
         "split_strategy_label": manifest["split_strategy_label"],
         "training_only_images": sum(len(unique_source_images[index]) for index, source in enumerate(sources) if source.get("training_only", False)),
         "reviewed_missed_issues_images": sum(len(unique_source_images[index]) for index, source in enumerate(sources) if source.get("reviewed_missed_issues", False)),
+        "batch_feedback_extra_repeats": batch_feedback_extra_repeats,
         "confirmed_positive_feedback_images": sum(len(unique_source_images[index]) for index, source in enumerate(sources) if source.get("confirmed_positive_feedback", False)),
         "feedback_only_training": bool(feedback_only_training),
         "include_grayscale_mirrors": bool(include_grayscale_mirrors),

@@ -1,0 +1,9 @@
+{
+  "version": "2.13.0.11",
+  "checkpoint": "cp0271-v2-13-0-11-batch-feedback-and-cleanup",
+  "display_name": "HelioRise - Solar PV Thermography Workstation",
+  "package_scope": "## [2.13.0.11] - cp0271 - Batch accuracy feedback loop and repository cleanup (2026-12-29)",
+  "built_utc": "2026-12-29T08:26:24.671653+00:00",
+  "parent_archive": "HelioRise_v2.13.0.10_cp0270.zip",
+  "parent_sha256": "fd253103ef61292467d4bf80795934e7fabc4d1099a345a0b2829c9e1cd363d5"
+}

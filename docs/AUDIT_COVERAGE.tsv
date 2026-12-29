@@ -7,9 +7,7 @@ file	changed_from_main	full_manual_review
 .github/workflows/ci.yml	True	reviewed_v2.9.68.9_cp0109
 .github/workflows/security.yml	True	pending
 .gitignore	False	pending
-BUILD_INFO_v2.13.0.7.json	True	reviewed_v2.13.0.7_cp0267
-BUILD_INFO_v2.9.63.json	False	pending
-BUILD_INFO_v2.9.67.2.json	False	pending
+BUILD_INFO_v2.13.0.11.json	True	pending
 Build_Windows_EXE.bat	True	pending
 CHANGELOG.md	True	reviewed_v2.13.0.7_cp0267
 Check_Real_Directory.ps1	False	pending
@@ -36,7 +34,6 @@ README.md	True	pending
 REGRESSION_REGISTER.md	True	reviewed_v2.13.0.7_cp0267
 Resolve_Application_Folder.ps1	False	pending
 Run_Installer_Locked.ps1	True	reviewed_v2.9.68.10_cp0116
-SENIOR_DIFF_REVIEW.md	False	pending
 STATUS.md	True	reviewed_v2.13.0.7_cp0267
 SolarPV.spec	True	reviewed_v2.9.68.10_cp0119
 Start_Hosted_Docker.bat	True	pending
@@ -61,19 +58,12 @@ docker-compose.yml	False	pending
 docs/AI_TRAINING_ADVISOR.md	False	pending
 docs/AUDIT_COVERAGE.tsv	True	reviewed_v2.9.68.98_cp0222
 docs/AUDIT_HANDOVER.md	True	reviewed_v2.9.68.98_cp0222
-docs/BATCH_PERF_AUDIT_cp0014_vs_cp0031.md	True	pending
 docs/CANONICAL_DOCS_INDEX.md	True	reviewed_v2.13.0.7_cp0267
-docs/CHANGES_SUMMARY_v2.9.63_to_v2.9.67.1.md	False	pending
 docs/CLOUD_HOSTING_QUICKSTART.md	False	pending
-docs/CP255_REVALIDATION_REGISTER.md	False	pending
 docs/DATASET_INDEX.md	False	pending
 docs/DETACHED_INFERENCE_DEPLOYMENT.md	False	pending
 docs/GMAIL_SETUP.md	False	pending
-docs/Gemini_Carbon_Prompt.md	True	pending
 docs/HelioRise_Pending.md	True	pending
-docs/HelioRise_changes_2.9.67.22.md	False	pending
-docs/IMPLEMENTATION_LOG_v2.1.10.69.4.md	False	pending
-docs/IMPLEMENTATION_LOG_v2.1.10.70.md	False	pending
 docs/MASTER_IMPLEMENTATION_REGISTER.md	True	reviewed_v2.9.68.98_cp0222
 docs/MCP_COPILOT.md	True	reviewed_v2.9.68.10_cp0120
 docs/MULTIBAND_ONNX.md	False	pending
@@ -82,12 +72,7 @@ docs/PROJECT_MAINTENANCE.md	True	pending
 docs/README.md	True	pending
 docs/RGB_VLM_VISUAL_RECLASSIFICATION_PLAN.md	False	pending
 docs/ROADMAP_27_CURRENT_RECONCILIATION.md	False	pending
-docs/SolarPV_Implementation_Instructions.txt	False	pending
-docs/SolarPV_Webapp_Audit_and_Carbon_Handover.md	False	pending
 docs/TASK3_RAW_PANEL_GRID_PLAN.md	False	pending
-docs/TRAINING_AUDIT_AND_PREFLIGHT_v2.9.65.md	False	pending
-docs/VALIDATION_v2.1.10.69.4.md	False	pending
-docs/VALIDATION_v2.1.10.70.md	False	pending
 docs/VLM_REVIEW.md	True	pending
 docs/history/release-logs/ARCHIVE_NOTE.md	True	pending
 docs/history/release-logs/AUDIT_v2.1.10.11.md	False	pending
@@ -467,6 +452,7 @@ tests/test_audit_pdf_followup.py	True	pending
 tests/test_auth_and_object_storage.py	False	pending
 tests/test_backup_restore.py	False	pending
 tests/test_batch_dataset_creation.py	False	pending
+tests/test_batch_feedback.py	True	pending
 tests/test_browse_dialog.py	False	pending
 tests/test_calibration_validation_hardening.py	False	pending
 tests/test_chunked_upload_resource_safety.py	False	pending
@@ -474,6 +460,8 @@ tests/test_cog_security.py	False	pending
 tests/test_config.py	False	pending
 tests/test_cp0126_finalization_progress.py	True	pending
 tests/test_cp0128_project_maintenance.py	True	pending
+tests/test_cp0269_vlm_gate_pattern_review.py	True	targeted_test_passed
+tests/test_cp0270_security_and_lint_regressions.py	True	targeted_test_passed
 tests/test_dataset_index.py	False	pending
 tests/test_defect_reference.py	False	pending
 tests/test_deployment_preflight.py	False	pending
@@ -731,6 +719,7 @@ thermoai/auth.py	True	reviewed_v2.13.0.7_cp0267
 thermoai/auto_vlm_review.py	True	reviewed_v2.9.68.98_cp0219
 thermoai/backup.py	True	reviewed_v2.9.68.87_cp0206
 thermoai/batch_detect_compare.py	True	reviewed_v2.9.68.85_cp0204
+thermoai/batch_feedback.py	True	pending
 thermoai/bundle_paths.py	False	pending
 thermoai/cog.py	False	pending
 thermoai/config.py	True	reviewed_v2.13.0.3_cp0263
@@ -744,6 +733,7 @@ thermoai/core/hashing.py	True	pending
 thermoai/core/http_client.py	True	reviewed_v2.9.68.82_cp0201
 thermoai/core/sqlite.py	True	pending
 thermoai/core/time_utils.py	True	pending
+thermoai/core/typing_utils.py	True	targeted_test_passed
 thermoai/dataset_builder.py	True	reviewed_v2.9.68.97_cp0216
 thermoai/dataset_control.py	False	pending
 thermoai/dataset_discovery.py	True	reviewed_v2.9.68.98_cp0219
@@ -906,9 +896,6 @@ thermoai/worker_runtime.py	True	reviewed_v2.13.0.3_cp0263
 thermoai/xml_metadata.py	True	pending
 thermoai/yolo26_obb.py	True	reviewed_v2.9.68.87_cp0206
 thermoai/yoloe_pass2.py	True	reviewed_v2.9.68.87_cp0206
+tools/bump_release.py	True	pending
+tools/check_source_syntax.py	True	pending
 tools/export_standalone_inference.py	True	pending
-
-tests/test_cp0269_vlm_gate_pattern_review.py	True	targeted_test_passed
-BUILD_INFO_v2.13.0.10.json	True	release_metadata
-tests/test_cp0270_security_and_lint_regressions.py	True	targeted_test_passed
-thermoai/core/typing_utils.py	True	targeted_test_passed

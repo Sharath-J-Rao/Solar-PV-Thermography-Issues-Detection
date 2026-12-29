@@ -750,8 +750,11 @@ def build_router(*, store: SQLiteStore, app_home: Path, state: Any) -> APIRouter
         )
         try:
             cmap = load_class_map()
+            from ..batch_feedback import load_calibration
             payload = build_inference_geojson(
-                export_assets, class_map=cmap, metadata=module_dimension_metadata
+                export_assets, class_map=cmap,
+                metadata={**(module_dimension_metadata or {}),
+                          "confidence_calibration": load_calibration(app_home, str(job.get("project_id") or ""))},
             )
             export_path = export_dir / f"{export_stem}.geojson"
             from ..export import write_geojson_streaming

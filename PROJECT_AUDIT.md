@@ -1,3 +1,14 @@
+## Release `2.13.0.11`
+
+## [2.13.0.11] - cp0271 - Batch accuracy feedback loop and repository cleanup (2026-12-29)
+
+- Added `thermoai/batch_feedback.py`: the Batch Process now writes per-class precision/recall/F1 across scored sites (`batch_score_report.json`), per-class training repeat boosts (`training_feedback.json`) and per-class isotonic confidence calibration (`confidence_calibration.json`) under `<app_home>/batch_feedback/<project>/`. A site already scored is never counted twice.
+- `prepare_virtual_dataset` accepts `class_repeat_extra`: reviewed missed-issue images containing a weak class (recall < 0.75, at least 5 reference issues) are repeated up to 2 extra times. Set `SOLARPV_BATCH_FEEDBACK_BOOST=0` to disable.
+- GeoJSON export adds `calibrated_confidence` per feature when a calibration exists; the raw `confidence` is unchanged.
+- `score_issue_detections(..., return_outcomes=True)` optionally returns per-prediction outcomes for calibration.
+- Removed 15 superseded files (old BUILD_INFO files, stale review, handover and implementation logs); `docs/history` retained.
+- Added `tests/test_batch_feedback.py`.
+
 ## Release `2.13.0.10`
 
 ## [2.13.0.10] - cp0270 - Runtime, security and CI regression repair (2026-12-29)

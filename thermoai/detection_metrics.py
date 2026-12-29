@@ -21,6 +21,8 @@ def detection_counts(tp: int, fp: int, fn: int) -> dict:
 def score_issue_detections(
     references: Iterable[tuple[Polygon, int]],
     predictions: Iterable[tuple[Polygon, int, float]],
+    *,
+    return_outcomes: bool = False,
 ) -> dict:
     """Greedy confidence-ranked, same-class, one-to-one polygon IoU >= 0.50.
 
@@ -34,6 +36,7 @@ def score_issue_detections(
     predicted: Counter[int] = Counter()
     hits: Counter[int] = Counter()
     reliability = defaultdict(lambda: [0, 0, 0.0])
+    outcomes: list[list[float]] = []
     for poly, cls, confidence in sorted(predictions, key=lambda row: -row[2]):
         predicted[cls] += 1
         best = None
@@ -50,6 +53,8 @@ def score_issue_detections(
         if best is not None:
             available.remove(best)
             hits[cls] += 1
+        if return_outcomes:
+            outcomes.append([cls, round(float(confidence), 4), 1 if best is not None else 0])
         # Empirical reliability only, never change a detection's raw confidence here.
         if math.isfinite(confidence) and 0 <= confidence <= 1:
             bucket = min(9, int(confidence * 10))
@@ -58,7 +63,7 @@ def score_issue_detections(
             evidence[1] += int(best is not None)
             evidence[2] += confidence
     tp = sum(hits.values())
-    return {
+    result = {
         **detection_counts(tp, sum(predicted.values()) - tp, len(available)),
         "iou_threshold": 0.5,
         "confidence_reliability": [
@@ -70,6 +75,9 @@ def score_issue_detections(
             for c in sorted(positives.keys() | predicted.keys())
         },
     }
+    if return_outcomes:
+        result["outcomes"] = outcomes
+    return result
 
 def aggregate_site_detection_metrics(sites: Iterable[dict]) -> dict:
     """Aggregate original pre-review scores only, excluding unscored/duplicate runs."""

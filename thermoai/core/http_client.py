@@ -108,7 +108,7 @@ def download_https_binary_atomic(
     opener = urllib.request.build_opener(
         _AuditedHTTPSRedirectHandler(allowed_hosts=allowed_hosts, resolve_dns=resolve_dns)
     )
-    req = urllib.request.Request(safe_url, headers={"User-Agent": "HelioRise/2.13.0.10"})
+    req = urllib.request.Request(safe_url, headers={"User-Agent": "HelioRise/2.13.0.11"})
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     written = 0
     try:

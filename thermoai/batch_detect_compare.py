@@ -605,6 +605,7 @@ def _execute_batch_sites_loop(
     include_layout_features, refresh_detection_module_association, site_results, failed_sites,
     total_detected, total_matched_in_geojson, total_missed_added,
 ) -> dict[str, Any]:
+    scored_sites: list[dict[str, Any]] = []
     for site_idx, pair in enumerate(pairs, start=1):
         tif_path = Path(pair["tif_path"])
         geojson_path = Path(pair["geojson_path"]) if pair.get("geojson_path") else None
@@ -750,6 +751,15 @@ def _execute_batch_sites_loop(
                 )
                 missed_added = int(compare_report.get("imported_missed_count") or 0)
                 already_matched = int(compare_report.get("already_detected_skipped") or 0)
+                # Accuracy feedback loop: keep this site's per-class score, drop bulky outcome rows from the job payload.
+                _strict = compare_report.get("strict_detection_metrics")
+                if isinstance(_strict, dict):
+                    scored_sites.append({
+                        "site_label": pair["site_label"], "tif_path": str(tif_path),
+                        "geojson_path": str(geojson_path) if geojson_path is not None else None,
+                        "metrics": dict(_strict),
+                    })
+                    _strict.pop("outcomes", None)
                 try:
                     from .annotation import deduplicate_reviewed_feedback_keep_latest
                     deduplicate_reviewed_feedback_keep_latest(app_home / "reviewed_missed_issues" / project_id)
@@ -814,7 +824,15 @@ def _execute_batch_sites_loop(
             torch.cuda.empty_cache()
     except Exception:
         logging.getLogger(__name__).debug("Non-fatal fallback at line 713", exc_info=True)
+    feedback_summary: dict[str, Any] | None = None
+    if scored_sites:
+        try:
+            from .batch_feedback import write_batch_feedback
+            feedback_summary = write_batch_feedback(app_home, project_id, scored_sites)
+        except Exception:
+            logging.getLogger(__name__).warning("Batch accuracy feedback report could not be written.", exc_info=True)
     return {
+        "batch_feedback": feedback_summary,
         "status": ("partial_error" if site_results else "failed") if failed_sites else "completed",
         "failed_sites": failed_sites,
         "failed_count": len(failed_sites),

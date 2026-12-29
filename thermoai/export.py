@@ -315,6 +315,16 @@ def write_geojson_streaming(
         tmp_path.unlink(missing_ok=True)
 
 
+def _calibrated_confidence(metadata: dict[str, Any] | None, class_index: int, confidence: float) -> float | None:
+    """Per-class isotonic-calibrated probability when a Batch Process calibration is supplied."""
+    cal = (metadata or {}).get("confidence_calibration")
+    if not cal:
+        return None
+    from .batch_feedback import apply_calibration
+    value = apply_calibration(cal, class_index, confidence)
+    return None if value is None else round(value, 4)
+
+
 def build_inference_geojson(
     assets: list[dict[str, Any]],
     *,
@@ -461,6 +471,7 @@ def build_inference_geojson(
                     "model_index": class_index,
                     "class_display_name": inference_display_name(class_info),
                     "confidence": confidence,
+                    "calibrated_confidence": _calibrated_confidence(metadata, class_index, confidence),
                     "review_status": review_status,
                     "max": (0.0 if class_index in {0, 10, 12, 13, 19, 20, 31, 34} else detection.get("t_max_c")),
                     "min": (0.0 if class_index in {0, 10, 12, 13, 19, 20, 31, 34} else detection.get("t_min_c")),

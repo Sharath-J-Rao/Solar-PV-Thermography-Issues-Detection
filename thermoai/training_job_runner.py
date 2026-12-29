@@ -1381,6 +1381,13 @@ def execute_training_job(
 
                 _abort_if_cancelled("dataset preparation")
                 if prepared is None:
+                    _repeat_extra: dict[int, int] | None = None
+                    if os.environ.get("SOLARPV_BATCH_FEEDBACK_BOOST", "1").strip().casefold() not in {"0", "false", "no", "off"}:
+                        try:
+                            from .batch_feedback import class_repeat_extra as _cre, load_training_feedback
+                            _repeat_extra = _cre(load_training_feedback(app_home, training_project["id"])) or None
+                        except Exception:
+                            logging.getLogger(__name__).debug("Batch feedback boost unavailable", exc_info=True)
                     prepared = prepare_virtual_dataset(
                         dataset_parent_value,
                         app_home / "cache" / "datasets",
@@ -1394,6 +1401,7 @@ def execute_training_job(
                         training_only_yamls=[*review_yamls, *replay_yamls, *mix_yamls],
                         include_grayscale_mirrors=bool(getattr(request, "include_grayscale_mirrors", False)),
                         feedback_only_training=feedback_only,
+                        class_repeat_extra=_repeat_extra,
                     )
             finally:
                 shutil.rmtree(mix_stage_dir, ignore_errors=True)
