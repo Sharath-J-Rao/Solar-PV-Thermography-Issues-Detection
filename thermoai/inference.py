@@ -473,6 +473,10 @@ def consolidate_detections_for_module_type(
 ) -> list[Any]:
     """Filter inapplicable classes and remap consolidated classes to hotspot (Poly) or cell_failure (Thin-Film)."""
     filtered = filter_detections_for_module_type(detections, class_map, module_type)
+    # Capture model lineage before remapping, without overwriting an earlier observation.
+    filtered = [replace(item, raw_yolo_class_index=item.class_index)
+                if isinstance(item, OBBDetection) and item.raw_yolo_class_index is None else item
+                for item in filtered]
     if not consolidate or not filtered:
         return filtered
     from .module_types import resolve_technology_class_consolidation
@@ -3837,6 +3841,7 @@ class InferencePipeline:
                 delta_t_c=det.delta_t_c,
                 measurement_state=det.measurement_state,
                 measurement_quality=det.measurement_quality,
+                raw_yolo_class_index=det.raw_yolo_class_index,
             )
         except Exception:
             logging.debug("Could not map a raw-frame detection into the orthomosaic; retaining it in image pixels.", exc_info=True)

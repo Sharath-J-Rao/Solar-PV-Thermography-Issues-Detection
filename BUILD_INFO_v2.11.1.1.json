@@ -1,9 +1,0 @@
-{
-  "version": "2.11.1.1",
-  "checkpoint": "cp0257-v2-11-1-1-multisite-discovery-and-positive-only-vlm-collector",
-  "display_name": "HelioRise \u2014 Solar PV Thermography Workstation",
-  "package_scope": "HelioRise v2.11.1.1 (cp0257 \u2014 CP255 Phase 1 Unit 2): (1) Version bumped cleanly from v2.11.0.0 -> v2.11.1.1 across all 17 versioned manifests, launchers, installers, HTTP User-Agent, and docs; (2) Implemented thermoai/vlm_corpus_collector.py (ASGI-free, AUD-01/02/03/04/25/29) providing deterministic local site/scan UUID resolution (resolve_local_site_and_scan_identity with 1km georeferenced centroid or normalized folder slug), zero-renaming recursive multi-site dataset discovery (discover_local_multisite_datasets), idempotent strictly positive-only incremental corpus persistence (SiteVLMCorpusCollector with operational rejection exclusion + inactive negative-staging schema ready for future use), unlimited cursor-paged SQLite ingestion (collect_from_store_paginated eliminating legacy 50-job / 10k-detection caps), and leakage-free site-level train/val splitting (build_site_level_vlm_splits); (3) Registered site_vlm_collector in the Plug-and-Play ConnectorRegistry (thermoai/connectors/registry.py) and wired a fault-isolated non-blocking capture stage into inference_job_runner.py (0 CC growth on run_detection_job). Verified via isolated runtime quicktests across all 6 collector behaviors, 7/7 CI complexity ceilings, 0 interprocedural signature bugs across 161 prod files, 155/155 strict Ruff E4/E7/E9/F, 589/589 read-only static test contracts, Preflight v2.11.1.1, and clean-extraction smoke; tests/ 100% untouched per Section 19; WS14 pytest/CUDA/QGIS/official linters pending (PEND-08).",
-  "built_utc": "2026-12-29T00:45:30.310505+00:00",
-  "parent_archive": "HelioRise_v2.11.0.0_cp0256.zip",
-  "parent_sha256": "95970188f2af5d70697431f475b2334ad1174134d7675dd295b9843a35916797"
-}

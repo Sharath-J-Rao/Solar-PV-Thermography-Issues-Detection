@@ -151,7 +151,7 @@ def build_router(*, state: Any, store: Any, settings: Any, app_home: Path,
         training_state = get_training_snapshot()
         if training_state.get("status") in {"queued", "preparing", "running", "paused", "cancelling"}:
             raise HTTPException(status_code=409, detail="Wait for training to finish before exporting a checkpoint.")
-        active_training = store.get_latest_active_job("training")
+        active_training = store.get_latest_active_job("training") or store.get_latest_active_job("vlm_training")
         active_inference = store.get_latest_active_job("inference")
         if active_training or active_inference:
             active = active_training or active_inference
@@ -167,7 +167,7 @@ def build_router(*, state: Any, store: Any, settings: Any, app_home: Path,
         created_target = False
         metadata_created = False
         try:
-            active_training = store.get_latest_active_job("training")
+            active_training = store.get_latest_active_job("training") or store.get_latest_active_job("vlm_training")
             active_inference = store.get_latest_active_job("inference")
             if active_training or active_inference:
                 active = active_training or active_inference

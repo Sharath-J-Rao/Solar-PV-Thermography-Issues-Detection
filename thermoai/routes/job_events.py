@@ -189,6 +189,7 @@ def build_router(store: Any, *, state_provider: Any | None = None) -> APIRouter:
         after_id: str | None = Query(default=None, max_length=128),
     ) -> StreamingResponse:
         cursor = request.headers.get("last-event-id") or after_id
+        fresh_connection = not cursor
         if not cursor:
             try:
                 cursor = await run_in_threadpool(store.get_latest_job_event_id, job_id)
@@ -210,8 +211,16 @@ def build_router(store: Any, *, state_provider: Any | None = None) -> APIRouter:
             }
             yield "event: snapshot\ndata: " + json.dumps(snapshot, ensure_ascii=False, separators=(",", ":")) + "\n\n"
             terminal = {"completed", "failed", "cancelled", "interrupted"}
-            if current.get("status") in terminal:
-                return
+            # On a fresh terminal connection also emit the durable terminal event and its cursor.
+            # This covers jobs which finish before the client completes its handshake.
+            if fresh_connection and current.get("status") in terminal:
+                recent = await run_in_threadpool(store.get_job_events, job_id, limit=1)
+                if recent and recent[-1].get("status") in terminal:
+                    event = recent[-1]
+                    payload = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
+                    yield f"id: {event['id']}\nevent: job\ndata: {payload}\n\n"
+                    return
+            # Drain events even if completion happened between cursor and snapshot reads.
             last_heartbeat = time.monotonic()
             while not await request.is_disconnected():
                 try:

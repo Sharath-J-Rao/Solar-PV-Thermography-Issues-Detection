@@ -1,11 +1,11 @@
 {
   "project": "HelioRise",
-  "version": "2.11.1.1",
-  "archive_filename": "HelioRise_v2.11.1.1_cp0257.zip",
-  "parent_filename": "HelioRise_v2.11.0.0_cp0256.zip",
-  "parent_sha256": "95970188f2af5d70697431f475b2334ad1174134d7675dd295b9843a35916797",
-  "source_revision": "HelioRise_v2.11.0.0_cp0256.zip (SHA-256 95970188f2af5d70697431f475b2334ad1174134d7675dd295b9843a35916797)",
-  "last_verified_build": "HelioRise_v2.11.1.1_cp0257.zip (3/3 permitted sandbox checks PASS: v2.11.1.1 sync, SiteVLMCorpusCollector + Plug-and-Play site_vlm_collector + cursor-paged SQLiteStore ingestion + site-level splits runtime verified, 7/7 CI ceilings PASS, 0 interprocedural signature bugs across 161 prod files, 589/589 static contracts, Preflight v2.11.1.1, clean-extraction smoke, 271/271 test_*.py untouched; 0 failed; 3 pending WS14)",
+  "version": "2.12.0.0",
+  "archive_filename": "HelioRise_v2.12.0.0_cp0258.zip",
+  "parent_filename": "HelioRise_v2.11.1.1_cp0257.zip",
+  "parent_sha256": "6d5ab604b65e3249fd64e43764e6e022774e79197caa4f245acdfb79b66144b3",
+  "source_revision": "HelioRise_v2.11.1.1_cp0257.zip (SHA-256 6d5ab604b65e3249fd64e43764e6e022774e79197caa4f245acdfb79b66144b3)",
+  "last_verified_build": "HelioRise_v2.12.0.0_cp0258.zip: targeted verification only; Latest batch: 45 passed (job event, inference worker runtime, worker control). Local site-memory revision/withdrawal and equal-timestamp SQLite event ordering independent probes passed. Prior targeted batches: 35, 47 (2 skipped), 8 and 10 tests passed (overlapping suites). Full local collection blocked by absent defusedxml; rasterio DLL warning observed. Baseline GitHub Security failed and CI reported Ubuntu 15 / Windows 23 failures; residual issues and fresh CI remain open. No GPU training initiated; tests/ unchanged.",
   "completed_ids": [
     "HR-22-DEP-01",
     "HR-22-DEP-02",
@@ -807,7 +807,13 @@
     "CP255-AUD-07-STRICT-VLM-TECH-CONTEXT",
     "CP255-AUD-12-OLLAMA-MODELFILE-TAXONOMY",
     "VERSION-BUMP-V2.11.1.1",
-    "CP255-P1-U2-MULTISITE-DISCOVERY-AND-POSITIVE-ONLY-VLM-COLLECTOR"
+    "CP255-P1-U2-MULTISITE-DISCOVERY-AND-POSITIVE-ONLY-VLM-COLLECTOR",
+    "CP0258-RAW-YOLO-LINEAGE",
+    "CP0258-CORPUS-TRUST-ATTRIBUTION",
+    "CP0258-VLM-ACCELERATOR-ADMISSION",
+    "CP0258-LORA-CONFIG-FIDELITY",
+    "CP0258-DATASET-REGRESSION-FIXES",
+    "CP0258-JOB-EVENT-ORDER"
   ],
   "open_ids": [
     "DECISION-03-AUD01-POSITIVE-ONLY-VS-FROZEN-TEST",
@@ -827,8 +833,8 @@
   },
   "active_jobs": [],
   "environment_limits": [
-    "Offline Linux CPU sandbox (Python 3.10, 2 GiB RAM, no GPU/CUDA, no Windows cmd/PowerShell, no Docker daemon, no external internet, no preinstalled pytest/fastapi/PyYAML/rasterio/onnxruntime/ultralytics/node)."
+    "Windows Python 3.10.11 workspace; full local collection blocked by missing defusedxml; live CUDA/QGIS acceptance pending; GitHub CI asynchronous."
   ],
-  "next_action": "Reply 'continue' for cp0258 (CP255-P1-U3: pre-consolidation raw class capture, automatic local site memory & shared GPU reservation for VLM training), or confirm DECISION-03.",
-  "checkpoint": 257
+  "next_action": "Continue CP255-P1-U3: wire authoritative site-memory retrieval and shared queued VLM dispatch; triage remaining CI failures, then Phase 2.",
+  "checkpoint": 258
 }

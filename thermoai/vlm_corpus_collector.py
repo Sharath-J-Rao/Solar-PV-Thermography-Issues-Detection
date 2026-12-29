@@ -196,10 +196,13 @@ def _classify_trust_tier(det: dict[str, Any]) -> str:
     v_act = str(det.get("vlm_action") or "").strip().casefold()
     if bool(det.get("excluded")) or st == "rejected" or v_act == "rejected_fp":
         return "rejected_operational"
-    if st == "confirmed" or bool(det.get("manual")) or str(det.get("source") or "").strip().casefold() in {"manual", "geojson"}:
+    # An explicit reviewer decision outranks model/VLM consensus.
+    if st == "approved" or bool(det.get("manual")) or str(det.get("source") or "").strip().casefold() in {"manual", "geojson"}:
         return "trusted_human"
     if st == "vlm_auto_reclassified" or v_act in {"confirmed", "reclassified"}:
         return "vlm_pseudo"
+    if st == "confirmed" and not det.get("consensus_promoted") and not (det.get("consensus_frame_count") or 0) >= 3:
+        return "trusted_human"
     return "model_unverified"
 
 
@@ -271,6 +274,8 @@ class SiteVLMCorpusCollector:
         self.index_path = self.corpus_dir / "corpus_index.json"
         self.positives_jsonl = self.corpus_dir / "positives.jsonl"
         self.negatives_staging_jsonl = self.corpus_dir / "negatives_staging.jsonl"
+        # Site memory is a distinct, versioned index, never a negative-learning corpus.
+        self.site_memory_path = self.app_home / "vlm_site_memory" / "trusted_references.json"
         self._lock = threading.RLock()
 
     def _load_index_locked(self) -> dict[str, Any]:
@@ -303,8 +308,19 @@ class SiteVLMCorpusCollector:
             for _, rec in sorted(idx_doc["samples"].items())
         ]
         atomic_write_text(self.positives_jsonl, ("\n".join(lines) + "\n") if lines else "", mode=0o600)
+        self._persist_site_memory_locked(idx_doc["samples"])
         if not self.negatives_staging_jsonl.exists():
             atomic_write_text(self.negatives_staging_jsonl, "", mode=0o600)
+
+    def _persist_site_memory_locked(self, samples: dict[str, dict[str, Any]]) -> None:
+        """Publish only freshly verified human positives, separated by project and site."""
+        refs = [{key: value for key, value in sample.items() if key != "collected_utc"}
+                for _, sample in sorted(samples.items())
+                if isinstance(sample, dict) and sample.get("human_verified") is True and sample.get("trust_tier") == "trusted_human"
+                and sample.get("project_id") and sample.get("site_id") and sample.get("site_slug") != "site_unnamed"]
+        # A digest versions the exact snapshot; corrections/rejections regenerate it without stale references.
+        revision = hashlib.sha256(json.dumps(refs, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+        atomic_write_json(self.site_memory_path, {"schema_version": "1.0.0", "revision": revision, "references": refs}, mode=0o600)
 
     def collect_from_assets(
         self,
@@ -327,6 +343,12 @@ class SiteVLMCorpusCollector:
         with self._lock:
             idx_doc = self._load_index_locked()
             samples_map: dict[str, dict[str, Any]] = idx_doc["samples"]
+            # Index prior records by stable observation, not editable class/geometry.
+            prior_by_observation: dict[tuple[str, str, str], list[str]] = {}
+            for uid, sample in samples_map.items():
+                key = (str(sample.get("project_id") or ""), str(sample.get("job_id") or ""), str(sample.get("source_annotation_id") or ""))
+                if key[1] and key[2]:
+                    prior_by_observation.setdefault(key, []).append(uid)
 
             for asset in assets or []:
                 if not isinstance(asset, dict):
@@ -334,7 +356,7 @@ class SiteVLMCorpusCollector:
                 a_path = str(asset.get("asset_path") or asset.get("path") or "").strip()
                 ident = resolve_local_site_and_scan_identity(
                     asset_path=a_path or None,
-                    site_name=asset.get("site_name") or asset.get("asset_name"),
+                    site_name=asset.get("site_name"),
                     project_id=project_id,
                     module_type=asset.get("module_type") or module_type,
                     job_id=job_id,
@@ -343,8 +365,15 @@ class SiteVLMCorpusCollector:
                 for det in asset.get("detections") or []:
                     if not isinstance(det, dict):
                         continue
+                    det_id = str(det.get("id") or det.get("annotation_id") or "")
+                    observation_key = (str(project_id or ""), str(job_id or ""), det_id)
+                    previous_uids = prior_by_observation.get(observation_key, [])
                     trust_tier = _classify_trust_tier(det)
                     if trust_tier == "rejected_operational":
+                        # Withdraw previously accepted examples instead of learning them as negatives.
+                        for prior_uid in previous_uids:
+                            samples_map.pop(prior_uid, None)
+                        prior_by_observation.pop(observation_key, None)
                         excluded_rejected += 1
                         continue
                     if positive_only:
@@ -363,7 +392,6 @@ class SiteVLMCorpusCollector:
                         skipped_invalid += 1
                         continue
 
-                    det_id = str(det.get("id") or det.get("annotation_id") or "")
                     cls_idx = int(det.get("class_index", det.get("model_index", 0)))
                     raw_cls_idx = int(det.get("raw_yolo_class_index", det.get("yolo_original_class_index", cls_idx)))
                     raw_cls_name = str(det.get("raw_yolo_class_name") or det.get("yolo_original_class_name") or det.get("class_name") or f"class_{raw_cls_idx}")
@@ -373,6 +401,7 @@ class SiteVLMCorpusCollector:
                         "sample_uid": uid,
                         "policy": "positive_only",
                         "trust_tier": trust_tier,
+                        "human_verified": trust_tier == "trusted_human",
                         "site_id": ident["site_id"],
                         "site_slug": ident["site_slug"],
                         "scan_id": ident["scan_id"],
@@ -396,11 +425,16 @@ class SiteVLMCorpusCollector:
                         "detection_source": str(det.get("detection_source") or det.get("source") or "yolo26_pass1"),
                         "collected_utc": utc_now_iso(),
                     }
-                    if uid in samples_map:
-                        samples_map[uid] = rec
+                    existed = uid in samples_map or bool(previous_uids)
+                    for prior_uid in previous_uids:
+                        if prior_uid != uid:
+                            samples_map.pop(prior_uid, None)
+                    samples_map[uid] = rec
+                    if observation_key[1] and observation_key[2]:
+                        prior_by_observation[observation_key] = [uid]
+                    if existed:
                         updated += 1
                     else:
-                        samples_map[uid] = rec
                         added += 1
 
             idx_doc["rejected_operational_excluded_count"] = int(idx_doc.get("rejected_operational_excluded_count") or 0) + excluded_rejected
@@ -469,8 +503,12 @@ class SiteVLMCorpusCollector:
                     if not items:
                         break
                     rows_scanned += len(items)
+                    # Multi-asset jobs must use the actual asset path for every observation.
+                    by_asset: dict[str, list[dict[str, Any]]] = {}
+                    for item in items:
+                        by_asset.setdefault(str(item.get("asset_path") or asset_path), []).append(item)
                     res_p = self.collect_from_assets(
-                        [{"asset_path": asset_path, "module_type": mod_type, "detections": items}],
+                        [{"asset_path": path, "module_type": mod_type, "detections": rows} for path, rows in by_asset.items()],
                         project_id=pid,
                         job_id=jid,
                         module_type=mod_type,

@@ -1,3 +1,11 @@
+# Checkpoint changes - HelioRise v2.12.0.0 / cp0258 (2026-12-29)
+
+12 completed local implementation/fix units: raw YOLO provenance; positive corpus trust/correction withdrawal; per-asset corpus attribution; shared durable VLM accelerator admission; LoRA parameter fidelity; restrictive symlink diagnostics; Pillow constraint; Callable import; pending queue heading; disk preflight ordering; NoData validity; durable job-event ordering and terminal handshake. Trusted site-memory snapshot foundation also verified; actual retrieval, full GPU queue dispatch, live backend validation and Phase 2 remain open.
+
+Latest batch: 45 passed (job event, inference worker runtime, worker control). Local site-memory revision/withdrawal and equal-timestamp SQLite event ordering independent probes passed. Prior targeted batches: 35, 47 (2 skipped), 8 and 10 tests passed (overlapping suites). Full local collection blocked by absent defusedxml; rasterio DLL warning observed. Baseline GitHub Security failed and CI reported Ubuntu 15 / Windows 23 failures; residual issues and fresh CI remain open. No GPU training initiated; tests/ unchanged.
+
+Earlier checkpoint records follow.
+
 ## [2.11.1.1] — 2026-12-29 (`cp0257`) — Version Bump `v2.11.1.1` & Multi-Site Positive-Only VLM Collector (`CP255-P1-U2`)
 
 - **Version Increment (`v2.11.0.0` -> `v2.11.1.1`):** Synchronized version metadata across `pyproject.toml`, `thermoai/__init__.py`, `thermoai/dataset_builder.py`, `thermoai/core/http_client.py`, `README.md`, `Install_Component.ps1`, all 10 `.bat` scripts, `BUILD_INFO_v2.11.1.1.json`, and docs.

@@ -291,6 +291,8 @@ class OBBDetection:
     # Spatially nearest 2 raw images and inverse-homography pixel markers.
     nearest_raw_images: tuple[str, ...] = ()
     raw_image_markers: tuple[dict[str, Any], ...] = ()
+    # Original model class before any technology-dependent consolidation.
+    raw_yolo_class_index: int | None = None
 
     def __post_init__(self) -> None:
         """Reject class IDs outside the canonical model taxonomy at the boundary.
@@ -305,6 +307,12 @@ class OBBDetection:
         if not 0 <= int(value) < MODEL_CLASS_COUNT:
             raise OBBError("Detection class_index must be an integer in [0, 40]")
         object.__setattr__(self, "class_index", int(value))
+        # Apply the same taxonomy guard to recorded model provenance.
+        raw_index = self.raw_yolo_class_index
+        if raw_index is not None:
+            if isinstance(raw_index, bool) or not isinstance(raw_index, Integral) or not 0 <= int(raw_index) < MODEL_CLASS_COUNT:
+                raise OBBError("Detection raw_yolo_class_index must be an integer in [0, 40]")
+            object.__setattr__(self, "raw_yolo_class_index", int(raw_index))
 
 
 def pose_view_weight(

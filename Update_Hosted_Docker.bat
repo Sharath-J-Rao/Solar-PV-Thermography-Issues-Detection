@@ -1,10 +1,10 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
 cd /d "%~dp0"
-title HelioRise Hosted Docker Minimal-Downtime Updater v2.11.1.1
+title HelioRise Hosted Docker Minimal-Downtime Updater v2.12.0.0
 
 echo ============================================================
-echo   HelioRise - Hosted Docker Live Updater v2.11.1.1
+echo   HelioRise - Hosted Docker Live Updater v2.12.0.0
 echo ============================================================
 echo.
 where docker >nul 2>&1
@@ -53,5 +53,5 @@ if errorlevel 1 (
     exit /b 1
 )
 echo.
-echo [OK] Hosted Docker server updated cleanly to v2.11.1.1!
+echo [OK] Hosted Docker server updated cleanly to v2.12.0.0!
 pause

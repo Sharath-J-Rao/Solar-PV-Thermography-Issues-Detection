@@ -2722,7 +2722,6 @@ def prepare_virtual_dataset(
                 negative_cap_trimmed_count = len(negative_records) - allowed_neg
                 negative_records = negative_records[:allowed_neg]
 
-    _shared_stat_cache.flush()
     out_base = Path(output_root).expanduser().resolve()
     # Curated negatives are copied into the temporary virtual dataset. Estimate
     # those copies before creating output folders so low-disk failures are early
@@ -2744,6 +2743,8 @@ def prepare_virtual_dataset(
         )
     except OSError as exc:
         raise TrainingDataError(str(exc)) from exc
+    # Persist cached hashes only after the disk guard approves output creation.
+    _shared_stat_cache.flush()
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
     safe_parent = re.sub(r"[^A-Za-z0-9._-]+", "_", parent.name) or "datasets"
     merged_dir = out_base / f"virtual_merge_{safe_parent}_{stamp}"

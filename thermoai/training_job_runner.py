@@ -15,7 +15,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from contextlib import contextmanager as _tjr_contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .filesystem import PathBoundaryError, resolve_within_root
 from .settings import FIELDS, SettingsError, resolve_training_workers, training_overrides

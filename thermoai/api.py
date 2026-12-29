@@ -1210,6 +1210,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         settings_store=settings,
         hosted_mode=(deploy_mode == "hosted"),
         hosted_data_root=hosted_data_root,
+        accelerator_guard=accelerator_dispatch_guard,
     )
     app.state.vlm_training_manager = vlm_training_manager
     from .routes.feedback import build_feedback_router

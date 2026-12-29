@@ -886,6 +886,7 @@ def export_vlm_sft_and_rag_package(
         eff_cut = int(tp_cfg.get("cutoff_len") or 2048)
         eff_max_px = int(tp_cfg.get("image_max_pixels") or 1048576)
         eff_freeze_vt = bool(tp_cfg.get("freeze_vision_tower", True))
+        eff_freeze_proj = bool(tp_cfg.get("freeze_multi_modal_projector", False))
         eff_prec = str(tp_cfg.get("precision") or "bf16").strip().lower()
         eff_qbit = str(tp_cfg.get("quantization_bit") or "none").strip().lower()
         extra_cli_lines = ""
@@ -927,6 +928,7 @@ def export_vlm_sft_and_rag_package(
             f'    "--finetuning_type", {json.dumps(eff_ft)},\n'
             + lora_cli_lines +
             f'    "--freeze_vision_tower", "{"True" if eff_freeze_vt else "False"}",\n'
+            f'    "--freeze_multi_modal_projector", "{"True" if eff_freeze_proj else "False"}",\n'
             f'    "--image_max_pixels", "{eff_max_px}",\n'
             f'    "--cutoff_len", "{eff_cut}",\n'
             '    "--output_dir", "./adapter_output",\n'
@@ -947,9 +949,11 @@ def export_vlm_sft_and_rag_package(
             "from pathlib import Path",
             "from PIL import Image",
             f"MODEL_ID = {json.dumps(eff_model)}",
-            f"LOAD_IN_4BIT = {'True' if eff_qbit != 'none' else 'False'}",
+            f"LOAD_IN_4BIT = {'True' if eff_qbit == '4' else 'False'}",
+            f"UNSUPPORTED_CONFIG = {bool(eff_qbit == '8' or eff_ft != 'lora' or eff_target != 'all' or eff_freeze_proj)!r}",
             f"LORA_RANK = {eff_rank}",
             f"LORA_ALPHA = {eff_alpha}",
+            f"LORA_DROPOUT = {eff_drop}",
             f"LR = {eff_lr}",
             f"EPOCHS = {eff_ep}",
             f"BATCH = {eff_bs}",
@@ -957,12 +961,17 @@ def export_vlm_sft_and_rag_package(
             f"FREEZE_VISION = {'True' if eff_freeze_vt else 'False'}",
             f"AUTO_MERGE_LORA = {'True' if bool(tp_cfg.get('auto_merge_lora', True)) and eff_ft == 'lora' else 'False'}",
             "def main():",
+            "    if UNSUPPORTED_CONFIG: raise ValueError('Selected options require LLaMA-Factory; refusing to silently change training configuration.')",
             "    # HR-60-VLM: Support both Qwen3-VL and Qwen2.5-VL ShareGPT JSONL names plus standalone 16-bit merge.",
             "    from unsloth import FastVisionModel",
             "    from unsloth.trainer import UnslothVisionDataCollator",
             "    from trl import SFTTrainer, SFTConfig",
             "    model, tokenizer = FastVisionModel.from_pretrained(MODEL_ID, load_in_4bit=LOAD_IN_4BIT, use_gradient_checkpointing='unsloth')",
-            "    model = FastVisionModel.get_peft_model(model, finetune_vision_layers=not FREEZE_VISION, finetune_language_layers=True, finetune_attention_modules=True, finetune_mlp_modules=True, r=LORA_RANK, lora_alpha=LORA_ALPHA, lora_dropout=0.0, bias='none', random_state=42)",
+            "    model = FastVisionModel.get_peft_model(model, finetune_vision_layers=not FREEZE_VISION, finetune_language_layers=True, finetune_attention_modules=True, finetune_mlp_modules=True, r=LORA_RANK, lora_alpha=LORA_ALPHA, lora_dropout=LORA_DROPOUT, bias='none', random_state=42)",
+            "    trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)",
+            "    total = sum(p.numel() for p in model.parameters())",
+            "    print(f'Trainable parameters: {trainable:,} / {total:,}; freeze_vision={FREEZE_VISION}', flush=True)",
+            "    if trainable == 0: raise RuntimeError('No trainable parameters were selected.')",
             "    sft_file = Path('qwen3_vl_sharegpt_sft.jsonl') if Path('qwen3_vl_sharegpt_sft.jsonl').is_file() else Path('qwen2_5_vl_sharegpt_sft.jsonl')",
             "    samples = []",
             "    for ln in sft_file.read_text(encoding='utf-8').splitlines():",

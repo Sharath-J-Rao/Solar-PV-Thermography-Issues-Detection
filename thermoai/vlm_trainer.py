@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 
 from collections import deque
+from contextlib import nullcontext
 from datetime import datetime, timezone
 import importlib.util
 import json
@@ -333,8 +334,9 @@ def inspect_vlm_training_dataset_and_env(
 class VLMTrainingManager:
     """Thread-safe workspace builder & background subprocess supervisor for VLM LoRA & Ollama builds."""
 
-    def __init__(self, *, store: Any, app_home: Path, settings_store: Any = None, hosted_mode: bool = False, hosted_data_root: Path | None = None) -> None:
+    def __init__(self, *, store: Any, app_home: Path, settings_store: Any = None, hosted_mode: bool = False, hosted_data_root: Path | None = None, accelerator_guard: Any = None) -> None:
         self.store = store
+        self._accelerator_guard = accelerator_guard or nullcontext
         self.app_home = Path(app_home)
         self.settings_store = settings_store
         self.hosted_mode = bool(hosted_mode)
@@ -745,12 +747,32 @@ class VLMTrainingManager:
             "template": template,
         }
 
+    def _publish_vlm_training_child(self, job_id: str, proc: subprocess.Popen[str]) -> None:
+        """Track the exact child identity for safe accelerator recovery."""
+        from .store import process_identity_for_pid
+        from .process_tree import terminate_process_tree
+        with self._lock:
+            self._proc = proc
+            cancelled = self._cancel_requested
+        try:
+            self.store.update_job(job_id, phase="training", progress={
+                "worker_type": "vlm_training_process", "supervisor_pid": os.getpid(),
+                "supervisor_identity": process_identity_for_pid(os.getpid()),
+                "worker_pid": proc.pid, "worker_identity": process_identity_for_pid(proc.pid),
+            })
+            if cancelled and proc.poll() is None:
+                terminate_process_tree(proc.pid, grace_seconds=3.0)
+        except Exception:
+            if proc.poll() is None:
+                terminate_process_tree(proc.pid, grace_seconds=3.0)
+            raise
+
     def start_lora_training(self, config: dict[str, Any]) -> dict[str, Any]:
         """Stage workspace and launch `llamafactory-cli train` in a supervised background thread."""
         if self.hosted_mode and os.environ.get("SOLARPV_ALLOW_HOSTED_VLM_TRAINING") != "1":
             raise VLMTrainerError("Subprocess VLM LoRA training is disabled in multi-user hosted mode unless SOLARPV_ALLOW_HOSTED_VLM_TRAINING=1.")
         with self._lock:
-            if self._proc is not None and self._proc.poll() is None:
+            if self._state.get("status") == "running" or (self._proc is not None and self._proc.poll() is None):
                 raise VLMTrainerError("A VLM training or Ollama build job is already running.")
 
         if hasattr(self.store, "list_active_jobs"):
@@ -786,6 +808,13 @@ class VLMTrainingManager:
 
         ws_dir_check = Path(prepared["workspace_dir"])
         lora_res = resolve_lora_trainer_command(ws_dir_check, preferred_backend=str(config.get("lora_backend") or "auto"), app_home=self.app_home)
+        if lora_res["engine"] == "unsloth-fastvision" and (
+            str(config.get("quantization_bit") or "none").strip() == "8"
+            or str(config.get("finetuning_type") or "lora").strip() != "lora"
+            or str(config.get("lora_target") or "all").strip() != "all"
+            or bool(config.get("freeze_multi_modal_projector", False))
+        ):
+            raise VLMTrainerError("Selected training options require LLaMA-Factory; Unsloth cannot silently substitute them.")
         has_qwen_utils = (
             lora_res["engine"] == "unsloth-fastvision"
             or _vlm_env_has_package("qwen_vl_utils", app_home=self.app_home, python_exe=lora_res.get("python_path"))
@@ -820,6 +849,14 @@ class VLMTrainingManager:
         auto_merge = bool(config.get("auto_merge_lora", True)) and str(config.get("finetuning_type") or "lora") == "lora"
 
         with self._lock:
+            if self._state.get("status") == "running" or (self._proc is not None and self._proc.poll() is None):
+                raise VLMTrainerError("A VLM job is already running.")
+            # Atomic SQLite admission is authoritative across API and worker processes.
+            try:
+                with self._accelerator_guard():
+                    self.store.reserve_vlm_accelerator(job_id, str(prepared["project_id"]))
+            except Exception as exc:
+                raise VLMTrainerError(str(exc)) from exc
             self._cancel_requested = False
             self._logs.clear()
             self._state = {
@@ -841,9 +878,11 @@ class VLMTrainingManager:
         def _runner() -> None:
             is_direct_py = lora_res["engine"] in {"peft-transformers-builtin", "unsloth-fastvision"}
             cmd_train = ([*lora_res["cmd_prefix"]] if is_direct_py else [*lora_res["cmd_prefix"], "train", str(prepared["train_yaml_path"])])
-            self._append_log(f"$ {' '.join(cmd_train)}", log_file)
             rc = -1
             try:
+                self._append_log(f"$ {' '.join(cmd_train)}", log_file)
+                if self._cancel_requested:
+                    raise VLMTrainerError("Cancelled before subprocess launch.")
                 child_env = {**os.environ, "DISABLE_VERSION_CHECK": "1", "PYTHONIOENCODING": "utf-8"}
                 win_flags = (
                     int(getattr(subprocess, "CREATE_NO_WINDOW", 0)) | int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
@@ -861,8 +900,7 @@ class VLMTrainingManager:
                     creationflags=win_flags,
                     start_new_session=(os.name != "nt"),
                 )
-                with self._lock:
-                    self._proc = proc
+                self._publish_vlm_training_child(job_id, proc)
                 if proc.stdout is not None:
                     try:
                         for line in proc.stdout:
@@ -888,8 +926,7 @@ class VLMTrainingManager:
                         creationflags=win_flags,
                         start_new_session=(os.name != "nt"),
                     )
-                    with self._lock:
-                        self._proc = m_proc
+                    self._publish_vlm_training_child(job_id, m_proc)
                     if m_proc.stdout is not None:
                         try:
                             for line in m_proc.stdout:
@@ -915,16 +952,40 @@ class VLMTrainingManager:
                         self._state["status"] = "failed"
                         self._state["message"] = f"llamafactory-cli exited with code {rc}. Inspect console log below."
             except Exception as exc:
-                self._append_log(f"ERROR: {exc}", log_file)
+                # Do not release the GPU reservation while an unhandled child still runs.
+                from .process_tree import terminate_process_tree
+                with self._lock:
+                    child = self._proc
+                if child is not None and child.poll() is None:
+                    try:
+                        terminate_process_tree(child.pid, grace_seconds=3.0)
+                    except Exception:
+                        logging.getLogger(__name__).exception("VLM child termination failed")
+                    child.wait()
+                try:
+                    self._append_log(f"ERROR: {exc}", log_file)
+                except OSError:
+                    logging.getLogger(__name__).exception("Could not write VLM failure log")
                 with self._lock:
                     self._proc = None
-                    self._state["status"] = "failed"
+                    self._state["status"] = "cancelled" if self._cancel_requested else "failed"
                     self._state["finished_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
                     self._state["message"] = f"VLM LoRA execution failed: {exc}"
-            self._persist_state()
+            finally:
+                with self._lock:
+                    terminal = str(self._state["status"])
+                    message = str(self._state["message"])
+                self.store.update_job(job_id, status=terminal, phase=terminal, message=message)
+                self._persist_state()
 
-        self._persist_state()
-        threading.Thread(target=_runner, name=f"solarpv-{job_id}", daemon=True).start()
+        try:
+            self._persist_state()
+            threading.Thread(target=_runner, name=f"solarpv-{job_id}", daemon=True).start()
+        except Exception as exc:
+            self.store.update_job(job_id, status="failed", phase="failed", message=str(exc))
+            with self._lock:
+                self._state["status"] = "failed"
+            raise
         return self.get_status(project_id=prepared["project_id"])
 
     def build_ollama_domain_model(self, request_cfg: dict[str, Any]) -> dict[str, Any]:
@@ -941,7 +1002,7 @@ class VLMTrainingManager:
         except Exception:
             logging.getLogger(__name__).debug("ConnectorRegistry vlm_lora_studio check skipped in build_ollama_domain_model", exc_info=True)
         with self._lock:
-            if self._proc is not None and self._proc.poll() is None:
+            if self._state.get("status") == "running" or (self._proc is not None and self._proc.poll() is None):
                 raise VLMTrainerError("A VLM training or Ollama build job is already running.")
 
         base_tag = str(request_cfg.get("ollama_base_model") or "qwen3-vl:8b-instruct").strip()
@@ -1077,7 +1138,7 @@ class VLMTrainingManager:
         if self.hosted_mode:
             raise VLMTrainerError("In-app package installation is disabled in multi-user hosted mode.")
         with self._lock:
-            if self._proc is not None and self._proc.poll() is None:
+            if self._state.get("status") == "running" or (self._proc is not None and self._proc.poll() is None):
                 raise VLMTrainerError("Another VLM job or installation is already running.")
             self._cancel_requested = False
             self._logs.clear()
@@ -1203,6 +1264,10 @@ class VLMTrainingManager:
         with self._lock:
             proc = self._proc
             if proc is None or proc.poll() is not None:
+                if self._state.get("status") == "running" and self._state.get("kind") == "vlm_lora_sft":
+                    self._cancel_requested = True
+                    self._state["message"] = "Cancellation requested before the next VLM subprocess starts."
+                    return {**dict(self._state), "cancelled": True}
                 return {**dict(self._state), "cancelled": False, "message": "No active VLM training job is running."}
             self._cancel_requested = True
             self._state["message"] = "Stopping VLM LoRA subprocess tree…"

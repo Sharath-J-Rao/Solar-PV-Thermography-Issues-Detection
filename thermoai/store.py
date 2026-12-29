@@ -1167,6 +1167,8 @@ class SQLiteStore:
                 created_at TEXT NOT NULL
             )""")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_job_events_job_created ON job_events(job_id,created_at,id)")
+            # SQLite rowid preserves transactional insertion order even for equal timestamps.
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_job_events_job ON job_events(job_id)")
 
             # Recover explicit dataset lineage for older training runs from the existing model registry.
             lineage_rows = conn.execute(
@@ -1280,7 +1282,7 @@ class SQLiteStore:
             if int(event_count or 0) > 10000:
                 conn.execute(
                     "DELETE FROM job_events WHERE job_id=? AND id NOT IN ("
-                    "SELECT id FROM job_events WHERE job_id=? ORDER BY created_at DESC,id DESC LIMIT 9000)",
+                    "SELECT id FROM job_events WHERE job_id=? ORDER BY rowid DESC LIMIT 9000)",
                     (job_id, job_id),
                 )
 
@@ -2213,7 +2215,7 @@ class SQLiteStore:
         run_id = str(uuid.uuid4())
         with self.transaction() as conn:
             active = conn.execute(
-                "SELECT id,kind FROM jobs WHERE kind IN ('training','inference') "
+                "SELECT id,kind FROM jobs WHERE kind IN ('training','inference','vlm_training') "
                 "AND status IN ('queued','running') ORDER BY created_at DESC LIMIT 1"
             ).fetchone()
             if active:
@@ -2279,6 +2281,31 @@ class SQLiteStore:
                                    {"kind": "inference", "mode": mode}, created_at=now)
             return job_id, run_id, False
 
+    def reserve_vlm_accelerator(self, job_id: str, project_id: str) -> None:
+        """Reserve the shared GPU for a locally supervised VLM process atomically."""
+        now = _now()
+        supervisor = os.getpid()
+        progress = {"worker_type": "vlm_training_process", "supervisor_pid": supervisor,
+                    "supervisor_identity": process_identity_for_pid(supervisor)}
+        if not progress["supervisor_identity"]:
+            raise StoreError("Cannot establish VLM supervisor process identity.")
+        with self.transaction() as conn:
+            active = conn.execute(
+                "SELECT id,kind FROM jobs WHERE kind IN ('training','inference','vlm_training') "
+                "AND status IN ('queued','running') ORDER BY created_at,rowid LIMIT 1"
+            ).fetchone()
+            if active:
+                raise StoreError(f"Accelerator is reserved by {active['kind']} job {active['id']}.")
+            if not conn.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
+                raise StoreError(f"Unknown project: {project_id}")
+            conn.execute(
+                "INSERT INTO jobs(id,project_id,kind,status,phase,message,progress_json,request_json,created_at,updated_at,started_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (job_id, project_id, "vlm_training", "running", "preparing", "VLM training reserved the shared accelerator.",
+                 _json(progress), "{}", now, now, now),
+            )
+            self._append_job_event(conn, job_id, "created", "running", "preparing", "VLM training reserved the shared accelerator.", {"kind": "vlm_training"}, created_at=now)
+
     def get_accelerator_queue(self, *, limit: int = 250) -> dict[str, Any]:
         """Expose bounded, ordered queue state without private job requests/paths."""
         if not 1 <= limit <= 500:
@@ -2286,14 +2313,14 @@ class SQLiteStore:
         with closing(self.connect()) as conn:
             rows = conn.execute(
                 "SELECT id,kind,project_id,run_id,status,phase,message,created_at,started_at "
-                "FROM jobs WHERE kind IN ('inference','training') "
+                "FROM jobs WHERE kind IN ('inference','training','vlm_training') "
                 "AND status IN ('queued','running') "
                 "ORDER BY created_at,rowid LIMIT ?", (limit + 1,),
             ).fetchall()
             totals = conn.execute(
                 "SELECT SUM(CASE WHEN status='queued' THEN 1 ELSE 0 END), "
                 "SUM(CASE WHEN status='running' THEN 1 ELSE 0 END) "
-                "FROM jobs WHERE kind IN ('inference','training') "
+                "FROM jobs WHERE kind IN ('inference','training','vlm_training') "
                 "AND status IN ('queued','running')"
             ).fetchone()
         entries = []
@@ -2322,7 +2349,7 @@ class SQLiteStore:
         run_id = str(uuid.uuid4())
         with self.transaction() as conn:
             active = conn.execute(
-                "SELECT id,kind FROM jobs WHERE kind IN ('training','inference') "
+                "SELECT id,kind FROM jobs WHERE kind IN ('training','inference','vlm_training') "
                 "AND status IN ('queued','running') ORDER BY created_at DESC LIMIT 1"
             ).fetchone()
             if active:
@@ -2353,7 +2380,7 @@ class SQLiteStore:
         with self.transaction() as conn:
             # Preserve the single shared accelerator reservation across inference and training.
             if conn.execute(
-                "SELECT 1 FROM jobs WHERE kind IN ('inference','training') AND status='running' LIMIT 1"
+                "SELECT 1 FROM jobs WHERE kind IN ('inference','training','vlm_training') AND status='running' LIMIT 1"
             ).fetchone():
                 return False
             row = conn.execute(
@@ -2416,7 +2443,7 @@ class SQLiteStore:
         with self.transaction() as conn:
             # Preserve the existing shared accelerator reservation.
             if conn.execute(
-                "SELECT 1 FROM jobs WHERE kind IN ('inference','training') AND status='running' LIMIT 1"
+                "SELECT 1 FROM jobs WHERE kind IN ('inference','training','vlm_training') AND status='running' LIMIT 1"
             ).fetchone():
                 return None
             # One shared accelerator queue: an inference worker must not skip
@@ -2663,7 +2690,7 @@ class SQLiteStore:
             if conn.execute("SELECT 1 FROM jobs WHERE id=?", (job_id,)).fetchone() is None:
                 raise StoreError(f"Unknown job: {job_id}")
             row = conn.execute(
-                "SELECT id FROM job_events WHERE job_id=? ORDER BY created_at DESC,id DESC LIMIT 1",
+                "SELECT id FROM job_events WHERE job_id=? ORDER BY rowid DESC LIMIT 1",
                 (job_id,),
             ).fetchone()
         return str(row["id"]) if row else None
@@ -2681,29 +2708,29 @@ class SQLiteStore:
                 raise StoreError(f"Unknown job: {job_id}")
             if after_event_id:
                 cursor = conn.execute(
-                    "SELECT created_at,id FROM job_events WHERE job_id=? AND id=?",
+                    "SELECT rowid AS event_order FROM job_events WHERE job_id=? AND id=?",
                     (job_id, str(after_event_id)),
                 ).fetchone()
                 if cursor is None:
                     rows = conn.execute(
                         "SELECT id,event_type,status,phase,message,payload_json,created_at "
-                        "FROM (SELECT id,event_type,status,phase,message,payload_json,created_at "
-                        "FROM job_events WHERE job_id=? ORDER BY created_at DESC,id DESC LIMIT ?) "
-                        "ORDER BY created_at,id",
+                        "FROM (SELECT id,event_type,status,phase,message,payload_json,created_at,rowid AS event_order "
+                        "FROM job_events WHERE job_id=? ORDER BY rowid DESC LIMIT ?) "
+                        "ORDER BY event_order",
                         (job_id, bounded_limit),
                     ).fetchall()
                 else:
                     rows = conn.execute(
                         "SELECT id,event_type,status,phase,message,payload_json,created_at "
                         "FROM job_events WHERE job_id=? AND "
-                        "(created_at>? OR (created_at=? AND id>?)) "
-                        "ORDER BY created_at,id LIMIT ?",
-                        (job_id, cursor["created_at"], cursor["created_at"], cursor["id"], bounded_limit),
+                        "rowid>? "
+                        "ORDER BY rowid LIMIT ?",
+                        (job_id, cursor["event_order"], bounded_limit),
                     ).fetchall()
             else:
                 rows = conn.execute(
                     "SELECT id,event_type,status,phase,message,payload_json,created_at "
-                    "FROM job_events WHERE job_id=? ORDER BY created_at,id LIMIT ?",
+                    "FROM job_events WHERE job_id=? ORDER BY rowid LIMIT ?",
                     (job_id, bounded_limit),
                 ).fetchall()
         return [{
@@ -2720,7 +2747,7 @@ class SQLiteStore:
                 raise StoreError(f"Unknown job: {job_id}")
             rows = conn.execute(
                 "SELECT id,event_type,status,phase,message,payload_json,created_at "
-                "FROM job_events WHERE job_id=? ORDER BY created_at DESC,id DESC LIMIT ?",
+                "FROM job_events WHERE job_id=? ORDER BY rowid DESC LIMIT ?",
                 (job_id, bounded_limit),
             ).fetchall()
         events = [{"id": row["id"], "event_type": row["event_type"], "status": row["status"],
@@ -3189,6 +3216,12 @@ class SQLiteStore:
             worker_type = str(progress.get("worker_type", "")) if isinstance(progress, dict) else ""
             worker_pid = progress.get("worker_pid") if isinstance(progress, dict) else None
             worker_identity = progress.get("worker_identity") if isinstance(progress, dict) else None
+            if worker_type == "vlm_training_process":
+                supervisor_identity = progress.get("supervisor_identity")
+                if supervisor_identity and process_identity_for_pid(progress.get("supervisor_pid")) == supervisor_identity:
+                    return False
+                if worker_identity and process_identity_for_pid(worker_pid) == worker_identity:
+                    return False
             # Only preserve a worker when the current OS creation identity matches
             # the exact identity recorded at spawn time. Legacy PID-only records are
             # conservatively interrupted instead of risking a false live-job claim.
@@ -5518,6 +5551,8 @@ class SQLiteStore:
                 "model_index": model_index, "class_index": model_index, "class_id": row["class_id"],
                 "class_name": class_info["name"] if class_info else f"class_{model_index}",
                 "class_display_name": inference_display_name(class_info) if class_info else f"Class {model_index}",
+                # Surface persistent raw lineage for paginated corpus and review consumers.
+                **{key: provenance[key] for key in ("raw_yolo_class_index", "raw_yolo_class_name", "module_technology") if key in provenance},
                 "confidence": row["confidence"], "geometry": _load(row["geometry_json"], {}),
                 "measurement": measurement, "detection_source": measurement.get("detection_source"),
                 "source_image": measurement.get("source_image"),

@@ -229,6 +229,8 @@ def _ensure_within_root(root: Path, path: Path, *, label: str = "Path") -> Path:
         detail = str(exc)
         if label == "Label path" and "not in the subpath" in detail:
             detail = f"{label} is outside the dataset root: {detail}"
+        elif label == "Label path" and ("symbolic link" in detail or "reparse point" in detail):
+            detail = f"{label} may be outside the dataset root; linked paths are prohibited: {detail}"
         raise LabelError(detail) from exc
 
 

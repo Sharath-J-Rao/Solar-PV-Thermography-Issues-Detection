@@ -1,6 +1,6 @@
 # PENDING_TASKS.md — HelioRise (`v2.11.1.1` / `cp0257`)
 
-## Active CP255 Master Implementation Queue (`v2.11.1.1`)
+## Active Sequential Implementation Queue - CP255 Master (`v2.12.0.0`)
 
 > **Completed in `cp0256`–`cp0257` (`v2.11.1.1`):**
 > - **`cp0256`:** Bundled CP255 revalidation & Plug-and-Play maps; fixed `AUD-06` (VLM hierarchy whitelist), `AUD-07` (strict VLM tech normalization), and `AUD-12` (Ollama Modelfile 41-class taxonomy prompt).
@@ -18,14 +18,14 @@
 ### Priority 1 — Next Autonomous CP255 Implementation Units (Phase 1 -> Phase 2)
 
 2. **`CP255-P1-U3` (`cp0258` — `AUD-05`, `AUD-08`, `AUD-09`, `AUD-10`, `AUD-26`) | Pre-Consolidation Raw Class Capture, Automatic Local Site Memory & Shared Accelerator Queue for VLM Training**
-   - **First action to resume:** Reply `continue` for `cp0258`.
+   - **First action to resume:** Resume cp0259: trusted site-memory retrieval against current authoritative review state, queued VLM dispatch, live backend validation, then remaining CI failures. cp0258 lineage and reservation admission are implemented; partial units stay open.
 3. **`CP255-P2` (`AUD-19`, Option 2 Nearest-Image/Raw-Pixel Markers/Radiometry, QGIS GeoJSON Quality Engine)**
 
 ---
 
 ### Priority 2 — Verification Sweeps & Target-Host Gates
 
-4. **`PEND-09` | Two Consecutive Post-Edit Independent Clean Verification Sweeps (`0/2` — Reset After `cp0257`)**
+4. **`PEND-09` | Two Consecutive Post-Edit Independent Clean Verification Sweeps (`0/2` — Reset After `cp0258`)**
 5. **`PEND-08` (`HR-WS14-BOOT`, `HR-P1`–`HR-P4`, `M-04`, `M-12`) | Windows WS14 Full Pytest (`271` Suites), Live Browser 1700% Canvas Check, 24 GB CUDA GPU/YOLOE Recovery Recall & Official Linters**
 6. **`REV33-CANVAS-01` (Node/npm split frontend) & `REM-01a` (thin `.bat` wrappers).**
 

@@ -1,2 +1,2 @@
 """HelioRise — Solar PV Thermography Workstation core engine."""
-__version__ = "2.11.1.1"
+__version__ = "2.12.0.0"

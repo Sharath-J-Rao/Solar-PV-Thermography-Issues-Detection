@@ -89,6 +89,11 @@ def _asset_result_payload(asset_number: int, result: Any, class_entries: list[di
         if index < 0 or index >= len(class_entries):
             raise ValueError(f"Model emitted class index outside the canonical taxonomy: {index}")
         entry = class_entries[index]
+        # Leave non-model proposals without invented model provenance.
+        raw_index = getattr(detection, "raw_yolo_class_index", None)
+        raw_lineage = ({"raw_yolo_class_index": raw_index,
+                        "raw_yolo_class_name": class_entries[raw_index]["name"]}
+                       if isinstance(raw_index, int) and 0 <= raw_index < len(class_entries) else {})
         source_detection_id = getattr(detection, "source_detection_id", None)
         detection_id = (
             f"det-{job_id[:12]}-src-{source_detection_id}"
@@ -116,6 +121,7 @@ def _asset_result_payload(asset_number: int, result: Any, class_entries: list[di
             "measurement_quality": getattr(detection, "measurement_quality", None),
             "nearest_raw_images": list(getattr(detection, "nearest_raw_images", ()) or ()),
             "raw_image_markers": list(getattr(detection, "raw_image_markers", ()) or ()),
+            **raw_lineage,
             "class_index": index,
             "class_name": entry["name"],
             "class_display_name": inference_display_name(entry),

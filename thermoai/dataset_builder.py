@@ -1,6 +1,6 @@
 """Build a full-taxonomy YOLO-OBB dataset from a georeferenced orthomosaic and issue GeoJSON.
 
-SolarPV version 2.11.1.1; persistent publication locks and transaction semantics.
+SolarPV version 2.12.0.0; persistent publication locks and transaction semantics.
 """
 from __future__ import annotations
 
@@ -1378,6 +1378,8 @@ def _build_dataset_from_geojson_impl(
                             with _open_asset_window_reader(tif_path, info) as (preload_reader, preload_vrange):
                                 value_range = preload_vrange
                                 full_raw, full_valid = preload_reader(0, 0, width, height)
+                                # Retain a compact validity plane for preloaded tile NoData decisions.
+                                _in_memory_valid_2d = np.any(full_valid, axis=0) if full_valid is not None else None
                                 full_rgb = _to_rgb_uint8(full_raw, full_valid, value_range=preload_vrange, channel_first=True)
                                 del full_raw
                                 if effective_contrast_method != "none":
@@ -1475,6 +1477,8 @@ def _build_dataset_from_geojson_impl(
                         win.x_off : win.x_off + win.width,
                     ]
                     tile_rgb = tile_slice.copy() if mask_boxes else tile_slice
+                    if _in_memory_valid_2d is not None:
+                        tile_valid_any = bool(np.any(_in_memory_valid_2d[win.y_off:win.y_off + win.height, win.x_off:win.x_off + win.width]))
                 else:
                     raw, valid = local_read(win.x_off, win.y_off, win.width, win.height)
                     if valid is not None and not bool(np.any(valid)):
@@ -1494,7 +1498,8 @@ def _build_dataset_from_geojson_impl(
                         tile_rgb[my0:my1, mx0:mx1] = 0
                 is_blank_nodata_tile = (not tile_valid_any) or (
                     not bool(np.any(tile_rgb))
-                    and (bool(mask_boxes) or info.nodata is not None or _raster_has_any_nonzero_pixels())
+                    # Raster inspection stores one nodata value per band; (None, None, None) is not NoData.
+                    and (bool(mask_boxes) or any(value is not None for value in (info.nodata or ())) or _raster_has_any_nonzero_pixels())
                 )
                 if is_blank_nodata_tile:
                     # HR-79-MAKEDATA-NO-BLANK-PNG: Never emit an all-zero solid-black NoData collar PNG tile that collides across sites,
