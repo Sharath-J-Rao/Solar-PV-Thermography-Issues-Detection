@@ -2036,7 +2036,6 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
 
     def execute_copilot_read(name: str, arguments: dict[str, Any], *, default_vlm_needs_review: bool = False) -> Any:
         from .ai_copilot import resolve_setting_key, resolve_setting_section, sanitize_settings_section_values
-        from .settings import FIELDS
         has_secret = bool(ai_secret is not None and ai_secret.has_value())
         if name == "list_settings":
             raw_sec = str(arguments.get("section") or "").strip()

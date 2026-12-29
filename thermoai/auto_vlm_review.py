@@ -342,7 +342,6 @@ def run_automated_vlm_review_on_assets(
 
     Fault-isolated: unconfigured providers or runtime VLM errors never fail the detection job.
     """
-    import math
     from .config import load_class_map
     from .module_types import MODULE_TYPE_EXCLUDED_CLASS_NAMES
 

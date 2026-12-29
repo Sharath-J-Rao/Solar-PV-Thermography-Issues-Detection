@@ -1,3 +1,7 @@
+# Checkpoint 261 - HelioRise v2.13.0.1 (2026-12-29)
+
+Audit fixes: muted-text CSS token, Pillow per-Python pin, redefined imports; MCP allowlist and accelerator-stub tests updated. Suite (no torch): see TEST_RESULTS.md.
+
 # Checkpoint 260 - HelioRise v2.13.0.0 (2026-12-29)
 
 Three local corrections: local training input UI scope/payload; dataset manifest class-name mapping preserves source indices/names and avoids mislabelling; repeated dated scans group under one site, separate scan IDs and disjoint site-level validation. Preserved the newer GitHub README changes from 39a02938cbd8c63beac7660468f4071e096e5a27.

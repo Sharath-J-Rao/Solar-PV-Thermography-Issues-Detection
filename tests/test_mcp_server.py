@@ -365,6 +365,7 @@ async def test_official_mcp_protocol_lists_and_calls_allowlisted_tools(tmp_path)
             "solarpv_start_batch_folder_detection", "solarpv_cancel_batch_folder_job",
             "solarpv_bulk_review_detections", "solarpv_get_missed_diagnostics_log",
             "solarpv_get_vlm_training_status",
+            "solarpv_project_maintenance",
             "solarpv_browse_configured_data_folder",
             "solarpv_build_vlm_ollama_model",
             "solarpv_cancel_vlm_training",

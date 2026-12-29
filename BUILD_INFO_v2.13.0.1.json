@@ -1,0 +1,9 @@
+{
+  "version": "2.13.0.1",
+  "checkpoint": "cp0261-v2-13-0-1-audit-fixes",
+  "display_name": "HelioRise — Solar PV Thermography Workstation",
+  "package_scope": "Checkpoint 261 - HelioRise v2.13.0.1 audit fixes (see CHANGELOG.md).",
+  "built_utc": "2026-12-29T01:58:09.301964+00:00",
+  "parent_archive": "HelioRise_v2.13.0.0_cp0259.zip",
+  "parent_sha256": "3f8f4c582d195f4d0844d6958f5558b213169cde2397ee146eb508e482e33568"
+}

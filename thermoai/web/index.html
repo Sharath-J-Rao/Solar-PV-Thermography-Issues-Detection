@@ -28821,7 +28821,7 @@ function VlmFinetuneView({ vlmStatus, activeJobId, scopeJobOnly, setScopeJobOnly
                                 h(SwitchRow, { label: "Freeze vision tower", checked: freezeVision, onChange: setFreezeVision }),
 												h(SwitchRow, { label: "Freeze multimodal projector", checked: freezeProjector, onChange: setFreezeProjector }),
 												h(SwitchRow, { label: "Auto-merge LoRA adapter on completion", checked: autoMerge, onChange: setAutoMerge }),
-												h("div", { className: "text-xs text-muted-foreground", children: "Training uses human-approved positive samples only." })
+												h("div", { className: "text-xs text-[var(--text-muted)]", children: "Training uses human-approved positive samples only." })
 											]
 										})
 									]

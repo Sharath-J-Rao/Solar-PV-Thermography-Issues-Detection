@@ -1,9 +1,0 @@
-{
-  "version": "2.13.0.0",
-  "checkpoint": "cp0260-v2-13-0-0-multisite-corrections",
-  "display_name": "HelioRise \u2014 Solar PV Thermography Workstation",
-  "package_scope": "# Checkpoint 260 - HelioRise v2.13.0.0 (2026-12-29)\n\nThree local corrections: local training input UI scope/payload; dataset manifest class-name mapping preserves source indices/names and avoids mislabelling; repeated dated scans group under one site, separate scan IDs and disjoint site-level validation. Preserved the newer GitHub README changes from 39a02938cbd8c63beac7660468f4071e096e5a27.\n\nVerification: 3 targeted UI/MCP tests passed; Python and JS syntax verified; synthetic 6 images, 2 sites, 3 inspections, remapped hotspot class and disjoint train/eval site grouping passed. cp0259 prior targeted suite 59 passed. Live GPU training/deployment/rollback and remote hosted acceptance NOT performed. Tests frozen.\n\nScope: user confirms multi-site local training and consolidation only; Phases 2 QGIS, 3 website, 4 future extensions deferred; optional previous-scan issue-vector reconciliation stays last. Actual model evaluation and promotion/rollback still pending. Local YOLO dataset and reviewed detections currently use separate training source choices (not one merged corpus); further cumulative consolidation remains open.",
-  "built_utc": "2026-12-29T01:58:09.301964+00:00",
-  "parent_archive": "HelioRise_v2.13.0.0_cp0259.zip",
-  "parent_sha256": "3f8f4c582d195f4d0844d6958f5558b213169cde2397ee146eb508e482e33568"
-}

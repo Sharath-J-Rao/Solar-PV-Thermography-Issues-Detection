@@ -58,7 +58,7 @@ def test_onnx_export_rechecks_active_job_after_acquiring_reservation_locks(tmp_p
     output.mkdir()
 
     original = app.state.store.get_latest_active_job
-    calls = {"training": 0, "inference": 0}
+    calls = {"training": 0, "inference": 0, "vlm_training": 0}
 
     def job_appears_after_initial_check(kind: str):
         calls[kind] += 1

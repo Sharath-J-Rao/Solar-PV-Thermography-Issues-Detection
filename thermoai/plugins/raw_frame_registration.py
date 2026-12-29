@@ -1130,7 +1130,6 @@ def _pycolmap_filter_correspondences(raw_rgb: np.ndarray, ortho_rgb: np.ndarray,
             "matches": int(len(raw_points)) if raw_points is not None else 0,
         }
 
-    from contextlib import closing
     import sqlite3
     import tempfile
     from pathlib import Path
