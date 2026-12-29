@@ -14155,7 +14155,7 @@ async function browseProjectPath(kind, title, initialDir) {
     syncRootDropdown(knownRoots, r.active_root || current);
     path.textContent = "Host Path: " + current;
     jumpInput.value = current;
-    const filtered = (r.entries || []).filter((entry) => {
+    const filtered = asArray(r.entries).filter((entry) => {
      if (entry.directory) return true;
      if (kind === "dir") return false;
      if (kind === "zip") return entry.name.toLowerCase().endsWith(".zip");
@@ -21698,9 +21698,9 @@ function DetectPage({ isActiveTab = true, subTab, onSubTabChange, classes, notif
   children: [
     import_jsx_runtime.jsx("h3", { className: "font-semibold text-sm", children: `Spatial accuracy: ${batchAccuracy.scored_sites} scored site(s)` }),
     import_jsx_runtime.jsx("p", { className: "text-xs text-[var(--text-muted)]", children: "Use complete hand-marked GeoJSON from sites excluded from training. Same-class polygon IoU 0.50 is measured before automatic missed-issue import or review, not after final export. Review weak classes; retrain on separate sites." }),
-    import_jsx_runtime.jsx("div", { className: "space-y-1 max-h-[20rem] overflow-y-auto", children: (batchAccuracy.classes || []).map(c => import_jsx_runtime.jsx("div", { className: "font-mono text-xs", children: `${c.class_name}: TP ${c.tp} | FP ${c.fp} | FN ${c.fn} | P ${c.precision == null ? "N/A" : (100*c.precision).toFixed(1)+"%"} | R ${c.recall == null ? "N/A" : (100*c.recall).toFixed(1)+"%"} | F1 ${c.f1 == null ? "N/A" : (100*c.f1).toFixed(1)+"%"}` }, c.class_index)) }),
+    import_jsx_runtime.jsx("div", { className: "space-y-1 max-h-[20rem] overflow-y-auto", children: asArray(batchAccuracy.classes).map(c => import_jsx_runtime.jsx("div", { className: "font-mono text-xs", children: `${c.class_name}: TP ${c.tp} | FP ${c.fp} | FN ${c.fn} | P ${c.precision == null ? "N/A" : (100*c.precision).toFixed(1)+"%"} | R ${c.recall == null ? "N/A" : (100*c.recall).toFixed(1)+"%"} | F1 ${c.f1 == null ? "N/A" : (100*c.f1).toFixed(1)+"%"}` }, c.class_index)) }),
     import_jsx_runtime.jsx("p", { className: "text-xs text-[var(--text-muted)]", children: "Confidence diagnostics: observed precision by score bin (at least 30 predictions). Validate on independent sites before adjusting thresholds. Raw confidence is unchanged." }),
-    import_jsx_runtime.jsx("div", { className: "max-h-[12rem] overflow-y-auto text-xs font-mono", children: (batchAccuracy.confidence_reliability || []).filter(b => b.sufficient_support).map(b => import_jsx_runtime.jsx("div", { children: `Class ${b.class_index}: score ${(100*b.mean_confidence).toFixed(1)}% | precision ${(100*b.observed_precision).toFixed(1)}% | n=${b.count}` }, `${b.class_index}-${b.bin}`)) }),
+    import_jsx_runtime.jsx("div", { className: "max-h-[12rem] overflow-y-auto text-xs font-mono", children: asArray(batchAccuracy.confidence_reliability).filter(b => b.sufficient_support).map(b => import_jsx_runtime.jsx("div", { children: `Class ${b.class_index}: score ${(100*b.mean_confidence).toFixed(1)}% | precision ${(100*b.observed_precision).toFixed(1)}% | n=${b.count}` }, `${b.class_index}-${b.bin}`)) }),
     import_jsx_runtime.jsx(Button, { variant: "outline", size: "sm", onClick: () => { const url = URL.createObjectURL(new Blob([JSON.stringify(batchAccuracy, null, 2)], {type: "application/json"})); const a = document.createElement("a"); a.href=url; a.download="batch-spatial-accuracy.json"; a.click(); setTimeout(() => URL.revokeObjectURL(url), 1000); }, children: "Download accuracy report" })
   ]
 }),
@@ -26176,7 +26176,7 @@ null
                                         import_jsx_runtime.jsx(Button, {disabled: accuracyBusy || !accuracyReference.trim() || !accuracyPrediction.trim(), onClick: () => void scoreExportedGeojson(), children: accuracyBusy ? "Scoring..." : "Score final polygons"}),
                                         exportAccuracy && import_jsx_runtime.jsxs("div", { className: "space-y-2", children: [
                                             import_jsx_runtime.jsx("div", { className: "font-mono text-xs", children: `Reference ${exportAccuracy.reference_features} | predicted ${exportAccuracy.predicted_features} | IoU 0.50` }),
-                                            ...(exportAccuracy.classes || []).map(c => import_jsx_runtime.jsx("div", {className: "font-mono text-xs", children: `${c.class_name}: TP ${c.tp}; FP ${c.fp}; FN ${c.fn}; P ${c.precision == null ? "N/A" : (100*c.precision).toFixed(1)+"%"}; R ${c.recall == null ? "N/A" : (100*c.recall).toFixed(1)+"%"}`}, c.class_index)),
+                                            ...asArray(exportAccuracy.classes).map(c => import_jsx_runtime.jsx("div", {className: "font-mono text-xs", children: `${c.class_name}: TP ${c.tp}; FP ${c.fp}; FN ${c.fn}; P ${c.precision == null ? "N/A" : (100*c.precision).toFixed(1)+"%"}; R ${c.recall == null ? "N/A" : (100*c.recall).toFixed(1)+"%"}`}, c.class_index)),
                                             import_jsx_runtime.jsx(Button, {variant: "outline", onClick: () => {const u=URL.createObjectURL(new Blob([JSON.stringify(exportAccuracy,null,2)],{type:"application/json"}));const a=document.createElement("a");a.href=u;a.download="final-geojson-accuracy.json";a.click();setTimeout(()=>URL.revokeObjectURL(u),1000);}, children: "Download final accuracy report"})
                                         ]})
                                     ]}),
@@ -29747,7 +29747,7 @@ function VlmDeployView({ activeJobId, scopeJobOnly, vlmStatus, onRefresh, notify
 	const [autoActivate, setAutoActivate] = usePersistedState("vlm.deploy.autoActivate", true);
 	const [deployRuntime, setDeployRuntime] = usePersistedState("vlm.deploy.ftRuntime", "local_openai");
 	const [runtimeModelName, setRuntimeModelName] = usePersistedState("vlm.deploy.ftModelName", "");
-	const [runtimeBaseUrl, setRuntimeBaseUrl] = usePersistedState("vlm.deploy.ftBaseUrl", "http://127.0.0.1:8000/v1");
+	const [runtimeBaseUrl, setRuntimeBaseUrl] = usePersistedState("vlm.deploy.ftBaseUrl", () => SERVER_SETTINGS_CACHE?.VLM?.BaseUrl || "");
 	const [minEvalAcc, setMinEvalAcc] = usePersistedState("vlm.deploy.minAcc", "0.50");
 	const [building, setBuilding] = import_react.useState(false);
 	const [buildOut, setBuildOut] = import_react.useState(null);
@@ -29876,7 +29876,7 @@ function VlmDeployView({ activeJobId, scopeJobOnly, vlmStatus, onRefresh, notify
 									})
 								}),
 								h(Field, { label: "Runtime model tag / path (optional)", children: h(Input, { value: runtimeModelName, onChange: (e) => setRuntimeModelName(e.target.value), placeholder: "Default: merged_model path or solarpv-ft-*", className: "font-mono text-xs" }) }),
-								h(Field, { label: "Local VLM endpoint BaseUrl", children: h(Input, { value: runtimeBaseUrl, onChange: (e) => setRuntimeBaseUrl(e.target.value), placeholder: "http://127.0.0.1:8000/v1", className: "font-mono text-xs" }) }),
+								h(Field, { label: "Local VLM endpoint BaseUrl", children: h(Input, { value: runtimeBaseUrl, onChange: (e) => setRuntimeBaseUrl(e.target.value), placeholder: "Local VLM server BaseUrl (including /v1)", className: "font-mono text-xs" }) }),
 								h(Field, { label: "Min held-out accuracy gate", children: h(Input, { type: "number", step: "0.05", min: 0, max: 1, value: minEvalAcc, onChange: (e) => setMinEvalAcc(e.target.value), className: "font-mono text-xs" }) })
 							]
 						}),
@@ -39590,6 +39590,9 @@ pre::-webkit-scrollbar-thumb:hover {
   @media (min-width: 1024px) {
     .lg\:grid-cols-6 { grid-template-columns: repeat(6, minmax(0, 1fr)); }
   }
+.max-h-\[12rem\] { max-height: 12rem; }
+.max-h-\[20rem\] { max-height: 20rem; }
+@media (min-width: 640px) { .sm\:col-span-2 { grid-column: span 2 / span 2; } }
 </style>
   </head>
   <body>

@@ -1,5 +1,6 @@
 """Reviewed image-detection ZIP refresh/download and GeoJSON export routes."""
 from __future__ import annotations
+from thermoai.core.typing_utils import dict_or_empty
 
 import hashlib
 import json
@@ -175,7 +176,7 @@ def build_router(*, store: SQLiteStore, app_home: Path, state: Any) -> APIRouter
                         from ..config import inference_display_name
                         item["class_name"] = class_info["name"]
                         item["class_display_name"] = inference_display_name(class_info)
-                    p_geom = persisted.get("geometry") if isinstance(persisted.get("geometry"), dict) else {}
+                    p_geom = dict_or_empty(persisted.get("geometry"))
                     p_poly = p_geom.get("polygon") or persisted.get("polygon")
                     try:
                         same_img = (
@@ -378,7 +379,7 @@ def build_router(*, store: SQLiteStore, app_home: Path, state: Any) -> APIRouter
             raise HTTPException(status_code=404, detail="Inference job not found.")
         if job.get("status") != "completed":
             raise HTTPException(status_code=409, detail="Image-detection ZIP is available after inference has completed.")
-        result_doc = job.get("result") if isinstance(job.get("result"), dict) else {}
+        result_doc = dict_or_empty(job.get("result"))
         descriptor = (result_doc.get("image_detection_zip") or {})
         storage_name = str(descriptor.get("storage_name") or "")
         exports_root = app_home / "projects" / str(job["project_id"]) / "exports"
@@ -742,7 +743,7 @@ def build_router(*, store: SQLiteStore, app_home: Path, state: Any) -> APIRouter
     def export_detection_geojson(job_id: str, request: GeoJSONExportRequest) -> dict[str, Any]:
         """Export reviewed orthomosaic detections as a compact WGS84 FeatureCollection."""
         from ..config import load_class_map
-        from ..export import ExportError, _atomic_write_bytes, build_inference_geojson
+        from ..export import ExportError, build_inference_geojson
 
         job, export_assets, module_dimension_metadata, export_dir, export_stem = _prepare_reviewed_georeferenced_export(
             job_id, request, render_issue_jpegs=True
@@ -878,7 +879,7 @@ def build_router(*, store: SQLiteStore, app_home: Path, state: Any) -> APIRouter
                 row for row in reg_attempts
                 if isinstance(row, dict) and row.get("homography") and row.get("width") and row.get("height")
             ]
-            geom = det.get("geometry") if isinstance(det.get("geometry"), dict) else {}
+            geom = dict_or_empty(det.get("geometry"))
             poly = geom.get("polygon") or det.get("polygon") or []
             if registered_frames and poly:
                 _, proj_m = project_ortho_box_to_nearest_raw_frames(poly, registered_frames, top_k=4)
@@ -924,7 +925,7 @@ def build_router(*, store: SQLiteStore, app_home: Path, state: Any) -> APIRouter
             raise HTTPException(status_code=404, detail="Completed inference job not found.")
         run_id_str = str(job.get("run_id") or "")
         project_id = str(job.get("project_id") or "")
-        result_doc = job.get("result") if isinstance(job.get("result"), dict) else {}
+        result_doc = dict_or_empty(job.get("result"))
         assets = [a for a in (result_doc.get("assets") or []) if isinstance(a, dict) and not a.get("detail_only")]
         if not assets:
             raise HTTPException(status_code=422, detail="This run contains no exportable image/orthomosaic assets.")
@@ -999,7 +1000,7 @@ def build_router(*, store: SQLiteStore, app_home: Path, state: Any) -> APIRouter
                         if idx_to_name.get(raw_c_idx) in excluded_cls_set:
                             continue
                         c_idx = consolidate_class_index_for_technology(raw_c_idx, yaml_mod_type, consolidate=consolidate_on)
-                        geom = d.get("geometry") if isinstance(d.get("geometry"), dict) else {}
+                        geom = dict_or_empty(d.get("geometry"))
                         pts = geom.get("polygon") or d.get("polygon") or []
                         if len(pts) != 4:
                             continue
@@ -1030,7 +1031,7 @@ def build_router(*, store: SQLiteStore, app_home: Path, state: Any) -> APIRouter
                         continue
                     c_idx = consolidate_class_index_for_technology(raw_c_idx, yaml_mod_type, consolidate=consolidate_on)
                     c_name = idx_to_name.get(c_idx, f"class_{c_idx}")
-                    geom = d.get("geometry") if isinstance(d.get("geometry"), dict) else {}
+                    geom = dict_or_empty(d.get("geometry"))
                     pts = geom.get("polygon") or d.get("polygon") or []
                     if len(pts) >= 3:
                         p_obj = Polygon([(float(p[0]), float(p[1])) for p in pts])

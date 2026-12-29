@@ -5,6 +5,7 @@ labels itself, and its output is constrained to a small training-parameter
 allowlist before it can be persisted or used to start a human-approved run.
 """
 from __future__ import annotations
+from thermoai.core.typing_utils import dict_or_empty
 import logging
 
 import hashlib
@@ -397,15 +398,15 @@ def compare_validation_runs(runs: list[dict[str, Any]]) -> dict[str, Any]:
         metrics = item.get("metrics")
         if not isinstance(metrics, dict) or not metrics.get("metrics_available"):
             raise AITrainingError(f"Training job {item.get('job_id')} has no recorded validation metrics.")
-        final = metrics.get("final") if isinstance(metrics.get("final"), dict) else {}
+        final = dict_or_empty(metrics.get("final"))
         map_score = _metric_value(final, (
             "metrics/mAP50-95(B)", "metrics/mAP50-95", "mAP50-95(B)", "mAP50-95",
         ))
         map50 = _metric_value(final, ("metrics/mAP50(B)", "metrics/mAP50", "mAP50(B)", "mAP50"))
         precision = _metric_value(final, ("metrics/precision(B)", "metrics/precision", "precision(B)", "precision"))
         recall = _metric_value(final, ("metrics/recall(B)", "metrics/recall", "recall(B)", "recall"))
-        metadata = metrics.get("metadata") if isinstance(metrics.get("metadata"), dict) else {}
-        dataset = metadata.get("dataset") if isinstance(metadata.get("dataset"), dict) else {}
+        metadata = dict_or_empty(metrics.get("metadata"))
+        dataset = dict_or_empty(metadata.get("dataset"))
         try:
             validation_count = int(dataset.get("validation_image_count", dataset.get("val_image_count", dataset.get("val_images", 0))) or 0)
         except (TypeError, ValueError):

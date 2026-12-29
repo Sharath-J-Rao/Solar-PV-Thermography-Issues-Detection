@@ -335,7 +335,7 @@ class UIStatePatch(BaseModel):
 
 # Keep API schema imports backward compatible while sharing the same request
 # type with the standalone worker service.
-from .training_models import TrainRequest  # noqa: E402
+from .training_models import TrainRequest as TrainRequest  # noqa: E402
 
 
 class ModuleDimensionSet(BaseModel):

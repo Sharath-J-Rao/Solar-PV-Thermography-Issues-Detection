@@ -5,6 +5,7 @@ Tiles are rendered with the same functions the inference pipeline uses
 that is annotated is pixel-identical to a tile the detector later sees.
 """
 from __future__ import annotations
+from thermoai.core.typing_utils import dict_or_empty
 import logging
 
 import json
@@ -1587,7 +1588,7 @@ def sync_confirmed_positive_feedback_for_detection(
         return None
     source = Path(raw_asset).expanduser().resolve(strict=True)
     info = _inspect(str(source))
-    geom = row.get("geometry") if isinstance(row.get("geometry"), dict) else {}
+    geom = dict_or_empty(row.get("geometry"))
     poly = geom.get("polygon") or row.get("polygon") or []
     if not isinstance(poly, list) or len(poly) != 4:
         return None
@@ -1892,7 +1893,6 @@ def list_annotation_folder_images(folder_path: str) -> dict[str, Any]:
 
 def export_folder_dataset(req: FolderExportRequest, taxonomy: dict[str, Any]) -> dict[str, Any]:
     """Execute export folder dataset."""
-    from PIL import Image
     from .filesystem import is_link_or_reparse_point
 
     taxonomy_classes = sorted(taxonomy["classes"], key=lambda item: int(item["model_index"]))

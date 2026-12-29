@@ -2,7 +2,6 @@
 import uuid
 import threading
 import shutil
-"""Training dataset construction endpoints."""
 from pathlib import Path
 from typing import Any
 

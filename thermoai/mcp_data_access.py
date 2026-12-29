@@ -1,5 +1,6 @@
 """Path-jailed YOLO, VLM, and Parent-Folder data discovery & read-only inspection for MCP tools."""
 from __future__ import annotations
+from thermoai.core.typing_utils import dict_or_empty
 
 import logging
 import os
@@ -84,8 +85,8 @@ def resolve_configured_data_roots(
 ) -> dict[str, dict[str, Any]]:
     """Resolve user-configured Settings -> PATHS folders plus app_home for MCP read-only inspection."""
     cfg = settings_dict if isinstance(settings_dict, dict) else {}
-    paths_sec = cfg.get("PATHS") if isinstance(cfg.get("PATHS"), dict) else {}
-    train_sec = cfg.get("TRAINING") if isinstance(cfg.get("TRAINING"), dict) else {}
+    paths_sec = dict_or_empty(cfg.get("PATHS"))
+    train_sec = dict_or_empty(cfg.get("TRAINING"))
     home_resolved = Path(app_home).expanduser().resolve()
     hosted_resolved = Path(hosted_data_root).expanduser().resolve() if hosted_data_root is not None else None
 

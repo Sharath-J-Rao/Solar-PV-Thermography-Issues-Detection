@@ -308,7 +308,7 @@ def _filter_geojson_to_raster_bounds(
         import hashlib as _hashlib
         import json as _json
         import rasterio
-        from pyproj import CRS, Transformer
+        from pyproj import CRS
         from shapely.geometry import Polygon, shape
         from shapely.ops import transform as shp_transform
         from .dataset_builder import _geojson_crs

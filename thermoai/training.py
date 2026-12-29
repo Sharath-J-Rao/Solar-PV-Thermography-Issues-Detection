@@ -1060,7 +1060,7 @@ def _canonical_obb_box_signature(raw_line: str) -> tuple[str, str] | None:
 @lru_cache(maxsize=1)
 def _cached_legacy_class_names() -> list[str]:
     """Load legacy v1 taxonomy names once per process instead of re-reading classes_v1.json per folder."""
-    from .config import DEFAULT_CLASSES_PATH, load_class_map, load_legacy_v1_class_map
+    from .config import load_legacy_v1_class_map
     legacy_map = load_legacy_v1_class_map()
     return [legacy_map.model_by_index[i]["name"] for i in range(len(legacy_map.model_by_index))]
 

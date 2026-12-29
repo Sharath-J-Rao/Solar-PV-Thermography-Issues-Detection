@@ -1,5 +1,6 @@
 """Persistent registry for background-only images shared by all training runs."""
 from __future__ import annotations
+from thermoai.core.typing_utils import dict_or_empty
 import logging
 
 import hashlib
@@ -611,12 +612,12 @@ def export_excluded_detection_crops(
             if asset.is_symlink() or not asset.is_file():
                 raise ValueError("Source asset is missing or linked")
             asset = asset.resolve(strict=True)
-            geometry = record.get("geometry") if isinstance(record.get("geometry"), dict) else {}
+            geometry = dict_or_empty(record.get("geometry"))
             polygon = geometry.get("polygon") or []
             points = [(float(point[0]), float(point[1])) for point in polygon]
             if len(points) < 3 or not all(math.isfinite(value) for point in points for value in point):
                 raise ValueError("Detection polygon is invalid")
-            measurement = record.get("measurement") if isinstance(record.get("measurement"), dict) else {}
+            measurement = dict_or_empty(record.get("measurement"))
             coordinate_space = str(geometry.get("coordinate_space") or measurement.get("coordinate_space") or "")
             stem = re.sub(r"[^A-Za-z0-9_-]+", "_", detection_id)[:80] or uuid.uuid4().hex
             xs, ys = [point[0] for point in points], [point[1] for point in points]
@@ -1043,8 +1044,8 @@ def export_class_only_negative_tiles(
     if job is None or job.get("kind") != "inference" or not job.get("run_id"):
         raise ValueError("Class-only 2.0x negative feedback requires an inference job.")
     run_id = str(job["run_id"])
-    req_doc = job.get("request") if isinstance(job.get("request"), dict) else {}
-    res_doc = job.get("result") if isinstance(job.get("result"), dict) else {}
+    req_doc = dict_or_empty(job.get("request"))
+    res_doc = dict_or_empty(job.get("result"))
 
     resolved_asset_str = str(asset_path or "").strip()
     if not resolved_asset_str:

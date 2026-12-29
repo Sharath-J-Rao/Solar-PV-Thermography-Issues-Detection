@@ -1,6 +1,5 @@
 """Windowed raster overview, XYZ map tile rendering, and coordinate readout HTTP routes."""
 import os
-"""Image preview and native-pixel raster tile endpoints."""
 
 import math
 from io import BytesIO
@@ -210,7 +209,6 @@ def build_router(*, store: Any, raster_cache: RasterCacheLifecycle | None = None
         """Render one bounded 256px tile from the run-linked raster at native-pixel XYZ coordinates."""
         try:
             import numpy as np
-            import rasterio
             from rasterio.enums import Resampling
             from rasterio.windows import Window
             from PIL import Image

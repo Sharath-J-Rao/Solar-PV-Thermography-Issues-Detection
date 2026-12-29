@@ -68,7 +68,9 @@ def redact_geojson_secrets(value: Any) -> tuple[Any, int]:
                         clean_q = "redacted_signed_url=1" if has_signed_q else sp.query
                         txt = urlunsplit((sp.scheme, clean_netloc, sp.path, clean_q, ""))
                 except ValueError:
-                    pass
+                    # Malformed URLs may contain credentials that cannot be safely separated.
+                    redacted_count += 1
+                    txt = "[REDACTED_MALFORMED_URL]"
             if _INLINE_SECRET_VALUE_RE.search(txt):
                 redacted_count += 1
                 txt = _INLINE_SECRET_VALUE_RE.sub("[REDACTED_CREDENTIAL]", txt)

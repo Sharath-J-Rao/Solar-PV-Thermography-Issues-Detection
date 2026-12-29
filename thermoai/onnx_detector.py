@@ -522,7 +522,7 @@ class ONNXRuntimeOBBAdapter:
 
     def load(self) -> ProviderSelection:
         """Execute load on ``ONNXRuntimeOBBAdapter``."""
-        from .config import validate_class_names, load_class_map, load_legacy_v1_class_map, DEFAULT_CLASSES_PATH
+        from .config import validate_class_names, load_legacy_v1_class_map
         self._legacy_unused_index = False
         self._legacy_map = load_legacy_v1_class_map()
         validate_class_names(

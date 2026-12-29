@@ -6,7 +6,8 @@ injected by the desktop service while the extraction proceeds incrementally.
 """
 from __future__ import annotations
 
-from typing import Any, Callable
+from pathlib import Path
+from typing import Any, Callable, Sequence
 
 
 class InferenceExecutionService:
@@ -18,7 +19,7 @@ class InferenceExecutionService:
         store: Any,
         request_model: Any,
         mode_type: Any,
-        raw_image_paths: Callable[[str], list[str]],
+        raw_image_paths: Callable[[str], Sequence[str | Path]],
         run_detection_job: Callable[..., None],
     ) -> None:
         self.store = store

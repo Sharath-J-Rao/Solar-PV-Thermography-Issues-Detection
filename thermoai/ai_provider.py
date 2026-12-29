@@ -1,5 +1,6 @@
 """Provider selection, failover, local Ollama vision adaptation, and strict VLM/Co-Pilot separation."""
 from __future__ import annotations
+from thermoai.core.typing_utils import dict_or_empty
 import logging
 
 from dataclasses import dataclass
@@ -390,9 +391,10 @@ def configured_providers(*, target: str = "copilot") -> list[Provider]:
             if not env_ai_url and eff_set_url and name in {"gemini", "openai", "anthropic"} and _is_loopback_url_string(eff_set_url):
                 eff_set_url = ""
             base_url = base_url or env_ai_url or eff_set_url
-        base_url = _validated_provider_base_url(base_url or _DEFAULTS[name])
-        if not base_url:
+        validated_base_url = _validated_provider_base_url(base_url or _DEFAULTS[name])
+        if not validated_base_url:
             continue
+        base_url = validated_base_url
         if not key:
             host = (urlsplit(base_url).hostname or "").casefold()
             if name == "local" or host in {"localhost", "127.0.0.1", "::1"}:
@@ -504,7 +506,7 @@ def _request_ollama_native_chat(provider: Provider, payload: dict[str, Any], *, 
     if len(raw) > 2 * 1024 * 1024:
         raise AIProviderError("Local VLM response exceeded the response size limit.")
     doc = json.loads(raw.decode("utf-8"))
-    msg = doc.get("message") if isinstance(doc.get("message"), dict) else {}
+    msg = dict_or_empty(doc.get("message"))
     p_eval = int(doc.get("prompt_eval_count") or 0)
     c_eval = int(doc.get("eval_count") or 0)
     return {
@@ -546,7 +548,7 @@ def _request_json(provider: Provider, payload: dict[str, Any], *, timeout: float
                 system = str(content)
             elif role in {"user", "assistant"}:
                 if isinstance(content, list):
-                    blocks = []
+                    blocks: list[dict[str, Any]] = []
                     for part in content:
                         if part.get("type") == "text":
                             blocks.append({"type": "text", "text": str(part.get("text", ""))})
@@ -611,7 +613,8 @@ def _request_json(provider: Provider, payload: dict[str, Any], *, timeout: float
 
 
 def _extract_token_usage(result: dict[str, Any]) -> dict[str, int]:
-    raw_u = result.get("usage") if isinstance(result.get("usage"), dict) else {}
+    usage_raw = result.get("usage")
+    raw_u = usage_raw if isinstance(usage_raw, dict) else {}
     p_tok = int(raw_u.get("prompt_tokens") or raw_u.get("input_tokens") or result.get("prompt_eval_count") or 0)
     c_tok = int(raw_u.get("completion_tokens") or raw_u.get("output_tokens") or result.get("eval_count") or 0)
     t_tok = int(raw_u.get("total_tokens") or (p_tok + c_tok))

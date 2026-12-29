@@ -1,5 +1,6 @@
 """Safe input discovery helpers shared by API preflight and inference workers."""
 from __future__ import annotations
+from thermoai.core.typing_utils import dict_or_empty
 import logging
 
 import json
@@ -288,7 +289,7 @@ def resolve_extracted_archive_member_lineage(image_path: str | Path) -> dict[str
                 _ARCHIVE_STAMP_CACHE[cache_k] = loaded
                 stamp_doc = loaded
             rel_key = target.relative_to(parent.resolve(strict=False)).as_posix()
-            members = stamp_doc.get("members") if isinstance(stamp_doc.get("members"), dict) else {}
+            members = dict_or_empty(stamp_doc.get("members"))
             m_info = members.get(rel_key) or {}
             return {
                 "source_archive_name": str(stamp_doc.get("zip_name") or ""),

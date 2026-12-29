@@ -306,7 +306,8 @@ def prepare_vlm_dataset_from_yolo_obb(
                             if isinstance(exp_doc, dict):
                                 m_tech = normalize_vlm_technology_context(exp_doc.get("module_type") or exp_doc.get("module_technology"))
                         except (OSError, ValueError):
-                            pass
+                            import logging as _fallback_log
+                            _fallback_log.getLogger(__name__).debug('Could not read optional dataset technology metadata.')
                     manifest_tech_cache[manifest] = m_tech
                 return manifest_cache[manifest], parent, manifest_tech_cache.get(manifest, "unknown")
         return None, src_root, "unknown"

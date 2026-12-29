@@ -10,7 +10,7 @@ parser.add_argument("version")
 parser.add_argument("--apply", action="store_true", help="Write confirmed active version updates")
 args = parser.parse_args()
 if not re.fullmatch(r"\d+\.\d+\.\d+\.\d+", args.version):
-    parser.error("Use a four-part version, e.g. 2.13.0.9")
+    parser.error("Use a four-part version, e.g. 2.13.0.10")
 state = json.loads((ROOT / "PROJECT_STATE.json").read_text(encoding="utf-8"))
 old = state["version"]
 new = args.version

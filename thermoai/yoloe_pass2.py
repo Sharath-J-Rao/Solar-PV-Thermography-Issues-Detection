@@ -717,17 +717,24 @@ def evaluate_yoloe_recovery_metrics(
     """
     from shapely.geometry import Polygon as _ShpPolygon
 
+    cmap = load_class_map()
+
     def _to_entries(rows: list[Any]) -> list[tuple[Any, int, str]]:
         parsed: list[tuple[Any, int, str]] = []
         for row in rows or []:
             if isinstance(row, OBBDetection):
-                pts, c_idx, c_name = row.polygon, int(row.class_index), str(row.class_name or "")
+                pts, c_idx = row.polygon, int(row.class_index)
+                c_name = str((cmap.model_by_index.get(c_idx) or {}).get("name") or f"class_{c_idx}")
             elif isinstance(row, dict):
                 if row.get("excluded"):
                     continue
                 pts = row.get("polygon") or (row.get("geometry") or {}).get("polygon") or ()
-                c_idx = int(row.get("class_index", row.get("model_index", -1)))
-                c_name = str(row.get("class_name") or "")
+                try:
+                    raw_class = row.get("class_index", row.get("model_index", -1))
+                    c_idx = int(raw_class if raw_class is not None else -1)
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                c_name = str(row.get("class_name") or (cmap.model_by_index.get(c_idx) or {}).get("name") or f"class_{c_idx}")
             elif isinstance(row, tuple) and len(row) >= 2:
                 poly_obj = row[0]
                 c_idx = int(row[1])

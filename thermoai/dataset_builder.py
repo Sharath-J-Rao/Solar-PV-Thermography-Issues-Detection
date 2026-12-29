@@ -1,6 +1,6 @@
 """Build a full-taxonomy YOLO-OBB dataset from a georeferenced orthomosaic and issue GeoJSON.
 
-SolarPV version 2.13.0.9; persistent publication locks and transaction semantics.
+SolarPV version 2.13.0.10; persistent publication locks and transaction semantics.
 """
 from __future__ import annotations
 
@@ -689,7 +689,6 @@ def _build_dataset_from_geojson_impl(
     and .prj sidecars so their georeferencing remains identical to the source orthomosaic.
     """
     from PIL import Image
-    from .config import canonical_class_taxonomy
 
     try:
         inferred_module_warning: str | None = None
@@ -1757,7 +1756,6 @@ def _validate_staged_dataset(dataset_dir: Path, result: dict[str, Any], *,
     """
     import yaml
     from PIL import Image
-    from .config import canonical_class_taxonomy
 
     root = dataset_dir.resolve(strict=True)
     yaml_path = root / "data.yaml"

@@ -69,7 +69,8 @@ def _wgs84_geodesic_distance_m(lon1: float, lat1: float, lon2: float, lat2: floa
         if math.isfinite(float(dist_m)) and float(dist_m) >= 0.0:
             return float(dist_m)
     except Exception:
-        pass
+        import logging as _fallback_log
+        _fallback_log.getLogger(__name__).debug('Coordinate transform fallback invoked.')
     rad = math.pi / 180.0
     p1, p2 = lat1 * rad, lat2 * rad
     dp = (lat2 - lat1) * rad
@@ -157,7 +158,8 @@ def _frame_camera_distance_m(
                 if d_geo is not None:
                     return d_geo, (gps_src or "camera_lon_lat"), (cam_crs or "EPSG:4326")
         except (TypeError, ValueError, OverflowError):
-            pass
+            import logging as _fallback_log
+            _fallback_log.getLogger(__name__).debug('Coordinate transform fallback invoked.')
 
     cx_raw = frame.get("camera_x")
     cy_raw = frame.get("camera_y")
@@ -193,7 +195,8 @@ def _frame_camera_distance_m(
             if d_geo is not None:
                 return d_geo, (gps_src or "camera_transformed_pos"), cam_crs
         except Exception:
-            pass
+            import logging as _fallback_log
+            _fallback_log.getLogger(__name__).debug('Coordinate transform fallback invoked.')
     return None, gps_src, cam_crs
 
 

@@ -6,6 +6,7 @@ and persistent workers inject their persistence, settings, and model-cache
 services here.
 """
 from __future__ import annotations
+from thermoai.core.typing_utils import dict_or_empty
 
 from .config import inference_display_name
 
@@ -733,7 +734,7 @@ class InferenceJobRunner:
                     adapter_key, create_model_adapter
                 )
                 # Record the validated checkpoint identity before any detections are persisted.
-                from .config import DEFAULT_CLASSES_PATH, load_legacy_v1_class_map
+                from .config import load_legacy_v1_class_map
                 verified_map = (
                     load_legacy_v1_class_map()
                     if getattr(adapter, "_legacy_unused_index", False) else cmap
@@ -1230,7 +1231,7 @@ class InferenceJobRunner:
                 # VLM-02: Run guarded automated VLM review phase before export & persistence.
                 try:
                     _job_update(job_id, phase="vlm_review", message="Checking automated VLM verification gate…")
-                    raw_req_vlm = existing_job.get("request") if isinstance(existing_job.get("request"), dict) else {}
+                    raw_req_vlm = dict_or_empty(existing_job.get("request"))
                     vlm_cfg_sec = (settings.get().get("VLM") or {}) if settings is not None else {}
                     eff_auto_vlm = (
                         bool(raw_req_vlm["auto_vlm_review"])
@@ -1269,7 +1270,7 @@ class InferenceJobRunner:
                 except Exception as vlm_exc:
                     logging.warning("Automated VLM review phase skipped non-fatally for job %s: %s", job_id, vlm_exc)
                     completed_result["vlm_review_summary"] = {"enabled": True, "skipped_reason": f"error:{type(vlm_exc).__name__}"}
-                raw_req_dict = existing_job.get("request") if isinstance(existing_job.get("request"), dict) else {}
+                raw_req_dict = dict_or_empty(existing_job.get("request"))
                 batch_geo_cfg = raw_req_dict.get("batch_geojson_compare")
                 compare_requested = bool(
                     isinstance(batch_geo_cfg, dict)

@@ -1,5 +1,6 @@
 """Selective VLM review for solar-PV detection crops and approval-bound proposals."""
 from __future__ import annotations
+from thermoai.core.typing_utils import dict_or_empty
 import logging
 
 import base64
@@ -665,7 +666,7 @@ def analyze_detection_patterns(
         detection_id = str(item.get("id") or "").strip()
         if not detection_id or detection_id in crop_metadata:
             raise VLMReviewError("Selected detections must have unique IDs.")
-        geometry = item.get("geometry") if isinstance(item.get("geometry"), dict) else {}
+        geometry = dict_or_empty(item.get("geometry"))
         raw_markers = item.get("raw_image_markers") if isinstance(item.get("raw_image_markers"), list) else None
         if raw_markers:
             import base64 as _b64
@@ -1000,7 +1001,7 @@ class VLMReviewLedger:
             if not detection_id or detection_id in unique:
                 raise VLMReviewError("Pattern reference detections must have unique IDs.")
             unique.add(detection_id)
-            geometry = item.get("geometry") if isinstance(item.get("geometry"), dict) else {}
+            geometry = dict_or_empty(item.get("geometry"))
             data_uri, bounds = _encode_crop(item.get("asset_path") or "", geometry)
             try:
                 encoded = data_uri.split(",", 1)[1]

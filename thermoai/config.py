@@ -343,7 +343,8 @@ def parse_dataset_yaml_text(raw_text: str, *, prefer_pyyaml: bool = True) -> dic
             if loaded is None:
                 return {}
         except ImportError:
-            pass
+            import logging as _fallback_log
+            _fallback_log.getLogger(__name__).debug('YAML parser unavailable; using built-in parser.')
     out: dict[str, Any] = {}
     cur_key: str | None = None
     cur_map: dict[Any, Any] | None = None

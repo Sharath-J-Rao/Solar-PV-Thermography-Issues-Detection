@@ -5,6 +5,7 @@ can exercise canonical GeoJSON issue hashing, taxonomy alias mapping, and rotate
 independently while preserving 100% re-export parity in ``thermoai.missed_geojson_import``.
 """
 from __future__ import annotations
+from thermoai.core.typing_utils import dict_or_empty
 
 import hashlib
 import json
@@ -71,7 +72,7 @@ def compute_geojson_issues_sha256(
         geom = feat.get("geometry")
         if not isinstance(geom, dict) or not geom.get("type"):
             continue
-        props = feat.get("properties") if isinstance(feat.get("properties"), dict) else {}
+        props = dict_or_empty(feat.get("properties"))
         cls_sig = {k: props[k] for k in class_keys if k in props and props[k] is not None}
         canonical_rows.append(
             json.dumps(

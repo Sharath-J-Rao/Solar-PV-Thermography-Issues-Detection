@@ -1,5 +1,6 @@
 """Root-cause diagnostics and raw-image presence verification for missed detections."""
 from __future__ import annotations
+from thermoai.core.typing_utils import dict_or_empty
 import logging
 
 from datetime import datetime, timezone
@@ -303,8 +304,8 @@ def diagnose_missed_issue(
     resolved_disp_name = inference_display_name(cls_entry) if cls_entry else resolved_cls_name
 
     job = (_batch_ctx.get("job") if isinstance(_batch_ctx, dict) and _batch_ctx.get("job") is not None else None) or (store.get_job_summary(job_id) or {})
-    req = job.get("request") if isinstance(job.get("request"), dict) else {}
-    res = job.get("result") if isinstance(job.get("result"), dict) else {}
+    req = dict_or_empty(job.get("request"))
+    res = dict_or_empty(job.get("result"))
     run_id = str(job.get("run_id") or "")
 
     conf_thresh = float(req.get("conf") if req.get("conf") is not None else 0.25)
@@ -633,8 +634,8 @@ def check_issue_in_raw_images(
     job = store.get_job(job_id) or store.get_job_summary(job_id)
     if not job or job.get("kind") != "inference":
         raise ValueError("Select a completed inference job first.")
-    req = job.get("request") if isinstance(job.get("request"), dict) else {}
-    res = job.get("result") if isinstance(job.get("result"), dict) else {}
+    req = dict_or_empty(job.get("request"))
+    res = dict_or_empty(job.get("result"))
 
     assets = [a for a in (res.get("assets") or []) if isinstance(a, dict)]
     ortho_asset = None

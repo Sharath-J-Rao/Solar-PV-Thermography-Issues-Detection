@@ -4,6 +4,7 @@ This module contains the long-running training workflow only. HTTP route dispatc
 request preflight, and worker process orchestration remain in the API layer.
 """
 from __future__ import annotations
+from thermoai.core.typing_utils import dict_or_empty
 
 import json
 import logging
@@ -312,7 +313,7 @@ def _release_trainer_memory(adapter: Any, *, timeout_seconds: float | None = Non
         logging.getLogger(__name__).debug("Non-fatal trainer cleanup error", exc_info=True)
     try:
         import gc
-        gc.collect()
+        gc.collect(0)  # Bound post-run cleanup; older generations are reclaimed by normal GC.
     except Exception:
         logging.getLogger(__name__).debug("Non-fatal gc.collect error", exc_info=True)
     try:
@@ -387,8 +388,8 @@ def _cleanup_virtual_dataset_cache_stage(
             continue
         if str(other_job.get("status") or "").casefold() not in {"queued", "running", "cancelling", "interrupted"}:
             continue
-        request_data = other_job.get("request") if isinstance(other_job.get("request"), dict) else {}
-        progress_data = other_job.get("progress") if isinstance(other_job.get("progress"), dict) else {}
+        request_data = dict_or_empty(other_job.get("request"))
+        progress_data = dict_or_empty(other_job.get("progress"))
         possible_refs = (
             request_data.get("prepared_dataset_dir"),
             request_data.get("data_yaml"),
@@ -823,7 +824,7 @@ def execute_training_job(
     request: Any,
     *,
     services: Any,
-    http_exception_cls: type[Exception],
+    http_exception_cls: Callable[..., Exception],
 ) -> dict[str, Any]:
     """Execute the persisted training workflow through an explicit service object."""
     app_home = services.app_home
@@ -1781,7 +1782,7 @@ def execute_training_job(
         if weights is not None:
             checkpoint_names = adapter.class_names
             if checkpoint_names != dataset_class_names:
-                from .config import DEFAULT_CLASSES_PATH, load_class_map, load_legacy_v1_class_map, canonical_class_entries
+                from .config import load_legacy_v1_class_map, canonical_class_entries
                 legacy_map = load_legacy_v1_class_map()
                 legacy_names = [legacy_map.model_by_index[i]["name"] for i in range(len(legacy_map.model_by_index))]
                 current_names = [item["name"] for item in canonical_class_entries()]

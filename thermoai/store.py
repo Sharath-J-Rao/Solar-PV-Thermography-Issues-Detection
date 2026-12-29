@@ -1490,7 +1490,7 @@ class SQLiteStore:
             raise StoreError("Model checkpoint checksum does not match the file on disk")
         digest = computed_digest or supplied_digest
         # Recognize the archived thermal taxonomy by its exact checksum.
-        from .config import DEFAULT_CLASSES_PATH, load_class_map, load_legacy_v1_class_map
+        from .config import load_legacy_v1_class_map
         if class_map_sha256 and taxonomy_path is None:
             legacy_map = load_legacy_v1_class_map()
             if class_map_sha256 == legacy_map.hash:
@@ -3136,7 +3136,7 @@ class SQLiteStore:
                     asset_key = _path_key(asset.get("asset_path") or asset.get("path"))
                     reconstructed = []
                     try:
-                        from .config import load_class_map, load_legacy_v1_class_map
+                        from .config import load_class_map
                         class_map = load_class_map()
                     except Exception:
                         class_map = None

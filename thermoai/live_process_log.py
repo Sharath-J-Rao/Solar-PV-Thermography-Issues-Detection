@@ -1,5 +1,6 @@
 """Structured, secret-redacted live log aggregator for Single/Hybrid Detection and Batch Folder processes."""
 from __future__ import annotations
+from thermoai.core.typing_utils import dict_or_empty
 import logging
 
 from datetime import datetime, timezone
@@ -157,7 +158,7 @@ def _format_event_line(ev: dict[str, Any], prefix: str = "") -> str:
 def _format_telemetry_suffix(pr: dict[str, Any]) -> str:
     el_s = pr.get("elapsed_seconds")
     el_str = f" · elapsed {int(el_s // 60):02d}:{int(el_s % 60):02d}" if isinstance(el_s, (int, float)) else ""
-    sys_t = pr.get("system_telemetry") if isinstance(pr.get("system_telemetry"), dict) else {}
+    sys_t = dict_or_empty(pr.get("system_telemetry"))
     res_parts = []
     if sys_t.get("cpu_percent") is not None:
         res_parts.append(f"CPU {sys_t['cpu_percent']}%")
@@ -196,7 +197,7 @@ def _format_batch_events(
             elif hasattr(store, "get_job"):
                 jdoc = store.get_job(jid) or {}
         st = str(jdoc.get("status") or site.get("status") or "queued").lower()
-        res_doc = jdoc.get("result") if isinstance(jdoc.get("result"), dict) else {}
+        res_doc = dict_or_empty(jdoc.get("result"))
         if (
             st == "completed"
             and not res_doc
@@ -207,7 +208,7 @@ def _format_batch_events(
             sum_doc = store.get_job_summary(jid) or {}
             if isinstance(sum_doc.get("result"), dict):
                 res_doc = sum_doc["result"]
-        cmp_doc = res_doc.get("batch_geojson_compare_summary") if isinstance(res_doc.get("batch_geojson_compare_summary"), dict) else {}
+        cmp_doc = dict_or_empty(res_doc.get("batch_geojson_compare_summary"))
 
         if st == "completed":
             completed_n += 1
@@ -242,7 +243,7 @@ def _format_batch_events(
                 chronological.append((raw_t, idx * 1000 + seq_i, _format_event_line(ev, prefix=prefix)))
 
         if st == "running":
-            pr = jdoc.get("progress") if isinstance(jdoc.get("progress"), dict) else {}
+            pr = dict_or_empty(jdoc.get("progress"))
             p_msg = str(pr.get("message") or jdoc.get("message") or jdoc.get("phase") or "Running inference")
             ph_cur = str(jdoc.get("phase") or pr.get("phase") or "")
             t_tot = pr.get("tile_total")
@@ -303,7 +304,7 @@ def _format_single_job_events(
         return [f"(Detection job {job_id} not found in active project store.)"], False, None
     st = str(jdoc.get("status") or "unknown").lower()
     ph = str(jdoc.get("phase") or st)
-    pr = jdoc.get("progress") if isinstance(jdoc.get("progress"), dict) else {}
+    pr = dict_or_empty(jdoc.get("progress"))
     is_active = st in {"queued", "running"}
 
     evs: list[dict[str, Any]] = []

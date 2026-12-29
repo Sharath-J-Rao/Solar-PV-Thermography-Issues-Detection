@@ -1,4 +1,5 @@
 """Training run metrics and history endpoints."""
+from thermoai.core.typing_utils import dict_or_empty, list_or_empty
 import logging
 import csv
 import io
@@ -173,8 +174,8 @@ def build_router(*, settings: SettingsStore,
             return None
 
         def _summary_of(doc: dict[str, Any]) -> dict[str, Any]:
-            meta = doc.get("metadata") if isinstance(doc.get("metadata"), dict) else {}
-            fin = doc.get("final") if isinstance(doc.get("final"), dict) else {}
+            meta = dict_or_empty(doc.get("metadata"))
+            fin = dict_or_empty(doc.get("final"))
             cw_all = ((doc.get("classwise") or {}).get("overall")) if isinstance(doc.get("classwise"), dict) else {}
             cw_all = cw_all if isinstance(cw_all, dict) else {}
             m50 = _extract_scalar(fin, ("metrics/mAP50(B)", "mAP50"))
@@ -223,8 +224,8 @@ def build_router(*, settings: SettingsStore,
         }
 
         def _cw_map(doc: dict[str, Any]) -> dict[int, dict[str, Any]]:
-            cw = doc.get("classwise") if isinstance(doc.get("classwise"), dict) else {}
-            rows = cw.get("classes") if isinstance(cw.get("classes"), list) else []
+            cw = dict_or_empty(doc.get("classwise"))
+            rows = list_or_empty(cw.get("classes"))
             out: dict[int, dict[str, Any]] = {}
             for r in rows:
                 if not isinstance(r, dict) or r.get("consolidated_into"):

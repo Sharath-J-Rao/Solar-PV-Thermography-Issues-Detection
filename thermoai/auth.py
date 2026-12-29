@@ -1,5 +1,6 @@
 """Hosted JWT/OIDC-compatible authentication, RBAC, rate limiting, and audit logging."""
 from __future__ import annotations
+from thermoai.core.typing_utils import dict_or_empty
 
 import hmac
 import logging
@@ -401,7 +402,7 @@ def extract_project_tenant(project: dict[str, Any] | None) -> str:
     """Return the normalized tenant owner ID of a project record (default ``"default"``)."""
     if not isinstance(project, dict):
         return "default"
-    settings_doc = project.get("settings") if isinstance(project.get("settings"), dict) else {}
+    settings_doc = dict_or_empty(project.get("settings"))
     raw = project.get("tenant_id") if project.get("tenant_id") is not None else settings_doc.get("tenant_id")
     return str(raw or "default").strip() or "default"
 
@@ -471,7 +472,8 @@ def tenant_allows_storage_uri(
                 if foreign_any and not owned_any:
                     return False, f"Storage object URI is outside tenant {p_tenant!r} boundary."
         except Exception:
-            pass
+            _AUTH_LOG.warning("Tenant storage ownership lookup failed; access denied.", exc_info=True)
+            return False, "Could not verify tenant storage ownership."
     return True, None
 
 

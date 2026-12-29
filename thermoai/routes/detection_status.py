@@ -1,5 +1,6 @@
 """Read-only inference status, result and project-pattern endpoints."""
 from __future__ import annotations
+from thermoai.core.typing_utils import dict_or_empty
 
 from pathlib import Path
 import re
@@ -119,8 +120,8 @@ def build_router(*, store: Any, app_home: Path, vlm_review_ledger: Any) -> APIRo
                             continue
                     except ValueError:
                         _logging.getLogger(__name__).debug("Unparseable job timestamp %r skipped", created_raw)
-                req = job.get("request") if isinstance(job.get("request"), dict) else {}
-                res = job.get("result") if isinstance(job.get("result"), dict) else {}
+                req = dict_or_empty(job.get("request"))
+                res = dict_or_empty(job.get("result"))
                 raw_ap = str(req.get("asset_path") or req.get("raw_folder_path") or "")
                 if not raw_ap and isinstance(res.get("assets"), list) and res["assets"]:
                     raw_ap = str((res["assets"][0] or {}).get("asset_path") or "")
@@ -210,8 +211,8 @@ def build_router(*, store: Any, app_home: Path, vlm_review_ledger: Any) -> APIRo
         sum_b = store.get_detection_summary(rid_b) if rid_b else {"active_count": 0, "class_counts": []}
 
         def _meta(doc: dict[str, Any], summary: dict[str, Any]) -> dict[str, Any]:
-            req = doc.get("request") if isinstance(doc.get("request"), dict) else {}
-            res = doc.get("result") if isinstance(doc.get("result"), dict) else {}
+            req = dict_or_empty(doc.get("request"))
+            res = dict_or_empty(doc.get("result"))
             ap = str(req.get("asset_path") or req.get("raw_folder_path") or "")
             if not ap and isinstance(res.get("assets"), list) and res["assets"]:
                 ap = str((res["assets"][0] or {}).get("asset_path") or "")
@@ -365,7 +366,7 @@ def build_router(*, store: Any, app_home: Path, vlm_review_ledger: Any) -> APIRo
         asset_p = Path(asset_str).expanduser() if asset_str else None
         if asset_p is None or not asset_p.is_file():
             raise HTTPException(status_code=404, detail="Source orthomosaic is unavailable on disk.")
-        geom = row.get("geometry") if isinstance(row.get("geometry"), dict) else {}
+        geom = dict_or_empty(row.get("geometry"))
         poly = geom.get("polygon") or row.get("polygon") or []
         try:
             from ..config import load_class_map

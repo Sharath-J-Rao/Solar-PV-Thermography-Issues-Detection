@@ -6,6 +6,7 @@ can be disabled cleanly via ``SOLARPV_ENABLE_EXTERNAL_CLIENT_API=0`` without aff
 any core SolarPV detection, review, training, or export workflow.
 """
 from __future__ import annotations
+from thermoai.core.typing_utils import dict_or_empty
 
 import json
 import logging
@@ -380,7 +381,7 @@ def build_qgis_plugin_router(
         job = store.get_job(job_id)
         if job is None or job.get("kind") != "inference":
             raise HTTPException(status_code=404, detail="Inference job not found.")
-        result = job.get("result") if isinstance(job.get("result"), dict) else {}
+        result = dict_or_empty(job.get("result"))
         assets_summary: list[dict[str, Any]] = []
         if job.get("status") == "completed":
             for idx, asset in enumerate(result.get("assets") or []):
@@ -468,7 +469,7 @@ def build_qgis_plugin_router(
                     det_copy["notes"] = persisted.get("notes") or det_copy.get("notes") or ""
                     if persisted.get("model_index") is not None:
                         det_copy["class_index"] = int(persisted["model_index"])
-                    p_geom = persisted.get("geometry") if isinstance(persisted.get("geometry"), dict) else {}
+                    p_geom = dict_or_empty(persisted.get("geometry"))
                     p_poly = p_geom.get("polygon") or persisted.get("polygon")
                     if isinstance(p_poly, list) and len(p_poly) >= 3:
                         det_copy["polygon"] = p_poly
@@ -478,7 +479,7 @@ def build_qgis_plugin_router(
                     continue
                 p_norm = _norm_plugin_asset_path(persisted.get("asset_path"))
                 if (asset_path_norm and p_norm == asset_path_norm) or (len(geo_assets) == 1 and not p_norm):
-                    p_geom = persisted.get("geometry") if isinstance(persisted.get("geometry"), dict) else {}
+                    p_geom = dict_or_empty(persisted.get("geometry"))
                     p_poly = p_geom.get("polygon") or persisted.get("polygon")
                     if isinstance(p_poly, list) and len(p_poly) >= 3:
                         merged_dets.append({
@@ -519,7 +520,7 @@ def build_qgis_plugin_router(
         geo_resp = plugin_export_geojson(job_id, review_status=review_status)
         fc_data = json.loads(geo_resp.body.decode("utf-8")) if hasattr(geo_resp, "body") else geo_resp
         job = store.get_job(job_id) or {}
-        result = job.get("result") if isinstance(job.get("result"), dict) else {}
+        result = dict_or_empty(job.get("result"))
         geo_assets = [
             a for a in (result.get("assets") or [])
             if isinstance(a, dict) and not a.get("detail_only") and a.get("coordinate_space") == "georeferenced"
@@ -550,7 +551,7 @@ def build_qgis_plugin_router(
                     dc["review_status"] = p.get("review_status") or dc.get("review_status") or "needs_review"
                     if p.get("model_index") is not None:
                         dc["class_index"] = int(p["model_index"])
-                    pg = p.get("geometry") if isinstance(p.get("geometry"), dict) else {}
+                    pg = dict_or_empty(p.get("geometry"))
                     pp = pg.get("polygon") or p.get("polygon")
                     if isinstance(pp, list) and len(pp) >= 3:
                         dc["polygon"] = pp
@@ -562,7 +563,7 @@ def build_qgis_plugin_router(
                 st = str(p.get("review_status") or "needs_review").lower()
                 if status_filter != "all" and st not in accepted:
                     continue
-                pg = p.get("geometry") if isinstance(p.get("geometry"), dict) else {}
+                pg = dict_or_empty(p.get("geometry"))
                 pp = pg.get("polygon") or p.get("polygon")
                 if isinstance(pp, list) and len(pp) >= 3:
                     dets.append({**p, "class_index": int(p.get("model_index", p.get("class_index", 0))), "polygon": pp})
@@ -607,7 +608,7 @@ def build_qgis_plugin_router(
         job = store.get_job(job_id)
         if job is None or job.get("kind") != "inference":
             raise HTTPException(status_code=404, detail="Inference job not found.")
-        result = job.get("result") if isinstance(job.get("result"), dict) else {}
+        result = dict_or_empty(job.get("result"))
         assets = list(result.get("assets") or [])
         if asset_index < 0 or asset_index >= len(assets):
             raise HTTPException(status_code=404, detail="Asset index not found for this job.")

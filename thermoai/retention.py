@@ -1,5 +1,6 @@
 """Safe retention for application-owned temporary datasets, staged Co-Pilot inputs, and reviewed ZIPs."""
 from __future__ import annotations
+from thermoai.core.typing_utils import dict_or_empty
 import logging
 
 from datetime import datetime, timezone
@@ -211,7 +212,7 @@ def cleanup_managed_artifacts(
                     referenced_copilot_inputs.add(staged)
         else:
             for _project_id, run in _all_project_records(store, "runs"):
-                config = run.get("config") if isinstance(run.get("config"), dict) else {}
+                config = dict_or_empty(run.get("config"))
                 for raw_ref in (config.get("asset_path"), config.get("raw_folder_path")):
                     staged = _collect_copilot_input_dir(copilot_inputs_root, raw_ref)
                     if staged is not None:
@@ -228,9 +229,9 @@ def cleanup_managed_artifacts(
     referenced_evidence: set[str] = set()
     for project_id, job in jobs:
         status = str(job.get("status") or "").casefold()
-        request = job.get("request") if isinstance(job.get("request"), dict) else {}
-        progress = job.get("progress") if isinstance(job.get("progress"), dict) else {}
-        result_meta = job.get("result") if isinstance(job.get("result"), dict) else {}
+        request = dict_or_empty(job.get("request"))
+        progress = dict_or_empty(job.get("progress"))
+        result_meta = dict_or_empty(job.get("result"))
         if status in _ACTIVE_STATUSES:
             jid_act = str(job.get("id") or job.get("job_id") or "").strip()
             if jid_act:

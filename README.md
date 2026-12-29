@@ -207,5 +207,5 @@ The CI build bundles inference, raster, image, vector and MCP support; YOLO trai
 </div>
 
 
-### VLM pattern review (cp0269)
+### VLM pattern review (cp0270)
 Open a completed run in Review, open VLM Review, type your keep/reject rule, click Review keep/reject pattern (16 at a time), and approve only verified exclusions. Repeat for subsequent pages. Excluded detections remain recoverable; pattern filtering does not label false positives for training. Serve and configure the actual fine-tuned candidate locally before full held-out evaluation and promotion.

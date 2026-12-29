@@ -1,0 +1,9 @@
+{
+  "version": "2.13.0.10",
+  "checkpoint": "cp0270-v2-13-0-10-runtime-regression",
+  "display_name": "HelioRise - Solar PV Thermography Workstation",
+  "package_scope": "## [2.13.0.10] - cp0270 - Runtime, security and CI regression repair (2026-12-29)\n\n- Fixed reported static lint findings, silent exception handlers, fail-closed tenant ownership and VLM connector checks, credential redaction, and explicit corruption errors.\n- Corrected strict VLM class and review-decision parsing, threshold handling, local settings URL, browser array guards and missing layout CSS. Corrected YOLOE recovery metric class lookup (including class zero), path callbacks and spatial cache contracts.\n- Updated stale upload, RBAC, cancellation, GC and VLM tests to enforce current production contracts; no weakening of authorization or explicit decision requirements.\n- Isolated pip-audit from runtime dependency environments and retained pip check; no vulnerability ignores. Pillow ImageMath advisory remains upstream without a patched release at audit time; regression test prohibits first-party ImageMath imports.\n- Removed repeated unsafe or ambiguous dictionary/list guards via typed helpers; mypy reduced from 448 findings to 250 across 44 files (Linux-target 3.12, 138 checked). Remaining findings require review; no disabling type checks.\n- Verification: latest focused run 40 passed; separate targeted runs 15 and 8 passed (overlapping coverage); earlier run 34 passed/3 skipped. All 163 production Python modules and three bundled JS scripts passed syntax checks. Local full collection needs defusedxml; Windows raster DLL warnings and symlink limitations observed. Full GitHub CI and real GPU/site acceptance not yet verified.\n\n",
+  "built_utc": "2026-12-29T07:58:27.005075+00:00",
+  "parent_archive": "HelioRise_v2.13.0.9_cp0269.zip",
+  "parent_sha256": "fd253103ef61292467d4bf80795934e7fabc4d1099a345a0b2829c9e1cd363d5"
+}

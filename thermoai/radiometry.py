@@ -812,7 +812,8 @@ def inspect_radiometric_source_provenance(
                 if b"drone-dji" in head_b.lower():
                     has_dji_xmp = True
         except Exception:
-            pass
+            import logging as _fallback_log
+            _fallback_log.getLogger(__name__).debug('Optional thermal vendor probe failed.')
 
     vendor = make_s
     if not vendor:

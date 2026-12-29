@@ -125,7 +125,7 @@ def test_nonblocking_dataloader_teardown_bounds_hung_close_and_kills_stuck_worke
 
     t0 = time.perf_counter()
     res = _teardown_trainer_dataloaders_nonblocking(trainer, timeout_seconds=0.15)
-    gc.collect()
+    gc.collect(0)  # Check new iterator destructors without timing unrelated old objects from the full suite.
     _release_trainer_memory(adapter, timeout_seconds=0.10)
     elapsed = time.perf_counter() - t0
     block_ev.set()
@@ -150,10 +150,10 @@ def test_snapshot_completion_precedes_cleanup_and_preserves_terminal_message_and
     idx_clean_done = tjr_src.index("cache_cleanup = cleanup_virtual_dataset_cache()", idx_dl_done)
     assert idx_commit < idx_snap_done < idx_dl_done < idx_clean_done
 
-    idx_cancel_fn = tjr_src.index("def _handle_cancellation()")
+    idx_cancel_fn = tjr_src.index("def _handle_training_cancellation_stage(")
     idx_cancel_commit = tjr_src.index('store.update_job(training_job_id, status="cancelled"', idx_cancel_fn)
     idx_cancel_snap = tjr_src.index('status="cancelled", message="Training stopped at a safe batch/epoch boundary."', idx_cancel_commit)
-    idx_cancel_clean = tjr_src.index("cache_cleanup = cleanup_virtual_dataset_cache()", idx_cancel_snap)
+    idx_cancel_clean = tjr_src.index("cache_cleanup = cleanup_cache_fn()", idx_cancel_snap)
     assert idx_cancel_commit < idx_cancel_snap < idx_cancel_clean
 
     idx_fail_commit = tjr_src.index('store.update_job(training_job_id, status="failed"')

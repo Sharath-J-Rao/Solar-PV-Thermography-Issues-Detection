@@ -40,8 +40,6 @@ def new_manifest(batch_id: str, items: list[dict[str, Any]]) -> dict[str, Any]:
 
 def write_manifest(path: str | Path, manifest: dict[str, Any]) -> None:
     """Execute write manifest."""
-    import os
-    import uuid
     from .filesystem import is_link_or_reparse_point
 
     target = Path(path)

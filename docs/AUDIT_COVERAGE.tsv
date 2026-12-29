@@ -908,5 +908,7 @@ thermoai/yolo26_obb.py	True	reviewed_v2.9.68.87_cp0206
 thermoai/yoloe_pass2.py	True	reviewed_v2.9.68.87_cp0206
 tools/export_standalone_inference.py	True	pending
 
-BUILD_INFO_v2.13.0.9.json	True	release_metadata
 tests/test_cp0269_vlm_gate_pattern_review.py	True	targeted_test_passed
+BUILD_INFO_v2.13.0.10.json	True	release_metadata
+tests/test_cp0270_security_and_lint_regressions.py	True	targeted_test_passed
+thermoai/core/typing_utils.py	True	targeted_test_passed

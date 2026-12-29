@@ -1,12 +1,12 @@
 """Diff an external manual QC GeoJSON against active orthomosaic detections and import only missed issues."""
 from __future__ import annotations
+from thermoai.core.typing_utils import dict_or_empty
 import logging
 
 import hashlib
 import json
 import math
 import os
-import re
 from pathlib import Path
 from typing import Any, Callable
 
@@ -187,7 +187,7 @@ def _export_diagnose_and_persist_missed_candidates_stage(
     ) if batch_saved_1x else None
     dataset_id = dataset_id_2x or dataset_id_1x or ""
     full_job = store.get_job(job_id) or {}
-    full_res = full_job.get("result") if isinstance(full_job.get("result"), dict) else {}
+    full_res = dict_or_empty(full_job.get("result"))
     reg_attempts = (
         ((full_res.get("raw_manifest") or {}).get("image_registration") or {}).get("registration_attempts")
         or ((full_res.get("registration") or {}).get("registration_attempts"))
@@ -544,7 +544,7 @@ def _persist_review_geojson_only_matches_stage(
             if "t_max_c" not in m_meas:
                 try:
                     m_job_doc = store.get_job(job_id) or {}
-                    m_res_doc = m_job_doc.get("result") if isinstance(m_job_doc.get("result"), dict) else {}
+                    m_res_doc = dict_or_empty(m_job_doc.get("result"))
                     m_refl = str(reflectance_map_path or (m_job_doc.get("request") or {}).get("reflectance_map_path") or m_res_doc.get("reflectance_map_path") or "").strip()
                     if m_refl:
                         from .inference_paths import resolve_orthomosaic_or_zip_path
@@ -988,7 +988,7 @@ def import_missed_issues_from_geojson(
         if not isinstance(feature, dict):
             skipped_outside_or_invalid += 1
             continue
-        props = feature.get("properties") if isinstance(feature.get("properties"), dict) else {}
+        props = dict_or_empty(feature.get("properties"))
         if props.get("excluded") is True or str(props.get("excluded") or "").strip().casefold() == "true":
             skipped_excluded_or_rejected += 1
             continue

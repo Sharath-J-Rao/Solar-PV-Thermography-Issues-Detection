@@ -7,6 +7,7 @@ Completely independent from AI Co-Pilot:
   directly to multimodal vision models (including local Ollama `qwen2.5vl:7b`) without requiring OpenAI function calling.
 """
 from __future__ import annotations
+from thermoai.core.typing_utils import dict_or_empty, list_or_empty
 import logging
 
 import base64
@@ -934,7 +935,7 @@ def render_vlm_visual_cue_crop_jpeg(
     if not ap.is_file():
         raise VLMReviewError("Detection source image is not accessible on disk.")
 
-    geom = row.get("geometry") if isinstance(row.get("geometry"), dict) else {}
+    geom = dict_or_empty(row.get("geometry"))
     poly = geom.get("polygon") or row.get("polygon") or []
     if not isinstance(poly, list) or len(poly) < 3:
         raise VLMReviewError("Detection has no valid polygon geometry.")
@@ -1001,7 +1002,7 @@ def render_vlm_visual_cue_crop_jpeg(
     framed.save(out_b, format="JPEG", quality=86, optimize=True)
     cue_single_jpg = out_b.getvalue()
 
-    raw_markers = row.get("raw_image_markers") if isinstance(row.get("raw_image_markers"), list) else []
+    raw_markers = list_or_empty(row.get("raw_image_markers"))
     if include_multiview and raw_markers:
         mv = build_multiview_vlm_composite_jpeg(cue_single_jpg, raw_markers)
         if mv:
@@ -1468,10 +1469,10 @@ def handle_standalone_vlm_chat(
         c_entry = cmap.model_by_index.get(cur_cls_idx, {})
         cur_cls_name = str(c_entry.get("name") or focused_row.get("class_name") or f"class_{cur_cls_idx}")
         cur_disp_name = inference_display_name(c_entry) if c_entry else cur_cls_name
-        geom = focused_row.get("geometry") if isinstance(focused_row.get("geometry"), dict) else {}
+        geom = dict_or_empty(focused_row.get("geometry"))
         poly = geom.get("polygon") or focused_row.get("polygon") or []
         ap = str(focused_row.get("asset_path") or "").strip()
-        raw_markers_focus = focused_row.get("raw_image_markers") if isinstance(focused_row.get("raw_image_markers"), list) else []
+        raw_markers_focus = list_or_empty(focused_row.get("raw_image_markers"))
         if ap and Path(ap).is_file() and len(poly) >= 3:
             focused_poly_ref = [[float(p[0]), float(p[1])] for p in poly if isinstance(p, (list, tuple)) and len(p) >= 2]
             try:
@@ -1704,7 +1705,7 @@ def compare_vlm_models_on_target(
         c_idx = int(row.get("model_index", row.get("class_index", 0)))
         c_entry = cmap.model_by_index.get(c_idx, {})
         cur_name = str(c_entry.get("name") or f"class_{c_idx}")
-        geom = row.get("geometry") if isinstance(row.get("geometry"), dict) else {}
+        geom = dict_or_empty(row.get("geometry"))
         poly = geom.get("polygon") or row.get("polygon") or []
         if len(poly) < 3:
             continue
@@ -1742,7 +1743,7 @@ def compare_vlm_models_on_target(
                 sug_cls = str(aj.get("suggested_class") or item["cur_name"]).strip()
                 resolved_sug = resolve_mentioned_class(sug_cls, module_type=module_type)
                 canon_sug = str(resolved_sug["name"]) if resolved_sug else (item["cur_name"] if verdict == "accurate" else sug_cls)
-                u_doc = res.get("usage") if isinstance(res.get("usage"), dict) else {}
+                u_doc = dict_or_empty(res.get("usage"))
                 p_tok = int(u_doc.get("prompt_tokens") or 0)
                 c_tok = int(u_doc.get("completion_tokens") or 0)
                 t_tok = int(u_doc.get("total_tokens") or (p_tok + c_tok))

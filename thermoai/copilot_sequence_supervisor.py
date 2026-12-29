@@ -6,10 +6,10 @@ Helium / Gemini 3.5 Flash Lite RPD quotas in `run_ledger.json` so browser discon
 reloads never interrupt unattended AFK multi-tech (`poly` -> `thin_film`) orchestration.
 """
 from __future__ import annotations
+from thermoai.core.typing_utils import dict_or_empty, list_or_empty
 
 import json
 import logging
-import math
 import os
 from pathlib import Path
 import re
@@ -124,8 +124,8 @@ def validate_copilot_action(action: str, payload: dict[str, Any] | None = None) 
         if run_mode not in VALID_RUN_MODES:
             run_mode = "standard"
         replay_f = round(_clamp_float(data.get("replay_fraction", 0.15), 0.0, 0.50, 0.15), 4)
-        val_counts = data.get("val_class_counts") if isinstance(data.get("val_class_counts"), dict) else {}
-        raw_focus = data.get("focus_classes") if isinstance(data.get("focus_classes"), list) else []
+        val_counts = dict_or_empty(data.get("val_class_counts"))
+        raw_focus = list_or_empty(data.get("focus_classes"))
         kept_focus: list[int] = []
         skipped_zero_val: list[int] = []
         for raw_cid in raw_focus:
@@ -423,7 +423,7 @@ def build_ai_provider_advisor() -> Callable[[dict[str, Any]], dict[str, Any] | N
             model_override=model_override,
         )
         parsed = _extract_json_object(str(resp.get("content") or "")) or {}
-        usage = resp.get("usage") if isinstance(resp.get("usage"), dict) else {}
+        usage = dict_or_empty(resp.get("usage"))
         return {
             **parsed,
             "_invoked": True,

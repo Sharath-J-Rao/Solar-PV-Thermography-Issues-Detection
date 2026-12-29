@@ -126,6 +126,7 @@ def test_vlm_queue_triage_end_to_end_and_sft_export_use_3panel_multiview_strips(
                         "items": [{
                             "detection_id": "det-mv-1",
                             "matches_pattern": True,
+                            "review_decision": "keep",
                             "pattern": "Confirmed hotspot across ortho and 2 raw views",
                             "suggested_class": None,
                             "confidence": 0.93,

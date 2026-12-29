@@ -13,7 +13,6 @@ import logging
 import threading
 import uuid
 import time
-import asyncio
 import math
 import hmac
 from contextlib import asynccontextmanager, contextmanager, AsyncExitStack
@@ -134,7 +133,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
         return create_inference_runtime(database_path)
 
     from fastapi import Body, FastAPI, HTTPException, Query, Request
-    from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
+    from fastapi.responses import FileResponse, JSONResponse, Response
     globals().setdefault("Request", Request)
     globals().setdefault("Response", Response)
     globals().setdefault("FileResponse", FileResponse)
@@ -2483,7 +2482,6 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
             request_value = TrainRequest(**train_kw)
             return start_training(request_value)
         if name == "start_detection":
-            from .inference import InferenceMode
             mode = str(arguments.get("mode") or ("standalone_thermal_batch" if arguments.get("raw_folder_path") else "orthomosaic_only"))
             asset_path, raw_folder_path = arguments.get("asset_path"), arguments.get("raw_folder_path")
             selected = arguments.get("attachment_ids") or []

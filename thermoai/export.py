@@ -1,5 +1,6 @@
 """GeoJSON and image-coordinate export service (WP-09)."""
 from __future__ import annotations
+from thermoai.core.typing_utils import dict_or_empty
 
 from .config import inference_display_name
 
@@ -1871,7 +1872,7 @@ def create_orthomosaic_detection_zip(
                         c_name = str(c_info.get("name") or det.get("class_name") or f"class_{c_idx}")
                         c_disp = inference_display_name(c_info) if c_info else str(det.get("class_display_name") or c_name)
                         did = str(det.get("id") or f"det_{d_idx + 1}")
-                        meas = det.get("extra_measurement") if isinstance(det.get("extra_measurement"), dict) else {}
+                        meas = dict_or_empty(det.get("extra_measurement"))
                         md = det.get("missed_diagnosis") or meas.get("missed_diagnosis") or {}
                         rc = det.get("raw_image_check") or meas.get("raw_image_check") or {}
                         crop_rel_path = ""
@@ -1879,7 +1880,7 @@ def create_orthomosaic_detection_zip(
                         near_raw_rels: list[str] = []
                         safe_did = re.sub(r"[^A-Za-z0-9._-]+", "_", did)[:48]
                         if crops_written < eff_max_crops and ap is not None and not is_link_or_reparse_point(ap) and ap.is_file():
-                            geom = det.get("geometry") if isinstance(det.get("geometry"), dict) else {}
+                            geom = dict_or_empty(det.get("geometry"))
                             poly = geom.get("polygon") or det.get("polygon") or []
                             if isinstance(poly, (list, tuple)) and len(poly) >= 3:
                                 try:
@@ -1984,7 +1985,7 @@ def create_orthomosaic_detection_zip(
                 # Include georeferenced WGS84 GeoJSON & KML when CRS + affine transform exist
                 if asset.get("crs") and asset.get("transform") and dets:
                     def _enrich_zip_det(d_row: dict[str, Any]) -> dict[str, Any]:
-                        em = d_row.get("extra_measurement") if isinstance(d_row.get("extra_measurement"), dict) else {}
+                        em = dict_or_empty(d_row.get("extra_measurement"))
                         t_mx = d_row.get("t_max_c") if d_row.get("t_max_c") is not None else em.get("t_max_c")
                         t_mn = d_row.get("t_min_c") if d_row.get("t_min_c") is not None else em.get("t_min_c")
                         t_me = d_row.get("t_mean_c") if d_row.get("t_mean_c") is not None else em.get("t_mean_c")

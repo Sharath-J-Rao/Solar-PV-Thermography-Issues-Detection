@@ -88,7 +88,6 @@ _RASTER_MBTILES_FORMATS = {"png", "png8", "jpg", "jpeg", "webp"}
 def validate_raster_mbtiles(path: str | Path) -> dict[str, Any]:
     """Verify a .mbtiles file is a readable raster SQLite tileset and reject vector .pbf/.mvt MBTiles."""
     import sqlite3
-    import urllib.parse
 
     src = Path(path).expanduser().resolve(strict=True)
     if not src.is_file():

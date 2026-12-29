@@ -112,8 +112,22 @@ def test_model_upload_registration_and_active_model_selection(tmp_path: Path) ->
     app = create_app(tmp_path / "app.sqlite3")
     client = TestClient(app)
 
-    # 1. Chunked upload accepts .pt model files.
-    model_bytes = b"fake-pt-weights-payload"
+    # Disallow arbitrary bytes masquerading as a checkpoint; registration requires a ZIP container.
+    invalid = b"fake-pt-weights-payload"
+    bad = client.post("/api/v1/uploads/chunked", json={"filename":"invalid.pt", "total_size":len(invalid), "sha256":hashlib.sha256(invalid).hexdigest(), "chunk_size":256*1024, "convert_to_cog":False})
+    assert bad.status_code in (200, 201)
+    invalid_id = bad.json()["upload_id"]
+    assert client.put(f"/api/v1/uploads/chunked/{invalid_id}/0", content=invalid).status_code == 200
+    assert client.post(f"/api/v1/uploads/chunked/{invalid_id}/complete", json={}).status_code == 415
+    # Container fixture tests the upload/registration contract without loading Torch or executing pickle.
+    import io
+    import zipfile
+    import pickle
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("archive/data.pkl", pickle.dumps({}))
+        z.writestr("archive/version", "3\n")
+    model_bytes = buf.getvalue()
     digest = hashlib.sha256(model_bytes).hexdigest()
     start = client.post(
         "/api/v1/uploads/chunked",

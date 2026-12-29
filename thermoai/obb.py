@@ -169,24 +169,24 @@ def _spatial_index(polygons: list[Polygon | None]):
     geoms = [poly for _, poly in valid]
     tree_indices = [index for index, _ in valid]
     identity_to_indices: dict[int, list[int]] = {}
-    wkb_to_indices: dict[bytes, list[int]] = {"__lazy_geoms__": valid}  # type: ignore[dict-item]
+    wkb_to_indices: dict[bytes | str, Any] = {"__lazy_geoms__": valid}
     if STRtree is None:
         logging.warning("Shapely STRtree unavailable; using grid-partitioned spatial index for %d polygons.", len(valid))
-        wkb_to_indices["__grid_fallback__"] = _build_grid_fallback(valid)  # type: ignore[assignment]
+        wkb_to_indices["__grid_fallback__"] = _build_grid_fallback(valid)
         return None, identity_to_indices, wkb_to_indices, tree_indices
     try:
         return STRtree(geoms), identity_to_indices, wkb_to_indices, tree_indices
     except Exception:
         logging.warning("Could not build OBB STRtree; falling back to grid-partitioned spatial index.", exc_info=True)
-        wkb_to_indices["__grid_fallback__"] = _build_grid_fallback(valid)  # type: ignore[assignment]
+        wkb_to_indices["__grid_fallback__"] = _build_grid_fallback(valid)
         return None, identity_to_indices, wkb_to_indices, tree_indices
 
 
 def _spatial_candidates(tree: Any, identity_to_indices: dict[int, list[int]],
-                        wkb_to_indices: dict[bytes, list[int]], tree_indices: list[int] | None,
+                        wkb_to_indices: dict[bytes | str, Any], tree_indices: list[int] | None,
                         polygon: Polygon, polygon_count: int) -> set[int]:
     if tree is None:
-        grid = wkb_to_indices.get("__grid_fallback__") if isinstance(wkb_to_indices, dict) else None  # type: ignore[arg-type]
+        grid = wkb_to_indices.get("__grid_fallback__") if isinstance(wkb_to_indices, dict) else None
         if isinstance(grid, dict):
             return _query_grid_fallback(grid, polygon)
         return set(range(polygon_count))
@@ -208,26 +208,26 @@ def _spatial_candidates(tree: Any, identity_to_indices: dict[int, list[int]],
                 if tree_indices is not None and 0 <= local_index < len(tree_indices):
                     result.add(tree_indices[local_index])
             else:
-                if "__lazy_geoms__" in wkb_to_indices:  # type: ignore[operator]
-                    lazy_valid = wkb_to_indices.pop("__lazy_geoms__")  # type: ignore[arg-type]
-                    for idx_v, poly_v in lazy_valid:  # type: ignore[attr-defined]
+                if "__lazy_geoms__" in wkb_to_indices:
+                    lazy_valid = wkb_to_indices.pop("__lazy_geoms__")
+                    for idx_v, poly_v in lazy_valid:
                         identity_to_indices.setdefault(id(poly_v), []).append(idx_v)
                         wkb_to_indices.setdefault(bytes(poly_v.wkb), []).append(idx_v)
                 matched = identity_to_indices.get(id(item))
                 if matched is None:
                     try:
-                        matched = wkb_to_indices.get(bytes(item.wkb), ())
+                        matched = wkb_to_indices.get(bytes(item.wkb), [])
                     except Exception:
-                        matched = ()
+                        matched = []
                 result.update(matched)
         return result
     except Exception:
         logging.warning("OBB STRtree query failed; switching to grid-partitioned spatial fallback.", exc_info=True)
         if isinstance(wkb_to_indices, dict):
-            grid = wkb_to_indices.get("__grid_fallback__")  # type: ignore[arg-type]
-            if not isinstance(grid, dict) and "__lazy_geoms__" in wkb_to_indices:  # type: ignore[operator]
-                grid = _build_grid_fallback(wkb_to_indices["__lazy_geoms__"])  # type: ignore[arg-type]
-                wkb_to_indices["__grid_fallback__"] = grid  # type: ignore[assignment]
+            grid = wkb_to_indices.get("__grid_fallback__")
+            if not isinstance(grid, dict) and "__lazy_geoms__" in wkb_to_indices:
+                grid = _build_grid_fallback(wkb_to_indices["__lazy_geoms__"])
+                wkb_to_indices["__grid_fallback__"] = grid
             if isinstance(grid, dict):
                 return _query_grid_fallback(grid, polygon)
         return set(range(polygon_count))

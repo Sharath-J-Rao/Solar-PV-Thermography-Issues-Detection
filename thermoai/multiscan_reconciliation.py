@@ -401,7 +401,6 @@ def reconcile_job_with_previous_scan(
         tf = list(asset.get("transform") or [])
         crs_s = str(asset.get("crs_wkt") or asset.get("crs") or "")
         w_px, h_px = int(asset.get("width") or 0), int(asset.get("height") or 0)
-        cur_stem = Path(str(asset.get("asset_path") or asset.get("asset_name") or "")).stem.casefold()
         dets = list(asset.get("detections") or [])
         # Conservatively retain unmatched prior-scan issues inside current asset bounds when policy enables retention
         if policy in {"conservative_retain", "verified_only_retain"}:

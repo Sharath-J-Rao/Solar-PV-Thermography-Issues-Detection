@@ -1,5 +1,6 @@
 """In-app VLM Fine-Tuning (LLaMA-Factory LoRA / QLoRA) & Local Ollama Domain-Model Studio."""
 from __future__ import annotations
+from thermoai.core.typing_utils import dict_or_empty
 import logging
 
 from collections import deque
@@ -273,7 +274,7 @@ def inspect_vlm_training_dataset_and_env(
         run_id = str(j_rec["run_id"])
         for row in _iter_all_run_detections(run_id):
             ap = str(row.get("asset_path") or "").strip()
-            geom = row.get("geometry") if isinstance(row.get("geometry"), dict) else {}
+            geom = dict_or_empty(row.get("geometry"))
             poly = geom.get("polygon") or row.get("polygon") or []
             if not ap or len(poly) < 3 or not Path(ap).is_file():
                 continue
@@ -1873,7 +1874,7 @@ class VLMTrainingManager:
         return ws_dir
 
     @staticmethod
-    def _parse_predicted_class_name(raw_content: str) -> str:
+    def _parse_predicted_class_name(raw_content: str, *, strict: bool = False) -> str:
         from .config import DEFAULT_CLASSES_PATH, load_class_map
         cmap = load_class_map(DEFAULT_CLASSES_PATH)
         by_idx = {int(k): str(v.get("name") or "") for k, v in cmap.model_by_index.items()}
@@ -1891,12 +1892,16 @@ class VLMTrainingManager:
                         return "background"
                     for k in ("class_name", "suggested_class", "predicted_class", "source_class"):
                         val = str(obj.get(k) or "").strip().casefold()
+                        if val in {"background", "clean", "none"}:
+                            return "background"
                         if val in canonical:
                             return canonical[val]
-                    if isinstance(obj.get("class_index"), int) and int(obj["class_index"]) in by_idx:
+                    if type(obj.get("class_index")) is int and int(obj["class_index"]) in by_idx:
                         return by_idx[int(obj["class_index"])]
             except ValueError:
-                pass
+                logging.getLogger(__name__).debug("Invalid VLM prediction JSON.")
+        if strict:
+            return canonical.get(txt.casefold(), "background" if txt.casefold() in {"background", "none", "clean"} else "unknown")
         low = txt.casefold()
         for c_low, c_exact in sorted(canonical.items(), key=lambda kv: -len(kv[0])):
             if c_low in low:
@@ -2029,8 +2034,8 @@ class VLMTrainingManager:
                 for item in json.loads(lineage_path.read_text(encoding="utf-8")):
                     if isinstance(item, dict) and item.get("sample_id"):
                         lineage_by_id[str(item["sample_id"])] = item
-            except (OSError, ValueError):
-                pass
+            except (OSError, ValueError) as exc:
+                raise VLMTrainerError("Invalid held-out sample lineage.") from exc
         split_doc = json.loads(split_path.read_text(encoding="utf-8")) if is_regular_nonsymlink_file(split_path) else {}
 
         eval_records: list[dict[str, Any]] = []
@@ -2087,7 +2092,7 @@ class VLMTrainingManager:
         model_evaluated = str(cfg.get("model_name") or "").strip() or None
         predictions: list[dict[str, Any]] = []
 
-        if supplied:
+        if isinstance(supplied_preds, list):
             for row in supplied_preds:
                 if isinstance(row, dict):
                     sid_p = str(row.get("sample_id") or row.get("id") or "").strip()
@@ -2108,7 +2113,7 @@ class VLMTrainingManager:
                 if img_p is None or not is_regular_nonsymlink_file(img_p):
                     raise VLMTrainerError(f"Held-out evaluation crop is missing on disk: {img_p}")
                 b64_uri = "data:image/jpeg;base64," + base64.b64encode(img_p.read_bytes()).decode("ascii")
-                msgs = [
+                msgs: list[dict[str, Any]] = [
                     {"role": "system", "content": "Classify solar PV thermography anomalies using the canonical 41-class SolarPV taxonomy in JSON."},
                     {"role": "user", "content": [{"type": "text", "text": meta["prompt"]}, {"type": "image_url", "image_url": {"url": b64_uri}}]},
                 ]
@@ -2122,7 +2127,7 @@ class VLMTrainingManager:
                 runtime_receipts.add((str(resp.get("provider") or ""), str(resp.get("base_url") or "").rstrip("/"), reported_model))
                 if resp.get("fallback") or reported_model != model_evaluated:
                     raise VLMTrainerError("The inference server did not identify the requested candidate model; evaluation cannot qualify for promotion.")
-                pred_cls = self._parse_predicted_class_name(str(resp.get("content") or ""))
+                pred_cls = self._parse_predicted_class_name(str(resp.get("content") or ""), strict=True)
                 predictions.append({"sample_id": sid, "class_name": pred_cls})
             ground_truth = ground_truth[:len(predictions)]
 
@@ -2158,7 +2163,11 @@ class VLMTrainingManager:
 
         overall_acc = round(exact_correct / max(1, total_eval), 5)
         import math
-        min_acc = float(cfg.get("min_accuracy") if cfg.get("min_accuracy") is not None else 0.50)
+        min_acc_raw = cfg.get("min_accuracy")
+        try:
+            min_acc = float(min_acc_raw if min_acc_raw is not None else 0.50)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise VLMTrainerError("Minimum acceptance accuracy must be a number.") from exc
         if not math.isfinite(min_acc) or not 0.50 <= min_acc <= 1:
             raise VLMTrainerError("Minimum acceptance accuracy must be between 0.50 and 1.00.")
         gate_reasons: list[str] = []
@@ -2225,8 +2234,8 @@ class VLMTrainingManager:
                 m_doc["deployment_status"] = "evaluated_ready_for_promotion" if gate_passed else "evaluation_failed_gate"
                 atomic_write_json(manifest_p, m_doc, indent=2, ensure_ascii=False, mode=0o600)
                 self._record_candidate_in_vlm_registry(m_doc)
-            except (OSError, ValueError):
-                pass
+            except (OSError, ValueError) as exc:
+                raise VLMTrainerError("Could not persist candidate evaluation state.") from exc
         return report
 
     def _run_vlm_image_smoke_test(
@@ -2259,7 +2268,7 @@ class VLMTrainingManager:
             img_source = "synthetic_smoke_crop.jpg"
 
         data_uri = "data:image/jpeg;base64," + base64.b64encode(img_bytes).decode("ascii")
-        messages = [
+        messages: list[dict[str, Any]] = [
             {"role": "system", "content": "You are the HelioRise SolarPV VLM Auditor. Reply in compact JSON with keys verdict and class_name."},
             {
                 "role": "user",
@@ -2308,8 +2317,8 @@ class VLMTrainingManager:
                 raise VLMTrainerError("VLM LoRA Studio module is disabled in Settings -> Modules & Connectors.")
         except VLMTrainerError:
             raise
-        except Exception:
-            pass
+        except Exception as exc:
+            raise VLMTrainerError("Could not verify the VLM Studio module permission.") from exc
 
         cfg = dict(request_cfg or {})
         ws_dir = self._resolve_target_vlm_workspace(cfg.get("workspace_dir") or cfg.get("workspace_name"))

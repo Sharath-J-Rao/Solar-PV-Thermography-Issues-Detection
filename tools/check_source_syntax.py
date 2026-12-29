@@ -18,7 +18,7 @@ for script in re.finditer(r"<script(?:\s[^>]*)?>(.*?)</script>", html, re.S | re
         handle.write(script.group(1).encode("utf-8"))
         temp = Path(handle.name)
     try:
-        subprocess.run(["node", "--check", str(temp)], check=True)
+        subprocess.run(["node", "--check", str(temp)], check=True, timeout=30)
     finally:
         temp.unlink(missing_ok=True)
     count += 1

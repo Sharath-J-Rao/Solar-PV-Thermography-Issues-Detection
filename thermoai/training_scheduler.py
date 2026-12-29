@@ -10,6 +10,7 @@ run/epoch target in the list finishes:
   cancels the stuck job and moves on to the next run in the list.
 """
 from __future__ import annotations
+from thermoai.core.typing_utils import dict_or_empty, list_or_empty
 
 from datetime import datetime, timezone
 import json
@@ -296,7 +297,7 @@ def _sanitize_run_lists(raw_lists: Any) -> list[dict[str, Any]]:
         seen_ids.add(lid)
         name = str(entry.get("name") or f"Sequential List #{idx + 1}").strip()[:120]
         desc = str(entry.get("description") or "").strip()[:300]
-        raw_items = entry.get("items") if isinstance(entry.get("items"), list) else []
+        raw_items = list_or_empty(entry.get("items"))
         items = [_sanitize_run_item(it, i) for i, it in enumerate(raw_items[:50])]
         out.append({"id": lid, "name": name, "description": desc, "items": items})
     return out or default_scheduler_lists()
@@ -326,7 +327,7 @@ def _extract_job_tech_scope(job: dict[str, Any] | None) -> str | None:
 def _extract_best_pt_from_job(job: dict[str, Any] | None) -> str | None:
     if not isinstance(job, dict):
         return None
-    result = job.get("result") if isinstance(job.get("result"), dict) else {}
+    result = dict_or_empty(job.get("result"))
     candidates: list[str] = []
     for key in ("best_weights", "best_model_path", "weights_path", "model_path"):
         val = result.get(key)
@@ -936,7 +937,7 @@ class TrainingSchedulerService:
         live_metrics: dict[str, Any] | None = None,
         fetch_live_metrics: bool = True,
     ) -> tuple[Any, ...]:
-        pr = job_doc.get("progress") if isinstance(job_doc.get("progress"), dict) else {}
+        pr = dict_or_empty(job_doc.get("progress"))
         live_ep = None
         live_stage = None
         batch_progress = None
@@ -1268,7 +1269,7 @@ class TrainingSchedulerService:
                             )
                             self._save_state_locked()
                         if j_status == "completed":
-                            full_res = (full_job or {}).get("result") if isinstance((full_job or {}).get("result"), dict) else {}
+                            full_res = dict_or_empty((full_job or {}).get("result"))
                             metrics_obj = full_res.get("metrics") if isinstance(full_res, dict) else None
                             m_series = _extract_val_map_series(metrics_obj)
                             cand_m50 = m_series[-1][1] if m_series else None

@@ -156,7 +156,9 @@ def test_rbac_hardening_jwks_https_s3_presign_allowlist_and_settings_secret_reje
 
     assert required_role_for_request("POST", "/api/v1/vlm/chat") == "reviewer"
     assert required_role_for_request("POST", "/api/v1/vlm/rag/rules") == "reviewer"
-    for restricted_post in ("/api/v1/vlm/train", "/api/v1/vlm/ollama/build", "/api/v1/vlm/export-sft-rag", "/api/v1/train/vlm/start"):
+    for obsolete_path in ("/api/v1/vlm/train", "/api/v1/vlm/ollama/build", "/api/v1/vlm/export-sft-rag"):
+        assert required_role_for_request("POST", obsolete_path) == "admin"  # Unknown/legacy routes fail closed.
+    for restricted_post in ("/api/v1/train/vlm/prepare", "/api/v1/train/vlm/start"):
         req_role = required_role_for_request("POST", restricted_post)
         assert role_allows("reviewer", req_role) is False
         assert role_allows("operator", req_role) is True

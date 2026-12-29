@@ -19,6 +19,7 @@ Architecture (SolarPV v2.9.59):
        OpenAI Vision SFT JSONL, RAG corpus snapshot, and a ready-to-run LoRA fine-tuning script (`train_vlm_lora.py`).
 """
 from __future__ import annotations
+from thermoai.core.typing_utils import dict_or_empty
 
 import os
 import logging
@@ -782,7 +783,7 @@ def export_vlm_sft_and_rag_package(
                 ap = str(row.get("asset_path") or "").strip()
                 if not ap or not Path(ap).is_file():
                     continue
-                geom = row.get("geometry") if isinstance(row.get("geometry"), dict) else {}
+                geom = dict_or_empty(row.get("geometry"))
                 poly = geom.get("polygon") or row.get("polygon") or []
                 if len(poly) < 3:
                     continue

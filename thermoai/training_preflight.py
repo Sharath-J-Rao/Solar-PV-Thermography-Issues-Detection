@@ -545,7 +545,6 @@ def create_training_run_bundle_zip(
     include_weights: bool = True,
 ) -> dict[str, Any]:
     """Emit an atomic binary .zip bundle of a YOLO26-OBB training run (metrics, logs, preflight receipt, metadata, and best.pt)."""
-    import os
     import re
     import uuid
     import zipfile

@@ -187,7 +187,8 @@ def build_router(
                 user_home = Path.home()
                 _add_root("user_home", f"Host User Home ({user_home.name or str(user_home)})", user_home)
             except Exception:
-                pass
+                import logging as _fallback_log
+                _fallback_log.getLogger(__name__).debug('User home directory unavailable.')
             if _os.name == "nt":
                 for letter in _string.ascii_uppercase:
                     drv = Path(f"{letter}:\\")

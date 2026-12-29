@@ -203,7 +203,6 @@ def build_router(*, state: Any, store: Any, settings: Any, app_home: Path,
                 effective_dynamic = False if request.qgis_deepness else bool(request.dynamic)
                 release = adapter.export_onnx(output_path=target, opset=request.opset, dynamic=effective_dynamic)
                 created_target = target.is_file()
-            from ..config import DEFAULT_CLASSES_PATH
             class_map = load_class_map()
             if release.class_map_hash != class_map.hash:
                 class_map = load_legacy_v1_class_map()
