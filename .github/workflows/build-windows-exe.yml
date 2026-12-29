@@ -30,7 +30,7 @@ jobs:
         run: .\dist\SolarPV_Thermography_App\SolarPV_Thermography_App.exe --internal-preflight
       - name: Zip the build
         run: Compress-Archive -Path dist\SolarPV_Thermography_App -DestinationPath SolarPV_Thermography_App_win64.zip
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: SolarPV_Thermography_App_win64
           path: SolarPV_Thermography_App_win64.zip
