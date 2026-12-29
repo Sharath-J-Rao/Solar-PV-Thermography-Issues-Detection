@@ -29,7 +29,7 @@ A FastAPI backend, a browser UI (**HelioRise**), isolated inference and training
 
 | | |
 | --- | --- |
-| **Detector** | YOLO26-OBB (oriented boxes), 41-class thermal defect taxonomy |
+| **Detector** | YOLO26-OBB (oriented boxes), 41-class thermal defect taxonomy, optional YOLOE-26 visual-prompt second pass |
 | **Inputs** | Thermal orthomosaic GeoTIFFs, raw IR frames (incl. FLIR and DJI formats), module footprints (GeoJSON / GeoPackage / Shapefile) |
 | **Outputs** | GeoJSON, KML, annotated image ZIPs, project JSON/CSV reports, ONNX models |
 | **Runs on** | Windows desktop, prebuilt `.exe`, or multi-service Docker (CPU, CUDA, DirectML) |
@@ -59,6 +59,8 @@ A FastAPI backend, a browser UI (**HelioRise**), isolated inference and training
 - **Technology-aware taxonomy:** Poly/c-Si, Thin-Film, Mixed and Other sites map onto the right classes automatically.
 - **Make Dataset builder:** reviewed detections, GeoJSON/QGIS issue markings and orthomosaic tiles become YOLO-OBB datasets with geo-referenced tiles.
 - **Hard negatives and sequential fine-tuning** with replay banks.
+- **Site-aware VLM corpus:** captures strictly positive (confirmed) examples incrementally across multiple sites, with deterministic site and scan IDs and no folder renaming; rejections stay tracked but never enter the training corpus.
+- **Shared GPU admission:** VLM training and review are admitted through one durable accelerator queue so they do not fight over the GPU.
 - **Preflight Gate:** blocks train/validation duplicate leakage and writes a receipt per run.
 - **Label Inspector and Tile Annotator** for in-app label repair; **ONNX export** for CPU, CUDA and DirectML.
 
@@ -75,10 +77,14 @@ A FastAPI backend, a browser UI (**HelioRise**), isolated inference and training
 - **Hybrid missed-defect pipeline:** high-confidence pass, low-confidence pass with radiometric delta-T and row-profile scanning (string hot, short circuit, tracker, combiner box).
 - **3-2-1 multi-frame triangulation:** 3+ overlapping frames confirm a defect, 2 flag it for QA, single sightings are re-examined rather than dropped.
 - **Missed-detection diagnostics** explain why a defect was missed and whether it is visible in the raw frame.
+- **Optional YOLOE-26 Pass 2:** a full-orthomosaic sweep with thermal **visual prompts** (never text prompts), selected from delta-T-aware exemplars and filtered by layout-agnostic false-positive gates. It is lazy-loaded, so it uses no RAM or VRAM when disabled.
+- **Raw-class provenance:** the detector's original class is recorded before consolidation, so reviewers and the VLM can see what YOLO actually predicted.
 
 #### Deploy and automate
 - **Desktop or server:** Windows launcher, prebuilt `.exe`, or Docker with separate API, inference and training workers.
 - **MCP server and AI Co-Pilot** expose projects, datasets, jobs and review actions to MCP clients, with explicit confirmation on every change.
+- **Plug-and-play connectors:** a lazy-loaded registry with circuit-breaker isolation, persistence and webhooks lets optional modules be switched on without touching the core pipeline.
+- **Project maintenance:** authenticated, project-root-only file operations shared by the REST API and MCP.
 - **Exports:** GeoJSON, KML, annotated image ZIPs and project JSON/CSV reports.
 
 </td>
