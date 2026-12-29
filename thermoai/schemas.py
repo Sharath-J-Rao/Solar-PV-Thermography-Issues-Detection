@@ -203,6 +203,7 @@ class StandaloneVLMChatRequest(BaseModel):
     job_id: str | None = Field(default=None, max_length=128)
     focused_detection_id: str | None = Field(default=None, max_length=128)
     mode: str = Field(default="chat", max_length=32)
+    review_cursor: str | None = Field(default=None, max_length=1024)
     image_data_urls: list[str] = Field(default_factory=list, max_length=6)
     attachment_ids: list[str] = Field(default_factory=list, max_length=6)
 

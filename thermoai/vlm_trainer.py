@@ -1980,6 +1980,37 @@ class VLMTrainingManager:
         atomic_write_json(ws_dir / "known_site_temporal_eval.json", report, indent=2, ensure_ascii=False, mode=0o600)
         return report
 
+    @staticmethod
+    def _evaluation_fingerprint(ws_dir: Path) -> dict[str, str]:
+        """Hash the exact held-out data metadata, images and candidate files; reject linked files."""
+        from .core.hashing import sha256_file
+        paths = [ws_dir / name for name in ("heldout_site_eval.jsonl", "site_sample_lineage.json", "site_split.json")]
+        if not all(is_regular_nonsymlink_file(p) for p in paths):
+            raise VLMTrainerError("Complete held-out site metadata is required.")
+        merged, adapter = ws_dir / "merged_model", ws_dir / "adapter_output"
+        root = merged if (merged / "config.json").is_file() and list(merged.glob("*.safetensors")) else adapter
+        if not root.is_dir() or is_link_or_reparse_point(root):
+            raise VLMTrainerError("Train the candidate before live held-out evaluation.")
+        weights = [p for p in root.iterdir() if p.name.endswith((".safetensors", ".bin"))]
+        if not weights:
+            raise VLMTrainerError("Candidate has no fine-tuned weight files.")
+        paths.extend(weights)
+        paths.extend(p for p in root.iterdir() if p.name.endswith(".json"))
+        for line in paths[0].read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            for image in json.loads(line).get("images") or []:
+                # Do not allow a malformed workspace to read unrelated user files.
+                image_path = ws_dir / str(image)
+                reject_linked_path_components(ws_dir, image_path, label="Held-out crop")
+                paths.append(resolve_within_root(ws_dir, image_path, label="Held-out crop", must_exist=True))
+        result = {}
+        for p in sorted(set(paths)):
+            if not is_regular_nonsymlink_file(p):
+                raise VLMTrainerError(f"Unsafe or missing evaluation input: {p.name}")
+            result[p.relative_to(ws_dir).as_posix()] = sha256_file(p)
+        return result
+
     def evaluate_heldout_workspace(self, request_cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         """Evaluate a VLM candidate on held-out sites with honest positive-only technology & unseen-site metrics."""
         import base64
@@ -2041,12 +2072,22 @@ class VLMTrainingManager:
                 "image_path": (ws_dir / img_rel) if img_rel else None,
             }
 
+        complete_ground_truth_count = len(ground_truth)
+        expected_ids = [row["sample_id"] for row in ground_truth]
+        if not all(expected_ids) or len(set(expected_ids)) != len(expected_ids):
+            raise VLMTrainerError("Held-out set contains missing or duplicate sample IDs.")
         supplied_preds = cfg.get("predictions")
+        supplied = supplied_preds is not None
+        if supplied and not isinstance(supplied_preds, list):
+            raise VLMTrainerError("Predictions must be a list.")
+        # Supplied predictions and partial runs are useful diagnostics, never deployment evidence.
+        fingerprint = {}
+        runtime_receipts = set()
         latencies: list[float] = list(cfg.get("latency_ms_samples") or [])
         model_evaluated = str(cfg.get("model_name") or "").strip() or None
         predictions: list[dict[str, Any]] = []
 
-        if isinstance(supplied_preds, list) and supplied_preds:
+        if supplied:
             for row in supplied_preds:
                 if isinstance(row, dict):
                     sid_p = str(row.get("sample_id") or row.get("id") or "").strip()
@@ -2056,6 +2097,9 @@ class VLMTrainingManager:
                         predictions.append({"sample_id": sid_p, "class_name": parsed_lbl})
         else:
             from . import ai_provider
+            if not model_evaluated:
+                raise VLMTrainerError("Enter the actual served fine-tuned candidate model name before evaluation.")
+            fingerprint = self._evaluation_fingerprint(ws_dir)
             max_eval = max(1, min(len(ground_truth), int(cfg.get("max_eval_samples") or len(ground_truth))))
             for gt_row in ground_truth[:max_eval]:
                 sid = gt_row["sample_id"]
@@ -2069,13 +2113,15 @@ class VLMTrainingManager:
                     {"role": "user", "content": [{"type": "text", "text": meta["prompt"]}, {"type": "image_url", "image_url": {"url": b64_uri}}]},
                 ]
                 try:
-                    resp = ai_provider.chat(msgs, max_tokens=400, temperature=0.0, target="vlm_strict", model_override=model_evaluated)
+                    resp = ai_provider.chat(msgs, max_tokens=400, temperature=0.0, target="vlm_strict", model_override=model_evaluated, local_only=True)
                 except ai_provider.AIProviderError as exc:
                     raise VLMTrainerError(f"Live VLM held-out evaluation failed: {exc}") from exc
                 if resp.get("latency_ms") is not None:
                     latencies.append(float(resp["latency_ms"]))
-                if not model_evaluated and resp.get("model"):
-                    model_evaluated = str(resp["model"])
+                reported_model = str(resp.get("reported_model") or "")
+                runtime_receipts.add((str(resp.get("provider") or ""), str(resp.get("base_url") or "").rstrip("/"), reported_model))
+                if resp.get("fallback") or reported_model != model_evaluated:
+                    raise VLMTrainerError("The inference server did not identify the requested candidate model; evaluation cannot qualify for promotion.")
                 pred_cls = self._parse_predicted_class_name(str(resp.get("content") or ""))
                 predictions.append({"sample_id": sid, "class_name": pred_cls})
             ground_truth = ground_truth[:len(predictions)]
@@ -2111,10 +2157,23 @@ class VLMTrainingManager:
             bucket["accuracy"] = round(bucket["correct"] / max(1, bucket["evaluated"]), 5)
 
         overall_acc = round(exact_correct / max(1, total_eval), 5)
-        min_acc = max(0.0, min(1.0, float(cfg.get("min_accuracy", 0.50) if cfg.get("min_accuracy") is not None else 0.50)))
+        import math
+        min_acc = float(cfg.get("min_accuracy") if cfg.get("min_accuracy") is not None else 0.50)
+        if not math.isfinite(min_acc) or not 0.50 <= min_acc <= 1:
+            raise VLMTrainerError("Minimum acceptance accuracy must be between 0.50 and 1.00.")
         gate_reasons: list[str] = []
-        if total_eval < 1:
-            gate_reasons.append("No held-out samples were evaluated.")
+        if supplied:
+            gate_reasons.append("Externally supplied predictions are diagnostic only.")
+        if total_eval != complete_ground_truth_count or len(predictions) != complete_ground_truth_count or {r["sample_id"] for r in predictions} != set(expected_ids):
+            gate_reasons.append("The full held-out sample set must be evaluated exactly once.")
+        train_sites = set(split_doc.get("train_site_ids") or [])
+        val_sites = set(split_doc.get("val_site_ids") or [])
+        if split_doc.get("leakage_verified") is not True or not train_sites or not val_sites or train_sites & val_sites or set(by_site) != val_sites:
+            gate_reasons.append("Held-out site lineage is incomplete or overlaps training sites.")
+        if len(runtime_receipts) != 1 or not all(next(iter(runtime_receipts), ())):
+            gate_reasons.append("A single identified candidate runtime is required.")
+        if fingerprint and fingerprint != self._evaluation_fingerprint(ws_dir):
+            gate_reasons.append("Candidate or evaluation data changed during evaluation.")
         if overall_acc < min_acc:
             gate_reasons.append(f"Held-out classification accuracy {overall_acc:.3f} is below required min_accuracy {min_acc:.3f}.")
         gate_passed = len(gate_reasons) == 0
@@ -2124,18 +2183,25 @@ class VLMTrainingManager:
             "evaluated_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "workspace_dir": str(ws_dir),
             "model_evaluated": model_evaluated or "supplied_predictions",
+            "evaluation_source": "supplied_predictions" if supplied else "live_candidate",
+            "candidate_fingerprint": fingerprint,
+            "runtime_receipt": list(next(iter(runtime_receipts))) if len(runtime_receipts) == 1 else None,
+            "complete_ground_truth_count": complete_ground_truth_count,
+            "evaluated_count": total_eval,
             "overall_classification_accuracy": overall_acc,
             "exact_matches": exact_correct,
             **base_metrics,
             "by_technology": dict(sorted(by_tech.items())),
             "unseen_site_metrics": {
                 "heldout_site_count": len(by_site),
-                "leakage_verified": bool(split_doc.get("leakage_verified", True)),
+                "leakage_verified": split_doc.get("leakage_verified") is True and bool(train_sites and val_sites and not train_sites & val_sites),
                 "sites": dict(sorted(by_site.items())),
             },
             "positive_only_evaluation_policy": {
-                "positive_only_corpus": True,
-                "calibrated_precision_supported": bool(base_metrics.get("clean_samples", 0) > 0),
+                "positive_only_corpus": not bool(base_metrics.get("clean_samples", 0)),
+                "calibrated_precision_supported": False,
+                "false_positive_rejection_supported": bool(base_metrics.get("clean_samples", 0) > 0),
+                "clean_false_positive_rate": base_metrics.get("hallucination_rate") if base_metrics.get("clean_samples", 0) else None,
                 "note": (
                     "Initial VLM SFT is positive-only; held-out unseen-site metrics establish class identification accuracy "
                     "and per-class recall on confirmed defects, without claiming false-positive specificity."
@@ -2153,7 +2219,7 @@ class VLMTrainingManager:
         if is_regular_nonsymlink_file(manifest_p):
             try:
                 m_doc = json.loads(manifest_p.read_text(encoding="utf-8"))
-                m_doc["evaluation_required"] = False
+                m_doc["evaluation_required"] = not gate_passed
                 m_doc["evaluation_passed"] = gate_passed
                 m_doc["overall_classification_accuracy"] = overall_acc
                 m_doc["deployment_status"] = "evaluated_ready_for_promotion" if gate_passed else "evaluation_failed_gate"
@@ -2204,37 +2270,19 @@ class VLMTrainingManager:
             },
         ]
 
-        # Temporarily test against the candidate model without permanently mutating SettingsStore on failure.
-        prior_vlm_sec = None
-        if self.settings_store is not None and hasattr(self.settings_store, "get"):
-            prior_vlm_sec = dict((self.settings_store.get() or {}).get("VLM") or {})
+        # Never mutate live settings during the smoke test.
         try:
-            if self.settings_store is not None and hasattr(self.settings_store, "update") and prior_vlm_sec is not None:
-                self.settings_store.update({
-                    "VLM": {
-                        **prior_vlm_sec,
-                        "Provider": provider,
-                        "Model": runtime_model,
-                        "BaseUrl": base_url,
-                    }
-                })
-            resp = ai_provider.chat(messages, max_tokens=256, temperature=0.0, target="vlm_strict", model_override=runtime_model)
+            resp = ai_provider.chat(messages, max_tokens=256, temperature=0.0, target="vlm_strict", model_override=runtime_model, local_only=True)
+            if (resp.get("fallback") or resp.get("reported_model") != runtime_model
+                    or resp.get("provider") != provider or str(resp.get("base_url") or "").rstrip("/") != base_url.rstrip("/")):
+                raise VLMTrainerError("Smoke test response came from a different or unidentified model runtime.")
+            content = str(resp.get("content") or "").strip()
+            from .vlm_service import _parse_optional_vlm_json_block
+            _, parsed = _parse_optional_vlm_json_block(content)
+            if not isinstance(parsed, dict) or not str(parsed.get("verdict") or "").strip() or not str(parsed.get("class_name") or "").strip():
+                raise VLMTrainerError("Smoke test must return JSON with verdict and class_name.")
         except Exception as exc:
-            if self.settings_store is not None and hasattr(self.settings_store, "update") and prior_vlm_sec is not None:
-                try:
-                    self.settings_store.update({"VLM": prior_vlm_sec})
-                except Exception:
-                    pass
             raise VLMTrainerError(f"VLM image inference smoke test failed for '{runtime_model}': {exc}") from exc
-
-        content = str(resp.get("content") or "").strip()
-        if not content:
-            if self.settings_store is not None and hasattr(self.settings_store, "update") and prior_vlm_sec is not None:
-                try:
-                    self.settings_store.update({"VLM": prior_vlm_sec})
-                except Exception:
-                    pass
-            raise VLMTrainerError(f"VLM image inference smoke test returned an empty response for '{runtime_model}'.")
 
         return {
             "passed": True,
@@ -2300,6 +2348,8 @@ class VLMTrainingManager:
         eval_rep_p = ws_dir / "evaluation_report.json"
         eval_rep = json.loads(eval_rep_p.read_text(encoding="utf-8")) if is_regular_nonsymlink_file(eval_rep_p) else None
 
+        if not heldout_n:
+            raise VLMTrainerError("Promotion requires an independent held-out site evaluation set.")
         if heldout_n > 0 or bool(manifest_doc.get("evaluation_required", False)):
             if not isinstance(eval_rep, dict):
                 raise VLMTrainerError(
@@ -2319,6 +2369,14 @@ class VLMTrainingManager:
         default_base_url = "http://127.0.0.1:11434/v1" if deploy_runtime == "ollama_merged" else (str(cur_vlm_sec.get("BaseUrl") or "http://127.0.0.1:8000/v1").strip() or "http://127.0.0.1:8000/v1")
         base_url = str(cfg.get("base_url") or default_base_url).strip() or default_base_url
         active_artifact_dir = merged_dir if merged_weights else adapter_dir
+        requested_runtime = str(cfg.get("runtime_model_name") or (f"solarpv-ft-{ws_dir.name[:24]}" if deploy_runtime == "ollama_merged" else active_artifact_dir)).strip()
+        # Bind promotion to the actual candidate artifact and the same identified server/model.
+        if (not isinstance(eval_rep, dict) or eval_rep.get("evaluation_source") != "live_candidate"
+                or eval_rep.get("runtime_receipt") != [provider, base_url.rstrip("/"), requested_runtime]
+                or eval_rep.get("candidate_fingerprint") != self._evaluation_fingerprint(ws_dir)
+                or eval_rep.get("complete_ground_truth_count") != heldout_n
+                or eval_rep.get("evaluated_count") != heldout_n):
+            raise VLMTrainerError("Re-evaluate the complete held-out set against these exact candidate files and the selected runtime before promotion.")
 
         if deploy_runtime == "ollama_merged":
             if not merged_weights:

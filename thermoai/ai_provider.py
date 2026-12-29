@@ -508,6 +508,7 @@ def _request_ollama_native_chat(provider: Provider, payload: dict[str, Any], *, 
     p_eval = int(doc.get("prompt_eval_count") or 0)
     c_eval = int(doc.get("eval_count") or 0)
     return {
+        "model": doc.get("model"),
         "choices": [{
             "message": {
                 "role": "assistant",
@@ -663,7 +664,8 @@ def chat(messages: list[dict[str, Any]], *, tools: list[dict[str, Any]] | None =
             _raw_res = _request_json(provider, payload, timeout=eff_timeout)
             _lat_ms = int(round((time.monotonic() - _t0) * 1000.0))
             return {**_normalize_response(provider, _raw_res),
-                    "provider": provider.name, "model": provider.model, "fallback": bool(failures), "latency_ms": _lat_ms}
+                    "provider": provider.name, "model": provider.model, "reported_model": _raw_res.get("model"),
+                    "base_url": provider.base_url, "fallback": bool(failures), "latency_ms": _lat_ms}
         except urllib.error.HTTPError as exc:
             detail = _extract_http_error_detail(exc)
             suffix = f": {detail}" if detail else ""

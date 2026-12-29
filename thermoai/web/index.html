@@ -15215,6 +15215,7 @@ function AiVlmSidebar({ open, onClose, activeTab, onNavigate, selectedBox, activ
 		timestamp: ""
 	}]);
 	const [vlmInput, setVlmInput] = import_react.useState("");
+	const patternReviewPage = import_react.useRef(null);
 	const [vlmBusy, setVlmBusy] = import_react.useState(false);
 	const [vlmMsgs, setVlmMsgs] = import_react.useState([{
 		id: "init-vlm",
@@ -15368,6 +15369,10 @@ function AiVlmSidebar({ open, onClose, activeTab, onNavigate, selectedBox, activ
 	}
 	async function sendVlm(customPrompt, vlmMode = "chat") {
 		const text = (customPrompt ?? vlmInput).trim();
+		const patternMode = vlmMode === "pattern_review";
+		const patternKey = JSON.stringify([activeJobId, text]);
+		const reviewCursor = patternMode && patternReviewPage.current?.key === patternKey ? patternReviewPage.current.cursor : null;
+		if (patternMode && !text) { notify("Describe which visual patterns to keep or reject first.", "warn"); return; }
 		const sentAttIds = vlmAtts.map((a) => a.id).filter(Boolean);
 		if ((!text && sentAttIds.length === 0 && vlmMode === "chat") || vlmBusy) return;
 		if (customPrompt == null) setVlmInput("");
@@ -15387,9 +15392,11 @@ function AiVlmSidebar({ open, onClose, activeTab, onNavigate, selectedBox, activ
 				job_id: activeJobId || null,
 				focused_detection_id: selectedBox?.id || null,
 				mode: vlmMode || "chat",
+				review_cursor: reviewCursor,
 				image_data_urls: [],
 				attachment_ids: sentAttIds
 			});
+			if (patternMode) patternReviewPage.current = res?.next_review_cursor ? { key: patternKey, cursor: res.next_review_cursor } : null;
 			const rawVlmActs = Array.isArray(res?.pending_actions) ? res.pending_actions : [];
 			setVlmMsgs((prev) => [...prev, {
 				id: `a-${Date.now()}`,
@@ -15772,16 +15779,16 @@ function AiVlmSidebar({ open, onClose, activeTab, onNavigate, selectedBox, activ
 											variant: "outline",
 											size: "xs",
 											disabled: vlmBusy,
-											title: "Step 3C: Batch-check up to 16 unreviewed detections in one click",
+											title: "Batch-check up to 16 unreviewed detections; optional typed instructions are included",
 											onClick: () => {
 												if (!activeJobId) {
 													notify("Open a detection run first to triage its review queue.", "warn");
 													return;
 												}
-												void sendVlm("", "triage_queue");
+												void sendVlm(vlmInput.trim(), "triage_queue");
 											},
 											children: [import_jsx_runtime.jsx(Zap, { className: "h-3 w-3" }), " 3. Triage Queue"]
-										})
+										}), import_jsx_runtime.jsx(Button, { variant: "outline", size: "xs", disabled: vlmBusy || !activeJobId || !vlmInput.trim(), onClick: () => void sendVlm(vlmInput.trim(), "pattern_review"), children: "Review keep/reject pattern (16 at a time)", title: "Type a pattern rule (keep clear cell hotspots; reject reflection bands). Click again for next page. Approve only verified proposals; uncertain detections remain unchanged." })
 									]
 								}),
 								selectedBox && import_jsx_runtime.jsxs("div", {
@@ -29754,7 +29761,7 @@ function VlmDeployView({ activeJobId, scopeJobOnly, vlmStatus, onRefresh, notify
 			const res = await post("/api/v1/train/vlm/evaluate", {
 				evaluate_workspace: true,
 				model_name: runtimeModelName.trim() || null,
-				min_accuracy: Math.max(0, Math.min(1, Number(minEvalAcc) || 0.5))
+				min_accuracy: Math.max(0.5, Math.min(1, Number(minEvalAcc) || 0.5))
 			});
 			setFtOut(res);
 			notify(`Held-out evaluation complete (accuracy=${((res?.overall_classification_accuracy ?? 0) * 100).toFixed(1)}%, gate=${res?.acceptance_gate?.passed ? "PASS" : "FAIL"}).`, res?.acceptance_gate?.passed ? "ok" : "warn");
@@ -29876,7 +29883,7 @@ function VlmDeployView({ activeJobId, scopeJobOnly, vlmStatus, onRefresh, notify
 						jsxs("div", {
 							className: "flex flex-wrap items-center gap-2",
 							children: [
-								h(Button, { variant: "outline", size: "sm", disabled: ftBusy, onClick: () => void handleEvaluateHeldout(), children: "Evaluate Held-Out Sites" }),
+								h(Button, { variant: "outline", size: "sm", disabled: ftBusy, onClick: () => void handleEvaluateHeldout(), title: "Serve the actual candidate locally, set its exact model name and endpoint in Settings > VLM, and enter the same name here. Full independent site evaluation is required.", children: "Evaluate Held-Out Sites" }),
 								jsxs(Button, { variant: "primary", size: "sm", disabled: ftBusy, onClick: () => void handlePromoteFineTuned(), children: [h(Play, { className: "h-3.5 w-3.5" }), "Promote & Activate Fine-Tuned VLM"] }),
 								h(Button, { variant: "secondary", size: "sm", disabled: ftBusy || !depInfo.rollback_available, onClick: () => void handleRollbackPrevious(), children: "LOAD PREVIOUS MODEL (Rollback)" })
 							]

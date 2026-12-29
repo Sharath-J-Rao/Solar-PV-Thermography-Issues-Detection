@@ -622,6 +622,16 @@ def execute_vlm_approved_action(
         run_id_chk = str(j_meta["run_id"])
         cand_dids = [str(item.get("detection_id") or "").strip() for item in decisions if isinstance(item, dict) and str(item.get("detection_id") or "").strip()]
         owned_by_id = {str(r.get("id")): r for r in _lookup_detections_by_ids(store, run_id_chk, cand_dids)} if cand_dids else {}
+        # Preflight all decisions before mutating anything, including duplicate or stale rows.
+        if len(cand_dids) != len(decisions) or len(set(cand_dids)) != len(cand_dids):
+            raise VLMReviewError("Invalid or duplicate detection IDs in batch proposal.")
+        for item in decisions:
+            row = owned_by_id.get(str(item["detection_id"]).strip())
+            if row is None or str(item.get("status") or "needs_review").casefold() not in _VALID_VLM_REVIEW_STATUSES:
+                raise VLMReviewError("Invalid detection or status in batch proposal.")
+            for key, actual in (("expected_review_status", row.get("review_status")), ("expected_class_index", row.get("model_index", row.get("class_index"))), ("expected_excluded", bool(row.get("excluded"))), ("expected_polygon", row.get("polygon"))):
+                if key in item and item[key] != actual:
+                    raise VLMReviewError("Detection changed since VLM review. Run the pattern review again.")
         confirmed = rejected = excluded = updated = 0
         for item in decisions:
             if not isinstance(item, dict):
@@ -637,6 +647,13 @@ def execute_vlm_approved_action(
             owned_row = owned_by_id.get(did)
             if owned_row is None:
                 raise VLMReviewError(f"Detection {did} does not belong to inference job {job_id}.")
+            # Export preferences are not human-verified defect labels.
+            if arguments.get("pattern_only") is True:
+                if ex and st == "rejected":
+                    store.set_detection_excluded(did, True)
+                    excluded += 1
+                    updated += 1
+                continue
             store.review_detection(did, {"status": st, "notes": nt[:1000]})
             if ex:
                 store.set_detection_excluded(did, True)
@@ -1094,31 +1111,41 @@ def _handle_vlm_triage_queue_stage(
     user_msg: str,
     module_type: str | None,
     providers: list[Any],
+    pattern_review: bool = False,
+    review_cursor: str | None = None,
 ) -> dict[str, Any]:
     """Triage unreviewed needs_review detections via VLM pattern analysis and stage batch actions."""
     if not job_id or not run_id:
         raise VLMReviewError("Open or run a completed detection job before triaging the review queue.")
-    page = store.list_detections_page(run_id, limit=32, review_status="needs_review")
-    candidates = list(page.get("items") or [])
+    job_meta = _fast_job_meta(store, job_id)
+    if not job_meta or str(job_meta.get("status") or "").casefold() not in {"completed", "succeeded", "success"}:
+        raise VLMReviewError("Pattern review requires a completed detection job.")
+    if pattern_review and not 1 <= len(user_msg) <= 1600:
+        raise VLMReviewError("Enter a keep/reject pattern instruction of 1-1600 characters.")
+    # Use keyset pagination over all non-excluded candidates in explicit pattern mode.
+    page = store.list_detections_page(run_id, limit=16, cursor=review_cursor, review_status=None if pattern_review else "needs_review")
+    candidates = [row for row in (page.get("items") or []) if str(row.get("review_status") or "").casefold() != "rejected"]
+    next_cursor = page.get("next_cursor")
     display_user_msg = user_msg or f"Triage unreviewed (needs_review) detections in job {job_id[:10]}."
     append_vlm_conversation_message(db_path, cid, "user", display_user_msg)
     if not candidates:
-        reply_txt = "There are 0 detections with status `needs_review` remaining in this run."
+        reply_txt = "No eligible detections on this page." if pattern_review else "There are 0 detections with status `needs_review` remaining in this run."
         append_vlm_conversation_message(db_path, cid, "assistant", reply_txt)
         return {
             "conversation_id": cid,
             "reply": reply_txt,
+            "next_review_cursor": next_cursor,
             "provider": providers[0].name,
             "model": providers[0].model,
             "pending_actions": [],
             "tool_results": [],
         }
-    saved_patterns = vlm_review_ledger.list_patterns(project_id, limit=6)
+    saved_patterns = [] if pattern_review else vlm_review_ledger.list_patterns(project_id, limit=6)
     ref_mem = vlm_review_ledger.get_pattern_with_examples(project_id, saved_patterns[0]["pattern_id"]) if saved_patterns else None
     analysis = analyze_detection_patterns(
         job_id=job_id,
         detections=candidates[:16],
-        instruction="Verify whether each needs_review thermal crop is a genuine PV defect, a misclassified defect (give canonical suggested_class), or a sun-glare/background false positive.",
+        instruction=("Apply the operator keep/reject rule to each crop independently: " + user_msg if pattern_review else "Verify whether each needs_review thermal crop is a genuine PV defect, a misclassified defect, or a false positive. " + user_msg[:1600]),
         class_taxonomy=canonical_class_entries(),
         provider=lambda msgs, max_tokens=2200, temperature=0.1: chat(
             msgs, tools=None, max_tokens=max_tokens, temperature=temperature, target="vlm_strict"
@@ -1129,7 +1156,7 @@ def _handle_vlm_triage_queue_stage(
         module_type=module_type,
     )
     pending_actions: list[dict[str, Any]] = []
-    if analysis.get("suggested_changes"):
+    if not pattern_review and analysis.get("suggested_changes"):
         prop_id = vlm_review_ledger.create(
             conversation_id=cid, job_id=job_id, changes=analysis["suggested_changes"]
         )
@@ -1147,34 +1174,44 @@ def _handle_vlm_triage_queue_stage(
                 },
             ))
     review_decisions: list[dict[str, Any]] = []
-    lines_out = [f"Analysed **{analysis['analysed_count']}** `needs_review` thermal crop(s):"]
+    lines_out = [f"Analysed **{analysis['analysed_count']}** thermal crop(s). Proposals require approval:"]
+    candidate_by_id = {str(row.get("id")): row for row in candidates}
     for f in (analysis.get("findings") or [])[:16]:
         did = str(f["detection_id"])
         expl = str(f.get("explanation") or "").strip()
         sug = f.get("suggested_class")
-        pat_low = (str(f.get("pattern") or "") + " " + expl).casefold()
-        if not f.get("uncertain") and ("false positive" in pat_low or "sun glare" in pat_low or "reflection" in pat_low):
+        decision = f.get("review_decision")
+        if not f.get("uncertain") and decision == "reject":
             review_decisions.append({"detection_id": did, "status": "rejected", "exclude": True, "notes": f"[VLM] {expl}"[:240]})
-            lines_out.append(f"- `{did}`: **False positive / glare** — {expl}")
-        elif not f.get("uncertain") and f.get("matches_pattern"):
-            review_decisions.append({"detection_id": did, "status": "confirmed", "exclude": False, "notes": f"[VLM] {expl}"[:240]})
+            lines_out.append(f"- `{did}`: **Proposed exclusion** — {expl}")
+        elif not f.get("uncertain") and decision == "keep":
+            if not pattern_review:
+                review_decisions.append({"detection_id": did, "status": "confirmed", "exclude": False, "notes": f"[VLM] {expl}"[:240]})
             cls_tag = f" → **{sug['display_name']}**" if sug else f" (**{f['current_class_name']}**)"
             lines_out.append(f"- `{did}`:{cls_tag} ({f['confidence']:.0%}) — {expl}")
         else:
             lines_out.append(f"- `{did}`: *Uncertain* — {expl}")
     if review_decisions:
+        # Bind proposals to the reviewed snapshot; stale edits require a fresh review.
+        for item in review_decisions:
+            row = candidate_by_id[item["detection_id"]]
+            item["expected_review_status"] = row.get("review_status")
+            item["expected_class_index"] = row.get("model_index", row.get("class_index"))
+            item["expected_excluded"] = bool(row.get("excluded"))
+            item["expected_polygon"] = row.get("polygon")
         pending_actions.append(stage_vlm_pending_action(
             db_path,
             conversation_id=cid,
             tool="batch_review_detections",
-            summary=f"Apply {len(review_decisions)} VLM confirm/reject audit decision(s)",
-            arguments={"job_id": job_id, "decisions": review_decisions, "rationale": "VLM queue triage"},
+            summary=f"Exclude {len(review_decisions)} detection(s) from output only (reversible; not false-positive training)" if pattern_review else f"Apply {len(review_decisions)} VLM confirm/reject audit decision(s)",
+            arguments={"job_id": job_id, "decisions": review_decisions, "rationale": user_msg[:1000] if pattern_review else "VLM queue triage", "pattern_only": pattern_review},
         ))
     reply_full = "\n".join(lines_out)
     append_vlm_conversation_message(db_path, cid, "assistant", reply_full)
     return {
         "conversation_id": cid,
         "reply": reply_full,
+        "next_review_cursor": next_cursor,
         "provider": providers[0].name,
         "model": providers[0].model,
         "pending_actions": pending_actions,
@@ -1315,6 +1352,7 @@ def handle_standalone_vlm_chat(
     mode: str = "chat",
     image_data_urls: list[str] | None = None,
     attachment_ids: list[str] | None = None,
+    review_cursor: str | None = None,
 ) -> dict[str, Any]:
     """Process a VLM Review turn directly with multimodal vision crops and zero Co-Pilot coupling."""
     db_path = vlm_review_ledger.path
@@ -1363,7 +1401,7 @@ def handle_standalone_vlm_chat(
     rag_store = HybridRAGStore(app_home)
 
     norm_mode = str(mode or "chat").strip().casefold()
-    if norm_mode == "triage_queue":
+    if norm_mode in {"triage_queue", "pattern_review"}:
         return _handle_vlm_triage_queue_stage(
             store=store,
             vlm_review_ledger=vlm_review_ledger,
@@ -1376,6 +1414,8 @@ def handle_standalone_vlm_chat(
             user_msg=user_msg,
             module_type=module_type,
             providers=providers,
+            pattern_review=norm_mode == "pattern_review",
+            review_cursor=review_cursor,
         )
 
     focused_row: dict[str, Any] | None = None

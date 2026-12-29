@@ -733,8 +733,9 @@ def analyze_detection_patterns(
                 )
                 + "Return ONLY JSON shaped as "
                 "{\"items\":[{\"detection_id\":string,\"matches_pattern\":boolean,"
-                "\"pattern\":string,\"suggested_class\":string|null,\"confidence\":number,"
+                "\"pattern\":string,\"suggested_class\":string|null,\"confidence\":number,\"review_decision\":\"keep\"|\"reject\"|\"uncertain\","
                 "\"uncertain\":boolean,\"explanation\":string}]}. Return exactly one result per crop. "
+                "Use review_decision=keep or reject only for a clear visual decision under the operator rule; otherwise uncertain. "
                 "Do not suggest a class change just because detections share the same source class. "
                 + ("Compare candidate crops against the saved site pattern shown as REFERENCE examples. "
                    "Reference pattern name: " + str(reference_memory.get("name")) + ". Description: "
@@ -814,7 +815,10 @@ def analyze_detection_patterns(
         suggested = taxonomy_by_name.get(suggested_name.casefold())
         current = crop_metadata[detection_id]
         matches = raw.get("matches_pattern") is True
-        uncertain = raw.get("uncertain") is True or confidence < 0.70 or bool(suggested_name and suggested is None)
+        uncertain = raw.get("uncertain") is not False or confidence < 0.70 or bool(suggested_name and suggested is None)
+        decision = str(raw.get("review_decision") or "").strip().casefold()
+        if decision not in {"keep", "reject"} or uncertain:
+            decision = "uncertain"
         target = None
         if suggested is not None and matches and not uncertain:
             target = {
@@ -829,7 +833,7 @@ def analyze_detection_patterns(
             "current_class_name": current["current_class_name"],
             "current_confidence": current["current_confidence"],
             "matches_pattern": matches, "pattern": str(raw.get("pattern") or "")[:240],
-            "suggested_class": target, "confidence": confidence, "uncertain": uncertain,
+            "suggested_class": target, "confidence": confidence, "uncertain": uncertain, "review_decision": decision,
             "explanation": str(raw.get("explanation") or "")[:600],
             "crop_bounds": current["crop_bounds"],
             "bbox_2d": parse_qwen_bbox_2d(raw.get("bbox_2d")),

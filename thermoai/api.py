@@ -1495,6 +1495,7 @@ def create_app(database_path: str | Path, *, recover_jobs: bool = True,
                 job_id=request.job_id,
                 focused_detection_id=request.focused_detection_id,
                 mode=request.mode,
+                review_cursor=request.review_cursor,
                 image_data_urls=request.image_data_urls,
                 attachment_ids=request.attachment_ids,
             )
